@@ -539,18 +539,26 @@ _WINDOW_PREFILL_QUERY_CHUNK = 128
 # custom indexers with a larger budget. Include the current partial group.
 _DENSE_PREFILL_MAX_CHUNK_KEYS = (BUDGET + 1) * RATIO
 
-# Each limit counts FP32 elements in one tensor. The KV reference shapes use
-# 512 latent + 64 rotary dimensions. Chunk sizing uses the actual layer.kv_width.
+# Fixed FP32 element limits per tensor, independent of TP and layer dimensions.
+# The KV products use a reference width of 576 (512 latent + 64 rotary).
 _DENSE_PREFILL_MAX_SCORE_ELEMENTS = 16 * 1024 * 1024  # 64 MiB
 _SPARSE_PREFILL_MAX_HISTORY_ELEMENTS = 8192 * 576  # 18 MiB, history rows × KV width
 _SPARSE_PREFILL_MAX_GATHER_ELEMENTS = 64 * 2048 * 576  # 288 MiB, queries × candidates × KV width
 _WINDOW_PREFILL_MAX_GATHER_ELEMENTS = 128 * 512 * 576  # 144 MiB, queries × window × KV width
 
 
-def _prefill_gather_chunk(max_queries, elements_per_query, max_elements):
-    """Fit whole query rows in the gather budget, always making progress."""
+def _prefill_gather_chunk(layer, max_queries, keys_per_query, max_elements):
+    """Size a [queries, keys, KV width] gather using the current layer's dimensions."""
+    elements_per_query = keys_per_query * layer.kv_width
     rows_in_budget = max_elements // max(1, elements_per_query)
     return max(1, min(max_queries, rows_in_budget))
+
+
+def _window_prefill_chunk(layer, seq_len):
+    # Match the width of window_candidates, including short requests.
+    window_keys = min(seq_len, layer.window)
+    limit = _WINDOW_PREFILL_QUERY_CHUNK if window_keys <= _DENSE_PREFILL_MAX_CHUNK_KEYS else QUERY_CHUNK
+    return _prefill_gather_chunk(layer, limit, window_keys, _WINDOW_PREFILL_MAX_GATHER_ELEMENTS)
 
 
 def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
@@ -563,9 +571,7 @@ def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
     # C8 Lightning Indexer dispatch requires a full QUERY_CHUNK tile.
     if use_c8_indexer:
         return reuse, QUERY_CHUNK
-    chunk = _prefill_gather_chunk(
-        _PREFILL_QUERY_CHUNK, candidates * layer.kv_width, _SPARSE_PREFILL_MAX_GATHER_ELEMENTS
-    )
+    chunk = _prefill_gather_chunk(layer, _PREFILL_QUERY_CHUNK, candidates, _SPARSE_PREFILL_MAX_GATHER_ELEMENTS)
     return reuse, chunk
 
 
@@ -835,10 +841,7 @@ def _attend_eager(
             processed_until = loop_stop
         if dense_prefill:
             if layer.indexer is None:
-                # Match the width of window_candidates, including short requests.
-                max_keys = min(seq_len, layer.window)
-                limit = _WINDOW_PREFILL_QUERY_CHUNK if max_keys <= _DENSE_PREFILL_MAX_CHUNK_KEYS else QUERY_CHUNK
-                chunk = _prefill_gather_chunk(limit, max_keys * layer.kv_width, _WINDOW_PREFILL_MAX_GATHER_ELEMENTS)
+                chunk = _window_prefill_chunk(layer, seq_len)
             elif seq_len <= _DENSE_PREFILL_MAX_CHUNK_KEYS:
                 chunk = _PREFILL_QUERY_CHUNK
         early_fusion = layer.use_eager_prefill_fusions and is_prefill and snapshot is None

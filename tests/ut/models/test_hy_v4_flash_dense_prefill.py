@@ -123,6 +123,22 @@ def test_window_prefill_limits_chunk_gather():
     torch.testing.assert_close(layer.topk_snapshot, expected)
 
 
+def test_window_prefill_chunk_uses_layer_dimensions():
+    layer = _layer(indexed=False)
+    layer.kv_width = 512 + 64
+    layer.window = 512
+    seq_len = 2 * layer.window
+    assert backend._window_prefill_chunk(layer, seq_len) == 128
+
+    layer.window *= 2
+    assert backend._window_prefill_chunk(layer, seq_len) == 64
+    # A short history still gathers only the available keys.
+    assert backend._window_prefill_chunk(layer, seq_len // 2) == 128
+
+    layer.kv_width *= 2
+    assert backend._window_prefill_chunk(layer, seq_len) == 32
+
+
 def test_dense_prefill_leaves_other_paths_alone():
     layer = _layer()
     verify_queries = 6
@@ -180,13 +196,17 @@ def test_sparse_prefill_limits():
     assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=False) == (True, chunk)
     assert plan(layer, chunk, _HISTORY_LIMIT + 1, use_c8_indexer=False) == (False, chunk)
     assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=True) == (True, 16)
+    # Wider KV rows consume both the history budget and the gather budget.
+    with patch.object(layer, "kv_width", 2 * layer.kv_width):
+        assert plan(layer, chunk, _HISTORY_LIMIT // 2, use_c8_indexer=False) == (True, chunk // 2)
+        assert plan(layer, chunk, _HISTORY_LIMIT // 2 + 1, use_c8_indexer=False) == (False, chunk // 2)
     # Twice as many candidates must halve the chunk even with a shared history.
     layer.indexer.budget = 2 * _RECALL_GROUPS - 1
     assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=False) == (True, chunk // 2)
     assert plan(layer, chunk, _HISTORY_LIMIT + 1, use_c8_indexer=False) == (False, chunk // 2)
 
 
-@pytest.mark.parametrize("num_queries, local_heads", [(1024, 8), (512, 4)])
+@pytest.mark.parametrize("num_queries, local_heads", [(1024, 4), (1024, 8), (512, 4)])
 def test_dense_prefill_gemm_limits(num_queries, local_heads):
     layer = _layer()
     # Test the score limit independently of the indexed fallback's key limit.
