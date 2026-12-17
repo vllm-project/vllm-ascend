@@ -217,7 +217,7 @@ class CaMemAllocator(CuMemAllocator):
                 # Older pools of this tag are never reused, so trim them.
                 for pool, _ in self.allocator_and_pools.get(tag, []):
                     self._trim(pool)
-            with use_memory_pool_with_allocator(self.python_malloc_callback, self.python_free_callback) as data:
+            with self._use_memory_pool_with_allocator() as data:
                 # start to hit another PyTorch bug in PyTorch 2.6,
                 # possibly because of gc-related issue w.r.t. the allocator and
                 # the memory pool.
