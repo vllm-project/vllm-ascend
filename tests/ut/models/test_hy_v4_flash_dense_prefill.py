@@ -43,26 +43,29 @@ def _layer(indexed=True):
     )
 
 
-def _reference(layer, query, history):
+def _reference(layer, query, history, expected_candidates):
     # Score one row at a time, using only visible keys and a zero-valued sink.
     rows = []
     prefix = len(history) - len(query)
-    for end, q in enumerate(query, start=prefix + 1):
-        if layer.indexer is None:
-            first = max(0, end - layer.window)
+    for i, q in enumerate(query):
+        end = prefix + i + 1
+        if expected_candidates is not None:
+            ids = expected_candidates[i]
+            visible = history[ids[ids >= 0]].float()
+        elif layer.indexer is None:
+            visible = history[max(0, end - layer.window) : end].float()
         else:
-            # The test indexer's scores increase with group position. Keep the
-            # most recent complete groups and the visible part of the current one.
+            # Full recall or monotonically increasing group scores.
             ratio = layer.indexer.ratio
             first = max(0, ((end - 1) // ratio - layer.indexer.budget) * ratio)
-        visible = history[first:end].float()
+            visible = history[first:end].float()
         scores = q.float() @ visible.T * layer.scale
         probs = torch.cat((scores, layer.learnable_sink_param[:, None]), dim=-1).softmax(-1)
         rows.append(probs[:, :-1] @ visible[:, : layer.latent_dim])
     return torch.stack(rows).to(query.dtype)
 
 
-def _run(layer, n, *, prefix=_PREFIX, verify=False, reuse_output=False):
+def _run(layer, n, *, prefix=_PREFIX, verify=False, reuse_output=False, expected_candidates=None):
     rng = torch.Generator().manual_seed(42)
     heads = layer.learnable_sink_param.numel()
     block_size = 64
@@ -90,7 +93,9 @@ def _run(layer, n, *, prefix=_PREFIX, verify=False, reuse_output=False):
     result = backend._attend_eager(
         layer, meta, cache, block_size, query, query, torch.arange(n), query, wv, out, reuse_output=reuse_output
     )
-    torch.testing.assert_close(result, _reference(layer, query, history), atol=1e-3, rtol=1e-2)
+    if expected_candidates is not None:
+        torch.testing.assert_close(layer.topk_snapshot, expected_candidates)
+    torch.testing.assert_close(result, _reference(layer, query, history, expected_candidates), atol=1e-3, rtol=1e-2)
     return [len(call.args[0]) for call in layer._attend_decoded.call_args_list]
 
 
@@ -175,6 +180,18 @@ def test_wide_dense_prefill_limits_chunk_gather():
     layer._gather_attention_rows.assert_called_once()
 
 
+def _monotonic_sparse_layer(seq_len, n, recall_keys):
+    layer = _layer()
+    layer.incremental_index_pool = False
+    layer.indexer.budget = recall_keys // layer.indexer.ratio - 1
+    layer.topk_snapshot = torch.full((n, recall_keys), -1, dtype=torch.long)
+    # Positive unit queries and increasing keys give a deterministic sparse top-k.
+    layer.indexer.encode_queries = lambda *args: (torch.ones(n, 1, 1), torch.ones(n, 1))
+    layer._read_index_rows = lambda *args: (torch.arange(seq_len).float()[:, None], torch.arange(seq_len))
+    layer.indexer.encode_keys = lambda keys, pos: keys[:: layer.indexer.ratio]
+    return layer
+
+
 @pytest.mark.parametrize(
     "seq_len, fused, chunks, reads, first_key",
     [
@@ -185,19 +202,54 @@ def test_wide_dense_prefill_limits_chunk_gather():
     ],
 )
 def test_sparse_prefill_reads(seq_len, fused, chunks, reads, first_key):
-    layer = _layer()
     n = sum(chunks)
+    layer = _monotonic_sparse_layer(seq_len, n, _RECALL_KEYS)
     layer.fuse_c8_qk = fused
-    layer.incremental_index_pool = False
-    layer.topk_snapshot = torch.full((n, _RECALL_KEYS), -1, dtype=torch.long)
-    # Positive unit queries and increasing keys give a deterministic sparse top-k.
-    layer.indexer.encode_queries = lambda *args: (torch.ones(n, 1, 1), torch.ones(n, 1))
-    layer._read_index_rows = lambda *args: (torch.arange(seq_len).float()[:, None], torch.arange(seq_len))
-    layer.indexer.encode_keys = lambda keys, pos: keys[:: layer.indexer.ratio]
     assert _run(layer, n, prefix=seq_len - n) == chunks
     assert [tuple(call.args[-1].shape) for call in layer._gather_attention_rows.call_args_list] == reads
     last = layer.topk_snapshot[-1]
     torch.testing.assert_close(last[last >= 0], torch.arange(first_key, seq_len))
+
+
+@pytest.mark.parametrize(
+    "seq_len, recall_keys, chunks, shared",
+    [
+        (_HISTORY_LIMIT + 1, _RECALL_KEYS, [16, 1], False),
+        (2 * _RECALL_KEYS + 1, 2 * _RECALL_KEYS, [32, 1], True),
+        (8 * _RECALL_KEYS + 1, 8 * _RECALL_KEYS, [8, 1], False),
+    ],
+)
+def test_sparse_prefill_applies_chunk_limits_in_loop(seq_len, recall_keys, chunks, shared):
+    n = sum(chunks)
+    layer = _monotonic_sparse_layer(seq_len, n, recall_keys)
+    # Keep the standard one-to-one C8 row budget with the tiny CPU test tensors.
+    with patch.object(backend, "_prefill_kv_row_limit", side_effect=lambda layer, rows: rows):
+        assert _run(layer, n, prefix=seq_len - n) == chunks
+    reads = [(seq_len,)] if shared else [(size, recall_keys) for size in chunks]
+    assert [tuple(call.args[-1].shape) for call in layer._gather_attention_rows.call_args_list] == reads
+
+
+@pytest.mark.parametrize("prefix, read_shape", [(8, (10,)), (10, (2, 6))])
+def test_sparse_prefill_selects_noncontiguous_groups_per_query(prefix, read_shape):
+    layer = _layer()
+    layer.incremental_index_pool = False
+    layer.indexer.ratio = 2
+    layer.indexer.budget = 2
+    # The two queries select groups (0, 2) and (1, 3). The current group
+    # would win both rankings if the causal mask were missing.
+    queries = torch.eye(2).unsqueeze(1)
+    groups = torch.zeros(prefix // layer.indexer.ratio + 1, 2)
+    groups[:4] = torch.tensor([[5.0, 1.0], [0.0, 6.0], [8.0, 2.0], [1.0, 7.0]])
+    groups[-1] = 10
+    keys = groups.repeat_interleave(layer.indexer.ratio, dim=0)
+    layer.indexer.encode_queries = lambda *args: (queries, torch.ones(2, 1))
+    layer._read_index_rows = lambda *args: (keys, torch.arange(len(keys)))
+    layer.indexer.encode_keys = lambda keys, pos: keys[:: layer.indexer.ratio]
+    expected = torch.tensor([[0, 1, 4, 5, prefix, -1], [2, 3, 6, 7, prefix, prefix + 1]])
+    layer.topk_snapshot = torch.full_like(expected, -1)
+    assert _run(layer, len(queries), prefix=prefix, expected_candidates=expected) == [2]
+    layer._gather_attention_rows.assert_called_once()
+    assert tuple(layer._gather_attention_rows.call_args.args[-1].shape) == read_shape
 
 
 def test_sparse_prefill_limits():
@@ -206,16 +258,20 @@ def test_sparse_prefill_limits():
     chunk = 64
     plan = backend._sparse_prefill_plan
     assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=False) == (True, chunk)
-    assert plan(layer, chunk, _HISTORY_LIMIT + 1, use_c8_indexer=False) == (False, chunk)
+    assert plan(layer, chunk, _HISTORY_LIMIT + 1, use_c8_indexer=False) == (False, 16)
     assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=True) == (True, 16)
     # Wider KV rows consume both the history budget and the gather budget.
     with patch.object(layer, "kv_width", 2 * layer.kv_width):
         assert plan(layer, chunk, _HISTORY_LIMIT // 2, use_c8_indexer=False) == (True, chunk // 2)
-        assert plan(layer, chunk, _HISTORY_LIMIT // 2 + 1, use_c8_indexer=False) == (False, chunk // 2)
+        assert plan(layer, chunk, _HISTORY_LIMIT // 2 + 1, use_c8_indexer=False) == (False, 16)
     # Twice as many candidates must halve the chunk even with a shared history.
     layer.indexer.budget = 2 * (layer.indexer.budget + 1) - 1
     assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=False) == (True, chunk // 2)
-    assert plan(layer, chunk, _HISTORY_LIMIT + 1, use_c8_indexer=False) == (False, chunk // 2)
+    assert plan(layer, chunk, _HISTORY_LIMIT + 1, use_c8_indexer=False) == (False, 16)
+    # The direct-read cap must still shrink for very wide candidate sets.
+    wide_keys = 8 * _RECALL_KEYS
+    layer.indexer.budget = wide_keys // layer.indexer.ratio - 1
+    assert plan(layer, chunk, wide_keys + 1, use_c8_indexer=False) == (False, 8)
 
 
 @pytest.mark.parametrize(
