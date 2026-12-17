@@ -32,7 +32,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -66,6 +66,8 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
+    # Actual segments assigned to every rank by PCP partitioning.
+    segments_by_rank: tuple[tuple[RankSegment, ...], ...] | None = None
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -139,6 +141,8 @@ class AscendPCPManager(PCPManager):
     _pad_slot_id: torch.Tensor
     # The runner's global input buffers, which back global graph metadata.
     global_input_buffers: AscendInputBuffers | None = None
+    # Latest actual per-rank segments produced by PCP partition_batch().
+    _segments_by_rank: tuple[tuple[RankSegment, ...], ...] | None = None
     # Draft-only attention layers; metadata built only for them runs replicated.
     _draft_layer_names: frozenset[str] = frozenset()
     # MTP/Eagle3 shard draft prefill. DFlash and its subclasses use the global batch.
@@ -343,6 +347,24 @@ class AscendPCPManager(PCPManager):
                 tail_offset = heads_end + tail_index * tail_width + min(tail_index, extra)
                 tail_len = tail_width + int(tail_index < extra)
             yield req_idx, tail_offset, tail_len
+
+    def _build_batch_layout(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        padded_num_tokens: int | None = None,
+    ) -> tuple[list[list[RankSegment]], list[int]]:
+        segments_by_rank, per_rank_num_tokens = super()._build_batch_layout(
+            num_scheduled_tokens,
+            num_computed_tokens,
+            is_prefilling,
+            query_start_loc_np,
+            padded_num_tokens=padded_num_tokens,
+        )
+        self._segments_by_rank = tuple(tuple(segments) for segments in segments_by_rank)
+        return segments_by_rank, per_rank_num_tokens
 
     @staticmethod
     def validate_config(
@@ -792,14 +814,29 @@ class AscendPCPManager(PCPManager):
         # Capture and replay consume the same restore-index storage.
         hidden_restore_idx = self._hidden_restore_idx_buffer[:num_tokens]
         torch.arange(num_tokens, device=self.device, out=hidden_restore_idx)
+        segments_by_rank = self._get_dummy_segments_by_rank(global_batch)
         return AscendPCPAttentionContext(
             global_batch=global_batch,
             local_request_state_indices=input_batch.idx_mapping,
             local_num_tokens=input_batch.num_tokens_after_padding,
+            segments_by_rank=segments_by_rank,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             global_block_tables=self._block_tables.get_dummy_block_tables(num_reqs),
             global_slot_mappings=self._global_batch_slot_mappings[:, :num_tokens].fill_(-1),
             hidden_restore_idx=hidden_restore_idx,
+        )
+
+    def _get_dummy_segments_by_rank(self, global_batch: AscendInputBatch) -> tuple[tuple[RankSegment, ...], ...]:
+        return tuple(
+            tuple(
+                self._get_rank_segments(
+                    rank,
+                    global_batch.num_scheduled_tokens,
+                    global_batch.is_prefilling_np,
+                    global_batch.query_start_loc_np,
+                )
+            )
+            for rank in range(self.pcp_world_size)
         )
 
     def build_attention_context(
@@ -819,10 +856,12 @@ class AscendPCPManager(PCPManager):
             if self.shard_decode_requests and remainder == 0:
                 return self._build_sharded_dummy_attention_context(input_batch, query_len)
             restore_start = self.pcp_rank * num_tokens
+            segments_by_rank = self._get_dummy_segments_by_rank(input_batch)
             return AscendPCPAttentionContext(
                 global_batch=input_batch,
                 local_request_state_indices=input_batch.idx_mapping,
                 local_num_tokens=num_tokens,
+                segments_by_rank=segments_by_rank,
                 _kernel_block_table_groups=self._kernel_block_table_groups,
                 local_to_global_req_indices=tuple(range(input_batch.num_reqs)),
                 global_block_tables=block_tables,
@@ -857,6 +896,7 @@ class AscendPCPManager(PCPManager):
             global_batch=global_batch,
             local_request_state_indices=local_batch.idx_mapping,
             local_num_tokens=local_batch.num_tokens_after_padding,
+            segments_by_rank=self._segments_by_rank,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,
             local_token_indices=self._local_gather_idx[: local_batch.num_tokens],

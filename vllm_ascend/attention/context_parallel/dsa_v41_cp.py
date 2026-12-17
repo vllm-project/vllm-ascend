@@ -3,7 +3,7 @@
 """V4.1 PCP attention with replicated or DCP-sharded caches."""
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar
@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 import torch
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.v1.worker.gpu.pcp_manager import RankSegment
 
 from vllm_ascend.attention import dsa_v41 as v41
 from vllm_ascend.attention.context_parallel.dsa_cp import (
@@ -27,7 +28,6 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    apply_prefill_as_decode_mask,
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
 )
@@ -36,7 +36,6 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
 def get_v41_cp_classes():
@@ -137,8 +136,7 @@ def build_v41_pcp_c2_metadata(
     rank,
     device,
     *,
-    decode_sharded,
-    dcp_world_size=1,
+    segments_by_rank: Sequence[Sequence[RankSegment]],
     min_send_rows,
     num_local_reqs,
     num_ring_rows,
@@ -148,13 +146,9 @@ def build_v41_pcp_c2_metadata(
     """Use runner segment ownership; send chunk ends and each request's ring tail."""
     query_lens = batch.num_scheduled_tokens[: batch.num_reqs]
     query_start_rows = batch.query_start_loc_np[: batch.num_reqs + 1]
-    is_prefilling = apply_prefill_as_decode_mask(
-        batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
-    )[: batch.num_reqs]
-    manager = AscendPCPManager.__new__(AscendPCPManager)
-    manager.pcp_world_size, manager.dcp_world_size = world, dcp_world_size
-    manager.shard_decode_requests = decode_sharded
-    rank_segments = [manager._get_rank_segments(r, query_lens, is_prefilling, query_start_rows) for r in range(world)]
+    if len(segments_by_rank) != world:
+        raise ValueError(f"Expected segments for {world} PCP ranks, got {len(segments_by_rank)}.")
+    rank_segments = segments_by_rank
     rank_send_rows = []
     for peer_segments in rank_segments:
         global_to_local_rows = {}
@@ -616,13 +610,15 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         c2_metadata = shared.get("c2_metadata")
         if c2_metadata is None:
             batch = pcp_context.global_batch
+            segments_by_rank = pcp_context.segments_by_rank
+            if segments_by_rank is None:
+                raise RuntimeError("Missing actual PCP segments for DeepSeek V4.1 C2 metadata.")
             c2_metadata = build_v41_pcp_c2_metadata(
                 batch,
                 self._pcp_world_size,
                 self._pcp_rank,
                 self._seq_lens.device,
-                decode_sharded=self._is_decode_sharded,
-                dcp_world_size=self.dcp_size,
+                segments_by_rank=segments_by_rank,
                 min_send_rows=local_common.num_input_tokens if full_graph_mode else 0,
                 num_local_reqs=local_common.num_reqs,
                 num_ring_rows=global_common.num_input_tokens if full_graph_mode else 0,
