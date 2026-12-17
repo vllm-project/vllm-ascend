@@ -51,6 +51,7 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffe
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+from vllm_ascend.worker.v2.spec_decode.dspark.aux_states import ProjectedDraftAuxStates
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import aclgraph as aclgraph_module
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import AutoRegressiveAclGraphManager
@@ -1142,6 +1143,153 @@ class TestPCPSampling(TestCase):
                     torch.testing.assert_close(restored_aux[0], expected + 1000)
                 else:
                     self.assertIs(restored_aux, aux)
+
+
+@pytest.mark.parametrize(
+    ("rank", "compact_global_batch", "num_graph_tokens"),
+    [(0, False, 0), (1, False, 6), (0, True, 6), (1, True, 0)],
+    ids=["rank0-padded-eager", "rank1-padded-graph", "rank0-compact-graph", "rank1-compact-eager"],
+)
+def test_dspark_pcp_aux_projection_matches_global_projection(
+    monkeypatch, rank, compact_global_batch, num_graph_tokens
+):
+    # Use the real restore methods and mock only the PCP collective. The
+    # rank-local rows are [A, D, padding] and [B, C, padding].
+    batch = _make_global_pcp_batch()
+    batch.is_dummy = False
+    batch.num_tokens, batch.num_tokens_after_padding = 4, 6
+    batch.query_start_loc_np = np.array([0, 4, 6], dtype=np.int32)
+    batch.query_start_loc = torch.from_numpy(batch.query_start_loc_np.copy())
+    config = _make_pcp_config(
+        CUDAGraphMode.NONE,
+        speculative_config=SimpleNamespace(method="dspark", num_speculative_tokens=3),
+    )
+    manager = _make_factory_pcp_manager(config, rank)
+    manager.shard_decode_requests = compact_global_batch
+    manager._global_batch = batch
+    # Padding deliberately aliases valid rows: restoration must zero them.
+    manager._hidden_restore_idx = torch.tensor([0, 3, 4, 1, 0, 0])
+
+    rows = torch.tensor([[1.0, 2.0], [3.0, -1.0], [-2.0, 4.0], [5.0, 3.0]])
+    global_aux = [rows * (layer + 1) + torch.tensor([layer, -layer]) for layer in range(3)]
+    local_indices = (torch.tensor([0, 3]), torch.tensor([1, 2]))
+
+    def shard(states, indices):
+        return torch.cat([states[indices], states.new_full((1, 2), 101)])
+
+    # Each element stores the two PCP ranks of one auxiliary layer.
+    raw_peers = [[shard(states, indices) for indices in local_indices] for states in global_aux]
+    rank_aux = [peers[rank] for peers in raw_peers]
+    hidden_peers = [shard(rows, indices) for indices in local_indices]
+    weight = torch.tensor([[1.0, 2.0], [-3.0, 1.0], [2.0, -1.0], [1.0, 4.0], [-2.0, 3.0], [4.0, -2.0]])
+
+    def combine(states):
+        return torch.nn.functional.rms_norm(states @ weight, (2,), eps=1e-6)
+
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
+    spec.draft_attn_layer_names = set()
+    spec.context_kv_only = False
+    spec.dtype = torch.float32
+    spec.model = SimpleNamespace(
+        supports_pcp_local_aux_projection=True,
+        model=SimpleNamespace(target_layer_ids=[0, 1, 2]),
+        combine_hidden_states=MagicMock(side_effect=combine),
+    )
+    spec.hidden_states = torch.full((6, 2), float("nan"))
+    spec._aux_staging = torch.empty(6, 6)
+    monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.spec_decode.dspark.speculator.set_current_vllm_config", lambda _: nullcontext()
+    )
+    manager.set_speculator(spec)
+    assert manager._draft_aux_speculator is spec
+
+    def mock_gather(collectives):
+        pending = iter(collectives)
+
+        def gather(value, dim):
+            peers = next(pending)
+            assert dim == 0 and value.is_contiguous()
+            torch.testing.assert_close(value, peers[rank])
+            return torch.cat(peers, dim=dim)
+
+        group = SimpleNamespace(all_gather=MagicMock(side_effect=gather))
+        monkeypatch.setattr("vllm.v1.worker.gpu.pcp_manager.get_pcp_group", lambda: group)
+        return group.all_gather
+
+    # Baseline: restore each raw auxiliary layer, then project.
+    raw_gather = mock_gather(raw_peers)
+    expected = combine(torch.cat([manager.restore_hidden_states(aux) for aux in rank_aux], dim=-1))
+    torch.testing.assert_close(expected[:4], combine(torch.cat(global_aux, dim=-1)))
+    assert raw_gather.call_count == 3
+
+    # Optimization: restore the main hidden states and one projected tensor.
+    projected_peers = [combine(torch.cat([peers[i] for peers in raw_peers], dim=-1)) for i in range(2)]
+    gather = mock_gather([hidden_peers, projected_peers])
+    hidden, aux, restored_batch = manager.restore_for_sampling(hidden_peers[rank], rank_aux)
+    assert gather.call_count == 2
+    assert isinstance(aux, ProjectedDraftAuxStates)
+    torch.testing.assert_close(aux.context_states, expected)
+    torch.testing.assert_close(hidden[:4], rows)
+    assert manager._sampling_global_batch is restored_batch
+    assert restored_batch.num_tokens_after_padding == (4 if compact_global_batch else 6)
+    if compact_global_batch:
+        assert restored_batch.query_start_loc.tolist() == [0, 4]
+    else:
+        torch.testing.assert_close(aux.context_states[4:], torch.zeros(2, 2))
+        torch.testing.assert_close(hidden[4:], torch.zeros(2, 2))
+    assert batch.num_tokens_after_padding == 6
+    assert batch.query_start_loc.tolist() == [0, 4, 6]
+
+    spec._store_hidden_states(4, hidden, aux, num_graph_tokens)
+    torch.testing.assert_close(spec.hidden_states[:4], expected[:4])
+    if num_graph_tokens:
+        torch.testing.assert_close(spec.hidden_states[4:6], torch.zeros(2, 2))
+    spec.model.combine_hidden_states.assert_called_once()
+
+
+@pytest.mark.parametrize("route", ["dummy", "no-restore", "unsupported"])
+def test_dspark_pcp_aux_projection_falls_back_to_raw(monkeypatch, route):
+    config = _make_pcp_config(
+        CUDAGraphMode.NONE,
+        speculative_config=SimpleNamespace(method="dspark", num_speculative_tokens=3),
+    )
+    manager = _make_factory_pcp_manager(config, 0)
+    manager.shard_decode_requests = False
+    batch = _make_policy_batch([2], [False])
+    batch.is_dummy = route == "dummy"
+    manager._global_batch = batch
+    manager._hidden_restore_idx = None if route == "no-restore" else torch.tensor([0, 2])
+    project = MagicMock(side_effect=AssertionError("fallback must not project local aux"))
+    manager.set_speculator(
+        SimpleNamespace(
+            draft_attn_layer_names=set(),
+            vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1)),
+            configure_pcp_aux_projection=lambda: route != "unsupported",
+            project_pcp_aux_states=project,
+        )
+    )
+    hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    raw = [hidden + 10, hidden + 20]
+    gather = MagicMock(side_effect=lambda value, dim: torch.cat([value, value + 100], dim=dim))
+    monkeypatch.setattr("vllm.v1.worker.gpu.pcp_manager.get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+
+    restored, restored_aux, _ = manager.restore_for_sampling(hidden, raw)
+    project.assert_not_called()
+    assert restored_aux is not None and not isinstance(restored_aux, ProjectedDraftAuxStates)
+    assert len(restored_aux) == len(raw)
+
+    if route == "no-restore":
+        torch.testing.assert_close(restored, hidden)
+        assert gather.call_count == 0
+        for actual, expected in zip(restored_aux, raw):
+            torch.testing.assert_close(actual, expected)
+    else:
+        torch.testing.assert_close(restored, torch.stack([hidden[0], hidden[0] + 100]))
+        assert gather.call_count == 1 + len(raw)
+        for actual, expected in zip(restored_aux, raw):
+            torch.testing.assert_close(actual, torch.stack([expected[0], expected[0] + 100]))
 
 
 def test_main2main_v2_overrides_accept_new_upstream_keywords() -> None:

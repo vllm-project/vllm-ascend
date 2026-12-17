@@ -19,7 +19,7 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -38,9 +38,12 @@ from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import get_max_replicated_pcp_prefill
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+from vllm_ascend.worker.v2.spec_decode.dspark.aux_states import ProjectedDraftAuxStates
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+    from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
 
 @dataclass(frozen=True)
@@ -131,6 +134,7 @@ class AscendPCPManager(PCPManager):
     # draft runs with the target's PCP topology (upstream MTP/Eagle3) rather
     # than replicated with PCP=1 (upstream DFlash/DSpark).
     _is_draft_prefill_sharded: bool = False
+    _draft_aux_speculator: "AscendDSparkSpeculator | None" = None
     # The batch restore_for_sampling handed to sampling and the speculator.
     _sampling_global_batch: InputBatch | None = None
     # Draft input buffers and row count overwritten by staged rank-local
@@ -240,6 +244,25 @@ class AscendPCPManager(PCPManager):
         """
         self._draft_layer_names = frozenset(speculator.draft_attn_layer_names)
         self._is_draft_prefill_sharded = speculator.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self._draft_aux_speculator = None
+        configure = getattr(speculator, "configure_pcp_aux_projection", None)
+        # The runner only installs a speculator on the last PP rank. Limit
+        # local projection to the PCP-only, single-PP-stage route.
+        if (
+            callable(configure)
+            and self.pcp_world_size > 1
+            and self.dcp_world_size == 1
+            and self.vllm_config.parallel_config.pipeline_parallel_size == 1
+            and not self._is_draft_prefill_sharded
+            and configure()
+        ):
+            self._draft_aux_speculator = cast("AscendDSparkSpeculator", speculator)
+
+    def restore_draft_aux_states(self, aux_hidden_states: list[torch.Tensor]) -> torch.Tensor:
+        """Project padded rank-local rows and reuse the canonical PCP restore."""
+        speculator = self._draft_aux_speculator
+        assert speculator is not None
+        return self.restore_hidden_states(speculator.project_pcp_aux_states(aux_hidden_states))
 
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
@@ -634,7 +657,7 @@ class AscendPCPManager(PCPManager):
             self.vllm_config.speculative_config is not None
             and self.shard_decode_requests
             and self._global_batch is not None
-            and not self._global_batch.is_dummy
+            and not getattr(self._global_batch, "is_dummy", False)
         )
 
     def _expose_unpadded_global_batch(self, global_batch: InputBatch) -> InputBatch:
@@ -660,10 +683,23 @@ class AscendPCPManager(PCPManager):
         last hidden states; replicated drafts (DSpark) consume them globally.
         """
         assert self._global_batch is not None
+        projected_aux = False
         if self._is_draft_prefill_sharded:
             # Keep local aux states for the sharded draft; only sampling needs
             # the main hidden states restored to the global layout.
             hidden_states, _, global_batch = super().restore_for_sampling(hidden_states, None)
+        elif (
+            self._draft_aux_speculator is not None
+            and self._hidden_restore_idx is not None
+            and aux_hidden_states
+            # Unknown base batches do not expose the Ascend dummy flag.
+            and not getattr(self._global_batch, "is_dummy", True)
+        ):
+            # Sampling still requires the main hidden states. Only the draft's
+            # auxiliary states are projected before the collective.
+            hidden_states, _, global_batch = super().restore_for_sampling(hidden_states, None)
+            aux_hidden_states = [self.restore_draft_aux_states(aux_hidden_states)]
+            projected_aux = True
         else:
             hidden_states, aux_hidden_states, global_batch = super().restore_for_sampling(
                 hidden_states, aux_hidden_states
@@ -674,6 +710,11 @@ class AscendPCPManager(PCPManager):
             hidden_states = hidden_states[:num_tokens]
             if not self._is_draft_prefill_sharded and aux_hidden_states is not None:
                 aux_hidden_states = [states[:num_tokens] for states in aux_hidden_states]
+        if projected_aux:
+            # Wrap only after compact-batch slicing; a list comprehension
+            # would otherwise discard the projected-state marker.
+            assert aux_hidden_states is not None
+            aux_hidden_states = ProjectedDraftAuxStates(aux_hidden_states[0])
         self._sampling_global_batch = global_batch
         return hidden_states, aux_hidden_states, global_batch
 

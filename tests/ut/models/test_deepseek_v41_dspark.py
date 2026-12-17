@@ -14,6 +14,7 @@ pytest.importorskip(
 )
 
 import torch
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
@@ -36,6 +37,29 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41Model,
 )
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+
+
+@pytest.mark.parametrize(
+    ("method_cls", "dtype", "target_quantized", "supported"),
+    [
+        (UnquantizedLinearMethod, torch.float32, False, True),
+        (AscendUnquantizedLinearMethod, torch.bfloat16, True, True),
+        (object, torch.bfloat16, True, False),
+        (AscendUnquantizedLinearMethod, torch.int8, True, False),
+        (None, torch.bfloat16, False, False),
+    ],
+    ids=["plain", "quantized-target", "quantized-projection", "packed-weight", "missing-projection"],
+)
+def test_pcp_aux_projection_checks_loaded_layer(method_cls, dtype, target_quantized, supported):
+    draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.vllm_config = SimpleNamespace(quant_config=object() if target_quantized else None)
+    draft.model = SimpleNamespace()
+    if method_cls is not None:
+        draft.model.main_proj = SimpleNamespace(quant_method=method_cls(), weight=torch.empty(2, 6, dtype=dtype))
+
+    assert draft.supports_pcp_local_aux_projection is supported
 
 
 @pytest.mark.parametrize(
