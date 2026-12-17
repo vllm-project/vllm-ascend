@@ -72,6 +72,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.tilelang.qsfa_nope import initialize_qsfa
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
 from vllm_ascend.quantization.methods import (
@@ -934,6 +935,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     understand this class
     """
 
+    tilelang_qsfa: Callable[..., torch.Tensor | None] | None = None
+
     # SFA consumes top-k indices itself and has no native dense-MHA entrypoint.
     is_sparse: ClassVar[bool] = True
     supports_dense_mha_prefill: bool = False
@@ -1088,6 +1091,16 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(
                 self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config
+            )
+            self.tilelang_qsfa = initialize_qsfa(
+                self.vllm_config,
+                scale=self.scale,
+                cache_dtype=self.c8_cache_dtype,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                is_kimi_k31=self.is_kimi_k31,
             )
 
         if self.enable_sparse_sfa_turboquant:
@@ -1880,7 +1893,21 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.qk_rope_head_dim == 0:
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
-            kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
+            cache = cache.view(-1, attn_metadata.block_size, *cache.shape[2:])
+            kv_cache = (cache, *kv_cache[1:])
+            if self.tilelang_qsfa is not None:
+                output = self.tilelang_qsfa(
+                    ql_nope,
+                    cache,
+                    topk_indices,
+                    attn_metadata.block_table if block_table is None else block_table,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    self.scale,
+                    attn_metadata,
+                )
+                if output is not None:
+                    return output
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,

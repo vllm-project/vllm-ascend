@@ -56,6 +56,9 @@ and resolves per-device kernels without storing them in the context.
 | [candidate_block_max.py](candidate_block_max.py) | DeepSeek V4.1 C1 indexer | [Candidate block scores](docs/candidate_block_max.md) |
 | [candidate_compact_lengths.py](candidate_compact_lengths.py) | DeepSeek V4.1 C1 indexer | [Visible token counts](docs/candidate_compact_lengths.md) |
 | [restore_candidate_indices.py](restore_candidate_indices.py) | DeepSeek V4.1 C1 indexer | [Logical token indices](docs/restore_candidate_indices.md) |
+| [qsfa_nope.py](qsfa_nope.py) | [AscendSFAImpl](../../attention/sfa_v1.py) for GLM-5.3-Flash prefill and decode | [Packed FP8 QSFA](docs/qsfa_nope.md) |
+| [qsfa_nope_kernel.py](qsfa_nope_kernel.py) | [PackedQsfa](qsfa_nope.py) | [Packed FP8 QSFA](docs/qsfa_nope.md) |
+| [qsfa_nope_common.py](qsfa_nope_common.py) | [QSFA kernel](qsfa_nope_kernel.py) | [Packed FP8 QSFA](docs/qsfa_nope.md) |
 | [gdn_recoverssm/_jit.py](gdn_recoverssm/_jit.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm` (shared `AscendTileLangJitKernel` adapter) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/verify.py](gdn_recoverssm/verify.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM verify) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/commit.py](gdn_recoverssm/commit.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM commit) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
