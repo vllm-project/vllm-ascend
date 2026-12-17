@@ -30,7 +30,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dp_group
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
-from vllm.logger import logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
@@ -55,6 +54,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 _SLOT_MAPPING_ROW_CACHE_SIZE = 32
@@ -96,7 +96,6 @@ if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
     from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
     from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-    from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
     from vllm_ascend.worker.v2.kvpp import KVPPRuntime
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
 
@@ -114,7 +113,7 @@ class AscendModelState(DefaultModelState):
     # non-zero calibration state pages and excludes oversized calibration batches.
     c2_calibration: "C2Calibration | None" = None
     device_metadata: "TargetDeviceMetadata | None" = None
-    center_expert_pool: "CenterExpertPool | None" = None
+    center_expert_pool: CenterExpertPool | None = None
     _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
@@ -196,40 +195,7 @@ class AscendModelState(DefaultModelState):
                 )
                 self._offload_request_states = CopySfaRequestStates()
         self._initialize_decoder_replay()
-        offload = ascend_config.expert_offload_config
-        if (
-            not offload.weight_offload_enabled
-            and offload.protected_positions is not None
-            and offload.suffix_experts is not None
-        ):
-            from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
-
-            parallel = vllm_config.parallel_config
-            spec = vllm_config.speculative_config
-            if not parallel.enable_expert_parallel and parallel.data_parallel_size > 1:
-                logger.info_once("Expert pooling is inactive because AllGather combines tokens across DP replicas")
-            elif (
-                self.num_new_sampled_tokens_per_step != 1
-                or getattr(spec, "prefill_context_kv_only", False)
-                or parallel.prefill_context_parallel_size > 1
-                or parallel.decode_context_parallel_size > 1
-                or parallel.enable_dbo
-                or ascend_config.enable_force_eplb
-            ):
-                logger.info("Expert pooling is inactive for this verification or expert-placement configuration")
-            else:
-                pool = CenterExpertPool(
-                    device,
-                    self.max_num_tokens,
-                    vllm_config.num_speculative_tokens + self.num_new_sampled_tokens_per_step,
-                    token_shards=parallel.tensor_parallel_size if parallel.enable_expert_parallel else 1,
-                    protected_positions=offload.protected_positions,
-                    suffix_experts=offload.suffix_experts,
-                )
-                count = pool.bind(model)
-                if count:
-                    self.center_expert_pool = pool
-                logger.info("Expert pooling attached to %d compatible target routers", count)
+        self.center_expert_pool = CenterExpertPool.maybe_create(self, ascend_config)
 
     def _initialize_decoder_replay(self) -> None:
         self.decoder_replay: AscendDecoderReplayLayers | None = getattr(self.model, "decoder_replay_layers", None)
@@ -557,12 +523,8 @@ class AscendModelState(DefaultModelState):
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
-        pool = self.center_expert_pool
-        if pool is not None:
-            if self.kvpp_is_dummy_run or input_batch.is_dummy:
-                pool.clear()
-            else:
-                pool.prepare(input_batch)
+        if self.center_expert_pool is not None:
+            self.center_expert_pool.prepare(input_batch, is_dummy=self.kvpp_is_dummy_run or input_batch.is_dummy)
         return model_inputs
 
     def prepare_engram_inputs(self, input_batch, req_states) -> dict[str, Any]:

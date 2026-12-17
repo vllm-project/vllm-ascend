@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 def validate_expert_offload_layer(expert_offload_config: ExpertOffloadConfig, num_experts: int, top_k: int) -> None:
-    if not expert_offload_config.weight_offload_enabled:
+    if not expert_offload_config.enabled:
         return
     num_device_experts = expert_offload_config.num_device_experts
     if num_device_experts is None or not top_k <= num_device_experts < num_experts:
@@ -31,16 +31,10 @@ def validate_expert_offload_config(
         raise ValueError(
             "expert_offload_config.protected_positions and expert_offload_config.suffix_experts must be set together"
         )
-    if not expert_offload_config.weight_offload_enabled:
-        if protected_positions is None or suffix_experts is None:
-            return
-        if protected_positions < 1 or suffix_experts < 0:
-            raise ValueError("Resident expert pooling requires protected_positions >= 1 and suffix_experts >= 0")
-        if vllm_config.model_config is None or not vllm_config.model_config.is_moe:
-            raise ValueError("Resident expert pooling requires a MoE target model")
-        spec = vllm_config.speculative_config
-        if spec is None or (spec.num_speculative_tokens or 0) <= 0:
-            raise ValueError("Resident expert pooling requires speculative decoding")
+    pool_enabled = protected_positions is not None
+    if pool_enabled and not expert_offload_config.enabled:
+        raise ValueError("DSpark expert-pool routing requires enabled expert offload")
+    if not expert_offload_config.enabled:
         return
     if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
         raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
@@ -129,7 +123,7 @@ def validate_expert_offload_config(
     if ascend_config.rl_config.enabled:
         raise ValueError("expert offload cannot rebuild prepared host bytes and graphs during RL weight reloading")
 
-    if protected_positions is None:
+    if not pool_enabled:
         return
 
     from vllm_ascend.ops.triton.deepseek_expert_pool import TOP_K
@@ -142,7 +136,7 @@ def validate_expert_offload_config(
     if draft_tokens is None or draft_tokens <= 0:
         raise ValueError("DSpark expert-pool routing requires DSpark with a positive number of speculative tokens")
     verify_width = draft_tokens + 1
-    if not 1 <= protected_positions <= verify_width:
+    if protected_positions is None or not 1 <= protected_positions <= verify_width:
         raise ValueError(f"expert_offload_config.protected_positions must be in [1, {verify_width}]")
     if suffix_experts is None or not 0 <= suffix_experts <= TOP_K:
         raise ValueError(f"expert_offload_config.suffix_experts must be in [0, {TOP_K}]")

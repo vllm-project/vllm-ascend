@@ -9,7 +9,9 @@ import numpy as np
 import torch
 
 if TYPE_CHECKING:
+    from vllm_ascend.ascend_config import AscendConfig
     from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 UNRESTRICTED = 0
 CONTRIBUTOR = 1
@@ -66,6 +68,42 @@ class CenterExpertPool:
         self.roles = torch.zeros(self.local_capacity * token_shards + 1, dtype=torch.int32, device=device)
         self.verification_positions = torch.arange(verify_width, dtype=torch.int32, device=device)
         self.local_padding_roles = self.roles.new_zeros((self.local_capacity,))
+
+    @classmethod
+    def maybe_create(cls, state: "AscendModelState", config: "AscendConfig") -> "CenterExpertPool | None":
+        from vllm.logger import logger
+
+        options = config.expert_pool_config
+        if options is None:
+            return None
+
+        vc = state.vllm_config
+        parallel = vc.parallel_config
+        if not parallel.enable_expert_parallel and parallel.data_parallel_size > 1:
+            logger.info_once("Expert pooling is inactive because AllGather combines tokens across DP replicas")
+            return None
+        if (
+            state.num_new_sampled_tokens_per_step != 1
+            or getattr(vc.speculative_config, "prefill_context_kv_only", False)
+            or parallel.prefill_context_parallel_size > 1
+            or parallel.decode_context_parallel_size > 1
+            or parallel.enable_dbo
+            or config.enable_force_eplb
+        ):
+            logger.info("Expert pooling is inactive for this verification or expert-placement configuration")
+            return None
+
+        pool = cls(
+            state.device,
+            state.max_num_tokens,
+            vc.num_speculative_tokens + state.num_new_sampled_tokens_per_step,
+            token_shards=parallel.tensor_parallel_size if parallel.enable_expert_parallel else 1,
+            protected_positions=options.protected_positions,
+            suffix_experts=options.suffix_experts,
+        )
+        count = pool.bind(state.model)
+        logger.info("Expert pooling attached to %d compatible target routers", count)
+        return pool if count else None
 
     def bind(self, model) -> int:
         from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
@@ -177,7 +215,10 @@ class CenterExpertPool:
         self.roles.scatter_add_(0, indices, values)
         self.active = True
 
-    def prepare(self, batch) -> None:
+    def prepare(self, batch, *, is_dummy: bool = False) -> None:
+        if is_dummy:
+            self.clear()
+            return
         capacity = self.roles.numel() - 1
         counts = batch.num_draft_tokens_per_req
         if (
