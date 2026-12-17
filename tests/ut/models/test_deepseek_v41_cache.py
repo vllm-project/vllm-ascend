@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+
+from vllm_ascend.utils import vllm_version_is
 
 pytest.importorskip(
     "vllm.transformers_utils.configs.deepseek_v41",
@@ -21,6 +24,7 @@ from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
 # vLLM #61183 moved the KV-cache planning helpers to `kv_cache_planning` on main.
 from vllm.v1.core import kv_cache_planning, kv_cache_utils
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification
 
 from tests.deepseek_v41_utils import (
@@ -65,13 +69,10 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
 )
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
 
 
 def _planner_groups(groups):
-    if vllm_version_is("0.34.0"):
-        return groups
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     return [
@@ -83,8 +84,6 @@ def _planner_groups(groups):
 
 
 def _pool_bytes_per_block(runtime, groups):
-    if vllm_version_is("0.34.0"):
-        return AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups)
     return kv_cache_planning._pool_bytes_per_block_from_builder(
         AscendKVCacheConfigBuilder(), runtime, _planner_groups(groups)
     )
@@ -114,6 +113,7 @@ def mock_npu_rms_norm(monkeypatch):
     vllm_config.compilation_config.custom_ops = ["all"]
     vllm_config.quant_config = None
     vllm_config.parallel_config.prefill_context_parallel_size = 1
+    vllm_config.parallel_config.decode_context_parallel_size = 1
     with set_current_vllm_config(vllm_config):
         yield
 
@@ -147,8 +147,11 @@ def config():
 @pytest.fixture
 def runtime(config):
     return SimpleNamespace(
+        additional_config={},
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="deepseek_v41"), hf_text_config=config, enforce_eager=True
+            hf_config=SimpleNamespace(model_type="deepseek_v41"),
+            hf_text_config=config,
+            enforce_eager=True,
         ),
         cache_config=SimpleNamespace(
             block_size=64,
@@ -227,8 +230,6 @@ def test_swa_only_reduced_backbone_uses_independent_slots(config, runtime, packe
 
     if packed_groups:
         groups = make_cache_groups(group_cache_specs(specs))
-    elif vllm_version_is("0.34.0"):
-        groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, specs)
     else:
         groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, make_layer_cache_configs(specs))
     assert is_deepseek_v41_cache(groups)
@@ -370,7 +371,7 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         Mock(side_effect=AssertionError("legacy backend shapes")),
     )
     caches = attn_utils.allocate_kv_cache_main(
-        planned, torch.device("cpu"), None, [g.kv_cache_spec.block_size for g in groups]
+        planned, torch.device("cpu"), KVCacheLayout.LBNHC, [g.kv_cache_spec.block_size for g in groups]
     )
     assert len(allocations) == 1
     backing = allocations[0]
@@ -379,14 +380,15 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         assert backing.data_ptr() % (2 * 1024 * 1024) == 0
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
     for name, cache in caches.items():
-        expected_type = tuple if getattr(layer_specs[name], "scale_dim", 0) else torch.Tensor
-        assert isinstance(cache, expected_type)
+        assert isinstance(cache, tuple)
+        assert len(cache) == (2 if getattr(layer_specs[name], "scale_dim", 0) else 1)
         layers[name].bind_kv_cache(cache)
-        assert layers[name].kv_cache is cache
-        first = cache[0] if isinstance(cache, tuple) else cache
+        expected_type = tuple if getattr(layer_specs[name], "scale_dim", 0) else torch.Tensor
+        assert isinstance(layers[name].kv_cache, expected_type)
+        first = cache[0]
         assert first.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
         assert first.data_ptr() - backing.data_ptr() == placements[name].offset
-    views = caches
+    views = {name: layer.kv_cache for name, layer in layers.items()}
     assert views[folded].stride(0) * views[folded].element_size() == placements[folded].block_stride
     views[folded][1].fill_(7)
     assert torch.count_nonzero(views[long_kv]) == 0
@@ -518,7 +520,10 @@ def test_upstream_entrypoint_and_admission_use_slot_reservation(runtime):
     assert _pool_bytes_per_block(runtime, groups) == page
     assert _max_memory_usage_bytes_from_groups(runtime, groups) == demand * page
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, config) == 100 / demand
-    scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    if vllm_version_is("0.35.0"):
+        scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    else:
+        scheduler_config = replace(config, kv_cache_tensors=[])
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, scheduler_config) == 100 / demand
 
 
@@ -1466,14 +1471,9 @@ def test_state_page_reuse_does_not_require_request_reset(config):
 def test_state_registers_circular_manager(runtime):
     from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
-    from vllm_ascend.core.kv_cache_compat import KVCacheSpecRegistry
-
     spec = CircularBufferSpec(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32)
-    if vllm_version_is("0.34.0"):
-        assert KVCacheSpecRegistry.get_manager_class(spec) is CircularBufferManager
-    else:
-        layer = DeepseekV41CacheLayer(runtime, "compressor.state_cache", spec)
-        assert layer.get_kv_cache_config(runtime).manager_cls is CircularBufferManager
+    layer = DeepseekV41CacheLayer(runtime, "compressor.state_cache", spec)
+    assert layer.get_kv_cache_config(runtime).manager_cls is CircularBufferManager
 
 
 @torch.inference_mode()

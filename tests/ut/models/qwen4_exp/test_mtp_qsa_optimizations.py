@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Unit tests for Qwen4Exp MTP QSA fusion, async metadata overlap, Step 0 early slice, and entry fusion."""
+"""Unit tests for Qwen4Exp MTP QSA fusion, async metadata overlap, and Step 0 early slice."""
 
 import sys
 from contextlib import contextmanager
@@ -14,19 +14,6 @@ from vllm_ascend.models.qwen4_exp import lightning_indexer, mtp, qsa
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat, QSAKVCacheFormat
 from vllm_ascend.ops.triton.qwen4_exp import hc
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
-
-
-class _KernelRecorder:
-    def __init__(self) -> None:
-        self.launches: list[tuple[tuple[int, ...], tuple[object, ...], dict[str, object]]] = []
-        self._grid: tuple[int, ...] = ()
-
-    def __getitem__(self, grid: tuple[int, ...]) -> "_KernelRecorder":
-        self._grid = grid
-        return self
-
-    def __call__(self, *args: object, **kwargs: object) -> None:
-        self.launches.append((self._grid, args, kwargs))
 
 
 def test_mtp_process_weights_prematerializes_rotary_caches(monkeypatch) -> None:
@@ -245,6 +232,46 @@ def test_speculator_decode_unwraps_model_and_drains_unconsumed_async_events(monk
     assert waited == ["li_evt", "gbsa_evt"]
 
 
+def _step0_adapter(**overrides):
+    model = mtp.AscendQwen4ExpMTP.__new__(mtp.AscendQwen4ExpMTP)
+    torch.nn.Module.__init__(model)
+    model.do_not_compile = False
+    layer = SimpleNamespace(layer_type="indexed_attention", use_sequence_parallel=False, ple=None)
+    model.model = SimpleNamespace(
+        num_mtp_layers=1, use_hc_sequence_parallel=False, do_not_compile=False, layers=[layer]
+    )
+    for name, value in overrides.items():
+        setattr(layer if hasattr(layer, name) else model.model, name, value)
+    return model
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"num_mtp_layers": 2},
+        {"use_hc_sequence_parallel": True},
+        {"use_sequence_parallel": True},
+        {"layer_type": "linear_attention"},
+        {"ple": object()},
+    ],
+)
+def test_mtp_step0_rejects_incompatible_layer(overrides):
+    assert _step0_adapter(**overrides).step0_early_slice(torch.arange(4)) is None
+
+
+def test_mtp_step0_restores_nested_state_after_error():
+    model = _step0_adapter()
+    model.do_not_compile = True
+    previous = torch.arange(2)
+    model.model._step0_early_slice_indices = previous
+    with pytest.raises(RuntimeError, match="boom"), model.step0_early_slice(torch.arange(4)):
+        assert model.model.do_not_compile
+        raise RuntimeError("boom")
+    assert model.do_not_compile is True
+    assert model.model.do_not_compile is False
+    assert model.model._step0_early_slice_indices is previous
+
+
 @pytest.mark.parametrize(
     ("override", "expected_enabled"),
     [
@@ -255,25 +282,21 @@ def test_speculator_decode_unwraps_model_and_drains_unconsumed_async_events(monk
         ({"use_dcp": True}, False),
         ({"dp_size": 2}, False),
         ({"enable_eplb": True}, False),
-        ({"num_mtp_layers": 2}, False),
-        ({"use_hc_sequence_parallel": True}, False),
+        ({"no_hook": True}, False),
+        ({"dummy_run": True}, False),
+        ({"dummy_run": True, "for_capture": True}, True),
+        ({"dummy_run": True, "for_capture": True, "enable_eplb": True}, False),
         ({"tp_size": 4, "num_reqs": 6}, False),
         ({"is_last_rank": False}, False),
     ],
 )
 def test_speculator_early_slice_guards_and_model_unwrap(monkeypatch, override, expected_enabled) -> None:
-    raw_model = SimpleNamespace(
-        supports_step0_early_slice=True,
-        model=SimpleNamespace(
-            num_mtp_layers=override.get("num_mtp_layers", 1),
-            use_hc_sequence_parallel=override.get("use_hc_sequence_parallel", False),
-        ),
-    )
+    raw_model = SimpleNamespace() if override.get("no_hook") else SimpleNamespace(step0_early_slice=Mock())
     spec = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     spec.pcp_manager = override.get("pcp_manager", None)
     spec.use_dcp = override.get("use_dcp", False)
     spec.dp_size = override.get("dp_size", 1)
-    spec._eplb_dummy_run = False
+    spec._eplb_dummy_run = override.get("dummy_run", False)
     spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(enable_eplb=override.get("enable_eplb", False)))
     spec.model = SimpleNamespace(get_original_model=lambda: raw_model)
 
@@ -286,20 +309,20 @@ def test_speculator_early_slice_guards_and_model_unwrap(monkeypatch, override, e
         lambda: SimpleNamespace(is_last_rank=override.get("is_last_rank", True)),
     )
 
-    result = spec._get_early_slice_qwen4_mtp_model(
+    spec.last_token_indices = torch.arange(16)
+    result = spec._step0_early_slice_context(
         num_reqs=override.get("num_reqs", 4),
         num_tokens=override.get("num_tokens", 16),
         skip_sample=override.get("skip_sample", False),
+        for_capture=override.get("for_capture", False),
     )
-    assert (result is raw_model) is expected_enabled
+    assert (result is not None) is expected_enabled
+    if expected_enabled:
+        torch.testing.assert_close(raw_model.step0_early_slice.call_args.args[0], spec.last_token_indices[:4])
 
 
 def test_speculator_prefill_early_slice_restores_compile_flags_and_skips_tail_index(monkeypatch) -> None:
-    raw_model = SimpleNamespace(
-        supports_step0_early_slice=True,
-        do_not_compile=False,
-        model=SimpleNamespace(num_mtp_layers=1, use_hc_sequence_parallel=False, do_not_compile=False),
-    )
+    raw_model = _step0_adapter()
     spec = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     spec.draft_attn_layer_names = None
     spec._eplb_dummy_run = False
@@ -355,41 +378,6 @@ def test_speculator_prefill_early_slice_restores_compile_flags_and_skips_tail_in
     torch.testing.assert_close(spec.sample_src_positions, torch.tensor([4, 8, 12, 16], dtype=torch.int32))
 
 
-@pytest.mark.parametrize("weight_shared", [True, False])
-def test_tp_gather_transpose_grouped_gemma_rmsnorm_cpu_and_dispatch(monkeypatch, weight_shared) -> None:
-    torch.manual_seed(42)
-    tp_size, rows, hc_count, local_dim = 2, 5, 4, 16
-    group_dim = local_dim * tp_size
-    hidden_dim = hc_count * group_dim
-    gathered_tp = torch.randn((tp_size * rows, hc_count, local_dim), dtype=torch.bfloat16)
-    weight = torch.randn(group_dim if weight_shared else hidden_dim, dtype=torch.float32)
-
-    got_hidden, got_norm = hc.tp_gather_transpose_grouped_gemma_rmsnorm(gathered_tp, weight, 1e-6, hc_count, tp_size)
-    ref_hidden = gathered_tp.view(tp_size, rows, hc_count, local_dim).permute(1, 2, 0, 3).reshape(rows, hidden_dim)
-    ref_norm = hc._fallback_grouped_gemma_rmsnorm(ref_hidden, weight, 1e-6, hc_count)
-    torch.testing.assert_close(got_hidden, ref_hidden, rtol=0, atol=0)
-    torch.testing.assert_close(got_norm, ref_norm, rtol=0, atol=0)
-
-    fake_hidden, fake_norm = hc._tp_gather_transpose_grouped_gemma_rmsnorm_fake(
-        gathered_tp, weight, 1e-6, hc_count, tp_size
-    )
-    assert fake_hidden.shape == (rows, hidden_dim)
-    assert fake_norm.shape == (rows, hidden_dim)
-    assert fake_hidden.dtype == gathered_tp.dtype
-
-    kernel = _KernelRecorder()
-    monkeypatch.setattr(hc, "_tp_gather_transpose_grouped_gemma_rmsnorm_kernel", kernel)
-    hc._tp_gather_transpose_grouped_gemma_rmsnorm(gathered_tp, weight, 1e-6, hc_count, tp_size)
-    assert len(kernel.launches) == 1
-    grid, _, kwargs = kernel.launches[0]
-    assert grid == (rows * hc_count,)
-    assert kwargs["LOCAL_DIM"] == local_dim
-    assert kwargs["GROUP_DIM"] == group_dim
-    assert kwargs["TP_SIZE"] == tp_size
-    assert kwargs["NUM_GROUPS"] == hc_count
-    assert kwargs["WEIGHT_SHARED"] is weight_shared
-
-
 @pytest.mark.parametrize("with_injection", [True, False])
 def test_gather_mtp_step0_rows_cpu_fallback(with_injection) -> None:
     hidden = torch.arange(80, dtype=torch.bfloat16).reshape(10, 8)
@@ -405,38 +393,6 @@ def test_gather_mtp_step0_rows_cpu_fallback(with_injection) -> None:
         torch.testing.assert_close(got_i, injection[indices], rtol=0, atol=0)
     else:
         assert got_i is None
-
-
-def test_mtp_entry_transpose_norm_eligibility() -> None:
-    predictor = mtp.AscendQwen4ExpMultiTokenPredictor.__new__(mtp.AscendQwen4ExpMultiTokenPredictor)
-    torch.nn.Module.__init__(predictor)
-    predictor._fuse_mtp_entry = True
-    predictor.hc_count = 4
-    predictor.hidden_size = 2048
-    predictor.use_hc_sequence_parallel = False
-    predictor.fc_embedding = SimpleNamespace(
-        tp_size=2, gather_output=True, bias=None, custom_op=None, quant_method=object()
-    )
-    predictor.fc_hidden = SimpleNamespace(
-        tp_size=2, gather_output=True, bias=None, custom_op=None, quant_method=object()
-    )
-    assert predictor._can_fuse_entry_all_gather() is True
-
-    attn_hc_basic = SimpleNamespace(_textgr_enabled=True, _textgr_gamma=torch.ones(2048))
-    hidden = torch.empty((4, 8192), dtype=torch.bfloat16)
-    assert predictor._can_fuse_entry_transpose_norm(attn_hc_basic, hidden) is False
-
-    attn_hc_decomposed = SimpleNamespace(
-        mix_textgr_decomposed=lambda *a, **kw: None,
-        _textgr_enabled=True,
-        _textgr_nz_down=object(),
-        _textgr_nz_up=object(),
-        _textgr_gamma=torch.ones(2048),
-    )
-    assert predictor._can_fuse_entry_transpose_norm(attn_hc_decomposed, hidden) is True
-    assert predictor._can_fuse_entry_transpose_norm(attn_hc_decomposed, hidden.float()) is False
-    predictor.use_hc_sequence_parallel = True
-    assert predictor._can_fuse_entry_transpose_norm(attn_hc_decomposed, hidden) is False
 
 
 def test_launch_async_qsa_metadata_avoids_tensor_step_index_sync() -> None:
@@ -471,39 +427,38 @@ def test_shared_expert_gate_add_shard_cpu_parity(with_gate: bool) -> None:
     got = shared_expert_gate_add_shard(routed, shared, gate)
     if with_gate:
         assert gate is not None
-        expected = (routed.float() + torch.sigmoid(gate.float()) * shared.float()).to(torch.bfloat16)
+        expected = routed + torch.sigmoid(gate) * shared
     else:
         expected = routed + shared
     torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
 
-def test_shared_expert_apply_output_gate_deferred() -> None:
+@pytest.mark.parametrize("text_type", ["qwen4_exp_text", "qwen4_exp", "qwen4_exp_mtp", "qwen4_moe_text"])
+def test_shared_expert_local_dp_combine_scope(text_type) -> None:
     from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 
-    se = AscendSharedExperts.__new__(AscendSharedExperts)
-    gate_val = torch.tensor([[0.5], [-0.5]], dtype=torch.bfloat16)
-    se.layer = SimpleNamespace(expert_gate=lambda _x: (gate_val, None))
-    x = torch.randn((2, 8), dtype=torch.bfloat16)
-    shared = torch.randn((2, 8), dtype=torch.bfloat16)
+    text = SimpleNamespace(model_type=text_type)
+    model = SimpleNamespace(hf_text_config=text, quantization=None, dtype=torch.bfloat16)
+    config = SimpleNamespace(model_config=model, lora_config=None)
+    assert AscendSharedExperts.supports_local_dp_combine(config)
+    for obj, key, value in (
+        (text, "model_type", "qwen3_next"),
+        (model, "quantization", "ascend"),
+        (model, "dtype", torch.float16),
+        (config, "lora_config", object()),
+    ):
+        old = getattr(obj, key)
+        setattr(obj, key, value)
+        assert not AscendSharedExperts.supports_local_dp_combine(config)
+        setattr(obj, key, old)
 
-    se._defer_output_gate = True
-    se._deferred_gate_logits = None
-    out = se._apply_output_gate(x, shared)
-    assert out is shared
-    assert se._deferred_gate_logits is gate_val
 
-    se._defer_output_gate = False
-    gated = se._apply_output_gate(x, shared)
-    torch.testing.assert_close(gated, torch.sigmoid(gate_val) * shared)
-
-
-def test_target_model_can_fuse_vocab_embedding(monkeypatch) -> None:
+def test_target_model_can_fuse_vocab_embedding() -> None:
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
     from vllm_ascend.models.qwen4_exp import model as qwen4_model
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
-    monkeypatch.setattr(qwen4_model, "use_fused_mtp_entry", lambda: True)
     m = qwen4_model.AscendQwen4ExpModel.__new__(qwen4_model.AscendQwen4ExpModel)
     torch.nn.Module.__init__(m)
     m.embed_tokens = SimpleNamespace(
@@ -520,6 +475,9 @@ def test_target_model_can_fuse_vocab_embedding(monkeypatch) -> None:
         output_reduce_group=SimpleNamespace(world_size=4, unique_name="tp:0"),
         weight=torch.empty((62080, 16), dtype=torch.bfloat16),
     )
+    m._fuse_vocab_embedding = False
+    assert not m._can_fuse_vocab_embedding()
+    m._fuse_vocab_embedding = True
     assert m._can_fuse_vocab_embedding() is True
     m.embed_tokens.tp_size = 1
     assert m._can_fuse_vocab_embedding() is False

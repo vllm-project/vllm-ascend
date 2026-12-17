@@ -13,6 +13,7 @@ from tests.ut.base import TestBase
 from vllm_ascend import ascend_config
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops import linear, linear_op
+from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 from vllm_ascend.ops.head_parallel import HeadParallelMergedColumnLinear
 from vllm_ascend.ops.linear import (
     AscendDCPGroupColumnParallelLinear,
@@ -25,7 +26,6 @@ from vllm_ascend.ops.linear import (
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
-from vllm_ascend.utils import vllm_version_is
 
 
 class BaseLinearTest(unittest.TestCase):
@@ -367,12 +367,6 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
             kwargs: dict[str, Any] = dict(
                 input_size=8, output_sizes=[4, 6], bias=True, disable_tp=True, padding_size=padding_size
             )
-            if vllm_version_is("0.34.0") and padding_size:
-                # v0.34.0 lacks the upstream pad-fill helpers, so the layer
-                # refuses padded allocations instead of mismatching weights.
-                with self.assertRaisesRegex(ValueError, "requires the verified"):
-                    AscendMergedColumnParallelLinear(**kwargs)
-                continue
             layer = AscendMergedColumnParallelLinear(**kwargs)
             self.assertEqual(tuple(layer.weight.shape), (10 + padding_size, 8))
             for value in (1.0, 2.0):
@@ -760,6 +754,7 @@ class TestPrequantizedInput(unittest.TestCase):
         with patch.object(linear_op, collective) as collect:
             result = cls.forward(layer, activation)
         layer.quant_method.apply.assert_called_once_with(layer, activation, bias=None if skip or rank else layer.bias)
+        self.assertIs(layer.quant_method.apply.call_args.args[1], activation)
         output = layer.quant_method.apply.return_value
         if communicate and size > 1:
             collect.assert_called_once_with(output)
@@ -772,7 +767,12 @@ class TestPrequantizedInput(unittest.TestCase):
         self.assertIs(result, output)
 
     def test_column_contract(self):
-        self._check_forward(linear.AscendMergedColumnParallelLinear, self.activation, skip=True)
+        merged = linear.AscendMergedColumnParallelLinear
+        for shape in ((2, 4), (2, 3, 4)):
+            with self.subTest(shape=shape):
+                activation = (torch.ones(shape, dtype=torch.int8), torch.ones(shape[:-1]))
+                self._check_forward(merged, activation, skip=True)
+                self._check_forward(merged, linear.PreparedLinearInput(*activation, torch.bfloat16))
         self._check_forward(linear.AscendColumnParallelLinear, self.activation, size=1)
         self._check_forward(linear.AscendColumnParallelLinear, self.activation, communicate=False, return_bias=False)
 
@@ -788,6 +788,33 @@ class TestPrequantizedInput(unittest.TestCase):
         layer = SimpleNamespace(custom_op=None, input_is_parallel=False, tp_size=2)
         with self.assertRaisesRegex(ValueError, "sharded"):
             linear.AscendRowParallelLinear.forward(layer, self.activation)
+
+    def test_shared_stages_use_registered_linear_forward(self):
+        expert = AscendSharedExperts.__new__(AscendSharedExperts)
+        gate_up = linear.AscendMergedColumnParallelLinear.__new__(linear.AscendMergedColumnParallelLinear)
+        down = linear.AscendRowParallelLinear.__new__(linear.AscendRowParallelLinear)
+        for layer in (gate_up, down):
+            torch.nn.Module.__init__(layer)
+            layer.custom_op = None
+            layer.bias = None
+            layer.skip_bias_add = False
+            layer.return_bias = True
+            layer.tp_size = 1
+            layer.tp_rank = 0
+            layer.quant_method = mock.Mock()
+        gate_up.gather_output = False
+        down.input_is_parallel = True
+        down.reduce_results = False
+        gate_up.quant_method.apply.return_value = torch.full((2, 4), 2.0)
+        down.quant_method.apply.return_value = torch.full((2, 4), 3.0)
+        expert.layer = SimpleNamespace(gate_up_proj=gate_up, down_proj=down)
+        expert._apply_output_gate = lambda hidden, output: output
+        for packet in (self.activation, linear.PreparedLinearInput(*self.activation, torch.bfloat16)):
+            with self.subTest(packet=type(packet).__name__):
+                torch.testing.assert_close(expert.part1(packet), torch.full((2, 4), 2.0))
+                torch.testing.assert_close(expert.part2(torch.ones(2, 4), packet), torch.full((2, 4), 3.0))
+                for layer in (gate_up, down):
+                    self.assertIs(layer.quant_method.apply.call_args.args[1], packet)
 
     def test_tensor_uses_upstream_flatten(self):
         from vllm.model_executor.layers import linear as upstream_linear

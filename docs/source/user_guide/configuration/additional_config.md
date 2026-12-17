@@ -41,7 +41,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
-| `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
+| `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, Decoder Append-Prefill, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by RLHF or UT/E2E test case. |
 | `runtime_config_path`               | str  | `None`  | Path to Runtime Guard JSON config. Default: `<cwd>/runtime/config/runtime_config.json`. See [Runtime Guard](../feature_guide/runtime_guard.md). |
 | `runtime_config_hot_reload`         | bool | `False` | Enable hot-reload of `runtime_config.json` (startup-only; not a JSON field). |
@@ -85,7 +85,7 @@ The details of each configuration option are as follows:
 
 <span id="qwen4_exp"></span>**Qwen4Exp optimizations**
 
-Each option defaults to `true` and applies only on eligible Qwen4Exp paths.
+Options default to `true` unless indicated otherwise and apply only on eligible Qwen4Exp paths.
 For example, pass `--additional-config '{"qwen4_exp":{"fused_step_metadata":false}}'` to use the reference step metadata implementation.
 
 | Option | Type | Behavior when enabled |
@@ -94,7 +94,8 @@ For example, pass `--additional-config '{"qwen4_exp":{"fused_step_metadata":fals
 | `mtp_local_argmax` | bool | Automatically select shard-local greedy draft sampling for standard tensor-parallel vocabulary shards. |
 | `lm_head_nz` | bool | Convert eligible untied, unquantized LM-head weights to FRACTAL_NZ. |
 | `fused_step_metadata` | bool | Use Ascend kernels for QSA, GBSA and PLE metadata. |
-| `fused_mtp_entry` | bool | Combine the MTP entry projections before their tensor-parallel all-gather. |
+| `fused_mtp_entry` | bool | Combine the MTP entry projections before their tensor-parallel all-gather and fuse eligible vocabulary lookups for the target and draft models. |
+| `fused_hc_combine_mix` | bool | Defaults to `false`. On A3, fuse the pending HC residual into the BF16 TextGatedResidual input stage for eligible prefill shapes. Requires the optional [AscendC build](../../../../csrc/kernels/hc_combine_mix/README.md). Other shapes use the original path. |
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
@@ -181,8 +182,11 @@ No separate owner process is required. The hardware selects A2 AI CPU RDMA,
 A5 AI CPU URMA, or A3 mapped lookup with fused dequantization. The existing
 [independent-owner configuration](../feature_guide/shared_engram.md) remains
 available through `standalone_pool`; do not mix standalone-pool fields with
-worker-pool fields. With neither pool selected, CPU offload continues to use
-HostRegister UVA.
+worker-pool fields. With neither pool selected, DeepSeek V4.1 native MXFP8
+tables on A5 (TP=1, PCP=1, DP>1 without sleep mode) automatically use DeepEP
+shared host storage with NPU-sharded scales when the installed `deep_ep` wheel
+implements `EngramBuffer(use_cpu_rdma_storage=True)`; all other local
+CPU-offload configurations continue to use HostRegister UVA.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
@@ -344,6 +348,7 @@ also remove both forms of the option, since the default is `false`.
 | ---- | ---- | ------- | ----------- |
 | `enable_balance_scheduling` | bool | `False` | **Deprecated as of v0.33.0**; planned for removal in a future release. Enabling balance scheduling emits a startup warning; keep `false` to use the normal scheduler path. See [RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229). The legacy `VLLM_ASCEND_BALANCE_SCHEDULING` environment variable is no longer supported. |
 | `recompute_scheduler_enable` | bool | `False` | Whether to enable the recompute scheduler. **Only valid on PD-disaggregated D nodes** (`kv_role` is `kv_consumer`). **Do not enable on P nodes or in PD-mixed mode** (no `kv_transfer_config`, `kv_role` is `kv_producer`, or `kv_role` is `kv_both`); startup will fail with a clear error. |
+| `decoder_append_prefill_enable` | bool | `False` | Whether to enable local prefix-cache admission for Decoder Append-Prefill on PD-disaggregated D nodes (`kv_role` is `kv_consumer`). Requires `--enable-prefix-caching` on the Decoder and `--enable-decoder-append-prefill` on the proxy. See [Decoder Append-Prefill](../feature_guide/decoder_append_prefill.md) for details. |
 | `short_request_first_config` | dict | `{}` | Configuration options for ShortRequestFirst prefill scheduling on FCFS synchronous or asynchronous, PD-prefill (P), or PD-mixed nodes. |
 | `batch_job_sched_config` | dict | `{}` | Configuration options for the batch-job-aware scheduler. See [Batch-Job-Aware Scheduler](../feature_guide/batch_job_aware_scheduler.md) for details. |
 | `dyntra_lb_config` | dict | `{}` | Configuration options for DyntraLB load balancing on PD-disaggregated decode nodes. |
@@ -370,11 +375,11 @@ For deployment requirements, tuning, and diagnostics, see the
 
 **rejection_sampler_config**
 
-Enable Entropy Verify with `enable_entropy_verify=true` and `speculative_config.rejection_sample_method="standard"`. Entropy Verify and upstream `"block"` verification are mutually exclusive. See [Block Verify and Entropy Verify](../feature_guide/speculative_decoding.md#entropy-verify) for usage and sampling semantics.
+Set `enable_entropy_verify=true` with `speculative_config.rejection_sample_method="standard"` (the default) or `"block"`. In block mode, [Entropy Verify](../feature_guide/speculative_decoding.md#entropy-verify) relaxes the acceptance threshold for each draft prefix.
 
 > **Note**: Entropy verify improves speculative decoding performance (higher acceptance rate, lower latency) at the cost of reduced sampling precision. A larger `posterior_alpha` makes the adjustment more aggressive — it further lowers the acceptance threshold for high-entropy tokens, improving throughput but degrading output quality. Users should tune these parameters based on their specific model weights and application scenario to find the right trade-off between performance and precision.
 
-Setting the legacy `enable_block_verify` flag to `true` fails at startup. To use block verification, set `speculative_config.rejection_sample_method="block"` and leave entropy verification disabled.
+Setting the legacy `enable_block_verify` flag to `true` fails at startup. To use block verification, set `speculative_config.rejection_sample_method="block"`.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |

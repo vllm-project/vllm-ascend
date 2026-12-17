@@ -160,7 +160,7 @@ def resolve_ascend_hisparse_specs(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
     attn_layers: Mapping[str, Any],
-    configs: dict[str, Any] | None = None,
+    configs: dict[str, Any],
 ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -332,7 +332,7 @@ def _bind_dspark_views(
                 continue
             layer = forward_context.get(name)
             backend = layer.get_attn_backend() if layer is not None else None
-            if backend is not None and not getattr(backend, "uses_contiguous_cache_components", False):
+            if backend is not None and getattr(backend, "get_runtime_shapes_and_dtypes", None) is None:
                 continue
             cache = kv_caches[name]
             blocks, heads, tokens, width = cache.shape

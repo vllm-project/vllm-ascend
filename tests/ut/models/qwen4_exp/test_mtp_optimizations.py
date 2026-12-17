@@ -101,7 +101,17 @@ def test_item5a_local_argmax_reduction_matches_full_vocab_with_ties(monkeypatch,
     processor._apply_head = lambda _, hidden, bias: hidden.clone()
 
     # Simulate the other ranks' collective payloads from independently masked reference logits.
-    from vllm_ascend.ops.triton.qwen4_exp.mtp_sampling import pack_local_argmax_pair
+    from vllm_ascend.ops.triton.qwen4_exp.mtp_sampling import pack_local_argmax_pair, reduce_tp_argmax_pairs
+
+    # NPU test hosts register the custom ops for PrivateUse1 only. Exercise
+    # their real CPU implementations with the same dispatch as the bridge test.
+    lib = torch.library.Library("vllm", "FRAGMENT")
+    for op, impl in (
+        ("ascend_pack_local_argmax_pair", pack_local_argmax_pair),
+        ("ascend_reduce_tp_argmax_pairs", reduce_tp_argmax_pairs),
+    ):
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(f"vllm::{op}", "CPU"):
+            lib.impl(op, impl, "CPU")
 
     valid_logits = full_padded_logits.clone()
     valid_logits[:, org_vocab_size:] = -torch.inf
@@ -575,6 +585,11 @@ def test_fused_vocab_parallel_embedding_lookup_matches_standard(tp_size: int):
 @pytest.mark.parametrize("rows", [1, 5, 8])
 def test_mtp_entry_all_to_all_matches_all_gather_plus_sp_shard(monkeypatch, tp_size: int, rows: int):
     from vllm_ascend.models.qwen4_exp import mtp
+
+    lib = torch.library.Library("vllm", "FRAGMENT")
+    op = "ascend_qwen4_exp_mtp_entry_all_to_all"
+    if not torch._C._dispatch_has_kernel_for_dispatch_key(f"vllm::{op}", "CPU"):
+        lib.impl(op, mtp._mtp_entry_all_to_all_impl, "CPU")
 
     hc, width = 4, 32
     local_w = width // tp_size

@@ -19,22 +19,24 @@ if HAS_TRITON:
         stride_g_row,
         stride_o_row,
         hidden_size,
-        HAS_GATE: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
         row = tl.program_id(0)
-        if HAS_GATE:
-            g = tl.load(gate_ptr + row * stride_g_row).to(tl.float32)
-            scale = tl.sigmoid(g)
-        else:
-            scale = 1.0
+        g = tl.load(gate_ptr + row * stride_g_row).to(tl.float32)
+        # Match the two BF16 intermediates in _apply_output_gate. On A3 a
+        # scalar BF16 cast followed by widening can be folded away. Round the
+        # sigmoid to nearest even explicitly, once per row.
+        bits = tl.sigmoid(g).to(tl.int32, bitcast=True)
+        lsb = (bits >> 16) & 1
+        scale = ((bits + 0x7FFF + lsb) & -65536).to(tl.float32, bitcast=True)
 
         for col_start in range(0, hidden_size, BLOCK_H):
             offs = col_start + tl.arange(0, BLOCK_H)
             mask = offs < hidden_size
             r = tl.load(routed_ptr + row * stride_r_row + offs, mask=mask, other=0.0).to(tl.float32)
             s = tl.load(shared_ptr + row * stride_s_row + offs, mask=mask, other=0.0).to(tl.float32)
-            res = r + scale * s
+            gated = (scale * s).to(tl.bfloat16).to(tl.float32)
+            res = r + gated
             tl.store(out_ptr + row * stride_o_row + offs, res.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -49,32 +51,22 @@ def shared_expert_gate_add_shard(
             f"Expected matching 2D shards, got routed={tuple(routed_shard.shape)}, shared={tuple(shared_shard.shape)}"
         )
     rows, hidden_size = routed_shard.shape
-    if rows == 0 or hidden_size == 0:
-        return torch.empty_like(routed_shard)
-
-    has_gate = gate_logits is not None
-    if has_gate:
-        assert gate_logits is not None
-        if gate_logits.shape[0] != rows or gate_logits.numel() != rows:
-            raise ValueError(f"Expected gate_logits shape ({rows}, 1) or ({rows},), got {tuple(gate_logits.shape)}")
-
-    if not HAS_TRITON or routed_shard.device.type != "npu":
-        if has_gate:
-            assert gate_logits is not None
-            g = torch.sigmoid(gate_logits.reshape(rows, 1).float())
-            return (routed_shard.float() + g * shared_shard.float()).to(routed_shard.dtype)
+    if gate_logits is None:
         return routed_shard + shared_shard
+    if gate_logits.shape not in ((rows,), (rows, 1)):
+        raise ValueError(f"Expected gate_logits shape ({rows}, 1) or ({rows},), got {tuple(gate_logits.shape)}")
+    if (
+        not HAS_TRITON
+        or routed_shard.device.type != "npu"
+        or not (routed_shard.dtype == shared_shard.dtype == gate_logits.dtype == torch.bfloat16)
+        or rows == 0
+        or hidden_size == 0
+    ):
+        return routed_shard + torch.sigmoid(gate_logits.reshape(rows, 1)) * shared_shard
 
     r_in = routed_shard if routed_shard.stride(-1) == 1 else routed_shard.contiguous()
     s_in = shared_shard if shared_shard.stride(-1) == 1 else shared_shard.contiguous()
-    if has_gate:
-        assert gate_logits is not None
-        g_flat = gate_logits.reshape(rows)
-        g_in = g_flat if g_flat.is_contiguous() else g_flat.contiguous()
-        stride_g_row = g_in.stride(0)
-    else:
-        g_in = r_in
-        stride_g_row = 0
+    g_in = gate_logits.reshape(rows)
 
     out = torch.empty((rows, hidden_size), dtype=r_in.dtype, device=r_in.device)
     block_h = min(triton.next_power_of_2(hidden_size), 2048)
@@ -85,10 +77,9 @@ def shared_expert_gate_add_shard(
         out,
         r_in.stride(0),
         s_in.stride(0),
-        stride_g_row,
+        g_in.stride(0),
         out.stride(0),
         hidden_size,
-        HAS_GATE=has_gate,
         BLOCK_H=block_h,
     )
     return out

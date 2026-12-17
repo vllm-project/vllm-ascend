@@ -16,7 +16,7 @@
 
 import itertools
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from itertools import islice
 from typing import TYPE_CHECKING, Self
 
@@ -63,7 +63,7 @@ from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .capabilities import use_fast_mtp_hidden_buffer, use_fused_mtp_entry, use_qwen4exp_lmhead_nz
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
-from .ple import AscendPCPPLELayer, patch_upstream_ple_short_conv
+from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
 
@@ -230,6 +230,8 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
     # the layer in the static forward context.
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
+    if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
+        return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
     return Qwen4ExpPLELayer(config, vllm_config=vllm_config, **kwargs)
 
 
@@ -237,17 +239,31 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
+def filter_skipped_qsa_scales(
+    layers: torch.nn.ModuleList, weights: Iterable[tuple[str, torch.Tensor]]
+) -> Iterable[tuple[str, torch.Tensor]]:
+    # AutoWeightsLoader has applied the ModelSlim mapper before entering the
+    # backbone. Its paths use local layer IDs even for MTP, whose runtime layer
+    # IDs start after the target. The constructed owner knows the effective dtype.
+    skipped = {
+        f"layers.{index}.self_attn.attn.v_cache_scale"
+        for index, layer in enumerate(layers)
+        if getattr(getattr(layer, "self_attn", None), "skip_qsa_mxfp4_scale", False)
+    }
+    if not skipped:
+        return weights
+    return ((name, weight) for name, weight in weights if name not in skipped)
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        self._fuse_vocab_embedding = vllm_config.lora_config is None and use_fused_mtp_entry()
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
         if use_pcp:
-            if parallel.decode_context_parallel_size != 1:
-                raise NotImplementedError("Qwen4Exp PCP requires DCP=1")
-
             from vllm_ascend.ops.head_parallel import create_head_parallel_group, get_head_parallel_size
 
             text_config = vllm_config.model_config.hf_text_config
@@ -294,6 +310,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
             }
 
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
+
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
@@ -301,7 +320,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         prepare_model_textgr_weights(self)
 
     def _can_fuse_vocab_embedding(self) -> bool:
-        if not use_fused_mtp_entry():
+        if not self._fuse_vocab_embedding:
             return False
         embed = getattr(self, "embed_tokens", None)
         if embed is None:
@@ -619,6 +638,13 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+        from vllm_ascend.models.qwen_gdn_recoverssm import (
+            _uses_gdn_recoverssm,
+            gdn_mamba_state_shape_from_config,
+        )
+
+        if _uses_gdn_recoverssm(vllm_config):
+            return gdn_mamba_state_shape_from_config(vllm_config)
         upstream_shape = super().get_gdn_mamba_state_shape_from_config
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
             return upstream_shape(vllm_config)
@@ -627,10 +653,18 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         return get_head_sharded_state_shape(vllm_config, upstream_shape)
 
     @classmethod
+    def get_gdn_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
+        from vllm_ascend.models.qwen_gdn_recoverssm import _uses_gdn_recoverssm, gdn_mamba_state_dtype_from_config
+
+        if _uses_gdn_recoverssm(vllm_config):
+            return gdn_mamba_state_dtype_from_config(vllm_config)
+        return super().get_gdn_mamba_state_dtype_from_config(vllm_config)
+
+    @classmethod
     def get_mamba_specs_from_config(cls, vllm_config: VllmConfig):
         # vLLM uses these specs to align attention pages. PLE has a private
         # dense bank; only GDN's complete conv+SSM state shares QSA pages.
-        return tuple(spec for spec in super().get_mamba_specs_from_config(vllm_config) if len(spec.shapes) == 2)
+        return tuple(spec for spec in super().get_mamba_specs_from_config(vllm_config) if len(spec.shapes) in (2, 3))
 
     @staticmethod
     def get_model_state_cls():
@@ -673,6 +707,10 @@ class AscendQwen4ExpForConditionalGeneration(
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
         return AscendQwen4ExpForCausalLM.get_mamba_state_shape_from_config(vllm_config)
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
+        return AscendQwen4ExpForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
     def get_mamba_specs_from_config(cls, vllm_config: VllmConfig):

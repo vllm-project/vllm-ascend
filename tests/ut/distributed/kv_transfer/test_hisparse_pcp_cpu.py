@@ -13,6 +13,10 @@ import torch
 
 pytest.importorskip("vllm.v1.hisparse.backend")
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    HiSparseHotManager,
+)
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 from vllm.v1.worker.gpu import kv_connector as core_step
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
@@ -26,14 +30,10 @@ from vllm_ascend.hisparse.pcp import (
 )
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+if vllm_version_is("0.35.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
 else:
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        FullAttentionManager,
-        HiSparseHotManager,
-        HiSparseResidentManager,
-    )
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
 
 def metadata(num_tokens=3, decode=True):
@@ -51,7 +51,7 @@ def handle():
     runtime = NS(
         begin_forward=Mock(),
         eager_host_mirror=False,
-        resident_source_index=0,
+        **({"resident_source_index": 0} if vllm_version_is("0.35.0") else {"device_group_index": 0}),
         max_num_reqs=2,
         max_swap_rows=16,
         request_state_indices=torch.tensor([7, 9], dtype=torch.int32),
@@ -146,18 +146,11 @@ def make_connector(padded_tokens=3):
     original_slots = torch.tensor([[50, 51, 52], [100, 101, 102], [-1, -1, -1]])
     cache = handle()
     original_tables = tuple(torch.zeros(2, 1, dtype=torch.int64) for _ in range(3))
-    if vllm_version_is("0.34.0"):
-        groups = [
-            NS(kv_cache_spec=None, layer_names=[]),
-            NS(kv_cache_spec=HiSparseResidentSpec.__new__(HiSparseResidentSpec), layer_names=["layer0"]),
-            NS(kv_cache_spec=HiSparseHotSpec.__new__(HiSparseHotSpec), layer_names=["layer0"]),
-        ]
-    else:
-        groups = [
-            NS(manager_cls=FullAttentionManager, layer_names=[]),
-            NS(manager_cls=HiSparseResidentManager, layer_names=["layer0"]),
-            NS(manager_cls=HiSparseHotManager, layer_names=["layer0"]),
-        ]
+    groups = [
+        NS(manager_cls=FullAttentionManager, layer_names=[]),
+        NS(manager_cls=HiSparseDeviceManager, layer_names=["layer0"]),
+        NS(manager_cls=HiSparseHotManager, layer_names=["layer0"]),
+    ]
     underlying = NS(
         connector_worker=NS(
             cache_handles=[cache],
@@ -172,6 +165,8 @@ def make_connector(padded_tokens=3):
     active.kv_connector = underlying
     active._disabled = False
     active._pending_load_kwargs = None
+    if not vllm_version_is("0.35.0"):
+        active.kv_checksum_worker = None
     active._start_load_kv = Mock()
     gathered_slots = torch.full((3, padded_tokens * 2), -1)
     manager = NS(
@@ -225,7 +220,8 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
         connector.prepare_draft_decode()
         connector.pre_forward(scheduler, local, {"layer0": meta, "draft": draft_meta})
         connector.prepare_host_mirror()
-        assert draft.source_block_table is manager._local_block_tables[0]
+        host_block_table = draft.source_block_table if vllm_version_is("0.35.0") else draft.host_block_table
+        assert host_block_table is manager._local_block_tables[0]
         assert draft.runtime.hot_block_table is manager._local_block_tables[2]
         for member in worker.cache_handles:
             assert member.mirror_slot_mapping.data_ptr() == cache.mirror_slot_mapping.data_ptr()
@@ -581,11 +577,20 @@ def _make_prefill_case(
         storage_offset=offset_rows * row_width,
     )
     cache = handle()
-    cache.all_context_pages_resident = all_resident
+    host_block_table = torch.tensor([[0, 1]], dtype=torch.int32)
+    if vllm_version_is("0.35.0"):
+        cache.all_context_pages_resident = all_resident
+        cache.source_block_table = host_block_table
+    else:
+        cache.all_context_pages_on_device = all_resident
+        cache.host_block_table = host_block_table
     cache.dummy_batch = cache.draft_layer = False
-    cache.source_block_table = torch.tensor([[0, 1]], dtype=torch.int32)
     cache.block_table = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32)
-    cache.swap_in = Mock(return_value=torch.zeros(max(num_decodes, 1), 4, dtype=torch.int32))
+    resolve = Mock(return_value=torch.zeros(max(num_decodes, 1), 4, dtype=torch.int32))
+    if vllm_version_is("0.35.0"):
+        cache.swap_in = resolve
+    else:
+        cache.resolve_residency = resolve
     cache.view = NS(cache=cache_view, block_size=block_size)
     cache.runtime.host_cache = torch.zeros(2, block_size, row_width, dtype=dtype)
     cache.runtime.request_state_indices = torch.tensor([0, 1][: num_decodes + 1], dtype=torch.int32)
