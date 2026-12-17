@@ -11,9 +11,34 @@ hardware_notes:
       total NPUs = 8.
       Set HCCL_BUFFSIZE=1024 before launch.
       Verified end-to-end with the official BF16 checkpoint.
+notes:
+  - title: Ascend validation scope
+    when:
+      hardware:
+        - ascend_910b
+    body: |-
+      Only the measured single-node TP8 + MTP preset has end-to-end Ascend
+      evidence for this checkpoint. KV Offload, LMCache, the Python frontend
+      and Advanced overrides were not validated on Ascend; keep them at their
+      defaults unless you have your own measurements. See the
+      [vLLM Ascend documentation](https://docs.vllm.ai/projects/ascend/en/latest/).
 strategy_hardware:
   pd_cluster:
     npu: unsupported
+    ascend_910b: unsupported
+  # The recorded Ascend evidence covers the single-node TP8 + MTP lane only.
+  # The TEP pill resolves to the same command as that lane (the variant already
+  # passes --enable-expert-parallel), and DEP and the multi-node layouts were
+  # not validated on Ascend, so they are not offered on this hardware.
+  single_node_tep:
+    ascend_910b: unsupported
+  single_node_dep:
+    ascend_910b: unsupported
+  multi_node_tp:
+    ascend_910b: unsupported
+  multi_node_dep:
+    ascend_910b: unsupported
+  multi_node_tep:
     ascend_910b: unsupported
 strategy_min_gpus:
   ascend_910b: 8
@@ -73,6 +98,11 @@ presets:
     strategy: single_node_tp
     variants: [default]
     default: true
+    # The label and runbook promise MTP, but spec_decoding is an opt-in core
+    # feature; without this select the generated command omits
+    # --speculative-config and the "measured" lane is not the measured one.
+    select:
+      features: { spec_decoding: true }
     image: quay.io/ascend/vllm-ascend:v0.32.0rc1
     tp: 8
     source:
@@ -122,3 +152,16 @@ guide_sections:
       --enable-prefix-caching \
       --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
     ```
+
+    ### Validation scope
+
+    The measured lane above is the only configuration with end-to-end Ascend
+    evidence for this checkpoint. The TEP pill only re-adds
+    `--enable-expert-parallel`, which this preset already passes; DEP and the
+    multi-node layouts were not validated on Ascend. KV Offload (including
+    LMCache), the Python frontend and the Advanced overrides were not
+    separately tested either: keep KV Offload at Off and start from the
+    generated defaults unless you have your own measurements.
+
+    See the [vLLM Ascend documentation](https://docs.vllm.ai/projects/ascend/en/latest/)
+    for installation, environment variables and multi-node guidance.
