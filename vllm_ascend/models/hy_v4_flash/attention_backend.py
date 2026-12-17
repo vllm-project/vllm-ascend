@@ -15,7 +15,6 @@ from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend, CacheOnlyAttentionImpl
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.mem_constants import MiB_bytes
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
@@ -540,13 +539,12 @@ _WINDOW_PREFILL_QUERY_CHUNK = 128
 # custom indexers with a larger budget. Include the current partial group.
 _DENSE_PREFILL_MAX_CHUNK_KEYS = (BUDGET + 1) * RATIO
 
-# Fixed budgets for individual FP32 tensors. The reference shapes below
-# explain the limits. Wider KV rows or candidate sets must fit the same budget.
-_FP32_ELEMENTS_PER_MIB = MiB_bytes // torch.float32.itemsize
-_DENSE_PREFILL_MAX_SCORE_ELEMENTS = 64 * _FP32_ELEMENTS_PER_MIB  # 4 heads × 2048 queries × 2048 keys
-_SPARSE_PREFILL_MAX_HISTORY_ELEMENTS = 18 * _FP32_ELEMENTS_PER_MIB  # 8192 rows × 576 values
-_SPARSE_PREFILL_MAX_GATHER_ELEMENTS = 288 * _FP32_ELEMENTS_PER_MIB  # 64 queries × 2048 keys × 576 values
-_WINDOW_PREFILL_MAX_GATHER_ELEMENTS = 144 * _FP32_ELEMENTS_PER_MIB  # 128 queries × 512 keys × 576 values
+# Each limit counts FP32 elements in one tensor. The KV reference shapes use
+# 512 latent + 64 rotary dimensions. Chunk sizing uses the actual layer.kv_width.
+_DENSE_PREFILL_MAX_SCORE_ELEMENTS = 16 * 1024 * 1024  # 64 MiB
+_SPARSE_PREFILL_MAX_HISTORY_ELEMENTS = 8192 * 576  # 18 MiB, history rows × KV width
+_SPARSE_PREFILL_MAX_GATHER_ELEMENTS = 64 * 2048 * 576  # 288 MiB, queries × candidates × KV width
+_WINDOW_PREFILL_MAX_GATHER_ELEMENTS = 128 * 512 * 576  # 144 MiB, queries × window × KV width
 
 
 def _prefill_gather_chunk(max_queries, elements_per_query, max_elements):
