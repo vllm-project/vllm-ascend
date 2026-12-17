@@ -4,6 +4,7 @@
 
 - **Location**: `vllm_ascend/ops/triton/layernorm_gated.py`, public wrapper `layer_norm_fwd_npu`.
 - **Function**: Normalize each row and group, apply per-channel weight and optional bias, and optionally gate before or after normalization. Computation and statistics use fp32; output retains the activation dtype.
+- **Notation**: For input `[M,N]`, `M` is the row count, `N` the total channel count, `N_group` the normalization width per group, and `G=N/N_group`. `BM` is rows per tile, `BN` is `N_group` rounded up to a power of two, and `P` is the vector-core count.
 - **Formula** (per group of width `N_group`):
     - LayerNorm: `mean = sum(x) / N_group`, `rstd = rsqrt(sum((x - mean)^2) / N_group + eps)`, `y = (x - mean) * rstd * weight + bias`.
     - RMSNorm: `rstd = rsqrt(sum(x^2) / N_group + eps)`, `y = x * rstd * weight + bias`; bias is omitted when absent.
@@ -44,7 +45,7 @@
 
 - **Origin**: Adapted from Flash Linear Attention's gated LayerNorm and the Triton LayerNorm tutorial; see the source header.
 - **Differences**:
-    - Independently selects the largest power-of-two row tile fitting the fixed 192 KiB budget using an empirical working-set estimate, capped at BASE/BM16 and HOIST/BM32. The coefficients and 8 KiB reserve are empirical, not compiler allocation measurements; larger reported capacities do not enlarge the budget. See the constants and formulas in `layernorm_gated.py`.
+    - Independently selects the largest power-of-two row tile fitting the fixed 192 KiB budget using an empirical working-set estimate. The BASE/BM16 and HOIST/BM32 caps apply to adaptive candidates; the original fallback remains BASE/BM64. The coefficients and 8 KiB reserve are empirical, not compiler allocation measurements; larger reported capacities do not enlarge the budget. See the constants and formulas in `layernorm_gated.py`.
     - Uses adaptive BASE for one or more groups. For one group, HOIST is selected when available and `ceil(M / HOIST_BM) / P >= 0.25`, launching `min(P, ceil(M / HOIST_BM))` programs. The caps and shared cutoff are empirical performance choices, not per-shape optima.
     - Uses the existing cached device initializer and getters, preserving the public signature, activation aliases and statistics layout.
     - Both LayerNorm kernels explicitly clear padded columns before the mean reduction, including after pre-gating.
