@@ -11,10 +11,42 @@ if TYPE_CHECKING:
     from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig
 
 
+def validate_offload_options(options: ExpertOffloadConfig) -> None:
+    if options.host_allocator == "linux_hugetlb_2m":
+        if not options.host_numa_nodes or any(node < 0 or node >= 64 for node in options.host_numa_nodes):
+            raise ValueError("linux_hugetlb_2m requires host_numa_nodes with node IDs in [0, 63]")
+    elif options.host_numa_nodes is not None:
+        raise ValueError("host_numa_nodes requires host_allocator=linux_hugetlb_2m")
+    if options.transfer_backend == "memfabric" and options.host_allocator != "memfabric":
+        raise ValueError("memfabric transfers require host_allocator=memfabric")
+    if options.host_allocator == "memfabric":
+        size = options.memfabric_pool_size_gb
+        if size is None or not (size * 512).is_integer():
+            raise ValueError("memfabric_pool_size_gb must be specified and aligned to 2 MiB")
+    elif options.memfabric_pool_size_gb is not None:
+        raise ValueError("memfabric_pool_size_gb requires host_allocator=memfabric")
+    if options.residency_policy == "dynamic":
+        if (
+            options.host_allocator != "torch"
+            or options.num_layer_buffers != 2
+            or not options.prefetch_enabled
+            or options.verify_split
+        ):
+            raise ValueError("dynamic offload requires torch pinned memory and two prefetched layer buffers")
+    elif options.protected_positions is not None or options.suffix_experts is not None:
+        raise ValueError("DSpark expert-pool routing requires dynamic residency")
+    if options.wrap_prefetch and (not options.prefetch_enabled or options.num_layer_buffers != 2):
+        raise ValueError("wrap_prefetch requires two prefetched layer buffers")
+
+
 def validate_expert_offload_layer(expert_offload_config: ExpertOffloadConfig, num_experts: int, top_k: int) -> None:
     if not expert_offload_config.enabled:
         return
     num_device_experts = expert_offload_config.num_device_experts
+    if expert_offload_config.residency_policy == "static":
+        if num_device_experts is None or not 0 < num_device_experts < num_experts:
+            raise ValueError("static offload requires 0 < num_device_experts < local_num_experts")
+        return
     if num_device_experts is None or not top_k <= num_device_experts < num_experts:
         raise ValueError(
             "expert offload requires top_k <= num_device_experts < num_experts; "
@@ -35,6 +67,17 @@ def validate_expert_offload_config(
     if pool_enabled and not expert_offload_config.enabled:
         raise ValueError("DSpark expert-pool routing requires enabled expert offload")
     if not expert_offload_config.enabled:
+        return
+    if expert_offload_config.residency_policy == "static":
+        # Fixed placement keeps native EP/PCP dispatch and K31 checkpoint loading.
+        # Validate the final normalized MC2 mode after AscendConfig derives it.
+        offload = vllm_config.offload_config
+        if offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size:
+            raise ValueError("expert offload cannot be combined with generic CPU weight offload")
+        if vllm_config.model_config.enable_sleep_mode or ascend_config.rl_config.enabled:
+            raise ValueError("static expert addresses require fixed weights without sleep or reload")
+        if ascend_config.mix_placement or ascend_config.enable_force_eplb:
+            raise ValueError("static expert offload requires fixed EP placement")
         return
     if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
         raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
@@ -140,3 +183,26 @@ def validate_expert_offload_config(
         raise ValueError(f"expert_offload_config.protected_positions must be in [1, {verify_width}]")
     if suffix_experts is None or not 0 <= suffix_experts <= TOP_K:
         raise ValueError(f"expert_offload_config.suffix_experts must be in [0, {TOP_K}]")
+
+
+def validate_static_execution(vllm_config, *, fused_mc2: int, megamoe_supported: bool) -> None:
+    if vllm_config.parallel_config.enable_eplb:
+        raise ValueError("static expert offload requires fixed expert placement, disable EPLB")
+    if getattr(vllm_config.parallel_config, "enable_dbo", False):
+        raise ValueError("overlapping forwards cannot share static expert buffers")
+    # The factory normalizes CANN MegaMoE (2) and dispatch_ffn_combine (1)
+    # to the same integer. Check the original request before accepting K31.
+    if fused_mc2 and not (
+        vllm_config.load_config.load_format == "k31_full_stream"
+        and (vllm_config.additional_config or {}).get("enable_fused_mc2") == 2
+        and fused_mc2 == 1
+        and megamoe_supported
+    ):
+        raise ValueError("static expert offload requires unfused MC2 or K31 CANN MegaMoE (enable_fused_mc2=2)")
+    if vllm_config.lora_config is not None:
+        raise ValueError("MoE LoRA is incompatible with static expert offload")
+    if not getattr(getattr(vllm_config, "model_config", None), "enforce_eager", True):
+        raise ValueError("static expert offload requires --enforce-eager")
+    mode = getattr(vllm_config.compilation_config, "cudagraph_mode", None)
+    if mode is not None and mode.name != "NONE":
+        raise ValueError("static expert offload requires eager execution (--enforce-eager)")
