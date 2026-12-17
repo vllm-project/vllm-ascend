@@ -16,7 +16,7 @@ import json
 import sys
 from enum import Enum
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, create_autospec
 
 import pytest
 
@@ -65,6 +65,16 @@ def test_empty_batches_skip_sdk():
     assert backend.put([], [], []) is True
     assert backend.exists([]) == []
     assert not backend.store.mock_calls
+
+
+@pytest.mark.parametrize("addrs, sizes", [([[100]], [[64]]), ([[100]], []), ([], [[64]])])
+def test_empty_keys_with_buffers_reach_sdk_validation(addrs, sizes):
+    backend = _make_backend()
+    backend.store.mget_h2d_from_multi_buffers.side_effect = ValueError("inconsistent batch")
+    backend.store.mset_d2h_from_multi_buffers.side_effect = ValueError("inconsistent batch")
+
+    assert backend.get([], addrs, sizes) is None
+    assert backend.put([], addrs, sizes) is False
 
 
 def test_get_marks_failed_keys():
@@ -128,11 +138,24 @@ class _Placement(Enum):
     PREFERRED_META_OWNER = 2
 
 
+def _hetero_client_signature(
+    host,
+    port,
+    connect_timeout_ms=9000,
+    tenant_id="",
+    req_timeout_ms=0,
+    *,
+    enable_local_cache=True,
+    data_placement_policy=_Placement.PREFERRED_SAME_NODE,
+):
+    """Subset of the SDK constructor used by these tests, without a catch-all **kwargs."""
+
+
 @pytest.fixture
 def hetero_client(tmp_path, monkeypatch):
     cfg_path = tmp_path / "yuanrong.json"
     monkeypatch.setenv("YR_CONFIG_PATH", str(cfg_path))
-    client = MagicMock()
+    client = create_autospec(_hetero_client_signature)
     client.return_value.mget_h2d_from_multi_buffers.return_value = []
     monkeypatch.setitem(sys.modules, "yr.datasystem.hetero_client", SimpleNamespace(HeteroClient=client))
     monkeypatch.setitem(
@@ -140,7 +163,13 @@ def hetero_client(tmp_path, monkeypatch):
         "yr.datasystem.kv_client",
         SimpleNamespace(DataPlacementPolicy=_Placement, SetParam=SimpleNamespace, ExistenceOpt=SimpleNamespace(NX=1)),
     )
-    monkeypatch.setattr(yuanrong_backend, "split_host_port", lambda addr: addr.rsplit(":", 1))
+    if isinstance(yuanrong_backend.split_host_port, MagicMock):
+        # Standalone CPU tests without vLLM only need the fixture's IPv4 address.
+        def split_ipv4(addr):
+            host, port = addr.split(":")
+            return host, int(port)
+
+        monkeypatch.setattr(yuanrong_backend, "split_host_port", split_ipv4)
     monkeypatch.setattr(yuanrong_backend.torch, "npu", MagicMock())
     return client
 
@@ -148,6 +177,25 @@ def hetero_client(tmp_path, monkeypatch):
 def _write_config(tmp_path, **overrides):
     config = {"worker_addr": "127.0.0.1:31501", **overrides}
     (tmp_path / "yuanrong.json").write_text(json.dumps(config))
+
+
+@pytest.mark.skipif(isinstance(yuanrong_backend.split_host_port, MagicMock), reason="Requires the vLLM address parser")
+def test_worker_addr_ipv6_with_vllm_parser(tmp_path):
+    path = str(tmp_path / "yuanrong.json")
+    _write_config(tmp_path, worker_addr="[::1]")
+    with pytest.raises(ValueError, match="worker_addr"):
+        YuanrongConfig.from_file(path)
+
+    _write_config(tmp_path, worker_addr="[::1]:31501")
+    config = YuanrongConfig.from_file(path)
+    assert (config.host, config.port) == ("::1", 31501)
+
+
+def test_legacy_request_timeout_fails_before_client_init(tmp_path, hetero_client):
+    _write_config(tmp_path, request_timeout_ms=8000)
+    with pytest.raises(TypeError, match="request_timeout_ms"):
+        YuanrongBackend(MagicMock())
+    hetero_client.return_value.init.assert_not_called()
 
 
 def test_backend_forwards_client_options(tmp_path, hetero_client):

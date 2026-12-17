@@ -35,9 +35,9 @@ class YuanrongConfig:
             raise ValueError("Missing or invalid worker_addr in yuanrong config, expected '<host>:<port>'.")
         try:
             host, port = split_host_port(worker_addr)
-            return YuanrongConfig(host=host, port=int(port), client=config)
-        except (TypeError, ValueError) as exc:
+        except (IndexError, TypeError, ValueError) as exc:
             raise ValueError("Invalid worker_addr in yuanrong config, expected '<host>:<port>'.") from exc
+        return YuanrongConfig(host=host, port=port, client=config)
 
     @staticmethod
     def load_from_env() -> "YuanrongConfig":
@@ -140,7 +140,7 @@ class YuanrongBackend(Backend):
     ) -> list[int] | None:
         if memory_location is MemoryLocation.HOST:
             raise ValueError("Yuanrong does not support Host pool transfers")
-        if not keys:
+        if not keys and not addrs and not sizes:
             return []
         assert self.store is not None
         failed_keys_for_log = keys
@@ -179,7 +179,7 @@ class YuanrongBackend(Backend):
         # hint; yuanrong placement is not request-affine.
         if memory_location is MemoryLocation.HOST:
             raise ValueError("Yuanrong does not support Host pool transfers")
-        if not keys:
+        if not keys and not addrs and not sizes:
             return True
         assert self.store is not None
         failed_keys_for_log = keys
