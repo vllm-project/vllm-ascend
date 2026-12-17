@@ -1,0 +1,8 @@
+pr: 20427
+entries:
+  - category: feature
+    text: >-
+      Added opt-in in-place ACL graph restoration after sleep on A5 MRV2
+      with CaMem in FULL_DECODE_ONLY mode, pipeline parallel size 1 and
+      speculative decoding disabled.
+    hardware: [A5]
