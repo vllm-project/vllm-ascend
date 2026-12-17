@@ -2,6 +2,6 @@ pr: 26426
 entries:
   - category: bugfix
     text: >-
-      Fixed a failure on the first streamed token when serving models that use
-      the Qwen3.5 tokenizer with `VLLM_USE_MODELSCOPE=True` and
+      Fixed a failure on the first streamed token for Hugging Face fast
+      tokenizers loaded with `VLLM_USE_MODELSCOPE=True` and
       `VLLM_USE_FASTOKENS=1`.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep ModelScope's Qwen3.5 loader compatible with the Fastokens stream."""
+"""Keep ModelScope-loaded fast tokenizers compatible with the Fastokens stream."""
 
 from functools import wraps
 
@@ -11,6 +11,7 @@ def _patch_fastokens():
         return
 
     from tokenizers import Tokenizer
+    from transformers import TokenizersBackend
     from vllm.tokenizers import hf
 
     original = hf.get_cached_tokenizer
@@ -21,9 +22,7 @@ def _patch_fastokens():
     def get_cached_tokenizer(tokenizer):
         # ModelScope may capture the subclass loader before Fastokens patches
         # TokenizersBackend. Repair only a native backend before vLLM copies it.
-        if type(tokenizer).__module__ == "transformers.models.qwen3_5.tokenization_qwen3_5" and isinstance(
-            getattr(tokenizer, "_tokenizer", None), Tokenizer
-        ):
+        if isinstance(tokenizer, TokenizersBackend) and isinstance(getattr(tokenizer, "_tokenizer", None), Tokenizer):
             import fastokens
 
             # Match the configured shim used by fastokens.patch_transformers().

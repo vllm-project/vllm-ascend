@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 from tokenizers import Tokenizer
 from tokenizers.models import BPE
+from transformers import TokenizersBackend
 from vllm import envs
 from vllm.tokenizers import hf
 
@@ -21,14 +22,26 @@ def test_disabled(monkeypatch, modelscope, fastokens):
     assert hf.get_cached_tokenizer is original
 
 
-@pytest.mark.parametrize("qwen,native", [(True, True), (True, False), (False, True)])
-def test_backend_before_cache(monkeypatch, qwen, native):
-    class LoadedTokenizer:
+@pytest.mark.parametrize(
+    "kind,native,expected_swaps",
+    [
+        ("base", True, 1),
+        ("subclass", True, 1),
+        ("subclass", False, 0),
+        ("custom", True, 0),
+        ("custom", False, 0),
+    ],
+)
+def test_backend_before_cache(monkeypatch, kind, native, expected_swaps):
+    class DerivedTokenizer(TokenizersBackend):
         pass
 
-    if qwen:
-        LoadedTokenizer.__module__ = "transformers.models.qwen3_5.tokenization_qwen3_5"
-    tokenizer = LoadedTokenizer()
+    if kind == "custom":
+        tokenizer = SimpleNamespace()
+    else:
+        cls = DerivedTokenizer if kind == "subclass" else TokenizersBackend
+        tokenizer = cls(tokenizer_object=Tokenizer(BPE()))
+
     original = Tokenizer(BPE()) if native else object()
     tokenizer._tokenizer = original
     shim = object()
@@ -48,5 +61,5 @@ def test_backend_before_cache(monkeypatch, qwen, native):
     _patch_fastokens()
     assert hf.get_cached_tokenizer is wrapped
     for _ in range(2):
-        assert hf.get_cached_tokenizer(tokenizer) is (shim if qwen and native else original)
-    assert spy.call_count == int(qwen and native)
+        assert hf.get_cached_tokenizer(tokenizer) is (shim if expected_swaps else original)
+    assert spy.call_count == expected_swaps
