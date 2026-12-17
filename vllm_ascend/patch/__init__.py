@@ -1251,9 +1251,8 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.transformers_utils.config._CONFIG_REGISTRY` (`"qwen4_moe"`)
 #   2. `vllm.model_executor.models.config.MODELS_CONFIG_MAP` (`"Qwen4MoeForConditionalGeneration"`)
-#   3. `vllm.config.vllm.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`
-#   4. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
-#   5. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
+#   3. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
+#   4. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
 #      `ToolParserManager` (`"qwen4"`)
 #    Why:
 #       Released Qwen4 MoE checkpoints use `qwen4_moe` config types,
@@ -1264,8 +1263,8 @@
 #       checks without overriding upstream entries: normalize `qwen4_moe` to
 #       `Qwen4ExpConfig`, register a `Qwen4MoeForConditionalGeneration` verifier
 #       that reuses the Qwen4Exp verifier and defaults `tokenizer_mode="auto"`
-#       to `"qwen4"` during ModelConfig construction, add breakable CUDA graph
-#       membership, register `ple_layer_ids` in `_NGRAM_LAYER_FIELDS`, and lazily
+#       to `"qwen4"` during ModelConfig construction, register `ple_layer_ids`
+#       in `_NGRAM_LAYER_FIELDS`, and lazily
 #       register the `"qwen4"` frontend components from `patch_qwen4_renderer.py`
 #       and `patch_qwen4_parser.py`.
 #    Related PR:

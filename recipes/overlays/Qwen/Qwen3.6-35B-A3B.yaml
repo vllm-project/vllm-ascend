@@ -8,7 +8,7 @@ meta:
   hardware:
     ascend_910b: supported
     ascend_910c: supported
-    ascend_950dt: supported
+    ascend_950dt: verified
 
 # The A2 and A3 examples use only two devices with EP. TEP takes the full host.
 strategy_hardware:
@@ -172,6 +172,53 @@ variants:
     hardware_overrides:
       ascend_910c: *a3_image
 
+  ascend_w4a8c8_a3:
+    hub: modelscope
+    model_id: Eco-Tech/Qwen3.6-35B-A3B-w4a8c8
+    precision: int4
+    label: W4A8C8 (Ascend A3)
+    vram_minimum_gb: 64
+    supported_hardware: [ascend_910c]
+    supported_frontends: [python]
+    tp: 1
+    min_vllm_version: 0.34.0
+    install:
+      pip: false
+    default_modes:
+      spec_decoding: mtp
+    extra_args:
+      - '--host'
+      - '0.0.0.0'
+      - '--port'
+      - '8000'
+      - '--distributed-executor-backend'
+      - mp
+      - '--data-parallel-size'
+      - '1'
+      - '--quantization'
+      - ascend
+      - '--kv-cache-dtype'
+      - int8
+      - '--served-model-name'
+      - qwen3.6
+      - '--max-model-len'
+      - '135168'
+      - '--max-num-seqs'
+      - '128'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--gpu-memory-utilization'
+      - '0.90'
+      - '--no-disable-hybrid-kv-cache-manager'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"PIECEWISE"}'
+    extra_env:
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+    hardware_overrides:
+      ascend_910c: *a3_image
+
   ascend_w8a8_mxfp8_a5:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8
@@ -182,6 +229,8 @@ variants:
     supported_frontends: [python]
     tp: 1
     min_vllm_version: 0.34.0
+    install:
+      pip: false
     default_modes:
       spec_decoding: mtp
     extra_args: &mxfp8_args
@@ -210,7 +259,7 @@ variants:
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
-      - '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
+      - '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
       - '--enable-prefix-caching'
     extra_env: &mxfp8_env
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
@@ -232,6 +281,8 @@ variants:
     supported_frontends: [python]
     tp: 1
     min_vllm_version: 0.34.0
+    install:
+      pip: false
     default_modes:
       spec_decoding: mtp
     extra_args: *mxfp8_args
@@ -252,6 +303,13 @@ presets:
     default: true
     select: { frontend: python }
     env: { ASCEND_RT_VISIBLE_DEVICES: '0,1' }
+  ascend_a3_w4a8c8_tp1:
+    label: A3 W4A8C8 TP1
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [ascend_w4a8c8_a3]
+    default: true
+    select: { frontend: python }
   ascend_950dt_mxfp8_tp1:
     label: 950DT MXFP8 TP1
     hardware: ascend_950dt
@@ -793,7 +851,7 @@ notes:
       PREFILL_NODE_1 and DECODE_NODE_1 to the same service IP and keep
       Ascend Router and MooncakeConnectorV2 selected. Choose MemCache
       only for pooled validation.
-      The C8 checkpoint is only covered by the single-node example.
+      The C8 checkpoints are only covered by the single-node examples.
 
 guide_sections:
   ascend: |
@@ -811,16 +869,32 @@ guide_sections:
       with TP2, EP and three MTP tokens. Set the visible IDs to the selected pair.
     - 950DT uses one NPU for [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8).
       Only the [C8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8)
-      uses MXFP8 KV storage. Allow time for static kernel compilation.
+      uses MXFP8 KV storage.
     - Send requests to port 8000 with model name `qwen3.6` for these quantized
       configurations. Tool calling, reasoning and encoder parallelism are opt-in.
 
+    ### Ascend A3 W4A8C8
+
+    Select **W4A8C8 (Ascend A3)** for single-node TP1.
+    To use a local copy, mount the checkpoint directory into the container and replace
+    the generated command's model ID with that directory's container path.
+    Disable ModelScope auto-download when using the mounted checkpoint.
+    Keep the safetensors shards, model configuration, tokenizer, and ModelSlim
+    quantization metadata together, including any optional rotation files.
+    The inspected checkpoint contains mixed W4A8/W8A8 tensors and uses
+    QK_INT8_DYNAMIC_V_INT8 for quantized attention. Use
+    `--quantization ascend --kv-cache-dtype int8` on a runtime that supports
+    that format. The profile reserves one 64 GB A3 device.
+
     For other deployments, use the [versioned scripts](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#5-online-service-deployment).
     Section 5.1 uses two logical devices on Atlas 300I Duo with FP16 and TP2.
-    For direct 1P1D, select `ascend_950dt_pd` (section 5.2, NPUs 0 and 1)
-    or `ascend_a3_pd` (section 5.3, NPUs 4–5 and 6–7). Run both workers
-    on one host. Use the same service IP for `PREFILL_NODE_1` and
-    `DECODE_NODE_1`. On 950DT, prepare `/etc/hixlep` before launching Docker.
+    For direct 1P1D, use the paired Prefill and Decode commands from the
+    [950DT preset](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=pd_cluster&preset=ascend_950dt_pd)
+    (section 5.2, NPUs 0 and 1) or the
+    [A3 preset](?hardware=ascend_910c&variant=ascend_w8a8_a3&strategy=pd_cluster&preset=ascend_a3_pd)
+    (section 5.3, NPUs 4–5 and 6–7). Run both workers on one host and use
+    the same service IP for `PREFILL_NODE_1` and `DECODE_NODE_1`.
+    On 950DT, prepare `/etc/hixlep` before launching Docker.
 
     To test section 5.4, choose the matching 1P1D MemCache preset on the
     W8A8 (A3) or W8A8 MXFP8 (950DT) checkpoint. It places both workers on the same host and

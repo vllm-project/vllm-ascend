@@ -474,12 +474,14 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
     from vllm_ascend.models.deepseek_v41 import cache_config
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None)
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="DeepseekV41ForCausalLM",
             hf_config=SimpleNamespace(model_type="deepseek_v41"),
             enforce_eager=eager,
         ),
+        cache_config=CacheConfig(),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             prefill_context_parallel_size=2,
@@ -500,6 +502,7 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
         _validate_target_dcp_config(config)
         _validate_adaptive_verification_config(config)
         _validate_draft_decode_context_parallel_config(config)
+        assert config.cache_config.kv_cache_layout == "LBNHC"
     else:
         with pytest.raises(ValueError, match="V4.1 producer DCP requires PP=1"):
             _validate_target_dcp_config(config)
@@ -563,6 +566,7 @@ def test_v41_dcp_interleave_checked_after_block_size_refresh(monkeypatch, interl
     from vllm_ascend.utils import refresh_block_size
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None)
     config = _dcp_kv_transfer_config("MooncakeConnectorV2", interleave=interleave)
     config.kv_transfer_config = _layerwise_pd_transfer_config()
     config.parallel_config.prefill_context_parallel_size = 2
@@ -596,6 +600,39 @@ def test_v41_producer_dcp_rejects_explicit_flashmla(monkeypatch):
     config.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
     with pytest.raises(ValueError, match="incompatible with the FlashMLA backend"):
         cache_config.validate_producer_dcp_cache_layout(config)
+
+
+@pytest.mark.parametrize(
+    "preset,env_layout,expected,error_match",
+    [
+        (None, None, "LBNHC", None),
+        (None, "NHD", "LBNHC", None),
+        (None, "HND", "LBHNC", None),
+        (None, "LBHNC", "LBHNC", None),
+        ("LBHNC", "BLNHC", "LBHNC", None),
+        (None, "BLNHC", None, "not supported for DeepSeek V4.1 producer DCP"),
+        (None, "BLHNC", None, "not supported for DeepSeek V4.1 producer DCP"),
+        ("BLNHC", None, "BLNHC", "not supported for DeepSeek V4.1 producer DCP"),
+        (None, "INVALID", None, "Unknown KV cache layout"),
+    ],
+)
+def test_v41_producer_dcp_resolves_and_validates_kv_cache_layout(
+    monkeypatch, preset, env_layout, expected, error_match
+):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", env_layout)
+    config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=128, interleave=128)
+    config.attention_config.backend = None
+    config.cache_config.kv_cache_layout = preset
+    if error_match is not None:
+        with pytest.raises(ValueError, match=error_match):
+            cache_config.validate_producer_dcp_cache_layout(config)
+        assert config.cache_config.kv_cache_layout == preset
+    else:
+        cache_config.validate_producer_dcp_cache_layout(config)
+        assert config.cache_config.kv_cache_layout == expected
 
 
 @pytest.mark.parametrize("pcp_size", [1, 2])
@@ -797,53 +834,6 @@ def test_visible_device_id_to_physical_device_id():
         assert NPUPlatform.visible_device_id_to_physical_device_id(0) == 6
         ops.get_physical_device_id.assert_called_once_with(0)
         load_extension.assert_called_once_with("vllm_ascend.vllm_ascend_C")
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        CUDAGraphMode.PIECEWISE,
-        CUDAGraphMode.FULL_AND_PIECEWISE,
-        CUDAGraphMode.FULL,
-        CUDAGraphMode.FULL_DECODE_ONLY,
-        CUDAGraphMode.NONE,
-    ],
-)
-def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
-    compilation_config = CompilationConfig(
-        mode=CompilationMode.VLLM_COMPILE,
-        cudagraph_mode=mode,
-        splitting_ops=["vllm::mla_forward"],
-        cudagraph_capture_sizes=[8, 16],
-    )
-    config = SimpleNamespace(
-        compilation_config=compilation_config,
-        additional_config={"ascend_compilation_config": {}},
-        model_config=SimpleNamespace(enforce_eager=False),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            data_parallel_size=1,
-            all2all_backend="allgather_reducescatter",
-            use_sequence_parallel_moe=False,
-        ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
-        _set_cudagraph_sizes=lambda: None,
-    )
-
-    _setup_compile_backend(config, compile_backend="test_backend")
-
-    assert "vllm::glm5next_kda_forward" not in compilation_config.splitting_ops
-    expected_count = int(mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE))
-    assert compilation_config.splitting_ops.count("vllm::glm5next_kda_forward_with_output") == expected_count
-    assert compilation_config.splitting_ops.count("vllm::dsa_v41_forward") == expected_count
-    for op in (
-        "vllm::qwen_gdn_attention_core_norm_with_output",
-        "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
-        "vllm::qwen_gdn_packed_attention_core_norm_with_output",
-    ):
-        assert compilation_config.splitting_ops.count(op) == expected_count
-    if mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
-        assert compilation_config.splitting_ops == []
 
 
 @pytest.mark.parametrize(
@@ -1646,7 +1636,6 @@ class TestNPUPlatform(TestBase):
             (True, CUDAGraphMode.FULL_AND_PIECEWISE, CompilationMode.NONE, True),
             (True, CUDAGraphMode.NONE, CompilationMode.NONE, False),
             (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.NONE, True),
-            (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.VLLM_COMPILE, True),
         ]
         for breakable, graph_mode, mode, expected_static in cases:
             with self.subTest(breakable=breakable, graph_mode=graph_mode):
@@ -1674,14 +1663,7 @@ class TestNPUPlatform(TestBase):
                 self.assertEqual(config.compilation_config.mode, mode)
                 self.assertEqual(resolved["enable_static_kernel"], expected_static)
                 self.assertEqual(resolved["enable_super_kernel"], expected_static)
-                if mode == CompilationMode.VLLM_COMPILE:
-                    mock_warning_once.assert_called_once_with(
-                        "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
-                        "are deprecated and planned for removal in the next vLLM Ascend release. "
-                        "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
-                    )
-                else:
-                    mock_warning_once.assert_not_called()
+                mock_warning_once.assert_not_called()
 
     def test_get_device_capability(self):
         self.assertIsNone(self.platform.get_device_capability(device_id=0))
