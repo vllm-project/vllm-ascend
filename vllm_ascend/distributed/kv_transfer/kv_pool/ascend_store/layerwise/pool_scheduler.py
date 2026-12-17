@@ -17,9 +17,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
-    memcache_meta_prefetch_configured,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
@@ -102,10 +99,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             and backend_name == "memcache"
             and parallel_config.distributed_executor_backend == "mp"
         )
-        self._wait_for_ssd_prefetch = self.use_scheduler_lookup and memcache_meta_prefetch_configured()
-        self._ssd_pending: dict[str, tuple[int, tuple[BlockHash, ...], LoadSpec, tuple[int | None, bool], float]] = {}
-        self._ssd_probe_client = None
-        self._ssd_parallel_config = parallel_config
         self._read_lease_ids = count()
         self._read_lease_worker_count = parallel_config.world_size
         # event_id -> (leased keys, remaining worker completions, local expiry on the monotonic clock).
@@ -172,87 +165,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 public_keys.update(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
         return public_keys
 
-    def _ssd_prefetch_pending(self, keys: list[str]) -> bool:
-        infos = self.store_scheduler.batch_get_resident_key_info(keys)
-        if infos is None or len(infos) != len(keys):
-            return False
-        ssd_media_type = 2
-        ssd_keys = [
-            key
-            for key, info in zip(keys, infos, strict=True)
-            if info is not None and info.size() > 0 and ssd_media_type in info.type_list()
-        ]
-        if not ssd_keys:
-            return False
-
-        # Keep readiness probes separate from the real step's read leases.
-        # Removing a probe lease must not remove an in-flight Worker's lease.
-        if self._ssd_probe_client is None:
-            assert self.layerwise_backend is not None
-            self._ssd_probe_client = self.layerwise_backend.create_scheduler_client(self._ssd_parallel_config)
-        results = self._ssd_probe_client.batch_add_lease(ssd_keys, LAYERWISE_READ_LEASE_TTL_MS)
-        if results is None or len(results) != len(ssd_keys):
-            return False
-        acquired = [key for key, status in zip(ssd_keys, results, strict=True) if status == 0]
-        if acquired:
-            self._ssd_probe_client.batch_remove_lease(acquired)
-        # -3101 is the SDK's state mismatch for a GVA still being populated.
-        return -3101 in results and all(status in (0, -3101) for status in results)
-
-    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
-        if not self._wait_for_ssd_prefetch or not self.enable_lookup:
-            return super().get_num_new_matched_tokens(request, num_computed_tokens)
-
-        request_id = request.request_id
-        block_hashes = tuple(request.block_hashes)
-        now = time.monotonic()
-        pending = self._ssd_pending.get(request_id)
-        same_prefix = pending is not None and pending[:2] == (num_computed_tokens, block_hashes)
-        if same_prefix:
-            assert pending is not None
-            _, _, spec, result, retry_at = pending
-            if now < retry_at:
-                return None, False
-        else:
-            result = super().get_num_new_matched_tokens(request, num_computed_tokens)
-            spec = self.load_specs.get(request_id)
-
-        if spec is not None and (result[0] or spec.can_load):
-            pool_hit_tokens = spec.kvpool_cached_tokens if self.use_eagle else spec.pool_hit_tokens
-            keys = sorted(
-                self._scheduler_request_read_keys(
-                    request.block_hashes,
-                    spec,
-                    pool_hit_tokens,
-                    {group_id: set() for group_id in self.cacheable_group_ids},
-                )
-            )
-            try:
-                wait_for_prefetch = bool(keys) and self._ssd_prefetch_pending(keys)
-            except Exception:
-                logger.warning("MemCache prefetch readiness probe failed; using worker lookup", exc_info=True)
-                wait_for_prefetch = False
-            if wait_for_prefetch:
-                self._ssd_pending[request_id] = num_computed_tokens, block_hashes, spec, result, time.monotonic() + 0.02
-                self.load_specs.pop(request_id, None)
-                if not same_prefix:
-                    logger.info("FRC_LEASE_GATE deferred request=%s keys=%d", request_id, len(keys))
-                return None, False
-            self.load_specs[request_id] = spec
-
-        if self._ssd_pending.pop(request_id, None) is not None:
-            logger.info("FRC_LEASE_GATE resumed request=%s hbm_tokens=%d", request_id, num_computed_tokens)
-        return result
-
-    def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
-        self._ssd_pending.pop(request.request_id, None)
-        return super().request_finished(request, block_ids)
-
-    def request_finished_all_groups(
-        self, request: Request, block_ids: tuple[list[int], ...]
-    ) -> tuple[bool, dict[str, Any] | None]:
-        self._ssd_pending.pop(request.request_id, None)
-        return super().request_finished_all_groups(request, block_ids)
+    def _get_scheduler_key_info(self, keys: list[str]) -> list[Any] | None:
+        return self.store_scheduler.batch_get_key_info(keys)
 
     def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
         prepare_start_monotonic = time.monotonic()
@@ -272,12 +186,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             return None
 
         try:
-            # SSD-only keys are picked up by the worker's existing load fallback.
-            key_info_results = (
-                self.store_scheduler.batch_get_resident_key_info(lookup_keys)
-                if self._wait_for_ssd_prefetch
-                else self.store_scheduler.batch_get_key_info(lookup_keys)
-            )
+            key_info_results = self._get_scheduler_key_info(lookup_keys)
             if key_info_results is None or len(key_info_results) != len(lookup_keys):
                 return None
             key_gva_map: dict[str, int] = {}
@@ -303,8 +212,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         except Exception:
             logger.warning("Scheduler GVA read preparation failed; using worker lookup", exc_info=True)
             return None
-        if self._wait_for_ssd_prefetch:
-            logger.info("FRC_LEASE_GATE dispatch probed=%d leased=%d", len(lookup_keys), len(leased_gva_map))
+        logger.debug("Scheduler GVA dispatch probed=%d leased=%d", len(lookup_keys), len(leased_gva_map))
         if not leased_gva_map:
             return None
         event_id = next(self._read_lease_ids)
