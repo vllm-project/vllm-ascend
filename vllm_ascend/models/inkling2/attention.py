@@ -5,11 +5,14 @@ import math
 
 import torch
 import torch.nn.functional as F
+import torch_npu
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import divide, get_tp_group, tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
+
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
 from .sconv import GraphVisitCache, PagedVisitCache, kv_conv
 
@@ -28,6 +31,37 @@ def shard_attention_weight(name, tensor, rank, world_size):
     axis = 1 if name == "attn.wo_ud.weight" or name.endswith(".static_w") else 0
     width = divide(tensor.size(axis), world_size)
     return tensor.narrow(axis, rank * width, width).contiguous()
+
+
+def _paged_fia(q, relative, sink, kc, vc, positions, blocks, lengths, window, mask):
+    """Paged BNSD decode with Inkling's relative scores and query-dependent sink."""
+    page_size = kc.shape[1]
+    delta = positions[:, None, None] - torch.arange(blocks.shape[1] * page_size, device=q.device)
+    bias_range = relative.shape[-1]
+    index = delta.clamp(0, bias_range - 1).expand(-1, q.shape[1], -1)
+    bias = relative.gather(-1, index).masked_fill((delta < 0) | (delta >= bias_range), 0)
+    result, lse = torch_npu.npu_fused_infer_attention_score_v2(
+        query=q.unsqueeze(2),
+        key=kc.flatten(2),
+        value=vc.flatten(2),
+        pse_shift=bias.unsqueeze(2),
+        block_table=blocks,
+        block_size=page_size,
+        input_layout="BNSD",
+        actual_seq_qlen=[1] * len(q),
+        actual_seq_kvlen=lengths,
+        num_query_heads=q.shape[1],
+        num_key_value_heads=kc.shape[2],
+        softmax_scale=q.shape[-1] ** -0.5,
+        atten_mask=mask if window else None,
+        sparse_mode=4 if window else 0,
+        pre_tokens=window - 1 if window else 2147483647,
+        next_tokens=0,
+        return_softmax_lse=True,
+    )
+    # The sink adds a softmax term with zero value. Restore it using the
+    # log-sum-exp over the real keys, before applying the query's output gate.
+    return result.squeeze(2).float() * (lse.reshape_as(sink) - sink).sigmoid().unsqueeze(-1)
 
 
 class AscendInkling2Attention(nn.Module):
@@ -104,6 +138,27 @@ class AscendInkling2Attention(nn.Module):
                 use_bnsd=owner.impl.use_bnsd_kv_cache,
             )
         window = owner.sliding_window or 0
+        if count and md.attn_state == AscendAttentionState.DecodeOnly and md.max_query_len == 1:
+            lengths = md.seq_lens_list[:count]
+            pages = math.ceil(max(lengths) / kc.shape[1])
+            relative = (r[:count].float() @ projection.float()).bfloat16()
+            out[:count].copy_(
+                _paged_fia(
+                    q[:count],
+                    relative,
+                    sink[:count],
+                    kc,
+                    vc,
+                    cache.positions[:count],
+                    md.block_tables[:count, :pages].contiguous(),
+                    lengths,
+                    window,
+                    md.attn_mask,
+                )
+            )
+            out[count:].zero_()
+            return
+
         # Tiled prefill reads only the prefix. Current rows may have no
         # physical slot when the scheduler already evicted their window.
         start = 0

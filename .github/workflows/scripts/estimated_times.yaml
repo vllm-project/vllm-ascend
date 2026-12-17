@@ -10,6 +10,7 @@
 
 estimated_times:
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_inkling2_cache.py: 60
+  tests/e2e/nightly/single_node/ops/singlecard_ops/test_inkling2_fia.py: 30
   tests/e2e/nightly/single_node/model_runner_v2/test_inkling2.py: 600
   tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60

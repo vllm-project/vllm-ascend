@@ -44,6 +44,7 @@ curated_tests:
   # A5 (Ascend 950) curated test suite
   a5:
     - tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_inkling2_cache.py
+    - tests/e2e/nightly/single_node/ops/singlecard_ops/test_inkling2_fia.py
     - tests/e2e/nightly/single_node/model_runner_v2/test_inkling2.py
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
@@ -124,7 +125,7 @@ accuracy_tests:
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
   # Inkling paged cache kernels are enabled for Ascend 950.
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_inkling2_cache\.py$:
+  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_inkling2_(cache|paged)\.py$:
     default: a5-4
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two devices on the smallest available A5 runner.
