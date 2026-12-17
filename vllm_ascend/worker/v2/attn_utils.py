@@ -379,6 +379,7 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     draft_index: int = 0,
+    mtp_reuses_topk: bool = False,
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
@@ -445,6 +446,9 @@ def build_attn_metadata(
     # TODO(vllm-project/vllm#74277): Revisit/drop local active_seq_lens and
     # slot_mapping_rows handling once vllm-ascend aligns with upstream build_attn_metadata.
     active_seq_lens = seq_lens if seq_lens.shape[0] == num_reqs else seq_lens[:num_reqs]
+    # Ordered BF16 and FP8 use the same scheduler. Never keep its result
+    # across two builds: full graph replay updates lengths in place.
+    ordered_qli_schedules: dict[object, Any] = {}
     # Reuse pre-sliced 1D row views when provided to avoid per-group tensor slicing.
     group_slot_mappings: tuple[torch.Tensor, ...] | torch.Tensor = (
         slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
@@ -515,6 +519,8 @@ def build_attn_metadata(
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
             draft_index=draft_index,
+            ordered_qli_schedules=ordered_qli_schedules,
+            mtp_reuses_topk=mtp_reuses_topk,
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
             positions=positions,
