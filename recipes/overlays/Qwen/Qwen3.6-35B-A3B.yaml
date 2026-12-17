@@ -229,6 +229,8 @@ variants:
     supported_frontends: [python]
     tp: 1
     min_vllm_version: 0.34.0
+    install:
+      pip: false
     default_modes:
       spec_decoding: mtp
     extra_args: &mxfp8_args
@@ -279,6 +281,8 @@ variants:
     supported_frontends: [python]
     tp: 1
     min_vllm_version: 0.34.0
+    install:
+      pip: false
     default_modes:
       spec_decoding: mtp
     extra_args: *mxfp8_args
