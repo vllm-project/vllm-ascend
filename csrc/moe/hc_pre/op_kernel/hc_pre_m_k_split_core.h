@@ -91,6 +91,17 @@ public:
         }
     }
 
+    __aicore__ inline void ReleaseCastBuffer()
+    {
+        // The vector cores can reuse the cast buffer once the cube's MTE2
+        // reads finish. Intermediate K tiles do not issue a FIX transfer.
+        if constexpr (batchInvariant) {
+            CrossCoreSetFlag<SYNC_MODE2, PIPE_MTE2>(SYNC_AIC_TO_AIV_FLAG);
+        } else {
+            CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
+        }
+    }
+
     // 单个 m-chunk 的完整 k 循环(原 Process 的 m 循环体). b1/a1 预取状态每 chunk 组重置,
     // 跨 m-chunk 调用间不残留预取依赖. cvLoopIdx_ 跨调用连续, 维持 ws1 双 buffer 槽位交替.
     __aicore__ inline void ProcessMChunk(uint64_t mGmOffset, uint64_t mGmEndOffset,
@@ -144,7 +155,7 @@ public:
                 cubeCompute_.SetBL1Mte1ToMte2Flag();
                 b1Prefetched = preloadNextB1;
                 a1Prefetched = preloadNextB1;
-                CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
+                ReleaseCastBuffer();
             } else {
                 CrossCoreWaitFlag(SYNC_AIC_TO_AIV_FLAG);
                 // vec.compute();
@@ -186,8 +197,8 @@ public:
     {
         if ASCEND_IS_AIC{
             // 初始设置
-            CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
-            CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
+            ReleaseCastBuffer();
+            ReleaseCastBuffer();
         }
 
         uint64_t mGmBaseOffset = 0;

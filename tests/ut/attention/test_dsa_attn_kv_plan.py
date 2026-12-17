@@ -89,6 +89,18 @@ def test_a5_bf16_plan_uses_sparse_flash_mla():
         )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_batch_invariant_only_applies_to_native_shared_kv(enabled):
+    with mock.patch("vllm.envs.VLLM_BATCH_INVARIANT", enabled):
+        with _on(AscendDeviceType.A3):
+            plan = get_dsa_attn_kv_plan(_config(True))
+            assert plan.get_dsa_sparse_attn_base_kwargs()["batch_invariant"] is enabled
+            assert "batch_invariant" not in plan.get_dsa_sparse_attn_metadata_kwargs("npu:0")
+        with _on(AscendDeviceType.A5):
+            plan = get_dsa_attn_kv_plan(_config(True))
+            assert "batch_invariant" not in plan.get_dsa_sparse_attn_base_kwargs()
+
+
 def test_non_a5_plan_preserves_shared_kv_runtime_kwargs():
     with _on(AscendDeviceType.A3):
         plan = get_dsa_attn_kv_plan(_config(True))

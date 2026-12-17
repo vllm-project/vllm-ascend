@@ -13,18 +13,8 @@
  * \brief
  */
 
-#include <cstdlib>
 #include "sparse_attn_sharedkv_tiling.h"
 #include "../op_kernel/sparse_attn_sharedkv_template_tiling_key.h"
-
-namespace {
-bool BatchInvariantEnabled()
-{
-    const char *value = std::getenv("VLLM_BATCH_INVARIANT");
-    return value != nullptr && std::strtol(value, nullptr, 10) != 0;
-}
-}
-
 
 using namespace ge;
 using namespace AscendC;
@@ -1676,7 +1666,8 @@ ge::graphStatus SparseAttnSharedkvTiling::DoOpTiling(SASTilingInfo *tilingInfo)
     workSpaces[0] = workspaceSize;
 
     // -------------set tilingdata-----------------
-    tilingData_.baseParams.set_batchInvariant(BatchInvariantEnabled() && context_->GetDeterministicLevel() == 3);
+    const auto *batchInvariant = context_->GetAttrs()->GetAttrPointer<bool>(BATCH_INVARIANT_ATTR_INDEX);
+    tilingData_.baseParams.set_batchInvariant(batchInvariant != nullptr && *batchInvariant);
     tilingData_.baseParams.set_batchSize(tilingInfo->bSize);
     tilingData_.baseParams.set_kvSeqSize(tilingInfo->s2Size);
     tilingData_.baseParams.set_qSeqSize(tilingInfo->s1Size);

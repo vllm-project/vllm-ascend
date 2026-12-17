@@ -15,13 +15,6 @@
 # limitations under the License.
 #
 
-from vllm import envs
-
-if envs.VLLM_BATCH_INVARIANT:
-    import torch_npu
-
-    torch_npu.npu.set_deterministic_level(3)
-
 from vllm.triton_utils import HAS_TRITON
 
 import vllm_ascend.patch.worker.patch_worker_profiler  # noqa

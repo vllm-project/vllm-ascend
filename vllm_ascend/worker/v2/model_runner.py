@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+from vllm import envs as vllm_envs
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import VllmConfig
@@ -34,7 +35,6 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
-import vllm.envs as vllm_envs
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
@@ -1251,7 +1251,12 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state.num_new_sampled_tokens_per_step,
         )
 
-        if vllm_envs.VLLM_BATCH_INVARIANT and self.use_pp and self.num_speculative_steps == 0:
+        if (
+            vllm_envs.VLLM_BATCH_INVARIANT
+            and self.use_pp
+            and self.num_speculative_steps == 0
+            and not self.vllm_config.scheduler_config.async_scheduling
+        ):
             _apply_scheduled_pp_decode_ids(
                 self.input_buffers.input_ids,
                 req_ids,

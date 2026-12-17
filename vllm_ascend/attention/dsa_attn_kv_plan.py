@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 import torch_npu
+from vllm import envs
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
@@ -251,7 +252,7 @@ def get_dsa_attn_kv_plan(vllm_config, compress_ratio: int = 1) -> DsaAttnKvPlan:
             requires_block_offset_slots=True,
             sparse_attn_op=torch.ops._C_ascend.npu_sparse_attn_sharedkv,
             sparse_attn_metadata_op=torch.ops._C_ascend.npu_sparse_attn_sharedkv_metadata,
-            sparse_attn_base_kwargs={},
+            sparse_attn_base_kwargs={"batch_invariant": envs.VLLM_BATCH_INVARIANT},
             sparse_attn_metadata_kwargs={},
             include_metadata_device=True,
             applies_sparse_attn_runtime_kwargs=True,

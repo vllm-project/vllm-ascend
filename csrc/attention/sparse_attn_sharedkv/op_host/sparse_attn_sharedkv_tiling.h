@@ -98,6 +98,7 @@ constexpr uint32_t ATTR_ORI_WIN_RIGHT_INDEX = 7;
 constexpr uint32_t ATTR_LAYOUT_Q_INDEX = 8;
 constexpr uint32_t ATTR_LAYOUT_KV_INDEX = 9;
 constexpr uint32_t ATTR_RETURN_SOFTMAX_LSE = 10;
+constexpr uint32_t BATCH_INVARIANT_ATTR_INDEX = 11;
 
 // Dim Index
 constexpr uint32_t DIM_IDX_ONE = 1;

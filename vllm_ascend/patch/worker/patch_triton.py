@@ -168,76 +168,9 @@ thinking_budget._load_effective_token = _load_effective_token_ascend
 thinking_budget._update_committed_marker_cache_kernel = _update_committed_marker_cache_kernel_ascend
 trace_replay.apply_trace_tokens = apply_trace_tokens
 
-import vllm.v1.worker.utils as vllm_worker_utils  # noqa: E402
-
-def _launch_zero_kv_blocks_in_chunks(
-    grid, seg_addrs, seg_block_strides, seg_page_sizes, block_ids, **kwargs
-):
-    max_grid_size = 65535
-    n_blocks, n_segments, max_chunks = grid
-    block_batch = min(n_blocks, max_grid_size)
-    segment_batch = min(n_segments, max(1, max_grid_size // block_batch))
-    for block_start in range(0, n_blocks, block_batch):
-        block_stop = min(block_start + block_batch, n_blocks)
-        block_count = block_stop - block_start
-        for segment_start in range(0, n_segments, segment_batch):
-            segment_stop = min(segment_start + segment_batch, n_segments)
-            segment_count = segment_stop - segment_start
-            chunk_batch = max(1, max_grid_size // (block_count * segment_count))
-            for chunk_start in range(0, max_chunks, chunk_batch):
-                chunk_stop = min(chunk_start + chunk_batch, max_chunks)
-                _chunked_zero_kv_blocks_kernel[
-                    block_count,
-                    segment_count,
-                    chunk_stop - chunk_start,
-                ](
-                    seg_addrs[segment_start:segment_stop],
-                    seg_block_strides[segment_start:segment_stop],
-                    seg_page_sizes[segment_start:segment_stop],
-                    block_ids[block_start:block_stop],
-                    chunk_offset_base=chunk_start,
-                    **kwargs,
-                )
-
-
-def _zero_kv_blocks_with_chunk_offset(
-    seg_addrs_ptr,
-    seg_block_strides_ptr,
-    seg_page_sizes_ptr,
-    block_ids_ptr,
-    BLOCK_SIZE: tl.constexpr,
-    chunk_offset_base,
-):
-    block_index = tl.program_id(0)
-    segment_index = tl.program_id(1)
-    chunk_index = tl.program_id(2) + chunk_offset_base
-    block_stride_el = tl.load(seg_block_strides_ptr + segment_index)
-    page_size_el = tl.load(seg_page_sizes_ptr + segment_index)
-    chunk_offset = chunk_index.to(tl.int64) * BLOCK_SIZE
-    if chunk_offset >= page_size_el:
-        return
-    block_id = tl.load(block_ids_ptr + block_index)
-    seg_addr = tl.load(seg_addrs_ptr + segment_index)
-    ptr = tl.cast(seg_addr, tl.pointer_type(tl.int32))
-    block_offset = block_id.to(tl.int64) * block_stride_el.to(tl.int64)
-    cols = chunk_offset + tl.arange(0, BLOCK_SIZE).to(tl.int64)
-    tl.store(
-        ptr + block_offset + cols,
-        tl.zeros([BLOCK_SIZE], dtype=tl.int32),
-        mask=cols < page_size_el,
-    )
-
-
-_chunked_zero_kv_blocks_kernel = triton.jit(_zero_kv_blocks_with_chunk_offset)
-
-
-class _ZeroKVBlocksLauncher:
-    def __getitem__(self, grid):
-        def launch(*args, **kwargs):
-            return _launch_zero_kv_blocks_in_chunks(grid, *args, **kwargs)
-
-        return launch
-
-
 if vllm_envs.VLLM_BATCH_INVARIANT:
-    vllm_worker_utils._zero_kv_blocks_kernel = _ZeroKVBlocksLauncher()
+    from vllm.v1.worker import utils as worker_utils
+
+    from vllm_ascend.ops.triton.zero_kv_blocks import ZeroKVBlocksLauncher
+
+    worker_utils._zero_kv_blocks_kernel = ZeroKVBlocksLauncher(worker_utils._zero_kv_blocks_kernel)

@@ -14,7 +14,6 @@
  * \brief
  */
 
-#include <cstdlib>
 #include <numeric>
 #include <functional>
 #include <algorithm>
@@ -23,15 +22,6 @@
 #include "err/ops_err.h"
 #include "register/op_def_registry.h"
 #include "compressor_tiling.h"
-
-namespace {
-bool BatchInvariantEnabled()
-{
-    const char *value = std::getenv("VLLM_BATCH_INVARIANT");
-    return value != nullptr && std::strtol(value, nullptr, 10) != 0;
-}
-}
-
 
 using namespace ge;
 using namespace AscendC;
@@ -1026,7 +1016,8 @@ CMP_EXTERN_C ge::graphStatus TilingCompressor(gert::TilingContext *context)
     if (compressorTiling.RunBigKernelTiling(tilingData) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    tilingData->baseParams.batchInvariant = BatchInvariantEnabled() && context->GetDeterministicLevel() == 3;
+    const auto *batchInvariant = context->GetAttrs()->GetAttrPointer<bool>(BATCH_INVARIANT_ATTR_INDEX);
+    tilingData->baseParams.batchInvariant = batchInvariant != nullptr && *batchInvariant;
     context->SetTilingKey(compressorContext.tilingKey);
     context->SetBlockDim(compressorContext.blockDim);
     OP_LOGI(compressorContext.opName, "block dim: %u.", compressorContext.blockDim);

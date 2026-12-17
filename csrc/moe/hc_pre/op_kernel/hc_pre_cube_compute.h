@@ -331,9 +331,13 @@ __aicore__ inline void HC_PRE_CUBE_COMPUTE_TEMPLATE_CLASS::ComputeL0Pairs(
 
         WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
         LoadBToL0B(firstKOffset % mmParams.xWsKSize, innerK, l1bLoopIdx_, mmParams);
-        if constexpr (!batchInvariant) { AscendC::SetHF32Mode(1); }
+        if constexpr (!batchInvariant) {
+            AscendC::SetHF32Mode(1);
+        }
         MmadAB(firstKOffset, innerK, firstIsLast, mmParams);
-        if constexpr (!batchInvariant) { AscendC::SetHF32Mode(0); }
+        if constexpr (!batchInvariant) {
+            AscendC::SetHF32Mode(0);
+        }
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
         l0bLoopIdx_++;
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0A + l0aLoopIdx_ % L0A_BUF_NUM);
@@ -357,15 +361,21 @@ __aicore__ inline void HC_PRE_CUBE_COMPUTE_TEMPLATE_CLASS::ComputeL0Pairs(
 
         WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
         LoadBToL0B(secondKOffset % mmParams.xWsKSize, innerK, l1bLoopIdx_, mmParams);
-        if constexpr (!batchInvariant) { AscendC::SetHF32Mode(1); }
+        if constexpr (!batchInvariant) {
+            AscendC::SetHF32Mode(1);
+        }
         MmadAB(secondKOffset, innerK, secondIsLast, mmParams);
-        if constexpr (!batchInvariant) { AscendC::SetHF32Mode(0); }
+        if constexpr (!batchInvariant) {
+            AscendC::SetHF32Mode(0);
+        }
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
         l0bLoopIdx_++;
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0A + l0aLoopIdx_ % L0A_BUF_NUM);
         l0aLoopIdx_++;
     }
-    AscendC::SetHF32Mode(0);
+    if constexpr (batchInvariant) {
+        AscendC::SetHF32Mode(0);
+    }
 }
 
 HC_PRE_CUBE_COMPUTE_TEMPLATE_PARAM
