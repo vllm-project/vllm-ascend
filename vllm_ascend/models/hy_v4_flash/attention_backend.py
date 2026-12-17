@@ -582,9 +582,11 @@ def _use_dense_prefill_gemm(layer, query, kv):
         return False
 
     match query.shape, kv.shape:
-        case (num_queries, local_heads, _), (num_keys, kv_width):
+        case (num_queries, local_heads, query_width), (num_keys, kv_width):
+            if query_width != layer.kv_width or kv_width < layer.kv_width:
+                return False
             score_elements = local_heads * num_queries * num_keys
-            return kv_width >= layer.kv_width and score_elements <= _DENSE_PREFILL_MAX_SCORE_ELEMENTS
+            return score_elements <= _DENSE_PREFILL_MAX_SCORE_ELEMENTS
         case _:
             return False
 
@@ -1001,6 +1003,8 @@ def _attend_eager(
                 query_fp32=cast(torch.Tensor, prefill_query)[lo - start : hi - start] if reuse_window else None,
                 fuse_prefill_logits=early_fusion and reuse_window,
             )
+            # Drop this chunk's reference before the next gather allocates its KV.
+            del kv_selected
             write_output(lo, hi, value)
         if loop_stop < stop:
             value = _attend_prefill_window_tail(
