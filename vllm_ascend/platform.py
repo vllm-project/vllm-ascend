@@ -46,6 +46,7 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
+from vllm_ascend.quantization.quant_type import NOVA_KV_CACHE_DTYPE
 
 # isort: off
 from vllm_ascend.utils import (
@@ -468,7 +469,18 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
-        backend = cls._select_attn_backend_cls(attn_selector_config)
+        # The selector carries the effective layer dtype, including draft overrides.
+        if getattr(attn_selector_config, "kv_cache_dtype", None) == NOVA_KV_CACHE_DTYPE:
+            if selected_backend is not None and getattr(selected_backend, "name", selected_backend) != "CUSTOM":
+                raise ValueError("NOVA-KV conflicts with an explicitly selected attention backend")
+            if any(
+                getattr(attn_selector_config, flag, False)
+                for flag in ("use_mla", "use_sparse", "use_compress", "use_pcp")
+            ):
+                raise ValueError("NOVA-KV requires dense decoder attention without context parallelism")
+            backend = "vllm_ascend.attention.attention_nova_kv.NovaKVAttentionBackend"
+        else:
+            backend = cls._select_attn_backend_cls(attn_selector_config)
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls
         # (vllm/platforms/rocm.py:594). Ascend selects its backend with a lookup
@@ -709,13 +721,6 @@ class NPUPlatform(Platform):
 
     @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
-        nova_options = (vllm_config.additional_config or {}).get("nova_kv")
-        if nova_options is not None:
-            # Platform discovery precedes worker backend construction. Use the
-            # packed per-token size when balancing attention and Mamba pages.
-            from vllm_ascend.attention.attention_nova_kv import NovaKVAttentionBackend
-
-            backend_cls = NovaKVAttentionBackend
         if (
             vllm_config.model_config.use_mla
             and vllm_config.cache_config.cache_dtype in ("int8", "fp8")
@@ -933,6 +938,9 @@ class NPUPlatform(Platform):
 
         # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
         _update_compilation_modes(vllm_config, ascend_config)
+        from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv
+
+        validate_nova_kv(vllm_config, getattr(ascend_config, "nova_kv", None))
 
         # 7.Recompute cudagraph sizes and setup compile backend (vllm_config).
         _setup_compile_backend(

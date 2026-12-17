@@ -252,6 +252,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             isinstance(spec, AttentionSpec)
             and not is_hisparse_mla
             and getattr(attn_module, "align_kv_cache_with_mamba", True)
+            and getattr(attn_module.get_attn_backend(), "uses_nova_kv_cache", False) is not True
         ):
             attention_layer_names.append(layer_name)
             continue

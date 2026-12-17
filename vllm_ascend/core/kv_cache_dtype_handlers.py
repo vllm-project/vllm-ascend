@@ -17,6 +17,8 @@ import torch
 from vllm.config.cache import register_kv_cache_dtype
 from vllm.v1.kv_cache_interface import KVQuantMode
 
+from vllm_ascend.quantization.quant_type import NOVA_KV_CACHE_DTYPE
+
 
 @register_kv_cache_dtype("fp8")
 class Fp8AscendHandler:
@@ -92,6 +94,19 @@ class Hif8AscendHandler:
     """HIF8 latent payload stored as raw uint8 bytes in the MLA page layout."""
 
     name = "hif8"
+
+    def torch_dtype(self) -> torch.dtype:
+        return torch.uint8
+
+    def quant_mode(self):
+        return KVQuantMode.CUSTOM
+
+
+@register_kv_cache_dtype(NOVA_KV_CACHE_DTYPE)
+class NovaKVAscendHandler:
+    """Packed K/V indices and scales are managed by the NOVA-KV backend."""
+
+    name = NOVA_KV_CACHE_DTYPE
 
     def torch_dtype(self) -> torch.dtype:
         return torch.uint8

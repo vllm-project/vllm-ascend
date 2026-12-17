@@ -640,6 +640,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.is_kv_producer = (
             self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.is_kv_producer
         )
+        self._init_kv_cache_dtype(kv_cache_dtype, logits_soft_cap)
+        self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
+        self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
+        self.sinks = sinks
+        self.layerIndex = 0
+        # Some mixed-attention models cannot rely on the iteration order of
+        # attn_metadata during graph replay. Record the captured layer name only
+        # for that path.
+        self._layer_name: str | None = None
+
+    def _init_kv_cache_dtype(self, kv_cache_dtype: str, logits_soft_cap: float | None) -> None:
         self.kv_cache_dtype = kv_cache_dtype_str_to_dtype(kv_cache_dtype, self.vllm_config.model_config)
         self.enable_c8_quant = self.vllm_config.quant_config is not None and getattr(
             self.vllm_config.quant_config, "enable_c8_quant", False
@@ -664,14 +675,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type, QFA INT8) or C8 "
                     "(kv_cache_type), or run with --kv-cache-dtype mxfp8."
                 )
-        self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
-        self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
-        self.sinks = sinks
-        self.layerIndex = 0
-        # Some mixed-attention models cannot rely on the iteration order of
-        # attn_metadata during graph replay. Record the captured layer name only
-        # for that path.
-        self._layer_name: str | None = None
 
     @property
     def use_bnsd_kv_cache(self) -> bool:

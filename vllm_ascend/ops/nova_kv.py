@@ -106,7 +106,7 @@ def _select_history_rows(views, page_table, start, end):
     if row_bytes != page_bytes:
         offsets = torch.arange(page_bytes // row_bytes, device=key.device, dtype=torch.long)
         rows = rows[:, None] + offsets
-    selected = cache_rows.index_select(0, rows.flatten()).view(-1, page_size, heads, packet_size)
+    selected = cache_rows.index_select(0, rows.flatten()).view(-1, heads, page_size, packet_size)
     return tuple(
         plane.permute(0, 3, 1, 2).reshape(-1, *plane.shape[1:3])[offset : offset + end - start]
         for plane in planar_cache_views(selected)

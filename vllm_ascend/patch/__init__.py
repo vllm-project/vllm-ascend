@@ -1323,13 +1323,3 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
-
-# NOVA-KV (worker/patch_nova_kv.py)
-# Target: vllm.model_executor.layers.attention.attention.Attention.__init__
-# Why: the upstream constructor accepts a backend but cannot select it
-# from a per-model additional config.
-# How: select the backend for opt-in Qwen full attention at initialization.
-# Draft and recurrent layers retain their native implementations.
-# Related PR: https://github.com/vllm-project/vllm-ascend/pull/23051
-# Future plan: remove the wrapper when upstream exposes per-layer backend
-# selection.

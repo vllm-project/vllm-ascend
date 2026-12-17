@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """NOVA-KV inference limits and packed cache codec."""
 
+from vllm_ascend.quantization.quant_type import NOVA_KV_CACHE_DTYPE
+
 MAX_DECODE_REQUESTS = 32
 MAX_CONTEXT_TOKENS = 262144
 DECODE_QUERY_TILE = 16
 
 MAX_PREFILL_TOKENS = 8192
+
+
+def is_nova_kv(vllm_config) -> bool:
+    return getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == NOVA_KV_CACHE_DTYPE

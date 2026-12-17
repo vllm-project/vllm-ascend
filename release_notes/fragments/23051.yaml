@@ -3,8 +3,9 @@ entries:
   - category: feature
     text: >-
       Added experimental NOVA-KV 2-bit KV cache quantization for calibrated
-      dense Qwen3.5 D256 full attention on Ascend 950. Enable it through
-      nova_kv.artifact_path in additional configuration with Model Runner V2.
+      dense Qwen3.5 D256 full attention on Ascend 950. Select
+      --kv-cache-dtype nova_kv_2bit with Model Runner V2. The optional
+      nova_kv.artifact_path overrides the model's nova_kv/ directory.
       Both keys and values use four-dimensional vector quantization with
       independent FP16 codebooks. Historical tokens have no retained BF16
       window. Supply v2 artifacts from offline calibration.

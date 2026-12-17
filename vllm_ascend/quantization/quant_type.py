@@ -22,6 +22,9 @@ import QuantType without triggering heavy quantization package initialization.
 
 from enum import Enum
 
+# Shared by platform selection and dtype registration before method imports.
+NOVA_KV_CACHE_DTYPE = "nova_kv_2bit"
+
 
 class QuantType(Enum):
     """Quantization type enum for MoE schemes."""

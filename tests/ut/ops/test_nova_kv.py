@@ -86,7 +86,7 @@ def test_prefill_dispatch_uses_only_compressed_history(monkeypatch, old_length):
 
 def test_shuffled_page_gather_with_padding_and_offset():
     raw = torch.full((3, 128 * 134 + 64), 251, dtype=torch.uint8)
-    cache = raw[:, 32:-32].view(3, 128, 1, 134)
+    cache = raw[:, 32:-32].view(3, 1, 128, 134)
     views = planar_cache_views(cache)
     for page in range(3):
         for i, view in enumerate(views):

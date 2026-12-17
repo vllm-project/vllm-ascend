@@ -51,17 +51,34 @@ scalar-value or asymmetric artifacts before serving.
 ## Serve with compressed history
 
 ```bash
-VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /models/Qwen3.5 \
-  --tensor-parallel-size 2 --dtype bfloat16 --kv-cache-dtype auto \
+vllm serve /models/Qwen3.5 \
+  --tensor-parallel-size 2 --dtype bfloat16 --kv-cache-dtype nova_kv_2bit \
   --max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 8192 \
   --block-size 128 --enable-prefix-caching --no-async-scheduling \
-  --enable-chunked-prefill --enforce-eager \
-  --additional-config '{"nova_kv":{"artifact_path":"/data/nova-artifacts"}}'
+  --enable-chunked-prefill --enforce-eager
 ```
 
-Omitting `nova_kv` preserves native attention. When enabled, the only
-accepted option is `artifact_path`, the directory of matching v2 K/V
-codebooks. Remove older calibration, window and encoder tuning options.
+Use `--kv-cache-dtype nova_kv_2bit` or `LLM(kv_cache_dtype="nova_kv_2bit", ...)`
+to select the backend. By default, put the v2 files under `nova_kv/` in the
+local model directory. Every worker must see the same files.
+
+To use a separate directory, append the following option to the command above.
+
+```bash
+--additional-config '{"nova_kv":{"artifact_path":"/data/nova-artifacts"}}'
+```
+
+The explicit directory takes precedence. An invalid path stops startup.
+With `artifact_manifest.json`, use a local model directory. The runtime
+checks its `config.json` and each layer file against the SHA-256 digests. A matching
+configuration alone cannot establish that the weights are identical.
+Legacy v2 directories without a manifest emit a warning and retain the
+per-layer format and tensor checks. For these artifacts, a remote model ID
+requires an explicit local artifact directory.
+
+The path alone no longer enables compression. Add the dtype to existing
+launch scripts and remove calibration, window and encoder tuning options.
+`auto` and `bfloat16` without NOVA-KV options preserve native attention.
 
 ## Storage and execution
 
@@ -71,6 +88,10 @@ field add six bytes. The total is 134 bytes compared with 1,024 bytes for BF16.
 This 7.64× ratio describes the packet only. Codebooks, projection buffers,
 page padding, recurrent states, draft cache and temporary memory affect
 actual device capacity.
+
+When the MTP draft needs smaller kernel blocks, NOVA-KV splits each manager
+page into the corresponding number of kernel blocks and distributes padding
+evenly. The BF16 draft can increase physical padding in a shared pool.
 
 All retained target full-attention tokens use compressed pages, including
 the first and most recent tokens. There is no request-owned BF16 window.

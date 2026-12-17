@@ -46,7 +46,7 @@ _MEGA_MOE_SUPPORTED = None
 
 @config(config=ConfigDict(frozen=True, extra="forbid"))
 class NovaKVConfig:
-    """Experimental windowless NOVA-KV for calibrated full-attention layers."""
+    """Optional artifact directory override for --kv-cache-dtype nova_kv_2bit."""
 
     artifact_path: str
 

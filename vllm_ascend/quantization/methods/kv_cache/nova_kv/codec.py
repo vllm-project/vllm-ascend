@@ -53,7 +53,14 @@ class NovaKVCodec:
 
     @classmethod
     def load(cls, path: str, device: torch.device, rank: int, tp_size: int, heads: int):
-        data = torch.load(path, map_location="cpu", weights_only=True)
+        try:
+            data = torch.load(path, map_location="cpu", weights_only=True)
+            return cls._from_artifact(data, device, rank, tp_size, heads)
+        except (ValueError, RuntimeError) as exc:
+            raise ValueError(f"Invalid NOVA-KV artifact {path}: {exc}") from exc
+
+    @classmethod
+    def _from_artifact(cls, data, device, rank, tp_size, heads):
         if not isinstance(data, dict) or data.get("format_version") != FORMAT_VERSION:
             raise ValueError("Expected a NOVA-KV v2 artifact. Recalibrate legacy scalar-value artifacts.")
         if (

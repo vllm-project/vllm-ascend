@@ -21,14 +21,22 @@ def cache_views(raw: torch.Tensor, spec, kernel_block_size: int):
         raise ValueError("NOVA-KV cache pages must be complete and BF16 aligned")
     if spec.block_size * spec.num_kv_heads * packet_bytes(spec.head_size) > spec.page_size_bytes:
         raise ValueError("NOVA-KV page is smaller than its packed contents")
-    pages = raw.numel() // spec.page_size_bytes
-    shape = (pages, spec.block_size, spec.num_kv_heads, packet_bytes(spec.head_size))
-    if spec.block_size != kernel_block_size:
-        raise ValueError("NOVA-KV reference backend does not split kernel pages")
+    # An MTP draft can constrain the common kernel block to 128 tokens.
+    # Distribute physical padding evenly so a kernel block ID still indexes
+    # one complete K/V/scale packet plane. vLLM recognizes already split
+    # views by the kernel row count in the penultimate dimension.
+    if kernel_block_size <= 0 or spec.block_size % kernel_block_size:
+        raise ValueError("NOVA-KV kernel blocks must divide the manager block")
+    splits = spec.block_size // kernel_block_size
+    if spec.page_size_bytes % (2 * splits):
+        raise ValueError("NOVA-KV split pages must be evenly padded and BF16 aligned")
+    stride = spec.page_size_bytes // splits
+    pages = raw.numel() // stride
+    packet = packet_bytes(spec.head_size)
     return torch.as_strided(
         raw.view(torch.uint8),
-        shape,
-        (spec.page_size_bytes, spec.num_kv_heads * shape[-1], shape[-1], 1),
+        (pages, spec.num_kv_heads, kernel_block_size, packet),
+        (stride, kernel_block_size * packet, packet, 1),
     )
 
 
@@ -36,7 +44,7 @@ def planar_cache_views(cache):
     """Reinterpret allocator-owned pages, preserving padding between pages."""
     if cache.dtype != torch.uint8 or cache.ndim != 4 or cache.stride(-1) != 1:
         raise ValueError("NOVA-KV requires a four-dimensional packed byte cache")
-    pages, page, heads, packet = cache.shape
+    pages, heads, page, packet = cache.shape
     payload = (packet - 6) // 2
     if packet != 2 * payload + 6 or payload != 64 or page % 32:
         raise ValueError("compressed kernel requires dim=256 and page divisible by 32")

@@ -2,7 +2,6 @@
 """NOVA-KV 2-bit attention with paged K/V vector quantization."""
 
 from dataclasses import dataclass, replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import regex as re
@@ -11,7 +10,7 @@ from vllm import envs
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionType, MultipleOf
 
-from vllm_ascend.ascend_config import NovaKVConfig
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -20,7 +19,6 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.nova_kv import (
     bounded_fia_prefill,
     encode_and_store_kv,
@@ -32,9 +30,14 @@ from vllm_ascend.ops.nova_kv import (
 from vllm_ascend.ops.triton.nova_kv.encode import encode_and_store_decode_kv, prepare_encoder
 from vllm_ascend.ops.triton.nova_kv.metadata import compute_decode_bounds, prepare_verification
 from vllm_ascend.ops.triton.nova_kv.query import prepare_query_projection, project_query
-from vllm_ascend.quantization.methods.kv_cache.nova_kv import DECODE_QUERY_TILE, MAX_DECODE_REQUESTS
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import (
+    DECODE_QUERY_TILE,
+    MAX_DECODE_REQUESTS,
+    NOVA_KV_CACHE_DTYPE,
+)
 from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import cache_views, packet_bytes, planar_cache_views
 from vllm_ascend.quantization.methods.kv_cache.nova_kv.codec import NovaKVCodec
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import artifact_directory
 
 _ENCODE_GROUP = 1
 _PREFILL_KV_TOKENS = 32768
@@ -81,6 +84,7 @@ class NovaKVMetadataBuilder(AscendAttentionMetadataBuilder):
 
 class NovaKVAttentionBackend(AscendAttentionBackend):
     # Both code planes and the scales share the same padded page allocation.
+    supported_kv_cache_dtypes = [NOVA_KV_CACHE_DTYPE]
     supports_unified_kv_cache = False
     uses_nova_kv_cache = True
 
@@ -98,6 +102,8 @@ class NovaKVAttentionBackend(AscendAttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec):
+        if spec.head_size_v not in (None, spec.head_size):
+            raise ValueError("NOVA-KV requires equal key and value head dimensions")
         return replace(spec, dtype=torch.uint8, state_content_bytes=packet_bytes(spec.head_size))
 
     @staticmethod
@@ -112,10 +118,16 @@ class NovaKVAttentionImpl(AscendAttentionBackendImpl):
         super().__init__(*args, **kwargs)
         self._initialize_nova_state(self.vllm_config)
 
+    def _init_kv_cache_dtype(self, kv_cache_dtype: str, logits_soft_cap: float | None) -> None:
+        if kv_cache_dtype != NOVA_KV_CACHE_DTYPE:
+            raise ValueError(f"NOVA-KV requires --kv-cache-dtype {NOVA_KV_CACHE_DTYPE}")
+        if logits_soft_cap not in (None, 0):
+            raise ValueError("NOVA-KV does not support attention logits soft capping")
+        self.kv_cache_dtype = torch.uint8
+        self.enable_c8_quant = False
+
     def _initialize_nova_state(self, config):
-        if not is_950():
-            raise ValueError("NOVA-KV currently requires Ascend 950")
-        self._options = NovaKVConfig(**config.additional_config["nova_kv"])
+        self._artifact_dir = artifact_directory(config.model_config, get_ascend_config().nova_kv)
         block_size = config.cache_config.block_size
         if block_size < 128 or block_size % 128:
             raise ValueError("NOVA-KV requires cache block_size divisible by 128")
@@ -132,7 +144,7 @@ class NovaKVAttentionImpl(AscendAttentionBackendImpl):
         if self.nova_codec is None:
             layer_id = int(re.search(r"layers\.(\d+)", layer.layer_name).group(1))
             self.nova_codec = NovaKVCodec.load(
-                str(Path(self._options.artifact_path) / f"layer_{layer_id:02d}.pt"),
+                str(self._artifact_dir / f"layer_{layer_id:02d}.pt"),
                 device,
                 get_tensor_model_parallel_rank(),
                 get_tensor_model_parallel_world_size(),

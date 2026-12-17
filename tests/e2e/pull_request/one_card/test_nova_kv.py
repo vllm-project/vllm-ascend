@@ -47,7 +47,7 @@ def test_windowless_replay_writes_live_slots_only(batch):
         history_value[:, 0].clone().contiguous(),
         torch.empty_like(query),
     )
-    cache = torch.zeros(batch * 6, 128, heads, 134, dtype=torch.uint8, device=device)
+    cache = torch.zeros(batch * 6, heads, 128, 134, dtype=torch.uint8, device=device)
     views = planar_cache_views(cache)
     encoded = codec.encode(history_key.flatten(0, 1), history_value.flatten(0, 1), chunk_size=64)
     write_planar_packets(views, torch.arange(batch * capacity, device=device), *encoded)
@@ -128,7 +128,7 @@ def test_mtp3_verification_is_causal():
     impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=2048))
     impl.nova_codec = codec
     impl._codec(None, device)
-    cache = torch.zeros(16, 128, 1, 134, dtype=torch.uint8, device=device)
+    cache = torch.zeros(16, 1, 128, 134, dtype=torch.uint8, device=device)
     views = planar_cache_views(cache)
     query = torch.randn(4, 6, 256, device=device, dtype=torch.bfloat16)
     k = torch.randn(130, 1, 256, device=device, dtype=torch.bfloat16)
