@@ -34,6 +34,18 @@ the intermediate rounding of the two PyTorch operations without writing
 the activation to global memory. Rounding only the final product can
 change greedy token selection.
 
+### Why preserve the intermediate?
+
+On Ascend 950DT, `npu_geglu(x, dim=-1, approximate=1, activate_left=True)`
+returned a BF16 activation matching PyTorch, but its fused product sometimes
+differed from multiplying that activation by the up projection. For example,
+with seed 44 and `torch.randn(128, 43008, device="npu", dtype=torch.bfloat16)`,
+757163 of 2752512 products differed. All passed the BF16 elementwise bound
+`abs(error) <= (1 + abs(reference)) / 64`, with maximum absolute error 0.0625.
+This is a rounding difference within tolerance. A greedy token can still
+change when logit margins are small. This implementation targets exact
+agreement with the two-step reference on the tested inputs.
+
 ## Test Cases
 
 `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_geglu.py`
