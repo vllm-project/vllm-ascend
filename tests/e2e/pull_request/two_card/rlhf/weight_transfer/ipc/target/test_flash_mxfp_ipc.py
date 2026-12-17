@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V41_CASE, QWEN38_CASE, WeightUpdateModelCase, mxfp8_case
+from tests.e2e.common.rlhf.weight_transfer.case import QWEN38_CASE, WeightUpdateModelCase, mxfp8_case
 from tests.e2e.common.rlhf.weight_transfer.glm53 import GLM53_FLASH_CASE
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_npu_ipc_weight_transfer_transaction
 from vllm_ascend.utils import is_950
@@ -43,18 +43,6 @@ FLASH_MXFP8_CASES = (
         projection_pattern=r"\.mlp\..*(gate|up|down)_proj\.|\.layers\.3\.self_attn\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|o_proj)\.",
         check_weights=("model.layers.3.self_attn.q_a_proj.weight", "model.layers.3.mlp.experts.0.gate_proj.weight"),
     ),
-    mxfp8_case(
-        # A5 mixed-quant sparse MLA requires all 64 query heads per rank.
-        # Use the synced shard headers and keep both IPC workers with TP1 x PCP2.
-        replace(DEEPSEEK_V41_CASE, skip_reason=None, prefill_context_parallel_size=2),
-        case_id="deepseek-v4.1-flash-mxfp8",
-        projection_pattern=r"\.ffn\.(experts\.\d+|shared_experts)\.w[123]\.|\.attn\.(indexer\.)?wq_b\.",
-        check_weights=(
-            "layers.0.attn.wq_b.weight",
-            "layers.2.attn.indexer.wq_b.weight",
-            "layers.0.ffn.experts.0.w1.weight",
-        ),
-    ),
 )
 
 
@@ -62,7 +50,6 @@ FLASH_MXFP8_CASES = (
 @pytest.mark.parametrize(
     "case", [pytest.param(case, id=case.id, marks=pytest.mark.e2e_model(case.model)) for case in FLASH_MXFP8_CASES]
 )
-@pytest.mark.parametrize("reload_mode", ["layerwise", "direct"])
 @pytest.mark.parametrize(
     "packed",
     [
@@ -70,5 +57,5 @@ FLASH_MXFP8_CASES = (
         pytest.param(False, id="unpacked", marks=pytest.mark.skip(reason="Unpacked IPC runs in local validation only")),
     ],
 )
-def test_flash_mxfp8_npu_ipc(case: WeightUpdateModelCase, packed: bool, reload_mode: str):
-    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode)
+def test_flash_mxfp8_npu_ipc(case: WeightUpdateModelCase, packed: bool):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode="direct")

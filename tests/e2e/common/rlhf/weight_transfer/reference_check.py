@@ -129,10 +129,10 @@ def reference_serve_args(
     ]
 
 
-# Reuse a startup reference only for the same model, memory, TP, PCP, logical device
+# Reuse a startup reference only for the same model, memory, TP, logical device
 # and effective child-server environment. Transport and packing do not affect it.
 _REFERENCE_SIGNATURES: dict[
-    tuple[str, int, float, int, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
+    tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
 ] = {}
 
 
@@ -161,7 +161,6 @@ def reference_signature(
         payload_seed,
         gpu_memory_utilization,
         tensor_parallel_size,
-        case.prefill_context_parallel_size,
         device_index,
         tuple(sorted((env_dict or {}).items())),
     )
@@ -169,7 +168,7 @@ def reference_signature(
     if cached is not None:
         return cached
 
-    for rank in range(tensor_parallel_size * case.prefill_context_parallel_size):
+    for rank in range(tensor_parallel_size):
         wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
     with (
         fixed_startup_checkpoint(source) as checkpoint_dir,
@@ -290,7 +289,7 @@ def weight_transfer_servers(
         device_index=device_index,
         env_dict=env_dict,
     )
-    for rank in range(tensor_parallel_size * case.prefill_context_parallel_size):
+    for rank in range(tensor_parallel_size):
         wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
     port = get_open_port()
     with (

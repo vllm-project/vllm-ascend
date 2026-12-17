@@ -561,7 +561,7 @@ class MXFPWeightSource(WeightSource):
         base_case: WeightUpdateModelCase | None = None,
         projection_pattern: str | None = None,
     ) -> None:
-        # Preserve model-specific buffers and checkpoint layouts, including PLE and V4.1.
+        # Reuse the base model's checkpoint layout and any fixed buffers such as PLE.
         self._source = make_weight_source(base_case, device) if base_case else FixedRandomWeightSource(case, device)
         self._source.seed = seed
         self._case = case
@@ -614,8 +614,8 @@ class MXFPWeightSource(WeightSource):
         """Write the two files needed to initialize a dummy ModelSlim model."""
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
-        config = _checkpoint_dir(self._case.model) / "config.json"
-        shutil.copyfile(config, target / "config.json")
+        asset_dir = _resolve_checkpoint_asset_dir(self._case.model)
+        shutil.copyfile(asset_dir / "config.json", target / "config.json")
         (target / QUANT_DESCRIPTION_FILENAME).write_text(json.dumps(self.quant_description), encoding="utf-8")
 
     def write_checkpoint(self, directory: str | Path) -> None:
@@ -673,30 +673,25 @@ class TensorSpec:
     shape: tuple[int, ...]
 
 
-@cache
-def _checkpoint_dir(model: str) -> Path:
-    """Use one local snapshot for config, index and any already synced shards."""
-    if Path(model).is_dir():
-        return Path(model)
-    if envs.VLLM_USE_MODELSCOPE:
-        from modelscope import snapshot_download  # type: ignore[import-untyped]
+def _model_file(model: str, name: str) -> Path | None:
+    """One of the model's own files, from a local directory or the HF cache."""
+    local = Path(model) / name
+    if local.is_file():
+        return local
+    try:
+        from huggingface_hub import hf_hub_download
 
-        with contextlib.suppress(FileNotFoundError, ValueError):
-            return Path(snapshot_download(model, local_files_only=True))
-    else:
-        from huggingface_hub import try_to_load_from_cache
-
-        config = try_to_load_from_cache(model, "config.json")
-        if isinstance(config, str):
-            return Path(config).parent
-    # The asset allowlist excludes weights. Missing headers use range reads.
-    return _resolve_checkpoint_asset_dir(model)
+        return Path(hf_hub_download(model, name))
+    except Exception:  # noqa: BLE001 - the caller decides whether it is required
+        return None
 
 
 @cache
 def _read_model_config(model: str) -> dict[str, Any]:
     """The model's ``config.json`` as a dict, read once per model."""
-    path = _checkpoint_dir(model) / "config.json"
+    path = _model_file(model, "config.json")
+    if path is None:
+        raise FileNotFoundError(f"could not read config.json from {model!r}")
     return json.loads(path.read_text())
 
 
@@ -793,12 +788,8 @@ def _checkpoint_http_get(
     raise RuntimeError(f"could not read {path!r} from any checkpoint host: " + "; ".join(failures))
 
 
-def _dsv41_fetch_weight_map(directory: Path) -> dict[str, str]:
+def _dsv41_fetch_weight_map() -> dict[str, str]:
     """The checkpoint's ``weight_map`` (tensor name -> shard file)."""
-    index = directory / "model.safetensors.index.json"
-    if index.is_file():
-        return json.loads(index.read_text())["weight_map"]
-
     _DSV41_HEADER_CACHE.mkdir(parents=True, exist_ok=True)
     cached = _DSV41_HEADER_CACHE / "weight_map.json"
     if cached.exists():
@@ -810,8 +801,8 @@ def _dsv41_fetch_weight_map(directory: Path) -> dict[str, str]:
     return weight_map
 
 
-def _dsv41_fetch_header(directory: Path, shard: str) -> dict:
-    """Read one shard's header locally or through a range request.
+def _dsv41_fetch_header(shard: str) -> dict:
+    """Read one shard's header through a range request; never the weights.
 
     A shard starts with a ``<u64 header_len>`` followed by a JSON blob of
     ``name -> dtype, shape``, so only the leading bytes are needed.
@@ -821,18 +812,6 @@ def _dsv41_fetch_header(directory: Path, shard: str) -> dict:
     waste hundreds of MiB across a 48-shard checkpoint whose headers are tens of
     KiB.
     """
-    if Path(shard).name != shard:
-        raise ValueError(f"Invalid V4.1 shard filename: {shard!r}")
-    local = directory / shard
-    if local.is_file():
-        with local.open("rb") as stream:
-            header_len = struct.unpack("<Q", stream.read(8))[0]
-            if header_len > 64 << 20:
-                raise ValueError(f"{local}: invalid header size {header_len}")
-            header = json.loads(stream.read(header_len))
-        header.pop("__metadata__", None)
-        return header
-
     _DSV41_HEADER_CACHE.mkdir(parents=True, exist_ok=True)
     cached = _DSV41_HEADER_CACHE / f"{shard}.json"
     if cached.exists():
@@ -963,17 +942,12 @@ class DeepseekV41WeightSource(WeightSource):
         return _DSV41_TORCH_DTYPES[dtype], shape
 
     def _read_layout(self) -> list[TensorSpec]:
-        directory = _checkpoint_dir(self._case.model)
-        by_shard: dict[str, list[str]] = {}
-        for name, shard in _dsv41_fetch_weight_map(directory).items():
-            if self._in_reduced_lane(name):
-                by_shard.setdefault(shard, []).append(name)
-
+        weight_map = _dsv41_fetch_weight_map()
         specs: list[TensorSpec] = []
-        for shard, names in by_shard.items():
-            header = _dsv41_fetch_header(directory, shard)
-            for name in names:
-                entry = header[name]
+        for shard in sorted(set(weight_map.values())):
+            for name, entry in _dsv41_fetch_header(shard).items():
+                if not self._in_reduced_lane(name):
+                    continue
                 dtype, shape = self._payload_spec(name, entry["dtype"], tuple(entry["shape"]))
                 specs.append(TensorSpec(name, dtype, shape))
         specs.sort(key=lambda spec: spec.name)
