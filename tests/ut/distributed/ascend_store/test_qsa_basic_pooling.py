@@ -105,7 +105,7 @@ def make_six_region_database(backing, padding):
 @pytest.mark.parametrize("padding", [0, 64])
 @pytest.mark.parametrize("tokens", [8, 16])
 def test_six_region_restore_uses_external_bytes_and_preserves_other_owners(backend_name, padding, tokens):
-    source = np.full(8192, 90, dtype=np.uint8)
+    source: np.ndarray = np.full(8192, 90, dtype=np.uint8)
     destination = np.full_like(source, 90)
     database, offsets, strides, payloads = make_six_region_database(source, padding)
     target, _, _, _ = make_six_region_database(destination, padding)

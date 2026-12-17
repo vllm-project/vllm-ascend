@@ -132,6 +132,7 @@ class TestStandardConnectorHooks(unittest.TestCase):
                 _get_layer_metadata=lambda _: layer_metadata,
                 _update_caches=lambda *args: events.append("cache-only-write"),
                 _prepare_inputs_and_caches=prepare_inputs_and_caches,
+                _supply_cache_pages=Mock(),
                 _select_sparse_indices=Mock(),
                 _forward_attention=Mock(),
                 _project_output=lambda *args, **kwargs: events.append("project"),
@@ -141,7 +142,6 @@ class TestStandardConnectorHooks(unittest.TestCase):
         scope: dict[str, Any] = dict(
             torch=torch,
             AscendDSAV41Impl=SimpleNamespace(_apply_rotary=Mock()),
-            DeepseekV41ReplayCacheSource=object,
             oproj_tp_enable=lambda: False,
             get_forward_context=lambda: ctx,
             wait_for_kv_layer_from_connector=Mock(side_effect=lambda _: events.append("wait")),

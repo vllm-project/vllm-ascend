@@ -10,10 +10,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, get_current_vllm_config
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
-from vllm_ascend.attention import dsa_v41
-from vllm_ascend.attention.context_parallel import dsa_v41_cp
 from vllm_ascend.attention.utils import uses_pcp_sharded_layout
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
@@ -191,56 +188,6 @@ def test_pcp_decoder_replay_keeps_only_original_tail_owners(state, local_end, ex
     assert replay_start.tolist() == [6]
 
 
-def test_pcp_multi_request_swa_replay_gathers_only_visible_rows(state, monkeypatch):
-    lengths = np.array([2048, 1536, 512])
-    offsets = np.array([0, 2048, 3584, 4096])
-    manager = PCPManager.__new__(PCPManager)
-    manager.pcp_world_size = 4
-    manager.dcp_world_size = 1
-    manager.shard_decode_requests = False
-    segments = [manager._get_rank_segments(rank, lengths, np.ones(3, dtype=bool), offsets) for rank in range(4)]
-    context = SimpleNamespace(
-        global_batch=SimpleNamespace(query_start_loc_np=offsets),
-        prefill_segments_by_rank=segments,
-    )
-    state.layers.window = 128
-    group = SimpleNamespace(rank_in_group=0)
-    monkeypatch.setattr(replay_mod, "get_pcp_group", lambda: group)
-    monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: group)
-    monkeypatch.setattr(replay_mod, "async_tensor_h2d", torch.as_tensor)
-    rows = torch.arange(4096)
-    selected = []
-    plans = []
-    for rank, count in enumerate((511, 127, 64, 63)):
-        group.rank_in_group = rank
-        plan = state._build_swa_replay_plan(context, np.full(3, 128))
-        assert plan is not None and plan.send_width == 511
-        local = torch.cat([rows[segment.global_batch_slice] for segment in segments[rank]])
-        selected.append(plan.select_local(local).view(-1, 1))
-        assert selected[-1].shape[0] == count
-        plans.append(plan)
-
-    gathered = torch.cat([torch.nn.functional.pad(value, (0, 0, 0, 511 - len(value))) for value in selected])
-    slots = torch.stack((rows // 128, rows % 128), dim=1)
-    expected_rows = torch.cat([torch.arange(end - 255, end) for end in offsets[1:]])
-    scatter = Mock()
-    monkeypatch.setattr(dsa_v41, "scatter_cache_sk", scatter)
-    cache = object()
-    attn = SimpleNamespace(dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=cache)))
-    metadata = dsa_v41_cp.AscendDSAV41PCPMetadata.__new__(dsa_v41_cp.AscendDSAV41PCPMetadata)
-    metadata.global_metadata = SimpleNamespace(slot_mapping=slots)
-    for rank, plan in enumerate(plans):
-        group.all_gather = Mock(return_value=gathered)
-        dsa_v41_cp.AscendDSAV41PCPImpl._write_swa_cache(attn, metadata, selected[rank], swa_plan=plan)
-        send = group.all_gather.call_args.args[0]
-        torch.testing.assert_close(send, gathered[rank * 511 : (rank + 1) * 511])
-        actual_cache, actual_slots, values = scatter.call_args.args
-        assert actual_cache is cache
-        torch.testing.assert_close(actual_slots, slots[expected_rows])
-        torch.testing.assert_close(values[:, 0], expected_rows)
-    assert state._build_swa_replay_plan(context, lengths) is None
-
-
 def test_pcp_short_cold_prefill_keeps_ordinary_replay(state):
     # A cold 129-token query on PCP8 leaves each rank an 18-row slice. Compacting
     # would pad every rank to the 128-row global window, so keep the ordinary
@@ -360,7 +307,7 @@ def test_pcp_prefix_hit_keeps_global_window_with_local_padding(state, monkeypatc
     # Rank 0 owns the first and last chunks of each of the 16 queries.
     num_reqs, query_len, chunk_len = 16, 256, 32
     prefix_len = 16384 - query_len
-    request_ids = np.arange(num_reqs, dtype=np.int32)
+    request_ids: np.ndarray = np.arange(num_reqs, dtype=np.int32)
     local_width = num_reqs * 2 * chunk_len
     state.config.parallel_config.prefill_context_parallel_size = 4
     state.config.scheduler_config.max_num_seqs = num_reqs
@@ -741,15 +688,18 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
             True,
             id="target-token-scoring",
         ),
+        pytest.param(None, True, id="return-routed-experts"),
     ],
 )
-def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, sampling_params, keeps_rows):
+def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, request, sampling_params, keeps_rows):
     monkeypatch.setattr(AscendModelState, "add_request", lambda *args: None)
     model_state = EngramModelState.__new__(EngramModelState)
     model_state.decoder_replay_state = state
     model_state._replay_start_np = np.zeros(4, dtype=np.int32)
+    if request.node.callspec.id == "return-routed-experts":
+        model_state.vllm_config = SimpleNamespace(aux_output_config=SimpleNamespace(enable_return_routed_experts=True))
     state.keeps_rows[1] = True
-    request = SimpleNamespace(replay_start=7, sampling_params=sampling_params)
-    model_state.add_request(1, request)
+    req_data = SimpleNamespace(replay_start=7, sampling_params=sampling_params)
+    model_state.add_request(1, req_data)
     assert state.keeps_rows[1] == keeps_rows
     assert model_state._replay_start_np[1] == 7

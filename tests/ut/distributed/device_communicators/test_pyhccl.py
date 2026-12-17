@@ -1,4 +1,5 @@
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -96,6 +97,26 @@ class TestPyHcclCommunicator(TestBase):
         for collective in (lambda: comm.broadcast(tensor, src=0), lambda: comm.all_reduce(tensor)):
             with self.assertRaisesRegex(RuntimeError, "closed"):
                 collective()
+
+    @patch.object(torch, "npu")
+    def test_broadcast_generic_stream(self, npu):
+        comm = PyHcclCommunicator.__new__(PyHcclCommunicator)
+        comm.available = True
+        comm.disabled = False
+        comm.hccl = MagicMock()
+        comm.comm = MagicMock()
+        npu.Stream.return_value = SimpleNamespace(npu_stream=5678)
+
+        for stream_id, device_index in ((0, 0), (7, 1)):
+            with self.subTest(stream_id=stream_id, device_index=device_index):
+                stream = torch.Stream(stream_id=stream_id, device_index=device_index, device_type=20)
+                comm.device = f"npu:{device_index}"
+                tensor = MagicMock(device=comm.device, dtype=torch.float32)
+                tensor.data_ptr.return_value = 1
+                tensor.numel.return_value = 1
+                comm.broadcast(tensor, src=0, stream=stream)
+                npu.Stream.assert_called_with(stream_id=stream_id, device_index=device_index, device_type=20)
+                self.assertEqual(comm.hccl.hcclBroadcast.call_args.args[-1].value, 5678)
 
     def test_close_disabled_communicator(self):
         comm = PyHcclCommunicator(group=StatelessProcessGroup(0, 1, None, None), device="npu:0")

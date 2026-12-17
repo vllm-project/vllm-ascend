@@ -159,7 +159,7 @@ print_summary() {
     echo -e "  ${status}: ${target}"
     echo -e "    log: ${log_file}"
   done
-  if [ "${npu_type}" != "cpu" ] && [ "${#failed_logs[@]}" -gt 0 ]; then
+  if [ "${#failed_logs[@]}" -gt 0 ]; then
     echo -e "\033[1;31m=== FAILED TEST LOGS ===\033[0m"
     for failed in "${failed_logs[@]}"; do
       IFS='|' read -r target log_file <<< "${failed}"
@@ -191,7 +191,8 @@ run_pytest_target() {
   else
     set +e
     if [ "${npu_type}" = "cpu" ]; then
-      run_logged_command "${log_file}" python -m slipcover --source="${project_root}/vllm_ascend" --omit="*/tests/*,*/ops/triton/*" --json --out "${project_root}/tests/coverage.json" -m pytest -n 8 -sv --color=yes "${target}"
+      # -rs: quiet mode otherwise hides which tests were skipped and why.
+      run_logged_command "${log_file}" python -m slipcover --source="${project_root}/vllm_ascend" --omit="*/tests/*,*/ops/triton/*" --json --out "${project_root}/tests/coverage.json" -m pytest -n 8 -q -rs --color=yes "${target}"
     else
       run_logged_command "${log_file}" pytest -sv --color=yes "${target}"
     fi
@@ -248,7 +249,8 @@ run_pytest_batch() {
   else
     set +e
     if [ "${npu_type}" = "cpu" ]; then
-      run_logged_command "${log_file}" python -m slipcover --source="${project_root}/vllm_ascend" --omit="*/tests/*,*/ops/triton/*" --json --out "${project_root}/tests/coverage.json" -m pytest -n 8 -sv --color=yes "${batch_targets[@]}"
+      # -rs: quiet mode otherwise hides which tests were skipped and why.
+      run_logged_command "${log_file}" python -m slipcover --source="${project_root}/vllm_ascend" --omit="*/tests/*,*/ops/triton/*" --json --out "${project_root}/tests/coverage.json" -m pytest -n 8 -q -rs --color=yes "${batch_targets[@]}"
     else
       run_logged_command "${log_file}" pytest -sv --color=yes "${batch_targets[@]}"
     fi

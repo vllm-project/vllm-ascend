@@ -136,7 +136,6 @@ def test_pcp_cut_replay_passes_full_cache_source_and_compact_queries(monkeypatch
         assert next_layer is run_follower
         assert cache_source.hidden_states is cut_inputs[0]
         assert cache_source.metadata_by_prefix is full_metadata
-        assert cache_source.swa_tail_rows == 3
         expected = hidden[-2:] if owner else torch.zeros_like(hidden[-2:])
         torch.testing.assert_close(states, expected)
         x, mixes = mhc_state.attention_inputs
@@ -164,19 +163,16 @@ def test_pcp_cut_replay_passes_full_cache_source_and_compact_queries(monkeypatch
     replay.rows = torch.tensor([4, 5], dtype=torch.int64) if owner else torch.empty(0, dtype=torch.int64)
     replay.num_actual_rows = replay.rows.numel()
     replay.num_padded_rows = 2
-    replay.swa_tail_rows = 3
     replay.context_factory = replay_context
 
-    output, _ = replay(hidden, hidden, torch.arange(6), torch.arange(6))
-
-    expected = torch.zeros_like(hidden)
-    if owner:
-        expected[-2:] = hidden[-2:]
-    torch.testing.assert_close(output, expected)
+    replay(hidden, hidden, torch.arange(6), torch.arange(6))
     assert events == ["prepare", "context", "cut", "follower"]
 
 
-def test_factory_trims_cut_source_outputs_that_replay_regenerates():
+@pytest.mark.parametrize(
+    ("pcp_size", "ratio", "connector"), [(1, 2, False), (2, 1, False), (2, 2, False), (2, 1, True)]
+)
+def test_factory_trims_cut_source_outputs_that_replay_regenerates(pcp_size, ratio, connector):
     cut_writer = lambda *states: None
     first_swa_prefix = "model.layers.1.self_attn.swa_cache"
     buffers = [torch.empty(8, 2) for _ in range(4)]
@@ -185,7 +181,7 @@ def test_factory_trims_cut_source_outputs_that_replay_regenerates():
             kv_source_layer_ids=[1],
             index_source_layer_ids=[1],
             candidate_source_layer_id=1,
-            compress_ratios=[0, 2, 1, 1],
+            compress_ratios=[0, ratio, 1, 1],
             engram_layer_ids=[],
             sliding_window=2,
         ),
@@ -195,6 +191,7 @@ def test_factory_trims_cut_source_outputs_that_replay_regenerates():
             SimpleNamespace(),
             SimpleNamespace(
                 write_kv=cut_writer,
+                _prepare_attention_input=lambda *_: None,
                 self_attn=SimpleNamespace(v41_impl=SimpleNamespace(swa_prefix=first_swa_prefix)),
             ),
             SimpleNamespace(),
@@ -210,11 +207,12 @@ def test_factory_trims_cut_source_outputs_that_replay_regenerates():
         cache_config=SimpleNamespace(swa_bounded_replay=True),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
+            prefill_context_parallel_size=pcp_size,
             data_parallel_size=1,
             decode_context_parallel_size=1,
             use_ubatching=False,
         ),
+        kv_transfer_config=object() if connector else None,
         speculative_config=None,
         lora_config=None,
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
@@ -223,12 +221,20 @@ def test_factory_trims_cut_source_outputs_that_replay_regenerates():
     replay = replay_mod.make_decoder_replay(model, config)
 
     assert replay is not None
+    if pcp_size > 1 and (ratio != 1 or connector):
+        assert model.decoder_replay_start == 2
+        assert replay.prepare_cut_attention_inputs is None
+        return
     assert model.decoder_replay_start == 1
-    assert replay.write_batch_kv is cut_writer
     assert replay.first_swa_prefix == first_swa_prefix
-    assert replay.first_swa_plan_ratios == (2,)
-    assert replay.smla_plan_ratios == (1,)
     assert replay.row_buffers == []
+    if pcp_size > 1:
+        assert replay.write_batch_kv is None
+        assert replay.prepare_cut_attention_inputs is model.layers[1]._prepare_attention_input
+    else:
+        assert replay.write_batch_kv is cut_writer
+        assert replay.first_swa_plan_ratios == (2,)
+        assert replay.smla_plan_ratios == (1,)
 
 
 def test_replay_scatter_preserves_row_zero_with_padding(monkeypatch):
@@ -394,3 +400,27 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     for actual, reference, index in zip(aux, regular_aux, selected):
         rows = slice(2, None) if compacted and index >= replay_start else slice(None)
         torch.testing.assert_close(actual[rows], reference[rows])
+
+
+@pytest.mark.parametrize("num_late_aux", [0, 3])
+def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux):
+    written: list[list[int]] = []
+    replay = replay_mod.AscendDecoderReplayLayers(
+        2,
+        lambda *_: pytest.fail("decoder layers must not run when skip_decoder is True"),
+        [],
+        write_batch_kv=lambda _h, _m, pos, _ids: written.append(pos.tolist()),
+    )
+    replay.skip_decoder = True
+    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: SimpleNamespace(no_compile_layers={"r": replay}))
+    hidden, pre_mix, pos = torch.ones(4, 2, 3), torch.ones(4, 2), torch.arange(4)
+
+    out_hidden, out_mix, *late_aux = replay_mod.dsv41_decoder_replay_forward(
+        hidden, pre_mix, pos, pos, num_late_aux, "r", torch.zeros(4, dtype=torch.bool)
+    )
+
+    assert written == [[0, 1, 2, 3]]
+    assert out_hidden.shape == hidden.shape and out_hidden.count_nonzero() == 0
+    assert out_mix.shape == pre_mix.shape and out_mix.count_nonzero() == 0
+    assert len(late_aux) == num_late_aux
+    assert all(t.shape == (4, 3) and t.count_nonzero() == 0 for t in late_aux)

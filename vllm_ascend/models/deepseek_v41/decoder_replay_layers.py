@@ -12,7 +12,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.attention.dsa_v41 import DeepseekV41ReplayCacheSource, DeepseekV41ReplaySWAPlan
+from vllm_ascend.attention.dsa_v41 import DeepseekV41ReplayCacheSource
 
 if TYPE_CHECKING:
     from .model import DeepseekV41Model, MHCMixes
@@ -39,11 +39,10 @@ class AscendDecoderReplayLayers:
         self.first_swa_prefix = first_swa_prefix
         self.prepare_cut_attention_inputs = prepare_cut_attention_inputs
         self.rows: torch.Tensor | None = None
+        self.skip_decoder: bool = False
         self.context_factory: Callable[[], AbstractContextManager[None]] | None = None
         self.num_actual_rows = 0
         self.num_padded_rows: int | None = None
-        self.swa_tail_rows = 0
-        self.swa_plan: DeepseekV41ReplaySWAPlan | None = None
         self.sequence_parallel = False
         self.smla_plan_ratios: tuple[int, ...] | None = None
         self.first_swa_plan_ratios: tuple[int, ...] | None = None
@@ -63,7 +62,19 @@ class AscendDecoderReplayLayers:
                 state = torch.cat((state, state.new_zeros((padding, *state.shape[1:]))))
         return state
 
-    def __call__(self, *states: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
+    def __call__(self, *states: torch.Tensor | None, num_late_aux: int = 0) -> tuple[torch.Tensor, ...]:
+        if self.skip_decoder:
+            if self.write_batch_kv is not None:
+                # The cut layer's cache is shared by later layers, so populate it
+                # for every token even when skipping the decoder tail.
+                self.write_batch_kv(*states[:4])
+            hidden_states, pre_mix, positions = states[0], states[1], states[2]
+            assert hidden_states is not None and pre_mix is not None and positions is not None
+            return (
+                hidden_states.new_zeros(hidden_states.shape),
+                pre_mix.new_zeros(pre_mix.shape),
+                *(hidden_states.new_zeros((positions.shape[0], hidden_states.shape[-1])) for _ in range(num_late_aux)),
+            )
         if self.rows is None:
             if self.context_factory is not None:
                 # A peer DP replica compacted its batch. Keep our original PCP
@@ -80,8 +91,6 @@ class AscendDecoderReplayLayers:
             cut_cache_source = DeepseekV41ReplayCacheSource(
                 cut_attention_inputs[0],
                 get_forward_context().attn_metadata,
-                swa_tail_rows=self.swa_tail_rows,
-                swa_plan=self.swa_plan,
             )
         elif self.write_batch_kv is not None:
             # Non-PCP cut layers keep the original full-batch cache write.
@@ -150,8 +159,11 @@ def dsv41_decoder_replay_forward(
     forward_context = get_forward_context()
     replay = forward_context.no_compile_layers[layer_name]
     states = (hidden_states, pre_mix, positions, input_ids)
-    # Compact the mask with the same row selection as the routing IDs.
-    outputs = replay(*states) if image_token_mask is None else replay(*states, image_token_mask)
+    if getattr(replay, "skip_decoder", False):
+        outputs = replay(*states, num_late_aux=num_late_aux)
+    else:
+        # Compact the mask with the same row selection as the routing IDs.
+        outputs = replay(*states) if image_token_mask is None else replay(*states, image_token_mask)
     if len(outputs) - 2 != num_late_aux:
         raise RuntimeError(f"Decoder replay returned {len(outputs) - 2} auxiliary outputs, expected {num_late_aux}")
     return list(outputs)
