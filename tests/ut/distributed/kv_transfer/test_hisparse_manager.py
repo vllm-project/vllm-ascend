@@ -94,7 +94,8 @@ def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
     tp_group = NS(rank_in_group=rank, world_size=tp_size)
     expected_group = tp_group if tp_size > 1 else None
 
-    def allocate(sizes, *, group):
+    def allocate(sizes, *, group, shared_mode):
+        assert shared_mode
         assert sizes == [64] and group is expected_group
         return region
 
@@ -126,6 +127,8 @@ def test_existing_private_allocator_does_not_replace_core_shared_allocator(monke
         ("pd_default", 2, False),
         ("pd_memfabric", 2, True),
         ("pd_memfabric", 1, False),
+        ("pd_local", 1, False),
+        ("pd_local", 2, False),
         ("ascendstore", 2, False),
         ("ascendstore_memfabric", 2, False),
     ],
@@ -142,6 +145,10 @@ def test_core_pool_plan_selects_memfabric_allocator(
     from vllm_ascend.platform import NPUPlatform
 
     use_private_memfabric = connector == "ascendstore_memfabric"
+    local = connector == "pd_local"
+    if local:
+        children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+        children[0]["kv_connector_extra_config"] = {"tp_shared_pool": False}
     if connector == "standalone":
         config.kv_transfer_config.kv_connector = "HiSparseConnector"
     elif connector == "pd_default":
@@ -177,8 +184,9 @@ def test_core_pool_plan_selects_memfabric_allocator(
     region = NS(base_tensor=backing)
     tp_group = NS(rank_in_group=0)
 
-    def allocate_shared(sizes, *, group):
-        assert shared or connector == "pd_memfabric"
+    def allocate_shared(sizes, *, group, shared_mode):
+        assert shared_mode is not local
+        assert local or connector == "pd_memfabric"
         assert sizes == [64]
         assert group is (tp_group if shared else None)
         return region
@@ -201,7 +209,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     )
     pool = runtime.HiSparseHostPool(config, cache_config)
     source = pool.allocate(64)
-    if shared or connector == "pd_memfabric":
+    if local or connector == "pd_memfabric":
         manager = AscendHiSparseOffloadManager.from_host_pool(pool)
         assert manager.shared_region is pool.shared_region is (region if shared else None)
     else:
