@@ -44,7 +44,7 @@ def _tiles(size: int, limit: int):
         yield slice(start, min(start + limit, size))
 
 
-def _launch_in_chunks(grid, seg_addrs, seg_block_strides, seg_page_sizes, block_ids, **kwargs):
+def _launch_in_chunks(grid, seg_addrs_ptr, seg_block_strides_ptr, seg_page_sizes_ptr, block_ids_ptr, **kwargs):
     n_blocks, n_segments, n_chunks = grid
     # Allocate the remaining grid budget using the actual size of each tail tile.
     for blocks in _tiles(n_blocks, _MAX_PROGRAMS):
@@ -55,10 +55,10 @@ def _launch_in_chunks(grid, seg_addrs, seg_block_strides, seg_page_sizes, block_
             for chunks in _tiles(n_chunks, chunk_limit):
                 tile = (block_count, segment_count, chunks.stop - chunks.start)
                 _zero_kv_blocks_with_chunk_offset[tile](
-                    seg_addrs[segments],
-                    seg_block_strides[segments],
-                    seg_page_sizes[segments],
-                    block_ids[blocks],
+                    seg_addrs_ptr[segments],
+                    seg_block_strides_ptr[segments],
+                    seg_page_sizes_ptr[segments],
+                    block_ids_ptr[blocks],
                     chunk_offset_base=chunks.start,
                     **kwargs,
                 )

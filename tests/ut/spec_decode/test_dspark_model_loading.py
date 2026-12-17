@@ -28,6 +28,8 @@ def test_post_process_receives_target_config_after_loading(monkeypatch, fail):
     )
     spec = shared.AscendDSparkSpeculator.__new__(shared.AscendDSparkSpeculator)
     spec.vllm_config = config
+    spec.draft_model_config = SimpleNamespace(hf_config=SimpleNamespace())
+    spec.context_kv_only = False
     target = object()
     draft = SimpleNamespace(
         post_process=lambda received: events.append(("post_process", received)),
@@ -93,7 +95,7 @@ def test_post_process_aligns_weights_without_modifying_target(
     )
     rotation = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=torch.float64)
     monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda received: "/rotation" if rotated else None)
-    monkeypatch.setattr(qwen3_dflash2, "resolve_rotation_path", lambda received, **_: "/rotation" if rotated else None)
+    monkeypatch.setattr(qwen3_dflash2, "get_rotation_path", lambda received: "/rotation" if rotated else None)
     monkeypatch.setattr(quarot_utils, "get_pp_group", lambda: SimpleNamespace(world_size=pp_size))
     loader = MagicMock(return_value=rotation)
     monkeypatch.setattr(quarot_utils, "get_rotation_matrix", loader)
@@ -155,7 +157,7 @@ def test_dflash2_without_aux_hidden_states_requires_unrotated_target(monkeypatch
     draft.model = torch.nn.Module()
     draft.model.use_aux_hidden_state = False
     config = SimpleNamespace()
-    monkeypatch.setattr(qwen3_dflash2, "resolve_rotation_path", lambda received, **_: "/rotation" if rotated else None)
+    monkeypatch.setattr(qwen3_dflash2, "get_rotation_path", lambda received: "/rotation" if rotated else None)
     align = MagicMock()
     monkeypatch.setattr(qwen3_dflash2, "align_draft_weights", align)
 
@@ -214,6 +216,7 @@ def test_dspark_dense_logits_keep_dp_rows_with_shared_lmhead_exchange(monkeypatc
     draft.lm_head.parallel_mode = vocab_module.VocabParallelMode.FINE_GRAINED
     draft.logits_processor = processor
     spec = shared.AscendDSparkSpeculator.__new__(shared.AscendDSparkSpeculator)
+    spec.context_kv_only = False
     spec.max_num_reqs, spec.num_speculative_steps = 2, 3
     spec._lmhead_tp_wrap_draft_logits(draft)
 

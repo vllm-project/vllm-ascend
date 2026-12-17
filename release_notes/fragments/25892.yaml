@@ -1,0 +1,7 @@
+pr: 25892
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4 on Ascend A3 can use native HC Pre, compressor and sparse
+      attention kernels with VLLM_BATCH_INVARIANT=1 to keep generated tokens
+      and log probabilities stable across batch sizes.

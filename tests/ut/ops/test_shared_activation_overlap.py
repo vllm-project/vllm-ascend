@@ -6,6 +6,7 @@ are mocked. Kernel accuracy and actual Cube/Vector overlap require Ascend NPU.
 """
 
 import ast
+import sys
 import unittest
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -151,21 +152,14 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.assertIs(result.before_combine_evt, self.events[-1])
         self.assertIs(result.shared_activation_overlap_start_evt, result.before_gmm2_evt)
 
-    def test_fused_activations_and_quantizations_wait_until_gmm2(self):
-        for backend in ("MC2CommImpl", "AlltoAllCommImpl", "AllGatherCommImpl"):
-            for activation in self.activation:
-                for quant_type in self.quant_type:
-                    with self.subTest(backend=backend, activation=activation, quant_type=quant_type):
-                        result = self.run_routed(backend, activation=activation, quant_type=quant_type)
-                        self.assert_routed_schedule(result)
-
-    def test_nonfused_activations_and_quantizations_wait_until_gmm2(self):
-        for backend in ("MC2CommImpl", "AlltoAllCommImpl", "AllGatherCommImpl"):
-            for activation in self.activation:
-                for quant_type in self.quant_type:
-                    with self.subTest(backend=backend, activation=activation, quant_type=quant_type):
-                        result = self.run_routed(backend, activation=activation, quant_type=quant_type, fused=False)
-                        self.assert_routed_schedule(result, fused=False)
+    def test_fused_and_nonfused_activations_and_quantizations_wait_until_gmm2(self):
+        for fused in (False, True):
+            for backend in ("MC2CommImpl", "AlltoAllCommImpl", "AllGatherCommImpl"):
+                for activation in self.activation:
+                    for quant_type in self.quant_type:
+                        with self.subTest(fused=fused, backend=backend, activation=activation, quant_type=quant_type):
+                            result = self.run_routed(backend, activation=activation, quant_type=quant_type, fused=fused)
+                            self.assert_routed_schedule(result, fused=fused)
 
     def test_legacy_mlp_override_keeps_event_contract(self):
         for backend in ("MC2CommImpl", "AlltoAllCommImpl", "AllGatherCommImpl"):
@@ -209,12 +203,26 @@ class TestSharedActivationOverlap(unittest.TestCase):
         shared._can_fuse_w8a8_mxfp_activation = Mock(return_value=False)
         quantized = ("shared_quantized", "shared_scale")
         shared_ops = SimpleNamespace(
-            situ_mx_quant=Mock(return_value=quantized),
             dequant_situ_quant=Mock(return_value=quantized),
             npu_dequant_swiglu_quant=Mock(return_value=quantized),
             npu_swiglu_group_quant=Mock(return_value=(*quantized, None)),
         )
         self.namespace["torch"].ops = SimpleNamespace(_C_ascend=shared_ops)
+        self.cann_situ_mx_quant = Mock(return_value=quantized)
+        previous_cann_ops_nn = sys.modules.get("cann_ops_nn")
+        sys.modules["cann_ops_nn"] = SimpleNamespace(  # type: ignore[assignment]
+            situ_mx_quant=self.cann_situ_mx_quant
+        )
+        self.addCleanup(
+            lambda: (
+                sys.modules.__setitem__("cann_ops_nn", previous_cann_ops_nn)
+                if previous_cann_ops_nn is not None
+                else sys.modules.pop("cann_ops_nn", None)
+            )
+        )
+        self.namespace["situ_mx_quant"] = Mock(
+            side_effect=AssertionError("shared experts must import the CANN operator at the call site")
+        )
         self.namespace["torch_npu"] = SimpleNamespace(npu_quant_matmul=Mock(return_value="shared_down_output"))
         self.namespace["SITU_MX_DST_TYPE_E4M3FN"] = 1
         self.namespace["SWIGLU_MX_QUANT_MODE"] = 2
@@ -223,6 +231,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.namespace["HardwareCapability"] = SimpleNamespace(FUSED_SWIGLU_TUNING_ARGS=object())
         for name, operation in vars(shared_ops).items():
             self.order.attach_mock(operation, name)
+        self.order.attach_mock(self.cann_situ_mx_quant, "situ_mx_quant")
         self.order.attach_mock(self.namespace["torch_npu"].npu_quant_matmul, "quant_down")
         self.order.attach_mock(shared.part2, "down")
         self.order.attach_mock(shared._apply_output_gate, "output_gate")
@@ -230,12 +239,13 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.order.attach_mock(shared._prepare_linear_input_for_overlap, "prepare_down")
         return shared
 
-    def assert_shared_schedule(self, shared, routed, path, operations):
+    def assert_shared_schedule(self, shared, routed, path, operations, routed_output=None):
         submitted = SimpleNamespace(
             hidden_states=SimpleNamespace(dtype="bf16"),
             gate_up=SimpleNamespace(dtype="bf16"),
             gate_up_input_scale="gate_up_input_scale",
             path=path,
+            routed_output=routed_output,
         )
         milestones = SimpleNamespace(
             has_fine_grained_stage_events=True,
@@ -260,9 +270,14 @@ class TestSharedActivationOverlap(unittest.TestCase):
                     shared.situ_activation = SimpleNamespace(beta=1.0, linear_beta=None) if situ else None
                     routed = self.run_routed(backend, quant_type=self.quant_type.W8A8)
                     operation = "dequant_situ_quant" if situ else "npu_dequant_swiglu_quant"
+                    pair = (routed.routed_out, object()) if backend == "MC2CommImpl" and not situ else None
                     submitted = self.assert_shared_schedule(
-                        shared, routed, path, ["wait_event", operation, "wait_event", "quant_down", "output_gate"]
+                        shared, routed, path, ["wait_event", operation, "wait_event", "quant_down", "output_gate"], pair
                     )
+                    if pair is not None:
+                        shared._apply_output_gate.assert_called_once_with(
+                            submitted.hidden_states, "shared_down_output", routed_output=pair
+                        )
                     self.namespace["torch_npu"].npu_quant_matmul.assert_called_once_with(
                         "shared_quantized",
                         "down_weight",
@@ -281,12 +296,16 @@ class TestSharedActivationOverlap(unittest.TestCase):
                     shared.situ_activation = SimpleNamespace(beta=1.0, linear_beta=None) if situ else None
                     routed = self.run_routed(backend)
                     operation = "situ_mx_quant" if situ else "npu_swiglu_group_quant"
+                    pair = (routed.routed_out, object()) if backend == "MC2CommImpl" and not situ else None
                     submitted = self.assert_shared_schedule(
-                        shared, routed, path, ["wait_event", operation, "wait_event", "down"]
+                        shared, routed, path, ["wait_event", operation, "wait_event", "down"], pair
                     )
-                    shared.part2.assert_called_once_with(submitted.hidden_states, ("shared_quantized", "shared_scale"))
+                    kwargs = {"routed_output": pair} if pair is not None else {}
+                    shared.part2.assert_called_once_with(
+                        submitted.hidden_states, ("shared_quantized", "shared_scale"), **kwargs
+                    )
                     if situ:
-                        self.namespace["torch"].ops._C_ascend.situ_mx_quant.assert_called_once_with(
+                        self.cann_situ_mx_quant.assert_called_once_with(
                             x=submitted.gate_up, beta=1.0, linear_beta=0.0, activate_left=True, dst_type=1
                         )
 
