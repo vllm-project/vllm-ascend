@@ -53,7 +53,11 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.cache_config import (
+    STATE_RING_ROWS,
+    SUPPORTED_KV_CACHE_LAYOUTS,
+    uses_a5_packed_cache,
+)
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -602,8 +606,7 @@ class AscendDSAV41Impl:
     def _project_output(self, attn, output, hidden_states, *, projected):
         padded = output
         if output.shape[0] != hidden_states.shape[0]:
-            padded = output.new_zeros((hidden_states.shape[0], output.shape[1], output.shape[2]))
-            padded[: output.shape[0]] = output
+            padded = F.pad(output, (0, 0, 0, 0, 0, hidden_states.shape[0] - output.shape[0]), value=0.0)
         attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
         return projected
 
@@ -2204,7 +2207,7 @@ class DeepseekV41CacheBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return AscendDSABackend.supported_kv_cache_layouts()
+        return SUPPORTED_KV_CACHE_LAYOUTS
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(

@@ -195,6 +195,11 @@ class AscendPCPManager(PCPManager):
             # _pad_hidden_restore_idx writes both scheduled and padding rows.
             self._hidden_restore_idx_buffer = torch.empty(max_num_tokens, dtype=torch.int64, device=device)
 
+    def should_partition_profile(self, is_profile: bool) -> bool:
+        # NPUModelRunner.profile_run already computes a rank-local budget
+        # including replicated requests and graph padding. Do not shard it twice.
+        return False
+
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
         super().set_block_tables(block_tables)
         if block_tables is None:

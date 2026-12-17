@@ -18,12 +18,6 @@ def _stable_partition(valid, cols):
     return tl.where(valid, rank - 1, size + cols - rank), size
 
 
-@triton.jit
-def _store_partitioned_block_tables(tables_ptr, row, num_queries, table_width, cols, live, history_page, scratch_page):
-    tl.store(tables_ptr + row * table_width + cols, history_page, live)
-    tl.store(tables_ptr + (num_queries + row) * table_width + cols, scratch_page, live)
-
-
 @triton.jit(
     do_not_specialize=["scratch_first_page", "position_stride", "table_stride", "table_width", "num_candidates"]
 )
@@ -48,75 +42,45 @@ def _prepare_partitioned_c8_metadata_kernel(
     LOCAL_TILE: tl.constexpr,
     TABLE_TILE: tl.constexpr,
     TABLE_COLUMN_STRIDE: tl.constexpr,
-    TILED_TABLE: tl.constexpr,
 ):
-    # One grid covers both jobs without serializing large page tables. Only
-    # column tile zero writes indices/statistics; every tile copies its pages.
-    request = tl.program_id(0)
-    table_tile = tl.program_id(1) if TILED_TABLE else 0
-    first_query = request * QUERIES_PER_REQUEST
-    num_queries = tl.num_programs(0) * QUERIES_PER_REQUEST
-    if TILED_TABLE:
-        scratch_page = scratch_first_page + request
-        table_cols = table_tile * TABLE_TILE + tl.arange(0, TABLE_TILE)
-        table_live = table_cols < table_width
-        history_page = tl.load(
-            block_table_ptr + request * table_stride + table_cols * TABLE_COLUMN_STRIDE, table_live, 0
-        )
-        for offset in tl.static_range(QUERIES_PER_REQUEST):
-            row = first_query + offset
-            _store_partitioned_block_tables(
-                tables_ptr, row, num_queries, table_width, table_cols, table_live, history_page, scratch_page
-            )
+    # Each program owns one query and one page-table tile. Tile zero also
+    # writes the sparse indices, so no cross-program synchronization is needed.
+    row = tl.program_id(0)
+    num_queries = tl.num_programs(0)
+    request = row // QUERIES_PER_REQUEST
+    offset = row % QUERIES_PER_REQUEST
+    local_row = num_queries + row
+    scratch_page = scratch_first_page + request
+    tile = tl.program_id(1)
+    pages = tile * TABLE_TILE + tl.arange(0, TABLE_TILE)
+    live = pages < table_width
+    history_page = tl.load(block_table_ptr + request * table_stride + pages * TABLE_COLUMN_STRIDE, live, 0)
+    tl.store(tables_ptr + row * table_width + pages, history_page, live)
+    tl.store(tables_ptr + local_row * table_width + pages, scratch_page, live)
 
-    if not TILED_TABLE or table_tile == 0:
+    if tile == 0:
         cols = tl.arange(0, INDEX_TILE)
         local_cols = tl.arange(0, LOCAL_TILE)
         anchor = tl.load(positions_ptr + request * position_stride).to(tl.int32)
         history_width = num_candidates - QUERIES_PER_REQUEST
+        # History is shared, but each query has a different causal local tail.
+        first_query = request * QUERIES_PER_REQUEST
         position = tl.load(selected_ptr + first_query * num_candidates + cols, cols < history_width, -1).to(tl.int32)
         valid = (position >= 0) & (position < anchor)
         order, size = _stable_partition(valid, cols)
-        # Preserve the original interleaving on small tables. Separating its
-        # table stores into another loop regresses the single-program path.
-        if not TILED_TABLE:
-            table_cols = tl.arange(0, TABLE_TILE)
-            history_page = tl.load(
-                block_table_ptr + request * table_stride + table_cols * TABLE_COLUMN_STRIDE,
-                table_cols < table_width,
-                0,
-            )
-        scratch_page = scratch_first_page + request
-        for offset in tl.static_range(QUERIES_PER_REQUEST):
-            row = first_query + offset
-            local_row = num_queries + row
-            local_ptr = selected_ptr + row * num_candidates + history_width
-            local_position = tl.load(local_ptr + local_cols, local_cols < QUERIES_PER_REQUEST, -1)
-            local_valid = local_position >= 0
-            local_order, local_size = _stable_partition(local_valid, local_cols)
-            tl.store(indices_ptr + row * index_width + order, tl.where(valid, position, -1), cols < index_width)
-            tl.store(indices_ptr + local_row * index_width + cols, -1, (cols >= LOCAL_TILE) & (cols < index_width))
-            tl.store(
-                indices_ptr + local_row * index_width + local_order,
-                tl.where(local_valid, local_cols, -1),
-                local_order < index_width,
-            )
-            if not TILED_TABLE:
-                _store_partitioned_block_tables(
-                    tables_ptr,
-                    row,
-                    num_queries,
-                    table_width,
-                    table_cols,
-                    table_cols < table_width,
-                    history_page,
-                    scratch_page,
-                )
-            tl.store(lengths_ptr + row, tl.maximum(tl.maximum(anchor, size), 1))
-            tl.store(lengths_ptr + local_row, QUERIES_PER_REQUEST)
-            tl.store(partition_live_ptr + row, size > 0)
-            tl.store(partition_live_ptr + local_row, local_size > 0)
-            tl.store(slots_ptr + row, scratch_page.to(tl.int64) * block_size + offset)
+        local_ptr = selected_ptr + row * num_candidates + history_width
+        local_position = tl.load(local_ptr + local_cols, local_cols < QUERIES_PER_REQUEST, -1)
+        local_valid = local_position >= 0
+        local_order, local_size = _stable_partition(local_valid, local_cols)
+        tl.store(indices_ptr + row * index_width + order, tl.where(valid, position, -1), cols < index_width)
+        local_indices = indices_ptr + local_row * index_width
+        tl.store(local_indices + cols, -1, (cols >= LOCAL_TILE) & (cols < index_width))
+        tl.store(local_indices + local_order, tl.where(local_valid, local_cols, -1), local_order < index_width)
+        tl.store(lengths_ptr + row, tl.maximum(tl.maximum(anchor, size), 1))
+        tl.store(lengths_ptr + local_row, QUERIES_PER_REQUEST)
+        tl.store(partition_live_ptr + row, size > 0)
+        tl.store(partition_live_ptr + local_row, local_size > 0)
+        tl.store(slots_ptr + row, scratch_page.to(tl.int64) * block_size + offset)
 
 
 def prepare_paged_c8_metadata(
@@ -155,7 +119,7 @@ def prepare_paged_c8_metadata(
     partition_live = torch.empty(2 * num_queries, dtype=torch.bool, device=device)
     slots = torch.empty(num_queries, dtype=torch.int64, device=device)
     table_tile = min(triton.next_power_of_2(table_width), _BLOCK_TABLE_TILE)
-    grid = (batch, triton.cdiv(table_width, table_tile)) if table_width > _BLOCK_TABLE_TILE else (batch,)
+    grid = (num_queries, triton.cdiv(table_width, table_tile))
     _prepare_partitioned_c8_metadata_kernel[grid](
         selected.contiguous(),
         positions,
@@ -177,6 +141,5 @@ def prepare_paged_c8_metadata(
         LOCAL_TILE=triton.next_power_of_2(queries),
         TABLE_TILE=table_tile,
         TABLE_COLUMN_STRIDE=table_column_stride,
-        TILED_TABLE=table_width > _BLOCK_TABLE_TILE,
     )
     return indices, tables, lengths, partition_live, slots

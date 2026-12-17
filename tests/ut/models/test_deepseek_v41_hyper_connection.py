@@ -594,16 +594,18 @@ def test_v41_dspark_decoder_uses_draft_experts_instead_of_target_config():
         num_experts_per_tok=3,
     )
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(n_routed_experts=384)),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(n_routed_experts=384), dtype=torch.float16),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
-        speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(hf_text_config=draft)),
+        speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False, draft_model_config=SimpleNamespace(hf_text_config=draft)
+        ),
         quant_config=None,
     )
 
     def make_layer(*args, **kwargs):
         layer = torch.nn.Module()
         layer.mlp = SimpleNamespace(gate=SimpleNamespace(tid2eid=None, bias_vl=None))
-        layer.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=object())))
+        layer.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=MagicMock())))
         return layer
 
     factory = MagicMock(side_effect=make_layer)

@@ -7,6 +7,7 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_c8_rows
 
 # Native QSFA limits each draft attention invocation to eight requests.
 ATTENTION_BATCH_CHUNK = 8
@@ -27,14 +28,19 @@ def mirror_layer_suffixes(config) -> tuple[str, ...]:
         return ()
     from vllm_ascend.ascend_config import KVPPConfig
 
-    layout = config.cache_config.get_resolved_kv_cache_layout()
-    if not (layout.is_layer_compact and layout.is_block_compact) or KVPPConfig.from_vllm_config(config).size != 1:
+    if KVPPConfig.from_vllm_config(config).size != 1:
         return ()
     width = speculative.num_speculative_tokens + 1
     if not 1 < width <= config.cache_config.block_size:
         return ()
     layers = speculative.draft_model_config.hf_text_config.target_kv_layers
     return tuple(f".layers.{i}.self_attn.attn" for i in sorted(set(layers)))
+
+
+def supports_mirror_layout(cache_config) -> bool:
+    """The engine resolves the physical layout after constructing the model."""
+    layout = cache_config.get_resolved_kv_cache_layout()
+    return layout.is_layer_compact and layout.is_block_compact
 
 
 class DFlyC8Mirror:
@@ -48,14 +54,14 @@ class DFlyC8Mirror:
         self.cache = torch.empty((ATTENTION_BATCH_CHUNK * block_size, C8_ROW_BYTES), dtype=torch.uint8, device=device)
 
     def bind(self, target: torch.Tensor) -> None:
-        if target.ndim != 4 or target.dtype != torch.uint8 or target.shape[2] != self.block_size:
+        if target.ndim != 4 or target.dtype != torch.uint8:
             raise ValueError("DFly C8 mirror requires a packed paged target cache")
+        # The runner can split scheduler blocks into smaller kernel pages.
+        self.block_size = target.shape[2]
         self.first_page = target.shape[0] * target.shape[1]
         # Release previous storage before allocating the combined backing.
         self.cache = target.new_empty((0,))
         self.cache = target.new_empty(((self.first_page + ATTENTION_BATCH_CHUNK) * self.block_size, C8_ROW_BYTES))
 
     def write(self, slots, payload, rope, scales) -> None:
-        from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_c8_rows
-
         write_c8_rows(self.cache, slots, payload, rope, scales)

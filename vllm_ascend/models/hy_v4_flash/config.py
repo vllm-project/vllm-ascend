@@ -15,7 +15,7 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.models.hy_v4_flash.dfly_cache import mirror_layer_suffixes
+from vllm_ascend.models.hy_v4_flash.dfly_cache import mirror_layer_suffixes, supports_mirror_layout
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
 if TYPE_CHECKING:
@@ -72,7 +72,7 @@ def is_hy4_packed_cache(spec: KVCacheSpec) -> bool:
     return isinstance(spec, MLAAttentionSpec) and spec.cache_dtype_str == PACKED_CACHE_FORMAT
 
 
-def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
+def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig], *, interleave: bool = False) -> list[KVCacheGroup]:
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
@@ -84,13 +84,21 @@ def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCac
     sliding = [name for name, config in configs.items() if config.manager_cls is SlidingWindowManager]
     if len(full) + len(sliding) != len(configs):
         raise ValueError("HY4 packed cache requires full or sliding attention managers.")
-    # Mooncake uses these group indices across P/D. Keep contiguous equally
-    # sized groups, with full-attention layers before sliding layers.
+    # Mooncake matches layers by name, so groups need not be contiguous. When
+    # Core filters these global groups onto PP stages, interleaving the names
+    # makes every stage contribute equally to each group instead of
+    # concentrating whole contiguous groups on one stage. Keep full-attention
+    # groups first.
     group_size = gcd(len(full), len(sliding))
     groups = []
     for names in (full, sliding):
-        for start in range(0, len(names), group_size):
-            layers = {name: configs[name] for name in names[start : start + group_size]}
+        if interleave:
+            num_groups = len(names) // group_size
+            layer_groups = (names[index::num_groups] for index in range(num_groups))
+        else:
+            layer_groups = (names[start : start + group_size] for start in range(0, len(names), group_size))
+        for group_layers in layer_groups:
+            layers = {name: configs[name] for name in group_layers}
             if len({config.spec for config in layers.values()}) != 1:
                 raise ValueError("HY4 packed cache layers in a group must have identical specs.")
             groups.append(KVCacheGroup.from_layers(layers))
@@ -114,6 +122,8 @@ def get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups) -> int | None
     # Each reused target layer owns its own compact mirror, even when the
     # wider target cache shares a physical backing across groups.
     suffixes = mirror_layer_suffixes(vllm_config)
+    if suffixes and not supports_mirror_layout(vllm_config.cache_config):
+        suffixes = ()
     mirror_bytes = sum(
         spec.block_size * C8_ROW_BYTES
         for _, layouts in groups

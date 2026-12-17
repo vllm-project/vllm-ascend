@@ -11,6 +11,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import pack_c8_components
 from vllm_ascend.models.hy_v4_flash.dfly_attention import draft_c8_attention, draft_paged_c8_attention
 from vllm_ascend.models.hy_v4_flash.dfly_cache import DFlyC8Mirror
+from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_c8_rows
 from vllm_ascend.utils import enable_custom_op
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
@@ -29,11 +30,13 @@ def test_paged_qsfa_matches_dense_attention_with_one_sink():
     )
     rows = pack_c8_components(payload, rope, scales)
     mirror = DFlyC8Mirror(block_size, latent.device)
-    mirror.bind(torch.empty(2, 1, block_size, 688, device="npu", dtype=torch.uint8))
+    target = torch.empty(2, 1, block_size, 688, device="npu", dtype=torch.uint8)
+    mirror.bind(target)
     cache = mirror.cache
     cache.zero_()
     slots = torch.arange(history, device="npu", dtype=torch.int64)
-    mirror.write(slots, payload[:history], rope[:history], scales[:history])
+    write_c8_rows(target.flatten(0, 2), slots, payload[:history], rope[:history], scales[:history], mirror_cache=cache)
+    torch.testing.assert_close(cache[:history], target.flatten(0, 2)[:history, : rows.shape[-1]], rtol=0, atol=0)
     torch.testing.assert_close(cache[:history], rows[:history], rtol=0, atol=0)
     original = cache[: 2 * block_size].clone()
     selected = torch.full((1, queries, 128 + queries), -1, dtype=torch.int32, device="npu")

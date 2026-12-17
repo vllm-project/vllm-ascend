@@ -234,7 +234,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            ---
+            ***
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · `/ci download` accepted
             > Downloading for: `${{ steps.plan.outputs.clusters }}`. This comment updates as each cluster finishes.
@@ -272,7 +272,7 @@ jobs:
           }
           push_progress() {
             [ -n "${COMMENT_ID:-}" ] || return 0
-            body=$(printf -- "---\n> [!NOTE]\n> **🤖 vLLM Ascend Bot** · \`/ci download\` %s\n%s> - **Run**: %s/%s/actions/runs/%s\n" \
+            body=$(printf -- "***\n> [!NOTE]\n> **🤖 vLLM Ascend Bot** · \`/ci download\` %s\n%s> - **Run**: %s/%s/actions/runs/%s\n" \
               "$1" "$(render)" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}")
             jq -n --arg b "$body" '{body: $b}' \
               | curl -sf -X PATCH -H "Authorization: Bearer ${PAT_TOKEN}" \
@@ -372,7 +372,7 @@ jobs:
               msg="failed (${STATUS}), see the run log." ;;
           esac
           {
-            echo "---"
+            echo "***"
             echo "> [!${level}]"
             echo "> **🤖 vLLM Ascend Bot** · \`/ci download\` ${msg}"
             if [ -s /tmp/matches.txt ]; then

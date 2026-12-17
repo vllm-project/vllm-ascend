@@ -86,7 +86,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            ---
+            ***
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` permission denied
             > Only the PR author or users with triage+ permission can trigger `/pr cherry-pick`.
@@ -100,7 +100,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            ---
+            ***
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` missing target branch
             > Usage: `/pr cherry-pick <target_branch_name>`
@@ -257,7 +257,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            ---
+            ***
             > [!TIP]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` completed
             > New PR created: ${{ steps.cherry.outputs.new_pr_url }}
@@ -271,7 +271,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            ---
+            ***
             > [!TIP]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` branch refreshed
             > Existing PR updated: ${{ steps.cherry.outputs.existing_pr_url }}
@@ -285,7 +285,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            ---
+            ***
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` skipped
             > The changes from this PR are already included in `${{ steps.parse.outputs.target_branch }}`.
@@ -299,7 +299,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            ---
+            ***
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` failed
             > Merge conflicts detected. Please cherry-pick manually.
@@ -313,7 +313,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            ---
+            ***
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` failed
             > Check the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.

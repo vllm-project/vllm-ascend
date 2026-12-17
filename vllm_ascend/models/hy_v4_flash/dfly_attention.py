@@ -100,6 +100,7 @@ def draft_paged_c8_attention(
     scale: float,
     *,
     write_cache: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None],
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Read target pages and temporary draft rows with one partitioned QSFA.
 
@@ -136,7 +137,7 @@ def draft_paged_c8_attention(
         block_table=tables,
         actual_seq_lengths_kv=lengths,
     )
-    return merge_paged_c8_partitions(context, maximum, sums, partition_live, sink)
+    return merge_paged_c8_partitions(context, maximum, sums, partition_live, sink, out=out)
 
 
 def mla_attention_probs(
@@ -298,17 +299,19 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
         block_size, block_table, indices, query_positions = self.context
         source = self.target_attention() if self.target_attention is not None else None
         assert source is not None
-        cache = source.kv_cache.view(-1, source.cache_width)
         batch, width = query_positions.shape
         query, wv = self._absorb_query(q_nope, q_pe)
         mirror = getattr(source, "dfly_c8_mirror", None)
-        if mirror is not None and mirror.first_page and 1 < width <= block_size and width < indices.shape[-1]:
+        if mirror is not None:
+            if not mirror.first_page:
+                raise RuntimeError("HY4 DFly paged C8 mirror must be bound before attention")
             payload, scales = self._quantize_c8(kv_c)
+            context = query.new_empty((batch * width, wv.shape[0], wv.shape[1]))
             for first in range(0, batch, ATTENTION_BATCH_CHUNK):
                 last = min(first + ATTENTION_BATCH_CHUNK, batch)
                 requests = slice(first, last)
                 tokens = slice(first * width, last * width)
-                context = draft_paged_c8_attention(
+                draft_paged_c8_attention(
                     query[tokens],
                     mirror.cache,
                     block_table[requests],
@@ -322,10 +325,12 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
                     self.learnable_sink_param,
                     self.scale,
                     write_cache=mirror.write,
+                    out=context[tokens],
                 )
-                out[tokens].copy_(head_bmm(context, wv).reshape_as(out[tokens]))
+            out.copy_(head_bmm(context, wv).reshape_as(out))
             return out
 
+        cache = source.kv_cache.view(-1, source.cache_width)
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         share_history = (
             is_950()

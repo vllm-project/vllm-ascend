@@ -51,6 +51,7 @@ def _write_c8_rows(
     norm_inverse,
     normalized_keys,
     APPLY_NORM: tl.constexpr,
+    mirror_ptr,
 ):
     token = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     slot = tl.load(slots + token, token < tokens, -1).to(tl.int64)
@@ -71,6 +72,9 @@ def _write_c8_rows(
         live & (lane >= ROPE_END) & (lane < C8_END),
         0,
     )
+    # The draft shares the C8 bytes, excluding the target's index and position sidecars.
+    if mirror_ptr is not None:
+        tl.store(mirror_ptr + slot[:, None] * C8_END + lane, bits, live & (lane < C8_END))
     if HAS_INDEXER:
         if APPLY_NORM:
             channel = tl.arange(0, 128)
@@ -128,6 +132,7 @@ def _write_c8_segments(
     norm_inverse,
     normalized_keys,
     APPLY_NORM: tl.constexpr,
+    mirror_ptr,
 ):
     token = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     present = token < tokens
@@ -147,6 +152,11 @@ def _write_c8_segments(
     scale_lane = tl.arange(0, C8_END - ROPE_END)[None, :]
     scale = tl.load(scales + row * (C8_END - ROPE_END) + scale_lane, live, 0)
     tl.store(dst + ROPE_END + scale_lane, scale, live)
+    if mirror_ptr is not None:
+        mirror = mirror_ptr + slot[:, None] * C8_END
+        tl.store(mirror + latent_lane, payload, live)
+        tl.store(mirror + LATENT_WORDS + rope_lane, rotary, live)
+        tl.store(mirror + ROPE_END + scale_lane, scale, live)
 
     key_lane = tl.arange(0, INDEX_END - C8_END)[None, :]
     if HAS_INDEXER:
@@ -180,7 +190,9 @@ def _write_c8_segments(
         tl.store(dst + INDEX_END + tail, tail_bits, live & (tail < ROW_WIDTH - INDEX_END))
 
 
-def write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None, *, prefill=False, index_norm=None):
+def write_c8_rows(
+    cache, slots, latent, rope, scales, keys=None, positions=None, *, prefill=False, index_norm=None, mirror_cache=None
+):
     """Pack the quantizer outputs and token metadata directly into unique cache slots."""
     tokens = slots.numel()
     row_width = cache.shape[-1] // _WORD_BYTES
@@ -235,14 +247,19 @@ def write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None,
         norm_inverse,
         output_keys,
         index_norm is not None,
+        mirror_cache.view(torch.int32) if mirror_cache is not None else None,
         num_warps=1,
         enable_fp_fusion=False,
     )
     return output_keys
 
 
-def write_packed_cache_rows(cache, slots, payload, keys, positions):
+def write_packed_cache_rows(cache, slots, payload, keys, positions, *, mirror_cache=None):
     """Store KV and optional IndexPool state in the physical row's storage dtype."""
+    indices = slots.long().clamp_min(0)
+    valid = slots[:, None] >= 0
+    if mirror_cache is not None:
+        mirror_cache.index_copy_(0, indices, torch.where(valid, payload, mirror_cache[:1]))
     if keys is not None:
         assert positions is not None
         positions = positions[..., : slots.numel()]
@@ -251,21 +268,33 @@ def write_packed_cache_rows(cache, slots, payload, keys, positions):
         payload = torch.cat((payload, keys.contiguous().view(payload.dtype), coords), dim=-1)
     rows = pad(payload, (0, cache.shape[-1] - payload.shape[-1]))
     # Padding slots must leave the reserved row zero unchanged.
-    rows = torch.where(slots[:, None] >= 0, rows, cache[:1])
-    cache.index_copy_(0, slots.long().clamp_min(0), rows)
+    cache.index_copy_(0, indices, torch.where(valid, rows, cache[:1]))
 
 
-def write_prefill_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None, *, index_norm=None):
+def write_prefill_c8_rows(
+    cache, slots, latent, rope, scales, keys=None, positions=None, *, index_norm=None, mirror_cache=None
+):
     """Pack quantizer outputs and write them to their unique physical slots."""
     if not slots.numel():
         return
     if HAS_TRITON and cache.device.type == "npu" and cache.is_contiguous():
-        return write_c8_rows(cache, slots, latent, rope, scales, keys, positions, prefill=True, index_norm=index_norm)
+        return write_c8_rows(
+            cache,
+            slots,
+            latent,
+            rope,
+            scales,
+            keys,
+            positions,
+            prefill=True,
+            index_norm=index_norm,
+            mirror_cache=mirror_cache,
+        )
 
     if index_norm is not None:
         weight, inverse = index_norm
         keys = ((keys.float() * inverse[:, None]) * weight).bfloat16()
     payload = pack_c8_components(latent, rope.contiguous(), scales)
-    write_packed_cache_rows(cache, slots, payload, keys, positions)
+    write_packed_cache_rows(cache, slots, payload, keys, positions, mirror_cache=mirror_cache)
     if index_norm is not None:
         return keys

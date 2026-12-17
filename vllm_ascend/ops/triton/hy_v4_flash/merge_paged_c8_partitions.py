@@ -63,6 +63,8 @@ def merge_paged_c8_partitions(
     sums: torch.Tensor,
     partition_live: torch.Tensor,
     sinks: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Merge contiguous QSFA history and local outputs and apply the sink once.
 
@@ -71,14 +73,19 @@ def merge_paged_c8_partitions(
     with the same query/head order. Return [queries, heads, value_dim] in the
     context dtype (FP16/BF16/FP32), with zeros where both partitions are empty.
     Statistics/sinks are FP32 and partition_live is bool; all inputs must be
-    contiguous on one device and remain read-only.
+    contiguous on one device and remain read-only. A supplied output slice
+    must be contiguous and is overwritten in place.
     """
     partition_rows, heads, value_dim = context.shape[0], context.shape[-2], context.shape[-1]
     # The QSFA ABI supplies contiguous FP32 statistics on the context device.
     if not partition_rows or partition_rows % 2 or not heads or not value_dim or (value_dim & (value_dim - 1)):
         raise ValueError("Paged C8 merge requires complete partition pairs and a power-of-two value dimension")
     num_queries = partition_rows // 2
-    out = context.new_empty((num_queries, heads, value_dim))
+    shape = (num_queries, heads, value_dim)
+    if out is None:
+        out = context.new_empty(shape)
+    elif out.shape != shape or out.dtype != context.dtype or out.device != context.device or not out.is_contiguous():
+        raise ValueError("Paged C8 output must match the contiguous context slice")
     _merge_attention_partitions_kernel[(triton.cdiv(num_queries * heads, _MERGE_ROWS_PER_PROGRAM),)](
         context,
         maximum,

@@ -468,7 +468,7 @@ def _get_native_replicated_draft_pools(groups):
         if (
             not group.dcp_sharded
             and issubclass(group.manager_cls, FullAttentionManager)
-            and all(not isinstance(spec, MLAAttentionSpec) for spec in group.distinct_specs)
+            and all(not isinstance(spec, MLAAttentionSpec) for spec in group.kv_cache_specs.values())
             and group.layer_names
         ):
             draft_pools.append([group])
@@ -648,9 +648,9 @@ def _attach_transfer_and_speculation_metadata(
     no native field, and the PD prefill-producer role read back by the kv-cache
     coordinator (see ``patch_kv_cache_coordinator.py``) must ride on the config
     object - the coordinator factory receives ``KVCacheConfig`` but not
-    ``VllmConfig``. The attribute survives the scheduler-side ``copy.deepcopy``
-    in ``generate_scheduler_kv_cache_config`` and is dropped by worker pickle
-    IPC, which never reads it. The hybrid cache coordinator treats a config
+    ``VllmConfig``. Release copies the worker config. Main builds
+    the scheduler config separately, so patch_engine_core forwards these
+    fields after planning. The hybrid cache coordinator treats a config
     without the role as standalone and would skip the EAGLE replay block drop
     used for external cache loads, so the upstream default materializer's
     result carries it too.

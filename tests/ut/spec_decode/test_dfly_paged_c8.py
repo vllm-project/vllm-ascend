@@ -40,11 +40,12 @@ def test_mirror_budget_and_rebinding(runtime, monkeypatch):
     base = 2 * spec.page_size_bytes
     # Repeated draft references to one target layer share a single physical mirror.
     assert hy4_config.get_hy4_kv_cache_bytes_per_block(runtime, [group]) == base + 64 * C8_ROW_BYTES
-    mirror = dfly_cache.DFlyC8Mirror(64, torch.device("cpu"))
-    scratch = 8 * 64 * C8_ROW_BYTES
-    assert mirror.cache.numel() == scratch
+    mirror = dfly_cache.DFlyC8Mirror(128, torch.device("cpu"))
+    scratch = dfly_cache.ATTENTION_BATCH_CHUNK * 64 * C8_ROW_BYTES
+    assert mirror.cache.numel() == 2 * scratch
     for pages in (5, 2):
         mirror.bind(torch.empty(pages, 1, 64, 688, dtype=torch.uint8))
+        assert mirror.block_size == 64
         assert mirror.first_page == pages
         assert mirror.cache.numel() == pages * 64 * C8_ROW_BYTES + scratch
     runtime.kv_transfer_config = object()
@@ -57,7 +58,7 @@ def test_mirror_fallback(runtime):
     assert not dfly_cache.mirror_layer_suffixes(runtime)
     runtime.attention_config.hisparse_config = None
     runtime.cache_config.get_resolved_kv_cache_layout().is_block_compact = False
-    assert not dfly_cache.mirror_layer_suffixes(runtime)
+    assert not dfly_cache.supports_mirror_layout(runtime.cache_config)
     runtime.cache_config.get_resolved_kv_cache_layout().is_block_compact = True
     runtime.cache_config.cache_dtype = "bfloat16"
     assert not dfly_cache.mirror_layer_suffixes(runtime)

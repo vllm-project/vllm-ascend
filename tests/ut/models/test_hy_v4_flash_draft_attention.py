@@ -139,7 +139,7 @@ def test_paged_c8_preserves_absorbed_query_across_tiles(monkeypatch):
         torch.testing.assert_close(q[..., :1], payload * 3)
         torch.testing.assert_close(q[..., 1:], payload + 2)
         seen.append(q.shape[0] // width)
-        return q[..., :1]
+        return kwargs["out"].copy_(q[..., :1])
 
     monkeypatch.setattr(dfly_attention, "draft_paged_c8_attention", attend)
     out = layer._forward_paged(query, rope, query, rope, torch.empty_like(query.flatten(1)))
@@ -158,6 +158,8 @@ def test_target_updates_mirror_without_touching_scratch(monkeypatch):
     target.fuse_c8_write = False
     mirror = DFlyC8Mirror(64, torch.device("cpu"))
     target.dfly_c8_mirror = mirror
+    layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True)
+    target._dfly_cache_config = SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout)
     cache = torch.zeros(2, 1, 64, 688, dtype=torch.uint8)
     target.bind_kv_cache((cache,))
     mirror.cache.zero_()

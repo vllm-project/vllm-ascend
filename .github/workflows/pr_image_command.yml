@@ -100,7 +100,7 @@ jobs:
 
           def format_alert(level: str, title: str, detail: str) -> str:
               quoted = "\n".join(f"> {line}" if line else ">" for line in detail.splitlines())
-              return f"---\n> [!{level}]\n> **🤖 vLLM Ascend Bot** · {title}\n{quoted}"
+              return f"***\n> [!{level}]\n> **🤖 vLLM Ascend Bot** · {title}\n{quoted}"
 
           def append_comment(text: str) -> None:
               path = f"repos/{repo}/issues/comments/{comment_id}"

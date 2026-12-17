@@ -61,7 +61,6 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
     _speculator_name = "DSpark"
-    context_kv_only = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -76,7 +75,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config = build_dspark_draft_config(vllm_config)
         super().__init__(vllm_config, device)
-        self._lmhead_tp_validate_draft_sampling()
+        if not self.context_kv_only:
+            self._lmhead_tp_validate_draft_sampling()
         self.attn_architecture: str | None = None
         self.use_flashmla: bool = False
         self.use_a3_mla_sink: bool = False
@@ -105,8 +105,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             target_model,
             model,
             self.vllm_config,
-            getattr(self, "draft_model_config", None),
-            context_kv_only=getattr(self, "context_kv_only", False),
+            self.draft_model_config,
+            context_kv_only=self.context_kv_only,
         )
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
@@ -128,7 +128,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         (``max_num_reqs * num_speculative_steps``) into the LM-head
         collectives, then the logits are trimmed back to the real rows.
         """
-        if not lmhead_tp_enable():
+        if not lmhead_tp_enable() or self.context_kv_only:
             return
 
         original = model.compute_draft_logits
@@ -264,7 +264,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
             self.attn_backends = attn_backends
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-                self.attn_groups, inspect_mla_builders=not self.context_kv_only
+                self.attn_groups
             )
             install_ascend_dflash_input_preparation()
 
