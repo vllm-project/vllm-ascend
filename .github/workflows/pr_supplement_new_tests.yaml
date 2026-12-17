@@ -156,7 +156,10 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: merged-new-tests-${{ github.run_id }}
-          path: .
+          # Untrusted PR-derived content must not land in the workspace; the
+          # runner temp directory keeps it isolated and the merge script below
+          # treats it purely as data (yaml.safe_load).
+          path: ${{ runner.temp }}/artifacts
 
       - name: Merge into OBS extra_recommended_tests.yaml
         id: merge
@@ -178,7 +181,7 @@ jobs:
           fi
           python3 .github/workflows/scripts/merge_extra_recommended_tests.py \
             --extra-yaml extra_recommended_tests.yaml \
-            --incoming-yaml merged_new_tests.yaml \
+            --incoming-yaml "${RUNNER_TEMP}/artifacts/merged_new_tests.yaml" \
             --output-yaml extra_recommended_tests.yaml \
             | tee merge.out
           if grep -q "^Appended " merge.out; then

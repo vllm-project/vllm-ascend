@@ -21,6 +21,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbLayerState,
     AscendEplbState,
 )
+from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 
 
@@ -626,13 +627,6 @@ def test_placement_export_setup_and_pp_stitching(monkeypatch, tmp_path: Path):
         s0.enable_placement_export(str(rank0_path))
 
     monkeypatch.setattr(eplb_state, "get_ip", lambda: "127.0.0.1")
-    same_node_calls: list[int] = []
-
-    def _same_node(_g, src):
-        same_node_calls.append(src)
-        return [True, True]
-
-    monkeypatch.setattr(eplb_state, "in_the_same_node_as", _same_node)
     stages: list[AscendEplbState] = []
     for pp_rank, local_path in ((0, rank0_path), (1, rank2_path)):
         monkeypatch.setattr(eplb_state, "_get_pp_topology", lambda r=pp_rank: (r, 2, object()))
@@ -673,8 +667,27 @@ def test_placement_export_setup_and_pp_stitching(monkeypatch, tmp_path: Path):
         for pp_rank, st in enumerate(stages):
             monkeypatch.setattr(eplb_state, "_get_pp_topology", lambda r=pp_rank: (r, 2, object()))
             st.setup_pp_placement_export()
-        assert same_node_calls == [0, 0]
         assert stages[0]._exporter is not None and stages[1]._exporter is not None
+        # The same-node probe was removed: the listener binds the concrete
+        # peer address, so a follower connects to the writer's endpoint as-is.
+        writer_endpoint = gathered[0]["endpoint"]
+        assert stages[0]._exporter._listener.getsockname()[:2] == (writer_endpoint[0], writer_endpoint[1])
+        # A non-loopback endpoint is kept as-is instead of being rewritten to
+        # loopback, which pins the removal of the same-node shortcut. Use a
+        # detached exporter so the live stage-1 exporter still reports to the
+        # stage-0 listener in the assertions below.
+        probe = PlacementExporter(ep_size=1, pp_rank=1, pp_size=2, is_stage_leader=True, path=None)
+        probe.configure_pp_stages(
+            [
+                {
+                    "pp_rank": 0,
+                    "target": None,
+                    "draft": None,
+                    "endpoint": ("10.0.0.5", writer_endpoint[1], writer_endpoint[2]),
+                }
+            ]
+        )
+        assert probe._endpoint == ("10.0.0.5", writer_endpoint[1])
 
         def eval_stage(idx: int, target_ratio: float, draft_ratio: float | None = None) -> None:
             def fake_stats(ms, _steps=None):

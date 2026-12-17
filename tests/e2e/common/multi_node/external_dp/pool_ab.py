@@ -258,8 +258,11 @@ class _ControlChannel:
 class _ControlServer:
     """Accept one control connection per non-driver node."""
 
-    def __init__(self, port: int, expected_clients: int = 1, timeout: int = READY_TIMEOUT_SECONDS):
+    def __init__(
+        self, port: int, host: str, expected_clients: int = 1, timeout: int = READY_TIMEOUT_SECONDS
+    ):
         self.port = port
+        self.host = host
         self.expected_clients = expected_clients
         self.timeout = timeout
         self._listener: socket.socket | None = None
@@ -268,7 +271,9 @@ class _ControlServer:
     def __enter__(self) -> _ControlServer:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("0.0.0.0", self.port))
+        # Bind the driver's own cluster address (the one followers dial)
+        # instead of all interfaces (CodeQL CWE-1327).
+        listener.bind((self.host, self.port))
         listener.listen(max(1, self.expected_clients))
         self._listener = listener
         deadline = time.monotonic() + float(self.timeout)
@@ -705,7 +710,11 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
         summary["hit_outputs"] = summary["hit_outputs"][:1]
         return summary
 
-    with _ControlServer(case.control_port, expected_clients=config.num_nodes - 1) as control:
+    with _ControlServer(
+        case.control_port,
+        host=config.cluster_ips[node_index],
+        expected_clients=config.num_nodes - 1,
+    ) as control:
 
         def build_leg(use_pool: bool, case_name: str):
             return _driver_leg(

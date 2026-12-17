@@ -125,6 +125,7 @@ import logging
 import os
 import select
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -786,33 +787,68 @@ class NodeListener:
             return False
 
 
+def _manager_config_dir() -> Path:
+    getuid = getattr(os, "getuid", None)
+    owner = str(getuid()) if getuid is not None else "user"
+    return Path(tempfile.gettempdir()) / f"vllm_lb_proxy_manager_{owner}"
+
+
+def _ensure_private_manager_config_dir() -> Path:
+    directory = _manager_config_dir()
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if os.name != "nt" and hasattr(os, "geteuid"):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise RuntimeError(f"Refusing unsafe manager config directory: {directory}")
+        os.chmod(directory, 0o700)
+    return directory
+
+
 def manager_config_path(proxy_port: int) -> Path:
-    return Path(tempfile.gettempdir()) / f"vllm_lb_proxy_manager_{proxy_port}.json"
+    return _manager_config_dir() / f"vllm_lb_proxy_manager_{proxy_port}.json"
 
 
 def write_manager_config(proxy_port: int, host: str, manager_port: int, authkey: bytes) -> None:
+    _ensure_private_manager_config_dir()
     path = manager_config_path(proxy_port)
-    # The config carries the multiprocessing manager authkey; create it
-    # owner-readable only instead of relying on the process umask default.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "host": host,
-                "port": manager_port,
-                "authkey": base64.b64encode(authkey).decode("ascii"),
-            },
-            f,
-        )
+    # The config carries the multiprocessing manager authkey. Keep it in an
+    # owner-only directory and create a fresh 0o600 file without following
+    # symlinks or reusing a pre-existing path.
+    path.unlink(missing_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            json.dump(
+                {
+                    "host": host,
+                    "port": manager_port,
+                    "authkey": base64.b64encode(authkey).decode("ascii"),
+                },
+                f,
+            )
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def read_manager_config(proxy_port: int) -> dict[str, Any]:
+    _ensure_private_manager_config_dir()
     path = manager_config_path(proxy_port)
-    if not path.is_file():
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is None or not stat.S_ISREG(info.st_mode):
         raise RuntimeError(
             f"Manager config not found at {path}. "
             "Start the proxy from __main__ with --workers > 1 before worker processes connect."
         )
+    if os.name != "nt" and hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+        raise RuntimeError(f"Refusing manager config not owned by the current user: {path}")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -1490,11 +1526,13 @@ async def handle_completions_impl(api: str, request: Request):
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
         if isinstance(e, IncompleteNonStreamResponseError):
+            # The exception message stays server-side (already printed above);
+            # the client gets a static message so no internal detail leaks out.
             return JSONResponse(
                 status_code=502,
                 content={
                     "error": {
-                        "message": str(e),
+                        "message": "Decode backend returned an incomplete response",
                         "type": "upstream_error",
                         "code": "decode_backend_incomplete",
                     }
