@@ -123,12 +123,12 @@ class HixlSession:
 
     def wait(self, request: Any) -> None:
         deadline = time.monotonic() + TRANSFER_TIMEOUT_S
-        try:
-            while True:
-                with self._lock:
-                    self._activate()
-                    if request not in self._requests:
-                        raise ValueError("Unknown or already consumed HIXL request")
+        while True:
+            with self._lock:
+                self._activate()
+                if request not in self._requests:
+                    raise ValueError("Unknown or already consumed HIXL request")
+                try:
                     status, state = self._engine.get_transfer_status(request)
                     waiting = self._binding.TransferStatus.WAITING
                     if status != self._binding.SUCCESS or state != waiting:
@@ -138,12 +138,12 @@ class HixlSession:
                         return
                     if state != waiting:
                         raise RuntimeError(f"HIXL READ failed: state={state}")
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("HIXL READ timed out; registered buffers retained")
-                time.sleep(POLL_INTERVAL_S)
-        except Exception as error:
-            self._error = error
-            raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("HIXL READ timed out; registered buffers retained")
+                except Exception as error:
+                    self._error = error
+                    raise
+            time.sleep(POLL_INTERVAL_S)
 
     def close(self) -> None:
         with self._lock:

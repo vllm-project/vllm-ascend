@@ -122,6 +122,26 @@ def test_read_uses_local_target_and_remote_source_and_consumes_once(session):
     transport.wait(request)
     with pytest.raises(ValueError, match="already consumed"):
         transport.wait(request)
+    transport.wait(transport.read("source:2000", target, 4 * ALIGNMENT, 16))
+    transport.close()
+    assert calls[-1] == ("finalize",)
+
+
+def test_backend_value_error_still_invalidates_session(session, monkeypatch):
+    _, transport, _ = session
+    target = Tensor()
+    transport.register(target)
+    request = transport.read("source:2000", target, 4 * ALIGNMENT, 16)
+
+    def fail_query(request):
+        raise ValueError("status query failed")
+
+    monkeypatch.setattr(transport._engine, "get_transfer_status", fail_query)
+    with pytest.raises(ValueError, match="status query failed"):
+        transport.wait(request)
+    with pytest.raises(RuntimeError, match="terminate"):
+        transport.close()
+    assert transport._regions
 
 
 def test_close_disconnects_before_deregistering_and_is_idempotent(session):
