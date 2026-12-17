@@ -29,12 +29,10 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     BATCH_VERIFY_MAX_QUERIES,
     BATCH_VERIFY_SPARSE_SHAPE,
     BATCH_VERIFY_SWA_SHAPE,
-    BUDGET,
     INDEX_DIM,
     MAX_FUSED_C8_READ_ROWS,
     PAGED_POOL_DECODE_SHAPE,
     QUERY_CHUNK,
-    RATIO,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     is_prefill_batch,
@@ -532,17 +530,16 @@ class _SparsePrefillAttention:
         return selected, context
 
 
-# Eager prefill uses wider blocks than the fused indexer's QUERY_CHUNK.
-# Window rows have fewer keys, so the window path can batch more queries.
+# Query chunk sizes and the longest history eligible for a shared read.
 _PREFILL_QUERY_CHUNK = 64
 _WINDOW_PREFILL_QUERY_CHUNK = 128
-
-# At full recall width, count one query row per token and local head.
-_DENSE_PREFILL_QUERY_ROWS = 8192
-# History counts distinct tokens. Gathers count every selected KV row, including repeats.
 _SPARSE_PREFILL_MAX_HISTORY_LEN = 8192
-_SPARSE_PREFILL_MAX_GATHER_ROWS = 131_072
-_WINDOW_PREFILL_MAX_GATHER_ROWS = 65_536
+
+# Sizing dimensions. Actual heads, keys and window lengths come from the request and layer.
+_DENSE_PREFILL_LOCAL_HEADS = 4
+_DENSE_PREFILL_QUERY_LEN = 2048
+_PREFILL_CANDIDATE_LEN = 2048
+_PREFILL_WINDOW_LEN = 512
 
 
 def _prefill_kv_row_limit(layer, c8_rows):
@@ -556,14 +553,13 @@ def _prefill_gather_chunk(layer, max_queries, keys_per_query, max_rows):
 
 
 def _dense_prefill_chunk(layer, seq_len):
-    # Limit wider blocks to the standard HY4 recall width, including the current group.
-    max_chunk_keys = (BUDGET + 1) * RATIO
     if layer.indexer is not None:
-        return _PREFILL_QUERY_CHUNK if seq_len <= max_chunk_keys else QUERY_CHUNK
+        return _PREFILL_QUERY_CHUNK if seq_len <= _PREFILL_CANDIDATE_LEN else QUERY_CHUNK
     # Match the width of window_candidates, including short requests.
     window_keys = min(seq_len, layer.window)
-    limit = _WINDOW_PREFILL_QUERY_CHUNK if window_keys <= max_chunk_keys else QUERY_CHUNK
-    return _prefill_gather_chunk(layer, limit, window_keys, _WINDOW_PREFILL_MAX_GATHER_ROWS)
+    limit = _WINDOW_PREFILL_QUERY_CHUNK if window_keys <= _PREFILL_CANDIDATE_LEN else QUERY_CHUNK
+    max_rows = _WINDOW_PREFILL_QUERY_CHUNK * _PREFILL_WINDOW_LEN
+    return _prefill_gather_chunk(layer, limit, window_keys, max_rows)
 
 
 def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
@@ -575,7 +571,8 @@ def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
     # C8 Lightning Indexer dispatch requires a full QUERY_CHUNK tile.
     if use_c8_indexer:
         return reuse, QUERY_CHUNK
-    chunk = _prefill_gather_chunk(layer, _PREFILL_QUERY_CHUNK, candidates, _SPARSE_PREFILL_MAX_GATHER_ROWS)
+    max_rows = _PREFILL_QUERY_CHUNK * _PREFILL_CANDIDATE_LEN
+    chunk = _prefill_gather_chunk(layer, _PREFILL_QUERY_CHUNK, candidates, max_rows)
     return reuse, chunk
 
 
@@ -593,9 +590,8 @@ def _use_dense_prefill_gemm(layer, query, kv):
         case (num_queries, local_heads, query_width), (num_keys, kv_width):
             if query_width != layer.kv_width or kv_width < layer.kv_width:
                 return False
-            query_rows = local_heads * num_queries
-            candidate_len = (BUDGET + 1) * RATIO
-            return query_rows * num_keys <= _DENSE_PREFILL_QUERY_ROWS * candidate_len
+            max_scores = _DENSE_PREFILL_LOCAL_HEADS * _DENSE_PREFILL_QUERY_LEN * _PREFILL_CANDIDATE_LEN
+            return local_heads * num_queries * num_keys <= max_scores
         case _:
             return False
 

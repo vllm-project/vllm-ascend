@@ -125,7 +125,8 @@ def test_window_prefill_limits_chunk_gather():
     chunk = 32
     n = chunk + 1
     layer.topk_snapshot = torch.full((n, layer.window), -1, dtype=torch.long)
-    with patch.object(backend, "_WINDOW_PREFILL_MAX_GATHER_ROWS", chunk * layer.window):
+    # A sizing window of two keys fits 32 queries at the actual eight-key window.
+    with patch.object(backend, "_PREFILL_WINDOW_LEN", 2):
         assert _run(layer, n) == [chunk, 1]
     expected = torch.arange(_PREFIX, _PREFIX + n)[:, None] + torch.arange(1 - layer.window, 1)
     torch.testing.assert_close(layer.topk_snapshot, expected)
