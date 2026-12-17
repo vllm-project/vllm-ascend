@@ -108,8 +108,10 @@ def write_kv_dump_skipped(
       {dump_root}/{incident_type}/{req_id}/wave_<N>/[rank_tag/]dump_skipped.json
 
     Arm skips (leader) and drain skips (each last-PP TP) all use this helper.
-    ``dump_skipped`` means incomplete / failed — ``request_info`` or some
-    ``.pt`` files may already exist beside it.
+    ``dump_skipped`` means incomplete / failed — ``request_info`` or earlier
+    successful ``.pt`` shards may already exist beside it. Mid-write
+    ``torch.save`` failures do not leave a truncated final ``.pt`` (writes go
+    through a sibling ``.pt.part`` then ``os.replace``).
     """
     if not req_id:
         return None
@@ -1037,14 +1039,25 @@ class KvCacheReader:
 
     @staticmethod
     def write_snapshots(snapshots: list[KvDumpSnapshot]) -> list[str]:
-        """Async-safe: write previously snapshotted CPU tensors to disk."""
+        """Async-safe: write previously snapshotted CPU tensors to disk.
+
+        Each shard is written to a sibling ``*.pt.part`` then atomically
+        ``os.replace``-d onto the final ``.pt`` path. A mid-write failure
+        (ENOSPC, I/O error) therefore never leaves a truncated final ``.pt``
+        next to ``dump_skipped.json`` for offline globs to pick up.
+        """
         written: list[str] = []
         for snap in snapshots:
+            # ``.pt.part`` keeps the original suffix visible to operators.
+            part_path = snap.path.with_suffix(snap.path.suffix + ".part")
             try:
                 snap.path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(snap.payload, snap.path)
+                torch.save(snap.payload, part_path)
+                os.replace(part_path, snap.path)
                 written.append(str(snap.path))
             except Exception as exc:
+                with contextlib.suppress(OSError):
+                    part_path.unlink(missing_ok=True)
                 logger.exception(
                     "[runtime_guard dump_kv] torch.save failed path=%s",
                     snap.path,
@@ -1065,6 +1078,7 @@ class KvCacheReader:
                             "error": f"{type(exc).__name__}: {exc}",
                             "path": str(snap.path),
                             "layer": payload.get("layer"),
+                            "partial_removed": True,
                         },
                     )
         if written:

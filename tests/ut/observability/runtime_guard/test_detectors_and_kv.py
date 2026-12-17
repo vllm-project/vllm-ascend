@@ -1236,6 +1236,49 @@ def test_write_snapshots_torch_save_failure_writes_dump_skipped(tmp_path: Path, 
     assert data["reason"] == "torch_save_failed"
     assert data["stage"] == "drain"
     assert "OSError" in data["detail"]["error"]
+    assert data["detail"].get("partial_removed") is True
+    # Pre-write failure: neither final .pt nor .part should remain.
+    assert list((tmp_path / "out").glob("*.pt")) == []
+    assert list((tmp_path / "out").glob("*.pt.part")) == []
+
+
+def test_write_snapshots_partial_write_removes_truncated_pt(tmp_path: Path, monkeypatch):
+    """Mid-write OSError must not leave a truncated final ``.pt`` for globs."""
+    from vllm_ascend.observability.runtime_guard.dump import KvDumpSnapshot
+
+    dump_root = tmp_path / "dump"
+    out_dir = tmp_path / "out"
+    snap = KvDumpSnapshot(
+        path=out_dir / "r1_L0_req.pt",
+        payload={
+            "req_id": "r1",
+            "incident_type": "token_repeat",
+            "dump_root": str(dump_root),
+            "dump_arm_wave": 7,
+            "rank_tag": "dp0_tp0_pp0_pcp0_dcp0",
+            "layer": "L0",
+            "tensor": torch.zeros(1),
+        },
+    )
+
+    def _partial_then_boom(_obj, path, *_a, **_k):
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"partial-not-a-valid-pt")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.dump.torch.save",
+        _partial_then_boom,
+    )
+    assert KvCacheReader.write_snapshots([snap]) == []
+    assert list(out_dir.rglob("*.pt")) == []
+    assert list(out_dir.rglob("*.pt.part")) == []
+    marker = dump_root / "token_repeat" / "r1" / "wave_7" / "dp0_tp0_pp0_pcp0_dcp0" / "dump_skipped.json"
+    assert marker.is_file()
+    data = json.loads(marker.read_text(encoding="utf-8"))
+    assert data["reason"] == "torch_save_failed"
+    assert data["detail"].get("partial_removed") is True
 
 
 def test_free_bytes_at_walks_to_existing_ancestor(tmp_path: Path):

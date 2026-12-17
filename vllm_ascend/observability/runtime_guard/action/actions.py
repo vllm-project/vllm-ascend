@@ -482,6 +482,9 @@ def _queue_kv_dumps(
     arm_id = uuid.uuid4().hex
     consume = bool(ctx.incident.consume_quota)
     wave = ctx.incident.wave
+    # Freeze dump_root at arm time so drain + request_info + skip markers
+    # stay under one tree even if dump_dir is hot-reloaded mid-window.
+    dump_root = ctx.runtime_config.dump_root()
     queued: set[str] = set()
     for target in targets:
         rid = target.req_id
@@ -492,6 +495,7 @@ def _queue_kv_dumps(
                 "consume_quota": consume,
                 "arm_id": arm_id,
                 "wave": int(wave) if wave is not None else None,
+                "dump_root": dump_root,
                 "manager_block_ids_by_group": target.rows,
                 **target.wave_fields(),
                 REQUEST_FINISHED_AT_DUMP_KEY: store.is_request_finished(rid),
