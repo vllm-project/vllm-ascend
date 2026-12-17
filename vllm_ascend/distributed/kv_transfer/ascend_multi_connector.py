@@ -58,6 +58,7 @@ def _is_hisparse_decode_writeback(transfer, children, parallel) -> bool:
         and store.get("backend") == "mooncake_memfabric"
         and store.get("save_decode_cache") is True
         and not store.get("enable_lookup", False)
+        and not store.get("use_layerwise", False)
         and "store_tp_size" not in store
         and parallel.pipeline_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
@@ -115,6 +116,18 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                     MooncakeConnectorV2._get_connector_cls(child_transfer, use_hisparse=use_hisparse),
                     config,
                 )
+        if has_hisparse and transfer.has_connector("AscendStoreConnector"):
+            specs = transfer.kv_connector_extra_config["connectors"]
+            if _is_hisparse_decode_writeback(transfer, specs, vllm_config.parallel_config):
+                from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
+                    AscendStoreConnector,
+                    _HiSparseDecodeStoreConnector,
+                )
+
+                store_cls, store_config = children[2]
+                if store_cls is not AscendStoreConnector:
+                    raise ValueError("HiSparse Decode writeback requires the built-in AscendStoreConnector.")
+                children[2] = (_HiSparseDecodeStoreConnector, store_config)
         return children
 
     @classmethod
@@ -349,8 +362,10 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if self._hisparse_decode_writeback:
             source, pull, store = self._connectors
             # Both transports reference the same pages. Keep the owner live on either shutdown failure.
-            pull.shutdown()
-            store.shutdown()
+            try:
+                pull.shutdown()
+            finally:
+                store.shutdown()
             source.shutdown()
             return
         if self._hisparse_store_shutdown_order is not None:
