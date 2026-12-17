@@ -1239,7 +1239,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
       --enable-expert-parallel \
       --seed 1024 \
       --served-model-name qwen3.5 \
-      --max-model-len 133120 \
+      --max-model-len 262144 \
       --max-num-batched-tokens 20480 \
       --max-num-seqs 64 \
       --enforce-eager \
@@ -1276,7 +1276,6 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
         "kv_connector": "MultiConnector",
         "kv_role": "kv_producer",
         "kv_port": "55220",
-        "engine_id": "0",
         "kv_connector_extra_config": {
           "connectors": [
             {
@@ -1349,7 +1348,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
       --enable-expert-parallel \
       --seed 1024 \
       --served-model-name qwen3.5 \
-      --max-model-len 133120 \
+      --max-model-len 262144 \
       --max-num-batched-tokens 300 \
       --max-num-seqs 100 \
       --trust-remote-code \
@@ -1386,7 +1385,6 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
         "kv_connector": "MultiConnector",
         "kv_role": "kv_consumer",
         "kv_port": "56010",
-        "engine_id": "2",
         "kv_connector_extra_config": {
           "connectors": [
             {
@@ -1395,7 +1393,6 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
               "kv_buffer_device": "npu",
               "kv_port": "56010",
               "kv_connector_extra_config": {
-                "ascend_local_comm_res_path": "/etc/hixlep",
                 "prefill": {"dp_size": 1, "tp_size": 8},
                 "decode": {"dp_size": 4, "tp_size": 2}
               }
