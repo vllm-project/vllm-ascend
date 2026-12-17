@@ -125,7 +125,6 @@ class AscendDeepseekV41ForCausalLM(
                         nn.Parameter(torch.empty(config.hidden_size, dtype=torch.float32)),
                     )
                 self.vision.to(dtype=model_config.dtype)
-                # Install the normalizer after casting the tower to keep its affine buffers in FP32.
                 if self.multimodal_config.mm_device_do_normalize:
                     self.vision.enable_mm_device_normalize()
                 self.aligner.to(dtype=model_config.dtype)
