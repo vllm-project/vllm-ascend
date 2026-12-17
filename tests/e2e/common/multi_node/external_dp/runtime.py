@@ -37,6 +37,7 @@ from tests.e2e.common.multi_node.external_dp.utils import (
     wait_http_unready,
 )
 from tests.e2e.common.multi_node.utils import get_net_interface
+from tests.e2e.common.spec_decode import spec_decode_server_env
 from tools.profiling.capture import ProfileSpec, ServeInstance, configure_profiler_command
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
@@ -381,7 +382,7 @@ class ServerCommandBuilder:
         if spec.enabled:
             cmd = configure_profiler_command(cmd, profile_instance_for_rank(rank), spec)
 
-        env = {key: str(value) for key, value in rendered_env.items()}
+        env = spec_decode_server_env(cmd, {key: str(value) for key, value in rendered_env.items()})
         display_cmd = format_server_cmd(cmd, env)
         logger.info(
             "External DP server command node=%s rank=%s: %s",

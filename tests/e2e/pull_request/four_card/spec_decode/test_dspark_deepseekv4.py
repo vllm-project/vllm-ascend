@@ -27,7 +27,7 @@ from unittest.mock import patch
 import pytest
 from vllm.config import CompilationConfig
 
-from tests.e2e.pull_request.utils import SPEC_DECODE_HCCL_ENV, _run_speculative_decoding
+from tests.e2e.pull_request.utils import _run_speculative_decoding
 
 MODELS = ["UploadWeight/DeepSeek-V4-Flash-DSpark-w4a8-test"]
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
@@ -43,7 +43,7 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 @patch.dict(
     os.environ,
     {
-        **SPEC_DECODE_HCCL_ENV,
+        "HCCL_BUFFSIZE": "1024",
         "LCCL_DETERMINISTIC": "1",
         "HCCL_DETERMINISTIC": "true",
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",

@@ -1,4 +1,4 @@
-"""Shared helpers for speculative-decoding acceptance sampling in nightly harnesses.
+"""Shared helpers for speculative-decoding tests and acceptance sampling.
 
 Single-node, internal-DP and external-DP harnesses all need to parse the
 speculative configuration from server commands, pick the accuracy benchmark
@@ -9,6 +9,7 @@ stay in each harness.
 """
 
 import json
+import os
 import shlex
 from collections.abc import Callable
 from typing import Any
@@ -16,6 +17,24 @@ from typing import Any
 import requests
 
 SPECULATIVE_CONFIG_FLAGS = ("--speculative-config", "--speculative_config")
+
+
+def init_spec_decode_env(
+    *,
+    hccl_exec_timeout: int | float | str | None = None,
+    hccl_buffsize: int | str | None = None,
+) -> dict[str, str]:
+    """Build the HCCL environment for one speculative engine.
+
+    The timeout defaults to 300 seconds when the environment has no override.
+    Callers can also supply a buffer size in MB for their test.
+    """
+    if hccl_exec_timeout is None:
+        hccl_exec_timeout = os.environ.get("HCCL_EXEC_TIMEOUT", "300")
+    env = {"HCCL_EXEC_TIMEOUT": str(hccl_exec_timeout)}
+    if hccl_buffsize is not None:
+        env["HCCL_BUFFSIZE"] = str(hccl_buffsize)
+    return env
 
 
 def split_server_cmd(server_cmd: list[str] | str) -> list[str]:
@@ -29,13 +48,16 @@ def split_server_cmd(server_cmd: list[str] | str) -> list[str]:
 
 
 def extract_flag_value(server_cmd: list[str] | str, flag: str) -> str | None:
-    """Return the value following `flag` in a server command, or None."""
+    """Return the value of a CLI option in either supported form."""
     cmd_list = split_server_cmd(server_cmd)
-    try:
-        idx = cmd_list.index(flag)
-        return cmd_list[idx + 1]
-    except (ValueError, IndexError):
-        return None
+    for index, arg in enumerate(cmd_list):
+        name, separator, value = arg.partition("=")
+        if name == flag:
+            if separator:
+                return value
+            if index + 1 < len(cmd_list):
+                return cmd_list[index + 1]
+    return None
 
 
 def parse_json_flag(server_cmd: list[str] | str, flag: str) -> dict[str, Any]:
@@ -62,6 +84,16 @@ def get_speculative_num_tokens(server_cmd: list[str] | str, default: int = 1) ->
     """Return the draft position count derived from the (decode-side) command."""
     spec_config = get_speculative_config(server_cmd)
     return int(spec_config.get("num_speculative_tokens", default))
+
+
+def spec_decode_server_env(server_cmd: list[str], env: dict[str, str]) -> dict[str, str]:
+    """Apply the default timeout to a server that enables speculative decoding."""
+    if not get_speculative_config(server_cmd):
+        return env
+    return {
+        **env,
+        **init_spec_decode_env(hccl_exec_timeout=env.get("HCCL_EXEC_TIMEOUT")),
+    }
 
 
 def select_acceptance_case(

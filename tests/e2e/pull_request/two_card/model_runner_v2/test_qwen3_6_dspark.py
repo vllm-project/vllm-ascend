@@ -31,7 +31,6 @@ from vllm.config import CompilationConfig
 
 from tests.e2e.conftest import VllmRunner
 from tests.e2e.pull_request.utils import (
-    SPEC_DECODE_HCCL_ENV,
     SPEC_DECODE_PROMPTS,
     _check_decode_token,
     _check_prefill_token,
@@ -91,9 +90,9 @@ def _check_gdn_verification_logprobs(base_seq, comp_seq, prompt_idx):
 @patch.dict(
     os.environ,
     {
-        **SPEC_DECODE_HCCL_ENV,
         "OMP_NUM_THREADS": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+        "HCCL_BUFFSIZE": "1024",
         "TASK_QUEUE_ENABLE": "1",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "LCCL_DETERMINISTIC": "1",
@@ -201,7 +200,6 @@ def _read_verification_cost_probe(worker):
 @patch.dict(
     os.environ,
     {
-        **SPEC_DECODE_HCCL_ENV,
         # collective_rpc transports the test-only cost probe callable across
         # the engine boundary; this fallback is needed only for this test.
         "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",

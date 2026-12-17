@@ -21,7 +21,7 @@ from vllm.config import CompilationConfig
 from vllm.v1.metrics.reader import Counter, Metric
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
-from tests.e2e.pull_request.utils import SPEC_DECODE_HCCL_ENV, SPEC_DECODE_PROMPTS, assert_valid_generation_outputs
+from tests.e2e.pull_request.utils import SPEC_DECODE_PROMPTS, assert_valid_generation_outputs
 
 QWEN36_MOE_MODEL = "Qwen/Qwen3.6-35B-A3B"
 QWEN36_DENSE_MODEL = "Qwen/Qwen3.6-27B"
@@ -145,8 +145,8 @@ def _run_mtp_case(model_name: str, is_moe: bool, use_replayssm: bool) -> tuple[i
 @patch.dict(
     os.environ,
     {
-        **SPEC_DECODE_HCCL_ENV,
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "HCCL_BUFFSIZE": "1024",
         "LCCL_DETERMINISTIC": "1",
         "HCCL_DETERMINISTIC": "true",
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",

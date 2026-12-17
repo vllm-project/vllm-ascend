@@ -34,7 +34,6 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_ab,
     run_pool_hit_sequence,
 )
-from tests.e2e.pull_request.utils import SPEC_DECODE_HCCL_ENV
 
 DEEPSEEK_V4_DSPARK_MODEL = os.environ.get(
     "DEEPSEEK_V4_DSPARK_MODEL_PATH",
@@ -142,9 +141,9 @@ def _leg(use_pool: bool, case_name: str):
 @patch.dict(
     os.environ,
     {
-        **SPEC_DECODE_HCCL_ENV,
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+        "HCCL_BUFFSIZE": "2048",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)

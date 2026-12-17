@@ -60,6 +60,7 @@ from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.multi_node.internal_dp.multi_node_config import DisaggregatedPrefillCfg, NodeInfo
+from tests.e2e.common.spec_decode import init_spec_decode_env, spec_decode_server_env
 from tests.e2e.coverage_taxonomy import (
     validate_coverage_marker,
 )
@@ -440,7 +441,7 @@ class RemoteOpenAIServer:
         logger.info("Starting server with command: %s", " ".join(server_cmd))
         self.proc: subprocess.Popen = subprocess.Popen(
             server_cmd,
-            env=env,
+            env=spec_decode_server_env(server_cmd, env),
             stdout=sys.stdout,
             stderr=sys.stderr,
         )
@@ -785,6 +786,7 @@ class RemotePDServer(RemoteOpenAIServer):
         env = os.environ.copy()
         if env_dict is not None:
             env.update(env_dict)
+        env = spec_decode_server_env(server_cmd, env)
         proc = subprocess.Popen(
             server_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, bufsize=1
         )
@@ -941,6 +943,7 @@ class RemoteEPDServer(RemoteOpenAIServer):
         env = os.environ.copy()
         if env_dict is not None:
             env.update(env_dict)
+        env = spec_decode_server_env(server_cmd, env)
         proc = subprocess.Popen(
             server_cmd,
             env=env,
@@ -1081,6 +1084,16 @@ def _normalize_score_inputs(text_1: str | list[str], text_2: str | list[str]) ->
     return list(text_1), list(text_2)
 
 
+def create_test_llm(**kwargs: Any) -> LLM:
+    """Start an offline engine with the test timeout when speculation is enabled."""
+    if not kwargs.get("speculative_config"):
+        return LLM(**kwargs)
+    with pytest.MonkeyPatch.context() as env:
+        for key, value in init_spec_decode_env().items():
+            env.setenv(key, value)
+        return LLM(**kwargs)
+
+
 def _run_vllm_runner_dp_worker(
     conn,
     llm_kwargs: dict[str, Any],
@@ -1134,7 +1147,7 @@ def _run_vllm_runner_dp_worker(
             start = dp_rank * chunk
             os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(full_device_ids[start : start + chunk])
 
-        llm = LLM(**llm_kwargs)
+        llm = create_test_llm(**llm_kwargs)
         conn.send({"status": "ready", "rank": dp_rank})
 
         while True:
@@ -1231,7 +1244,7 @@ class VllmRunner:
         if data_parallel_size > 1:
             raise ValueError("VllmRunner does not support `data_parallel_size > 1`; use `DPVllmRunner` instead.")
 
-        self.model = LLM(
+        self.model = create_test_llm(
             model=model_name,
             runner=runner,
             convert=convert,
