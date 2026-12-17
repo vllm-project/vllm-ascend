@@ -16,6 +16,7 @@ from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
+    BatchResultShapeError,
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
@@ -1425,17 +1426,30 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     time.perf_counter() - load_get_start,
                     len(key_list),
                 )
-            # A hybrid request must acknowledge a failed import as a unit.
-            if (
-                memory_locations is not None
-                or len(req_meta.block_ids_by_group) > 1
-                or getattr(self.m_store, "strict_get_results", False) is True
-            ):
-                if ret is None or len(ret) != len(key_list) or any(r != 0 for r in ret):
+            # A malformed batch can never be treated as a successful load,
+            # regardless of backend or hybrid mode.
+            try:
+                result_codes = require_aligned_batch_results("KV pool recv get", key_list, ret)
+            except BatchResultShapeError as exc:
+                logger.error(
+                    "KV pool async recv returned invalid backend results request=%s groups=%s keys=%d: %s",
+                    req_id,
+                    group_ids,
+                    len(key_list),
+                    exc,
+                )
+                self._finish_failed_receives([req_meta])
+                return
+            if any(r != 0 for r in result_codes):
+                # A hybrid request must acknowledge a failed import as a unit.
+                if (
+                    memory_locations is not None
+                    or len(req_meta.block_ids_by_group) > 1
+                    or getattr(self.m_store, "strict_get_results", False) is True
+                ):
                     self._finish_failed_receives([req_meta])
                     return
-            elif ret is None or any(r != 0 for r in ret):
-                missing_block_ids = record_failed_blocks(block_id_list, ret if ret is not None else [1] * len(key_list))
+                missing_block_ids = record_failed_blocks(block_id_list, result_codes)
                 with self._invalid_block_ids_lock:
                     self._invalid_block_ids.update(missing_block_ids)
             logger.debug(

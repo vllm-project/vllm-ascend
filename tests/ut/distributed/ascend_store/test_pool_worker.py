@@ -2403,6 +2403,87 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
                 self.assertEqual(worker.get_block_ids_with_load_errors(), set())
 
+    def _make_hybrid_worker(self):
+        spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
+        cache = SimpleNamespace(
+            kv_cache_groups=[
+                KVCacheGroupSpec(["layer.0"], spec),
+                KVCacheGroupSpec(["layer.1"], spec),
+            ],
+            hash_block_size=16,
+            cache_hit_alignment_tokens=16,
+            prefix_cache_retention_interval=None,
+        )
+        worker = make_worker(
+            self,
+            num_layers=2,
+            kv_cache_config=cache,
+            extra_config={"backend": "mooncake", "load_async": False},
+        )
+        worker.token_database.set_group_buffers(
+            {0: [1000], 1: [2000]},
+            {0: [160], 1: [160]},
+        )
+        return worker
+
+    def _make_hybrid_request(self, req_id):
+        return ReqMeta(
+            req_id=req_id,
+            token_len_chunk=16,
+            block_ids_by_group=[[7], [8]],
+            block_hashes=["h0"],
+            kv_cache_group_ids=[0, 1],
+            load_spec=LoadSpec(0, 16, can_load=True, token_len=16),
+        )
+
+    def test_sync_hybrid_load_failure_is_reported_by_worker(self):
+        cases = [
+            (None, True),
+            ([], True),
+            ([0], True),
+            ([0, 100], True),
+            ([0, -1], True),
+            ([0, 0, 0], True),
+            (["bad", -1], True),
+            ([0, 0], False),
+        ]
+        for partial_hits in (False, True):
+            for result, should_fail in cases:
+                with self.subTest(partial_hits=partial_hits, result=result):
+                    worker = self._make_hybrid_worker()
+                    self.assertEqual(worker.num_kv_cache_groups, 2)
+                    worker.enable_partial_hash_hits = partial_hits
+                    worker.m_store.get = MagicMock(return_value=result)
+                    request = self._make_hybrid_request("hybrid-load")
+                    meta = AscendConnectorMetadata(set())
+                    meta.add_request(request)
+                    worker.start_load_kv(meta)
+                    self.assertEqual(worker.get_failed_requests(), {"hybrid-load"} if should_fail else set())
+                    self.assertEqual(worker.get_block_ids_with_load_errors(), set())
+                    self.assertEqual(request.can_save, False if should_fail else None)
+                    self.assertEqual(worker._save_disabled.is_set(), should_fail)
+
+    def test_sync_single_group_rejects_malformed_get_results(self):
+        for result in (None, [], [0], [0, 0, 0], ["bad", 0]):
+            with self.subTest(result=result):
+                worker = make_worker(self, extra_config={"backend": "mooncake", "load_async": False})
+                worker.m_store.get = MagicMock(return_value=result)
+                worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
+                request = ReqMeta(
+                    req_id="single-load",
+                    token_len_chunk=32,
+                    block_ids=[7, 8],
+                    block_hashes=["h0", "h1"],
+                    load_spec=LoadSpec(0, 32, can_load=True, token_len=32),
+                )
+                meta = AscendConnectorMetadata(set())
+                meta.add_request(request)
+                worker.start_load_kv(meta)
+                self.assertEqual(worker.get_failed_requests(), set())
+                self.assertEqual(worker.get_block_ids_with_load_errors(), {7, 8})
+                self.assertFalse(request.can_save)
+                self.assertTrue(worker._save_disabled.is_set())
+
     @patch(
         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.KVCacheStoreRecvingThread.start",
         autospec=True,

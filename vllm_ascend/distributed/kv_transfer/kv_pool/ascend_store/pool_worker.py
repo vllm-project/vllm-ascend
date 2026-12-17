@@ -39,6 +39,10 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    BatchResultShapeError,
+    require_aligned_batch_results,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_group_cache_family,
@@ -1814,41 +1818,32 @@ class KVPoolWorker(BaseKVPoolWorker):
                 time.perf_counter() - load_get_start,
                 len(key_list_c),
             )
-            if (self.backend_name == "memcache" or self.enable_partial_hash_hits) and (
-                ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
-            ):
+            try:
+                result_codes = require_aligned_batch_results("KV pool worker get", key_list_c, ret)
+            except BatchResultShapeError as exc:
+                logger.error(
+                    "KV pool worker backend get returned invalid results request=%s groups=%s keys=%d: %s",
+                    request.req_id,
+                    load_group_ids,
+                    len(key_list_c),
+                    exc,
+                )
                 self._record_failed_request(request)
                 continue
-            if ret is not None and any(r != 0 for r in ret):
+            if any(r != 0 for r in result_codes):
+                if (
+                    self.backend_name == "memcache"
+                    or getattr(self.m_store, "strict_get_results", False) is True
+                    or self.enable_partial_hash_hits
+                    or self.num_kv_cache_groups > 1
+                ):
+                    self._record_failed_request(request)
+                    continue
                 missing_block_ids = record_failed_blocks(
                     block_id_list_c,
-                    ret,
+                    result_codes,
                 )
-                if len(request.block_ids_by_group) == 1:
-                    self._record_invalid_blocks_ids(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
-            elif ret is None:
-                missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    [1] * len(block_id_list_c),
-                )
-                if len(request.block_ids_by_group) == 1:
-                    self._record_invalid_blocks_ids(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
+                self._record_invalid_blocks_ids(missing_block_ids)
             logger.debug(
                 "KV pool worker backend get returned request=%s token_len=%d groups=%s keys=%d",
                 request.req_id,

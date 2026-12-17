@@ -1231,6 +1231,44 @@ class TestMooncakeBackendMethods(unittest.TestCase):
                         expected = [True] if result == [0] else [False] if result == [-1] else False
                         self.assertEqual(transfer_result, expected)
 
+    def test_get_normalizes_aligned_transfer_results(self):
+        b = self._make_backend()
+        b.store.batch_get_into_multi_buffers.return_value = [160, 0, 320]
+        self.assertEqual(b.get(["k1", "k2", "k3"], [[1], [2], [3]], [[160], [160], [160]]), [0, 0, 0])
+
+        b.store.batch_get_into_multi_buffers.return_value = [0, -3106]
+        self.assertEqual(b.get(["k1", "k2"], [[1], [2]], [[160], [160]]), [0, -3106])
+
+        b.store.batch_get_into_multi_buffers.return_value = []
+        self.assertEqual(b.get([], [], []), [])
+
+    def test_get_rejects_malformed_batch_results(self):
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.logger"
+        cases = [
+            ("short_all_success", ["k1", "k2", "k3"], [0, 100]),
+            ("short_partial_error", ["k1", "k2", "k3"], [0, -1]),
+            ("overlong", ["k1", "k2"], [0, 0, 0]),
+            ("none", ["k1", "k2"], None),
+            ("non_integer", ["k1", "k2"], [0, "bad"]),
+            ("bool", ["k1", "k2"], [0, True]),
+            ("non_iterable", ["k1"], 123),
+        ]
+        for name, keys, result in cases:
+            with self.subTest(name=name):
+                backend = self._make_backend()
+                backend.store.batch_get_into_multi_buffers.return_value = result
+                with patch(module) as logger:
+                    transfer_result = backend.get(keys, [[100] for _ in keys], [[16] for _ in keys])
+                self.assertIsNone(transfer_result)
+                logger.error.assert_called_once()
+
+    def test_get_returns_none_before_lazy_initialization(self):
+        b = self._make_backend()
+        b._lazy_init = True
+        b._store_initialized = False
+        self.assertIsNone(b.get(["k1"], [[100]], [[16]]))
+        b.store.batch_get_into_multi_buffers.assert_not_called()
+
     def test_register_buffer(self):
         b = self._make_backend()
         with (
