@@ -9,6 +9,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_SCALE_MIN,
     qsa_int8_c8_indexer_cache_views,
 )
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 
@@ -56,14 +57,14 @@ def _store_c8_rows(
             if EVEN_DIM:
                 values = tl.load(rows + src_base + dim * dim_stride).to(tl.float32)
                 scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), 0), QUANT_MAX), SCALE_MIN)
-                quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values, scale))
+                quantized = round_c8_symmetric(values, scale)
                 quantized = tl.minimum(tl.maximum(quantized, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 tl.store(codes + dst_base + dim, quantized)
             else:
                 dmask = dim < DIM
                 values = tl.load(rows + src_base + dim * dim_stride, dmask, other=0).to(tl.float32)
                 scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), 0), QUANT_MAX), SCALE_MIN)
-                quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values, scale))
+                quantized = round_c8_symmetric(values, scale)
                 quantized = tl.minimum(tl.maximum(quantized, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 tl.store(codes + dst_base + dim, quantized, dmask)
             tl.store(

@@ -13,6 +13,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_SCALE_MIN,
     qsa_int8_c8_indexer_cache_views,
 )
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_PAGE_SIZE,
     MX_GROUP_SIZE,
@@ -373,7 +374,7 @@ def _compress_qsa_groups_kernel(
         if FUSE_C8_STORE:
             values_f32 = values.to(tl.float32)
             scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values_f32), 0), C8_QMAX), C8_SMIN)
-            quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values_f32, scale))
+            quantized = round_c8_symmetric(values_f32, scale)
             quantized = tl.minimum(tl.maximum(quantized, -C8_QMAX), C8_QMAX).to(tl.int8)
             tl.store(destination, quantized, mask=valid_slot & (dims < HEAD_DIM))
             tl.store(
