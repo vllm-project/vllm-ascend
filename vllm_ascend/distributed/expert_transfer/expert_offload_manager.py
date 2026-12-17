@@ -97,7 +97,7 @@ class HostExpertStore:
     def remember_layout(self, tensors):
         self.raw_layout = {name: (tensor.shape[1:], tensor.dtype) for name, tensor in tensors}
 
-    def prepare_suffix(self, layer, staging, first, *, allocate=None, reuse=None, scratch=None):
+    def prepare_suffix(self, layer, staging, first, *, reuse=None, scratch=None):
         """Copy converted suffix rows into their final host storage, retaining the resident prefix."""
         resident = {}
         rows = self.num_experts - first
@@ -110,12 +110,11 @@ class HostExpertStore:
             if prefix.shape[0] != first or tensor.shape[0] != rows or _native_layout(prefix) != layout:
                 raise ValueError(f"incompatible static and rotating native layout for {name}")
             per_expert = layout[-1]
-            if reuse is None and allocate is None:
+            if reuse is None:
                 prepared = PreparedExpertTensor.allocate_pinned(rows, per_expert, first_local_expert=first)
             else:
-                size = rows * per_expert
-                buf = reuse.pop(name) if reuse is not None else allocate(size)
-                if buf.numel() != size or not buf.is_contiguous():
+                buf = reuse.pop(name)
+                if buf.numel() != rows * per_expert or not buf.is_contiguous():
                     raise ValueError(f"{name} changed storage size or layout during conversion")
                 prepared = PreparedExpertTensor(buf.view(rows, per_expert), per_expert, first_local_expert=first)
             offset = 0
