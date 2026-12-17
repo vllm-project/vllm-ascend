@@ -528,6 +528,8 @@ INFO:     Application startup complete.
 After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in a third terminal in the container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. With the bind mount above, enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
 
 ```bash
+#!/usr/bin/env bash
+set -euo pipefail
 cd /workspace/vllm-ascend/examples/disaggregated_prefill_v1
 LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
 
