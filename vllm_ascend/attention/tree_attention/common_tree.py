@@ -260,7 +260,7 @@ def get_tree_attention_mask(
     ):
         return attn_mask
     if num_tree_mask_reqs:
-        from vllm_ascend.ops.triton.spec_decode.tree.attention_mask import fill_tree_attention_mask_triton
+        from vllm_ascend.ops.triton.spec_decode.tree.input_prep import fill_tree_attention_mask_triton
 
         qsl_cpu = common_attn_metadata.query_start_loc_cpu
         # The uniform graph gear uses the configured width. For a

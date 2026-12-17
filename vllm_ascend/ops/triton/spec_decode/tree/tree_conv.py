@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Triton short convolution over each verified node's ancestors.
+"""GDN tree state pages, topology indices and short convolution.
 
 One program owns a request and a block of channels. It loads the committed
 history before writing, since the sources can be the previous verification's
@@ -9,9 +9,16 @@ stores the current activations for the next step.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.triton_utils import tl, triton
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
 
 # Channel blocks per request. The fused kernel walks a request's nodes in one
 # program, so the parallel dimension is the channels.
@@ -317,3 +324,190 @@ def tree_causal_conv1d_triton(
         num_warps=_num_warps(channels),
     )
     return out
+
+
+# Refresh the private recurrent-state pages of compatible GDN groups in one launch.
+@triton.jit
+def _refresh_gdn_tree_state_page_indices_kernel(pointers, columns, SLOTS: tl.constexpr, BLOCK: tl.constexpr):
+    # Each program owns both outputs of one group, including their partial tail.
+    row = pointers + 3 * tl.program_id(0)
+    src = tl.load(row).to(tl.pointer_type(tl.int32))
+    dst = tl.load(row + 1).to(tl.pointer_type(tl.int32))
+    init = tl.load(row + 2).to(tl.pointer_type(tl.int32))
+    i = tl.arange(0, BLOCK)
+    parent = tl.load(columns + i, mask=i < SLOTS, other=0).to(tl.int32)
+    tl.store(dst + i, tl.load(src + i, mask=i < SLOTS, other=0), mask=i < SLOTS)
+    tl.store(init + i, tl.load(src + parent, mask=i < SLOTS, other=0), mask=i < SLOTS)
+
+
+class GDNTreePagePointers:
+    """Model-owned address table. Page values and logical parents change every step."""
+
+    def __init__(self):
+        self.signature = ()
+        self.pointers = None
+        self.buffers = ()
+
+    def refresh(self, columns, rows):
+        signature = tuple((src.data_ptr(), dst.data_ptr(), init.data_ptr()) for src, dst, init in rows)
+        if self.signature != signature:
+            outputs = [ptr for _, dst, init in signature for ptr in (dst, init)]
+            if len(set(outputs)) != len(outputs) or set(outputs).intersection(src for src, _, _ in signature):
+                raise ValueError("GDN groups require private output page tables")
+            host = torch.tensor(signature, device="cpu", dtype=torch.int64, pin_memory=True)
+            self.pointers = host.to(columns.device, non_blocking=True)
+            self.buffers = tuple(rows)  # Keep the allocations referenced by the device pointer table alive.
+            self.signature = signature
+        slots = columns.numel()
+        _refresh_gdn_tree_state_page_indices_kernel[(len(rows),)](
+            self.pointers, columns, slots, triton.next_power_of_2(slots), multibuffer=False, unit_flag=False
+        )
+
+
+class GDNTreePageBatch:
+    """One complete verification row; finish page writes before graph replay."""
+
+    def __init__(self, pointers: GDNTreePagePointers):
+        self.pointers = pointers
+        self.rows = []
+        self.finalizers = []
+
+    def add(self, columns, src, builder: "AscendGDNHostMetadataBuilder", metadata: "GDNAttentionMetadata") -> bool:
+        dst = metadata.spec_state_indices_tensor
+        init = metadata.spec_decode_metadata.init_state_indices
+        slots = columns.numel()
+        if (
+            src.device.type != "npu"
+            or not (src.device == columns.device == dst.device == init.device)
+            or not (src.dtype == dst.dtype == init.dtype == torch.int32)
+            or columns.dtype not in (torch.int64, torch.int32)
+            or slots < 2
+            or not (columns.shape == dst.shape == init.shape == (1, slots))
+            or src.ndim != 2
+            or src.shape[0] != 1
+            or src.shape[1] < slots
+            or not (src.stride(1) == columns.stride(1) == dst.stride(1) == init.stride(1) == 1)
+        ):
+            return False
+        self.rows.append((src, dst, init))
+        self.finalizers.append((builder, metadata))
+        return True
+
+    def finish(self, columns):
+        if self.rows:
+            self.pointers.refresh(columns, self.rows)
+            # Convolution finalization can read the newly written page indices.
+            for builder, metadata in self.finalizers:
+                builder._finalize_metadata(metadata)
+            self.rows.clear()
+            self.finalizers.clear()
+
+
+# Initial-state columns and short-convolution indices for uniform verification rows.
+@triton.jit
+def _gdn_tree_topology_kernel(
+    parents,
+    node_count,
+    depths,
+    accepted,
+    previous_path,
+    sampled,
+    init_columns,
+    window_rows,
+    prefix_src,
+    PARENT_ROW_STRIDE: tl.constexpr,
+    DEPTH_ROW_STRIDE: tl.constexpr,
+    PATH_ROW_STRIDE: tl.constexpr,
+    COUNT_STRIDE: tl.constexpr,
+    ACCEPTED_STRIDE: tl.constexpr,
+    SAMPLED_STRIDE: tl.constexpr,
+    ROWS: tl.constexpr,
+    PARENT_STRIDE: tl.constexpr,
+    DEPTH_STRIDE: tl.constexpr,
+    PATH_STRIDE: tl.constexpr,
+    PATH_CAPACITY: tl.constexpr,
+    SLOTS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    parents += row * PARENT_ROW_STRIDE
+    depths += row * DEPTH_ROW_STRIDE
+    previous_path += row * PATH_ROW_STRIDE
+    node_count += row * COUNT_STRIDE
+    accepted += row * ACCEPTED_STRIDE
+    sampled += row * SAMPLED_STRIDE
+    init_columns += row * SLOTS
+    window_rows += row * SLOTS * WIDTH
+    prefix_src += row * (WIDTH - 1)
+    history_base = row * (WIDTH - 1)
+    activation_base = ROWS * (WIDTH - 1) + row * SLOTS
+    node = tl.arange(0, BLOCK)
+    live_child = (node > 0) & (node < SLOTS)
+    child = tl.maximum(0, node - 1)
+    is_tree = tl.load(node_count) > 0
+    parent = tl.load(parents + child * PARENT_STRIDE, mask=live_child, other=0)
+    parent = tl.where(is_tree, parent, node - 1)
+    root_column = tl.maximum(tl.load(accepted) - 1, 0)
+    tl.store(init_columns + node, tl.where(node == 0, root_column, parent).to(tl.int64), mask=node < SLOTS)
+
+    depth = tl.load(depths + child * DEPTH_STRIDE, mask=live_child, other=0)
+    depth = tl.where(is_tree, depth, node)
+    # All requests' committed history precedes the token-major activations.
+    tl.store(window_rows + node * WIDTH + WIDTH - 1, activation_base + node, mask=node < SLOTS)
+    ancestor = parent
+    for distance in tl.static_range(1, WIDTH):
+        tap = WIDTH - 1 - distance
+        history = tl.minimum(WIDTH - 2, depth + tap)
+        src = tl.where(depth >= distance, activation_base + ancestor, history_base + history)
+        tl.store(window_rows + node * WIDTH + tap, src, mask=node < SLOTS)
+        grandparent = tl.load(
+            parents + tl.maximum(0, ancestor - 1) * PARENT_STRIDE, mask=(ancestor > 0) & (ancestor < SLOTS), other=0
+        )
+        ancestor = tl.where(is_tree, grandparent, ancestor - 1)
+
+    last_depth = tl.maximum(-1, tl.load(sampled) - 1)
+    tap_depth = last_depth - (WIDTH - 2) + node
+    path_node = tl.load(
+        previous_path + tl.maximum(0, tap_depth - 1) * PATH_STRIDE,
+        mask=(node < WIDTH - 1) & (tap_depth >= 1) & (tap_depth <= PATH_CAPACITY),
+        other=0,
+    )
+    conv_prefix_source_rows = WIDTH - 1 + tl.where(tap_depth >= 1, path_node, tap_depth)
+    tl.store(prefix_src + node, conv_prefix_source_rows, mask=node < WIDTH - 1)
+
+
+def build_gdn_tree_state_and_conv_indices(parents, num_nodes, depths, accepted, previous_path, sampled, width):
+    """Produce physical-page-independent inputs once on the caller's stream."""
+    rows, budget = parents.shape
+    slots = budget + 1
+    init_state_columns = torch.empty((rows, slots), device=parents.device, dtype=torch.int64)
+    conv_window_rows = torch.empty((rows * slots, width), device=parents.device, dtype=torch.int32)
+    conv_prefix_source_rows = torch.empty((rows, width - 1), device=parents.device, dtype=torch.int32)
+    _gdn_tree_topology_kernel[(rows,)](
+        parents,
+        num_nodes,
+        depths,
+        accepted,
+        previous_path,
+        sampled,
+        init_state_columns,
+        conv_window_rows,
+        conv_prefix_source_rows,
+        parents.stride(0),
+        depths.stride(0),
+        previous_path.stride(0),
+        num_nodes.stride(0),
+        accepted.stride(0),
+        sampled.stride(0),
+        rows,
+        parents.stride(1),
+        depths.stride(1),
+        previous_path.stride(1),
+        previous_path.shape[1],
+        slots,
+        width,
+        triton.next_power_of_2(max(slots, width)),
+        num_warps=1,
+    )
+    return init_state_columns, conv_window_rows, conv_prefix_source_rows

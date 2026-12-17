@@ -198,7 +198,7 @@ class AscendTreeSpecManager:
 """Fused accepted-path commit for the MegaTree step.
 
 
-One Triton kernel (ops/triton/spec_decode/tree/fused_commit.py) runs ⑦ KV
+One Triton kernel (ops/triton/spec_decode/tree/tree_commit.py) runs ⑦ KV
 compaction, ⑥ recurrent-state bookkeeping and ① query-row compaction in a
 single launch, here at postprocess_sampled time: before post_update
 increments num_computed (⑦ reads the pre-increment prefix) and before the
@@ -297,7 +297,7 @@ class TreeCommitCoordinator:
         )
 
     def _launch(self, idx_mapping, acceptance, num_rejected, input_batch, fold) -> None:
-        from vllm_ascend.ops.triton.spec_decode.tree.fused_commit import _fused_tree_commit_kernel
+        from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import _fused_tree_commit_kernel
 
         kv = self._kv()
         path = acceptance.path_node_ids

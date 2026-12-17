@@ -7,7 +7,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
-from vllm_ascend.ops.triton.spec_decode.tree.greedy_reject import verify_tree_greedy
+from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import verify_tree_greedy
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
 
 if TYPE_CHECKING:

@@ -6,7 +6,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.ops.triton.spec_decode.tree import tree_conv
-from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_topology import build_gdn_tree_state_and_conv_indices
+from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import build_gdn_tree_state_and_conv_indices
 
 
 @pytest.mark.parametrize("width", [2, 3, 4, 5])
