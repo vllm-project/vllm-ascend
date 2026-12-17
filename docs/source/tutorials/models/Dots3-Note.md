@@ -376,7 +376,7 @@ The parameter classification and descriptions refer to the vLLM official [Engine
 | Form | KV cache | Reason |
 |---|---|---|
 | text-only | `--gpu-memory-utilization 0.92` | Automatic profiling, validated |
-| image | `--kv-cache-memory-bytes 2816MB` | FusedMC2 peak needs about 3.64 GiB per card; too large a KV (3.328GB) causes OOM; combined with `--max-num-batched-tokens 1024` to chunk large-image prefill |
+| image | `--kv-cache-memory-bytes 2816MB` | FusedMC2 peak needs about 3.64 GiB per card; too large a KV (3.072GB) causes OOM; combined with `--max-num-batched-tokens 1024` to chunk large-image prefill |
 | audio | `--kv-cache-memory-bytes 4GB` | Single-request budget is about 1,131 tokens (text 360 + audio 259 + output 512); 1GB provides only 2,220 tokens, insufficient, while 4GB provides 8,956 tokens (2.19x) |
 
 > **Why image/audio use explicit `--kv-cache-memory-bytes` (measured)**: automatic profiling under v0.22.1 can allocate a large KV (audio gets 21,565 tokens at 0.92 and 25,686 tokens at 0.95), but the actual peak memory during graph capture exceeds the limit and causes the worker to exit, with logs showing `Worker proc VllmWorker-* died unexpectedly`. Explicit KV is more conservative than automatic profiling and reserves headroom for the about 3.76 GiB peak of graph capture, so it is the currently validated stable approach.

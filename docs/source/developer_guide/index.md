@@ -11,10 +11,10 @@ This section is for developers who want to contribute to vLLM Ascend or understa
 - **[Write and run tests](contribution/testing.md)** — Unit and E2E tests, and how to register a new test
 - **[How CI works](contribution/ci.md)** — What runs on a pull request, how tests are selected and routed, and what to do when CI fails
 
-- **[Run E2E tests on a PR](contribution/e2e_ci_test.md)** — The `/e2e` command
-- **[Nightly and weekly CI tests](contribution/nightly_ci_test.md)** — The `/nightly` command and how to add a test case
+- **[Run E2E tests on a PR](contribution/e2e_ci_test.md)** — The `/ci e2e` command
+- **[Nightly and weekly CI tests](contribution/nightly_ci_test.md)** — The `/ci nightly` command and how to add a test case
 - **[Multi-node CI tests](contribution/multi_node_test.md)** — Multi-node test cases, and how to run them locally
-- **[Profile from a PR comment](contribution/ci_profiling.md)** — Collecting profiler traces with `/nightly --profile`
+- **[Profile from a PR comment](contribution/ci_profiling.md)** — Collecting profiler traces with `/ci nightly --profile`
 
 - **[Operator contribution quality bar](contribution/operator_quality_bar.md)** — Evidence and quality requirements shared by all operator contributions
 - **[Contributing Triton operators](contribution/triton_operators.md)** — Deliverables, upstream kernel overrides, and testing for Triton operators

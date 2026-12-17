@@ -7,12 +7,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm_ascend.distributed.device_communicators.npu_communicator import _NpuAll2AllManager
+from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator, _NpuAll2AllManager
 from vllm_ascend.ops.fused_moe import moe_comm_method
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     AscendW8A8DynamicFusedMoEMethod,
     scale_from_float_to_int64,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel import npu_worker_sentinel as sentinel_module
 from vllm_ascend.worker.sentinel.eplb_redistribute import _reload_local_expert_slots
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel
@@ -36,6 +37,41 @@ class FakeSymmBuffer:
     def get_local_buffer_tensor(self, dtype):
         assert dtype == torch.uint8
         return self.ccl
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Core retires device groups on main only")
+@pytest.mark.parametrize("group, mega_moe", [("dp", False), ("ep", False), ("ep", True), ("eplb", False)])
+def test_scale_down_retires_collectives_but_preserves_ep_mask(group, mega_moe):
+    communicator = object.__new__(NPUCommunicator)
+    communicator.unique_name = f"{group}:0"
+    communicator.is_ep_communicator = group == "ep"
+    manager = _NpuAll2AllManager(4, torch.device("cpu"))
+    communicator.all2all_manager = manager
+    assert not manager.support_fault_tolerance
+    if mega_moe:
+        buffer = FakeSymmBuffer()
+        manager.bind_mega_moe_buffer(buffer)
+    if group == "ep":
+        manager.set_num_local_physical_experts(2)
+        manager.update_mask(3)
+        elastic_info = manager.get_elastic_info()
+
+    retired = communicator.retire_device_collectives()
+    assert communicator.all2all_manager is None
+    assert retired.retire_device_collectives() is retired
+    if group == "ep":
+        assert retired.all2all_manager is manager
+        assert manager.query_active_mask().tolist() == [0, 0, 0, 1]
+        if mega_moe:
+            manager.update_mask(2)
+            assert buffer.mask_buffer.tolist() == [0, 0, 1, 1]
+        else:
+            assert manager.get_elastic_info() is elastic_info
+    else:
+        assert retired.all2all_manager is None
+    retired.destroy()
+    assert retired.all2all_manager is None
+    assert not manager.has_mega_moe_buffer
 
 
 def test_mega_moe_warmup_binds_mask_before_first_operator_call():

@@ -219,6 +219,8 @@ class TargetDeviceMetadata:
 
     @contextmanager
     def build(self, attn_groups, full_graph: bool):
+        from vllm.v1.worker.utils import groups_with_metadata_builders
+
         if self._failed:
             raise RuntimeError("Metadata producer failed; recreate the target model state before retrying")
         if self.executor.submission_in_flight or self._tasks:
@@ -226,7 +228,7 @@ class TargetDeviceMetadata:
         providers = {
             id(builder): builder
             for groups in attn_groups
-            for group in groups
+            for group in groups_with_metadata_builders(groups)
             for builder in (group.get_metadata_builder(0),)
             if hasattr(builder, "defer_device_metadata")
         }
