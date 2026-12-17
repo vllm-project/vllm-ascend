@@ -245,64 +245,159 @@ __aicore__ inline void CompactLinearFp32(
         GatherMask(tmpIdx[eq_off], candIdx, maskU32, true, cmp_len, gmParams, rsvdEqIdx);
         PipeBarrier<PIPE_V>();
         uint32_t n_eq = static_cast<uint32_t>(rsvdEqIdx);
-        sync_v_to_s();
-        // Deterministically select the `need` smallest valid token IDs via a bounded max-heap in candIdx[0..need-1].
-        uint32_t heap_sz = 0;
-        for (uint32_t i = 0; i < n_eq; ++i) {
-            uint32_t id = tmpIdx.GetValue(eq_off + i);
-            if (id == INVALID_TOKEN_ID) {
-                continue;
-            }
-            if (heap_sz < need) {
-                uint32_t pos = heap_sz++;
-                candIdx.SetValue(pos, id);
-                while (pos > 0) {
-                    uint32_t parent = (pos - 1u) >> 1;
-                    uint32_t p_val = candIdx.GetValue(parent);
-                    if (p_val >= id) break;
-                    candIdx.SetValue(pos, p_val);
-                    candIdx.SetValue(parent, id);
-                    pos = parent;
-                }
-            } else if (id < candIdx.GetValue(0)) {
-                candIdx.SetValue(0, id);
-                uint32_t pos = 0;
-                while (true) {
-                    uint32_t left = (pos << 1) + 1u;
-                    if (left >= need) break;
-                    uint32_t right = left + 1u;
-                    uint32_t largest = left;
-                    uint32_t best_val = candIdx.GetValue(left);
-                    if (right < need) {
-                        uint32_t r_val = candIdx.GetValue(right);
-                        if (r_val > best_val) {
-                            largest = right;
-                            best_val = r_val;
+
+        bool vec_tie_done = false;
+        if (n_eq > 0 && exact_thr != neg_inf_exact()) {
+            uint32_t eq_al8 = align_up_u32(n_eq, 8);
+            uint32_t eq_cmp_len = align_up_u32(n_eq, 64);
+            Cast(candVal, tmpIdx[eq_off].ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, eq_al8);
+            PipeBarrier<PIPE_V>();
+            LocalTensor<float> redBuf = candIdx.ReinterpretCast<float>();
+            ReduceMin<float>(redBuf, candVal, redBuf[64], n_eq, false);
+            PipeBarrier<PIPE_V>();
+            ReduceMax<float>(redBuf[8], candVal, redBuf[64], n_eq, false);
+            sync_v_to_s();
+            float min_id_f = redBuf.GetValue(0);
+            float max_id_f = redBuf.GetValue(8);
+            if (min_id_f >= 0.0f && max_id_f <= 16777215.0f) {
+                if (n_eq <= need) {
+                    threshold_idx = static_cast<uint32_t>(static_cast<int32_t>(max_id_f));
+                    if ((n_gt & 7u) == 0u) {
+                        sync_s_to_v();
+                        Duplicate(tmpVal[n_gt], exact_thr, eq_al8);
+                        if (eq_off != n_gt) {
+                            DataCopy(tmpIdx[n_gt], tmpIdx[eq_off], eq_al8);
+                        }
+                        PipeBarrier<PIPE_V>();
+                    } else {
+                        for (uint32_t i = 0; i < n_eq; ++i) {
+                            tmpVal.SetValue(n_gt + i, exact_thr);
+                            tmpIdx.SetValue(n_gt + i, tmpIdx.GetValue(eq_off + i));
+                        }
+                        sync_s_to_v();
+                    }
+                    vec_tie_done = true;
+                } else {
+                    if (n_eq < eq_cmp_len) {
+                        constexpr float POS_INF_F = 3.402823466e+38f;
+                        for (uint32_t i = n_eq; i < eq_cmp_len; ++i) {
+                            candVal.SetValue(i, POS_INF_F);
                         }
                     }
-                    if (id >= best_val) break;
-                    candIdx.SetValue(pos, best_val);
-                    candIdx.SetValue(largest, id);
-                    pos = largest;
+                    sync_s_to_v();
+
+                    uint32_t lo = static_cast<uint32_t>(static_cast<int32_t>(min_id_f));
+                    uint32_t hi = static_cast<uint32_t>(static_cast<int32_t>(max_id_f));
+                    uint32_t picked_cnt = 0;
+                    while (lo <= hi) {
+                        uint32_t mid = lo + ((hi - lo) >> 1);
+                        CompareScalar(maskU8, candVal, static_cast<float>(static_cast<int32_t>(mid)), CMPMODE::LE, eq_cmp_len);
+                        PipeBarrier<PIPE_V>();
+                        uint64_t rsvdLe = 0;
+                        GatherMask(redBuf, candVal, maskU32, true, eq_cmp_len, gmParams, rsvdLe);
+                        PipeBarrier<PIPE_V>();
+                        uint32_t cnt_le = static_cast<uint32_t>(rsvdLe);
+                        if (cnt_le == need) {
+                            picked_cnt = cnt_le;
+                            break;
+                        }
+                        if (cnt_le < need) {
+                            lo = mid + 1u;
+                        } else {
+                            if (mid == 0u) break;
+                            hi = mid - 1u;
+                        }
+                    }
+
+                    if (picked_cnt == need) {
+                        ReduceMax<float>(candVal, redBuf, candVal[64], need, false);
+                        sync_v_to_s();
+                        threshold_idx = static_cast<uint32_t>(static_cast<int32_t>(candVal.GetValue(0)));
+                        sync_s_to_v();
+
+                        uint32_t need_al8 = align_up_u32(need, 8);
+                        Cast(candVal.ReinterpretCast<int32_t>(), redBuf, RoundMode::CAST_RINT, need_al8);
+                        PipeBarrier<PIPE_V>();
+                        if ((n_gt & 7u) == 0u) {
+                            Duplicate(tmpVal[n_gt], exact_thr, need_al8);
+                            DataCopy(tmpIdx[n_gt], candVal.ReinterpretCast<uint32_t>(), need_al8);
+                            PipeBarrier<PIPE_V>();
+                        } else {
+                            sync_v_to_s();
+                            LocalTensor<uint32_t> pickedU32 = candVal.ReinterpretCast<uint32_t>();
+                            for (uint32_t i = 0; i < need; ++i) {
+                                tmpVal.SetValue(n_gt + i, exact_thr);
+                                tmpIdx.SetValue(n_gt + i, pickedU32.GetValue(i));
+                            }
+                            sync_s_to_v();
+                        }
+                        vec_tie_done = true;
+                    }
                 }
             }
         }
-        threshold_idx = (heap_sz > 0) ? candIdx.GetValue(0) : INVALID_TOKEN_ID;
-        for (uint32_t i = 0; i < heap_sz; ++i) {
-            tmpVal.SetValue(n_gt + i, exact_thr);
-            tmpIdx.SetValue(n_gt + i, candIdx.GetValue(i));
+
+        if (!vec_tie_done) {
+            sync_v_to_s();
+            // Exact scalar bounded max-heap fallback (used only when vocab > 2^24 or exact_thr == -inf).
+            uint32_t heap_sz = 0;
+            for (uint32_t i = 0; i < n_eq; ++i) {
+                uint32_t id = tmpIdx.GetValue(eq_off + i);
+                if (id == INVALID_TOKEN_ID) {
+                    continue;
+                }
+                if (heap_sz < need) {
+                    uint32_t pos = heap_sz++;
+                    candIdx.SetValue(pos, id);
+                    while (pos > 0) {
+                        uint32_t parent = (pos - 1u) >> 1;
+                        uint32_t p_val = candIdx.GetValue(parent);
+                        if (p_val >= id) break;
+                        candIdx.SetValue(pos, p_val);
+                        candIdx.SetValue(parent, id);
+                        pos = parent;
+                    }
+                } else if (id < candIdx.GetValue(0)) {
+                    candIdx.SetValue(0, id);
+                    uint32_t pos = 0;
+                    while (true) {
+                        uint32_t left = (pos << 1) + 1u;
+                        if (left >= need) break;
+                        uint32_t right = left + 1u;
+                        uint32_t largest = left;
+                        uint32_t best_val = candIdx.GetValue(left);
+                        if (right < need) {
+                            uint32_t r_val = candIdx.GetValue(right);
+                            if (r_val > best_val) {
+                                largest = right;
+                                best_val = r_val;
+                            }
+                        }
+                        if (id >= best_val) break;
+                        candIdx.SetValue(pos, best_val);
+                        candIdx.SetValue(largest, id);
+                        pos = largest;
+                    }
+                }
+            }
+            threshold_idx = (heap_sz > 0) ? candIdx.GetValue(0) : INVALID_TOKEN_ID;
+            for (uint32_t i = 0; i < heap_sz; ++i) {
+                tmpVal.SetValue(n_gt + i, exact_thr);
+                tmpIdx.SetValue(n_gt + i, candIdx.GetValue(i));
+            }
+            sync_s_to_v();
         }
-        sync_s_to_v();
     } else {
         threshold_idx = INVALID_TOKEN_ID;
     }
-
     uint32_t copy_k = align_up_u32(k, 8);
     DataCopy(candVal, tmpVal, copy_k);
     DataCopy(candIdx, tmpIdx, copy_k);
     PipeBarrier<PIPE_V>();
     candCnt = k;
 }
+
+// ============================================================================
 // In-UB Fused Sort + Temperature + Safe Softmax + Top-P + Inverse-CDF Sampling
 // Zero intermediate HBM writes! (k <= 512)
 // ============================================================================
@@ -365,9 +460,9 @@ __aicore__ inline void SampleFromTopKInUB(
     PipeBarrier<PIPE_V>();
 
     // 2. Vectorized Safe Softmax with Temperature in UB:
-    //    probs = exp((x - max_x) / temp) / sum(exp(...))
-    sync_v_to_s();
-    // Canonicalize equal-value ties by ascending token_id for strict batch/split determinism
+    // Canonicalize equal-value ties by ascending token_id for strict batch/split determinism.
+    // Uses hardware AscendC::Sort on negated float(token_id) for runs > 16 (O(len log len) vectorized)
+    // and insertion sort for tiny runs (<= 16), with scalar heapsort fallback when vocab > 2^24.
     {
         uint32_t i = 0;
         while (i < k) {
@@ -376,20 +471,137 @@ __aicore__ inline void SampleFromTopKInUB(
             while (j < k && candVal.GetValue(j) == v) {
                 ++j;
             }
-            if (j - i > 1) {
-                for (uint32_t a = i + 1; a < j; ++a) {
-                    uint32_t key = candIdx.GetValue(a);
-                    uint32_t b = a;
-                    while (b > i && candIdx.GetValue(b - 1) > key) {
-                        candIdx.SetValue(b, candIdx.GetValue(b - 1));
-                        --b;
+            uint32_t run_len = j - i;
+            if (run_len > 1) {
+                if (run_len <= 16) {
+                    for (uint32_t a = i + 1; a < j; ++a) {
+                        uint32_t key = candIdx.GetValue(a);
+                        uint32_t b = a;
+                        while (b > i && candIdx.GetValue(b - 1) > key) {
+                            candIdx.SetValue(b, candIdx.GetValue(b - 1));
+                            --b;
+                        }
+                        candIdx.SetValue(b, key);
                     }
-                    candIdx.SetValue(b, key);
+                } else {
+                    uint32_t len_al8 = align_up_u32(run_len, 8);
+                    if ((i & 7u) == 0u) {
+                        sync_s_to_v();
+                        DataCopy(tmpIdx, candIdx[i], len_al8);
+                        PipeBarrier<PIPE_V>();
+                    } else {
+                        for (uint32_t p = 0; p < run_len; ++p) {
+                            tmpIdx.SetValue(p, candIdx.GetValue(i + p));
+                        }
+                        sync_s_to_v();
+                    }
+                    Cast(tmpVal, tmpIdx.ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, len_al8);
+                    PipeBarrier<PIPE_V>();
+                    ReduceMin<float>(workBuf, tmpVal, workBuf[64], run_len, false);
+                    PipeBarrier<PIPE_V>();
+                    ReduceMax<float>(workBuf[8], tmpVal, workBuf[64], run_len, false);
+                    sync_v_to_s();
+                    float rmin = workBuf.GetValue(0);
+                    float rmax = workBuf.GetValue(8);
+                    if (rmin >= 0.0f && rmax <= 16777215.0f) {
+                        uint32_t pad_len = align_up_u32(run_len, 32);
+                        sync_s_to_v();
+                        Muls(tmpVal, tmpVal, -1.0f, len_al8);
+                        PipeBarrier<PIPE_V>();
+                        if (run_len < pad_len) {
+                            sync_v_to_s();
+                            for (uint32_t p = run_len; p < pad_len; ++p) {
+                                tmpVal.SetValue(p, neg_inf_exact());
+                                tmpIdx.SetValue(p, INVALID_TOKEN_ID);
+                            }
+                            sync_s_to_v();
+                        }
+                        uint32_t sub_rep = pad_len / 32u;
+                        LocalTensor<float> subConcat = tmpVal[1024];
+                        LocalTensor<float> subSortDst = tmpIdx.ReinterpretCast<float>()[1024];
+                        Concat(subConcat, tmpVal, workBuf, sub_rep);
+                        PipeBarrier<PIPE_V>();
+                        Sort<float, true>(subSortDst, subConcat, tmpIdx, workBuf, sub_rep);
+                        PipeBarrier<PIPE_V>();
+                        Extract(tmpVal, tmpIdx, subSortDst, sub_rep);
+                        PipeBarrier<PIPE_V>();
+                        if (i == 0 && run_len == k) {
+                            DataCopy(candIdx, tmpIdx, align_up_u32(k, 8));
+                            PipeBarrier<PIPE_V>();
+                            sync_v_to_s();
+                        } else {
+                            sync_v_to_s();
+                            for (uint32_t p = 0; p < run_len; ++p) {
+                                candIdx.SetValue(i + p, tmpIdx.GetValue(p));
+                            }
+                        }
+                    } else {
+                        // O(run_len log run_len) in-place max-heapsort fallback for vocab > 2^24
+                        for (uint32_t start = run_len >> 1; start > 0; --start) {
+                            uint32_t root = start - 1u;
+                            while (true) {
+                                uint32_t left = (root << 1) + 1u;
+                                if (left >= run_len) break;
+                                uint32_t swap_idx = root;
+                                uint32_t root_val = candIdx.GetValue(i + root);
+                                uint32_t best_val = root_val;
+                                uint32_t l_val = candIdx.GetValue(i + left);
+                                if (l_val > best_val) {
+                                    swap_idx = left;
+                                    best_val = l_val;
+                                }
+                                uint32_t right = left + 1u;
+                                if (right < run_len) {
+                                    uint32_t r_val = candIdx.GetValue(i + right);
+                                    if (r_val > best_val) {
+                                        swap_idx = right;
+                                        best_val = r_val;
+                                    }
+                                }
+                                if (swap_idx == root) break;
+                                candIdx.SetValue(i + root, best_val);
+                                candIdx.SetValue(i + swap_idx, root_val);
+                                root = swap_idx;
+                            }
+                        }
+                        for (uint32_t end = run_len - 1u; end > 0; --end) {
+                            uint32_t top = candIdx.GetValue(i);
+                            uint32_t last = candIdx.GetValue(i + end);
+                            candIdx.SetValue(i + end, top);
+                            candIdx.SetValue(i, last);
+                            uint32_t root = 0;
+                            while (true) {
+                                uint32_t left = (root << 1) + 1u;
+                                if (left >= end) break;
+                                uint32_t swap_idx = root;
+                                uint32_t root_val = candIdx.GetValue(i + root);
+                                uint32_t best_val = root_val;
+                                uint32_t l_val = candIdx.GetValue(i + left);
+                                if (l_val > best_val) {
+                                    swap_idx = left;
+                                    best_val = l_val;
+                                }
+                                uint32_t right = left + 1u;
+                                if (right < end) {
+                                    uint32_t r_val = candIdx.GetValue(i + right);
+                                    if (r_val > best_val) {
+                                        swap_idx = right;
+                                        best_val = r_val;
+                                    }
+                                }
+                                if (swap_idx == root) break;
+                                candIdx.SetValue(i + root, best_val);
+                                candIdx.SetValue(i + swap_idx, root_val);
+                                root = swap_idx;
+                            }
+                        }
+                    }
                 }
             }
             i = j;
         }
     }
+    sync_s_to_v();
     float max_v = candVal.GetValue(0);
     float inv_t = 1.0f / temp;
     uint32_t k_al = align_up_u32(k, 8);
