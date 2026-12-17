@@ -83,7 +83,9 @@ class PoolPDWorker:
                 # blocks to restore from each group's actual allocation.
                 unhashed = set(request.unhashed_block_ids[gid])
                 first = 0
-            if not tail_only or draft:
+            if tail_only and not draft and request.hash_lookahead:
+                first = max(first, (cache_end - request.hash_lookahead) // layout.chunk_size)
+            if not tail_only or draft or request.hash_lookahead:
                 for index in range(first, complete):
                     end = (index + 1) * layout.chunk_size
                     hash_index = end // layout.hash_block_size - 1
@@ -94,6 +96,12 @@ class PoolPDWorker:
                         elif tail_only:
                             # Ordinary prefix publication owns reusable draft blocks.
                             continue
+                    elif end + request.hash_lookahead > cache_end:
+                        # The target page is physically full but not reusable.
+                        # Keep it in the handoff namespace just like the draft.
+                        digest = f"pd_target_{end}_{request.prompt_digest}"
+                    elif tail_only:
+                        continue
                     else:
                         digest = block_hash_to_str(request.block_hashes[hash_index])
                     block_id = 1 if keys_only else blocks[index]

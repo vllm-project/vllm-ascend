@@ -22,6 +22,7 @@ from vllm.logger import logger
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, RSWASpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import load_page_hashes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
@@ -293,7 +294,11 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 result[group].append(view)
                 view.transfer.load_key_block_offset = 0
                 ids = request.block_ids_by_group[group]
-                hashes = get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
+                hashes = (
+                    request.block_hashes
+                    if request.boundary_puts
+                    else get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
+                )
                 load_mask = load_masks[group] if load_masks is not None else None
                 store_mask = request.transfer.store_masks[group] if request.transfer.store_masks is not None else None
 
@@ -302,11 +307,14 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
                 if not resident_prefix:
                     start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
-                    load_end = min(len(ids), cached_tokens // block_size)
+                    load_hashes, load_end = load_page_hashes(
+                        request, group, block_size, worker.hash_block_size, cached_tokens
+                    )
+                    load_end = min(len(ids), load_end)
                     entries = (
                         [
-                            (key(index), index)
-                            for index in range(start, min(load_end, len(hashes)))
+                            (worker._make_layerwise_full_key(group, block_hash_to_str(load_hashes[index])), index)
+                            for index in range(start, load_end)
                             if selected(load_mask, index)
                         ]
                         if request.load_spec is not None and request.load_spec.can_load

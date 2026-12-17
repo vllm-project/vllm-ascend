@@ -8,14 +8,18 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
+from vllm.v1.request import RequestStatus
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import load_page_hashes
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
@@ -69,6 +73,214 @@ def test_same_group_hits_as_upstream(eagle):
         pool.num_hash_lookahead_tokens = lookahead_tokens
         results.append([coord.find_longest_cache_hit(hashes, end, pool)[1] for end in range(4, 129, 4)])
     assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("missing", [None, "state", "rank", "proof"])
+@pytest.mark.parametrize("local", [0, 16])
+def test_layerwise_partial_hit_requires_matching_state_and_all_ranks(missing, local):
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.cache_coordinator = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=1,
+    )
+    scheduler.kv_role = "kv_both"
+    scheduler.hash_block_size = 4
+    scheduler.num_hash_lookahead_tokens = 1
+    scheduler.use_scheduler_lookup = False
+    scheduler._make_layerwise_hit_check_keys = lambda group, digest: [f"{group}/{digest}/{rank}" for rank in range(2)]
+    hashes = [BlockHash(bytes([i]) * 8) for i in range(1, 8)]
+    keys = {
+        key
+        for group in (0, 1)
+        for index in (3, 6)
+        for key in scheduler._make_layerwise_hit_check_keys(group, hashes[index].hex())
+    }
+    if missing == "state":
+        keys.remove(f"1/{hashes[-1].hex()}/1")
+    if missing == "rank":
+        keys.remove(f"0/{hashes[-1].hex()}/0")
+    if missing == "proof":
+        hashes[-1] = BlockHash(b"diverged")
+    scheduler.store_scheduler = SimpleNamespace(batch_is_readable=lambda items: [key in keys for key in items])
+    request = SimpleNamespace(prompt_token_ids=list(range(29)), block_hashes=hashes, kv_transfer_params=None)
+    result = scheduler._lookup_partial_prefix(request, local)
+    expected = 16 if missing else 28
+    assert result.hit_length == expected
+    assert result.tail_key_boundaries == (((0, expected), (1, expected)) if expected > local else ())
+
+
+@pytest.mark.parametrize("allocated", [0, 12])
+def test_layerwise_tail_get_requires_core_to_select_the_external_hit(allocated):
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler._partial_pages = True
+    scheduler.cache_transfer_granularity = 16
+    scheduler.use_eagle = scheduler.use_layerwise = True
+    scheduler.num_hash_lookahead_tokens = 1
+    scheduler.enable_partial_hash_hits = scheduler.load_async = False
+    scheduler.cacheable_group_ids = scheduler.kv_cache_group_ids = [0, 1]
+    scheduler.original_block_size = [16, 16]
+    scheduler.load_specs = {}
+    scheduler._unfinished_requests = {}
+    scheduler._newly_allocated_req_ids = set()
+    request = SimpleNamespace(request_id="r", num_tokens=29)
+    result = metadata.StoreLookupResult(28, tuple(metadata.TailKeyBoundary(g, 28) for g in (0, 1)))
+    scheduler.enable_lookup = True
+    scheduler._lookup_external_hit_tokens = Mock(return_value=result)
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (12, False)
+    scheduler._lookup_external_hit_tokens.assert_called_once_with(request, 16)
+    assert not scheduler.load_specs["r"].can_load
+    blocks = SimpleNamespace(get_block_ids=lambda: ([1, 2], [3, 4]))
+    scheduler.update_state_after_alloc(request, blocks, allocated)
+    assert scheduler.load_specs["r"].can_load is bool(allocated)
+    assert scheduler._process_hit_without_alloc(16)
+
+
+def test_layerwise_lookup_can_use_later_attention_key_but_not_later_recurrent_state():
+    hashes = [BlockHash(bytes([i])) for i in range(8)]
+    spec = metadata.LoadSpec(
+        0, 28, True, tail_key_boundaries=(metadata.TailKeyBoundary(0, 32), metadata.TailKeyBoundary(1, 28))
+    )
+    req = metadata.ReqMeta("partial", block_hashes=hashes, load_spec=spec)
+    assert load_page_hashes(req, 0, 16, 4, 28) == ([hashes[3], hashes[7]], 2)
+    assert load_page_hashes(req, 1, 16, 4, 28) == ([hashes[3], hashes[6]], 2)
+    assert spec.pool_hit_tokens == 28
+    with pytest.raises(ValueError, match="tail key"):
+        load_page_hashes(req, 2, 16, 4, 28)
+
+
+@pytest.mark.parametrize("kv_role", ["kv_both", "kv_producer"])
+@pytest.mark.parametrize(
+    "result", ["ok", "finished", "failed", "short", "fork", "aborted", "no_space", "mismatch", "local"]
+)
+def test_restore_checkpoint_requires_all_ranks_and_a_valid_boundary(kv_role, result):
+    pool = BlockPool(5 if result == "no_space" else 7, True, 4, num_hash_lookahead_tokens=1)
+    sources = pool.get_new_blocks(3)
+    available = pool.get_num_free_blocks()
+    scheduler = object.__new__(KVPoolScheduler)
+    scheduler._block_pool = pool
+    scheduler._restored_states = {}
+    scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(2)
+    scheduler.kv_cache_config = None
+    scheduler.num_mamba_speculative_blocks_by_group = {1: 1, 2: 1}
+    scheduler.hash_block_size = 4
+    scheduler.cache_transfer_granularity = 16
+    scheduler.grouped_block_size = [16] * 3
+    scheduler.num_hash_lookahead_tokens = 1
+    scheduler.load_async = scheduler.layerwise_offload = scheduler.shared_pool_enabled = False
+    scheduler.kv_role = kv_role
+    scheduler.enable_lookup = True
+    scheduler.tp_size = 2
+    scheduler.pp_size = scheduler.pcp_size = scheduler.dcp_size = 1
+    hashes = [BlockHash(bytes([i]) * 8) for i in range(1, 8)]
+    digest = hashes[-1]
+    status = {"aborted": RequestStatus.FINISHED_ABORTED, "finished": RequestStatus.FINISHED_LENGTH_CAPPED}
+    req = SimpleNamespace(
+        request_id="r", block_hashes=hashes, num_prompt_tokens=29, status=status.get(result, RequestStatus.RUNNING)
+    )
+    boundaries = tuple(metadata.TailKeyBoundary(i, 24 if i == 2 and result == "mismatch" else 28) for i in range(3))
+    load = metadata.LoadSpec(0, 28, result != "local", tail_key_boundaries=boundaries)
+    meta = SimpleNamespace(block_ids_by_group=[[0, b.block_id] for b in sources])
+    scheduler._reserve_restored_state(req, meta, load)
+    if result in ("no_space", "mismatch", "local"):
+        assert not load.state_copies and pool.get_num_free_blocks() == available
+        return
+    assert [s.source for s in load.state_copies] == [b.block_id for b in sources[1:]]
+    assert pool.get_num_free_blocks() == available - 2
+    assert pool.get_cached_block(digest, [1, 2]) is None
+    if result == "fork":
+        hashes[-1] = BlockHash(b"newproof")
+    page = load.state_copies[0].destination
+    first = metadata.AscendStoreKVConnectorWorkerMetadata({99: 1}, {page: 1})
+    second = metadata.AscendStoreKVConnectorWorkerMetadata({99: 1}, {page: int(result != "short")})
+    combined = first.aggregate(second)
+    assert combined.completed_events == {99: 2}
+    combined.completed_events.clear()
+    scheduler.update_connector_output(
+        SimpleNamespace(
+            kv_connector_worker_meta=combined,
+            failed_recving={"r"} if result == "failed" else set(),
+            finished_recving=None,
+        )
+    )
+    assert pool.get_num_free_blocks() == available
+    assert not scheduler._restored_states
+    if result in ("ok", "finished"):
+        cached = pool.get_cached_block(digest, [1, 2])
+        assert cached and [b.block_id for b in cached] == [s.destination for s in load.state_copies]
+    else:
+        for gid in (1, 2):
+            assert pool.get_cached_block(digest, [gid]) is None
+            assert pool.get_cached_block(hashes[-1], [gid]) is None
+
+
+@pytest.mark.parametrize("mode", ["bulk", "layer", "incomplete"])
+def test_loaded_state_is_detached_before_recurrence(mode):
+    worker = object.__new__(KVPoolWorker)
+    worker._copied_state_layers = {}
+    worker._restored_states = {}
+    worker.shared_pool = worker.kv_send_thread = None
+    names = ["layers.0", "layers.1"]
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=names)])
+    worker.kv_caches = {name: (torch.arange(12).view(3, 4), torch.arange(6).view(3, 2)) for name in names}
+    load = metadata.LoadSpec(0, 28, True, state_copies=(metadata.StateCopy(0, 1, 2),))
+    req = SimpleNamespace(load_spec=load)
+    batches: list[list[str] | None] = [None] if mode == "bulk" else [[n] for n in names]
+    if mode == "incomplete":
+        batches.pop()
+    for batch in batches:
+        worker._copy_loaded_state(req, 0, batch)
+        for name in names if batch is None else batch:
+            for tensor in worker.kv_caches[name]:
+                before = tensor[1].clone()
+                tensor[1].zero_()
+                assert torch.equal(tensor[2], before)
+    worker._finish_state_copies(SimpleNamespace(requests=[req]))
+    reply = worker.build_connector_worker_meta()
+    assert reply is not None and reply.restored_states == {2: int(mode != "incomplete")}
+    assert worker.build_connector_worker_meta() is None
+
+
+@pytest.mark.parametrize("missing", [None, "proof", "state", "attention", "boundary"])
+def test_layerwise_checkpoint_handoff_pins_the_actual_sources(missing):
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.cache_coordinator = SimpleNamespace(mamba_group_ids={1, 2})
+    scheduler.hash_block_size = 4
+    scheduler.cache_transfer_granularity = 16
+    scheduler.original_block_size = scheduler.grouped_block_size = [16] * 3
+    scheduler.num_hash_lookahead_tokens = 1
+    scheduler._block_pool = SimpleNamespace(blocks=list(range(100)), touch=Mock(), free_blocks=Mock())
+    scheduler._tail_saves = InFlightSaveBlockTracker(2)
+    hashes = [BlockHash(bytes([i])) for i in range(6 if missing == "proof" else 7)]
+    req = SimpleNamespace(prompt_token_ids=list(range(29)), block_hashes=hashes, kv_transfer_params=None)
+    scheduler._unfinished_requests = {"tail": (req, None)}
+    tables = ([1, 0 if missing == "attention" else 2], [3, 4], [5, 6])
+    state = SimpleNamespace(
+        get_block_ids=lambda name: tables,
+        boundary_state_offloads={
+            "tail": [(1, 11, 28), (2, 0 if missing == "state" else 12, 24 if missing == "boundary" else 28)]
+        },
+    )
+    meta = metadata.AscendConnectorMetadata(set())
+    scheduler._append_tail_saves(SimpleNamespace(kv_connector_block_state=state), meta)
+    if missing:
+        assert not meta.requests and not scheduler._tail_saves.has_pending_work()
+        return
+    (tail,) = meta.requests
+    assert tail.block_ids_by_group == [[2], [11], [12]]
+    for group, ids in enumerate(tail.block_ids_by_group):
+        actual = tail.get_block_ids_array(group)
+        assert actual is not None and actual.tolist() == ids
+    assert tail.block_hashes == [hashes[-1]]
+    scheduler._block_pool.touch.assert_called_once_with([2, 11, 12])
+    for rank in range(2):
+        scheduler._tail_saves.complete({tail.event_id: 1}, scheduler._block_pool)
+        assert bool(scheduler._tail_saves.has_pending_work()) == (rank == 0)
+    scheduler._block_pool.free_blocks.assert_called_once_with([12, 11, 2])
 
 
 def test_partial_full_hit_falls_back_to_recoverable_hbm_boundary():

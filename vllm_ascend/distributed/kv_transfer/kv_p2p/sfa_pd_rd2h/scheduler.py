@@ -43,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots i
     copy_sfa_pool_capacity,
     copy_sfa_prefill_dest_geometry,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
 from vllm_ascend.worker.dspark_utils import get_dspark_aux_layer_ids
 
 if TYPE_CHECKING:
@@ -352,7 +353,13 @@ class SFAPDRD2HScheduler:
                 # allocation/rendezvous until an existing owner finishes.
                 return None, False
             assert num_computed_tokens % min(self.block_size) == 0
-            count = max(len(request.prompt_token_ids) - num_computed_tokens, 0)
+            count = remote_prefix_tokens(
+                request,
+                len(request.prompt_token_ids),
+                num_computed_tokens,
+                self.kv_cache_config.hash_block_size,
+                self.vllm_config.num_hash_lookahead_tokens,
+            )
             return count, count > 0
         return 0, False
 
@@ -382,6 +389,9 @@ class SFAPDRD2HScheduler:
         if params is None or not params.get("do_remote_prefill"):
             return
 
+        if not num_external_tokens and params.get("_ascend_defer_mtp_tail_cache"):
+            params["do_remote_prefill"] = False
+            return
         block_ids_by_group = SFAPDRD2HProducerScheduler._normalize_block_ids(blocks.get_block_ids())
         required_group = max(self.main_group_idx, self.indexer_group_idx)
         if len(block_ids_by_group) <= required_group:

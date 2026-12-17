@@ -13,6 +13,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
@@ -20,22 +21,26 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
     get_sharded_mamba_group_ids,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
+    load_page_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
+    BoundaryPut,
     LoadSpec,
     ReqMeta,
     SchedulerGvaReadLease,
     StoreLookupResult,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
+    block_hash_to_bytes,
     block_hash_to_str,
     get_block_hashes,
 )
@@ -92,6 +97,33 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             and backend_name == "memcache"
             and parallel_config.distributed_executor_backend == "mp"
         )
+        self._tail_saves = InFlightSaveBlockTracker(parallel_config.world_size)
+        coord = self.cache_coordinator
+        # Partial public keys require an independent, aligned state snapshot
+        # per recurrent group. Never reuse private continuation snapshots.
+        self._partial_pages = bool(
+            coord is not None
+            and coord.mamba_group_ids
+            and self.num_hash_lookahead_tokens
+            and self.hash_block_size < self.cache_transfer_granularity
+            and self.kv_cache_config is not None
+            and self.kv_cache_config.cache_hit_alignment_tokens == self.hash_block_size
+            and not self.layerwise_offload
+            and not self.shared_pool_enabled
+            and not self.tp_mismatch
+            and self._can_reuse_pool_checkpoints
+            and self.pcp_size == self.dcp_size == 1
+            and not self.dspark_draft_only_group_ids
+            and self.kvpp_size == 1
+            and len(self.cacheable_group_ids) == len(self.grouped_block_size)
+            and len(set(self.grouped_block_size)) == 1
+            and all(
+                isinstance(spec, FullAttentionSpec) or set(ids) <= coord.mamba_group_ids
+                for spec, ids, _ in coord.attention_groups
+            )
+        )
+        if self._partial_pages and coord is not None:
+            coord.enable_partial_hash_hits = True
         self._read_lease_ids = count()
         self._read_lease_worker_count = parallel_config.world_size
         # event_id -> (leased keys, remaining worker completions, local expiry on the monotonic clock).
@@ -124,14 +156,16 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 continue
             load_masks_by_group = (
                 self.cache_coordinator.load_mask(request.block_hashes, pool_hit_tokens)
-                if self.cache_coordinator is not None and pool_hit_tokens % self.cache_transfer_granularity == 0
+                if self.cache_coordinator is not None
+                and (load_spec.tail_key_boundaries or pool_hit_tokens % self.cache_transfer_granularity == 0)
                 else None
             )
             for group_id in self.cacheable_group_ids:
                 block_size = self.grouped_block_size[group_id]
                 first_block = 0 if self.layerwise_offload else load_spec.vllm_cached_tokens // block_size
-                block_hashes = get_block_hashes(request.block_hashes, block_size, self.hash_block_size)
-                end_block = min(pool_hit_tokens // block_size, len(block_hashes))
+                block_hashes, end_block = load_page_hashes(
+                    request, group_id, block_size, self.hash_block_size, pool_hit_tokens
+                )
                 load_mask = load_masks_by_group[group_id] if load_masks_by_group is not None else None
                 for block_index in range(first_block, end_block):
                     if load_mask is not None and block_index < len(load_mask) and not load_mask[block_index]:
@@ -213,6 +247,11 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         super().update_connector_output(connector_output)
         worker_meta = connector_output.kv_connector_worker_meta
+        if getattr(self, "_partial_pages", False) and isinstance(worker_meta, AscendStoreKVConnectorWorkerMetadata):
+            saves = {k: v for k, v in worker_meta.completed_events.items() if k in self._tail_saves.sending_events}
+            if saves:
+                assert self._block_pool is not None
+                self._tail_saves.complete(saves, self._block_pool)
         if not self.use_scheduler_lookup or not isinstance(worker_meta, AscendStoreKVConnectorWorkerMetadata):
             return
         for event_id, completed_workers in worker_meta.completed_events.items():
@@ -240,6 +279,10 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 )
 
     def _process_hit_without_alloc(self, store_skip_tokens: int) -> bool:
+        # Core probes from the last whole page, then keeps an equally long
+        # local tail. Only a positive external allocation authorizes its GET.
+        if getattr(self, "_partial_pages", False) and store_skip_tokens % self.cache_transfer_granularity:
+            return False
         return store_skip_tokens > 0
 
     def _build_req_meta(
@@ -276,6 +319,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
     ) -> AscendConnectorMetadata:
         metadata = super().build_connector_meta(scheduler_output, writeback_starts=writeback_starts)
+        if getattr(self, "_partial_pages", False) and self.can_put:
+            self._append_tail_saves(scheduler_output, metadata)
         if self.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
             # All ranks need the same keys, including ranks that share a writer.
             metadata.snapshot_batch_id = uuid4().hex
@@ -283,12 +328,91 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             metadata.scheduler_gva_read_lease = self._prepare_scheduler_read_lease(metadata)
         return metadata
 
+    def has_pending_push_work(self) -> bool:
+        return getattr(self, "_partial_pages", False) and self._tail_saves.has_pending_work()
+
+    def _append_tail_saves(self, output: SchedulerOutput, meta: AscendConnectorMetadata) -> None:
+        """Pin a complete set of pages at the *same* Core checkpoint."""
+        state = output.kv_connector_block_state
+        coord = self.cache_coordinator
+        if state is None or coord is None or self._block_pool is None:
+            return
+        page = self.cache_transfer_granularity
+        for req_id, entries in (state.boundary_state_offloads or {}).items():
+            active = self._unfinished_requests.get(req_id)
+            if active is None:
+                continue
+            request = active[0]
+            hashes = self._store_block_hashes(request)
+            boundary = (
+                (len(request.prompt_token_ids or ()) - self.num_hash_lookahead_tokens)
+                // self.hash_block_size
+                * self.hash_block_size
+            )
+            if boundary <= 0 or boundary % page == 0 or boundary // self.hash_block_size > len(hashes):
+                continue
+            recurrent = {
+                gid: block
+                for gid, block, end in entries
+                if end == boundary and block > 0 and gid in coord.mamba_group_ids
+            }
+            if recurrent.keys() != coord.mamba_group_ids:
+                continue
+            tables = state.get_block_ids(req_id)
+            if tables is None:
+                continue
+            index = boundary // page
+            sources = [
+                recurrent[g] if g in recurrent else ids[index] if index < len(ids) else 0
+                for g, ids in enumerate(tables)
+            ]
+            if len(sources) != len(self.grouped_block_size) or not all(b > 0 for b in sources):
+                continue
+            # A tail job copies one physical page per group. The public key
+            # names only its valid prefix, never the unused suffix of that page.
+            tail = ReqMeta(
+                req_id=req_id,
+                token_len_chunk=0,
+                can_save=True,
+                save_end_token=page,
+                target_token_len=boundary,
+                block_hashes=[hashes[boundary // self.hash_block_size - 1]],
+                block_ids_by_group=[[b] for b in sources],
+                boundary_puts=[BoundaryPut(g, b, boundary) for g, b in enumerate(sources)],
+                original_block_size=self.original_block_size,
+            )
+            tail.transfer.ids_source = tail.block_ids_by_group
+            self._tail_saves.retain(tail, self._block_pool)
+            meta.add_request(tail)
+
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
         return super()._use_hybrid(vllm_config, kv_cache_groups) or (
             self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
         )
 
+    def _lookup_partial_prefix(self, request: Request, local_tokens: int) -> StoreLookupResult:
+        """Probe PMU keys on all ranks. Only the coordinator reserves proof tokens."""
+        coordinator = self.cache_coordinator
+        assert coordinator is not None
+        prompt_len = len(request.prompt_token_ids or ())
+        hashes = self._store_block_hashes(request)[: prompt_len // self.hash_block_size]
+        candidates = [
+            (group, value)
+            for group in coordinator.cacheable_group_ids
+            for value in hashes[local_tokens // self.hash_block_size :]
+        ]
+        hits = self._query_layerwise_block_hits(
+            [self._make_layerwise_hit_check_keys(group, block_hash_to_str(value)) for group, value in candidates]
+        )
+        present = {
+            (group, block_hash_to_bytes(value)) for (group, value), hit in zip(candidates, hits, strict=True) if hit
+        }
+        return coordinator.resolve_partial_hit(hashes, prompt_len, present, hbm_hit_tokens=local_tokens)
+
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
+        if getattr(self, "_partial_pages", False):
+            self._get_or_create_request_tracker(request.request_id, getattr(request, "session_id", None))
+            return self._lookup_partial_prefix(request, num_computed_tokens)
         num_prompt_tokens = len(request.prompt_token_ids)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
         if self.use_block_key_layerwise:
@@ -324,7 +448,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             if token_len <= 0:
                 return 0
         if self.cache_coordinator is not None:
-            if self.use_eagle:
+            if self.use_eagle and not self.num_hash_lookahead_tokens:
                 final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
                 token_len = min(token_len, final_block_start)
                 if token_len <= 0:

@@ -26,6 +26,10 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
     """Layerwise or bulk P writes and prefix-aware D reads in one shared pool."""
 
+    @classmethod
+    def supports_lookahead_block_hashes(cls, kv_transfer_config) -> bool:
+        return True
+
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
         # The local pool can start before a producer is selected. PD receives

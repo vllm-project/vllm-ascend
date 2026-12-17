@@ -19,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
     get_partial_block_index,
+    load_page_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
@@ -173,7 +174,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                     if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == 0:
                         raise ValueError("Recurrent cache endpoint has no allocated state page")
                 alloc_size = worker._global_group_alloc_size(group_id)
-                group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
+                group_block_hashes = (
+                    block_hashes
+                    if request.boundary_puts
+                    else get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
+                )
 
                 save_start_block = request.save_start_token // effective_block_size
                 partial_block_index = get_partial_block_index(
@@ -535,7 +540,6 @@ class GvaDataPlane(LayerwiseDataPlane):
                 "Reqid: %s full-hit tail recompute path, tail block will be re-stored",
                 request.req_id,
             )
-        block_hashes = request.block_hashes
         request.transfer.load_masks = worker._compute_reachable_load_masks(request, cached_tokens)
 
         groups: list[_LoadGroup] = []
@@ -548,12 +552,12 @@ class GvaDataPlane(LayerwiseDataPlane):
             group_block_size = worker.grouped_block_size[group_id]
             effective_block_size = group_block_size
 
-            group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
+            group_block_hashes, full_blocks = load_page_hashes(
+                request, group_id, effective_block_size, worker.hash_block_size, cached_tokens
+            )
             load_start_block = (
                 0 if worker.layerwise_offload else request.load_spec.vllm_cached_tokens // effective_block_size
             )
-            cached_full_blocks = cached_tokens // effective_block_size
-            full_blocks = min(cached_full_blocks, len(group_block_hashes))
             get_saved_key = None
             partial_block_index = None
             if restore_previous_step:

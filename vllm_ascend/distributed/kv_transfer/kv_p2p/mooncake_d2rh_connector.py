@@ -62,7 +62,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     group_concurrent_contiguous as base_group_concurrent_contiguous,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
-from vllm_ascend.distributed.kv_transfer.utils.utils import RegisterRegions, validate_register_region_count
+from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    RegisterRegions,
+    remote_prefix_tokens,
+    validate_register_region_count,
+)
 from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer, refresh_block_size
 
 # isort: off
@@ -1813,6 +1817,35 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             )
         return super()._get_group_transfer_info(group)
 
+    def _d2rh_lookahead_hashes(
+        self, request: "Request", remote_block_ids: BlockIds, prefill_tokens: int
+    ) -> tuple[list[str | None], ...]:
+        """Use the same proven Core endpoints on P and D, including salt and side inputs.
+
+        Staging is still possible without an identity. Never fall back to a
+        token-only digest for unproven, private, or holey sliding-window pages.
+        """
+        size = self.kv_cache_config.hash_block_size
+        assert size is not None
+        limit = prefill_tokens - self.vllm_config.num_hash_lookahead_tokens
+        cp = max(1, self.pcp_size * self.dcp_size)
+        result: list[list[str | None]] = []
+        for gid, (ids, info) in enumerate(zip(remote_block_ids, self.group_transfer_info)):
+            keys: list[str | None] = [None] * len(ids)
+            if not info.is_state_group and not info.blocks_per_window:
+                span = info.tokens_per_block * cp
+                for i in range(len(ids)):
+                    end = (i + 1) * span
+                    index = end // size - 1
+                    if end > limit or index >= len(request.block_hashes):
+                        break
+                    if end % size == 0:
+                        digest = hashlib.sha256(b"d2rh-lookahead-v1" + struct.pack(">IQ", gid, end))
+                        digest.update(bytes(request.block_hashes[index]))
+                        keys[i] = digest.hexdigest()
+            result.append(keys)
+        return tuple(result)
+
     def _d2rh_prefix_fingerprint(self, request: "Request", end_token: int) -> bytes:
         """Stable-within-engine fingerprint for KV content through end_token.
 
@@ -1840,6 +1873,8 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
     ) -> tuple[list[str | None], ...]:
         """Build hashes aligned exactly with request_finished remote blocks."""
         prompt_len = len(request.prompt_token_ids or [])
+        if self.vllm_config.num_hash_lookahead_tokens:
+            return self._d2rh_lookahead_hashes(request, remote_block_ids, prompt_len)
         cp_size = max(1, self.pcp_size * self.dcp_size)
         result: list[list[str | None]] = []
         for group_id, (blocks, group_info) in enumerate(zip(block_ids, self.group_transfer_info)):
@@ -1939,6 +1974,9 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
         response. The chained digest preserves correctness: a block can only
         hit when every token through that block endpoint is identical.
         """
+        if self.vllm_config.num_hash_lookahead_tokens:
+            prefill_tokens = self._state_prefill_token_count(len(request.prompt_token_ids or []))
+            return self._d2rh_lookahead_hashes(request, remote_block_ids, prefill_tokens)
         endpoint_hashes = self._d2rh_get_decode_endpoint_hashes(request, remote_block_ids)
         if endpoint_hashes is not None:
             return endpoint_hashes
@@ -2210,7 +2248,13 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
                 token_ids = request.prompt_token_ids or []
                 actual = self._state_prefill_token_count(len(token_ids))
                 params["num_computed_tokens"] = num_computed_tokens
-                count = max(actual - num_computed_tokens, 0)
+                count = remote_prefix_tokens(
+                    request,
+                    actual,
+                    num_computed_tokens,
+                    self.kv_cache_config.hash_block_size,
+                    self.vllm_config.num_hash_lookahead_tokens,
+                )
                 return count, count > 0
 
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
