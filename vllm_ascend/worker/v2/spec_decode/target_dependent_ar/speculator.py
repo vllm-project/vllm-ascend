@@ -734,11 +734,11 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         self, attn_metadata: dict[str, Any] | None, step: int, num_reqs: int | None = None
     ):
         """Update per-step decode attention metadata on Ascend."""
-        if attn_metadata is None:
+        if attn_metadata is None or self.use_a3_mla_sink:
             return
 
         # These backends have no host-side FIA lengths to patch.
-        if self.use_a3_mla_sink or self.attn_architecture in ("DSA", "SFA", "QSA", "FA3"):
+        if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3"):
             return
 
         attn_meta = next(iter(attn_metadata.values()))
