@@ -882,6 +882,7 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        _validate_speculative_watermarking(vllm_config)
         _normalize_sleep_backend(vllm_config.model_config)
 
         # vLLM #61392 folds `compress_ratios` into `layer_types`/`compress_rates`.
@@ -2756,6 +2757,18 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
     if num_experts == 384:
         return "V4 Pro"
     return None
+
+
+def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
+    spec = vllm_config.speculative_config
+    if spec is None or vllm_config.watermark_config is None or spec.prefill_context_kv_only:
+        return
+    # Only probabilistic drafts pass watermark tensors to the NPU rejection sampler.
+    if spec.draft_sample_method == "probabilistic":
+        raise ValueError(
+            "Watermarking with probabilistic speculative decoding is not supported on NPU. "
+            "Remove --watermark-config or disable speculative decoding."
+        )
 
 
 def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
