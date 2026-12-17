@@ -86,7 +86,7 @@ hardware_notes:
       For a predownloaded checkpoint, follow the Docker setup in the tutorial
       to mount it read-only at `/models/Hy4-Flash-FP8` and use that path in the
       serving command. The recipe sets the serving context limit to 131,072
-      tokens. The Guide includes a separate P4D4 configuration with W4A4
+      tokens. The Guide includes a separate P4D8 configuration with W4A4
       Prefill, W4A8 Decode, and a 1,048,576-token context limit.
     link:
       label: Hy4 Flash Ascend deployment tutorial
@@ -94,12 +94,12 @@ hardware_notes:
 
 guide_sections:
   ascend: |-
-    ## Single-host P4D4 on Ascend 950DT
+    ## Two-host P4D8 on Ascend 950DT
 
-    Run four Prefill ranks with the W4A4 checkpoint on NPUs 0–3 and four Decode
-    ranks with the W4A8 checkpoint on NPUs 4–7. Each role uses DP4 with one
-    local rank per process, TP1, PCP1, PP1, expert parallelism, and external
-    data-parallel load balancing. Both roles use FP8 attention and indexer KV
+    Run W4A4 Prefill with DP4 on NPUs 0–3 of the Prefill host and W4A8 Decode
+    with DP8 on NPUs 0–7 of the Decode host. Each process has one local rank.
+    Both roles use TP1, PCP1, PP1, expert parallelism, external data-parallel
+    load balancing, FP8 attention and indexer KV
     caches, 128-token KV blocks, and a text-only serving limit of 1,048,576
     tokens including the generated output. Check cache capacity on both roles
     with your checkpoints and runtime before sending requests at this limit.
@@ -108,40 +108,42 @@ guide_sections:
 
     Prepare the matching W4A4 Prefill and W4A8 Decode checkpoints, including
     their Engram tables and the Decode DFly weights. Set `HY4_PREFILL_MODEL_PATH`
-    and `HY4_DECODE_MODEL_PATH` to their local directories. Set `HY4_P4D4_RUNTIME`
-    to the prepared runtime prefix that contains `bin/vllm` and supports both
-    checkpoints. Set `HY4_UB_ENDPOINTS_PATH` to the local UB endpoint directory
-    and `HY4_PD_ID` to a unique deployment identifier shared by both roles. See
-    the [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html)
-    for the platform prerequisites and PD proxy setup.
+    and `HY4_DECODE_MODEL_PATH` to their local directories on the respective
+    hosts. On each host, set `HY4_PD_RUNTIME` to the prepared runtime prefix
+    that contains `bin/vllm`, and set `HY4_UB_ENDPOINTS_PATH` to its local UB
+    endpoint directory. Use the same unique `HY4_PD_ID` on both hosts. Set
+    `PREFILL_HOST_IP` and `DECODE_HOST_IP` to addresses reachable from the
+    other host and the proxy. Verify host and NPU interconnects using the
+    [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html).
 
     ### Launch the Prefill and Decode ranks
 
     Save the following as `serve-pd-rank.sh`. Run it once per rank through
     your PD launcher. Pass the role followed by the device ID within that
-    role's visible devices, HTTP port, DP size, DP rank, DP address, DP RPC
+    role's visible devices, HTTP port, DP size, DP rank, local host IP, DP RPC
     port, TP size, PCP size, and PP size. The `--device-ids` values for each
     role are relative to its visible devices. Give each rank its own HTTP
-    port and use a separate DP RPC port per role. Configure the PD proxy with
-    all four Prefill and all four Decode HTTP endpoints. For profiling, set
+    port and use a separate DP RPC port per role. For profiling, set
     `HY4_PROFILER_DIR` to a writable per-process trace directory before launch.
 
     ```bash
     #!/usr/bin/env bash
     set -euo pipefail
-    : "${HY4_P4D4_RUNTIME:?Set the prepared HY4 P4D4 runtime prefix}"
+    : "${HY4_PD_RUNTIME:?Set the prepared HY4 PD runtime prefix}"
     : "${HY4_UB_ENDPOINTS_PATH:?Set the UB endpoint directory}"
     : "${HY4_PD_ID:?Set a deployment identifier shared by both roles}"
 
     if [[ $# -ne 10 ]]; then
-        echo "Usage: $0 ROLE DEVICE HTTP_PORT DP RANK DP_ADDR RPC_PORT TP PCP PP" >&2
+        echo "Usage: $0 ROLE DEVICE HTTP_PORT DP RANK HOST_IP RPC_PORT TP PCP PP" >&2
         exit 2
     fi
     role=$1
     shift
     rank=$4
+    export VLLM_HOST_IP=$5
     case "$role" in
         prefill)
+            expected_dp=4
             model=${HY4_PREFILL_MODEL_PATH:?Set the W4A4 Prefill checkpoint path}
             export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
             export HCCL_IF_BASE_PORT=$((48600 + rank * 100))
@@ -152,8 +154,9 @@ guide_sections:
             role_args=(--enforce-eager)
             ;;
         decode)
+            expected_dp=8
             model=${HY4_DECODE_MODEL_PATH:?Set the W4A8 Decode checkpoint path}
-            export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
+            export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
             export HCCL_IF_BASE_PORT=$((47600 + rank * 100))
             export VLLM_USE_FASTOKENS=1 PYTHONHASHSEED=0
             kv_role=kv_consumer
@@ -164,6 +167,10 @@ guide_sections:
             ;;
         *) echo "Unknown role: $role" >&2; exit 2 ;;
     esac
+    if [[ $3 != "$expected_dp" ]]; then
+        echo "$role requires DP size $expected_dp" >&2
+        exit 2
+    fi
 
     kv_transfer=$(python3 - "$kv_role" "$kv_port" "$HY4_PD_ID-$role" "$HY4_UB_ENDPOINTS_PATH" <<'PY'
     import json
@@ -178,7 +185,7 @@ guide_sections:
         "kv_connector_extra_config": {
             "ascend_local_comm_res_path": endpoints,
             "prefill": {"tp_size": 1, "dp_size": 4, "pp_size": 1},
-            "decode": {"tp_size": 1, "dp_size": 4},
+            "decode": {"tp_size": 1, "dp_size": 8},
             "extra_config": {"hixl_engine": {"options": {"GlobalResourceConfig": {
                 "comm_resource_config.link_priority": "PEER2PEER",
             }}}},
@@ -192,8 +199,8 @@ guide_sections:
         role_args+=(--profiler-config "$profiler")
     fi
 
-    exec python3 "$HY4_P4D4_RUNTIME/bin/vllm" serve "$model" \
-      --host 127.0.0.1 --port "$2" \
+    exec python3 "$HY4_PD_RUNTIME/bin/vllm" serve "$model" \
+      --host "$VLLM_HOST_IP" --port "$2" \
       --tensor-parallel-size "$7" --prefill-context-parallel-size "$8" --pipeline-parallel-size "$9" \
       --data-parallel-size "$3" --data-parallel-size-local 1 \
       --data-parallel-external-lb --data-parallel-rank "$rank" \
@@ -212,13 +219,33 @@ guide_sections:
       "${role_args[@]}"
     ```
 
-    For example, start ranks 0–3 for each role on one host with the ports below.
-    Use a supervisor for restarts and log collection in a persistent deployment.
+    Start four ranks on the Prefill host.
 
     ```bash
     for rank in 0 1 2 3; do
-        bash serve-pd-rank.sh prefill "$rank" "$((8100 + rank))" 4 "$rank" 127.0.0.1 29500 1 1 1 &
-        bash serve-pd-rank.sh decode "$rank" "$((8200 + rank))" 4 "$rank" 127.0.0.1 29501 1 1 1 &
+        bash serve-pd-rank.sh prefill "$rank" "$((8100 + rank))" 4 "$rank" "$PREFILL_HOST_IP" 29500 1 1 1 &
     done
     wait
+    ```
+
+    Start eight ranks on the Decode host.
+
+    ```bash
+    for rank in 0 1 2 3 4 5 6 7; do
+        bash serve-pd-rank.sh decode "$rank" "$((8200 + rank))" 8 "$rank" "$DECODE_HOST_IP" 29501 1 1 1 &
+    done
+    wait
+    ```
+
+    After all ranks pass `/health`, start the proxy with all 12 HTTP endpoints.
+    Set `VLLM_ASCEND_PATH` to the vLLM Ascend source checkout on the proxy host.
+
+    ```bash
+    python3 "$VLLM_ASCEND_PATH/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py" \
+      --host 127.0.0.1 --port 8000 \
+      --prefiller-hosts "$PREFILL_HOST_IP" "$PREFILL_HOST_IP" "$PREFILL_HOST_IP" "$PREFILL_HOST_IP" \
+      --prefiller-ports 8100 8101 8102 8103 \
+      --decoder-hosts "$DECODE_HOST_IP" "$DECODE_HOST_IP" "$DECODE_HOST_IP" "$DECODE_HOST_IP" \
+                      "$DECODE_HOST_IP" "$DECODE_HOST_IP" "$DECODE_HOST_IP" "$DECODE_HOST_IP" \
+      --decoder-ports 8200 8201 8202 8203 8204 8205 8206 8207
     ```
