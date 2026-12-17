@@ -70,6 +70,13 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_man
     bool needsNonOffload = false;
     bool needsLegacyFirstFill = false;
     bool needsUnion = false;
+    bool allContinuousSteady = true;
+#if LIM_SIMT_POSTPROCESS
+    const bool smallRankedBatch = tilingData.batchSize <= 8U &&
+        tilingData.batchSize < tilingData.usedCoreNum;
+    bool parallelRankedScan = smallRankedBatch ||
+        (tilingData.batchSize >= 16U && tilingData.batchSize <= tilingData.usedCoreNum);
+#endif
     if ASCEND_IS_AIV {
         PrepareMetadata(residentBlockTable, hotBlockTable, actualSeqLengthsQuery,
                         actualSeqLengthsKey, isFirstFill, reqPoolEntries, offloadSeqLengthsKey,
@@ -78,6 +85,10 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_man
         CrossCoreSetFlag<VllmFastQLICommon::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE3>(METADATA_READY);
         const auto *states = reinterpret_cast<__gm__ const int32_t *>(requestState);
         const auto *mixed = reinterpret_cast<__gm__ const int32_t *>(mixedRequests);
+#if LIM_SIMT_POSTPROCESS
+        const auto *offloadLengths = reinterpret_cast<__gm__ const int32_t *>(offloadSeqLengthsKey);
+        const auto *budgets = reinterpret_cast<__gm__ const int32_t *>(numCacheTokens);
+#endif
         bool hasOrderedFirstFill = false;
         for (uint32_t b = 0; b < tilingData.batchSize; ++b) {
             const int32_t state = states[b];
@@ -88,6 +99,19 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_man
             hasOrderedFirstFill |= orderedFirstFill;
             needsLegacyFirstFill |= firstFill && !orderedFirstFill;
             needsUnion |= state == lim_request_limits::STEADY_STATE || mixed[b] != 0;
+            allContinuousSteady &= state == lim_request_limits::STEADY_STATE;
+#if LIM_SIMT_POSTPROCESS
+            if (parallelRankedScan) {
+                const int32_t routes = queryEnds[b] - (b == 0U ? 0 : queryEnds[b - 1U]);
+                const uint32_t maxRankBudget = !smallRankedBatch && routes <=
+                    static_cast<int32_t>(fused_quant_li_manage::UNION_ROUTES)
+                    ? fused_quant_li_manage::RANK_WHOLE_IMPORT_SLOTS : fused_quant_li_manage::RANK_SHARD_SLOTS;
+                parallelRankedScan = state == lim_request_limits::STEADY_STATE && mixed[b] == 0 &&
+                    routes > 0 && routes <= static_cast<int32_t>(fused_quant_li_manage::UNION_MAX_ROUTES) &&
+                    offloadLengths[b] >= 65536 && budgets[b] > 0 &&
+                    budgets[b] <= static_cast<int32_t>(maxRankBudget);
+            }
+#endif
         }
         // Keep one continuous first-fill publisher per batch when any
         // continuous first-fill request exceeds the ordered route limit.
@@ -145,6 +169,18 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_man
 
         if ASCEND_IS_AIV {
             AscendC::SyncAll();
+            bool runPairRankedScan = false;
+            bool runSharedRankedScan = false;
+#if LIM_SIMT_POSTPROCESS
+            // Candidate scores and payloads are dead after QLI's final join.
+            // Reuse that interval only if it holds disjoint helper rows.
+            runSharedRankedScan = parallelRankedScan && smallRankedBatch &&
+                candidateTagOffset - candidateScoreOffset >=
+                    batchSize * fused_quant_li_manage::RANK_SHARED_ROW_BYTES;
+            runPairRankedScan = parallelRankedScan && !smallRankedBatch &&
+                candidateTagOffset - candidateScoreOffset >=
+                    batchSize * fused_quant_li_manage::RANK_SHARD_ROW_BYTES;
+#endif
             NonOffloadPublisher nonOffload;
             FirstFillPublisher firstFill;
             fused_quant_li_manage::OrderedMissUnion unionManager;
@@ -162,7 +198,7 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_man
                     SyncPipes<HardEvent::MTE3_S>();
                 }
             }
-            if ((GetBlockIdx() & 1U) == 0U) {
+            if ((GetBlockIdx() & 1U) == 0U || runPairRankedScan || runSharedRankedScan) {
                 if (needsLegacyFirstFill || needsUnion) pipe.Reset();
                 if (needsLegacyFirstFill) {
                     firstFill.Init(
@@ -177,7 +213,7 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_man
                 }
                 if (needsUnion) {
                     unionManager.Init(
-                        routePairRows, routeThresholds, routeMissCounts,
+                        routePairRows, routeMissCounts,
                         userWorkspace, actualSeqLengthsQuery,
                         offloadSeqLengthsKey, offloadStarts, actualSeqLengthsKey,
                         requestState, mixedRequests, offloadBitmap, reqPoolEntries, cacheSlotsPool,
@@ -191,8 +227,16 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_man
                         tilingData.scoreRowStride, tilingData.batchSize,
                         tilingData.poolSize, tilingData.totalQueryRows,
                         tilingData.sourceCapacity, !needsLegacyFirstFill, &tilingData, &pipe);
-                    unionManager.Process(GetBlockIdx() / 2U,
-                                      tilingData.usedCoreNum);
+#if LIM_SIMT_POSTPROCESS
+                    if (runSharedRankedScan) {
+                        unionManager.ProcessRankedShared(GetBlockIdx(), tilingData.usedCoreNum * 2U, candidateScores);
+                    } else if (runPairRankedScan) {
+                        unionManager.ProcessRankedPair(GetBlockIdx(), candidateScores);
+                    } else
+#endif
+                    {
+                        unionManager.Process(GetBlockIdx() / 2U, tilingData.usedCoreNum);
+                    }
                 }
             }
             AscendC::SyncAll();
@@ -205,7 +249,7 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_man
                     }
                 }
                 if (needsLegacyFirstFill) firstFill.PublishCounts();
-                if (needsUnion) unionManager.PublishCounts();
+                if (needsUnion) unionManager.PublishCounts(allContinuousSteady);
             }
         }
     }

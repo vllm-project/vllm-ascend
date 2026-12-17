@@ -11,11 +11,9 @@
 #include "kernel_operator.h"
 #include "hisparse_fused_quant_lightning_indexer_manage_union_vf.h"
 #include "hisparse_fused_quant_lightning_indexer_manage_sort.h"
-#include "hisparse_fused_quant_lightning_indexer_manage_victim_vf.h"
-#include "hisparse_fused_quant_lightning_indexer_manage_wide_victim.h"
+#include "arch35_payload_c8/payload/hist_topk_index_update_a5_topk.h"
 #include "hisparse_fused_quant_lightning_indexer_manage_workspace.h"
 #include "lim_request_contract.h"
-#include "hisparse_fused_quant_lightning_indexer_manage_victim_scan.h"
 #include "lim_simt_postprocess.h"
 #include "lim_simt_wide_postprocess.h"
 #include "lim_pool_contract.h"
@@ -39,11 +37,28 @@ constexpr uint32_t UNION_SMALL_MISS_OCCURRENCES =
     fused_quant_li_manage_sort::CAPACITY;
 static_assert(2U * UNION_SMALL_MISS_OCCURRENCES <= UNION_CAPACITY * 2U,
               "SortAll input and scratch must fit the pair buffers");
-constexpr uint32_t UNION_SOURCE_MASK = lim_payload_layout::SOURCE_MASK;
-constexpr uint32_t B32_VECTOR_ELEMENTS = 64U;
-constexpr uint32_t VICTIM_SCAN_CHUNK = 2048U;
-constexpr uint32_t VICTIM_SLOT_SHIFT = lim_payload_layout::SOURCE_BITS;
-constexpr uint32_t VICTIM_SLOT_MASK = lim_payload_layout::SLOT_MASK;
+constexpr uint32_t RANK_ALIGNMENT = 256U;
+constexpr uint32_t RANK_BINS = 256U;
+constexpr uint32_t RANK_SLOTS = (lim_cache_budget::MAX_CACHE_TOKENS + RANK_ALIGNMENT - 1U) /
+    RANK_ALIGNMENT * RANK_ALIGNMENT;
+constexpr uint8_t RANK_VACANT = 0xffU;
+constexpr uint8_t RANK_PROTECTED = 0xfeU;
+constexpr uint32_t RANK_SHARD_SLOTS = RANK_SLOTS;
+constexpr uint32_t RANK_SHARD_IMPORT_TILE = 4096U;
+constexpr uint32_t RANK_WHOLE_IMPORT_SLOTS = 16384U;
+constexpr uint32_t RANK_SHARD_ROW_BYTES = RANK_SHARD_SLOTS * (2U * sizeof(uint16_t) + sizeof(uint8_t));
+constexpr uint32_t RANK_SHARED_ROW_BYTES = RANK_SLOTS * 2U * sizeof(uint32_t);
+static_assert(RANK_SHARD_IMPORT_TILE * 5U <=
+                  UNION_CAPACITY * sizeof(uint16_t) + 4U * RANK_BINS * sizeof(uint32_t),
+              "one import chunk must fit selection and histogram scratch");
+static_assert(((lim_payload_layout::MAX_SOURCE_CAPACITY - 1U) >> 16U) < RANK_PROTECTED,
+              "source high byte must not overlap rank sentinels");
+constexpr uint32_t RANK_SCRATCH_BYTES = RANK_SLOTS +
+    UNION_CAPACITY * sizeof(uint16_t) + 4U * RANK_BINS * sizeof(uint32_t);
+static_assert(RANK_SLOTS * sizeof(uint16_t) <= UNION_CAPACITY * 2U * sizeof(int32_t),
+              "one slot table must fit in a pair buffer");
+static_assert(UNION_CAPACITY * 5U * sizeof(int32_t) + 5U * 32U +
+    RANK_SCRATCH_BYTES <= LIM_SIMT_USER_UB_BYTES, "rank buffers exceed management UB");
 
 template <HardEvent event>
 __aicore__ inline void UnionSync(HardEvent value)
@@ -56,7 +71,7 @@ __aicore__ inline void UnionSync(HardEvent value)
 class OrderedMissUnion {
 public:
     __aicore__ inline void Init(
-        GM_ADDR routePairs, GM_ADDR routeThresholds, GM_ADDR routeCounts,
+        GM_ADDR routePairs, GM_ADDR routeCounts,
         GM_ADDR scoreWorkspace, GM_ADDR actualSeqLengthsQuery,
         GM_ADDR offloadedLens, GM_ADDR offloadStarts,
         GM_ADDR finalSeqLengthsKv, GM_ADDR rowModes, GM_ADDR mixedModes, GM_ADDR bitmap,
@@ -73,8 +88,6 @@ public:
         TPipe *pipe)
     {
         routePairsGm_.SetGlobalBuffer((__gm__ int32_t *)routePairs);
-        routeThresholdsGm_.SetGlobalBuffer(
-            (__gm__ uint16_t *)routeThresholds);
         routeCountsGm_.SetGlobalBuffer((__gm__ int32_t *)routeCounts);
         scoreWorkspaceGm_.SetGlobalBuffer((__gm__ uint16_t *)scoreWorkspace);
         actualSeqLengthsQueryGm_.SetGlobalBuffer(
@@ -124,11 +137,7 @@ public:
         // Four independent route-status rows plus one request-status row
         // avoid compact-output false sharing across request owners.
         pipe->InitBuffer(countBuf_, 5U * 32U);
-        pipe->InitBuffer(
-            thresholdBuf_,
-            UNION_MAX_ROUTES *
-                fused_quant_li_manage_workspace::THRESHOLD_STRIDE *
-                sizeof(uint16_t));
+        pipe->InitBuffer(rankBuf_, RANK_SCRATCH_BYTES);
     }
 
     __aicore__ inline void Process(uint32_t first, uint32_t stride)
@@ -141,15 +150,29 @@ public:
     // The standardized compact count tensors can share a physical write
     // granule across requests. Stage each owner's counts in disjoint 32-byte
     // rows, then let one core publish the compact public tensors.
-    __aicore__ inline void PublishCounts()
+    __aicore__ inline void PublishCounts(bool allContinuousSteady)
     {
+#if LIM_SIMT_POSTPROCESS
+        if (allContinuousSteady && batchSize_ > 1U) {
+            asc_vf_call<lim_simt::PublishRankedCounts>(dim3(LIM_SIMT_THREADS),
+                (__gm__ int32_t *)routeStatusGm_.GetPhyAddr(), (__gm__ int32_t *)requestStatusGm_.GetPhyAddr(),
+                (__gm__ int32_t *)perQueryMissCountsGm_.GetPhyAddr(), (__gm__ int32_t *)unionCountsGm_.GetPhyAddr(),
+                totalQueryRows_, batchSize_);
+            UnionSync<HardEvent::V_S>(HardEvent::V_S);
+            return;
+        }
+#else
+        (void)allContinuousSteady;
+#endif
+        uint32_t queryEnd = 0U;
         for (uint32_t batch = 0U; batch < batchSize_; ++batch) {
+            // The kernel entry validated monotonic query ends.
+            const uint32_t queryStart = queryEnd;
+            queryEnd = static_cast<uint32_t>(actualSeqLengthsQueryGm_.GetValue(batch));
             const int32_t state = rowModesGm_.GetValue(batch);
             if (state != UNION_ROW_MODE_SPARSE && !OwnsContinuousFirstFill(batch, state) &&
                 mixedModesGm_.GetValue(batch) == 0)
                 continue;
-            uint32_t queryStart = 0U, queryEnd = 0U;
-            metadata_.SafeRouteRange(batch, queryStart, queryEnd);
             for (uint32_t route = queryStart; route < queryEnd; ++route)
                 perQueryMissCountsGm_.SetValue(
                     route, routeStatusGm_.GetValue(route * 8U));
@@ -166,15 +189,19 @@ private:
             metadata_.UsesOrderedFirstFill(batch);
     }
 
-#if LIM_SIMT_REQUEST_META_CACHE
     struct SparseRequestMetadata {
         uint32_t offloadStart;
         uint32_t offloadEnd;
-        uint32_t finalLen;
         uint32_t poolRow;
         uint32_t budget;
     };
-#endif
+
+    struct RankedSteady {
+        SparseRequestMetadata metadata;
+        uint32_t lengths[UNION_MAX_ROUTES];
+        uint32_t count;
+        bool incomingResident;
+    };
 
     __aicore__ inline uint32_t Deduplicate(
         LocalTensor<float> merged, uint32_t total,
@@ -224,374 +251,383 @@ private:
         return true;
     }
 
-    __aicore__ inline void LoadThresholds(
-        uint32_t batch, uint32_t queryStart, LocalTensor<uint16_t> local,
-        uint32_t routeCount, uint16_t values[UNION_ROUTES])
+#if LIM_SIMT_POSTPROCESS
+    __aicore__ inline void LoadRankedTile(
+        LocalTensor<uint16_t> bank, uint64_t poolBase, uint64_t scoreBase,
+        uint32_t source, uint32_t length, uint32_t tile, uint32_t routes)
     {
-        constexpr uint32_t STRIDE =
-            fused_quant_li_manage_workspace::THRESHOLD_STRIDE;
-        for (uint32_t route = 0U; route < routeCount; ++route) {
-            DataCopyPad(
-                local[route * STRIDE],
-                routeThresholdsGm_[
-                    WorkspaceRouteRow(batch, queryStart, route) * STRIDE],
-                {1, STRIDE * static_cast<uint32_t>(sizeof(uint16_t)),
-                 0, 0, 0},
-                {false, 0, 0, 0});
-        }
-        UnionSync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
-        for (uint32_t route = 0U; route < routeCount; ++route) {
-            values[route] = local.GetValue(route * STRIDE);
-        }
-        // The victim VF tests score < threshold for all four lanes.  An
-        // absent speculative route must therefore be neutral, not a reason
-        // to reject an otherwise safe victim.  Stage A does not publish an
-        // unused score row; CompactSafeVictims supplies a zero row and this
-        // maximal threshold makes that lane conservatively pass.  A real
-        // score equal to 0xffff can only make the fast scan miss a victim;
-        // AppendExactVictims still completes the request exactly.
-        for (uint32_t route = routeCount; route < UNION_ROUTES; ++route) {
-            values[route] = 0xffffU;
+        auto scores = bank[tile * 2U];
+        DataCopyPad(bank.ReinterpretCast<int32_t>(), cacheSlotsGm_[poolBase + source],
+            {1U, length * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U},
+            {false, 0U, 0U, 0U});
+        const uint32_t scoreBytes = length * sizeof(uint16_t);
+        if (length == tile && routes > 1U) {
+            DataCopyPad(scores, scoreWorkspaceGm_[scoreBase + source],
+                {static_cast<uint16_t>(routes), scoreBytes,
+                 (scoreRowStride_ - tile) * static_cast<uint32_t>(sizeof(uint16_t)), 0U, 0U},
+                {false, 0U, 0U, 0U});
+        } else {
+            for (uint32_t route = 0U; route < routes; ++route) {
+                DataCopyPad(scores[route * tile],
+                    scoreWorkspaceGm_[scoreBase + static_cast<uint64_t>(route) * scoreRowStride_ + source],
+                    {1U, scoreBytes, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+            }
         }
     }
+#endif
 
-    __aicore__ inline uint32_t CompactSafeVictims(
-        uint32_t batch, uint32_t offloadStart, uint32_t offloadEnd, uint32_t poolRow,
-        uint32_t budget, uint32_t required, uint32_t routeCount,
-        uint32_t queryStart, uint32_t scanSeed,
-        const uint16_t thresholds[UNION_ROUTES],
-        LocalTensor<int32_t> destinations,
-        LocalTensor<int32_t> victimSources)
+    __aicore__ inline void InitializeRankedSlots(uint32_t queryStart, uint32_t routeCount,
+                                               uint32_t budget, bool protectHits)
     {
-        LocalTensor<uint8_t> scratch = pairInputBuf_.Get<uint8_t>();
-        LocalTensor<uint16_t> score0 =
-            scratch.ReinterpretCast<uint16_t>();
-        LocalTensor<uint16_t> score1 = score0[VICTIM_SCAN_CHUNK];
-        LocalTensor<uint16_t> score2 =
-            score0[VICTIM_SCAN_CHUNK * 2U];
-        LocalTensor<uint16_t> score3 =
-            score0[VICTIM_SCAN_CHUNK * 3U];
-        LocalTensor<int32_t> slots32 =
-            scratch[VICTIM_SCAN_CHUNK * UNION_ROUTES *
-                    sizeof(uint16_t)].ReinterpretCast<int32_t>();
-        LocalTensor<int16_t> slots16 =
-            scratch[VICTIM_SCAN_CHUNK *
-                    (UNION_ROUTES * sizeof(uint16_t) + sizeof(int32_t))]
-                .ReinterpretCast<int16_t>();
-        LocalTensor<uint32_t> compact =
-            scratch[VICTIM_SCAN_CHUNK *
-                    (UNION_ROUTES * sizeof(uint16_t) + sizeof(int32_t) +
-                     sizeof(int16_t))].ReinterpretCast<uint32_t>();
-
-        const uint32_t chunks =
-            (offloadEnd - offloadStart + VICTIM_SCAN_CHUNK - 1U) / VICTIM_SCAN_CHUNK;
-        const uint32_t firstChunk = scanSeed % chunks;
-        const uint64_t requestScoreBase =
-            WorkspaceRouteRow(batch, queryStart, 0U) * scoreRowStride_;
-        const uint64_t cacheBase =
-            static_cast<uint64_t>(poolRow) * poolStride_;
-        uint32_t written = 0U;
-        for (uint32_t visit = 0U;
-             visit < chunks && written < required; ++visit) {
-            const uint32_t chunk = (firstChunk + visit) % chunks;
-            const uint32_t relativeBase = chunk * VICTIM_SCAN_CHUNK;
-            const uint32_t chunkBase = offloadStart + relativeBase;
-            const uint32_t chunkLen =
-                chunkBase + VICTIM_SCAN_CHUNK > offloadEnd
-                    ? offloadEnd - chunkBase
-                    : VICTIM_SCAN_CHUNK;
-            const uint32_t alignedLen =
-                (chunkLen + B32_VECTOR_ELEMENTS - 1U) /
-                B32_VECTOR_ELEMENTS * B32_VECTOR_ELEMENTS;
-            const DataCopyExtParams scoreCopy{
-                1, chunkLen * static_cast<uint32_t>(sizeof(uint16_t)),
-                0, 0, 0};
-            const DataCopyPadExtParams<uint16_t> scorePad{
-                true, 0,
-                static_cast<uint8_t>(alignedLen - chunkLen), 0U};
-            if (routeCount > 0U) {
-                DataCopyPad(
-                    score0,
-                    scoreWorkspaceGm_[requestScoreBase + chunkBase],
-                    scoreCopy, scorePad);
-            } else {
-                Duplicate(score0, static_cast<uint16_t>(0), alignedLen);
-            }
-            if (routeCount > 1U) {
-                DataCopyPad(
-                    score1,
-                    scoreWorkspaceGm_[requestScoreBase + scoreRowStride_ +
-                                      chunkBase],
-                    scoreCopy, scorePad);
-            } else {
-                Duplicate(score1, static_cast<uint16_t>(0), alignedLen);
-            }
-            if (routeCount > 2U) {
-                DataCopyPad(
-                    score2,
-                    scoreWorkspaceGm_[requestScoreBase +
-                                      scoreRowStride_ * 2U + chunkBase],
-                    scoreCopy, scorePad);
-            } else {
-                Duplicate(score2, static_cast<uint16_t>(0), alignedLen);
-            }
-            if (routeCount > 3U) {
-                DataCopyPad(
-                    score3,
-                    scoreWorkspaceGm_[requestScoreBase +
-                                      scoreRowStride_ * 3U + chunkBase],
-                    scoreCopy, scorePad);
-            } else {
-                Duplicate(score3, static_cast<uint16_t>(0), alignedLen);
-            }
-            DataCopyPad(
-                slots32, cacheSlotsGm_[cacheBase + chunkBase],
-                {1, chunkLen * static_cast<uint32_t>(sizeof(int32_t)),
-                 0, 0, 0},
-                {false, 0, 0, 0});
+        // The whole continuous interval is causally visible to every route.
+        auto keys = pairInputBuf_.Get<uint16_t>();
+        auto rankScratch = rankBuf_.Get<uint8_t>();
+        auto sourceHigh = rankScratch;
+        auto selected = rankScratch[RANK_SLOTS].ReinterpretCast<uint16_t>();
+        auto hitSlots = selected.ReinterpretCast<int32_t>();
+        const uint32_t width = (budget + RANK_ALIGNMENT - 1U) /
+            RANK_ALIGNMENT * RANK_ALIGNMENT;
+        Duplicate(keys, static_cast<uint16_t>(0), width);
+        Duplicate(sourceHigh, RANK_VACANT, width);
+        if (!protectHits) {
+            Duplicate(pairOutputBuf_.Get<uint16_t>(), static_cast<uint16_t>(0), width);
+            PipeBarrier<PIPE_V>();
+            return;
+        }
+#if LIM_SIMT_POSTPROCESS
+        PipeBarrier<PIPE_V>();
+        constexpr uint32_t narrowHitRows = UNION_CAPACITY * sizeof(uint16_t) / (UNION_TOPK * sizeof(int32_t));
+        constexpr uint32_t wideHitRows = UNION_CAPACITY * 2U / UNION_TOPK;
+        const bool usePairBuffer = routeCount > narrowHitRows;
+        const uint32_t hitRowsPerBatch = usePairBuffer ? wideHitRows : narrowHitRows;
+        // The low Source ID table is not live until the scan starts.
+        if (usePairBuffer) hitSlots = pairOutputBuf_.Get<int32_t>();
+        for (uint32_t route = 0U; route < routeCount; route += hitRowsPerBatch) {
+            const uint32_t remaining = routeCount - route;
+            const uint32_t rows = remaining < hitRowsPerBatch ? remaining : hitRowsPerBatch;
+            const uint64_t row = static_cast<uint64_t>(queryStart + route) * UNION_TOPK;
+            DataCopy(hitSlots, topkSlotsGm_[row], rows * UNION_TOPK);
             UnionSync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-
-            asc_vf_call<lim_normalize_pool_slots_vf::Normalize>(
-                (__ubuf__ uint32_t *)slots32.GetPhyAddr(),
-                (chunkLen + 63U) / 64U);
-            PipeBarrier<PIPE_V>();
-            Cast(slots16, slots32, RoundMode::CAST_NONE, chunkLen);
-            if (alignedLen > chunkLen) {
-                Duplicate(
-                    slots16[chunkLen], static_cast<int16_t>(-1),
-                    alignedLen - chunkLen);
-            }
-            PipeBarrier<PIPE_V>();
-            FusedQuantLiManageVictimVF::CompactEligiblePayloads(
-                (__ubuf__ uint32_t *)compact.GetPhyAddr(),
-                (__ubuf__ uint16_t *)score0.GetPhyAddr(),
-                (__ubuf__ uint16_t *)score1.GetPhyAddr(),
-                (__ubuf__ uint16_t *)score2.GetPhyAddr(),
-                (__ubuf__ uint16_t *)score3.GetPhyAddr(),
-                (__ubuf__ uint16_t *)slots16.GetPhyAddr(),
-                thresholds[0], thresholds[1], thresholds[2],
-                thresholds[3], static_cast<uint16_t>(budget),
-                relativeBase, alignedLen / B32_VECTOR_ELEMENTS);
-            const uint32_t compactCount = static_cast<uint32_t>(
-                GetSpr<SpecialPurposeReg::AR>() / sizeof(uint32_t));
-            PipeBarrier<PIPE_V>();
-#if !LIM_SIMT_VICTIM_UNPACK
-            UnionSync<HardEvent::V_S>(HardEvent::V_S);
-#endif
-            const uint32_t remaining = required - written;
-            const uint32_t keep =
-                compactCount < remaining ? compactCount : remaining;
-#if LIM_SIMT_VICTIM_UNPACK
-            if (keep != 0U) {
-                asc_vf_call<lim_simt::UnpackVictims>(
-                    dim3(LIM_SIMT_THREADS),
-                    (__ubuf__ uint32_t *)compact.GetPhyAddr(),
-                    (__ubuf__ int32_t *)destinations.GetPhyAddr() + written,
-                    (__ubuf__ int32_t *)victimSources.GetPhyAddr() + written,
-                    keep, offloadStart + (relativeBase & ~UNION_SOURCE_MASK));
-            }
-            // SIMD compaction and SIMT unpack share PIPE_V. Wait after
-            // unpack (instead of before scalar unpack) before reusing the
-            // scratch or letting AppendExactVictims read destinations.
-            // This also completes compaction when keep==0; no empty VF.
-            UnionSync<HardEvent::V_S>(HardEvent::V_S);
+            asc_vf_call<lim_simt::ProtectRankedHits>(
+                dim3(LIM_SIMT_THREADS), (__ubuf__ int32_t *)hitSlots.GetPhyAddr(),
+                (__ubuf__ uint8_t *)sourceHigh.GetPhyAddr(), UNION_TOPK, rows, budget, RANK_PROTECTED);
+            UnionSync<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+        }
 #else
-            for (uint32_t index = 0U; index < keep; ++index) {
-                const uint32_t payload = compact.GetValue(index);
-                destinations.SetValue(
-                    written + index,
-                    static_cast<int32_t>(
-                        (payload >> VICTIM_SLOT_SHIFT) & VICTIM_SLOT_MASK));
-                victimSources.SetValue(
-                    written + index,
-                    static_cast<int32_t>(
-                        offloadStart + (relativeBase & ~UNION_SOURCE_MASK) +
-                        (payload & UNION_SOURCE_MASK)));
-            }
-#endif
-            written += keep;
-        }
-        return written;
-    }
-
-    __aicore__ inline uint32_t AppendExactVictims(
-        uint32_t batch, uint32_t offloadStart, uint32_t offloadEnd, uint32_t poolRow,
-        uint32_t budget, uint32_t written, uint32_t required,
-        uint32_t routeCount, uint32_t queryStart,
-        uint32_t scanSeed,
-        LocalTensor<int32_t> destinations,
-        LocalTensor<int32_t> victimSources)
-    {
-        if (written >= required) {
-            return written;
-        }
-        // One byte per slot covers the complete 32640-slot C range in the
-        // existing pair scratch buffer.
-        LocalTensor<uint8_t> protectedSlots =
-            pairInputBuf_.Get<uint8_t>();
-        Duplicate(protectedSlots, static_cast<uint8_t>(0), budget);
-        PipeBarrier<PIPE_V>();
         UnionSync<HardEvent::V_S>(HardEvent::V_S);
-        for (uint32_t index = 0U; index < written; ++index) {
-            const int32_t slot = destinations.GetValue(index);
-            if (slot >= 0 && static_cast<uint32_t>(slot) < budget) {
-                protectedSlots.SetValue(static_cast<uint32_t>(slot), 1);
+        for (uint32_t route = 0; route < routeCount; ++route) {
+            const uint64_t row = static_cast<uint64_t>(queryStart + route) * UNION_TOPK;
+            DataCopy(hitSlots, topkSlotsGm_[row], UNION_TOPK);
+            UnionSync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+            for (uint32_t i = 0; i < UNION_TOPK; ++i) {
+                const uint32_t slot = static_cast<uint32_t>(hitSlots.GetValue(i));
+                if (slot < budget) sourceHigh.SetValue(slot, RANK_PROTECTED);
             }
+            UnionSync<HardEvent::S_MTE2>(HardEvent::S_MTE2);
         }
-        // Stage 1 writes the selected prefix/tail union to [T,2048].
-        // Only prefix slots (< budget) belong to the eviction domain.
-        for (uint32_t route = 0U; route < routeCount; ++route) {
-            const uint64_t topkBase =
-                (static_cast<uint64_t>(queryStart) + route) *
-                fused_quant_li_manage_workspace::ATTENTION_CAPACITY;
-            for (uint32_t index = 0U; index < UNION_TOPK; ++index) {
-                const int32_t slot =
-                    topkSlotsGm_.GetValue(topkBase + index);
-                if (slot >= 0 && static_cast<uint32_t>(slot) < budget) {
-                    protectedSlots.SetValue(
-                        static_cast<uint32_t>(slot), 1);
-                }
-            }
-        }
-
-        const uint32_t chunks =
-            (offloadEnd - offloadStart + VICTIM_SCAN_CHUNK - 1U) / VICTIM_SCAN_CHUNK;
-        const uint32_t firstChunk = scanSeed % chunks;
-        const uint64_t cacheBase =
-            static_cast<uint64_t>(poolRow) * poolStride_;
-        for (uint32_t visit = 0U;
-             visit < chunks && written < required; ++visit) {
-            const uint32_t chunk = (firstChunk + visit) % chunks;
-            const uint32_t begin = offloadStart + chunk * VICTIM_SCAN_CHUNK;
-            const uint32_t end =
-                begin + VICTIM_SCAN_CHUNK < offloadEnd
-                    ? begin + VICTIM_SCAN_CHUNK
-                    : offloadEnd;
-            for (uint32_t source = begin;
-                 source < end && written < required; ++source) {
-                const int32_t slot =
-                    cacheSlotsGm_.GetValue(cacheBase + source);
-                if (slot < 0 || static_cast<uint32_t>(slot) >= budget ||
-                    protectedSlots.GetValue(
-                        static_cast<uint32_t>(slot)) != 0) {
-                    continue;
-                }
-                destinations.SetValue(written, slot);
-                victimSources.SetValue(
-                    written, static_cast<int32_t>(source));
-                protectedSlots.SetValue(static_cast<uint32_t>(slot), 1);
-                ++written;
-            }
-        }
-        return written;
+#endif
     }
 
-    __aicore__ inline uint32_t FindVictims(
-        uint32_t batch, uint32_t count, uint32_t routeCount,
-        uint32_t queryStart, uint32_t scanSeed,
-#if LIM_SIMT_REQUEST_META_CACHE
-        const SparseRequestMetadata &metadata,
-#endif
-        LocalTensor<int32_t> destinations,
-        LocalTensor<int32_t> victimSources)
+    template <bool Shared = false, bool Mixed = false>
+    __aicore__ inline void ScanRankedSlots(
+        uint32_t batch, uint32_t queryStart, uint32_t routeCount,
+        uint32_t offloadStart, uint32_t offloadEnd, uint32_t poolRow,
+        uint32_t budget, uint32_t count, GM_ADDR records = nullptr,
+        GM_ADDR offloadBitmap = nullptr, uint32_t firstVisible = 0U)
     {
-        if (count == 0U) {
-            return 0U;
+        static_assert(!Shared || !Mixed, "mixed ranked requests use one owner");
+        auto keys = pairInputBuf_.Get<uint16_t>();
+        auto sourceLow = pairOutputBuf_.Get<uint16_t>();
+        auto sourceHigh = rankBuf_.Get<uint8_t>();
+        const uint64_t poolBase = static_cast<uint64_t>(poolRow) * poolStride_;
+        const uint64_t scoreBase = WorkspaceRouteRow(batch, queryStart, 0U) * scoreRowStride_;
+#if LIM_SIMT_POSTPROCESS
+        // Shared scans write directly into one request table. Neither pair
+        // buffer needs space reserved for the owner's by-slot data.
+        const uint32_t width = Shared ? 0U :
+            (budget + RANK_ALIGNMENT - 1U) / RANK_ALIGNMENT * RANK_ALIGNMENT;
+        auto selected = sourceHigh[RANK_SLOTS].ReinterpretCast<uint16_t>();
+        auto rank = sourceHigh[RANK_SLOTS + UNION_CAPACITY * sizeof(uint16_t)]
+            .ReinterpretCast<uint32_t>();
+        // During collection only the first width halfwords of each pair
+        // buffer hold by-slot data. A small budget leaves room for two 32 KiB
+        // DMA banks. For larger budgets, use the other existing scratch areas.
+        constexpr uint32_t bankWords = UNION_CAPACITY / 2U;
+        constexpr uint32_t pairHalfwords = UNION_CAPACITY * 4U;
+        constexpr uint32_t wideBankHalfwords = 16384U;
+        static_assert(4096U * (sizeof(int32_t) + 2U * sizeof(uint16_t)) <=
+                          wideBankHalfwords * sizeof(uint16_t) &&
+                      2048U * (sizeof(int32_t) + 4U * sizeof(uint16_t)) <=
+                          wideBankHalfwords * sizeof(uint16_t) &&
+                      4096U * sizeof(uint32_t) <= UNION_CAPACITY * sizeof(uint16_t),
+                      "wide scan banks and compacted indices must fit their UB ranges");
+        static_assert(UNION_TOPK + bankWords + 2048U <= UNION_CAPACITY,
+                      "large scan staging must fit after the short union");
+        static_assert(2048U * (sizeof(int32_t) + 2U * sizeof(uint16_t)) <=
+                          bankWords * sizeof(int32_t) &&
+                      1024U * (sizeof(int32_t) + 4U * sizeof(uint16_t)) <=
+                          bankWords * sizeof(int32_t), "pool and scores must fit each bank");
+        static_assert(1024U * sizeof(uint32_t) <= 4U * RANK_BINS * sizeof(uint32_t),
+                      "compact scan indices must fit before histogram use");
+        static_assert(512U * (sizeof(int32_t) + 6U * sizeof(uint16_t)) <=
+                          bankWords * sizeof(uint16_t) &&
+                      256U * (sizeof(int32_t) + UNION_MAX_ROUTES * sizeof(uint16_t)) <=
+                          bankWords * sizeof(uint16_t),
+                      "wide scores and pool must fit the smallest ping-pong bank");
+        const bool wideRequest = routeCount > UNION_ROUTES;
+        bool wideBanks = width <= pairHalfwords - wideBankHalfwords;
+        bool borrowUnionTail = !wideBanks && count <= UNION_TOPK;
+        const uint32_t smallTile = routeCount <= 2U ? 1024U : 512U;
+        const bool limitDmaBurst = routeCount == 2U && batchSize_ >= 32U;
+        uint32_t tile = wideBanks && !limitDmaBurst ? 4U * smallTile :
+            (wideBanks || borrowUnionTail ? 2U * smallTile : smallTile);
+        if (wideRequest) {
+            constexpr uint32_t tileAlign = 128U;
+            const uint32_t halfwordsPerToken = 2U + routeCount;
+            constexpr uint32_t indexCapacity = UNION_CAPACITY * sizeof(uint16_t) / sizeof(uint32_t);
+            const uint32_t pairTokens = (pairHalfwords - width) / halfwordsPerToken;
+            const uint32_t pairTile = (pairTokens < indexCapacity ? pairTokens : indexCapacity) /
+                tileAlign * tileAlign;
+            const uint32_t fallbackHalfwords = count <= UNION_TOPK ? bankWords * 2U : bankWords;
+            const uint32_t fallbackTile = fallbackHalfwords / halfwordsPerToken / tileAlign * tileAlign;
+            wideBanks = pairTile >= fallbackTile;
+            borrowUnionTail = !wideBanks && count <= UNION_TOPK;
+            tile = wideBanks ? pairTile : fallbackTile;
         }
-        Duplicate(destinations, static_cast<int32_t>(-1), count);
-        Duplicate(victimSources, static_cast<int32_t>(-1), count);
-        PipeBarrier<PIPE_V>();
+        auto unionSources = sourceBuf_.Get<int32_t>();
+        LocalTensor<uint16_t> banks[2] = {
+            wideBanks ? keys[width] : selected,
+            wideBanks ? sourceLow[width] :
+                (borrowUnionTail ? unionSources[UNION_TOPK].ReinterpretCast<uint16_t>() : selected[bankWords])};
+        auto indices = wideBanks ? selected.ReinterpretCast<uint32_t>() :
+            (borrowUnionTail ? unionSources[UNION_TOPK + bankWords].ReinterpretCast<uint32_t>() : rank);
+        const bool considerSparse = wideRequest && budget <= (offloadEnd - offloadStart) / 4U;
+        uint32_t bank = 0U;
+        const uint32_t firstLength = offloadEnd - offloadStart < tile ? offloadEnd - offloadStart : tile;
+        LoadRankedTile(banks[bank], poolBase, scoreBase, offloadStart, firstLength, tile, routeCount);
+        for (uint32_t source = offloadStart; source < offloadEnd; source += tile) {
+            const uint32_t length = offloadEnd - source < tile ? offloadEnd - source : tile;
+            UnionSync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+            const uint32_t next = source + tile;
+            if (next < offloadEnd) {
+                const uint32_t nextLength = offloadEnd - next < tile ? offloadEnd - next : tile;
+                LoadRankedTile(banks[bank ^ 1U], poolBase, scoreBase, next, nextLength, tile, routeCount);
+            }
 
-        LocalTensor<uint16_t> thresholdLocal = thresholdBuf_.Get<uint16_t>();
-        uint16_t thresholds[UNION_ROUTES];
-        LoadThresholds(batch, queryStart, thresholdLocal, routeCount, thresholds);
-#if LIM_SIMT_REQUEST_META_CACHE
-        const uint32_t offloadStart = metadata.offloadStart;
-        const uint32_t offloadEnd = metadata.offloadEnd;
-        const uint32_t poolRow = metadata.poolRow;
-        const uint32_t budget = metadata.budget;
+            auto poolTile = banks[bank].ReinterpretCast<int32_t>();
+            auto scoreTile = banks[bank][tile * 2U];
+            // Only the last causal positions need per-candidate route bounds.
+            const bool clipsRoutes = Mixed && source + length > firstVisible;
+            if (!clipsRoutes && !considerSparse && routeCount > 1U) {
+                asc_vf_call<FusedQuantLiManageUnionVF::MinRankedScores>(
+                    (__ubuf__ uint16_t *)scoreTile.GetPhyAddr(), tile, routeCount, length);
+            }
+            asc_vf_call<FusedQuantLiManageUnionVF::CompactRankedPoolIndices>(
+                (__ubuf__ uint32_t *)indices.GetPhyAddr(), (__ubuf__ uint32_t *)poolTile.GetPhyAddr(),
+                length, budget);
+            const uint32_t occupied = GetSpr<SpecialPurposeReg::AR>() / sizeof(uint32_t);
+            UnionSync<HardEvent::V_S>(HardEvent::V_S);
+            if (occupied != 0U) {
+                auto *indexAddr = (__ubuf__ uint32_t *)indices.GetPhyAddr();
+                auto *poolAddr = (__ubuf__ int32_t *)poolTile.GetPhyAddr();
+                auto *scoreAddr = (__ubuf__ uint16_t *)scoreTile.GetPhyAddr();
+                auto *keyAddr = (__ubuf__ uint16_t *)keys.GetPhyAddr();
+                auto *lowAddr = (__ubuf__ uint16_t *)sourceLow.GetPhyAddr();
+                auto *highAddr = (__ubuf__ uint8_t *)sourceHigh.GetPhyAddr();
+                if (clipsRoutes || (considerSparse && occupied <= length / 4U)) {
+                    asc_vf_call<lim_simt::ScatterRankedVictimTile<true, Shared, Mixed>>(dim3(LIM_SIMT_THREADS),
+                        indexAddr, poolAddr, scoreAddr, keyAddr, lowAddr, highAddr,
+                        source, occupied, RANK_PROTECTED, tile, routeCount, (__gm__ uint32_t *)records,
+                        (__gm__ const uint32_t *)offloadBitmap, kvBlockShift_, firstVisible);
+                } else {
+                    if (considerSparse) {
+                        asc_vf_call<FusedQuantLiManageUnionVF::MinRankedScores>(scoreAddr, tile, routeCount, length);
+                        PipeBarrier<PIPE_V>();
+                    }
+                    asc_vf_call<lim_simt::ScatterRankedVictimTile<false, Shared, Mixed>>(dim3(LIM_SIMT_THREADS),
+                        indexAddr, poolAddr, scoreAddr, keyAddr, lowAddr, highAddr,
+                        source, occupied, RANK_PROTECTED, tile, routeCount, (__gm__ uint32_t *)records,
+                        (__gm__ const uint32_t *)offloadBitmap, kvBlockShift_, firstVisible);
+                }
+                // Retire readers of this bank before the next reuse.
+                UnionSync<HardEvent::V_S>(HardEvent::V_S);
+            }
+            bank ^= 1U;
+        }
 #else
-        const uint32_t offloadStart = offloadStartsGm_.GetValue(batch);
-        const uint32_t offloadEnd = offloadStart + static_cast<uint32_t>(offloadedLensGm_.GetValue(batch));
-        const uint32_t poolRow = static_cast<uint32_t>(
-            reqPoolEntriesGm_.GetValue(batch));
-        const uint32_t budget = ReadBudget(batch, poolRow);
+        (void)count;
+        (void)records;
+        GlobalTensor<uint32_t> bitmap;
+        if constexpr (Mixed) bitmap.SetGlobalBuffer((__gm__ uint32_t *)offloadBitmap);
+        for (uint32_t source = offloadStart; source < offloadEnd; ++source) {
+            const uint32_t slot = static_cast<uint32_t>(cacheSlotsGm_.GetValue(poolBase + source));
+            if (slot >= budget || sourceHigh.GetValue(slot) == RANK_PROTECTED) continue;
+            uint32_t firstRoute = 0U;
+            if constexpr (Mixed) {
+                if (!IsMixedOffloaded(bitmap, source)) continue;
+                if (source >= firstVisible) firstRoute = source - firstVisible + 1U;
+            }
+            uint16_t score = scoreWorkspaceGm_.GetValue(
+                scoreBase + static_cast<uint64_t>(firstRoute) * scoreRowStride_ + source);
+            for (uint32_t route = firstRoute + 1U; route < routeCount; ++route) {
+                const uint16_t next = scoreWorkspaceGm_.GetValue(
+                    scoreBase + static_cast<uint64_t>(route) * scoreRowStride_ + source);
+                if (next < score) score = next;
+            }
+            keys.SetValue(slot, static_cast<uint16_t>(~score));
+            sourceLow.SetValue(slot, static_cast<uint16_t>(source));
+            sourceHigh.SetValue(slot, static_cast<uint8_t>(source >> 16U));
+        }
+        UnionSync<HardEvent::S_V>(HardEvent::S_V);
 #endif
-        uint32_t written = CompactSafeVictims(
-            batch, offloadStart, offloadEnd, poolRow, budget, count, routeCount,
-            queryStart, scanSeed, thresholds,
-            destinations, victimSources);
-        written = AppendExactVictims(
-            batch, offloadStart, offloadEnd, poolRow, budget, written, count,
-            routeCount, queryStart, scanSeed,
-            destinations, victimSources);
-        return written;
     }
 
-    __aicore__ inline uint32_t ApplyCacheUpdates(
-        uint32_t batch, uint32_t count,
-#if LIM_SIMT_REQUEST_META_CACHE
-        const SparseRequestMetadata &metadata,
+    __aicore__ inline void FindRankedCutoff(
+        __ubuf__ uint16_t *keyAddr, LocalTensor<uint32_t> rank, uint32_t width, uint32_t count)
+    {
+        // Wu's ranked policy takes the minimum score across routes and uses
+        // two radix histogram passes. Complement the keys to reuse A5's TopK
+        // histograms. Unused/protected entries rank at zero and are excluded
+        // explicitly at the cutoff, where a real complemented key can be zero.
+        using namespace VllmFastTopkb16gather;
+        auto *histogram = (__ubuf__ uint32_t *)rank.GetPhyAddr();
+        auto *high = histogram + RANK_BINS;
+        auto *low = high + RANK_BINS;
+        auto *cutoff = low + RANK_BINS;
+        PipeBarrier<PIPE_V>();
+        HistogramsHighVFImpl<uint16_t>(histogram, keyAddr, width / RANK_ALIGNMENT, true);
+        PipeBarrier<PIPE_V>();
+        FindHighTargetBinVFImpl(high, cutoff, histogram, width - count + 1U);
+        PipeBarrier<PIPE_V>();
+        HistogramsLowVFImpl<uint16_t>(histogram, keyAddr, high, width / RANK_ALIGNMENT, true);
+        PipeBarrier<PIPE_V>();
+        FindKthVFImpl(cutoff, histogram, high, low);
+        PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void ExcludeZeroRankSentinels(
+        __ubuf__ uint16_t *keyAddr, LocalTensor<uint8_t> sourceHigh,
+        LocalTensor<uint16_t> cutoff, uint32_t width)
+    {
+        if (cutoff.GetValue(0U) == 0U) {
+#if LIM_SIMT_POSTPROCESS
+            asc_vf_call<lim_simt::ExcludeRankedSentinelTies>(
+                dim3(LIM_SIMT_THREADS), keyAddr, (__ubuf__ uint8_t *)sourceHigh.GetPhyAddr(),
+                width, RANK_PROTECTED);
+            UnionSync<HardEvent::V_S>(HardEvent::V_S);
+#else
+            for (uint32_t slot = 0U; slot < width; ++slot) {
+                if (sourceHigh.GetValue(slot) >= RANK_PROTECTED)
+                    pairInputBuf_.Get<uint16_t>().SetValue(slot, 1U);
+            }
+            UnionSync<HardEvent::S_V>(HardEvent::S_V);
 #endif
-        LocalTensor<int32_t> sources,
-        LocalTensor<int32_t> destinations,
+        }
+    }
+
+    __aicore__ inline uint32_t CollectRankedSlots(uint32_t budget, uint32_t count)
+    {
+        auto keys = pairInputBuf_.Get<uint16_t>();
+        auto sourceHigh = rankBuf_.Get<uint8_t>();
+        auto selected = sourceHigh[RANK_SLOTS].ReinterpretCast<uint16_t>();
+        auto rank = sourceHigh[RANK_SLOTS + UNION_CAPACITY * sizeof(uint16_t)].ReinterpretCast<uint32_t>();
+        const uint32_t width = (budget + RANK_ALIGNMENT - 1U) / RANK_ALIGNMENT * RANK_ALIGNMENT;
+        auto *keyAddr = (__ubuf__ uint16_t *)keys.GetPhyAddr();
+        auto *cutoff = (__ubuf__ uint32_t *)rank[3U * RANK_BINS].GetPhyAddr();
+        FindRankedCutoff(keyAddr, rank, width, count);
+        using namespace VllmFastTopkb16gather;
+        FindIdxGTOutputVFImpl((__ubuf__ uint16_t *)selected.GetPhyAddr(), keyAddr, 0U,
+                             cutoff, width / 128U);
+        const uint32_t better = GetSpr<SpecialPurposeReg::AR>() / sizeof(uint16_t);
+        UnionSync<HardEvent::V_S>(HardEvent::V_S);
+        if (better >= count) return 0U;
+
+        uint32_t found = better;
+        ExcludeZeroRankSentinels(keyAddr, sourceHigh, rank[3U * RANK_BINS].ReinterpretCast<uint16_t>(), width);
+        // After scanning, the tail of the key buffer can hold a larger
+        // compacted tie list. The cutoff row remains in histogram scratch.
+        constexpr uint32_t largeTieTile = 8192U;
+        const bool useKeyTail = width <= UNION_CAPACITY * 4U - largeTieTile;
+        const uint32_t tieTile = useKeyTail ? largeTieTile : 1024U;
+        auto ties = useKeyTail ? keys[width] : rank.ReinterpretCast<uint16_t>();
+        for (uint32_t slot = 0U; slot < width && found < count; slot += tieTile) {
+            const uint32_t span = width - slot < tieTile ? width - slot : tieTile;
+            FindIdxEQOutputVFImpl((__ubuf__ uint16_t *)ties.GetPhyAddr(), keyAddr + slot,
+                                 static_cast<uint16_t>(slot), cutoff, span / 128U, true);
+            const uint32_t matches = GetSpr<SpecialPurposeReg::AR>() / sizeof(uint16_t);
+            if (matches == 0U) continue;
+            const uint32_t append = matches < count - found ? matches : count - found;
+#if LIM_SIMT_POSTPROCESS
+            PipeBarrier<PIPE_V>();
+            asc_vf_call<lim_simt::AppendRankedTies>(
+                dim3(LIM_SIMT_THREADS), (__ubuf__ uint16_t *)selected.GetPhyAddr(),
+                (__ubuf__ uint16_t *)ties.GetPhyAddr(), found, append);
+            UnionSync<HardEvent::V_S>(HardEvent::V_S);
+#else
+            UnionSync<HardEvent::V_S>(HardEvent::V_S);
+            for (uint32_t i = 0U; i < append; ++i)
+                selected.SetValue(found + i, ties.GetValue(i));
+            UnionSync<HardEvent::S_V>(HardEvent::S_V);
+#endif
+            found += append;
+        }
+        return found;
+    }
+
+    __aicore__ inline bool CommitNarrowRankedVictims(
+        uint32_t batch, const SparseRequestMetadata &metadata, uint32_t count,
+        LocalTensor<int32_t> sources, LocalTensor<int32_t> destinations,
         LocalTensor<int32_t> victimSources)
     {
+        if (CollectRankedSlots(metadata.budget, count) != count) return false;
 #if LIM_SIMT_REQUEST_META_CACHE
         (void)batch;
-        const uint32_t offloadStart = metadata.offloadStart;
-        const uint32_t offloadEnd = metadata.offloadEnd;
-        const uint32_t poolRow = metadata.poolRow;
-        const uint32_t budget = metadata.budget;
+        const auto &update = metadata;
 #else
-        const uint32_t offloadStart = offloadStartsGm_.GetValue(batch);
-        const uint32_t offloadEnd = offloadStart + static_cast<uint32_t>(offloadedLensGm_.GetValue(batch));
-        const uint32_t poolRow = static_cast<uint32_t>(
-            reqPoolEntriesGm_.GetValue(batch));
-        const uint32_t budget = ReadBudget(batch, poolRow);
+        const uint32_t start = offloadStartsGm_.GetValue(batch);
+        const uint32_t row = static_cast<uint32_t>(reqPoolEntriesGm_.GetValue(batch));
+        const SparseRequestMetadata update{start, start + static_cast<uint32_t>(offloadedLensGm_.GetValue(batch)),
+                                           row, ReadBudget(batch, row)};
 #endif
-        const uint64_t cacheBase =
-            static_cast<uint64_t>(poolRow) * poolStride_;
-        uint32_t updated = 0U;
+        auto sourceLow = pairOutputBuf_.Get<uint16_t>();
+        auto sourceHigh = rankBuf_.Get<uint8_t>();
+        auto selected = sourceHigh[RANK_SLOTS].ReinterpretCast<uint16_t>();
+        const uint64_t poolBase = static_cast<uint64_t>(update.poolRow) * poolStride_;
 #if LIM_SIMT_POSTPROCESS
-        // countBuf_[1] is idle until PublishFinalOutputs rewrites all count
-        // rows. Keep it separate from the live source/destination arrays.
-        LocalTensor<uint32_t> validPrefix = countBuf_.Get<uint32_t>()[1U];
-        validPrefix.SetValue(0U, count);
+        auto valid = countBuf_.Get<uint32_t>()[1U];
+        valid.SetValue(0U, 1U);
         UnionSync<HardEvent::S_V>(HardEvent::S_V);
-        asc_vf_call<lim_simt::ApplyUpdates>(
-            dim3(LIM_SIMT_THREADS),
-            (__gm__ int32_t *)cacheSlotsGm_.GetPhyAddr(), cacheBase,
-            (__ubuf__ int32_t *)sources.GetPhyAddr(),
-            (__ubuf__ int32_t *)destinations.GetPhyAddr(),
-            (__ubuf__ int32_t *)victimSources.GetPhyAddr(),
-            (__ubuf__ uint32_t *)validPrefix.GetPhyAddr(),
-            count, offloadStart, offloadEnd, budget);
+        asc_vf_call<lim_simt::CommitRankedVictims>(dim3(LIM_SIMT_THREADS),
+            (__gm__ int32_t *)cacheSlotsGm_[poolBase].GetPhyAddr(),
+            (__ubuf__ uint16_t *)selected.GetPhyAddr(), (__ubuf__ uint16_t *)sourceLow.GetPhyAddr(),
+            (__ubuf__ uint8_t *)sourceHigh.GetPhyAddr(), (__ubuf__ int32_t *)sources.GetPhyAddr(),
+            (__ubuf__ int32_t *)destinations.GetPhyAddr(), (__ubuf__ int32_t *)victimSources.GetPhyAddr(),
+            (__ubuf__ uint32_t *)valid.GetPhyAddr(), count, update.offloadStart, update.offloadEnd, update.budget);
         UnionSync<HardEvent::V_S>(HardEvent::V_S);
-        updated = validPrefix.GetValue(0U);
+        if (valid.GetValue(0U) == 0U) return false;
 #else
-        for (uint32_t index = 0U; index < count; ++index) {
-            const int32_t source = sources.GetValue(index);
-            const int32_t destination = destinations.GetValue(index);
-            const int32_t victimSource = victimSources.GetValue(index);
-            if (source < 0 || victimSource < 0 || destination < 0 ||
-                static_cast<uint32_t>(source) < offloadStart || static_cast<uint32_t>(source) >= offloadEnd ||
-                static_cast<uint32_t>(victimSource) < offloadStart || static_cast<uint32_t>(victimSource) >= offloadEnd ||
-                static_cast<uint32_t>(destination) >= budget) {
-                break;
-            }
-            cacheSlotsGm_.SetValue(
-                cacheBase + static_cast<uint32_t>(victimSource),
-                lim_pool_contract::INVALID_POOL_SLOT);
-            cacheSlotsGm_.SetValue(
-                cacheBase + static_cast<uint32_t>(source), destination);
-            ++updated;
+        for (uint32_t i = 0U; i < count; ++i) {
+            const uint32_t slot = selected.GetValue(i);
+            if (slot >= update.budget) return false;
+            const uint32_t victim = (static_cast<uint32_t>(sourceHigh.GetValue(slot)) << 16U) |
+                sourceLow.GetValue(slot);
+            const uint32_t source = static_cast<uint32_t>(sources.GetValue(i));
+            if (source < update.offloadStart || source >= update.offloadEnd ||
+                victim < update.offloadStart || victim >= update.offloadEnd ||
+                static_cast<uint32_t>(cacheSlotsGm_.GetValue(poolBase + victim)) != slot)
+                return false;
+            destinations.SetValue(i, static_cast<int32_t>(slot));
+            victimSources.SetValue(i, static_cast<int32_t>(victim));
+        }
+        for (uint32_t i = 0U; i < count; ++i) {
+            cacheSlotsGm_.SetValue(poolBase + static_cast<uint32_t>(victimSources.GetValue(i)),
+                                   lim_pool_contract::INVALID_POOL_SLOT);
+            cacheSlotsGm_.SetValue(poolBase + static_cast<uint32_t>(sources.GetValue(i)),
+                                   destinations.GetValue(i));
         }
 #endif
-        if (updated != 0U) {
-            PipeBarrier<PIPE_ALL>();
-        }
-        return updated;
+        PipeBarrier<PIPE_ALL>();
+        return true;
     }
 
     __aicore__ inline void PrepareTopkMissPrefixes(
@@ -599,9 +635,10 @@ private:
         const uint32_t lengths[UNION_ROUTES],
         uint32_t unionCount, LocalTensor<int32_t> unionSources,
         LocalTensor<int32_t> unionDestinations,
-        LocalTensor<int32_t> allDestinations)
+        LocalTensor<int32_t> allDestinations, bool reuseRankSources = false)
     {
-        LocalTensor<int32_t> routePairs = pairInputBuf_.Get<int32_t>();
+        LocalTensor<int32_t> routePairs = reuseRankSources
+            ? pairOutputBuf_.Get<int32_t>() : pairInputBuf_.Get<int32_t>();
 #if LIM_SIMT_BATCHED_REPAIR
         static_assert(UNION_ROUTES == 4U && UNION_TOPK == lim_simt::REPAIR_TOPK,
             "batched repair must match the fixed route-pair workspace rows");
@@ -897,8 +934,8 @@ private:
         return Deduplicate(merged, total, sources);
     }
 
-    __aicore__ inline void ProcessSparse(
-        uint32_t batch, uint32_t queryStart, uint32_t routeCount)
+    __aicore__ inline bool PrepareNarrowSteady(
+        uint32_t batch, uint32_t queryStart, uint32_t routeCount, RankedSteady &request, bool helper)
     {
         uint32_t offloadEnd = 0U;
         uint32_t finalLen = 0U;
@@ -907,16 +944,10 @@ private:
         const uint32_t offloadStart = offloadStartsGm_.GetValue(batch);
         if (!ValidateSparse(
                 batch, routeCount, offloadStart, offloadEnd, finalLen, poolRow, budget)) {
-            PublishError(batch);
-            return;
+            if (!helper) PublishError(batch);
+            return false;
         }
-#if LIM_SIMT_REQUEST_META_CACHE
-        // Keep the validated bounds and cache metadata in a request-local snapshot.
-        // Keep only a request-local snapshot, never a member / GM / UB cache:
-        // the next request and every graph replay validate fresh metadata.
-        // Steady updates change token columns, not the positive budget word.
-        const SparseRequestMetadata metadata{offloadStart, offloadEnd, finalLen, poolRow, budget};
-#endif
+        request.metadata = {offloadStart, offloadEnd, poolRow, budget};
 
         LocalTensor<int32_t> sources = sourceBuf_.Get<int32_t>();
         LocalTensor<int32_t> countLocal = countBuf_.Get<int32_t>();
@@ -934,82 +965,261 @@ private:
         }
         UnionSync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
 
-        uint32_t lengths[UNION_ROUTES] = {0U, 0U, 0U, 0U};
+        auto &lengths = request.lengths;
         uint32_t total = 0U;
         for (uint32_t route = 0U; route < routeCount; ++route) {
             const int32_t rawLength = countLocal.GetValue(
                 route * fused_quant_li_manage_workspace::ROUTE_COUNT_STRIDE);
             if (rawLength < 0 || rawLength > static_cast<int32_t>(UNION_TOPK)) {
-                PublishError(batch);
-                return;
+                if (!helper) PublishError(batch);
+                return false;
             }
             const uint32_t length = static_cast<uint32_t>(rawLength);
             lengths[route] = length;
             total += length;
         }
         if (total == 0U) {
-            PublishFinalOutputs(
-                batch, queryStart, routeCount, lengths,
-                0U, countLocal, sources, sources, sources);
+            if (!helper) {
+                PublishFinalOutputs(batch, queryStart, routeCount, lengths,
+                                    0U, countLocal, sources, sources, sources);
+            }
+            return false;
+        }
+
+        // Only the owner needs the union; the helper only builds score keys.
+        if (helper) return true;
+        UnionSync<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+        if (routeCount == 1U) {
+            const uint64_t row = static_cast<uint64_t>(queryStart) * UNION_TOPK;
+            DataCopyPad(sources, topkIndexGm_[row],
+                {1U, total * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U},
+                {false, 0U, 0U, 0U});
+            UnionSync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+            request.count = total;
+        } else {
+            request.count = MergeNarrowPairs(batch, queryStart, routeCount, lengths, total);
+        }
+        if (request.count == 0U || request.count > total ||
+            request.count > budget || request.count > outputCapacity_) {
+            PublishError(batch);
+            return false;
+        }
+        return true;
+    }
+
+    __aicore__ inline void FinishNarrowSteady(
+        uint32_t batch, uint32_t queryStart, uint32_t routeCount, const RankedSteady &request)
+    {
+        const auto &metadata = request.metadata;
+        const auto &lengths = request.lengths;
+        const uint32_t count = request.count;
+        auto sources = sourceBuf_.Get<int32_t>();
+        auto countLocal = countBuf_.Get<int32_t>();
+        // Rank keys are dead after selection. Keep the staged updates in
+        // pairInput, disjoint from the by-slot Source IDs in pairOutput.
+        auto destinations = pairInputBuf_.Get<int32_t>();
+        auto victimSources = destinations[UNION_CAPACITY];
+        if (!CommitNarrowRankedVictims(batch, metadata, count, sources, destinations, victimSources)) {
+            PublishError(batch);
+            return;
+        }
+        if (routeCount == 1U) {
+            PublishFinalOutputs(batch, queryStart, routeCount, lengths, count,
+                                countLocal, sources, destinations, destinations);
+            return;
+        }
+        // After commit, pairOutput can hold repair inputs, and the old
+        // victim array can hold the repaired slot prefixes.
+        PrepareTopkMissPrefixes(batch, queryStart, routeCount, lengths, count,
+                                sources, destinations, victimSources, true);
+        PublishFinalOutputs(batch, queryStart, routeCount, lengths, count,
+                            countLocal, sources, destinations, victimSources);
+    }
+
+    __aicore__ inline void ProcessSparse(uint32_t batch, uint32_t queryStart, uint32_t routeCount)
+    {
+        RankedSteady request{};
+        if (!PrepareNarrowSteady(batch, queryStart, routeCount, request, false)) return;
+        const auto &metadata = request.metadata;
+        InitializeRankedSlots(queryStart, routeCount, metadata.budget, true);
+        ScanRankedSlots(batch, queryStart, routeCount, metadata.offloadStart, metadata.offloadEnd,
+                        metadata.poolRow, metadata.budget, request.count);
+        FinishNarrowSteady(batch, queryStart, routeCount, request);
+    }
+
+#if LIM_SIMT_POSTPROCESS
+    __aicore__ inline void ExchangeRankedShard(GM_ADDR scratch, uint32_t budget, bool helper)
+    {
+        GlobalTensor<uint16_t> keysGm;
+        GlobalTensor<uint16_t> lowGm;
+        GlobalTensor<uint8_t> highGm;
+        keysGm.SetGlobalBuffer((__gm__ uint16_t *)scratch);
+        lowGm.SetGlobalBuffer((__gm__ uint16_t *)(scratch + RANK_SHARD_SLOTS * sizeof(uint16_t)));
+        highGm.SetGlobalBuffer((__gm__ uint8_t *)(scratch + RANK_SHARD_SLOTS * 2U * sizeof(uint16_t)));
+        const uint32_t width = (budget + RANK_ALIGNMENT - 1U) / RANK_ALIGNMENT * RANK_ALIGNMENT;
+        auto keys = pairInputBuf_.Get<uint16_t>();
+        auto sourceLow = pairOutputBuf_.Get<uint16_t>();
+        auto sourceHigh = rankBuf_.Get<uint8_t>();
+        if (helper) {
+            UnionSync<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+            DataCopy(keysGm, keys, width);
+            DataCopy(lowGm, sourceLow, width);
+            DataCopy(highGm, sourceHigh, width);
+            UnionSync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
             return;
         }
 
-        UnionSync<HardEvent::S_MTE2>(HardEvent::S_MTE2);
-        const uint32_t count = MergeNarrowPairs(batch, queryStart, routeCount, lengths, total);
-        if (count == 0U || count > total ||
-            count > budget || count > outputCapacity_) {
-            PublishError(batch);
-            return;
+        // Keep the original whole-table import for small budgets. At
+        // larger budgets, use the idle selection/histogram area in chunks.
+        const bool whole = width <= RANK_WHOLE_IMPORT_SLOTS;
+        auto scratchRank = sourceHigh[RANK_SLOTS];
+        auto shardKeys = whole ? keys[width] : scratchRank.ReinterpretCast<uint16_t>();
+        auto shardLow = whole ? sourceLow[width] : shardKeys[RANK_SHARD_IMPORT_TILE];
+        auto shardHigh = whole ? scratchRank : scratchRank[RANK_SHARD_IMPORT_TILE * 2U * sizeof(uint16_t)];
+        const uint32_t tile = whole ? width : RANK_SHARD_IMPORT_TILE;
+        for (uint32_t offset = 0U; offset < width; offset += tile) {
+            const uint32_t count = width - offset < tile ? width - offset : tile;
+            DataCopy(shardKeys, keysGm[offset], count);
+            DataCopy(shardLow, lowGm[offset], count);
+            DataCopy(shardHigh, highGm[offset], count);
+            UnionSync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+            asc_vf_call<lim_simt::MergeRankedShard>(
+                dim3(LIM_SIMT_THREADS), (__ubuf__ uint16_t *)keys[offset].GetPhyAddr(),
+                (__ubuf__ uint16_t *)sourceLow[offset].GetPhyAddr(),
+                (__ubuf__ uint8_t *)sourceHigh[offset].GetPhyAddr(),
+                (__ubuf__ uint16_t *)shardKeys.GetPhyAddr(),
+                (__ubuf__ uint16_t *)shardLow.GetPhyAddr(),
+                (__ubuf__ uint8_t *)shardHigh.GetPhyAddr(), count, RANK_PROTECTED);
+            UnionSync<HardEvent::V_S>(HardEvent::V_S);
         }
-        LocalTensor<int32_t> victimStorage =
-            pairOutputBuf_.Get<int32_t>();
-        LocalTensor<int32_t> destinations = victimStorage;
-        LocalTensor<int32_t> victimSources =
-            victimStorage[UNION_CAPACITY];
-        // Reuse the validated request-local length; both victim passes must
-        // start from the same seed, refreshed on every invocation/replay.
-        const uint32_t scanSeed =
-            fused_quant_li_manage_victim_scan::HashVictimScanSeed(
-                finalLen);
-        const uint32_t found = FindVictims(
-            batch, count, routeCount, queryStart, scanSeed,
-#if LIM_SIMT_REQUEST_META_CACHE
-            metadata,
-#endif
-            destinations, victimSources);
-        if (found != count) {
-            PublishError(batch);
-            return;
-        }
-        const uint32_t updated = ApplyCacheUpdates(
-            batch, count,
-#if LIM_SIMT_REQUEST_META_CACHE
-            metadata,
-#endif
-            sources, destinations, victimSources);
-        if (updated != count) {
-            PublishError(batch);
-            return;
-        }
-#if LIM_SIMT_BATCHED_REPAIR
-        // ApplyCacheUpdates has completed (V_S + PIPE_ALL). Victim sources
-        // are now dead; reuse these 8192 words for four repaired prefixes.
-        // The first half of pairOutput (union destinations) stays read-only
-        // until PublishFinalOutputs finishes MTE3. No extra UB allocation.
-        LocalTensor<int32_t> topkMissDestinations = victimSources;
-#else
-        LocalTensor<int32_t> topkScratch = pairInputBuf_.Get<int32_t>();
-        LocalTensor<int32_t> topkMissDestinations =
-            topkScratch[UNION_PAIR_WORDS];
-#endif
-        PrepareTopkMissPrefixes(
-            batch, queryStart, routeCount, lengths, updated,
-            sources, destinations, topkMissDestinations);
-        PublishFinalOutputs(
-            batch, queryStart, routeCount, lengths, updated,
-            countLocal,
-            sources, destinations, topkMissDestinations);
     }
+
+public:
+#if LIM_SIMT_POSTPROCESS
+    __aicore__ inline void ProcessRankedShared(uint32_t lane, uint32_t lanes, GM_ADDR workspace)
+    {
+        const uint32_t batch = lane % batchSize_;
+        const uint32_t shard = lane / batchSize_;
+        const bool owner = shard == 0U;
+        RankedSteady request{};
+        uint32_t queryStart = 0U, queryEnd = 0U, routes = 0U;
+        const bool valid = QueryRange(batch, queryStart, queryEnd, routes) && metadata_.Valid(batch, queryStart);
+        const bool narrow = routes <= UNION_ROUTES;
+        auto records = workspace + static_cast<uint64_t>(batch) * RANK_SHARED_ROW_BYTES;
+        GlobalTensor<uint32_t> table;
+        table.SetGlobalBuffer((__gm__ uint32_t *)records);
+        const bool hasMiss = valid && (narrow
+            ? PrepareNarrowSteady(batch, queryStart, routes, request, true)
+            : PrepareWideSteady(batch, queryStart, routes, request, true));
+        const auto &metadata = request.metadata;
+        const uint32_t width = (metadata.budget + RANK_ALIGNMENT - 1U) / RANK_ALIGNMENT * RANK_ALIGNMENT;
+        if (owner && hasMiss) {
+            auto zero = pairInputBuf_.Get<uint32_t>();
+            const uint32_t chunk = width < UNION_CAPACITY ? width : UNION_CAPACITY;
+            UnionSync<HardEvent::S_V>(HardEvent::S_V);
+            Duplicate(zero, 0U, chunk * 2U);
+            UnionSync<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+            for (uint32_t slot = 0U; slot < width; slot += UNION_CAPACITY) {
+                const uint32_t count = width - slot < UNION_CAPACITY ? width - slot : UNION_CAPACITY;
+                DataCopy(table[slot * 2U], zero, count * 2U);
+            }
+            UnionSync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+        }
+        AscendC::SyncAll();
+
+        bool ready = false;
+        if (owner && valid) {
+            ready = narrow ? PrepareNarrowSteady(batch, queryStart, routes, request, false)
+                           : PrepareWideSteady(batch, queryStart, routes, request, false);
+        } else if (owner) {
+            PublishError(batch);
+        } else if (hasMiss) {
+            // Reserve one owner for Union and use the remaining AIVs for
+            // disjoint contiguous source ranges. The last range keeps the tail.
+            constexpr uint32_t block = 4096U;
+            const uint32_t shards = (lanes - 1U - batch) / batchSize_;
+            const uint32_t length = metadata.offloadEnd - metadata.offloadStart;
+            const uint32_t blocks = (length + block - 1U) / block;
+            const uint32_t first = (shard - 1U) * blocks / shards * block;
+            const uint32_t last = shard * blocks / shards * block;
+            if (first < length && first < last) {
+                const uint32_t end = last < length ? last : length;
+                UnionSync<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+                ScanRankedSlots<true>(batch, queryStart, routes, metadata.offloadStart + first,
+                    metadata.offloadStart + end, metadata.poolRow, metadata.budget, 0U, records);
+            }
+        }
+        AscendC::SyncAll();
+        if (!ready) return;
+
+        InitializeRankedSlots(queryStart, routes, metadata.budget, true);
+        auto keys = pairInputBuf_.Get<uint16_t>();
+        auto low = pairOutputBuf_.Get<uint16_t>();
+        auto high = rankBuf_.Get<uint8_t>();
+        auto staging = high[RANK_SLOTS].ReinterpretCast<uint32_t>();
+        constexpr uint32_t tile = 2048U;
+        static_assert(tile * 2U * sizeof(uint32_t) <= UNION_CAPACITY * sizeof(uint16_t));
+        for (uint32_t slot = 0U; slot < width; slot += tile) {
+            const uint32_t count = width - slot < tile ? width - slot : tile;
+            DataCopy(staging, table[slot * 2U], count * 2U);
+            UnionSync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+            asc_vf_call<lim_simt::ImportRankedRecords>(dim3(LIM_SIMT_THREADS),
+                (__ubuf__ uint32_t *)staging.GetPhyAddr(), (__ubuf__ uint16_t *)keys[slot].GetPhyAddr(),
+                (__ubuf__ uint16_t *)low[slot].GetPhyAddr(), (__ubuf__ uint8_t *)high[slot].GetPhyAddr(),
+                count, RANK_PROTECTED);
+            UnionSync<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+        }
+        if (narrow) FinishNarrowSteady(batch, queryStart, routes, request);
+        else FinishWideSteady(batch, queryStart, routes, request);
+    }
+#endif
+
+    // Entered by every AIV after QLI completes. There is at most one request
+    // per pair, so the owner can keep its slot table in UB across the barrier.
+    __aicore__ inline void ProcessRankedPair(uint32_t lane, GM_ADDR workspace)
+    {
+        const uint32_t batch = lane / 2U;
+        const bool helper = (lane & 1U) != 0U;
+        RankedSteady request{};
+        uint32_t queryStart = 0U, queryEnd = 0U, routeCount = 0U;
+        bool ready = false;
+        if (batch < batchSize_) {
+            if (QueryRange(batch, queryStart, queryEnd, routeCount) && metadata_.Valid(batch, queryStart)) {
+                ready = routeCount <= UNION_ROUTES
+                    ? PrepareNarrowSteady(batch, queryStart, routeCount, request, helper)
+                    : PrepareWideSteady(batch, queryStart, routeCount, request, helper);
+            } else if (!helper) {
+                PublishError(batch);
+            }
+        }
+        GM_ADDR scratch = workspace;
+        if (ready) {
+            scratch += static_cast<uint64_t>(batch) * RANK_SHARD_ROW_BYTES;
+            const auto &metadata = request.metadata;
+            const uint32_t length = metadata.offloadEnd - metadata.offloadStart;
+            constexpr uint32_t splitAlignment = 2048U;
+            const uint32_t split = metadata.offloadStart +
+                (length / (2U * splitAlignment)) * splitAlignment;
+            InitializeRankedSlots(queryStart, routeCount, metadata.budget, !helper);
+            ScanRankedSlots(batch, queryStart, routeCount, helper ? split : metadata.offloadStart,
+                            helper ? metadata.offloadEnd : split, metadata.poolRow,
+                            metadata.budget, request.count);
+            if (helper) ExchangeRankedShard(scratch, metadata.budget, true);
+        }
+        // Every helper's DMA is complete before owners import the tables.
+        AscendC::SyncAll();
+        if (ready && !helper) {
+            ExchangeRankedShard(scratch, request.metadata.budget, false);
+            if (routeCount <= UNION_ROUTES) {
+                FinishNarrowSteady(batch, queryStart, routeCount, request);
+            } else {
+                FinishWideSteady(batch, queryStart, routeCount, request);
+            }
+        }
+    }
+
+private:
+#endif
 
     // A3 ProcessGeneralizedSteady concatenates misses before SortAll.
     // Encode full source IDs as finite descending keys, retaining the source
@@ -1017,8 +1227,12 @@ private:
     __aicore__ inline bool SortSmallWide(
         uint32_t batch, uint32_t queryStart, uint32_t routeCount,
         const uint32_t lengths[UNION_MAX_ROUTES], uint32_t total,
-        uint32_t offloadStart, uint32_t offloadEnd, uint32_t budget, uint32_t &unionCount)
+        uint32_t offloadStart, uint32_t offloadEnd, uint32_t budget, uint32_t &unionCount,
+        bool publicPrefixes = false)
     {
+#if !LIM_SIMT_POSTPROCESS
+        (void)publicPrefixes;
+#endif
         const uint32_t sortLength =
             fused_quant_li_manage_sort::SortLength(total);
         LocalTensor<float> input = pairInputBuf_.Get<float>();
@@ -1076,7 +1290,36 @@ private:
                          (lengths[route] + 7U) & ~7U);
             }
             PipeBarrier<PIPE_V>();
-        } else {
+        }
+#if LIM_SIMT_POSTPROCESS
+        else if (publicPrefixes) {
+            // The alignment gaps do not fit the bucket. Read each public
+            // row into aligned scratch, then pack exactly its live words.
+            auto row = pairs.ReinterpretCast<uint32_t>();
+            auto valid = countBuf_.Get<uint32_t>();
+            valid.SetValue(0U, 1U);
+            UnionSync<HardEvent::S_V>(HardEvent::S_V);
+            uint32_t packed = 0U;
+            for (uint32_t route = 0U; route < routeCount; ++route) {
+                const uint32_t length = lengths[route];
+                if (length == 0U) continue;
+                DataCopyPad(pairs, topkIndexGm_[static_cast<uint64_t>(queryStart + route) * UNION_TOPK],
+                    {1U, length * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U},
+                    {false, 0U, 0U, 0U});
+                UnionSync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                asc_vf_call<lim_simt::PackWideMissRow>(dim3(LIM_SIMT_THREADS),
+                    (__ubuf__ uint32_t *)row.GetPhyAddr(), (__ubuf__ uint32_t *)words[packed].GetPhyAddr(),
+                    (__ubuf__ uint32_t *)words[sortLength + packed].GetPhyAddr(),
+                    (__ubuf__ uint32_t *)valid.GetPhyAddr(), length, offloadStart, offloadEnd,
+                    0x40000000U + lim_payload_layout::LONG_SOURCE_MASK);
+                UnionSync<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+                packed += length;
+            }
+            UnionSync<HardEvent::V_S>(HardEvent::V_S);
+            if (valid.GetValue(0U) == 0U) return false;
+        }
+#endif
+        else {
             // Exact compaction remains necessary when alignment gaps cross the
             // selected bucket (for example, 4095 occurrences across six routes).
             UnionSync<HardEvent::V_S>(HardEvent::V_S);
@@ -1471,70 +1714,187 @@ private:
 
     // The existing Q1-4 vector union stays unchanged. Wide requests use a
     // fixed-bucket SortAll for small totals and an ordered k-way union otherwise.
-    __aicore__ inline void ProcessSparseWide(
-        uint32_t batch, uint32_t queryStart, uint32_t routeCount)
+    __aicore__ inline void DecodeWideRankedSlots(
+        LocalTensor<uint16_t> selected, LocalTensor<int32_t> slots,
+        LocalTensor<int32_t> victims, uint32_t count)
+    {
+        auto sourceLow = pairOutputBuf_.Get<uint16_t>();
+        auto sourceHigh = rankBuf_.Get<uint8_t>();
+#if LIM_SIMT_POSTPROCESS
+        asc_vf_call<lim_simt::DecodeRankedVictims>(dim3(LIM_SIMT_THREADS),
+            (__ubuf__ uint16_t *)selected.GetPhyAddr(), (__ubuf__ uint16_t *)sourceLow.GetPhyAddr(),
+            (__ubuf__ uint8_t *)sourceHigh.GetPhyAddr(), (__ubuf__ int32_t *)slots.GetPhyAddr(),
+            (__ubuf__ int32_t *)victims.GetPhyAddr(), count);
+        UnionSync<HardEvent::V_S>(HardEvent::V_S);
+#else
+        for (uint32_t i = 0U; i < count; ++i) {
+            const uint32_t slot = selected.GetValue(i);
+            slots.SetValue(i, static_cast<int32_t>(slot));
+            victims.SetValue(i, (static_cast<uint32_t>(sourceHigh.GetValue(slot)) << 16U) |
+                                    sourceLow.GetValue(slot));
+        }
+        UnionSync<HardEvent::S_V>(HardEvent::S_V);
+#endif
+    }
+
+    __aicore__ inline bool ApplyLocalWideRanked(
+        uint64_t missBase, uint64_t cacheBase, uint32_t count, uint32_t offloadStart,
+        uint32_t offloadEnd, uint32_t budget, bool incomingResident)
+    {
+        if (CollectRankedSlots(budget, count) != count) return false;
+        auto selected = rankBuf_.Get<uint8_t>()[RANK_SLOTS].ReinterpretCast<uint16_t>();
+        auto slots = pairInputBuf_.Get<int32_t>();
+        auto victims = slots[UNION_CAPACITY];
+        DecodeWideRankedSlots(selected, slots, victims, count);
+        // Rank keys and the by-slot Source IDs are dead after decoding.
+        auto destinations = pairOutputBuf_.Get<int32_t>();
+        DataCopy(destinations, slots, (count + 7U) / 8U * 8U);
+        auto incoming = sourceBuf_.Get<int32_t>();
+        const uint32_t bytes = count * sizeof(int32_t);
+        if (!incomingResident) {
+            DataCopyPad(incoming, unionSourcesGm_[missBase], {1U, bytes, 0U, 0U, 0U},
+                        {false, 0U, 0U, 0U});
+            UnionSync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        }
+        UnionSync<HardEvent::V_S>(HardEvent::V_S);
+#if LIM_SIMT_POSTPROCESS
+        if (!RunWideCheckedUpdates(cacheBase, count, offloadStart, offloadEnd, budget,
+                                  incoming, victims, destinations, true))
+            return false;
+#else
+        if (!incomingResident) UnionSync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+        if (!ValidateWideUpdateRows(cacheBase, count, offloadStart, offloadEnd, budget,
+                                   incoming, victims, destinations))
+            return false;
+        CommitWideUpdateRows(cacheBase, count, incoming, victims, destinations);
+#endif
+        UnionSync<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+        DataCopyPad(unionDestinationsGm_[missBase], destinations, {1U, bytes, 0U, 0U, 0U});
+        UnionSync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+        return true;
+    }
+
+    __aicore__ inline bool PublishLargeRankedVictims(
+        uint64_t missBase, uint64_t victimScratch, uint32_t budget, uint32_t count)
+    {
+        // Compact the strict winners first, then cutoff ties in slot order.
+        // Each pass streams bounded chunks while both by-slot tables stay live.
+        constexpr uint32_t tile = 1024U;
+        static_assert(tile * (sizeof(uint16_t) + 2U * sizeof(int32_t)) <= UNION_CAPACITY * sizeof(uint16_t));
+        auto sourceHigh = rankBuf_.Get<uint8_t>();
+        auto selected = sourceHigh[RANK_SLOTS].ReinterpretCast<uint16_t>();
+        auto slots = selected[tile].ReinterpretCast<int32_t>();
+        auto victims = slots[tile];
+        auto rank = sourceHigh[RANK_SLOTS + UNION_CAPACITY * sizeof(uint16_t)].ReinterpretCast<uint32_t>();
+        auto cutoff = rank[3U * RANK_BINS];
+        auto *cutoffAddr = (__ubuf__ uint32_t *)cutoff.GetPhyAddr();
+        auto *keys = (__ubuf__ uint16_t *)pairInputBuf_.Get<uint16_t>().GetPhyAddr();
+        auto *indices = (__ubuf__ uint16_t *)selected.GetPhyAddr();
+        const uint32_t width = (budget + RANK_ALIGNMENT - 1U) / RANK_ALIGNMENT * RANK_ALIGNMENT;
+        FindRankedCutoff(keys, rank, width, count);
+        using namespace VllmFastTopkb16gather;
+        uint32_t written = 0U;
+        for (uint32_t pass = 0U; pass < 2U; ++pass) {
+            const bool ties = pass != 0U;
+            if (ties) {
+                UnionSync<HardEvent::V_S>(HardEvent::V_S);
+                ExcludeZeroRankSentinels(keys, sourceHigh, cutoff.ReinterpretCast<uint16_t>(), width);
+            }
+            for (uint32_t slot = 0U; slot < width && written < count; slot += tile) {
+                const uint32_t span = width - slot < tile ? width - slot : tile;
+                if (ties) {
+                    FindIdxEQOutputVFImpl(indices, keys + slot, static_cast<uint16_t>(slot),
+                                         cutoffAddr, span / 128U, true);
+                } else {
+                    FindIdxGTOutputVFImpl(indices, keys + slot, static_cast<uint16_t>(slot),
+                                         cutoffAddr, span / 128U);
+                }
+                const uint32_t matches = GetSpr<SpecialPurposeReg::AR>() / sizeof(uint16_t);
+                if (matches == 0U) continue;
+                if (!ties && matches >= count - written) return false;
+                const uint32_t length = matches < count - written ? matches : count - written;
+                UnionSync<HardEvent::V_S>(HardEvent::V_S);
+                DecodeWideRankedSlots(selected, slots, victims, length);
+                UnionSync<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                const uint32_t bytes = length * sizeof(int32_t);
+                DataCopyPad(routePairsGm_[victimScratch + written], victims, {1U, bytes, 0U, 0U, 0U});
+                DataCopyPad(unionDestinationsGm_[missBase + written], slots, {1U, bytes, 0U, 0U, 0U});
+                UnionSync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+                written += length;
+            }
+        }
+        return written == count;
+    }
+
+    __aicore__ inline bool PrepareWideSteady(uint32_t batch, uint32_t queryStart, uint32_t routeCount,
+                                            RankedSteady &request, bool helper)
     {
         uint32_t offloadEnd = 0U, finalLen = 0U, poolRow = 0U, budget = 0U;
         const uint32_t offloadStart = offloadStartsGm_.GetValue(batch);
         if (!ValidateSparse(batch, routeCount, offloadStart, offloadEnd, finalLen,
                             poolRow, budget)) {
-            PublishError(batch);
-            return;
+            if (!helper) PublishError(batch);
+            return false;
         }
-        uint32_t lengths[UNION_MAX_ROUTES] = {0U};
+        request.metadata = {offloadStart, offloadEnd, poolRow, budget};
+        auto &lengths = request.lengths;
         uint32_t total = 0U;
+        constexpr uint32_t stride = fused_quant_li_manage_workspace::ROUTE_COUNT_STRIDE;
+        auto rawCounts = pairInputBuf_.Get<int32_t>();
+        DataCopy(rawCounts, routeCountsGm_[WorkspaceRouteRow(batch, queryStart, 0U) * stride],
+                 routeCount * stride);
+        UnionSync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
         for (uint32_t route = 0U; route < routeCount; ++route) {
-            const int32_t raw = routeCountsGm_.GetValue(
-                WorkspaceRouteRow(batch, queryStart, route) *
-                fused_quant_li_manage_workspace::ROUTE_COUNT_STRIDE);
+            const int32_t raw = rawCounts.GetValue(route * stride);
             if (raw < 0 || raw > static_cast<int32_t>(UNION_TOPK)) {
-                PublishError(batch);
-                return;
+                if (!helper) PublishError(batch);
+                return false;
             }
             lengths[route] = static_cast<uint32_t>(raw);
             total += lengths[route];
         }
         if (total == 0U) {
-            PublishWideCounts(batch, queryStart, routeCount, lengths, 0U);
-            return;
+            if (!helper) PublishWideCounts(batch, queryStart, routeCount, lengths, 0U);
+            return false;
         }
-        uint32_t unionCount = 0U;
+        if (helper) return true;
+        auto &unionCount = request.count;
         const uint64_t missBase = static_cast<uint64_t>(batch) * outputCapacity_;
         const bool unionReady = total <= UNION_SMALL_MISS_OCCURRENCES
             ? SortSmallWide(batch, queryStart, routeCount, lengths, total,
-                            offloadStart, offloadEnd, budget, unionCount)
+                            offloadStart, offloadEnd, budget, unionCount, true)
             : MergeWideSources(batch, queryStart, routeCount, lengths,
-                               offloadStart, offloadEnd, budget, unionCount);
+                               offloadStart, offloadEnd, budget, unionCount, true);
         if (!unionReady) {
             PublishError(batch);
-            return;
+            return false;
         }
 
-        // Q>4 uses the same strict score-threshold prefilter as Q1-4, in
-        // 512-source chunks. Exact TopK-slot protection runs only if needed.
-        const uint32_t scanSeed =
-            fused_quant_li_manage_victim_scan::HashVictimScanSeed(finalLen);
-        const uint32_t victimCount =
-            fused_quant_li_manage_wide_victim::FindVictims(
-                cacheSlotsGm_, scoreWorkspaceGm_, routeThresholdsGm_,
-                topkSlotsGm_, routePairsGm_, unionDestinationsGm_,
-                queryStart, routeCount,
-                WorkspaceRouteRow(batch, queryStart, 0U), scoreRowStride_,
-                offloadStart, offloadEnd, poolRow, poolStride_, budget, unionCount,
-                scanSeed, missBase,
-                pairInputBuf_.Get<uint16_t>(), pairOutputBuf_.Get<uint8_t>());
+        request.incomingResident = total <= UNION_SMALL_MISS_OCCURRENCES || unionCount <= UNION_TOPK;
+        return true;
+    }
+
+    __aicore__ inline void FinishWideSteady(uint32_t batch, uint32_t queryStart, uint32_t routeCount,
+                                            const RankedSteady &request)
+    {
+        const auto &metadata = request.metadata;
+        const auto &lengths = request.lengths;
+        const uint32_t offloadStart = metadata.offloadStart;
+        const uint32_t offloadEnd = metadata.offloadEnd;
+        const uint32_t poolRow = metadata.poolRow;
+        const uint32_t budget = metadata.budget;
+        const uint32_t unionCount = request.count;
+        const uint64_t missBase = static_cast<uint64_t>(batch) * outputCapacity_;
         const uint64_t cacheBase = static_cast<uint64_t>(poolRow) * poolStride_;
         const uint64_t victimScratch =
             static_cast<uint64_t>(queryStart) * UNION_PAIR_WORDS;
-        if (victimCount != unionCount) {
-            PublishError(batch);
-            return;
-        }
-        PipeBarrier<PIPE_ALL>();
-        const bool incomingResident = total <= UNION_SMALL_MISS_OCCURRENCES ||
-                                      unionCount <= UNION_TOPK;
-        if (!ApplyWideUpdates(missBase, victimScratch, cacheBase,
-                              unionCount, offloadStart, offloadEnd, budget, incomingResident)) {
+        const bool updated = unionCount <= UNION_CAPACITY
+            ? ApplyLocalWideRanked(missBase, cacheBase, unionCount, offloadStart,
+                                   offloadEnd, budget, request.incomingResident)
+            : PublishLargeRankedVictims(missBase, victimScratch, budget, unionCount) &&
+                  ApplyWideUpdates(missBase, victimScratch, cacheBase, unionCount,
+                                   offloadStart, offloadEnd, budget, false);
+        if (!updated) {
             PublishError(batch);
             return;
         }
@@ -1558,6 +1918,17 @@ private:
         PublishWideCounts(batch, queryStart, routeCount, lengths, unionCount);
     }
 
+
+    __aicore__ inline void ProcessSparseWide(uint32_t batch, uint32_t queryStart, uint32_t routeCount)
+    {
+        RankedSteady request{};
+        if (!PrepareWideSteady(batch, queryStart, routeCount, request, false)) return;
+        const auto &metadata = request.metadata;
+        InitializeRankedSlots(queryStart, routeCount, metadata.budget, true);
+        ScanRankedSlots(batch, queryStart, routeCount, metadata.offloadStart, metadata.offloadEnd,
+                        metadata.poolRow, metadata.budget, request.count);
+        FinishWideSteady(batch, queryStart, routeCount, request);
+    }
 
     __aicore__ inline void RepairMissRows(
         uint32_t queryStart, uint32_t routes, const uint32_t lengths[UNION_MAX_ROUTES],
@@ -1674,34 +2045,29 @@ private:
         return true;
     }
 
-    __aicore__ inline uint32_t FindMixedVictims(
+    __aicore__ inline bool FindMixedRankedVictims(
         const MixedRequest &req, uint32_t count, bool keepLocal)
     {
-        // Score and exact-scan tile scratch use the first half. The reserved
-        // hot-slot bitmap and block bitmap window survive across scan passes.
-        auto scratch = pairInputBuf_.Get<uint8_t>();
-        auto reserved = scratch[32U * 1024U].ReinterpretCast<uint32_t>();
-        auto bitmapLocal = scratch[36U * 1024U].ReinterpretCast<uint32_t>();
-        auto outputs = pairOutputBuf_.Get<int32_t>();
-        fused_quant_li_manage_wide_victim::MixedScan scan{req.bitmap, bitmapLocal, reserved,
-                       outputs[UNION_CAPACITY], outputs, kvBlockShift_, keepLocal};
-        Duplicate(reserved, 0U, (req.budget + 31U) / 32U);
-        UnionSync<HardEvent::V_S>(HardEvent::V_S);
-        const uint32_t seed = fused_quant_li_manage_victim_scan::HashVictimScanSeed(req.finalLen);
-        uint32_t written = 0U;
-        if (req.finalLen - (req.routes - 1U) >= UNION_TOPK) {
-            written = fused_quant_li_manage_wide_victim::CompactSafeVictims<true>(
-                cacheSlotsGm_, scoreWorkspaceGm_, routeThresholdsGm_, routePairsGm_, unionDestinationsGm_,
-                req.queryStart, req.routes, WorkspaceRouteRow(req.batch, req.queryStart, 0U),
-                scoreRowStride_, 0U, req.offloadEnd, req.poolRow, poolStride_, req.budget, count,
-                seed, req.missBase, thresholdBuf_.Get<uint16_t>(), scratch, &scan);
+        InitializeRankedSlots(req.queryStart, req.routes, req.budget, true);
+        const uint32_t firstVisible = req.finalLen - (req.routes - 1U);
+        ScanRankedSlots<false, true>(req.batch, req.queryStart, req.routes, 0U, req.offloadEnd,
+            req.poolRow, req.budget, count, nullptr, (GM_ADDR)req.bitmap.GetPhyAddr(), firstVisible);
+        if (!keepLocal) {
+            const uint64_t victimScratch = static_cast<uint64_t>(req.queryStart) * UNION_PAIR_WORDS;
+            return PublishLargeRankedVictims(req.missBase, victimScratch, req.budget, count);
         }
-        if (written < count) {
-            written = fused_quant_li_manage_wide_victim::AppendExactMixedVictims(scan, cacheSlotsGm_, topkSlotsGm_, routePairsGm_,
-                unionDestinationsGm_, req.queryStart, req.routes, req.cacheBase, req.offloadEnd,
-                req.budget, count, written, seed, req.missBase, scratch.ReinterpretCast<int32_t>());
-        }
-        return written;
+        if (CollectRankedSlots(req.budget, count) != count) return false;
+        auto selected = rankBuf_.Get<uint8_t>()[RANK_SLOTS].ReinterpretCast<uint16_t>();
+        auto slots = pairInputBuf_.Get<int32_t>();
+        auto victims = slots[UNION_CAPACITY];
+        DecodeWideRankedSlots(selected, slots, victims, count);
+        // The rank decoder still reads by-slot Source IDs from pairOutput.
+        // After decoding, put the lists where mixed commit and repair expect them.
+        auto output = pairOutputBuf_.Get<int32_t>();
+        const uint32_t aligned = (count + 7U) / 8U * 8U;
+        DataCopy(output, slots, aligned);
+        DataCopy(output[UNION_CAPACITY], victims, aligned);
+        return true;
     }
 
     __aicore__ inline void StoreMixedSources(
@@ -1909,7 +2275,7 @@ private:
             if (!CompleteMixedFirstFill(req, count, keepLocal, continuousFirstFill)) return false;
             CommitMixedFirstFill(req, count, keepLocal, continuousFirstFill);
         } else {
-            if (FindMixedVictims(req, count, keepLocal) != count) return false;
+            if (!FindMixedRankedVictims(req, count, keepLocal)) return false;
             PipeBarrier<PIPE_ALL>();
             if (keepLocal) {
                 auto sources = sourceBuf_.Get<int32_t>();
@@ -1992,7 +2358,6 @@ private:
     }
 
     GlobalTensor<int32_t> routePairsGm_;
-    GlobalTensor<uint16_t> routeThresholdsGm_;
     GlobalTensor<int32_t> mixedModesGm_;
     GlobalTensor<uint32_t> offloadBitmapGm_;
     uint32_t kvBlockShift_ = 0U;
@@ -2020,7 +2385,7 @@ private:
     TBuf<TPosition::VECCALC> pairOutputBuf_;
     TBuf<TPosition::VECCALC> sourceBuf_;
     TBuf<TPosition::VECCALC> countBuf_;
-    TBuf<TPosition::VECCALC> thresholdBuf_;
+    TBuf<TPosition::VECCALC> rankBuf_;
     uint32_t sourceCapacity_ = 0U;
     uint32_t poolStride_ = 0U;
     uint32_t outputCapacity_ = 0U;

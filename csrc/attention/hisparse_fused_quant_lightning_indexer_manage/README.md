@@ -88,6 +88,7 @@ A2/A3 使用 arch22 实现，Query 和 Key 采用 INT8，反量化系数采用 F
 
 Resident 映射优先于 Hot 映射。池按完整源 Token ID 索引，池中无效位置使用 `INT32_MIN`。合法稳态中，恰好 `C` 个已缓存的卸载 Token 与 `[0, C)` 的 Hot Slot 一一对应。
 
+- A5 的连续卸载和 Resident/Offloaded 混排在稳态下采用低分优先的淘汰策略。对本轮所有 Query 均未选中的 Hot Token，以各路 Query 得分的最小值作为淘汰分数。在淘汰分数相同且候选超过剩余回收名额时，优先回收编号较小的 Hot Slot。
 - 全 Resident 时，A2/A3 的有效 TopK 按分数降序，同分项的次序未约定。A5 沿用 histogram TopK 的收集顺序，可见长度不足 2048 时按源 ID 递增输出全部可见 Token。全 Resident 请求的目的 Slot 均为 `-1`。
 - 有卸载块时，每路 TopK 依次为 Miss、Hit 和填充。Miss 段和 Hit 段各自按源 ID 递增，Resident Hit 的目的 Slot 为 `-1`，填充位置的源 ID 和目的 Slot 均为 `-1`。
 - 首填中，逐路 Miss 计数等于该路 TopK 的卸载 Token 数；即使所有路的 TopK 都命中 Resident，该请求仍需补齐到 `C` 项。每条请求级搬运计划只使用前 `miss_counts[b]` 项。首填的去重段和补齐段分别有序，稳态的整个有效前缀有序。
@@ -125,5 +126,3 @@ torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_manage(
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_hisparse_fused_quant_lightning_indexer_manage.py
 ```
-
-上述测试面向迁入 VA 后的算子。原 LIM 仓明确给出了 910B、910_93 和 Ascend 950 的构建方式。本次 VA 移植的实机结果仍待验证。实现与测试场景源自独立仓 `nanovllm-DSA-offload-a3a5` 的提交 `c977433`。

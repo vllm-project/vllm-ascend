@@ -9,6 +9,7 @@
 #include "hisparse_fused_quant_lightning_indexer_manage_workspace.h"
 #include "lim_cache_budget.h"
 #include "lim_request_contract.h"
+#include "lim_simt_config.h"
 
 // The payload implementation keeps its private namespaces and include guards.
 using VllmFastLIC8TilingData = HisparseFusedQuantLightningIndexerManageTilingData;

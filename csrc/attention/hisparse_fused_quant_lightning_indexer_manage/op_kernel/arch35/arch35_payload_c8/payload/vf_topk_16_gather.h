@@ -284,12 +284,16 @@ __simd_vf__ void FindIdxGTOutputVFImpl(__ubuf__ uint16_t* outputIdxBuf,
  */
 __simd_vf__ void FindIdxEQOutputVFImpl(__ubuf__ uint16_t* outputIdxBuf,
                                          __ubuf__ uint16_t* inputValueBuf, uint16_t beginIdx,
-                                         __ubuf__ uint32_t* kValue, uint16_t vfLoop)
+                                         __ubuf__ uint32_t* kValue, uint16_t vfLoop,
+                                         bool resetCount = false)
 {
     MicroAPI::MaskReg pregB16 = MicroAPI::CreateMask<uint16_t, MicroAPI::MaskPattern::ALL>();
 
     MicroAPI::MaskReg poutEQ;
 
+    if (resetCount) {
+        MicroAPI::ClearSpr<AscendC::SpecialPurposeReg::AR>();
+    }
     MicroAPI::UnalignRegForStore alignIdx;
 
     MicroAPI::RegTensor<uint32_t> kthValue;
