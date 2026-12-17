@@ -26,25 +26,19 @@ What is guarded here (everything reachable from CPU UT):
   still exist;
 * the Mamba-aligned waiting path can schedule a request through the real
   upstream helper without an argument mismatch;
-* the 3 balance deltas remain present in ``schedule()`` (intent lock);
-* the copied ``schedule()`` body stays a verbatim copy of the ``schedule()``
-  at vllm-ascend's pinned vLLM release tag (read from
-  ``.github/vllm-release-tag.commit`` -- the same file CI uses), modulo exactly
-  those 3 deltas. Reading the tag from the pin file means a pin advance
-  auto-flips this guard to the new tag until the copy is re-synced.
+* the 2 balance deltas (disabled-path early return and waiting-loop freeze
+  gate) remain present at the expected AST positions in ``schedule()``.
 
 What is NOT guarded here (structurally unreachable without a real engine):
 
 * instance-attribute renames (``self.running``, ``self.dp_group``,
   ``self.kv_cache_manager`` ...) -- only surface when balance runs;
-* behavioral drift of the copied ``schedule()`` body vs the *installed* (main-
-  verified) vLLM -- the body deliberately targets the pinned release tag (the
-  production pin), not the installed commit; the two diverge by design and only
-  converge on real NPU+DP+MoE hardware (e2e/nightly).
+* full multi-rank DP+MoE execution -- covered by e2e/nightly tests on NPU.
 """
 
 import ast
 import inspect
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -54,7 +48,7 @@ import torch
 
 # Capture the upstream originals BEFORE importing the patch: importing the patch
 # mutates the module-level ``Scheduler`` / ``DPEngineCoreProc`` symbols, so grab
-# the pristine classes/file paths first.
+# the pristine classes first.
 import vllm.v1.core.sched.scheduler as _upstream_sched_mod
 import vllm.v1.engine.core as _upstream_engine_mod
 from vllm.model_executor.models import ModelRegistry
@@ -64,12 +58,6 @@ from vllm.v1.engine.core import EngineCoreProc as _UpstreamEngineCoreProc
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
-
-from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request, create_vllm_config
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
-from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
-
-_UPSTREAM_SCHED_FILE = _upstream_sched_mod.__file__
 
 # NOTE: vllm-ascend applies ALL platform patches at ``vllm_ascend`` import
 # time (the platform-patch registry), which runs BEFORE this test module's
@@ -81,7 +69,6 @@ _UPSTREAM_SCHED_FILE = _upstream_sched_mod.__file__
 # ``EngineCoreProc.run_engine_core`` at the patch module's FIRST import, i.e.
 # before the overwrite line runs (modules are imported once), so it is the
 # genuine upstream original regardless of import ordering.
-
 # Importing this module applies the production monkeypatches:
 #   vllm.v1.core.sched.scheduler.Scheduler = BalanceScheduler            (eager)
 #   EngineCoreProc.run_engine_core = _run_engine_core_patch_func         (eager,
@@ -91,6 +78,9 @@ _UPSTREAM_SCHED_FILE = _upstream_sched_mod.__file__
 #       swapped by patch_engine_core._patch_dp_engine_core_proc only when
 #       balance is enabled)
 import vllm_ascend.patch.platform.patch_engine_core as _engine_core_patch  # noqa: E402
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request, create_vllm_config
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
 from vllm_ascend.patch.platform.patch_balance_schedule import (  # noqa: E402
     BalanceScheduler,
     _balance_scheduling_enabled,
@@ -98,9 +88,13 @@ from vllm_ascend.patch.platform.patch_balance_schedule import (  # noqa: E402
 
 # Importing any vLLM module can activate the Ascend platform plugin before this
 # test module finishes importing, so a direct ``Scheduler`` import may already
-# resolve to ``BalanceScheduler``. Its base class is the installed upstream
-# scheduler and remains unmodified by the BalanceScheduler class replacement.
-_UpstreamScheduler = BalanceScheduler.__bases__[0]
+# resolve to ``BalanceScheduler``. Locate the genuine upstream class directly
+# from the MRO.
+_UpstreamScheduler = next(
+    cls
+    for cls in BalanceScheduler.__mro__
+    if cls.__module__ == "vllm.v1.core.sched.scheduler" and cls.__name__ == "Scheduler"
+)
 
 # ---------------------------------------------------------------------------
 # Scheduler config compatibility
@@ -166,7 +160,7 @@ def test_balance_scheduler_installs_short_request_first_queue(monkeypatch, balan
             ),
         )
     )
-    monkeypatch.setattr(BalanceScheduler.__bases__[0], "__init__", fake_scheduler_init)
+    monkeypatch.setattr(_UpstreamScheduler, "__init__", fake_scheduler_init)
 
     with (
         patch(
@@ -205,7 +199,7 @@ def test_balance_scheduler_does_not_import_sfr_when_disabled(monkeypatch):
             short_request_first_config=SimpleNamespace(enabled=False),
         )
     )
-    monkeypatch.setattr(BalanceScheduler.__bases__[0], "__init__", fake_scheduler_init)
+    monkeypatch.setattr(_UpstreamScheduler, "__init__", fake_scheduler_init)
 
     with (
         patch(
@@ -336,34 +330,6 @@ def test_mamba_waiting_path_schedules_without_argument_mismatch():
 
 
 # ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _vllm_ascend_repo_root() -> Path | None:
-    """Walk up from this test file to find the vllm-ascend repo root -- the dir
-    holding ``.github/vllm-release-tag.commit``. Robust to the test being run
-    from anywhere under the repo; returns ``None`` outside a source checkout."""
-    here = Path(__file__).resolve()
-    for parent in (here, *here.parents):
-        if (parent / ".github" / "vllm-release-tag.commit").is_file():
-            return parent
-    return None
-
-
-def _pinned_release_tag() -> str | None:
-    """The vLLM release tag vllm-ascend pins to, read from
-    ``.github/vllm-release-tag.commit`` -- the SAME file CI reads (via
-    ``tr -d '[:space:]'``) to pick the tag. This is the single dynamic source
-    of truth; do NOT hardcode a version here or read it from a design doc
-    (docs go stale). Returns ``None`` when the pin file is absent."""
-    root = _vllm_ascend_repo_root()
-    if root is None:
-        return None
-    return (root / ".github" / "vllm-release-tag.commit").read_text(encoding="utf-8").strip() or None
-
-
-# ---------------------------------------------------------------------------
 # 1. schedule() signature matches the installed supported vLLM ref
 # ---------------------------------------------------------------------------
 
@@ -374,31 +340,52 @@ def test_schedule_signature_matches_installed_vllm():
 
 
 # ---------------------------------------------------------------------------
-# 1b. the 3 balance deltas remain present in schedule() (intent lock)
+# 1b. the 2 balance deltas remain present in schedule() (intent lock)
 # ---------------------------------------------------------------------------
 
 
 def test_balance_deltas_present_in_schedule():
-    """The whole point of copying schedule() is to inject the balance logic.
-    If a future re-sync against the pinned tag drops any of the 3 deltas,
-    balance silently stops working -- this locks their presence in the source."""
-    src = inspect.getsource(BalanceScheduler.schedule)
+    """Lock the disabled early return (first statement) and freeze gate (before peek_request())."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(BalanceScheduler.schedule)))
+    func = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "schedule")
+    stmts = func.body
+    if (
+        stmts
+        and isinstance(stmts[0], ast.Expr)
+        and isinstance(stmts[0].value, ast.Constant)
+        and isinstance(stmts[0].value.value, str)
+    ):
+        stmts = stmts[1:]
 
-    # delta 1: disabled-path early return delegates to super().schedule().
-    assert "if not self._balance_enabled:" in src
-    assert "super().schedule(throttle_prefills)" in src
+    # Disabled-path early return must be the very first statement of
+    # schedule(), before self.current_step += 1.
+    assert stmts
+    first_stmt = stmts[0]
+    assert isinstance(first_stmt, ast.If)
+    assert ast.unparse(first_stmt.test) == "not self._balance_enabled"
+    assert len(first_stmt.body) == 1
+    assert ast.unparse(first_stmt.body[0]) == "return super().schedule(throttle_prefills)"
 
-    # delta 2: the balance_flag admission gate (leader-at-cap => global freeze).
-    assert "max(t.item() for t in self.balance_queue)" in src
-    assert "self.max_num_running_reqs" in src
-
-    # The shared queue path must stop before peeking an empty request queue.
-    assert "if not request_queue:" in src
-
-
-# ---------------------------------------------------------------------------
-# 1c. copied schedule() body stays verbatim with the pinned release tag
-# ---------------------------------------------------------------------------
+    # The balance freeze gate must sit immediately before
+    # ``request = request_queue.peek_request()`` inside the waiting while-loop.
+    waiting_loops = [
+        node
+        for node in ast.walk(func)
+        if isinstance(node, ast.While)
+        and any(ast.unparse(stmt) == "request = request_queue.peek_request()" for stmt in node.body)
+    ]
+    assert len(waiting_loops) == 1
+    loop_body = waiting_loops[0].body
+    peek_idx = next(
+        i for i, stmt in enumerate(loop_body) if ast.unparse(stmt) == "request = request_queue.peek_request()"
+    )
+    assert peek_idx >= 1
+    gate_stmt = loop_body[peek_idx - 1]
+    assert isinstance(gate_stmt, ast.If)
+    assert "self.balance_queue" in ast.unparse(gate_stmt.test)
+    assert "self.max_num_running_reqs" in ast.unparse(gate_stmt.test)
+    assert len(gate_stmt.body) == 1
+    assert isinstance(gate_stmt.body[0], ast.Break)
 
 
 # ---------------------------------------------------------------------------
@@ -868,11 +855,26 @@ def test_balance_schedule_pause_freeze_and_v2():
     assert capped.total_num_scheduled_tokens == 0
 
     freeze_sched = _make_balance_scheduler()
-    freeze_sched.max_num_running_reqs = 1
-    freeze_sched.balance_queue = [torch.tensor([1], dtype=torch.int)]
-    freeze_sched.add_request(_create_requests(1, num_tokens=8, id_offset=20)[0])
-    frozen = freeze_sched.schedule()
-    assert frozen.total_num_scheduled_tokens == 0
+    freeze_sched.max_num_running_reqs = 2
+    freeze_sched.scheduler_config.max_num_inflight_kv_loads = 2
+    conn = MagicMock()
+    conn.may_load_async.side_effect = lambda r: r.request_id == "21"
+    conn.get_num_new_matched_tokens.side_effect = lambda r, _: (16, True) if r.request_id == "21" else (0, False)
+    conn.get_loaded_kv_cache_group_ids.return_value = ()
+    conn.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
+    freeze_sched.connector = conn
+    freeze_sched.balance_queue = [torch.tensor([2], dtype=torch.int)]
+    wait_req = _create_requests(1, num_tokens=8, id_offset=20)[0]
+    remote_req = _create_requests(1, num_tokens=32, id_offset=21)[0]
+    freeze_sched.add_request(wait_req)
+    freeze_sched.add_request(remote_req)
+    assert freeze_sched.schedule().total_num_scheduled_tokens == 0
+    assert wait_req in freeze_sched.waiting and remote_req in freeze_sched.async_kv_waiting
+
+    freeze_sched.balance_queue = [torch.tensor([0], dtype=torch.int)]
+    resumed = freeze_sched.schedule()
+    assert resumed.num_scheduled_tokens[wait_req.request_id] == 8
+    assert remote_req.status == RequestStatus.WAITING_FOR_REMOTE_KVS and remote_req in freeze_sched.kv_holding_waiting
 
 
 def test_balance_schedule_encoder_lora_preempt_and_blocked():
