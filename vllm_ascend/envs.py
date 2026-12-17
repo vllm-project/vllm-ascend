@@ -89,6 +89,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_VERSION": lambda: os.getenv("VLLM_VERSION", None),
     # Opt in to keeping multi-request local GDN prefills inside the captured graph.
     # Leave off for workloads where graph replay costs more than eager execution.
+    "VLLM_ASCEND_GDN_PREFILL_REUSE": lambda: os.getenv("VLLM_ASCEND_GDN_PREFILL_REUSE", "0") == "1",
     "VLLM_ASCEND_GDN_BATCH_GRAPH": lambda: os.getenv("VLLM_ASCEND_GDN_BATCH_GRAPH", "0") == "1",
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.

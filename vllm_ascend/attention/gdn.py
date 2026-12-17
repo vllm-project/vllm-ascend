@@ -762,6 +762,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 False,
             )
 
+            # Keep normalization in the captured projection segment. Packed
+            # operators own their gate and retain the original contract.
+            if getattr(self, "_reuse_gdn_prefill", False):
+                core_attn_out = self.norm(
+                    core_attn_out.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim)
+                ).reshape(z.shape)
+
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
@@ -857,6 +864,26 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and recurrent_dt_bias.dtype == torch.float32
             and _supports_fused_recurrent_gdn()
         )
+
+        if (
+            getattr(self, "_reuse_gdn_prefill", False)
+            and z is None
+            and not has_spec_decode
+            and attn_metadata.num_prefills
+            and attn_metadata.num_decodes == attn_metadata.num_decode_tokens
+            and fuse_recurrent
+            and self._exports_checkpoints
+            and ssm_state.dtype == torch.bfloat16
+            and a.dtype == b.dtype == torch.bfloat16
+            and get_pcp_group().world_size == 1
+            and attn_metadata.prefill_state_indices is not None
+            and attn_metadata.prefill_state_indices.numel() > 0
+            and attn_metadata.prefill_has_initial_state is not None
+        ):
+            from vllm_ascend.attention.gdn_prefill import run_prefill
+
+            run_prefill(self, attn_metadata, mixed_qkv, b, a, core_attn_out)
+            return
 
         # Mixed prefill/decode layers share one partition of the token rows.
         token_order = getattr(attn_metadata, "gdn_token_order", 0)
@@ -1521,7 +1548,10 @@ def qwen_gdn_attention_core_norm_with_output(
     is_prefill: bool,
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
-    layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
+    if getattr(layer, "_reuse_gdn_prefill", False):
+        layer._forward_core(mixed_qkv, b, a, core_attn_out)
+    else:
+        layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
 
 
 def qwen_gdn_attention_core_norm_with_output_fake(

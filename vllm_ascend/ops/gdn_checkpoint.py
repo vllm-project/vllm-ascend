@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 from vllm.logger import logger
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule_checkpoint
@@ -62,6 +63,20 @@ def initialize_gdn_checkpoints(layer) -> None:
     layer._ascend_internal_checkpoint_enabled = True
     layer.register_buffer("_ascend_checkpoint_workspace", None, persistent=False)
     layer._checkpoint_alignment = _checkpoint_alignment(layer)
+
+    if (
+        envs.VLLM_ASCEND_GDN_PREFILL_REUSE
+        and layer._checkpoint_alignment == 32
+        and config.speculative_config is None
+        and config.parallel_config.tensor_parallel_size == 1
+        and config.parallel_config.prefill_context_parallel_size == 1
+        and layer.get_state_dtype()[1] == torch.bfloat16
+        and layer.head_k_dim == layer.head_v_dim == 128
+        and layer.num_v_heads == 32
+        and layer.num_k_heads == 16
+    ):
+        layer._reuse_gdn_prefill = True
+        logger.info_once("Enabled A5 GDN prefill workspace reuse for BF16 checkpoint layers")
     layer._max_num_batched_tokens = config.scheduler_config.max_num_batched_tokens
     layer._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=layer.conv_kernel_size - 1)
 
