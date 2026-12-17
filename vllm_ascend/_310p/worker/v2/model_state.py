@@ -70,21 +70,16 @@ class _Ascend310PModelStateMixin:
     def _record_capture_seq_lens(self, seq_lens: torch.Tensor) -> None:
         """Record the largest captured view for each physical buffer."""
         data_ptr = seq_lens.data_ptr()
-        if getattr(self, "uses_sparse_qsa_graph", False):
-            if not hasattr(self, "_qsa_seq_lens_by_size"):
-                self._qsa_seq_lens_by_size = {}
-            self._qsa_seq_lens_by_size.setdefault(seq_lens.numel(), {})[data_ptr] = seq_lens
         recorded = self._capture_seq_lens_by_ptr.get(data_ptr)
         if recorded is None or seq_lens.numel() > recorded.numel():
             self._capture_seq_lens_by_ptr[data_ptr] = seq_lens
 
     def _refresh_capture_seq_lens(self, runtime_seq_lens: torch.Tensor) -> None:
         """Copy runtime lengths to buffers read by FULL graph replay."""
-        # Runtime lengths include dummy rows. Some graph sizes
-        # share storage, so retain the views by capture size as well as pointer.
-        targets = getattr(self, "_qsa_seq_lens_by_size", {}).get(runtime_seq_lens.numel())
-        if targets is None:
-            targets = self._capture_seq_lens_by_ptr
+        self._copy_capture_seq_lens(runtime_seq_lens, self._capture_seq_lens_by_ptr)
+
+    @staticmethod
+    def _copy_capture_seq_lens(runtime_seq_lens: torch.Tensor, targets: dict[int, torch.Tensor]) -> None:
         for capture_seq_lens in targets.values():
             num_seq_lens = min(capture_seq_lens.numel(), runtime_seq_lens.numel())
             capture_seq_lens[:num_seq_lens].copy_(runtime_seq_lens[:num_seq_lens], non_blocking=True)
@@ -137,7 +132,7 @@ class _Ascend310PModelStateMixin:
         )
         positions = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
         # Qwen4 native replay consumes positions directly in the captured QSA graph.
-        if self.model_config.uses_mrope and getattr(self, "_native_decode_cache", None) is None:
+        if self.model_config.uses_mrope and not getattr(self, "uses_captured_rotary_inputs", False):
             prepare_mrope_cos_sin_slices_from_runner(self, positions)
         return {"positions": positions}
 

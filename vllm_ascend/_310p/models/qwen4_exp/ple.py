@@ -4,6 +4,7 @@
 """Eager PLE hash and gate for the 310P Qwen4 backend."""
 
 import math
+from functools import cached_property
 
 import numpy as np
 import torch
@@ -138,25 +139,29 @@ def ple_conv(
     speculative = mode == "spec"
     if speculative and state_indices.ndim == 2:
         state_indices = state_indices[:, 0]
-    slots = state_indices.cpu().reshape(-1).tolist()
-    if mode == "decode":
-        starts = list(range(len(slots) + 1))
-    else:
-        if query_start_loc is None:
-            raise ValueError("PLE prefill and spec decode require query boundaries")
-        starts = query_start_loc[: len(slots) + 1].cpu().tolist()
+    count = state_indices.numel()
+    if mode != "decode" and query_start_loc is None:
+        raise ValueError("PLE prefill and spec decode require query boundaries")
     if mode == "prefill" and has_initial_states is None:
         raise ValueError("PLE prefill requires state flags")
-    initialized = (
-        has_initial_states[: len(slots)].cpu().tolist() if has_initial_states is not None else [True] * len(slots)
-    )
+    if speculative and num_accepted_tokens is None:
+        raise ValueError("PLE spec decode requires accepted lengths")
+
+    # Pack NPU metadata into one host transfer. CPU metadata is already local.
+    fields = [state_indices.reshape(-1)]
+    if mode != "decode":
+        fields.append(query_start_loc[: count + 1])
+    if has_initial_states is not None:
+        fields.append(has_initial_states[:count])
     if speculative:
-        if num_accepted_tokens is None:
-            raise ValueError("PLE spec decode requires accepted lengths")
-        accepted = num_accepted_tokens[: len(slots)].cpu().tolist()
-        offsets = [min(max(count - 1, 0), spec_query_len - 1) for count in accepted]
-    else:
-        offsets = [0] * len(slots)
+        fields.append(num_accepted_tokens[:count])
+    if len(fields) > 1 and fields[0].device.type == "npu" and all(x.device == fields[0].device for x in fields):
+        fields = torch.cat([x.reshape(-1).to(torch.int64) for x in fields]).cpu().split([x.numel() for x in fields])
+    host = iter(x.cpu().tolist() for x in fields)
+    slots = next(host)
+    starts = list(range(count + 1)) if mode == "decode" else next(host)
+    initialized = next(host) if has_initial_states is not None else [True] * count
+    offsets = [min(max(n - 1, 0), spec_query_len - 1) for n in next(host)] if speculative else [0] * count
 
     channels, kernel = conv_weights.shape
     history_size = (kernel - 1) * dilation
@@ -275,16 +280,45 @@ class Ascend310PPLEBackend(PleShortConvAttentionBackend):
 
 
 class Ascend310PNGramEmbedding(Qwen4ExpNGramEmbedding):
+    @cached_property
+    def hash_constants_cpu(self):
+        return tuple(
+            value.to("cpu", copy=True)
+            for value in (self.layer_multipliers, self.ngram_heads_vocab_sizes, self.ngram_heads_offsets)
+        )
+
+    def load_weights(self, *args, **kwargs):
+        # The upstream loader updates the registered buffers in place.
+        self.__dict__.pop("hash_constants_cpu", None)
+        return super().load_weights(*args, **kwargs)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self.__dict__.pop("hash_constants_cpu", None)
+        return super()._load_from_state_dict(*args, **kwargs)
+
     def forward(self, input_ids, query_start_loc, ngram_context):
         embedding = self.ngram_embedding
-        if not getattr(embedding, "use_310p_graph_rows", False):
-            return super().forward(input_ids, query_start_loc, ngram_context)
+        if getattr(embedding, "use_310p_graph_rows", False):
+            if embedding.etp_data_parallel_size != 1:
+                raise RuntimeError("310P PLE graph rows require a DP-local embedding table")
+            rows = embedding.graph_rows_310p[: input_ids.numel()]
+        else:
+            from .ple_embedding import Ascend310PPLEHostEmbedding
 
-        # ModelState hashes and stages local vocabulary rows before replay.
-        # Upstream may hash directly in Python, before dispatching any custom op.
-        if embedding.etp_data_parallel_size != 1:
-            raise RuntimeError("310P PLE graph rows require a DP-local embedding table")
-        rows = embedding.graph_rows_310p[: input_ids.numel()]
+            if not isinstance(embedding, Ascend310PPLEHostEmbedding) or embedding.etp_data_parallel_size != 1:
+                return super().forward(input_ids, query_start_loc, ngram_context)
+            # Keep IDs on the host from hashing through mmap lookup. Only the
+            # resulting local embeddings need to reach the device for ETP.
+            ids = ple_ngram_ids(
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                *self.hash_constants_cpu,
+                self.eos_token_id,
+                self.heads_per_ngram,
+                return_cpu=True,
+            )
+            rows = embedding.lookup_host_rows(ids).to(input_ids.device)
         if embedding.reduce_results:
             rows = embedding._reduce_etp_embeddings(rows)
         output = rows.flatten(-2)

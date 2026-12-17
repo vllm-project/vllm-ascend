@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .native_ops import transformer_ops
+
 MAX_NATIVE_CONTEXT = 65537
 INDEXER_HEAD_DIM = 128
 GROUP_SIZE = 4
@@ -40,6 +42,7 @@ class NativeDecodeSchedule:
 
     def prepare(self, visible):
         """Build once per step for native LI decode and GBSA Mode A."""
+        transformer_ops()
         ops = torch.ops.cann_ops_transformer
         length = visible.to(torch.int32)
         groups = torch.bitwise_right_shift(length, 2)

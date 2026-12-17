@@ -18,10 +18,9 @@ import torch
 
 from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
-from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
-from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
 from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
 from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
 
@@ -374,6 +373,8 @@ class Qwen4ExpPreparedInputAdapter:
             else int(getattr(metadata, "storage_block_size", GBSA_PAGE_SIZE // GBSA_COMPRESS_RATIO))
         )
         max_seqlen_k = int(block_table.shape[1] * states)
+        from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
+
         num_heads_q = qli_padded_query_heads(int(layer.indexer.index_n_heads))
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         requests = int(metadata.seq_lens.shape[0])

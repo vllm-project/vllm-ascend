@@ -687,11 +687,11 @@ class NPUModelRunner310V2(NPUModelRunner):
             if (
                 desc.cg_mode == CUDAGraphMode.FULL
                 and desc.num_tokens != num_tokens
-                and getattr(state, "uses_qsa_graph", False)
+                and getattr(state, "supports_graph_padding", False)
                 and not (
                     num_tokens == num_reqs
                     and desc.num_tokens == desc.num_reqs
-                    and 0 < desc.num_tokens - num_tokens <= state.qsa_padding_capacity
+                    and 0 < desc.num_tokens - num_tokens <= state.graph_padding_capacity
                 )
             ):
                 return BatchExecutionDescriptor(
@@ -933,8 +933,8 @@ class NPUModelRunner310V2(NPUModelRunner):
         if self.speculator is not None:
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
-        if getattr(self.model_state, "uses_qsa_graph", False) is True:
-            self.model_state.configure_qsa_padding(
+        if getattr(self.model_state, "supports_graph_padding", False) is True:
+            self.model_state.configure_graph_padding(
                 self.compilation_config.decode_cudagraph_capture_request_sizes or [], kv_cache_config.num_blocks
             )
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
@@ -1043,7 +1043,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             if callable(layout_resolver)
             else {}
         )
-        padding = getattr(getattr(self, "model_state", None), "qsa_padding_capacity", 0)
+        padding = getattr(getattr(self, "model_state", None), "graph_padding_capacity", 0)
         slot_caches: dict[tuple[Any, ...], Any] = {}
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             layer_names = [name for name in get_kv_cache_tensor_layers(kv_cache_tensor) if name not in shared_layers]

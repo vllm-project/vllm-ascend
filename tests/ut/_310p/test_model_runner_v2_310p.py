@@ -1079,7 +1079,7 @@ def test_sparse_qsa_dispatch_checks_padding_capacity(live, width, bucket, capaci
         cudagraph_manager=manager,
         _force_eager_pc_batch=False,
         _force_eager_spec_batch=False,
-        model_state=SimpleNamespace(uses_qsa_graph=True, qsa_padding_capacity=capacity),
+        model_state=SimpleNamespace(supports_graph_padding=True, graph_padding_capacity=capacity),
     )
     NPUModelRunner310V2._install_pc_eager_cudagraph_dispatch(runner)
     result = manager.dispatch(live, live * width, width, 0)
@@ -1105,7 +1105,7 @@ def test_qsa_padding_allocates_private_pages_for_all_writers():
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
     runner.cache_config = SimpleNamespace(cache_dtype="auto")
-    runner.model_state = SimpleNamespace(qsa_padding_capacity=3)
+    runner.model_state = SimpleNamespace(graph_padding_capacity=3)
     runner.kernel_block_sizes = [4] * 5
     runner.attn_groups = []
     cfg = SimpleNamespace(num_blocks=10, kv_cache_groups=[], kv_cache_tensors=[])

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in 310P QSA single-query Eager and ACLGraph decode."""
+"""Opt-in 310P QSA Eager and ACLGraph decode."""
 
-import cann_ops_transformer_qwen4_transformer  # noqa: F401
 import torch
 from vllm.logger import logger
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
@@ -18,12 +17,37 @@ from .native_decode_schedule import (
     TOPK,
     split_page_table,
 )
+from .native_ops import transformer_ops, union_op
 from .qsa_cache import (
     _page_major_index_cache,
     _supports_direct_group_pages,
     _supports_direct_main_pages,
     _write_graph_slots,
 )
+
+UNION_SIZE = 8
+
+
+def prepare_index_pages(cache, table, final_length):
+    """Make one request's compressed keys addressable by LI."""
+    page = cache.shape[1]
+    compressed_length = final_length // GROUP_SIZE
+    pages = (compressed_length + page - 1) // page
+    table = table[:pages].to(torch.int32).contiguous()
+    # The existing 310P cache can use smaller kernel pages. Repage only
+    # this request's live indices and keep the final padded rows invisible.
+    if not _supports_direct_group_pages(cache):
+        native_page = 128
+        rows = cache.index_select(0, table.long()).flatten(0, 1)[:compressed_length]
+        padding = -compressed_length % native_page
+        cache = torch.nn.functional.pad(rows, (0, 0, 0, 0, 0, padding)).view(
+            -1,
+            native_page,
+            1,
+            INDEXER_HEAD_DIM,
+        )
+        table = torch.arange(cache.shape[0], device=cache.device, dtype=torch.int32)
+    return cache, table
 
 
 def select_groups(query, cache, table, visible, final_length):
@@ -45,24 +69,9 @@ def select_groups(query, cache, table, visible, final_length):
         mask_mode=3,
         cmp_ratio=GROUP_SIZE,
     )
+    transformer_ops()
     ops = torch.ops.cann_ops_transformer
-    page = cache.shape[1]
-    compressed_length = final_length // GROUP_SIZE
-    pages = (compressed_length + page - 1) // page
-    table = table[:pages].to(torch.int32).contiguous()
-    # The existing 310P cache can use smaller kernel pages. Repage only
-    # this request's live indices and keep the final padded rows invisible.
-    if not _supports_direct_group_pages(cache):
-        native_page = 128
-        rows = cache.index_select(0, table.long()).flatten(0, 1)[:compressed_length]
-        padding = -compressed_length % native_page
-        cache = torch.nn.functional.pad(rows, (0, 0, 0, 0, 0, padding)).view(
-            -1,
-            native_page,
-            1,
-            INDEXER_HEAD_DIM,
-        )
-        table = torch.arange(cache.shape[0], device=query.device, dtype=torch.int32)
+    cache, table = prepare_index_pages(cache, table, final_length)
     metadata = ops.lightning_indexer_metadata(
         query.shape[1],
         1,
@@ -94,11 +103,14 @@ def native_attention(
     visible,
     scale,
     final_length,
+    *,
+    union=False,
 ):
-    """Run ordinary GBSA for one query against a paged cache."""
+    """Run GBSA for a contiguous suffix of one request."""
     rows, num_heads, head_dim = query.shape
-    if rows != 1:
-        raise ValueError("310P native eager GBSA requires a single query")
+    if not 1 <= rows <= 1024 or visible.numel() != rows or groups.shape[0] != rows:
+        raise ValueError("310P eager GBSA requires 1..1024 aligned query rows")
+    union = union and rows > 1
     page_size = key.shape[1]
     num_kv_heads = key.shape[2]
     if page_size % GBSA_PAGE:
@@ -113,24 +125,46 @@ def native_attention(
     cu_q = torch.arange(2, dtype=torch.int64, device=query.device) * rows
     seq_kv = visible[-1:].to(torch.int32).contiguous()
     groups = groups.to(torch.int32).contiguous()
+    # LI returns a valid prefix followed by -1 padding for each query.
     live = (groups >= 0) & (groups < (visible // GROUP_SIZE)[:, None])
     groups = torch.where(live, groups, -1)
-    sparse = groups.unsqueeze(0).expand(num_kv_heads, -1, -1).contiguous()
-    counts = live.sum(dim=-1, dtype=torch.int32).view(1, rows).expand(num_kv_heads, -1).contiguous()
+    sparse = groups.unsqueeze(0)
+    counts = live.sum(dim=-1, dtype=torch.int32).view(1, rows)
+    mask = None
+    if union:
+        # One request per tile. Fixed lengths avoid two host tensor uploads.
+        sparse, counts, mask = union_op()(
+            sparse,
+            counts,
+            max_q_seqlen=rows,
+            max_kv_seqlen=final_length,
+            block_shape=(1, GROUP_SIZE),
+            union_size=UNION_SIZE,
+            mask_type=1,
+            is_input_idx_sorted=False,
+            residual_block_mode=1,
+        )
+    # All KV heads share the same selection and exact mask.
+    if num_kv_heads > 1:
+        sparse = sparse.expand(num_kv_heads, -1, -1).contiguous()
+        counts = counts.expand(num_kv_heads, -1).contiguous()
+        if mask is not None:
+            mask = mask.expand(num_kv_heads, -1, -1).contiguous()
     common = dict(
         cu_seqlens_q=cu_q,
         seqused_kv=seq_kv,
         layout_q="TND",
         layout_kv="PA_BBND",
         layout_sparse_pattern=4,
-        mask_mode=1,
+        mask_mode=3 if union else 1,
         quant_mode=0,
         softmax_precision=0,
-        residual_block_mode=1,
+        residual_block_mode=0 if union else 1,
         is_consistent_topk=False,
     )
+    transformer_ops()
     ops = torch.ops.cann_ops_transformer
-    shape = [1, GROUP_SIZE]
+    shape = [UNION_SIZE if union else 1, GROUP_SIZE]
     metadata = ops.generic_block_sparse_attention_metadata(
         sparse,
         counts,
@@ -151,12 +185,35 @@ def native_attention(
         shape,
         metadata=metadata,
         block_table=table,
-        attn_mask=None,
+        attn_mask=mask,
         softmax_scale=scale,
         **common,
     )
-    logger.info_once("310P native QSA ran GBSA decode")
+    logger.info_once("310P native QSA ran eager GBSA")
     return result
+
+
+def expand_group_pages(pages, positions, capacity, width):
+    """Repage once per shard, sharing the gather map across all matching layers."""
+    columns = torch.arange(capacity // GROUP_SIZE, device=pages.device)
+    last = ((positions.view(-1, 1) + 1) // GROUP_SIZE - 1).clamp_min(0)
+    columns = torch.minimum(columns, last)
+    return pages.gather(1, columns // width) * width + columns % width
+
+
+def repacked_page_map(pages, width, capacity):
+    """Pad each request independently to a whole number of LI pages."""
+    from math import gcd
+
+    pad = -pages.shape[1] % (128 // gcd(width, 128))
+    if pad:
+        pages = torch.cat((pages, pages[:, -1:].expand(-1, pad)), dim=1)
+    count = pages.numel() * width // 128
+    table = torch.arange(count, dtype=torch.int32, device=pages.device)
+    # The request stride includes alignment pages, but the LI table must
+    # expose only logical pages (at most 128 even at 65537 tokens).
+    live_pages = (capacity // GROUP_SIZE + 127) // 128
+    return pages.flatten(), table.view(pages.shape[0], -1)[:, :live_pages].contiguous()
 
 
 def native_decode(
@@ -206,6 +263,11 @@ def native_decode(
     # LI and GBSA have independent page contracts. A 384-token page is three
     # GBSA pages even though its 96 compressed groups need repacking for LI.
     direct_index = _supports_direct_group_pages(physical_groups)
+    # Copy whole physical pages when possible. LI masks all rows beyond
+    # seqused_k, including the repeated final page of a partial request.
+    gather_pages = (
+        not direct_index and inputs.group_page_size is not None and group_page == 96 and physical_groups.is_contiguous()
+    )
     direct_kv = _supports_direct_main_pages(cache, GBSA_PAGE)
     if inputs.main_page_table and not direct_kv:
         raise ValueError("Compact QSA page tables require a direct main KV layout")
@@ -217,6 +279,7 @@ def native_decode(
         group_page,
         query.device,
         direct_index,
+        gather_pages,
         direct_kv,
         inputs.group_page_size,
         inputs.main_page_table,
@@ -229,7 +292,11 @@ def native_decode(
                 pages = pages[:, ::group_page] // group_page
             index_table = pages.to(torch.int32).contiguous()
             gather_rows = None
+        elif gather_pages:
+            gather_rows, index_table = repacked_page_map(group_rows.view(batch, -1), group_page, capacity)
         else:
+            if inputs.group_page_size is not None:
+                group_rows = expand_group_pages(group_rows.view(batch, -1), pos, capacity, group_page)
             gather_rows, index_table = batch_pages(group_rows, batch, 128)
         if direct_kv:
             pages = kv_rows.view(batch, -1)
@@ -273,7 +340,8 @@ def native_decode(
     cache_k, cache_v = (t.flatten(0, 1) for t in cache)
     index_keys = physical_groups
     if gather_rows is not None:
-        index_keys = physical_groups.flatten(0, 1).index_select(0, gather_rows).view(-1, 128, 1, index_query.shape[-1])
+        source = physical_groups if gather_pages else physical_groups.flatten(0, 1)
+        index_keys = source.index_select(0, gather_rows).view(-1, 128, 1, index_query.shape[-1])
     if gather_kv is not None:
         cache_k = cache_k.index_select(0, gather_kv)
         cache_v = cache_v.index_select(0, gather_kv)

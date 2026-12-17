@@ -48,6 +48,17 @@ def test_checkpoint_supports_both_index_names(checkpoint, index_name):
     assert torch.equal(out, data)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.int8])
+def test_310p_ple_rejects_non_bf16_before_mmap_lookup(checkpoint, dtype):
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
+
+    root, data = checkpoint
+    key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight"
+    save_file({key: data[3:].to(dtype)}, str(root / "part-1.safetensors"))
+    with pytest.raises(ValueError, match="Unsupported BF16 PLE shard"):
+        PLECheckpoint310(root)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_native_decode_ple_shard_views(checkpoint, dtype):
     root, data = checkpoint

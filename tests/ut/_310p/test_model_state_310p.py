@@ -517,6 +517,11 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
                 col = torch.arange(13).clamp_max(p)
                 assert torch.equal(kv, main.block_table[i, col // 4] * 4 + col % 4)
                 col = torch.arange(3).clamp_max(max(0, (p + 1) // 4 - 1))
+                if native:
+                    from vllm_ascend._310p.models.qwen4_exp.qsa_native import expand_group_pages
+
+                    assert row.group_page_size == 2
+                    groups = expand_group_pages(groups[None], pos, 13, 2)[0]
                 assert torch.equal(groups, comp.block_table[i, col // 2] * 2 + col % 2)
         batch.is_single_token_decode = False
         state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
@@ -533,7 +538,7 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
             torch.zeros(4, dtype=torch.bool),
             torch.zeros(4, dtype=torch.long),
         )
-        state.configure_qsa_padding([1, 4], 30)
+        state.configure_graph_padding([1, 4], 30)
         batch.num_reqs = batch.num_tokens = 2
         state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
         slots, initial, _ = ple.ple_310_graph_inputs
@@ -541,7 +546,7 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
         assert initial.tolist() == [True, True, False, False]
         for page, row in enumerate(main.qsa_310_decode_inputs.rows[2:], start=30):
             assert row.raw_pages.item() == page and row.main_slots.item() == page * 4
-            assert row.kv_rows.eq(page * 4).all() and row.group_rows.eq(page * 2).all()
+            assert row.kv_rows.eq(page * 4).all() and row.group_rows.eq(page if native else page * 2).all()
 
 
 def test_decode_ple_stages_reordered_and_padded_rows():
@@ -693,7 +698,7 @@ def test_decode_ple_hash_batch_matches_reference():
     layer = Mock(eos_token_id=9, heads_per_ngram=2)
     state._graph_ple_layers = [layer]
     constants = (torch.tensor([2**61 + 1, 17, 13]), torch.tensor([7, 11, 17, 23]), torch.tensor([0, 7, 18, 35]))
-    state._ple_hash_constants_cpu = {layer: constants}
+    layer.hash_constants_cpu = constants
     for n in (1, 2, 4, 5, 6, 8, 16, 32, 33, 64, 128):
         tokens = torch.arange(42, 42 + n)
         history = torch.arange(2 * n).reshape(n, 2) % 10
@@ -709,7 +714,7 @@ def test_decode_ple_hash_batch_matches_reference():
         assert torch.equal(layer.ngram_embedding.stage_310p_graph_rows.call_args.args[0], expected)
 
 
-@pytest.mark.parametrize("width", [128, 160])
+@pytest.mark.parametrize("width", [96, 128, 160])
 def test_compact_group_tables_match_expanded_slots_with_remaps(width):
     from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import native_slots
     from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow
@@ -786,7 +791,7 @@ def test_ple_verify_uses_query_boundaries_and_real_tokens():
     layer = Mock(eos_token_id=99, heads_per_ngram=1)
     state._graph_ple_layers = [layer]
     constants = (torch.tensor([1, 2]), torch.tensor([17]), torch.tensor([0]))
-    state._ple_hash_constants_cpu = {layer: constants}
+    layer.hash_constants_cpu = constants
     batch = SimpleNamespace(
         input_ids=torch.tensor([1, 2, 3, 4]), query_start_loc=torch.tensor([0, 2, 4]), num_tokens_after_padding=4
     )
@@ -817,7 +822,9 @@ def test_ple_four_taps_match_strided_decode(batch, dilation):
     seq = torch.cat((history, inputs[:, None]), dim=1)
     expected[slots, : 3 * dilation] = seq[:, 1:]
     conv = (seq[:, ::dilation].transpose(1, 2).float() * weights.float()).sum(-1).half()
-    result = residual + torch.nn.functional.silu(conv.float()).half() + outer
+    # The upstream kernel rounds the first addition before adding the outer residual in FP32.
+    rounded = (residual + torch.nn.functional.silu(conv.float()).half()).half()
+    result = (rounded.float() + outer.float()).half()
     ple_graph_decode(inputs, residual, outer, state, weights, dilation, (slots, initialized, offsets))
     torch.testing.assert_close(residual, result, rtol=0, atol=0)
     torch.testing.assert_close(state, expected, rtol=0, atol=0)
@@ -890,7 +897,7 @@ def test_310p_ple_graph_skips_host_hash_and_preserves_reduction(reduce_results, 
 def test_qsa_padding_is_private_and_replaces_stale_rows(compact, live, bucket):
     state = object.__new__(AscendQwen4Exp310ModelState)
     state._graph_qsa_capacity = bucket
-    state.configure_qsa_padding([bucket], 50)
+    state.configure_graph_padding([bucket], 50)
     state._graph_arange = torch.arange(4)
     state._qsa_compress_ratio = 4
     state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=512))
@@ -925,12 +932,12 @@ def test_qsa_padding_is_private_and_replaces_stale_rows(compact, live, bucket):
 def test_qsa_padding_reservation_uses_largest_reachable_gap():
     state = object.__new__(AscendQwen4Exp310ModelState)
     state._graph_qsa_capacity = 10
-    state.configure_qsa_padding([16, 1, 2, 4, 4, 8], 100)
-    assert state.qsa_padding_capacity == 3
+    state.configure_graph_padding([16, 1, 2, 4, 4, 8], 100)
+    assert state.graph_padding_capacity == 3
     with pytest.raises(ValueError, match="reserved cache pages"):
         state._fill_padding_rows(np.empty((4, 5)), 128, 128)
-    state.configure_qsa_padding([1, 2, 3, 4], 100)
-    assert state.qsa_padding_capacity == 0
+    state.configure_graph_padding([1, 2, 3, 4], 100)
+    assert state.graph_padding_capacity == 0
 
 
 def test_ple_graph_transfer_uses_host_lookup_and_preserves_unused_rows():
@@ -942,10 +949,10 @@ def test_ple_graph_transfer_uses_host_lookup_and_preserves_unused_rows():
     torch.nn.Module.__init__(layer)
     layer.graph_rows_310p = torch.full((3, 2, 4), -1.0)
     rows = torch.ones(2, 2, 4)
-    layer._lookup_host_rows = Mock(return_value=rows)
+    layer.lookup_host_rows = Mock(return_value=rows)
     ids = torch.arange(4).view(2, 2)
     layer.stage_310p_graph_rows(ids, non_blocking=True)
-    layer._lookup_host_rows.assert_called_once_with(ids)
+    layer.lookup_host_rows.assert_called_once_with(ids)
     torch.testing.assert_close(layer.graph_rows_310p[:2], rows)
     assert (layer.graph_rows_310p[2] == -1).all()
 
@@ -955,7 +962,7 @@ def test_manager_pages_exclude_padding_and_recheck_remaps(width):
     state = object.__new__(AscendQwen4Exp310ModelState)
     indexer = SimpleNamespace(
         compress_ratio=4,
-        raw_key_cache=SimpleNamespace(prefix="raw"),
+        raw_key_cache=SimpleNamespace(prefix="raw", key_cache=torch.empty(7, 1, 4, 2)),
         compressed_key_cache=SimpleNamespace(prefix="groups", kv_cache=torch.empty(7, 1, width // 4, 2)),
     )
     layer = SimpleNamespace(
@@ -975,6 +982,15 @@ def test_manager_pages_exclude_padding_and_recheck_remaps(width):
                 state._validate_qsa_pages(batch, config)
         tables[i][0, col] = 3
     state._validate_qsa_pages(batch, config)
+
+    # A valid manager ID may still exceed the actual bound tensor.
+    config.num_blocks = 9
+    tables[2][0, 1] = 7
+    with pytest.raises(ValueError, match="manager page"):
+        state._validate_qsa_pages(batch, config)
+    batch.block_tables_np[2] = tables[2][:, :1]
+    with pytest.raises(ValueError, match="manager page"):
+        state._validate_qsa_pages(batch, config)
 
 
 def test_ple_rejects_mixed_verify_before_buffer_mutation():
@@ -1005,7 +1021,7 @@ def test_short_qsa_padding_uses_private_pages():
             indexer=SimpleNamespace(raw_key_cache=SimpleNamespace(prefix="raw")),
         )
     ]
-    state.configure_qsa_padding([1, 4], 4)
+    state.configure_graph_padding([1, 4], 4)
     state._init_qsa_graph_inputs()
     batch = SimpleNamespace(num_reqs=2, seq_lens_np=np.array([2, 1]))
     metadata = dict(

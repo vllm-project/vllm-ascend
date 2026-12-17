@@ -152,6 +152,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
+        if use_qwen4_compatibility_backend() and upstream_model.is_hc_sequence_parallel_enabled(vllm_config):
+            raise ValueError("310P Qwen4 requires replicated HC residuals. Disable HC and MoE sequence parallelism.")
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
         if use_pcp:

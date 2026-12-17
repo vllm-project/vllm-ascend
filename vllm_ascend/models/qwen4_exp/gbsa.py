@@ -8,7 +8,6 @@ from vllm_ascend.ops.gbsa import (
     generic_block_sparse_attention,
     generic_block_sparse_attention_metadata,
 )
-from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
@@ -17,7 +16,12 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     MXFP8_HEAD_DIM,
     resolve_qsa_kv_layout,
 )
-from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
+
+from .capabilities import use_qwen4_compatibility_backend
+
+if not use_qwen4_compatibility_backend():
+    from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
+    from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
 
 C8_PROBABILITY_QUANT_SCALE = 127.0
 

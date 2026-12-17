@@ -133,12 +133,7 @@ class PLEHistory:
 
         decode = self._decode_ple_inputs(batch, states, history) if self._can_stage_decode_ple(batch) else None
         for layer in self._graph_ple_layers:
-            if layer not in self._ple_hash_constants_cpu:
-                self._ple_hash_constants_cpu[layer] = tuple(
-                    value.to("cpu", copy=True)
-                    for value in (layer.layer_multipliers, layer.ngram_heads_vocab_sizes, layer.ngram_heads_offsets)
-                )
-            params = (*self._ple_hash_constants_cpu[layer], layer.eos_token_id, layer.heads_per_ngram)
+            params = (*layer.hash_constants_cpu, layer.eos_token_id, layer.heads_per_ngram)
             if decode is not None:
                 ids = ple_decode_ngram_ids(*decode, *params)
             else:

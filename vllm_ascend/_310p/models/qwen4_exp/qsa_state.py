@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from .native_decode_schedule import GBSA_PAGE, MAX_NATIVE_CONTEXT
-from .qsa_cache import _page_major_index_cache, _supports_direct_group_pages, _supports_direct_main_pages
+from .qsa_cache import _page_major_index_cache, _supports_direct_main_pages
 from .qsa_inputs import DecodeSnapshot, QSADecodeBatch, QSADecodeRow, TorchKVSelection, stage_device_rows
 
 
@@ -16,10 +16,25 @@ class QSAPageState:
         return getattr(self, "_uses_sparse_qsa_graph", False)
 
     @property
-    def uses_qsa_graph(self) -> bool:
+    def supports_graph_padding(self) -> bool:
         return self._decode_graph
 
-    qsa_padding_capacity = 0
+    graph_padding_capacity = 0
+
+    def _record_capture_seq_lens(self, seq_lens: torch.Tensor) -> None:
+        super()._record_capture_seq_lens(seq_lens)
+        if self.uses_sparse_qsa_graph:
+            # A physical buffer can be shared by multiple capture sizes.
+            if not hasattr(self, "_qsa_seq_lens_by_size"):
+                self._qsa_seq_lens_by_size = {}
+            self._qsa_seq_lens_by_size.setdefault(seq_lens.numel(), {})[seq_lens.data_ptr()] = seq_lens
+
+    def _refresh_capture_seq_lens(self, runtime_seq_lens: torch.Tensor) -> None:
+        targets = getattr(self, "_qsa_seq_lens_by_size", {}).get(runtime_seq_lens.numel())
+        if targets is None:
+            super()._refresh_capture_seq_lens(runtime_seq_lens)
+        else:
+            self._copy_capture_seq_lens(runtime_seq_lens, targets)
 
     def _validate_qsa_pages(self, batch, config):
         """Check manager IDs before local repacking (where zero is a legal page)."""
@@ -29,15 +44,24 @@ class QSAPageState:
             for layer in self.qsa_prepared_input_adapter._layers:
                 if layer.layer_name not in ids:
                     continue
-                layout.add((ids[layer.layer_name], layer.kv_cache[0].shape[1], 1))
+                main_capacity = min(cache.shape[0] for cache in layer.kv_cache)
+                layout.add((ids[layer.layer_name], layer.kv_cache[0].shape[1], 1, main_capacity))
                 if layer._needs_indexer_cache:
                     indexer = layer.indexer
-                    layout.add((ids[indexer.raw_key_cache.prefix], 0, 1))
+                    layout.add((ids[indexer.raw_key_cache.prefix], 0, 1, indexer.raw_key_cache.key_cache.shape[0]))
                     groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
-                    layout.add((ids[indexer.compressed_key_cache.prefix], groups.shape[1], indexer.compress_ratio))
+                    layout.add(
+                        (
+                            ids[indexer.compressed_key_cache.prefix],
+                            groups.shape[1],
+                            indexer.compress_ratio,
+                            groups.shape[0],
+                        )
+                    )
             self._page_layout = layout
             self._page_config = config
-        for idx, width, ratio in self._page_layout:
+        for idx, width, ratio, capacity in self._page_layout:
+            limit = min(config.num_blocks, capacity)
             table = batch.block_tables_np[idx]
             for row in range(batch.num_reqs):
                 if not batch.num_scheduled_tokens[row]:
@@ -45,18 +69,18 @@ class QSAPageState:
                 length = int(batch.seq_lens_np[row])
                 pages = 1 if not width else max(1, (length // ratio + width - 1) // width)
                 live = table[row, :pages]
-                if length <= 0 or live.size != pages or live.min() <= 0 or live.max() >= config.num_blocks:
+                if length <= 0 or live.size != pages or live.min() <= 0 or live.max() >= limit:
                     raise ValueError(f"Invalid live QSA manager page in group {idx}, request {row}")
 
-    def configure_qsa_padding(self, sizes, num_blocks):
+    def configure_graph_padding(self, sizes, num_blocks):
         # The smallest compatible bucket follows the previous exact size.
         # Reserve one private page per missing row, shared across graph sizes.
         buckets = sorted({0, *(min(n, self._graph_qsa_capacity) for n in sizes if n > 0)})
-        self.qsa_padding_capacity = max((b - a - 1 for a, b in zip(buckets, buckets[1:])), default=0)
+        self.graph_padding_capacity = max((b - a - 1 for a, b in zip(buckets, buckets[1:])), default=0)
         self._padding_base = num_blocks
 
     def _fill_padding_rows(self, rows, width, group_width):
-        if len(rows) > self.qsa_padding_capacity:
+        if len(rows) > self.graph_padding_capacity:
             raise ValueError("QSA padding exceeds reserved cache pages")
         pages = np.arange(self._padding_base, self._padding_base + len(rows), dtype=np.int64)
         # A dummy query sees only its own position zero. Never pass PAD_SLOT_ID
@@ -104,7 +128,7 @@ class QSAPageState:
         self._group_page_size = None
         if self._use_native_qsa_decode and layers:
             groups = [_page_major_index_cache(layer.indexer.compressed_key_cache.kv_cache) for layer in layers]
-            if all(_supports_direct_group_pages(g) and g.shape[1] == groups[0].shape[1] for g in groups):
+            if all(g.shape[1] == groups[0].shape[1] for g in groups):
                 self._group_page_size = groups[0].shape[1]
                 group_count = (group_count + self._group_page_size - 1) // self._group_page_size
         sizes = (1, 1, 1, main_width, group_count)
@@ -285,7 +309,7 @@ class QSAPageState:
             and not (
                 live == batch.num_reqs
                 and tokens == batch.num_reqs_after_padding
-                and 0 < tokens - live <= self.qsa_padding_capacity
+                and 0 < tokens - live <= self.graph_padding_capacity
             )
         ):
             raise ValueError("Invalid padded QSA Decode layout")
@@ -334,7 +358,7 @@ class QSAPageState:
         visible = buffers.visible[:tokens]
         if live < tokens:
             if live:
-                if tokens - live > self.qsa_padding_capacity:
+                if tokens - live > self.graph_padding_capacity:
                     raise ValueError("QSA padding exceeds reserved cache pages")
                 width = self._graph_qsa_layers[0].kv_cache[0].shape[1]
                 torch.arange(self._padding_base, self._padding_base + tokens - live, out=slot[live:])

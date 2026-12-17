@@ -108,7 +108,7 @@ class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             persistent=False,
         )
 
-    def _lookup_host_rows(self, ids: torch.Tensor) -> torch.Tensor:
+    def lookup_host_rows(self, ids: torch.Tensor) -> torch.Tensor:
         if self._closing:
             raise RuntimeError("310P PLE checkpoint reader has been closed")
         shard = self.shard_indices
@@ -117,7 +117,7 @@ class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         )
 
     def stage_310p_graph_rows(self, ids: torch.Tensor, *, non_blocking: bool = False) -> None:
-        self._copy_graph_rows(self._lookup_host_rows(ids), non_blocking)
+        self._copy_graph_rows(self.lookup_host_rows(ids), non_blocking)
 
     def _copy_graph_rows(self, rows: torch.Tensor, non_blocking: bool) -> None:
         target = self.graph_rows_310p[: rows.shape[0]]
@@ -129,7 +129,7 @@ class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
     def _lookup(self, input_ids: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
         if getattr(self, "use_310p_graph_rows", False):
             return self.graph_rows_310p[: input_ids.shape[0]]
-        rows = self._lookup_host_rows(input_ids)
+        rows = self.lookup_host_rows(input_ids)
         if output is None:
             return rows.to(device=input_ids.device)
         output.copy_(rows)

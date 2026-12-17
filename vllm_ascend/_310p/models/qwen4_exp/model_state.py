@@ -53,12 +53,15 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
             if isinstance(embedding, Ascend310PPLEHostEmbedding):
                 embedding.init_310p_graph_rows(capacity, layer.ngram_heads, device)
                 self._graph_ple_layers.append(layer)
-        self._ple_hash_constants_cpu = {}
 
     _graph_ple_layers = ()
     _use_native_qsa_decode = False
     _qsa_rows = None
     _native_decode_cache = None
+
+    @property
+    def uses_captured_rotary_inputs(self):
+        return self._native_decode_cache is not None
 
     def preprocess_state(self, input_batch, block_tables, kv_cache_config, num_computed_tokens):
         super().preprocess_state(input_batch, block_tables, kv_cache_config, num_computed_tokens)
@@ -73,23 +76,31 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
 
         assert input_batch.block_tables_np is not None
         layers = self.vllm_config.compilation_config.static_forward_context
+        # All GDN layers in a cache group use the same physical slots. MTP1
+        # advances the convolution window by exactly one token on acceptance.
+        if np.any(offsets[rows] != 1):
+            raise ValueError("310P Qwen4 GDN state commit requires one accepted draft token")
+        columns = self._mamba_state_idx_cpu[request_indices[rows]] if self.mamba_prefix_caching else 0
         for group, host_table in zip(kv_cache_config.kv_cache_groups, input_batch.block_tables_np, strict=True):
+            slots = None
             for name in group.layer_names:
                 layer = layers[name]
                 if not isinstance(layer, AscendGatedDeltaNetAttention310):
                     continue
                 conv_state, ssm_state = layer.kv_cache
                 history = layer.conv_kernel_size - 1
-                for row in rows:
-                    offset = int(offsets[row])
-                    column = int(self._mamba_state_idx_cpu[request_indices[row]]) if self.mamba_prefix_caching else 0
-                    base_slot = int(host_table[row, column])
-                    accepted_slot = int(host_table[row, column + offset])
-                    # A width-one step uses the base SSM slot and the first
-                    # history window. PLE still needs the original accept count.
-                    conv = conv_state[base_slot]
-                    conv[:history].copy_(conv[offset : offset + history].clone())
-                    ssm_state[base_slot].copy_(ssm_state[accepted_slot])
+                if slots is None:
+                    slots = torch.as_tensor(
+                        np.stack((host_table[rows, columns], host_table[rows, columns + offsets[rows]])),
+                        device=conv_state.device,
+                        dtype=torch.long,
+                    )
+                base, accepted = slots.unbind()
+                # Gather before writing to avoid overlapping rolling windows.
+                windows = conv_state.index_select(0, base)
+                windows[:, :history].copy_(windows[:, 1 : history + 1].clone())
+                conv_state.index_copy_(0, base, windows)
+                ssm_state.index_copy_(0, base, ssm_state.index_select(0, accepted))
 
     def prepare_attn(
         self,
@@ -152,9 +163,11 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
             for layer in self.qsa_prepared_input_adapter._layers:
                 if layer.layer_name not in metadata:
                     continue
-                metadata[layer.layer_name].qsa_310_is_prefilling = phases
-                # Reset per step. Draft passes can change boundaries in place.
-                if not self.vllm_config.num_speculative_tokens and not layer.is_mtp_qsa:
+                main = metadata[layer.layer_name]
+                main.qsa_310_is_prefilling = phases
+                # Draft passes can change boundaries in place.
+                main.qsa_310_allow_prefill = not self.vllm_config.num_speculative_tokens and not layer.is_mtp_qsa
+                if main.qsa_310_allow_prefill:
                     raw = metadata[layer.indexer.raw_key_cache.prefix]
                     raw.qsa_310_host_layout = None
             if not capture and self.vllm_config.num_speculative_tokens:

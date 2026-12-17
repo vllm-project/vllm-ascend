@@ -8,11 +8,18 @@ import torch
 
 from vllm_ascend.ascend_config import get_ascend_config
 
-from .native_decode_schedule import GBSA_PAGE, GROUP_SIZE
+from .native_decode_schedule import (
+    GBSA_PAGE,
+    GROUP_SIZE,
+    INDEXER_HEAD_DIM,
+    INDEXER_Q_HEADS,
+    MAIN_HEAD_DIM,
+    MAX_NATIVE_CONTEXT,
+    TOPK,
+)
 from .qsa_cache import (
     _live_slots,
     _page_major_index_cache,
-    _supports_direct_group_pages,
     _supports_direct_main_pages,
     _write_graph_slots,
     _write_slots,
@@ -62,23 +69,33 @@ def _torch_paged_attention(query, key, value, cache, output, inputs, scale):
     _write_graph_slots(cache[0], slots, key)
     _write_graph_slots(cache[1], slots, value)
     key_cache, value_cache = (tensor.flatten(0, 1) for tensor in cache)
-    # The batch dimension is fixed by the captured descriptor. Keep each
-    # gather small so scratch memory scales with one context window at a time.
-    for row in range(query.shape[0]):
-        keys = key_cache.index_select(0, indices[row]).transpose(0, 1)
-        values = value_cache.index_select(0, indices[row]).transpose(0, 1)
-        q = query[row].reshape(keys.shape[0], -1, keys.shape[-1])
-        scores = torch.bmm(q * scale, keys.transpose(1, 2)).float()
-        scores = scores.masked_fill(~visible[row], float("-inf"))
-        result = torch.bmm(scores.softmax(dim=-1).to(values.dtype), values)
-        output[row].copy_(result.reshape_as(output[row]))
+    # Bound gather scratch for large captured batches. Each row retains its
+    # own visibility mask, including MTP verification and padding rows.
+    heads, dim = key_cache.shape[-2:]
+    width = indices.shape[1]
+    bytes_per_row = 2 * width * heads * dim * key_cache.element_size()
+    tile = max(1, (16 * 1024**2) // bytes_per_row)
+    for start in range(0, query.shape[0], tile):
+        span = slice(start, start + tile)
+        selected = indices[span].flatten()
+        rows = indices[span].shape[0]
+        keys = key_cache.index_select(0, selected).view(rows, width, heads, dim).transpose(1, 2)
+        values = value_cache.index_select(0, selected).view(rows, width, heads, dim).transpose(1, 2)
+        _batched_attention(query[span], keys, values, visible[span], output[span], scale)
+
+
+def _rope_cache(indexer):
+    cache = indexer.raw_key_cache.rope_position_cache
+    if cache is None and getattr(getattr(indexer, "rotary_emb", None), "mrope_section", None):
+        raise ValueError("310P QSA MRoPE requires cached three-axis positions for cross-step groups")
+    return cache
 
 
 def _update_indexer(indexer, hidden, positions, raw, compressed, starts, logical):
     query, token_key = indexer.project_qk(hidden, positions)
     ratio = indexer.compress_ratio
     raw_cache = _page_major_index_cache(indexer.raw_key_cache.key_cache)
-    rope_cache = indexer.raw_key_cache.rope_position_cache
+    rope_cache = _rope_cache(indexer)
     if rope_cache is not None:
         rope_cache = _page_major_index_cache(rope_cache)
     group_cache = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
@@ -168,9 +185,62 @@ def _expand_visible_groups(best, positions, visible, ratio):
 def _host_layout(raw):
     # Use the actual device boundaries, including adaptive verification updates.
     tokens = raw.num_actual_tokens
-    logical = raw.logical_positions[:tokens].cpu().tolist()
-    starts = [min(offset, tokens) for offset in raw.query_start_loc.cpu().tolist()]
+    positions = raw.logical_positions[:tokens]
+    offsets = raw.query_start_loc
+    if positions.device.type == "npu" and positions.device == offsets.device:
+        packed = torch.cat((positions, offsets)).cpu()
+        positions, offsets = packed[:tokens], packed[tokens:]
+    logical = positions.cpu().tolist()
+    starts = [min(offset, tokens) for offset in offsets.cpu().tolist()]
     return logical, starts
+
+
+def _native_suffix(
+    query, cache, output, main, raw, compressed, index_query, group_cache, req, start, stop, logical, scale, mode
+):
+    """LI infers causal positions backwards from the final KV length of each tile."""
+    from .qsa_native import native_attention, select_groups
+
+    table = compressed.block_table[req]
+    if stop - start > 1024:
+        from .qsa_native import prepare_index_pages
+
+        # All keys are already written. Each LI call still gets its own
+        # causal boundary and sees only the prefix of the prepared table.
+        group_cache, table = prepare_index_pages(group_cache, table, logical[stop - 1] + 1)
+    for first in range(start, stop, 1024):
+        end = min(first + 1024, stop)
+        visible = raw.logical_positions[first:end] + 1
+        length = logical[end - 1] + 1
+        selected = select_groups(index_query[first:end], group_cache, table, visible, length)
+        kwargs = {"union": True} if mode == "union" and end - first > 1 else {}
+        output[first:end].copy_(
+            native_attention(
+                query[first:end], *cache, main.block_table[req], selected, visible, scale, length, **kwargs
+            )
+        )
+
+
+def _prefill_mode(query, cache, index_query, indexer, budget, logical, start, stop):
+    cfg = get_ascend_config()
+    mode = getattr(cfg, "native_sparse_prefill", "off")
+    if (
+        mode in ("standard", "union")
+        and cfg.enable_native_sparse_attention
+        and budget == TOPK * GROUP_SIZE
+        and indexer.compress_ratio == GROUP_SIZE
+        and query.dtype == index_query.dtype == cache[0].dtype == cache[1].dtype == torch.float16
+        and query.shape[-1] == MAIN_HEAD_DIM
+        and index_query.shape[1:] == (INDEXER_Q_HEADS, INDEXER_HEAD_DIM)
+        and cache[0].shape[-1] == MAIN_HEAD_DIM
+        and 0 < cache[0].shape[2] <= query.shape[1] <= 16 * cache[0].shape[2]
+        and query.shape[1] % cache[0].shape[2] == 0
+        and _supports_direct_main_pages(cache, GBSA_PAGE)
+        and logical[stop - 1] < MAX_NATIVE_CONTEXT
+        and logical[start:stop] == list(range(logical[start], logical[start] + stop - start))
+    ):
+        return mode
+    return None
 
 
 def eager_paged_qsa(indexer, hidden, positions, query, key, value, cache, output, main, raw, compressed, scale, budget):
@@ -201,31 +271,21 @@ def eager_paged_qsa(indexer, hidden, positions, query, key, value, cache, output
         if first >= stop:
             continue
         last_dense = stop if compressed is None else min(stop, first + max(0, budget - logical[first]))
-        # Native single-query Decode is also available outside graph replay.
-        # Prefill retains the existing dense-prefix and tiled sparse paths.
-        if (
-            compressed is not None
-            and stop == first + 1
-            and phases is not None
-            and req < len(phases)
-            and not phases[req]
-            and req < getattr(raw, "num_decodes", 0)
-            and query.dtype == torch.float16
-            and logical[first] >= GROUP_SIZE - 1
-            and get_ascend_config().enable_native_sparse_attention
-            and _supports_direct_main_pages(cache, GBSA_PAGE)
-        ):
-            from .qsa_native import native_attention, select_groups
-
-            visible = raw.logical_positions[first:stop] + 1
-            length = logical[stop - 1] + 1
-            selected = select_groups(index_query[first:stop], group_cache, compressed.block_table[req], visible, length)
-            output[first:stop].copy_(
-                native_attention(
-                    query[first:stop], cache_k, cache_v, main.block_table[req], selected, visible, scale, length
-                )
-            )
-            continue
+        mode = None
+        if compressed is not None and phases is not None and req < len(phases):
+            if phases[req] and last_dense < stop and getattr(main, "qsa_310_allow_prefill", False):
+                mode = _prefill_mode(query, cache, index_query, indexer, budget, logical, last_dense, stop)
+            elif (
+                not phases[req]
+                and stop == first + 1
+                and req < getattr(raw, "num_decodes", 0)
+                and query.dtype == torch.float16
+                and logical[first] >= GROUP_SIZE - 1
+                and get_ascend_config().enable_native_sparse_attention
+                and _supports_direct_main_pages(cache, GBSA_PAGE)
+            ):
+                mode = "standard"
+                last_dense = first
         if first < last_dense:
             _dense_request(
                 query,
@@ -240,6 +300,24 @@ def eager_paged_qsa(indexer, hidden, positions, query, key, value, cache, output
                 last_dense,
                 scale,
             )
+        if mode:
+            _native_suffix(
+                query,
+                cache,
+                output,
+                main,
+                raw,
+                compressed,
+                index_query,
+                group_cache,
+                req,
+                last_dense,
+                stop,
+                logical,
+                scale,
+                mode,
+            )
+            continue
         for start in range(last_dense, stop, _SPARSE_ROWS_PER_TILE):
             end = min(start + _SPARSE_ROWS_PER_TILE, stop)
             query_positions = raw.logical_positions[start:end].long()
@@ -252,21 +330,38 @@ def eager_paged_qsa(indexer, hidden, positions, query, key, value, cache, output
                 budget,
                 logical[end - 1],
             )
-            safe = torch.minimum(indices, query_positions[:, None])
-            pages = main.block_table[req, safe // page_size].long()
-            offsets = safe % page_size
-            q_rows, width = safe.shape
-            cache_shape = (q_rows, width, cache_k.shape[2], cache_k.shape[3])
-            keys = cache_k[pages.flatten(), offsets.flatten()].reshape(cache_shape).transpose(1, 2)
-            values = cache_v[pages.flatten(), offsets.flatten()].reshape(cache_shape).transpose(1, 2)
-            rows, kv_heads, width, dim = keys.shape
-            q = query[start:end].reshape(rows * kv_heads, -1, dim)
-            logits = torch.bmm(q * scale, keys.reshape(-1, width, dim).transpose(1, 2)).float()
-            logits = logits.reshape(rows, kv_heads, -1, width)
-            logits.masked_fill_(~valid[:, None, None, :], float("-inf"))
-            probs = logits.softmax(dim=-1).to(values.dtype).flatten(0, 1)
-            result = torch.bmm(probs, values.reshape(-1, width, dim))
-            output[start:end].copy_(result.reshape_as(output[start:end]))
+            _attend_selected(
+                query[start:end],
+                cache,
+                output[start:end],
+                main.block_table[req],
+                torch.minimum(indices, query_positions[:, None]),
+                valid,
+                scale,
+            )
+
+
+def _attend_selected(query, cache, output, table, safe, valid, scale):
+    cache_k, cache_v = cache
+    page_size = cache_k.shape[1]
+    pages = table[safe // page_size].long()
+    offsets = safe % page_size
+    q_rows, width = safe.shape
+    cache_shape = (q_rows, width, cache_k.shape[2], cache_k.shape[3])
+    keys = cache_k[pages.flatten(), offsets.flatten()].reshape(cache_shape).transpose(1, 2)
+    values = cache_v[pages.flatten(), offsets.flatten()].reshape(cache_shape).transpose(1, 2)
+    _batched_attention(query, keys, values, valid, output, scale)
+
+
+def _batched_attention(query, keys, values, valid, output, scale):
+    rows, kv_heads, width, dim = keys.shape
+    q = query.reshape(rows * kv_heads, -1, dim)
+    logits = torch.bmm(q * scale, keys.reshape(-1, width, dim).transpose(1, 2)).float()
+    logits = logits.reshape(rows, kv_heads, -1, width)
+    logits.masked_fill_(~valid[:, None, None, :], float("-inf"))
+    probs = logits.softmax(dim=-1).to(values.dtype).flatten(0, 1)
+    result = torch.bmm(probs, values.reshape(-1, width, dim))
+    output.copy_(result.reshape_as(output))
 
 
 def graph_paged_qsa(
@@ -315,10 +410,8 @@ def _graph_sparse_chunk(indexer, hidden, positions, query, key, value, cache, ou
         raise ValueError("310P native QSA requires four tokens per compressed group")
     raw = _page_major_index_cache(indexer.raw_key_cache.key_cache)
     groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
-    if inputs.group_page_size is not None and (
-        inputs.group_page_size != groups.shape[1] or not _supports_direct_group_pages(groups)
-    ):
-        raise ValueError("Compact QSA group tables require matching direct index pages")
+    if inputs.group_page_size is not None and inputs.group_page_size != groups.shape[1]:
+        raise ValueError("Compact QSA group tables require matching index pages")
     ring_width = raw.shape[1]
     raw_pages = raw
     raw = raw_pages.flatten(0, 1)
@@ -341,7 +434,7 @@ def _graph_sparse_chunk(indexer, hidden, positions, query, key, value, cache, ou
     # Dummy replay and any partial group can address stale ring rows.
     history = torch.where(completed.view(batch, 1, 1, 1), history, 0)
     pooled = torch.cat((history, token_key[:, None]), dim=1).float().mean(1).to(token_key.dtype)
-    rope_cache = indexer.raw_key_cache.rope_position_cache
+    rope_cache = _rope_cache(indexer)
     position_row = positions.reshape(-1, 1).expand(-1, 3) if positions.ndim == 1 else positions.T
     if rope_cache is None:
         anchor = group_start[:, None].clamp_min(0)

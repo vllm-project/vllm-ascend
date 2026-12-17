@@ -110,9 +110,11 @@ class AscendTextGatedResidual(GatedResidual):
         if use_qwen4_compatibility_backend() and config.params_dtype == torch.bfloat16:
             config = replace(config, params_dtype=torch.float16)
         super().__init__(config, *args, **kwargs)
-        self._textgr_enabled = (
-            not use_qwen4_compatibility_backend() or get_ascend_config().enable_native_sparse_attention
-        ) and bool(getattr(self.config, "hc_per_branch_norm", True))
+        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        if use_qwen4_compatibility_backend():
+            cfg = get_ascend_config()
+            override = getattr(cfg, "enable_native_gated_residual", None)
+            self._textgr_enabled &= cfg.enable_native_sparse_attention if override is None else override
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
@@ -140,7 +142,9 @@ class AscendTextGatedResidual(GatedResidual):
         # extension is absent.  The operator is registered by the import below.
         try:
             if use_qwen4_compatibility_backend():
-                import cann_ops_transformer_qwen4_transformer  # noqa: F401
+                from vllm_ascend._310p.models.qwen4_exp.native_ops import transformer_ops
+
+                transformer_ops(hc=True)
             else:
                 from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
                     text_gated_residual_op_builder,  # noqa: F401

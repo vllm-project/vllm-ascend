@@ -68,33 +68,33 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
 
-try:
-    _qsa_rmsnorm_mrope = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope")
-except ModuleNotFoundError as exc:
-    if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope":
-        raise
-    _qsa_rmsnorm_mrope = importlib.import_module("vllm_ascend.ops.triton.linearnorm.qsa_rmsnorm_mrope")
+from .capabilities import use_qsa_hotpath, use_qwen4_compatibility_backend
 
-from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_split_prepare  # noqa: F401
-from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
+# These imports register fused preparation and gate operators only used by the accelerator backend.
+if not use_qwen4_compatibility_backend():
+    try:
+        _qsa_rmsnorm_mrope = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope")
+    except ModuleNotFoundError as exc:
+        if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope":
+            raise
+        _qsa_rmsnorm_mrope = importlib.import_module("vllm_ascend.ops.triton.linearnorm.qsa_rmsnorm_mrope")
 
-try:
-    _qsa_compressed_cache = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache")
-    try_qsa_compress_groups_norm_rope_store = _qsa_compressed_cache.try_qsa_compress_groups_norm_rope_store
-except ModuleNotFoundError as exc:
-    if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache":
-        raise
+    from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_split_prepare  # noqa: F401
+    from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
 
-    def try_qsa_compress_groups_norm_rope_store(*args, **kwargs) -> bool:
-        """Keep the established unfused cache path when the cache PR is absent."""
-        return False
+    try:
+        _qsa_compressed_cache = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache")
+        try_qsa_compress_groups_norm_rope_store = _qsa_compressed_cache.try_qsa_compress_groups_norm_rope_store
+    except ModuleNotFoundError as exc:
+        if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache":
+            raise
 
+        def try_qsa_compress_groups_norm_rope_store(*args, **kwargs) -> bool:
+            """Keep the established unfused cache path when the cache PR is absent."""
+            return False
 
-from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa_mxfp4_kv
-from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
-from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
-from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages, union_restore
+    from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
+
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import attention_calculation_stream
@@ -116,7 +116,6 @@ from .c8_formats import (
     validate_qsa_format_hardware_support,
 )
 from .cache_config import is_qsa_hisparse_enabled
-from .capabilities import use_qsa_hotpath, use_qwen4_compatibility_backend
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
     GBSA_COMPRESS_RATIO,
@@ -164,29 +163,29 @@ except ModuleNotFoundError as exc:
     qsa_dynamic_quant_prefix = _qsa_projection_quant_unavailable
 
 
-from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
-
 from .qsa_dcp import QSAGatherBatch, qsa_gather_batches, reserve_qsa_gather_workspace
 from .topk_buffer import share_topk_buffer
-from .union_layout import UnionPageLayout, active_superset_page_bounds, fits_dense_page_budget, prepare_union_layout
 
-# The optional bundle extends these wrappers with source_row_map. Keep that
-# capability-gated ABI at this boundary rather than changing the base kernels.
-qsa_compress_groups_with_ratio_fused: Callable[..., tuple[torch.Tensor, torch.Tensor] | None] = (
-    _qsa_kernels.qsa_compress_groups_with_ratio
-)
-qsa_store_cache_rows_fused: Callable[..., None] = _qsa_kernels.qsa_store_cache_rows
+if not use_qwen4_compatibility_backend():
+    from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
 
+    from .union_layout import UnionPageLayout, active_superset_page_bounds, fits_dense_page_budget, prepare_union_layout
 
-def _missing_qsa_joint_store(*args, **kwargs) -> None:
-    """Guard a joint-store path that is disabled without its owning PR."""
-    raise RuntimeError("QSA joint key/position store is unavailable")
+    # The optional bundle extends these wrappers with source_row_map. Keep that
+    # capability-gated ABI at this boundary rather than changing the base kernels.
+    qsa_compress_groups_with_ratio_fused: Callable[..., tuple[torch.Tensor, torch.Tensor] | None] = (
+        _qsa_kernels.qsa_compress_groups_with_ratio
+    )
+    qsa_store_cache_rows_fused: Callable[..., None] = _qsa_kernels.qsa_store_cache_rows
 
+    def _missing_qsa_joint_store(*args, **kwargs) -> None:
+        """Guard a joint-store path that is disabled without its owning PR."""
+        raise RuntimeError("QSA joint key/position store is unavailable")
 
-qsa_store_key_position_rows_fused = getattr(_qsa_kernels, "qsa_store_key_position_rows", _missing_qsa_joint_store)
-qsa_store_packed_key_position_rows_fused = getattr(
-    _qsa_kernels, "qsa_store_packed_key_position_rows", _missing_qsa_joint_store
-)
+    qsa_store_key_position_rows_fused = getattr(_qsa_kernels, "qsa_store_key_position_rows", _missing_qsa_joint_store)
+    qsa_store_packed_key_position_rows_fused = getattr(
+        _qsa_kernels, "qsa_store_packed_key_position_rows", _missing_qsa_joint_store
+    )
 
 if TYPE_CHECKING:
     import vllm.models.qwen4_exp.amd.qsa_indexer as upstream_indexer
@@ -200,6 +199,8 @@ if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+    from .union_layout import UnionPageLayout
 
     class _PCPQSAIndexerMetadata(QSAIndexerMetadataProtocol, Protocol):
         write_metadata: QSAIndexerMetadataProtocol
@@ -1000,6 +1001,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             if packed:
                 store_quantized_indexer_rows(compressed_cache, compressed_slots, normalized)
             elif compressed_cache.dtype == torch.int8:
+                from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
+
                 store_qsa_c8_rows(compressed_cache, compressed_slots, normalized)
             else:
                 _store_qsa_cache_rows(compressed_cache, compressed_slots, normalized)
@@ -1116,7 +1119,7 @@ def _prepare_step_union_layout(
     positions: torch.Tensor,
     lengths: torch.Tensor,
     token_to_req: torch.Tensor,
-) -> UnionPageLayout:
+) -> "UnionPageLayout":
     """Use identical page bounds and cache keys for metadata priming and forward."""
     rows = metadata.num_actual_tokens
     return prepare_union_layout(
@@ -1192,10 +1195,14 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if kv_format is QSAKVCacheFormat.INT8_C8:
             if len(kv_cache) != 3:
                 raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
+            from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
+
             store_qsa_c8_kv_rows(key_cache, value_cache, kv_cache[2], slot_mapping, key, value, layer.fa_v.scale)
             return
         is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
         if kv_format is QSAKVCacheFormat.MXFP4_C4:
+            from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import store_qsa_mxfp4_kv
+
             store_qsa_mxfp4_kv(
                 key,
                 value,
@@ -1323,6 +1330,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 )
                 table, request_plan = layout.block_table, layout.request_plan
                 v_scale = layer.fa_v.scale if kv_format is QSAKVCacheFormat.INT8_C8 else None
+                from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
+
                 key_cache, value_cache = materialize_prepared_pages(
                     kv_cache,
                     current_kv,
@@ -1377,6 +1386,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 output.zero_()
                 return output
             if kv_format is QSAKVCacheFormat.MXFP4_C4:
+                from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4
+
                 query, q_scale = quantize_qsa_mxfp4(query)
             else:
                 query, q_scale = torch_npu.npu_dynamic_mx_quant(query.contiguous(), dst_type=torch.float8_e4m3fn)
@@ -2103,10 +2114,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
         use_310p_fp16 = use_qwen4_compatibility_backend() and vllm_config.model_config.dtype == torch.float16
-        construction_config = copy(vllm_config) if kv_format.is_mx or use_pcp or use_310p_fp16 else vllm_config
         if use_310p_fp16:
-            construction_config.model_config = copy(vllm_config.model_config)
-            construction_config.model_config.dtype = torch.bfloat16
+            from vllm_ascend._310p.models.qwen4_exp.qsa import fp16_construction_config, restore_fp16_cache_dtypes
+
+            construction_config = fp16_construction_config(vllm_config)
+        else:
+            construction_config = copy(vllm_config) if kv_format.is_mx or use_pcp else vllm_config
         if use_pcp:
             construction_config.parallel_config = copy(vllm_config.parallel_config)
             construction_config.parallel_config.prefill_context_parallel_size = 1
@@ -2136,11 +2149,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self.qsa_kv_format = kv_format
         self.indexer.configure_cache_format(indexer_format)
         if use_310p_fp16:
-            self.kv_cache_torch_dtype = torch.float16
-            if self._needs_indexer_cache:
-                self.indexer.indexer_dtype = torch.float16
-                self.indexer.raw_key_cache.dtype = torch.float16
-                self.indexer.compressed_key_cache.dtype = torch.float16
+            restore_fp16_cache_dtypes(self)
         parallel = vllm_config.parallel_config
         kv_role = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None)
         self.indexer.qli_read64_prefill = kv_role == "kv_producer"
@@ -2176,6 +2185,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.indexer.compressed_key_cache.cache_config = vllm_config.cache_config
             self._qsa_model_dtype = vllm_config.model_config.dtype
             if use_mxfp4 and kv_role == "kv_producer":
+                from vllm_ascend.ops.triton.qwen4_exp.union_cache import union_restore
+
                 union_restore.register_warmup(self, self._qsa_model_dtype)
             self.binds_materialized_kv_cache = True
             self.kv_cache_dtype = effective_cache_dtype

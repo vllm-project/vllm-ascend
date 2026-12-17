@@ -449,3 +449,255 @@ def test_native_remainders_match_all_context_lengths():
     row = QSADecodeRow(pos, torch.zeros_like(pos), pos, pos, torch.zeros_like(pos))
     result = native_slots(row, 4, 96, {})
     assert torch.equal(result[2].flatten(), pos % 4 == 3)
+
+
+@pytest.mark.parametrize("union", [False, True])
+@pytest.mark.parametrize("heads", [1, 2])
+def test_native_prefill_suffix_contract(monkeypatch, union, heads):
+    from vllm_ascend._310p.models.qwen4_exp import qsa_native
+
+    ops = Mock()
+    monkeypatch.setattr(torch.ops, "cann_ops_transformer", ops)
+    q = torch.zeros(17, 4, 256, dtype=torch.float16)
+    cache = q.new_zeros(9, 384, heads, 256)
+    visible = torch.arange(3059, 3076)
+    ids = torch.arange(512).expand(17, -1)
+    mask = torch.full((1, 3, 512 * 4), 42, dtype=torch.int32)
+
+    def convert_tile(
+        indices,
+        counts,
+        *,
+        max_q_seqlen,
+        max_kv_seqlen,
+        block_shape,
+        union_size,
+        mask_type,
+        is_input_idx_sorted,
+        residual_block_mode,
+    ):
+        assert indices.shape == (1, 17, 512) and counts.tolist() == [[512] * 17]
+        assert (max_q_seqlen, max_kv_seqlen, block_shape, union_size) == (17, 3075, (1, 4), 8)
+        assert (mask_type, is_input_idx_sorted, residual_block_mode) == (1, False, 1)
+        return indices[:, :3], counts[:, :3], mask
+
+    convert = Mock(side_effect=convert_tile)
+    monkeypatch.setattr(qsa_native, "union_op", lambda: convert)
+    ops.generic_block_sparse_attention.return_value = (q, None)
+    out = qsa_native.native_attention(q, cache, cache, torch.arange(9), ids, visible, 1 / 16, 3075, union=union)
+    assert out is q
+    for op in (ops.generic_block_sparse_attention_metadata, ops.generic_block_sparse_attention):
+        args, kwargs = op.call_args
+        assert args[5] == ([8, 4] if union else [1, 4])
+        assert kwargs["mask_mode"] == (3 if union else 1)
+        assert kwargs["residual_block_mode"] == (0 if union else 1)
+        assert kwargs["cu_seqlens_q"].tolist() == [0, 17]
+        assert kwargs["seqused_kv"].tolist() == [3075]
+    args, kwargs = ops.generic_block_sparse_attention.call_args
+    assert args[3].shape == (heads, 3 if union else 17, 512)
+    assert args[4].shape == args[3].shape[:2]
+    if union:
+        convert.assert_called_once()
+        torch.testing.assert_close(kwargs["attn_mask"], mask.expand(heads, -1, -1))
+    else:
+        assert kwargs["attn_mask"] is None
+        convert.assert_not_called()
+
+
+def test_prefill_tiles_use_local_suffix_length(monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp import qsa_native
+
+    cfg = SimpleNamespace(enable_native_sparse_attention=True, native_sparse_prefill="union")
+    monkeypatch.setattr(qsa_sparse, "get_ascend_config", lambda: cfg)
+    x = torch.zeros(1026, 1, 256, dtype=torch.float16)
+    cache = x.new_zeros(26, 128, 1, 256)
+    iq = x.new_empty(1026, 4, 128)
+    positions = torch.arange(2047, 3073)
+    raw = SimpleNamespace(
+        num_actual_tokens=len(x), logical_positions=positions, query_start_loc=torch.tensor([0, len(x)])
+    )
+    main = SimpleNamespace(
+        qsa_310_is_prefilling=[True],
+        qsa_310_allow_prefill=True,
+        slot_mapping=positions,
+        block_table=torch.arange(26)[None],
+    )
+    groups = x.new_empty(9, 96, 1, 128)
+    monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (iq, groups))
+    select = Mock()
+    attention = Mock(side_effect=lambda q, *args, **kwargs: torch.ones_like(q))
+    monkeypatch.setattr(qsa_native, "select_groups", select)
+    monkeypatch.setattr(qsa_native, "native_attention", attention)
+    out = torch.empty_like(x)
+    qsa_sparse.eager_paged_qsa(
+        SimpleNamespace(compress_ratio=4), x, positions, x, x, x, (cache, cache), out, main, raw, main, 1 / 16, 2048
+    )
+    assert select.call_args_list[0].args[1] is select.call_args_list[1].args[1]
+    assert select.call_args_list[0].args[1].shape == (6, 128, 1, 128)
+    assert [(len(call.args[0]), call.args[-1]) for call in select.call_args_list] == [(1024, 3072), (1, 3073)]
+    assert [call.kwargs.get("union", False) for call in attention.call_args_list] == [True, False]
+    assert not out[0].any() and out[1:].eq(1).all()
+
+
+def test_repacked_group_pages_have_private_tails():
+    from vllm_ascend._310p.models.qwen4_exp.qsa_native import expand_group_pages
+
+    rows = expand_group_pages(torch.tensor([[3, 2], [5, 4]]), torch.tensor([391, 3]), 769, 96)
+    assert rows.shape == (2, 192)
+    assert rows[0, 95:99].tolist() == [383, 192, 193, 193]
+    assert rows[1].eq(480).all()
+
+
+def test_hc_preserves_inactive_rows():
+    from vllm_ascend.models.qwen4_exp.ops import hc_combine_final
+
+    x = torch.arange(12, dtype=torch.float16).view(3, 4)
+    block = torch.ones(1, 2)
+    for gate in (None, torch.ones(1, 2), torch.ones(3, 2)):
+        out = hc_combine_final(x, block, gate, 2)
+        torch.testing.assert_close(out[0], x[0] + 1)
+        torch.testing.assert_close(out[1:], x[1:])
+    with pytest.raises(ValueError, match="active residual"):
+        hc_combine_final(x, block, torch.ones(2, 2), 2)
+
+
+def test_ple_constants_follow_weight_reload():
+    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
+
+    layer = Ascend310PNGramEmbedding.__new__(Ascend310PNGramEmbedding)
+    torch.nn.Module.__init__(layer)
+    layer.ngram_embedding = SimpleNamespace(embedding_method=None)
+    for name in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):
+        layer.register_buffer(name, torch.tensor([1]))
+    original = layer.hash_constants_cpu
+    assert original is layer.hash_constants_cpu
+    layer.load_weights([("layer_multipliers", torch.tensor([2]))])
+    assert original[0].item() == 1 and layer.hash_constants_cpu[0].item() == 2
+    layer.load_state_dict({"layer_multipliers": torch.tensor([3])}, strict=False)
+    assert layer.hash_constants_cpu[0].item() == 3
+
+
+def test_ple_eager_lookup_keeps_ids_on_host():
+    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import Ascend310PPLEHostEmbedding
+
+    embedding = Mock(spec=Ascend310PPLEHostEmbedding)
+    embedding.use_310p_graph_rows = False
+    embedding.etp_data_parallel_size = 1
+    embedding.reduce_results = True
+    embedding.lookup_host_rows.return_value = torch.ones(2, 1, 4)
+    embedding._reduce_etp_embeddings.return_value = torch.full((2, 1, 4), 2.0)
+    layer = SimpleNamespace(
+        ngram_embedding=embedding,
+        use_sequence_parallel=False,
+        hash_constants_cpu=(torch.tensor([1, 2]), torch.tensor([17]), torch.tensor([3])),
+        eos_token_id=0,
+        heads_per_ngram=1,
+    )
+    out = Ascend310PNGramEmbedding.forward(layer, torch.tensor([4, 7]), torch.tensor([0, 2]), torch.tensor([[2]]))
+    ids = embedding.lookup_host_rows.call_args.args[0]
+    assert ids.device.type == "cpu" and ids.tolist() == [[3], [18]]
+    assert out.shape == (2, 4) and out.eq(2).all()
+
+
+def test_mrope_requires_cached_axes():
+    indexer = SimpleNamespace(
+        raw_key_cache=SimpleNamespace(rope_position_cache=None), rotary_emb=SimpleNamespace(mrope_section=[11, 11, 10])
+    )
+    with pytest.raises(ValueError, match="three-axis"):
+        qsa_sparse._rope_cache(indexer)
+    indexer.rotary_emb.mrope_section = None
+    assert qsa_sparse._rope_cache(indexer) is None
+
+
+def test_native_packages_support_standard_and_experimental(monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp import native_ops
+
+    def load(name):
+        if name == "cann_ops_nn_qwen4_nn":
+            raise ModuleNotFoundError(name=name)
+        return SimpleNamespace(union_sparse_gen=torch.cat)
+
+    monkeypatch.setattr(native_ops, "import_module", load)
+    assert native_ops.union_op.__wrapped__() is torch.cat
+    monkeypatch.setattr(native_ops, "import_module", Mock(side_effect=ModuleNotFoundError(name="missing_dependency")))
+    with pytest.raises(ModuleNotFoundError):
+        native_ops.union_op.__wrapped__()
+
+
+def test_torch_batch_keeps_gqa_masks_per_request():
+    from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import TorchKVSelection
+
+    x = torch.randn(3, 4, 8)
+    kv = torch.randn(3, 2, 8)
+    cache = tuple(torch.randn(3, 4, 2, 8) for _ in range(2))
+    selection = TorchKVSelection(
+        torch.tensor([1, 5, 9]),
+        torch.arange(12).view(3, 4),
+        torch.arange(4)[None, :] <= torch.tensor([1, 2, 3])[:, None],
+    )
+    out = torch.empty_like(x)
+    qsa_sparse._torch_paged_attention(x, kv, kv, cache, out, selection, 0.5)
+    for row in range(3):
+        for head in range(4):
+            keys, values = (t[row, : row + 2, head // 2] for t in cache)
+            ref = (x[row, head] * 0.5 @ keys.T).softmax(-1) @ values
+            torch.testing.assert_close(out[row, head], ref)
+
+
+@pytest.mark.parametrize("count", [1, 3, 4, 11, 24, 171])
+def test_repacked_pages_preserve_request_boundaries(count):
+    from vllm_ascend._310p.models.qwen4_exp.qsa_native import repacked_page_map
+
+    pages = torch.arange(3 * count).view(3, count).flip(1)
+    capacity = min(count * 384, 65537)
+    gather, table = repacked_page_map(pages, 96, capacity)
+    stride = ((count + 3) // 4) * 3
+    assert table.shape == (3, (capacity // 4 + 127) // 128)
+    assert table.shape[1] <= 128
+    packed = gather.view(3, -1)
+    torch.testing.assert_close(packed[:, :count], pages)
+    assert (packed[:, count:] == pages[:, -1:]).all()
+    assert torch.equal(table, torch.arange(3 * stride).view(3, -1)[:, : table.shape[1]])
+
+
+def test_fp16_config_does_not_change_runtime_dtype():
+    from vllm_ascend._310p.models.qwen4_exp.qsa import fp16_construction_config, restore_fp16_cache_dtypes
+
+    cfg = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float16))
+    construction = fp16_construction_config(cfg)
+    assert construction.model_config.dtype == torch.bfloat16
+    assert cfg.model_config.dtype == torch.float16
+    indexer = SimpleNamespace(raw_key_cache=SimpleNamespace(), compressed_key_cache=SimpleNamespace())
+    layer = SimpleNamespace(_needs_indexer_cache=True, indexer=indexer)
+    restore_fp16_cache_dtypes(layer)
+    assert layer.kv_cache_torch_dtype == indexer.indexer_dtype == torch.float16
+    assert indexer.raw_key_cache.dtype == indexer.compressed_key_cache.dtype == torch.float16
+
+
+@pytest.mark.parametrize("rows", [1023, 1024, 1025])
+def test_native_tile_repacking_and_causal_prefix(monkeypatch, rows):
+    ops = Mock()
+    monkeypatch.setattr(torch.ops, "cann_ops_transformer", ops)
+    ops.lightning_indexer.side_effect = lambda q, *a, **kw: (torch.zeros(len(q), 1, 512, dtype=torch.int32), None)
+    ops.generic_block_sparse_attention.side_effect = lambda q, *a, **kw: (q, None)
+    query = torch.ones(rows, 4, 256, dtype=torch.float16)
+    cache = query.new_empty(10, 384, 1, 256)
+    index = query.new_empty(rows, 4, 128)
+    groups = query.new_empty(10, 96, 1, 128)
+    logical = list(range(2048, 2048 + rows))
+    raw = SimpleNamespace(logical_positions=torch.tensor(logical))
+    main = SimpleNamespace(block_table=torch.arange(10)[None])
+    output = torch.empty_like(query)
+    qsa_sparse._native_suffix(
+        query, (cache, cache), output, main, raw, main, index, groups, 0, 0, rows, logical, 1 / 16, "standard"
+    )
+    torch.testing.assert_close(output, query)
+    calls = ops.lightning_indexer.call_args_list
+    assert len(calls) == (rows + 1023) // 1024
+    assert len({call.args[1].data_ptr() for call in calls}) == 1
+    for i, call in enumerate(calls):
+        end = 2048 + min((i + 1) * 1024, rows)
+        assert call.kwargs["seqused_k"].item() == end // 4
+        assert call.kwargs["cmp_residual_k"].item() == end % 4
+        assert call.kwargs["block_table"].numel() == (end // 4 + 127) // 128
