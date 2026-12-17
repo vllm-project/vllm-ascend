@@ -563,7 +563,7 @@ def _dense_prefill_chunk(layer, seq_len):
 
 
 def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
-    """Choose the shared history read and the expanded candidate gather independently."""
+    """Decide whether to share KV and bound the candidate gather for each block."""
     candidates = (layer.indexer.budget + 1) * layer.indexer.ratio
     # Skip the extra index_select when a full read would fetch as many rows or more.
     candidate_reads = num_queries * candidates
@@ -571,8 +571,10 @@ def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
     # C8 Lightning Indexer dispatch requires a full QUERY_CHUNK tile.
     if use_c8_indexer:
         return reuse, QUERY_CHUNK
+    # Direct cache reads also materialize the packed rows and dequantization buffers.
+    max_queries = _PREFILL_QUERY_CHUNK if reuse else QUERY_CHUNK
     max_rows = _PREFILL_QUERY_CHUNK * _PREFILL_CANDIDATE_LEN
-    chunk = _prefill_gather_chunk(layer, _PREFILL_QUERY_CHUNK, candidates, max_rows)
+    chunk = _prefill_gather_chunk(layer, max_queries, candidates, max_rows)
     return reuse, chunk
 
 
