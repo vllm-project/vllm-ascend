@@ -29,8 +29,9 @@ from .layerwise_cache_layout import (
 
 CACHE_REUSE_POLICIES = MappingProxyType(
     {
-        "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM5_NEXT_CACHE_REUSE_POLICY",
-        "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_DSA_CACHE_REUSE_POLICY",
+        "glm5_next": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
+        "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
+        "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
         "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_CACHE_REUSE_POLICY",
         "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
         "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",

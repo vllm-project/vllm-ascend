@@ -543,6 +543,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             duplicate_encoder_inputs: list[int] = []
             encoder_evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
+            new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
                 if vllm_version_is("0.35.0"):
                     (
@@ -559,6 +560,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         shift_computed_tokens=self.num_prefill_lookahead,
                     )
                 else:
+                    new_cache_hits = []
                     (
                         encoder_inputs_to_schedule,
                         num_new_tokens,
@@ -573,6 +575,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         encoder_compute_budget,
                         shift_computed_tokens=self.num_prefill_lookahead,
                         publication_inputs=publication_inputs,
+                        new_cache_hits=new_cache_hits,
                     )
 
             if vllm_version_is("0.35.0"):
@@ -581,6 +584,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 num_new_tokens = self._clip_prefill_chunk_end(request, request.num_computed_tokens, num_new_tokens)
 
             if num_new_tokens == 0:
+                for input_id in new_cache_hits or ():
+                    self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -685,6 +690,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     # priority and may still fit; it was removed from
                     # `self.running`, so `req_index` already points at the next.
                     continue
+                if request.status == RequestStatus.RUNNING:
+                    for input_id in new_cache_hits or ():
+                        self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # Cannot schedule this request.
                 break
 
