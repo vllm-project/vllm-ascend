@@ -8,7 +8,7 @@ import torch
 from vllm_ascend.ops import gbsa
 
 from .gbsa import qsa_gbsa_attention
-from .gbsa_union import _common, qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
+from .gbsa_union import _build_union_gbsa_kwargs, qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
 
 
 @dataclass(frozen=True)
@@ -195,7 +195,7 @@ def prepare_qsa_union_batches(
                 [8, 4],
                 max_seqlen_q=max_query_length,
                 max_seqlen_kv=selected_table.shape[1] * 128,
-                **_common(cu_q, selected_lengths, layout),
+                **_build_union_gbsa_kwargs(cu_q, selected_lengths, layout),
             )
         prepared.append(
             QSAUnionPreparedBatch(
