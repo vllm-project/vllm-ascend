@@ -569,5 +569,5 @@ def test_dsv4_flash_0731_pd_memcache_64k() -> None:
     graph_mode="full_decode_only",
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dsv4_flash_0731_pd_mooncake_layerwise_64k() -> None:
-    _run_pd_case("nightly_dsv4_flash_0731_pd_mooncake_layerwise_64k", PD_MOONCAKE_LAYERWISE_POOL)
+def test_dsv4_flash_0731_pd_mooncake_64k() -> None:
+    _run_pd_case("nightly_dsv4_flash_0731_pd_mooncake_64k", PD_MOONCAKE_LAYERWISE_POOL)
