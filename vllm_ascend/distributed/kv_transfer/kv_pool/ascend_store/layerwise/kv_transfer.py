@@ -866,6 +866,11 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self.final_layer_id = num_layers - 1
         self._load_stream_handle = load_stream_handle
         self._async_get_flag = async_get_flag
+        # Owned under _load_session_lock. The stream orders compute, while
+        # the fences retain scatter callbacks and verify actual completion.
+        self._range_fences = []
+        self._stream_reads = 0
+        self._sync_reads = 0
         self._pending_get_stream: torch.npu.SyncLaunchStream | None = None
         self.external_slot_release_waiter = external_slot_release_waiter
         self.save_failure_checker = save_failure_checker
@@ -955,7 +960,17 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             with self._load_session_lock:
                 if self._load_abort_event.is_set():
                     return False
-                batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
+                if self._load_stream_handle:
+                    batch_results, fence = self.m_store.batch_copy_get_on_stream(
+                        active_keys, buffers, sizes, offsets, self._load_stream_handle
+                    )
+                    if fence.enqueued:
+                        self._range_fences.append(fence)
+                        self._stream_reads += 1
+                    else:
+                        self._sync_reads += 1
+                else:
+                    batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
             results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
@@ -1004,6 +1019,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             self.request_queue.task_done()
 
     def _copy_range_layers(self, data: LayerLoadTask) -> bool:
+        if self._load_stream_handle and data.completion is None:
+            raise RuntimeError("Mooncake stream GET requires a device completion")
         if data.compute_boundary is not None:
             data.compute_boundary.synchronize()
         if not self._wait_for_reuse_saves(data):
@@ -1143,8 +1160,24 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         if self._async_load_error is not None:
             raise RuntimeError("Layerwise asynchronous GET failed") from self._async_load_error
 
+    def finish_range_reads(self) -> None:
+        """Caller owns the session lock. Never release a lease on a failed DMA."""
+        try:
+            for fence in self._range_fences:
+                if not fence.wait():
+                    abort_npu_load_protocol("Mooncake stream GET completion or lease")
+        except Exception:
+            abort_npu_load_protocol("Mooncake stream GET retirement")
+        self._range_fences.clear()
+        if self._stream_reads or self._sync_reads:
+            logger.info("Mooncake range GET batches on stream=%d synchronous=%d", self._stream_reads, self._sync_reads)
+            self._stream_reads = self._sync_reads = 0
+
     def finish_async_gets(self) -> None:
         """Called by the receiver, or by the worker after draining the receive queue."""
+        if self._range_fences or self._sync_reads:
+            with self._load_session_lock:
+                self.finish_range_reads()
         if self._pending_get_stream is None:
             return
         try:

@@ -123,6 +123,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
         backend_name = extra_config.get("backend", "mooncake").lower()
+        self._mooncake_load_stream = extra_config.get("mooncake_load_stream", False)
+        if not isinstance(self._mooncake_load_stream, bool):
+            raise ValueError("mooncake_load_stream must be a boolean")
+        if self._mooncake_load_stream and (backend_name != "mooncake" or not use_layerwise):
+            raise ValueError("mooncake_load_stream requires layerwise Mooncake")
         self._memcache_load_stream_enabled = extra_config.get("memcache_load_stream", False)
         if not isinstance(self._memcache_load_stream_enabled, bool):
             raise ValueError("memcache_load_stream must be a boolean")
@@ -610,10 +615,27 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if not load_stream_handle:
                 raise RuntimeError("Failed to get a dedicated Memcache load stream")
             logger.info("Memcache layer GET stream enabled, async flag=%d", async_flag)
+        mooncake_stream = getattr(self, "_mooncake_load_stream", False)
+        if mooncake_stream:
+            if (
+                self.use_kvpp
+                or self.has_shared_kv
+                or self.layerwise_offload
+                or self.external_slot_release_waiter is not None
+                or not self.vllm_config.model_config.enforce_eager
+            ):
+                raise ValueError("Mooncake stream reads require eager mode without reuse, KVPP or shared KV")
+            self.m_store.validate_stream_reads()
+            load_stream_handle = load_done_stream.npu_stream
+            if not load_stream_handle:
+                raise RuntimeError("Expected a dedicated Mooncake load stream")
         load_wait_stream = torch.npu.Stream()
         self._layer_load_completions = {
             layer_id: LayerLoadCompletion(
-                torch.npu.ExternalEvent(), load_done_stream, load_wait_stream, async_get=bool(async_flag)
+                torch.npu.ExternalEvent(),
+                load_done_stream,
+                load_wait_stream,
+                async_get=bool(async_flag) or mooncake_stream,
             )
             for layer_id in range(self.num_layers)
         }
@@ -1043,6 +1065,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _end_layerwise_load_keys(self, keys: list[str]) -> None:
         if not keys:
             return
+        if getattr(self, "_mooncake_load_stream", False):
+            # Abort/retry can close a session outside normal step teardown.
+            self.kv_recv_thread.finish_range_reads()
         keys = list(dict.fromkeys(keys))
         try:
             result = self.m_store.batch_get_end(keys)
@@ -1723,22 +1748,23 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             for _, stream in consumed:
                 if stream not in streams:
                     streams.append(stream)
+            # Mooncake drains range reads before releasing leases below. Only
+            # event reuse needs the consumer fence, independent of GVA prefetch.
+            mooncake_stream = getattr(self, "_mooncake_load_stream", False)
             async_stream = None
             if (
                 len(streams) == 1
-                and getattr(self, "_device_prefetch_window", False)
-                # Independent groups share one consumer stream. A failed GET
-                # still aborts in the receiver before publishing completion.
+                and (mooncake_stream or getattr(self, "_device_prefetch_window", False))
+                and recv_thread.external_slot_release_waiter is None
                 and (
                     not recv_thread.abort_on_load_failure
                     or (
                         not self.layerwise_offload
-                        and self.num_kv_cache_groups > 1
+                        and (mooncake_stream or self.num_kv_cache_groups > 1)
                         and not self.use_kvpp
                         and not self.dflash_draft_layer_names
                     )
                 )
-                and recv_thread.external_slot_release_waiter is None
             ):
                 async_stream = next(iter(streams))
             fences = [] if async_stream is not None else [stream.record_event() for stream in streams]
@@ -2151,8 +2177,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 abort_npu_load_protocol(f"KV/state save hook at layer {layer_id}")
             raise
         self._early_tail_save_layer = None
-        if self.block_key_hybrid:
-            # Apply the send backlog policy after this layer's put is enqueued.
+        # Stream-mode Mooncake uses independent KV buffers. Like GVA, it
+        # drains the FIFO in wait_for_previous_save before the next step
+        # can reuse those buffers or re-record the per-layer ready events.
+        if self.block_key_hybrid and not getattr(self, "_mooncake_load_stream", False):
             self._finish_attention_window()
         self.current_layer += 1
         if layer_id == num_local - 1 and self.use_block_key_layerwise and self.layerwise_offload:

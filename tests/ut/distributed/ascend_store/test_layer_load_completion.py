@@ -1742,6 +1742,55 @@ def test_connector_finalization_rejects_interrupted_reuse_forward(hook):
     terminate.assert_called_once_with(1)
 
 
+@pytest.mark.parametrize("groups", [1, 6])
+@pytest.mark.parametrize("stream_enabled", [False, True])
+def test_mooncake_reset_preserves_read_lease_and_orders_next_step(monkeypatch, groups, stream_enabled):
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    receiver = make_receiver()
+    receiver.abort_on_load_failure = True
+    worker.kv_recv_thread = receiver
+    worker.use_block_key_layerwise = True
+    worker._mooncake_load_stream = stream_enabled
+    worker._device_prefetch_window = False
+    worker.num_kv_cache_groups = groups
+    worker.layerwise_offload = worker.use_kvpp = False
+    worker.dflash_draft_layer_names = frozenset()
+    worker._current_layerwise_last_chunk_req_ids = set()
+    worker._check_hybrid_load_errors = Mock()
+    worker._data_plane = Mock()
+    order = []
+    worker._data_plane.finish_sessions.side_effect = lambda: order.append("release")
+    if stream_enabled:
+        read = Mock()
+        read.wait.side_effect = lambda: order.append("read") or True
+        receiver._range_fences.append(read)
+    stream, waiter = Mock(), Mock()
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: stream)
+    completion = load_completion.LayerLoadCompletion(Mock(), Mock(), waiter, async_get=stream_enabled)
+    worker._layer_load_completions = {0: completion}
+    completion.prepare()
+    completion.wait()
+    completion.record()
+    worker._finish_npu_layer_loads()
+    completion.done.reset.assert_called_once_with(stream)
+    fence = stream.record_event.return_value
+    if not stream_enabled:
+        fence.synchronize.assert_called_once_with()
+        stream.synchronize.assert_called_once_with()
+        assert receiver._previous_load_reset is None
+        return
+    assert order == ["read", "release"]
+    stream.synchronize.assert_not_called()
+    fence.synchronize.assert_not_called()
+    completion.reset()
+    completion.prepare()
+    completion.wait()
+    waiter.wait_event.assert_called_once_with(fence)
+    receiver.wait_for_load_reset()
+    fence.synchronize.assert_called_once_with()
+    assert receiver._previous_load_reset is None
+
+
 @pytest.mark.parametrize("failed", [False, True])
 def test_gva_reset_orders_next_get_and_consumer(monkeypatch, failed):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)

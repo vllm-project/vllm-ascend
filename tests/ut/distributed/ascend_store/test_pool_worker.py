@@ -1172,6 +1172,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                 worker.layer_load_finished_events = [threading.Event(), threading.Event()]
                 worker.layer_save_finished_events = [threading.Event(), threading.Event()]
                 worker.kv_recv_thread = MagicMock()
+                worker.kv_recv_thread.load_disabled = threading.Event()
                 worker.kv_send_thread = MagicMock()
                 worker._submit_ready_layer_loads = MagicMock()
                 worker._wait_for_final_layer_save = MagicMock()
@@ -1243,6 +1244,34 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         self.assertEqual(events, ["record", "submit", "finish"])
         self.assertIn(0, worker._attention_saved_layers)
         self.assertEqual(worker.current_layer, 1)
+
+    def test_mooncake_stream_queues_put_until_step_drain(self):
+        worker = self.make_worker()
+        worker.block_key_hybrid = worker.use_block_key_layerwise = True
+        worker._mooncake_load_stream = True
+        worker.layer_save_tasks[0] = [SimpleNamespace(block_ranges=[], layer_id=0)]
+        worker.sync_save_events = [MagicMock() for _ in range(worker.num_layers)]
+        worker.layer_save_finished_events = [threading.Event() for _ in range(worker.num_layers)]
+        with patch.object(worker, "_drain_attention_transfers") as drain:
+            worker.save_kv_layer(AscendConnectorMetadata(set()))
+            worker.sync_save_events[0].record.assert_called_once_with()
+            worker.kv_send_thread.add_request.assert_called_once_with(worker.layer_save_tasks[0])
+            drain.assert_not_called()
+            worker.wait_for_previous_save()
+            drain.assert_called_once_with(drain_recv=False, full=True)
+        self.assertFalse(worker._attention_saved_layers)
+
+    def test_mooncake_stream_propagates_failed_put_before_event_reuse(self):
+        worker = self.make_worker()
+        worker.block_key_hybrid = worker.use_block_key_layerwise = True
+        worker._mooncake_load_stream = True
+        worker.sync_save_events = [MagicMock() for _ in range(worker.num_layers)]
+        worker.layer_save_finished_events = [threading.Event() for _ in range(worker.num_layers)]
+        worker.save_kv_layer(AscendConnectorMetadata(set()))
+        worker.kv_send_thread.raise_if_failed.side_effect = RuntimeError("send failed")
+        with self.assertRaisesRegex(RuntimeError, "send failed"):
+            worker.wait_for_previous_save()
+        self.assertIn(0, worker._attention_saved_layers)
 
     def test_recurrent_layer_does_not_submit_before_layer_save(self):
         worker = self.make_worker()
@@ -1378,6 +1407,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                     pp_partition=(2, 2),
                 )
                 worker.kv_recv_thread = MagicMock()
+                worker.kv_recv_thread.load_disabled = threading.Event()
                 worker.layer_load_finished_events = [threading.Event(), threading.Event()]
                 worker.sync_save_events = [MagicMock(), MagicMock()]
 

@@ -14,3 +14,10 @@ entries:
       kv_connector_extra_config to overlap KV loads with compute in eager
       host_shm mode, with or without buffer reuse. Both options default to
       false, so existing deployments require no changes.
+  - category: config
+    text: >-
+      Layerwise Mooncake users can set mooncake_load_stream to true in
+      kv_connector_extra_config to load KV ranges on a dedicated NPU stream.
+      This requires a Mooncake Store with TENT stream support and eager
+      execution without buffer reuse, KVPP or shared KV. The option defaults
+      to false, so existing deployments keep their current load behavior.
