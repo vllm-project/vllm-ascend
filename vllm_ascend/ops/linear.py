@@ -54,6 +54,7 @@ from vllm_ascend.ops.linear_op import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
     ASCEND_QUANTIZATION_METHOD,
     is_internal_npu_format,
     maybe_trans_nz,
@@ -84,6 +85,67 @@ direct_register_custom_op(
     mutates_args=[],
     dispatch_key="PrivateUse1",
 )
+
+
+def unquantized_gemm_pretrans(
+    x: torch.Tensor,
+    weight_t: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if bias is None:
+        return torch.matmul(x, weight_t)
+    x_2d = x.reshape(-1, x.shape[-1])
+    out = torch.addmm(bias, x_2d, weight_t)
+    return out.reshape(*x.shape[:-1], weight_t.shape[1])
+
+
+def unquantized_gemm_pretrans_fake(
+    x: torch.Tensor,
+    weight_t: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight_t.shape[1]))
+
+
+direct_register_custom_op(
+    op_name="unquantized_gemm_pretrans",
+    op_func=unquantized_gemm_pretrans,
+    fake_impl=unquantized_gemm_pretrans_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+def _should_pretrans_bf16_linear(layer: torch.nn.Module, weight: torch.Tensor) -> bool:
+    """Return True when opt-in pure-BF16 in-place pre-transposition applies."""
+    try:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        if not get_ascend_config().enable_bf16_pretrans_linear:
+            return False
+    except Exception:
+        return False
+    if (
+        weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or weight.is_meta
+        or weight.shape[0] <= 1
+        or weight.shape[1] <= 1
+    ):
+        return False
+    if getattr(layer, "skip_weight_nz_conversion", False) or getattr(layer, "precast_fp32_weight", False):
+        return False
+    if get_current_hardware_profile().weight_layout_policy is WeightLayoutPolicy.FORCE_NZ:
+        return False
+    prefix = getattr(layer, "prefix", "") or ""
+    if "conv1d" in prefix or "wo_a" in prefix or "shared_expert" in prefix:
+        return False
+    return True
+
+
+def _should_cast_pretrans_weight_nz(weight_t: torch.Tensor) -> bool:
+    """Use FRACTAL_NZ for large pre-transposed BF16 weights and contiguous ND for small ones."""
+    return weight_t.shape[0] >= 2048 and weight_t.shape[1] >= 1024
 
 
 def _is_prequantized_input(x: object) -> bool:
@@ -147,6 +209,16 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             # and keeps the parameter object by default.
             replace_parameter(layer, "weight_fp32", new_fp32)
         if "conv1d" not in layer.prefix and not skip_weight_nz_conversion:
+            if _should_pretrans_bf16_linear(layer, layer.weight.data):
+                weight_t = layer.weight.data.t().contiguous()
+                if _should_cast_pretrans_weight_nz(weight_t) and weight_t.device.type == "npu":
+                    import torch_npu
+
+                    torch.npu.config.allow_internal_format = True
+                    weight_t = torch_npu.npu_format_cast(weight_t, ACL_FORMAT_FRACTAL_NZ)
+                replace_parameter(layer, "weight", weight_t)
+                layer._ascend_weight_pretransposed = True
+                return
             # 310P torch_npu rejects FRACTAL_NZ matmul when the weight-side
             # matrix has n=1 or k=1. Keep scalar gates such as Qwen MoE's
             # shared_expert_gate in ND format, leaving non-310P policy intact.
@@ -159,6 +231,8 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_ascend_weight_pretransposed", False):
+            return torch.ops.vllm.unquantized_gemm_pretrans(x, layer.weight, bias)
         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
 
 
