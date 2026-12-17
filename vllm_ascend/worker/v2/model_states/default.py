@@ -285,7 +285,7 @@ class AscendModelState(DefaultModelState):
             DecoderReplayAclGraphManager,
             replay_capture_sizes,
         )
-        from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs
+        from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs, replay_tp_pad
 
         state = getattr(self, "decoder_replay_state", None)
         if state is None or state.layers is None:
@@ -302,6 +302,7 @@ class AscendModelState(DefaultModelState):
             max_num_batched_tokens=self.vllm_config.scheduler_config.max_num_batched_tokens,
             max_cudagraph_capture_size=compilation.max_cudagraph_capture_size,
             configured=compilation.decoder_replay_cudagraph_capture_sizes,
+            tp_pad=replay_tp_pad(self.vllm_config),
         )
         if not sizes:
             return

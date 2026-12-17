@@ -101,6 +101,26 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
     return max_graph_tokens + 2 * window
 
 
+def replay_tp_pad(vllm_config) -> int:
+    """Factor the replay batch width is padded by for TP-aligned MoE.
+
+    Shared expert DP and sequence-parallel MoE split a batch's tokens across
+    the TP ranks, so the replay execution width must be a multiple of the TP
+    size. The replay graph buckets have to respect the same alignment.
+    """
+    parallel = vllm_config.parallel_config
+    tp_size = getattr(parallel, "tensor_parallel_size", 1)
+    if tp_size <= 1:
+        return 1
+    try:
+        needs_tp_pad = shared_expert_dp_enabled()
+    except RuntimeError:
+        needs_tp_pad = False
+    if not needs_tp_pad:
+        needs_tp_pad = bool(getattr(parallel, "use_sequence_parallel_moe", False))
+    return tp_size if needs_tp_pad else 1
+
+
 @dataclass(frozen=True)
 class DecoderReplayInputs:
     batch: AscendInputBatch
@@ -390,7 +410,9 @@ class DecoderReplayState:
             # A captured graph of the stripped batch runs at its bucket's width;
             # widen the replay metadata so the graph reads its padded inputs.
             if self.graphs is not None and not plan.uses_pcp_replay:
-                bucket = replay_bucket(self.graphs.sizes, self.num_actual_tokens)
+                # The graph bucket must cover the TP-padded execution width,
+                # not just the kept rows, so the MoE split stays aligned.
+                bucket = replay_bucket(self.graphs.sizes, self.num_tokens)
                 if bucket is not None:
                     self.num_tokens = bucket
                     self.layers.num_padded_rows = bucket
@@ -432,16 +454,8 @@ class DecoderReplayState:
         return min_remaining
 
     def _pad_compact_num_tokens(self, num_tokens: int) -> int:
-        tp_size = getattr(self.config.parallel_config, "tensor_parallel_size", 1)
-        if tp_size <= 1:
-            return num_tokens
-        try:
-            needs_tp_pad = shared_expert_dp_enabled()
-        except RuntimeError:
-            needs_tp_pad = False
-        if not needs_tp_pad:
-            needs_tp_pad = bool(getattr(self.config.parallel_config, "use_sequence_parallel_moe", False))
-        return round_up(num_tokens, tp_size) if needs_tp_pad else num_tokens
+        tp_pad = replay_tp_pad(self.config)
+        return round_up(num_tokens, tp_pad) if tp_pad > 1 else num_tokens
 
     def prepare_capture(self, inputs: DecoderReplayInputs, bucket: int) -> None:
         """Prepare the replay batch a capture graph is recorded for.

@@ -732,3 +732,30 @@ def test_prepare_capture_builds_the_bucket_context(state):
     assert isinstance(state.layers.context_factory, partial)
     assert state.layers.context_factory.func == state.forward_context
     assert state.layers.context_factory.keywords == {"cudagraph_runtime_mode": CUDAGraphMode.PIECEWISE}
+
+
+def test_graph_bucket_covers_the_tp_padded_width(state, monkeypatch):
+    monkeypatch.setattr(replay_mod, "shared_expert_dp_enabled", lambda: False)
+    state.config.parallel_config.tensor_parallel_size = 8
+    state.config.parallel_config.use_sequence_parallel_moe = True
+    state.layers.trim_threshold = 8
+    state.graphs = SimpleNamespace(sizes=[4, 8, 16, 32], run=Mock())
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=16,
+        query_start_loc_np=np.array([0, 6], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([6], dtype=np.int32),
+        is_dummy=False,
+    )
+    replay_inputs = replay_mod.DecoderReplayInputs(batch, (), torch.empty(1, 6), [], torch.zeros(1, dtype=torch.int32))
+
+    state.prepare(replay_inputs, CUDAGraphMode.PIECEWISE)
+
+    # Two kept rows are padded to 8 for the TP split, so the bucket must be 8
+    # rather than the smallest bucket that holds the raw rows (4).
+    assert state.num_actual_tokens == 2
+    assert state.num_tokens == 8
+    assert state.layers.num_padded_rows == 8
+    assert state.layers.run_graph is state.graphs.run

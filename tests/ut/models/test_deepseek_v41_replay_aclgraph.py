@@ -316,3 +316,20 @@ def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
 
     assert prepared == [4, 8]
     assert calls == [[4, 4, 4, 4], [8, 8, 8, 8]]
+
+
+def test_default_buckets_drop_tp_unaligned_sizes():
+    sizes = _sizes(tp_pad=8)
+
+    # Shared expert DP / sequence-parallel MoE need TP-multiple widths, so the
+    # sub-window buckets below the TP size cannot be captured.
+    assert sizes[0] == 8
+    assert all(size % 8 == 0 for size in sizes)
+    assert 4 not in sizes
+
+
+def test_configured_buckets_must_be_tp_aligned():
+    with pytest.raises(ValueError, match="must be multiples of 8"):
+        _sizes(configured=[4, 8], tp_pad=8)
+
+    assert _sizes(configured=[8, 16], tp_pad=8) == [8, 16]

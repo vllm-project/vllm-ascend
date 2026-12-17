@@ -23,6 +23,7 @@ def replay_capture_sizes(
     max_num_batched_tokens: int,
     max_cudagraph_capture_size: int,
     configured: list[int] | None = None,
+    tp_pad: int = 1,
 ) -> list[int]:
     """Buckets for the replay graphs, ascending.
 
@@ -30,6 +31,10 @@ def replay_capture_sizes(
     request, so step by `window` up to the widest batch a replay can reach (a
     step never has more than `max_num_batched_tokens` tokens), and add the
     sub-window power-of-two buckets a short prompt's batch lands in.
+
+    When shared expert DP or sequence-parallel MoE splits a batch across the TP
+    ranks (`tp_pad > 1`), every execution width has to be a multiple of the TP
+    size, so unaligned buckets are dropped and configured ones are rejected.
     """
     if configured:
         sizes = sorted(set(configured))
@@ -37,6 +42,8 @@ def replay_capture_sizes(
             raise ValueError("decoder_replay_cudagraph_capture_sizes must be positive")
         if sizes[-1] > max_num_batched_tokens:
             raise ValueError("decoder_replay_cudagraph_capture_sizes must not exceed max_num_batched_tokens")
+        if tp_pad > 1 and any(size % tp_pad for size in sizes):
+            raise ValueError(f"decoder_replay_cudagraph_capture_sizes must be multiples of {tp_pad}")
         return sizes
 
     bound = min(max_cudagraph_capture_size, max_num_batched_tokens, max_num_seqs * window)
@@ -54,7 +61,11 @@ def replay_capture_sizes(
     # row each, so the sub-window buckets are powers of two.
     small = min(window, bound)
     sizes += [1 << i for i in range(small.bit_length()) if 1 << i < small]
-    return sorted(set(sizes))
+    sizes = sorted(set(sizes))
+    if tp_pad > 1:
+        # Unaligned buckets cannot be executed; drop them instead of capturing.
+        sizes = [size for size in sizes if size % tp_pad == 0]
+    return sizes
 
 
 def replay_bucket(sizes: list[int], num_rows: int) -> int | None:
