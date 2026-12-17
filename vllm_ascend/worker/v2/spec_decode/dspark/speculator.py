@@ -326,9 +326,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         if self.attn_architecture not in ("GQA", "MLA"):
             return attn_metadata
         if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None:
-            # FULL replay uses the captured padded Q, so FIA needs cumulative
-            # query lengths through every padded request slot.
-            self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
+            # A3 already has padded device lengths. Other graph tasks may
+            # still need the builder's original metadata during replay.
+            if not getattr(self, "use_a3_mla_sink", False):
+                self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
             self.draft_graph_replay_metadata = attn_metadata
         return attn_metadata
 

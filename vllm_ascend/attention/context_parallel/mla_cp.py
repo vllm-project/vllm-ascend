@@ -639,11 +639,6 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         q_descale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         flash = getattr(attn_metadata, "external_flashmla", None)
-        decode_meta = attn_metadata.decode
-        if flash is None:
-            assert isinstance(decode_meta, AscendMLADCPDecodeMetadata)
-            assert decode_meta.cp_history_seq_len is not None
-            assert decode_meta.actual_seq_lengths_q is not None
 
         num_tokens = q_nope.size(0)
         num_heads = q_nope.size(1)
@@ -652,13 +647,6 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         if self.use_quant_flashmla:
             if q_descale is None or q_descale.shape != q_nope.shape[:2]:
                 raise ValueError("QuantFlashMLA DCP query descale must match the gathered token/head axes")
-        if flash is None:
-            assert cache_k_pe is not None
-            history_k_nope = cache_k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
-            history_k_pe = cache_k_pe.view(-1, self.num_kv_heads, block_size, self.qk_rope_head_dim)
-        else:
-            # FlashMLA consumes the original paged cache, including its strides.
-            history_k_nope, history_k_pe = cache_k_nope, None
 
         has_current = flash is None or flash.current is not None
         if has_current:
@@ -671,10 +659,15 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             current_k_pe = current_k_pe.view(num_tokens, self.num_kv_heads, self.qk_rope_head_dim).contiguous()
 
         if flash is None:
+            decode_meta = attn_metadata.decode
             assert isinstance(decode_meta, AscendMLADCPDecodeMetadata)
             assert decode_meta.actual_seq_lengths_q is not None
+            fia_query_lens = decode_meta.actual_seq_lengths_q
+            fia_mask = decode_meta.attn_mask
             assert decode_meta.cp_history_seq_len is not None
-            assert history_k_pe is not None
+            assert cache_k_pe is not None
+            history_k_nope = cache_k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
+            history_k_pe = cache_k_pe.view(-1, self.num_kv_heads, block_size, self.qk_rope_head_dim)
             history_output, history_lse = self._run_dcp_mtp_split_attention_op(
                 q_nope,
                 q_pe,
@@ -684,17 +677,18 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 sparse_mode=0,
                 block_table=decode_meta.block_table,
                 block_size=block_size,
-                actual_seq_lengths=decode_meta.actual_seq_lengths_q,
+                actual_seq_lengths=fia_query_lens,
                 actual_seq_lengths_kv=decode_meta.cp_history_seq_len,
                 attention_kind=CPKVScope.HISTORY,
             )
         else:
+            # FlashMLA consumes the original paged cache, including its strides.
             history_output, history_lse = self._run_dcp_flashmla_attention(
                 flash,
                 q_nope,
                 q_pe,
-                history_k_nope,
-                history_k_pe,
+                cache_k_nope,
+                None,
                 attention_kind=CPKVScope.HISTORY,
                 q_descale=q_descale,
             )
@@ -717,8 +711,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 current_q_descale,
             )
             if flash is None:
-                assert isinstance(decode_meta, AscendMLADCPDecodeMetadata)
-                current_tensors += (decode_meta.attn_mask,)
+                current_tensors += (fia_mask,)
             else:
                 current = flash.current
                 assert current is not None
@@ -742,19 +735,17 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 attn_stream.wait_event(current_inputs_ready)
                 # Replicated current KV contributes once for this rank's heads.
                 if flash is None:
-                    assert isinstance(decode_meta, AscendMLADCPDecodeMetadata)
-                    assert decode_meta.actual_seq_lengths_q is not None
                     current_output, current_lse = self._run_dcp_mtp_split_attention_op(
                         current_q_nope,
                         current_q_pe,
                         current_k_nope,
                         current_k_pe,
-                        attn_mask=decode_meta.attn_mask,
+                        attn_mask=fia_mask,
                         sparse_mode=3,
                         block_table=None,
                         block_size=0,
-                        actual_seq_lengths=decode_meta.actual_seq_lengths_q,
-                        actual_seq_lengths_kv=decode_meta.actual_seq_lengths_q,
+                        actual_seq_lengths=fia_query_lens,
+                        actual_seq_lengths_kv=fia_query_lens,
                         attention_kind=CPKVScope.CURRENT,
                     )
                 else:
@@ -801,6 +792,8 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         block_size: int,
         attn_metadata: AscendMLAMetadata,
     ) -> torch.Tensor:
+        if getattr(self, "use_a3_mla_sink", False):
+            raise RuntimeError("A3 MLA DCP decode requires external_flashmla metadata")
         if self._decode_requires_current_kv(attn_metadata):
             return self._forward_decode_split_attention(
                 decode_preprocess_res.ql_nope,
