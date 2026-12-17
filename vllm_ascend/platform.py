@@ -91,8 +91,11 @@ else:
 
 
 _CUSTOM_OP_REGISTERED = False
-_DEEPSEEK_V4_ARCHITECTURES = frozenset(
+# TODO: Temporary Ascend allowlist overriding the upstream breakable-graph
+# Remove once all models finish breakable-graph migration.
+_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset(
     {
+        "Glm5NextForConditionalGeneration",
         "DeepseekV4ForCausalLM",
         "DeepseekV4ForConditionalGeneration",
         "DeepSeekV4MTPModel",
@@ -104,10 +107,6 @@ _MINIMAX_M3_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
     }
-)
-# TODO: Remove the Ascend allowlist override once all models migrate to Breakable ACLGraph.
-_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = _DEEPSEEK_V4_ARCHITECTURES | frozenset(
-    {"Glm5NextForConditionalGeneration"}
 )
 QWEN_FA3_TARGETS = frozenset(
     {
