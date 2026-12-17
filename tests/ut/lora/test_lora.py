@@ -4,15 +4,18 @@ import subprocess
 import sys
 import textwrap
 from contextlib import nullcontext
-from dataclasses import fields
+from dataclasses import fields, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.config import set_current_vllm_config
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
 
 from vllm_ascend.lora.fused_moe import (
@@ -123,6 +126,36 @@ def test_moe_lora_round_robin_placement(wrapper_cls, use_ep) -> None:
         patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
         patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
         pytest.raises(ValueError, match="expert_placement_strategy='linear'") if use_ep else nullcontext(),
+    ):
+        wrapper_cls(base_layer)
+
+
+@pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
+def test_moe_lora_allows_round_robin_resolved_to_linear(wrapper_cls) -> None:
+    vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(expert_placement_strategy="round_robin"))
+    base_layer = _make_base_layer()
+    moe_config = base_layer.moe_config
+    moe_config.moe_parallel_config = replace(
+        FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=2, all2all_backend="flashinfer_all2allv"
+    )
+    expert_map = ExpertMapManager(
+        max_num_batched_tokens=16,
+        top_k=moe_config.experts_per_token,
+        global_num_experts=moe_config.num_experts,
+        num_redundant_experts=0,
+        num_expert_group=1,
+        moe_parallel_config=moe_config.moe_parallel_config,
+        placement_strategy=vllm_config.parallel_config.expert_placement_strategy,
+        enable_eplb=False,
+    )
+    assert expert_map.placement_strategy == "linear"
+
+    moe_config.num_local_experts = expert_map.local_num_experts
+    base_layer.expert_placement_strategy = expert_map.placement_strategy
+    with (
+        set_current_vllm_config(vllm_config),
+        patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
+        patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
     ):
         wrapper_cls(base_layer)
 
