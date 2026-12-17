@@ -39,8 +39,8 @@ name: PR CI
 #     ├─> pre-commit             (basic, or e2e when ci-basic is not green)
 #     ├─> codeql                 (basic, or e2e when ci-basic is not green; skipped on docs-only)
 #     ├─> select-tests           (all modes; includes precision-test@v1.1.5 canary in basic)
-#     │     ├─> cpu-ut
-#     │     └─> prepare-csrc-cache ─> run-selected-tests (+ upstream)
+#     │     ├─> unit-test
+#     │     └─> prepare-csrc-cache ─> end-to-end-test (+ end-to-end-test-upstream)
 #     └─> publish-suite-status   (bare CPU, no container: suite verdict, status
 #                                 publish, delayed a5/m2m fan-out, in-place ci-gate)
 #
@@ -702,8 +702,8 @@ jobs:
           source-dir: ./vllm-ascend/covstub
           map-file: test_case_map.json
 
-  cpu-ut:
-    name: cpu-ut (vllm@${{ matrix.vllm }})
+  unit-test:
+    name: unit-test (vllm@${{ matrix.vllm }})
     needs: [prepare, select-tests, codeql]
     if: >-
       ${{
@@ -759,8 +759,8 @@ jobs:
       base_ref: ${{ needs.prepare.outputs.base_ref }}
       base_sha: ${{ needs.select-tests.outputs.base_sha }}
 
-  run-selected-tests:
-    needs: [prepare, pre-commit, select-tests, cpu-ut, prepare-csrc-cache]
+  end-to-end-test:
+    needs: [prepare, pre-commit, select-tests, unit-test, prepare-csrc-cache]
     if: >-
       ${{
         !cancelled() &&
@@ -774,7 +774,7 @@ jobs:
             needs.prepare-csrc-cache.result == 'success' &&
             (
               needs.select-tests.outputs.has_ut != 'true' ||
-              needs.cpu-ut.result == 'success' ||
+              needs.unit-test.result == 'success' ||
               (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'false')
             ) &&
             (
@@ -788,7 +788,7 @@ jobs:
           )
         )
       }}
-    name: run-selected-tests (vllm@${{ matrix.vllm_version }})
+    name: end-to-end-test (vllm@${{ matrix.vllm_version }})
     strategy:
       fail-fast: false
       matrix:
@@ -801,8 +801,8 @@ jobs:
       base_sha: ${{ needs.select-tests.outputs.base_sha }}
       test_groups: ${{ needs.select-tests.outputs.test_groups }}
 
-  run-selected-tests-upstream:
-    needs: [prepare, pre-commit, select-tests, cpu-ut, prepare-csrc-cache]
+  end-to-end-test-upstream:
+    needs: [prepare, pre-commit, select-tests, unit-test, prepare-csrc-cache]
     if: >-
       ${{
         !cancelled() &&
@@ -813,7 +813,7 @@ jobs:
         needs.prepare-csrc-cache.result == 'success' &&
         (
           needs.select-tests.outputs.has_ut != 'true' ||
-          needs.cpu-ut.result == 'success' ||
+          needs.unit-test.result == 'success' ||
           needs.prepare.outputs.basic_missing == 'false'
         ) &&
         needs.prepare.outputs.has_main2main != 'true' &&
@@ -822,7 +822,7 @@ jobs:
         (needs.prepare.outputs.basic_missing == 'false' || needs.pre-commit.result == 'success') &&
         needs.select-tests.outputs.has_tests == 'true'
       }}
-    name: run-selected-tests-upstream (vllm@${{ matrix.vllm_version }})
+    name: end-to-end-test-upstream (vllm@${{ matrix.vllm_version }})
     strategy:
       matrix:
         vllm_version:
@@ -839,7 +839,7 @@ jobs:
 
   publish-suite-status:
     name: Publish suite status
-    needs: [prepare, pre-commit, codeql, select-tests, cpu-ut, run-selected-tests, run-selected-tests-upstream]
+    needs: [prepare, pre-commit, codeql, select-tests, unit-test, end-to-end-test, end-to-end-test-upstream]
     if: ${{ !cancelled() && needs.prepare.outputs.proceed == 'true' }}
     runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 15
@@ -857,11 +857,11 @@ jobs:
           PRE_COMMIT_RESULT: ${{ needs.pre-commit.result }}
           CODEQL_RESULT: ${{ needs.codeql.result }}
           SELECT_RESULT: ${{ needs.select-tests.result }}
-          CPU_UT_RESULT: ${{ needs.cpu-ut.result }}
+          UNIT_TEST_RESULT: ${{ needs.unit-test.result }}
           HAS_UT: ${{ needs.select-tests.outputs.has_ut }}
           HAS_TESTS: ${{ needs.select-tests.outputs.has_tests }}
-          E2E_RESULT: ${{ needs.run-selected-tests.result }}
-          UPSTREAM_RESULT: ${{ needs.run-selected-tests-upstream.result }}
+          E2E_RESULT: ${{ needs.end-to-end-test.result }}
+          UPSTREAM_RESULT: ${{ needs.end-to-end-test-upstream.result }}
           COVERAGE_CONFIG_ERRORS: ${{ needs.select-tests.outputs.coverage_config_errors }}
         run: |
           python3 - <<'PY'
@@ -890,10 +890,10 @@ jobs:
                       problems.append(f"{name} ended as '{result}'")
               if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") != "success":
                   problems.append(f"codeql ended as '{env('CODEQL_RESULT')}'")
-              if env("HAS_UT") == "true" and env("CPU_UT_RESULT") != "success" and (
+              if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
                   env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
               ):
-                  problems.append(f"cpu-ut ended as '{env('CPU_UT_RESULT')}'")
+                  problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
               coverage_errors = env("COVERAGE_CONFIG_ERRORS")
               if coverage_errors:
                   problems.append(coverage_errors.splitlines()[0])
@@ -916,11 +916,11 @@ jobs:
                       if env("SELECT_RESULT") != "success":
                           tier_ok = False
                           problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
-                      if env("HAS_UT") == "true" and env("CPU_UT_RESULT") != "success" and (
+                      if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
                           env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
                       ):
                           tier_ok = False
-                          problems.append(f"cpu-ut ended as '{env('CPU_UT_RESULT')}'")
+                          problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
                       coverage_errors = env("COVERAGE_CONFIG_ERRORS")
                       if coverage_errors:
                           tier_ok = False
@@ -943,8 +943,8 @@ jobs:
                   has_tests = env("HAS_TESTS") == "true"
                   if has_tests:
                       for name, result in (
-                          ("run-selected-tests", env("E2E_RESULT")),
-                          ("run-selected-tests-upstream", env("UPSTREAM_RESULT")),
+                          ("end-to-end-test", env("E2E_RESULT")),
+                          ("end-to-end-test-upstream", env("UPSTREAM_RESULT")),
                       ):
                           if result != "success":
                               problems.append(
@@ -985,7 +985,7 @@ jobs:
                   reason = (
                       "The A5 test suite ended as '"
                       + env("E2E_RESULT")
-                      + "', expected 'success'. Open the run-selected-tests job above for details."
+                      + "', expected 'success'. Open the end-to-end-test job above for details."
                   )
                   emit("state", "failure")
                   emit("reason", reason)
@@ -1002,13 +1002,13 @@ jobs:
                   problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
               if env("COVERAGE_CONFIG_ERRORS"):
                   problems.append(env("COVERAGE_CONFIG_ERRORS").splitlines()[0])
-              if env("HAS_UT") == "true" and env("CPU_UT_RESULT") != "success":
-                  problems.append(f"cpu-ut ended as '{env('CPU_UT_RESULT')}'")
+              if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success":
+                  problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
               if env("HAS_TESTS") == "true" and env("E2E_RESULT") != "success":
                   problems.append(
                       "The 'main2main' dual-version E2E suite ended as '"
                       + env("E2E_RESULT")
-                      + "', expected 'success'. Open the run-selected-tests matrix above and fix the failing test(s)."
+                      + "', expected 'success'. Open the end-to-end-test matrix above and fix the failing test(s)."
                   )
               if env("HAS_TESTS") != "true" and not problems:
                   problems.append("the 'all' selection produced no tests; the dual-vLLM suite cannot pass without running anything")
