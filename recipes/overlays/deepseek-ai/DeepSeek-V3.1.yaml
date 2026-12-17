@@ -32,8 +32,6 @@ variants:
       - '1024'
       - '--compilation-config'
       - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
-      - '--additional-config'
-      - '{"scheduler_config":{"enable_balance_scheduling":true}}'
     extra_env:
       VLLM_ENGINE_READY_TIMEOUT_S: '7200'
       HCCL_OP_EXPANSION_MODE: AIV

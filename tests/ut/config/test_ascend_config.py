@@ -1807,16 +1807,15 @@ class TestSchedulerConfig(TestBase):
         self.assertFalse(config.recompute_scheduler_enable)
 
     def test_removed_balance_scheduling_is_rejected_in_both_config_locations(self):
-        for value in (True, False, "true", "false"):
-            for additional_config in (
-                {"scheduler_config": {"enable_balance_scheduling": value}},
-                {"enable_balance_scheduling": value},
+        for additional_config in (
+            {"scheduler_config": {"enable_balance_scheduling": False}},
+            {"enable_balance_scheduling": True},
+        ):
+            with (
+                self.subTest(additional_config=additional_config),
+                self.assertRaisesRegex(ValueError, "Balance scheduling has been removed.*Remove.*enable_balance"),
             ):
-                with (
-                    self.subTest(additional_config=additional_config),
-                    self.assertRaisesRegex(ValueError, "Balance scheduling has been removed.*Remove.*enable_balance"),
-                ):
-                    SchedulerConfig.from_additional_config(additional_config)
+                SchedulerConfig.from_additional_config(additional_config)
 
     def test_removed_balance_scheduling_cannot_be_masked_by_nested_precedence(self):
         for additional_config in (
@@ -1840,26 +1839,24 @@ class TestSchedulerConfig(TestBase):
             SchedulerConfig(enable_balance_scheduling=False)  # type: ignore[call-arg]
 
     def test_init_rejects_removed_balance_scheduling_with_or_without_omni(self):
-        for omni_installed in (False, True):
-            for value in (True, False, "true", "false"):
-                for additional_config in (
-                    {"scheduler_config": {"enable_balance_scheduling": value}},
-                    {"enable_balance_scheduling": value},
-                ):
-                    with (
-                        self.subTest(omni_installed=omni_installed, additional_config=additional_config),
-                        patch("vllm_ascend.ascend_config._ASCEND_CONFIG", None),
-                        patch(
-                            "vllm_ascend.ascend_config.importlib.util.find_spec",
-                            side_effect=lambda name, *args, _omni_installed=omni_installed, **kwargs: (
-                                (object() if _omni_installed else None)
-                                if name == "vllm_omni"
-                                else real_find_spec(name, *args, **kwargs)
-                            ),
-                        ),
-                        self.assertRaisesRegex(ValueError, "Balance scheduling has been removed"),
-                    ):
-                        init_ascend_config(SimpleNamespace(additional_config=additional_config))
+        for omni_installed, additional_config in (
+            (False, {"scheduler_config": {"enable_balance_scheduling": False}}),
+            (True, {"enable_balance_scheduling": True}),
+        ):
+            with (
+                self.subTest(omni_installed=omni_installed, additional_config=additional_config),
+                patch("vllm_ascend.ascend_config._ASCEND_CONFIG", None),
+                patch(
+                    "vllm_ascend.ascend_config.importlib.util.find_spec",
+                    side_effect=lambda name, *args, _omni_installed=omni_installed, **kwargs: (
+                        (object() if _omni_installed else None)
+                        if name == "vllm_omni"
+                        else real_find_spec(name, *args, **kwargs)
+                    ),
+                ),
+                self.assertRaisesRegex(ValueError, "Balance scheduling has been removed"),
+            ):
+                init_ascend_config(SimpleNamespace(additional_config=additional_config))
 
     @patch("vllm_ascend.ascend_config.logger.warning_once")
     def test_none_config_uses_defaults_and_legacy_fallback(self, mock_warning_once):

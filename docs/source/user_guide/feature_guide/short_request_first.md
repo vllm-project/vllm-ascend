@@ -125,7 +125,7 @@ ShortRequestFirst also emits an aggregate stats log every 5s so queue behavior i
 
 ShortRequestFirst changes only the waiting-queue policy. It requires FCFS scheduling and supports both synchronous and asynchronous scheduling. It is not supported with batch-job-aware scheduling or on PD-disaggregated D nodes (`kv_role='kv_consumer'`).
 
-ShortRequestFirst installs its waiting queue while delegating request scheduling to vLLM. Synchronous ShortRequestFirst requires the standard vLLM scheduler and rejects custom `scheduler_cls` overrides or diffusion scheduling at startup.
+ShortRequestFirst installs its waiting queue while delegating request scheduling to vLLM. Both synchronous and asynchronous modes reject custom `scheduler_cls` overrides and diffusion scheduling at startup.
 
 ## Minimal examples
 

@@ -199,7 +199,7 @@ variants:
     - --mm-encoder-tp-mode
     - data
     - --additional-config
-    - '{"scheduler_config":{"enable_balance_scheduling":true},"enable_mlapo":true,"enable_flashcomm1":true}'
+    - '{"enable_mlapo":true,"enable_flashcomm1":true}'
     extra_env:
       HCCL_OP_EXPANSION_MODE: AIV
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
@@ -250,7 +250,7 @@ guide_sections:
     \ \\\n    --tensor-parallel-size 4 \\\n    --data-parallel-size 4 \\\n    --no-enable-prefix-caching \\\n    --enable-expert-parallel \\\n    --port 8000 \\\n    --max-num-seqs 4 \\\n    --max-model-len\
     \ 15000 \\\n    --max-num-batched-tokens 16384 \\\n    --gpu-memory-utilization 0.87 \\\n    --seed 42 \\\n    --compilation-config '{\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}' \\\n    --profiler-config\
     \ '{\"profiler\": \"torch\", \"torch_profiler_dir\": \"./vllm_profile\", \"torch_profiler_with_stack\": true}' \\\n    --mm-processor-cache-gb 0 \\\n    --mm-encoder-tp-mode data \\\n    --additional-config\
-    \ '{\"scheduler_config\":{\"enable_balance_scheduling\":false},\"enable_mlapo\":true}'\n```\n#### Ascend PD presets\n\nOn A3 W4A8, the `ascend_pd` preset explicitly enables Ascend Router and\nMooncake\
+    \ '{\"enable_mlapo\":true}'\n```\n#### Ascend PD presets\n\nOn A3 W4A8, the `ascend_pd` preset explicitly enables Ascend Router and\nMooncake\
     \ (Ascend). It offers 1P1D TP8/DP2, one-node internal-DP, and\ntwo-node-per-role TP4/DP8 adaptations. See the preset runbook for startup\norder and validation limits. These are reference designs; the\
     \ current\nrenderer cannot represent the tutorial's two independent Prefill pools.\nThe proxy listens on 1999, and native multi-port DP uses health port 8290.\nThe container-local shared-memory setting\
     \ follows the tutorial's 1g;\nhost IPC is not required by that example and is not enabled here.\n"
@@ -309,7 +309,7 @@ presets:
     - --mm-processor-cache-gb
     - '0'
     - --additional-config
-    - '{"scheduler_config":{"enable_balance_scheduling":false},"enable_mlapo":true}'
+    - '{"enable_mlapo":true}'
     env:
       HCCL_OP_EXPANSION_MODE: AIV
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True

@@ -1352,32 +1352,29 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
                 "ShortRequestFirst scheduling is supported only on prefill or PD-mixed nodes, "
                 "not PD-disaggregated D nodes (kv_role='kv_consumer')."
             )
-        if vllm_config.scheduler_config.async_scheduling:
-            vllm_config.scheduler_config.scheduler_cls = (
-                "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstAsyncScheduler"
+        if getattr(vllm_config, "diffusion_config", None) is not None:
+            raise ValueError(
+                "ShortRequestFirst scheduling cannot be combined with diffusion_config. "
+                "Disable short_request_first_config to use the diffusion scheduler."
             )
+        scheduler_config = vllm_config.scheduler_config
+        if scheduler_config.async_scheduling:
+            default_cls = "vllm.v1.core.sched.async_scheduler.AsyncScheduler"
+            srf_cls = "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstAsyncScheduler"
         else:
-            if getattr(vllm_config, "diffusion_config", None) is not None:
-                raise ValueError(
-                    "Synchronous ShortRequestFirst scheduling cannot be combined with diffusion_config. "
-                    "Disable short_request_first_config to use the diffusion scheduler."
-                )
-            scheduler_cls = vllm_config.scheduler_config.scheduler_cls
-            if isinstance(scheduler_cls, type):
-                scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
-            if scheduler_cls not in (
-                None,
-                "vllm.v1.core.sched.scheduler.Scheduler",
-                "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstScheduler",
-            ):
-                raise ValueError(
-                    "Synchronous ShortRequestFirst scheduling cannot be combined with a custom scheduler_cls "
-                    f"({vllm_config.scheduler_config.scheduler_cls!r}). "
-                    "Disable short_request_first_config or use the default scheduler."
-                )
-            vllm_config.scheduler_config.scheduler_cls = (
-                "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstScheduler"
+            default_cls = "vllm.v1.core.sched.scheduler.Scheduler"
+            srf_cls = "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstScheduler"
+
+        scheduler_cls = scheduler_config.scheduler_cls
+        if isinstance(scheduler_cls, type):
+            scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
+        if scheduler_cls not in (None, default_cls, srf_cls):
+            raise ValueError(
+                "ShortRequestFirst scheduling cannot be combined with a custom scheduler_cls "
+                f"({scheduler_config.scheduler_cls!r}). "
+                "Disable short_request_first_config or use the default scheduler."
             )
+        scheduler_config.scheduler_cls = srf_cls
 
     dyntra_lb_config = scheduler_extension_config.dyntra_lb_config
     if dyntra_lb_config.enabled:

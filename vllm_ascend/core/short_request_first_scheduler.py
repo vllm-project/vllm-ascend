@@ -28,9 +28,11 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
+    TalliedRequestQueue,
     create_request_queue,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.ascend_config import init_ascend_config
@@ -102,14 +104,19 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         immediate_predicate: Callable[[Request], bool] | None = None,
         *,
         short_queue_policy: Literal["fcfs", "sjf"] = "fcfs",
+        tally: QueuedWorkloadTally | None = None,
     ) -> None:
         self.policy = policy
         self.threshold = threshold
         self.long_max_wait_ms = long_max_wait_ms
         self.immediate_predicate = immediate_predicate
-        self._immediate_queue = create_request_queue(policy)
-        self._short_queue = _SJFRequestQueue() if short_queue_policy == "sjf" else create_request_queue(policy)
-        self._long_queue = create_request_queue(policy)
+        self._immediate_queue = create_request_queue(policy, tally)
+        if short_queue_policy == "sjf":
+            sjf_queue = _SJFRequestQueue()
+            self._short_queue: RequestQueue = sjf_queue if tally is None else TalliedRequestQueue(sjf_queue, tally)
+        else:
+            self._short_queue = create_request_queue(policy, tally)
+        self._long_queue = create_request_queue(policy, tally)
         self._long_enqueue_at: dict[str, float] = {}
         self._prepend_counters = {"immediate": 0, "short": 0, "long": 0}
         self._dispatch_counters = {"immediate": 0, "short": 0, "long": 0}
@@ -409,6 +416,7 @@ def install_short_request_first_waiting_queue(
         long_max_wait_ms=long_max_wait_ms,
         immediate_predicate=is_recovery_request,
         short_queue_policy=short_queue_policy,
+        tally=scheduler.queued_workload_tally,
     )
     if short_queue_policy == "sjf" and getattr(scheduler, "cache_aware_window", 0) > 0:
         scheduler.cache_aware_window = 0

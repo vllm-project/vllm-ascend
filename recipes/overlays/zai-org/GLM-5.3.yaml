@@ -329,7 +329,7 @@ presets:
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
-      - '{"scheduler_config":{"enable_balance_scheduling":true},"ascend_compilation_config":{"fuse_muls_add":true},"multistream_overlap_shared_expert":true,"enable_flashcomm1":true}'
+      - '{"ascend_compilation_config":{"fuse_muls_add":true},"multistream_overlap_shared_expert":true,"enable_flashcomm1":true}'
     env:
       HCCL_IF_IP: $NODE_IP
       HCCL_SOCKET_IFNAME: $IFACE_NAME
@@ -368,7 +368,7 @@ presets:
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
-      - '{"scheduler_config":{"enable_balance_scheduling":true},"multistream_overlap_shared_expert":true,"enable_flashcomm1":true}'
+      - '{"multistream_overlap_shared_expert":true,"enable_flashcomm1":true}'
     env:
       HCCL_BUFFSIZE: '200'
   ascend_a3_w8a8c8_colocated:
@@ -409,7 +409,7 @@ presets:
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
-      - '{"scheduler_config":{"enable_balance_scheduling":true},"enable_fused_mc2":1,"enable_flashcomm1":true}'
+      - '{"enable_fused_mc2":1,"enable_flashcomm1":true}'
     env:
       HCCL_IF_IP: $NODE_IP
       HCCL_SOCKET_IFNAME: $IFACE_NAME

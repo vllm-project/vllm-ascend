@@ -5,6 +5,7 @@ import os
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import cache, partial
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -18,6 +19,7 @@ from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from tests.ut.base import TestBase
@@ -31,7 +33,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     validate_dcp_kv_interleave,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstScheduler
+from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstAsyncScheduler, ShortRequestFirstScheduler
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import (
     _validate_adaptive_verification_config,
@@ -2546,34 +2548,34 @@ class TestNPUPlatform(TestBase):
         return_value=get_hardware_profile(AscendDeviceType.A3),
     )
     @patch("vllm_ascend.ascend_config.init_ascend_config")
-    def test_check_and_update_config_short_request_first_sync_accepts_default_scheduler_classes(
+    def test_check_and_update_config_short_request_first_accepts_default_scheduler_classes(
         self, mock_init_ascend, mock_soc_version, mock_auto_detect
     ):
         from vllm_ascend import platform
 
         importlib.reload(platform)
         self.platform = platform.NPUPlatform()
-        expected_scheduler_cls = "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstScheduler"
-        for scheduler_cls in (
-            None,
-            "vllm.v1.core.sched.scheduler.Scheduler",
-            Scheduler,
-            expected_scheduler_cls,
-            ShortRequestFirstScheduler,
+        for async_scheduling, default_cls, srf_cls in (
+            (False, Scheduler, ShortRequestFirstScheduler),
+            (True, AsyncScheduler, ShortRequestFirstAsyncScheduler),
         ):
-            with self.subTest(scheduler_cls=scheduler_cls):
-                ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
-                ascend_config.scheduler_config.short_request_first_config.enabled = True
-                mock_init_ascend.return_value = ascend_config
-                vllm_config = TestNPUPlatform.mock_vllm_config()
-                vllm_config.scheduler_config.scheduler_cls = scheduler_cls
-                vllm_config.kv_transfer_config = None
+            expected_scheduler_cls = f"{srf_cls.__module__}.{srf_cls.__qualname__}"
+            default_path = f"{default_cls.__module__}.{default_cls.__qualname__}"
+            for scheduler_cls in (None, default_path, default_cls, expected_scheduler_cls, srf_cls):
+                with self.subTest(async_scheduling=async_scheduling, scheduler_cls=scheduler_cls):
+                    ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
+                    ascend_config.scheduler_config.short_request_first_config.enabled = True
+                    mock_init_ascend.return_value = ascend_config
+                    vllm_config = TestNPUPlatform.mock_vllm_config()
+                    vllm_config.scheduler_config.async_scheduling = async_scheduling
+                    vllm_config.scheduler_config.scheduler_cls = scheduler_cls
+                    vllm_config.kv_transfer_config = None
 
-                with patch.object(platform, "_fix_incompatible_config"):
-                    self.platform.check_and_update_config(vllm_config)
-                    self.platform.check_and_update_config(vllm_config)
+                    with patch.object(platform, "_fix_incompatible_config"):
+                        self.platform.check_and_update_config(vllm_config)
+                        self.platform.check_and_update_config(vllm_config)
 
-                self.assertEqual(vllm_config.scheduler_config.scheduler_cls, expected_scheduler_cls)
+                    self.assertEqual(vllm_config.scheduler_config.scheduler_cls, expected_scheduler_cls)
 
     @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
     @patch(
@@ -2581,7 +2583,7 @@ class TestNPUPlatform(TestBase):
         return_value=get_hardware_profile(AscendDeviceType.A3),
     )
     @patch("vllm_ascend.ascend_config.init_ascend_config")
-    def test_check_and_update_config_short_request_first_sync_rejects_custom_scheduler_without_overwriting(
+    def test_check_and_update_config_short_request_first_rejects_custom_scheduler_without_overwriting(
         self, mock_init_ascend, mock_soc_version, mock_auto_detect
     ):
         from vllm_ascend import platform
@@ -2592,18 +2594,19 @@ class TestNPUPlatform(TestBase):
         importlib.reload(platform)
         self.platform = platform.NPUPlatform()
         for scheduler_cls in ("custom.CustomScheduler", CustomScheduler):
-            for enabled in (False, True):
-                with self.subTest(scheduler_cls=scheduler_cls, enabled=enabled):
+            for async_scheduling, enabled in product((False, True), repeat=2):
+                with self.subTest(scheduler_cls=scheduler_cls, async_scheduling=async_scheduling, enabled=enabled):
                     ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
                     ascend_config.scheduler_config.short_request_first_config.enabled = enabled
                     mock_init_ascend.return_value = ascend_config
                     vllm_config = TestNPUPlatform.mock_vllm_config()
+                    vllm_config.scheduler_config.async_scheduling = async_scheduling
                     vllm_config.scheduler_config.scheduler_cls = scheduler_cls
                     vllm_config.kv_transfer_config = None
 
                     with patch.object(platform, "_fix_incompatible_config"):
                         if enabled:
-                            with pytest.raises(ValueError, match="Synchronous ShortRequestFirst.*custom scheduler_cls"):
+                            with pytest.raises(ValueError, match="ShortRequestFirst.*custom scheduler_cls"):
                                 self.platform.check_and_update_config(vllm_config)
                         else:
                             self.platform.check_and_update_config(vllm_config)
@@ -2616,25 +2619,26 @@ class TestNPUPlatform(TestBase):
         return_value=get_hardware_profile(AscendDeviceType.A3),
     )
     @patch("vllm_ascend.ascend_config.init_ascend_config")
-    def test_check_and_update_config_short_request_first_sync_preserves_diffusion_scheduler_selection(
+    def test_check_and_update_config_short_request_first_preserves_diffusion_scheduler_selection(
         self, mock_init_ascend, mock_soc_version, mock_auto_detect
     ):
         from vllm_ascend import platform
 
         importlib.reload(platform)
         self.platform = platform.NPUPlatform()
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
+        for async_scheduling, enabled in product((False, True), repeat=2):
+            with self.subTest(async_scheduling=async_scheduling, enabled=enabled):
                 ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
                 ascend_config.scheduler_config.short_request_first_config.enabled = enabled
                 mock_init_ascend.return_value = ascend_config
                 vllm_config = TestNPUPlatform.mock_vllm_config()
+                vllm_config.scheduler_config.async_scheduling = async_scheduling
                 vllm_config.diffusion_config = SimpleNamespace()
                 vllm_config.kv_transfer_config = None
 
                 with patch.object(platform, "_fix_incompatible_config"):
                     if enabled:
-                        with pytest.raises(ValueError, match="Synchronous ShortRequestFirst.*diffusion_config"):
+                        with pytest.raises(ValueError, match="ShortRequestFirst.*diffusion_config"):
                             self.platform.check_and_update_config(vllm_config)
                     else:
                         self.platform.check_and_update_config(vllm_config)

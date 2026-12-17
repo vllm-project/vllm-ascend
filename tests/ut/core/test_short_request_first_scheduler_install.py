@@ -16,12 +16,13 @@
 """Tests for installing ShortRequestFirst on a standard scheduler."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.core.short_request_first_scheduler import (
@@ -32,10 +33,11 @@ from vllm_ascend.core.short_request_first_scheduler import (
 )
 
 
-def make_scheduler(policy: SchedulingPolicy = SchedulingPolicy.FCFS):
+def make_scheduler(policy: SchedulingPolicy = SchedulingPolicy.FCFS, *, tally: QueuedWorkloadTally | None = None):
     return SimpleNamespace(
         policy=policy,
-        waiting=create_request_queue(policy),
+        queued_workload_tally=tally,
+        waiting=create_request_queue(policy, tally),
     )
 
 
@@ -46,8 +48,8 @@ def make_request(
     *,
     status: RequestStatus = RequestStatus.WAITING,
     num_output_tokens: int = 0,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> Mock:
+    return Mock(
         request_id=request_id,
         num_prompt_tokens=prompt_len,
         num_tokens=prompt_len + num_output_tokens,
@@ -85,6 +87,32 @@ def test_cache_aware_admission_window(policy, window, expected):
     assert scheduler.cache_aware_window == expected
     assert scheduler.cache_config.enable_prefix_caching
     assert warning.called == (window != expected)
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "sjf"])
+def test_install_preserves_queued_workload_across_all_lanes(policy):
+    tally = QueuedWorkloadTally()
+    scheduler = make_scheduler(tally=tally)
+    queue = install_short_request_first_waiting_queue(
+        scheduler, threshold=256, long_max_wait_ms=0.0, short_queue_policy=policy
+    )
+    short = make_request("short", 128)
+    long = make_request("long", 1024)
+    recovery = make_request("recovery", 512, computed=384, status=RequestStatus.PREEMPTED)
+
+    queue.add_request(long)
+    queue.add_request(short)
+    queue.prepend_request(recovery)
+    workload = tally.summary()
+    assert (workload.num_prefill_requests, workload.sum_prefill_tokens) == (2, 1152)
+    assert (workload.num_decode_requests, workload.sum_decode_kv_tokens) == (1, 384)
+
+    assert queue.pop_request() is recovery
+    assert tally.summary().num_decode_requests == 0
+    assert queue.pop_request() is short
+    assert tally.summary().sum_prefill_tokens == 1024
+    queue.remove_requests([long])
+    assert tally.summary().num_prefill_requests == 0
 
 
 def test_install_is_idempotent():
@@ -151,6 +179,7 @@ def test_scheduler_only_installs_queue_when_enabled(enabled, policy, expected, s
     def initialize_scheduler(scheduler, *args, **kwargs):
         scheduler.vllm_config = kwargs["vllm_config"]
         scheduler.policy = SchedulingPolicy.FCFS
+        scheduler.queued_workload_tally = None
         scheduler.waiting = create_request_queue(SchedulingPolicy.FCFS)
 
     with (
