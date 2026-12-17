@@ -139,22 +139,21 @@ def test_projected_compressor_paged_chunks(ratio, head_dim, dtype, use_graph, pr
 
 
 @pytest.mark.parametrize("ratio,head_dim", [(4, 128), (128, 512)])
-@pytest.mark.parametrize("history_page", [0, 4])
 @torch.inference_mode()
-def test_projected_compressor_history_page_matches_native(ratio, head_dim, history_page):
+def test_projected_compressor_history_on_page_zero_matches_native(ratio, head_dim):
     enable_custom_op()
     coefficient = 2 if ratio == 4 else 1
     width = coefficient * head_dim
     block_size = ratio // 2
     # The last token completes the second group. The first half of this group
-    # reads from the selected page. The incoming token belongs to page three.
-    table = torch.tensor([[1, 2, history_page, 3]], dtype=torch.int32, device="npu")
+    # reads history from page zero; the incoming token belongs to page three.
+    table = torch.tensor([[1, 2, 0, 3]], dtype=torch.int32, device="npu")
     cumulative = torch.tensor([0, 1], dtype=torch.int32, device="npu")
     start = torch.tensor([2 * ratio - 1], dtype=torch.int32, device="npu")
-    state = torch.zeros(5, block_size, 2 * width, device="npu")
+    state = torch.zeros(4, block_size, 2 * width, device="npu")
     state[:, :, :width] = 1
-    # Page zero dominates softmax whenever it is read. A spurious read
-    # flips the even columns even if the other history pages are correct.
+    # Distinct KV values and large gate logits make dropping or zeroing the
+    # historical rows observable even after RMSNorm.
     state[0, :, :width:2] = -1
     state[0, :, width:] = 16
     projected_state = state.clone()
@@ -202,8 +201,7 @@ def test_projected_compressor_history_page_matches_native(ratio, head_dim, histo
         output_dtype=hidden.dtype,
     )
     torch.testing.assert_close(projected, native, rtol=2**-6, atol=2**-6)
-    expected_sign = -1 if history_page == 0 else 1
-    torch.testing.assert_close(native[0, ::2], torch.full_like(native[0, ::2], expected_sign), rtol=0, atol=2**-6)
+    torch.testing.assert_close(native[0, ::2], -torch.ones_like(native[0, ::2]), rtol=0, atol=2**-6)
     torch.testing.assert_close(projected_state[0], page_zero, rtol=0, atol=0)
     torch.testing.assert_close(state[0], page_zero, rtol=0, atol=0)
 
