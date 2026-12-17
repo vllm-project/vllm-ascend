@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from contextlib import nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -33,14 +34,7 @@ from vllm_ascend.lora.fused_moe import (
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
 
-def _make_base_layer(
-    *,
-    num_local_experts=256,
-    is_act_and_mul=True,
-    shared_experts=None,
-    use_ep=False,
-    expert_placement_strategy="linear",
-):
+def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_experts=None, use_ep=False):
     return SimpleNamespace(
         moe_config=SimpleNamespace(
             hidden_dim=4096,
@@ -54,7 +48,7 @@ def _make_base_layer(
             is_act_and_mul=is_act_and_mul,
         ),
         _shared_experts=shared_experts,
-        expert_placement_strategy=expert_placement_strategy,
+        expert_placement_strategy="linear",
     )
 
 
@@ -120,26 +114,17 @@ def test_build_lora_context_propagates_ep_flag() -> None:
     assert out.use_ep is True
 
 
-@pytest.mark.parametrize(
-    ("wrapper_cls", "use_ep", "placement", "should_raise"),
-    [
-        (AscendFusedMoEWithLoRA, False, "round_robin", False),
-        (AscendFusedMoEWithLoRA, True, "linear", False),
-        (AscendFusedMoEWithLoRA, True, "round_robin", True),
-        (AscendFusedMoE3DWithLoRA, True, "round_robin", True),
-    ],
-)
-def test_ascend_moe_lora_ep_requires_linear_expert_placement(wrapper_cls, use_ep, placement, should_raise) -> None:
-    base_layer = _make_base_layer(use_ep=use_ep, expert_placement_strategy=placement)
+@pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
+@pytest.mark.parametrize("use_ep", [False, True])
+def test_moe_lora_round_robin_placement(wrapper_cls, use_ep) -> None:
+    base_layer = _make_base_layer(use_ep=use_ep)
+    base_layer.expert_placement_strategy = "round_robin"
     with (
         patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
         patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
+        pytest.raises(ValueError, match="expert_placement_strategy='linear'") if use_ep else nullcontext(),
     ):
-        if should_raise:
-            with pytest.raises(ValueError, match="expert_placement_strategy='linear'"):
-                wrapper_cls(base_layer)
-        else:
-            wrapper_cls(base_layer)
+        wrapper_cls(base_layer)
 
 
 def test_moe_lora_apply_uses_adapter_enabled() -> None:
