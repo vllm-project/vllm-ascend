@@ -3,6 +3,7 @@
 
 import torch
 
+from ..spec_decode.loopmax.config import is_loopmax, use_batch_invariant_verification
 from .default import AscendModelState
 
 
@@ -10,6 +11,9 @@ class HuginnModelState(AscendModelState):
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         self.config = vllm_config.model_config.hf_config
+        self.defer_loopmax_verification = (
+            is_loopmax(getattr(vllm_config, "speculative_config", None)) and not use_batch_invariant_verification()
+        )
         self.overrides: dict[str, int] = {}
         self.prompts: dict[str, int] = {}
         self.latents: dict[str, torch.Tensor] = {}
@@ -57,6 +61,10 @@ class HuginnModelState(AscendModelState):
     def prepare_inputs(self, input_batch, req_states):
         inputs = super().prepare_inputs(input_batch, req_states)
         if getattr(input_batch, "is_dummy", False):
+            return inputs
+        if self.defer_loopmax_verification and input_batch.num_draft_tokens:
+            # The verifier runs native decode only over the matching draft prefix.
+            inputs["defer_loopmax_verification"] = True
             return inputs
         self._prepare_latents(input_batch, inputs)
         if not self.overrides:

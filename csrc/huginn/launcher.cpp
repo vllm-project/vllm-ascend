@@ -13,15 +13,26 @@ namespace {
 #include "vector.o.inc"
 #include "gate_up.o.inc"
 #include "gate_up_nz.o.inc"
+#include "loopmax_gate_up.o.inc"
 #include "qkv.o.inc"
 #include "qkv_nz.o.inc"
+#include "loopmax_qkv.o.inc"
 #include "attn_out.o.inc"
+#include "loopmax_attn_out.o.inc"
 #include "mlp_down_nz.o.inc"
+#include "loopmax_mlp_down.o.inc"
 #include "adapter_half_fp32.o.inc"
+#include "loopmax_adapter.o.inc"
+#include "loopmax_vocab.o.inc"
 
 using at::Tensor;
 constexpr int kHidden = 5280;
 constexpr int kIntermediate = 17920;
+constexpr int kVocab = 65536;
+constexpr int kProposalRows = 16;
+constexpr int kVocabTile = 256;
+constexpr int kVocabGroups = 20;
+constexpr int kVocabRecord = 8;
 
 struct Projection {
     const unsigned char* data;
@@ -75,6 +86,18 @@ void initialize(const Tensor& anchor) {
         for (const auto& [name, p] : projections) {
             kernels.load(p.data, p.size, 0x41494343, {name});
         }
+        kernels.load(loopmax_gate_up_image, sizeof(loopmax_gate_up_image), 0x41494343,
+                     {"loopmax_gate_up_16", "loopmax_gate_up_32"});
+        kernels.load(loopmax_qkv_image, sizeof(loopmax_qkv_image), 0x41494343,
+                     {"loopmax_qkv_16", "loopmax_qkv_32"});
+        kernels.load(loopmax_mlp_down_image, sizeof(loopmax_mlp_down_image), 0x41494343,
+                     {"loopmax_mlp_down_16", "loopmax_mlp_down_32"});
+        kernels.load(loopmax_attn_out_image, sizeof(loopmax_attn_out_image), 0x41494343,
+                     {"loopmax_attn_out_16", "loopmax_attn_out_32"});
+        kernels.load(loopmax_adapter_image, sizeof(loopmax_adapter_image), 0x41494343,
+                     {"loopmax_adapter_16", "loopmax_adapter_32"});
+        kernels.load(loopmax_vocab_image, sizeof(loopmax_vocab_image), ACL_RT_BINARY_MAGIC_ELF_AICORE,
+                     {"loopmax_vocab"});
         registry.emplace(anchor.get_device(), std::move(kernels));
     } catch (...) {
         for (auto binary : kernels.binaries) aclrtBinaryUnLoad(binary);
@@ -110,6 +133,66 @@ Tensor project(const Tensor& x, const Tensor& weight, const std::string& name) {
     auto out = at::empty({1, p.output}, x.options().dtype(name == "adapter_half_fp32" ? at::kFloat : at::kBFloat16));
     submit(x, name, 20, [=] { return std::array<void*, 3>{x.data_ptr(), weight.data_ptr(), out.data_ptr()}; });
     return out;
+}
+
+Tensor loopmax_projection(const Tensor& x, const Tensor& weight, int input_width, int output_width,
+                          const char* kernel16, const char* kernel32) {
+    TORCH_CHECK(x.dim() == 2 && x.size(1) == input_width && (x.size(0) == 16 || x.size(0) == 32),
+                "LoopMax projection requires 16 or 32 Huginn rows");
+    check(x, x.device(), x.size(0) * input_width);
+    check(weight, x.device(), input_width * output_width);
+    auto out = at::empty({x.size(0), output_width}, x.options());
+    const char* kernel = x.size(0) == 16 ? kernel16 : kernel32;
+    submit(x, kernel, 20, [=] { return std::array<void*, 3>{x.data_ptr(), weight.data_ptr(), out.data_ptr()}; });
+    return out;
+}
+
+Tensor loopmax_gate_up(const Tensor& x, const Tensor& weight) {
+    return loopmax_projection(x, weight, kHidden, 2 * kIntermediate, "loopmax_gate_up_16", "loopmax_gate_up_32");
+}
+
+Tensor loopmax_qkv(const Tensor& x, const Tensor& weight) {
+    return loopmax_projection(x, weight, kHidden, 3 * kHidden, "loopmax_qkv_16", "loopmax_qkv_32");
+}
+
+Tensor loopmax_mlp_down(const Tensor& x, const Tensor& weight) {
+    return loopmax_projection(x, weight, kIntermediate, kHidden, "loopmax_mlp_down_16", "loopmax_mlp_down_32");
+}
+
+Tensor loopmax_attn_out(const Tensor& x, const Tensor& weight) {
+    return loopmax_projection(x, weight, kHidden, kHidden, "loopmax_attn_out_16", "loopmax_attn_out_32");
+}
+
+Tensor loopmax_adapter(const Tensor& state, const Tensor& embedded, const Tensor& weight) {
+    TORCH_CHECK(state.dim() == 2 && state.size(1) == kHidden
+                && (state.size(0) == 16 || state.size(0) == 32) && state.sizes() == embedded.sizes(),
+                "LoopMax adapter requires matching state and embedding matrices with 16 or 32 Huginn rows");
+    check(state, state.device(), state.size(0) * kHidden);
+    check(embedded, state.device(), state.numel());
+    check(weight, state.device(), 2 * kHidden * kHidden);
+    auto out = at::empty_like(state);
+    const char* kernel = state.size(0) == 16 ? "loopmax_adapter_16" : "loopmax_adapter_32";
+    submit(state, kernel, 20, [=] {
+        return std::array<void*, 4>{state.data_ptr(), embedded.data_ptr(), weight.data_ptr(), out.data_ptr()};
+    });
+    return out;
+}
+
+Tensor loopmax_vocab(const Tensor& x, const Tensor& weight, const Tensor& lanes) {
+    TORCH_CHECK(x.dim() == 2 && x.size(0) == kProposalRows && x.size(1) == kHidden,
+                "LoopMax vocabulary projection requires 16 Huginn rows");
+    check(x, x.device(), kProposalRows * kHidden);
+    check(weight, x.device(), kVocab * kHidden);
+    check(lanes, x.device(), kVocabTile, at::kFloat);
+    auto records = at::empty({kVocabGroups, kProposalRows, kVocabRecord}, x.options().dtype(at::kFloat));
+    // The Cube and both Vector subblocks exchange BF16 tiles in two slots per group.
+    auto workspace = at::empty({kVocabGroups * 2 * kProposalRows * kVocabTile * sizeof(uint16_t)},
+                               x.options().dtype(at::kByte));
+    submit(x, "loopmax_vocab", kVocabGroups, [=] {
+        return std::array<void*, 5>{x.data_ptr(), weight.data_ptr(), lanes.data_ptr(),
+                                    records.data_ptr(), workspace.data_ptr()};
+    });
+    return records;
 }
 
 Tensor rms(const Tensor& x, const Tensor& weight, const std::optional<Tensor>& residual) {
@@ -173,6 +256,12 @@ Tensor swiglu(const Tensor& x) {
 TORCH_LIBRARY(vllm_huginn, m) {
     m.def("initialize(Tensor anchor) -> ()");
     m.def("project(Tensor x, Tensor weight, str name) -> Tensor");
+    m.def("loopmax_gate_up(Tensor x, Tensor weight) -> Tensor");
+    m.def("loopmax_qkv(Tensor x, Tensor weight) -> Tensor");
+    m.def("loopmax_mlp_down(Tensor x, Tensor weight) -> Tensor");
+    m.def("loopmax_attn_out(Tensor x, Tensor weight) -> Tensor");
+    m.def("loopmax_adapter(Tensor state, Tensor embedded, Tensor weight) -> Tensor");
+    m.def("loopmax_vocab(Tensor x, Tensor weight, Tensor lanes) -> Tensor");
     m.def("rms(Tensor x, Tensor weight, Tensor? residual) -> Tensor");
     m.def("rms_pair(Tensor x, Tensor residual, Tensor w1, Tensor w2) -> (Tensor, Tensor)");
     m.def("rotary(Tensor x, Tensor bias, Tensor cos, Tensor sin, Tensor swap) -> (Tensor, Tensor)");
@@ -182,6 +271,12 @@ TORCH_LIBRARY(vllm_huginn, m) {
 TORCH_LIBRARY_IMPL(vllm_huginn, PrivateUse1, m) {
     m.impl("initialize", &initialize);
     m.impl("project", &project);
+    m.impl("loopmax_gate_up", &loopmax_gate_up);
+    m.impl("loopmax_qkv", &loopmax_qkv);
+    m.impl("loopmax_mlp_down", &loopmax_mlp_down);
+    m.impl("loopmax_attn_out", &loopmax_attn_out);
+    m.impl("loopmax_adapter", &loopmax_adapter);
+    m.impl("loopmax_vocab", &loopmax_vocab);
     m.impl("rms", &rms);
     m.impl("rms_pair", &rms_pair);
     m.impl("rotary", &rotary);

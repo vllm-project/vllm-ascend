@@ -32,6 +32,7 @@ class HuginnConfig(PreTrainedConfig):
         qk_bias=True,
         init_values=None,
         huginn_init_scale=1.0,
+        huginn_latent_seed: int | None = None,
         state_init="like-init",
         injection_type="linear",
         block_class_name="SandwichBlock",
@@ -59,11 +60,16 @@ class HuginnConfig(PreTrainedConfig):
         self.tie_embeddings = self.tie_word_embeddings = tie_embeddings
         self.bias = bias
         self.qk_bias = qk_bias
-        self.init_values = init_values if init_values is not None else {
-            "embed_scale": n_embd**0.5,
-            "std": (0.4 / n_embd)**0.5,
-        }
+        self.init_values = (
+            init_values
+            if init_values is not None
+            else {
+                "embed_scale": n_embd**0.5,
+                "std": (0.4 / n_embd) ** 0.5,
+            }
+        )
         self.huginn_init_scale = huginn_init_scale
+        self.huginn_latent_seed = huginn_latent_seed
         self.state_init = state_init
         self.injection_type = injection_type
         self.block_class_name = block_class_name

@@ -9,10 +9,10 @@ weights across passes. Each attention step needs its own paged KV cache.
 ## Supported features
 
 This adapter targets BF16 autoregressive text generation on one Ascend 910B3.
-It requires tensor and pipeline parallel sizes of one. Quantization and
-speculative decoding are unsupported. Keep prefix caching disabled with the
-default random initialization to prevent different requests from sharing
-a sampled state.
+It requires tensor and pipeline parallel sizes of one. Quantization is
+unsupported. Keep prefix caching disabled with the default random
+initialization to prevent different requests from sharing a sampled state.
+LoopMax is available as an opt-in for greedy decoding.
 
 ## Environment preparation
 
@@ -149,6 +149,49 @@ two-step case as well.
 ```bash
 python tests/e2e/models/huginn_continuous_probe.py
 ```
+
+## LoopMax speculative decoding
+
+LoopMax uses a trained drafter with Huginn's shared weights, a shallow
+eight-step target pass to extend proposals, and the native 32-step target
+to verify them. This configuration supports eager execution and proposal
+ACLGraph replay with one BF16 sequence on one Ascend 910B3. Keep
+asynchronous scheduling, prefix caching, and
+continuous compute disabled on the LoopMax engine. Each request uses 32
+recurrence steps. Requests with sampling options the drafter cannot handle
+use regular generation on the same engine.
+
+With AscendC [batch-invariant kernels](../../user_guide/feature_guide/batch_invariance.md)
+installed, use batch-invariant verification and decode-only ACLGraphs for
+the optimised configuration.
+
+```bash
+VLLM_BATCH_INVARIANT=1 vllm serve "$MODEL" --served-model-name huginn-0125 \
+  --dtype bfloat16 --generation-config vllm \
+  --max-num-seqs 1 --no-async-scheduling --no-enable-prefix-caching \
+  --max-model-len 4096 --max-num-batched-tokens 1024 --block-size 128 \
+  --kv-cache-memory-bytes 16106127360 \
+  --speculative-config '{"method":"loopmax","model":"haiquanlu/Huginn-0125-LoopMax"}' \
+  --compilation-config '{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1],"max_decode_cudagraph_capture_tokens":32}' \
+  --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
+```
+
+The worker logs 'LoopMax uses batched target verification' when AscendC
+batch-invariant verification is active. It replays proposal graphs sized
+by the number of KV pages and a 32-row target graph for full verification
+windows. The drafter and shallow check use C220 kernels when the device
+and library checks pass.
+
+The drafter model can be a local checkpoint directory. Use
+`temperature=0` for greedy requests. For a parity comparison, run plain
+Huginn with the same arithmetic and `--hf-overrides '{"huginn_latent_seed":0}'`.
+Different BF16 execution shapes can select different tokens when two
+logits are close, including under matched batch-invariant settings.
+
+Eager execution uses `--enforce-eager` in place of the graph options. With
+native BF16 arithmetic, LoopMax verifies each checked token with the
+single-token target path. This can be slower than standalone greedy
+generation.
 
 ## Functional verification
 

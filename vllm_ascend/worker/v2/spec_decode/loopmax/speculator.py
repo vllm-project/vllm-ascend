@@ -1,0 +1,525 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+
+"""Single-request LoopMax proposal on top of MRV2's native verification."""
+
+import json
+from dataclasses import dataclass, replace
+from math import ceil
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import torch
+from huggingface_hub import snapshot_download
+from safetensors import safe_open
+from torch.nn import functional as F
+from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import set_forward_context
+from vllm.logger import logger
+from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.models.huginn import RavenAttention, RavenForCausalLM
+from vllm_ascend.models.huginn_c220 import load_kernels
+
+from .config import (
+    BLOCK_SIZE,
+    FULL_DEPTH,
+    MAX_DRAFT_TOKENS,
+    MIN_MATCH,
+    SHALLOW_DEPTH,
+    use_batch_invariant_verification,
+    validate_loopmax_runner,
+)
+from .graph import LoopMaxProposalGraph
+from .verification import shallow_extension
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+
+MAX_GRAPH_STOP_TOKENS = 32
+TARGET_REVISION = "bb6621b65e90b6a4b9b29ef88dc83866d450470c"
+
+
+@dataclass(frozen=True)
+class LoopMaxRequest:
+    req_id: str
+    stops: tuple[int, ...] | None
+    token_limit: int | None
+
+
+def load_drafter(
+    path: str, config, device: torch.device, *, revision: str | None = None
+) -> tuple[list[RavenAttention], int]:
+    directory = Path(path)
+    required = ("metadata.json", "draft_config.json", "drafter.safetensors")
+    if not directory.is_dir():
+        directory = Path(snapshot_download(path, revision=revision, allow_patterns=list(required)))
+    metadata = json.loads((directory / "metadata.json").read_text())
+    architecture = json.loads((directory / "draft_config.json").read_text())
+    loops = architecture.get("draft_loops")
+    expected = {
+        "target_model": "tomg-group-umd/huginn-0125",
+        "target_revision": TARGET_REVISION,
+        "memory_loop": FULL_DEPTH,
+        "block_size": BLOCK_SIZE,
+        "mask_token_id": 0,
+        "dtype": "bfloat16",
+        "drafter_architecture": "huginn_attention",
+        "draft_loops": loops,
+    }
+    expected_layout = {
+        "draft_arch": "huginn_attention",
+        "block_size": BLOCK_SIZE,
+        "memory_loop": FULL_DEPTH,
+        "prelude_layers": 2,
+        "core_layers": 4,
+        "coda_layers": 2,
+        "mask_token_id": 0,
+        "per_loop_kv": "full",
+        "prefix_kv": "native_post_rope",
+        "prefix_visibility": "strict_before_anchor",
+        "in_block_attention": "bidirectional",
+        "latent_init": "position_matched_truncated_normal_v1",
+        "latent_seed": 0,
+        "tail_latent_seed": 1,
+        "tail_rope": "native_extrapolation",
+        "hidden_size": config.hidden_size,
+        "head_dim": config.head_dim,
+        "num_attention_heads": config.num_attention_heads,
+        "trainable": ["Wqkv.weight", "proj.weight", "qk_bias"],
+        "draft_loops": loops,
+    }
+    contract = metadata.get("contract", {})
+    if (
+        metadata.get("format_version") != 2
+        or metadata.get("smoke_test_only")
+        or contract.get("mask_embedding") != "frozen_target_lookup"
+        or contract.get("memory_prefix") != "position < anchor"
+        or contract.get("label_alignment") != "same_position"
+        or any(contract.get("config", {}).get(k) != v for k, v in expected.items())
+        or loops not in (1, 2, 4, 8)
+        or architecture != expected_layout
+        or architecture != metadata.get("drafter_architecture_config")
+    ):
+        raise ValueError("Incompatible Huginn-0125 LoopMax drafter export")
+    with torch.device("meta"):
+        attentions = [RavenAttention(config) for _ in range(8)]
+    with safe_open(directory / "drafter.safetensors", framework="pt", device="cpu") as weights:
+        expected_keys = {
+            f"attentions.{i}.{name}"
+            for i, attention in enumerate(attentions)
+            for name, _ in attention.named_parameters()
+        }
+        if set(weights.keys()) != expected_keys:
+            raise ValueError("Unexpected Huginn LoopMax drafter weights")
+        for i, attention in enumerate(attentions):
+            state = {}
+            for name, parameter in attention.named_parameters():
+                tensor = weights.get_tensor(f"attentions.{i}.{name}")
+                if name == "qk_bias" and tensor.ndim == 4:
+                    tensor = tensor.squeeze(1)
+                if tensor.dtype != torch.bfloat16 or tensor.shape != parameter.shape:
+                    raise ValueError(f"Invalid Huginn LoopMax tensor attentions.{i}.{name}")
+                state[name] = tensor
+            attention.load_state_dict(state, assign=True)
+            attention.requires_grad_(False).eval().to(device)
+    return attentions, loops
+
+
+class PrefixAttention:
+    """Read committed native KV pages and keep proposed KV in tensors local to a draft."""
+
+    def __init__(self, pages: torch.Tensor, prefix_length: torch.Tensor, heads: int, head_dim: int):
+        self.pages = pages
+        self.prefix_length = prefix_length
+        self.heads = heads
+        self.head_dim = head_dim
+
+    def apply(
+        self,
+        layer: "Attention",
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        causal: bool,
+        staged: tuple[torch.Tensor, torch.Tensor] | None = None,
+        staged_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        key_cache, value_cache = layer.kv_cache
+        if key_cache.ndim != 4 or key_cache.shape[-2:] != (self.heads, self.head_dim):
+            raise ValueError("LoopMax requires native page-major NHD KV")
+        key_prefix = key_cache.index_select(0, self.pages).flatten(0, 1)
+        value_prefix = value_cache.index_select(0, self.pages).flatten(0, 1)
+        key = key.view(-1, self.heads, self.head_dim)
+        value = value.view_as(key)
+        query = query.view_as(key)
+        rows = query.shape[0]
+        context = torch.arange(key_prefix.shape[0], device=query.device) < self.prefix_length
+        current = torch.ones((rows, rows), dtype=torch.bool, device=query.device)
+        if causal:
+            current = current.tril()
+        keys = [key_prefix, key]
+        values = [value_prefix, value]
+        mask = [context.expand(rows, -1), current]
+        if staged is not None:
+            assert staged_rows is not None
+            keep = torch.arange(staged[0].shape[0], device=query.device) < staged_rows
+            keys.insert(1, staged[0].view_as(key))
+            values.insert(1, staged[1].view_as(value))
+            mask.insert(1, keep.expand(rows, -1))
+        keys_tensor, values_tensor = torch.cat(keys), torch.cat(values)
+        visible = torch.cat(mask, dim=1)
+
+        if query.device.type == "npu":
+            # Draft and shallow checks only propose tokens. Use the regular
+            # masked BSND operator even when the full-depth target runs with
+            # batch-invariant attention.
+            output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+                query.unsqueeze(0),
+                keys_tensor.unsqueeze(0),
+                values_tensor.unsqueeze(0),
+                num_heads=self.heads,
+                num_key_value_heads=self.heads,
+                input_layout="BSND",
+                atten_mask=~visible,
+                scale=self.head_dim**-0.5,
+                sparse_mode=0,
+                pre_tokens=2147483647,
+                next_tokens=2147483647,
+            )
+            return output.reshape(rows, -1)
+        output = F.scaled_dot_product_attention(
+            query.transpose(0, 1).unsqueeze(0),
+            keys_tensor.transpose(0, 1).unsqueeze(0),
+            values_tensor.transpose(0, 1).unsqueeze(0),
+            attn_mask=visible,
+        )
+        return output.squeeze(0).transpose(0, 1).reshape(rows, -1)
+
+
+class LoopMaxSpeculator(BaseSpeculator):
+    def __init__(self, vllm_config: "VllmConfig", device: torch.device):
+        validate_loopmax_runner(vllm_config)
+        self.vllm_config = vllm_config
+        self.device = device
+        self.max_context = vllm_config.model_config.max_model_len
+        self.model: RavenForCausalLM | None = None
+        self.proposal_rms_ops = None
+        self.requests: dict[int, LoopMaxRequest] = {}
+        self.offsets = torch.arange(BLOCK_SIZE, device=device)
+        self.window_offsets = torch.arange(MAX_DRAFT_TOKENS, device=device)
+        self.proposal_graphs: dict[int, LoopMaxProposalGraph] = {}
+        self.graph_enabled = False
+        self.batch_invariant_verification = use_batch_invariant_verification()
+        if self.batch_invariant_verification:
+            logger.info("LoopMax uses batched target verification with AscendC batch-invariant kernels.")
+
+    def bind_model(self, model: RavenForCausalLM) -> None:
+        if not isinstance(model, RavenForCausalLM) or not model.loopmax:
+            raise ValueError("LoopMax requires a registered Huginn-0125 target")
+        if model.transformer.wte.weight.dtype != torch.bfloat16:
+            raise ValueError("LoopMax requires BF16 Huginn-0125")
+        spec = self.vllm_config.speculative_config
+        config = self.vllm_config.model_config.hf_config
+        self.draft_weights, self.draft_loops = load_drafter(spec.model, config, self.device, revision=spec.revision)
+        for attention in self.draft_weights:
+            attention.fused_qkv_rope = model.fused_qkv_rope
+            attention.loopmax_qkv_ops = model.loopmax_qkv_ops
+            attention.loopmax_attn_out_ops = model.loopmax_attn_out_ops
+            attention.process_weights_after_loading()
+        self.heads = config.num_attention_heads
+        self.head_dim = config.head_dim
+        self.proposal_rms_ops = model.loopmax_gate_up_ops or load_kernels(
+            config, model.transformer.wte.weight, proposal_rms=True
+        )
+        self.model = model
+
+    def init_cudagraph_manager(self, cudagraph_mode) -> None:
+        self.proposal_graphs.clear()
+        self.graph_enabled = self.device.type == "npu" and cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+
+    def capture(self) -> None:
+        if not self.graph_enabled:
+            return
+        assert self.model is not None
+        page_size = self.model.cache_layers[0].kv_cache[0].shape[1]
+        max_pages = ceil(self.max_context / page_size)
+        page_counts = [1 << index for index in range((max_pages - 1).bit_length())]
+        page_counts.append(max_pages)
+        pool = torch.npu.graph_pool_handle()
+        for count in page_counts:
+            self.proposal_graphs[count] = LoopMaxProposalGraph(
+                self._draft_window, count, MAX_GRAPH_STOP_TOKENS, self.device, pool
+            )
+        logger.info("Captured Huginn LoopMax proposal ACLGraphs for page counts %s", page_counts)
+
+    def _propose_window(self, anchor, prefix_length, pages, stops):
+        if self.proposal_graphs and stops.numel() <= MAX_GRAPH_STOP_TOKENS:
+            for count, graph in self.proposal_graphs.items():
+                if count >= pages.numel():
+                    logger.info_once("Replaying Huginn LoopMax proposal ACLGraph with %d KV pages", count)
+                    return graph.replay(anchor, prefix_length, pages, stops)
+        return self._draft_window(anchor, prefix_length, pages, stops)
+
+    def reset_state(self) -> None:
+        self.requests.clear()
+
+    def update_max_model_len(self, max_model_len: int) -> None:
+        if self.max_context != max_model_len:
+            # A proposal graph captured the previous context limit and page sizes.
+            self.proposal_graphs.clear()
+            self.max_context = max_model_len
+
+    def add_request(self, req_index: int, new_req_data: "NewRequestData") -> None:
+        params = new_req_data.sampling_params
+        stops = None
+        token_limit = None
+        if (
+            params is not None
+            and new_req_data.lora_request is None
+            and params.temperature == 0
+            and not params.structured_outputs
+            and params.presence_penalty == params.frequency_penalty == 0
+            and params.repetition_penalty == 1
+            and params.min_tokens == 0
+            and params.logprobs is None
+            and getattr(params, "thinking_token_budget", None) is None
+            and not (params.logit_bias or params.allowed_token_ids or params.bad_words)
+        ):
+            stop_tokens = set(params.stop_token_ids)
+            if not params.ignore_eos:
+                stop_tokens.update(params.all_stop_token_ids)
+            stops = tuple(sorted(stop_tokens))
+            if params.max_tokens is not None:
+                token_limit = new_req_data.prompt_len + params.max_tokens
+        self.requests[req_index] = LoopMaxRequest(new_req_data.req_id, stops, token_limit)
+
+    def on_requests_finished(self, finished_req_ids: set[str]) -> None:
+        self.requests = {i: request for i, request in self.requests.items() if request.req_id not in finished_req_ids}
+
+    def _run_blocks(
+        self,
+        ids: torch.Tensor,
+        positions: torch.Tensor,
+        attention: PrefixAttention,
+        *,
+        draft: bool,
+        staged: dict[int, tuple[torch.Tensor, torch.Tensor]],
+        staged_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # Target and draft reuse the same MLPs, adapter, and coda weights. Only
+        # the eight attention modules and the logical cache layers differ.
+        model = self.model
+        assert model is not None and model.initial_states is not None
+        layers = model.transformer
+        rotation = model.rotation(positions)
+        weights = self.draft_weights if draft else [None] * 8
+        # Pass the optional kernel only through proposal calls. These blocks
+        # share weights with the full-depth verifier.
+        rms_ops = self.proposal_rms_ops
+
+        def block(layer, index, weight, hidden, save=False):
+            def attend(q, k, v):
+                if save and not draft:
+                    staged[index] = k, v
+                return attention.apply(
+                    model.cache_layers[index],
+                    q,
+                    k,
+                    v,
+                    causal=not draft,
+                    staged=staged.get(index) if draft else None,
+                    staged_rows=staged_rows,
+                )
+
+            result, _ = layer(hidden, *rotation, attend, None, draft_attention=weight, rms_ops=rms_ops)
+            return result
+
+        embedded = model.embed_input_ids(ids) * model.embed_scale
+        for i, layer in enumerate(layers.prelude):
+            embedded = block(layer, i, weights[i], embedded, save=True)
+        hidden = model.initial_states.index_select(0, positions)
+        for depth in range(self.draft_loops if draft else SHALLOW_DEPTH):
+            hidden = model.project_adapter(hidden, embedded)
+            logical_depth = FULL_DEPTH - 1 if draft else depth
+            for i, layer in enumerate(layers.core_block):
+                hidden = block(
+                    layer, 2 + 4 * logical_depth + i, weights[2 + i], hidden, save=depth == SHALLOW_DEPTH - 1
+                )
+        hidden = layers.ln_f(hidden, rms_ops=rms_ops)
+        first = model.final_coda if draft else model.shallow_coda
+        for i, layer in enumerate(layers.coda):
+            hidden = block(layer, first + i, weights[6 + i], hidden, save=True)
+        hidden = layers.ln_f(hidden, rms_ops=rms_ops)
+        return model.compute_proposal_token_ids(hidden, skip_first=draft)
+
+    def _draft_window(
+        self, anchor: torch.Tensor, prefix_length: torch.Tensor, pages: torch.Tensor, stops: torch.Tensor
+    ) -> torch.Tensor:
+        attention = PrefixAttention(pages, prefix_length, self.heads, self.head_dim)
+        mask_ids = torch.zeros(BLOCK_SIZE - 1, dtype=torch.long, device=self.device)
+        positions = (prefix_length + self.offsets).clamp(max=self.max_context - 1)
+        first = self._run_blocks(torch.cat((anchor, mask_ids)), positions, attention, draft=True, staged={})
+        staged: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        ids = torch.cat((anchor, first))
+        predictions = self._run_blocks(ids, positions, attention, draft=False, staged=staged)
+        rows, bonus, extend = shallow_extension(ids, predictions, stops, MIN_MATCH)
+        extend = extend & (prefix_length + rows + BLOCK_SIZE <= self.max_context)
+
+        # Map the verified shallow tail to the final-loop layers the drafter reads.
+        for i in range(4):
+            staged[2 + 4 * (FULL_DEPTH - 1) + i] = staged[2 + 4 * (SHALLOW_DEPTH - 1) + i]
+        assert self.model is not None
+        for i in range(2):
+            staged[self.model.final_coda + i] = staged[self.model.shallow_coda + i]
+        next_positions = (prefix_length + rows + self.offsets).clamp(max=self.max_context - 1)
+        second = self._run_blocks(
+            torch.cat((bonus, mask_ids)), next_positions, attention, draft=True, staged=staged, staged_rows=rows
+        )
+
+        suffix = torch.cat((bonus, second))
+        prefix_count = rows - 1
+        offsets = self.window_offsets
+        extended = torch.where(
+            offsets < prefix_count,
+            first[offsets.clamp(max=BLOCK_SIZE - 2)],
+            suffix[(offsets - prefix_count).clamp(0, BLOCK_SIZE - 1)],
+        )
+        first_padded = F.pad(first, (0, BLOCK_SIZE), value=-1)
+        extended = torch.where(offsets < prefix_count + BLOCK_SIZE, extended, -1)
+        result = torch.where(extend, extended, first_padded)
+        return torch.where(prefix_length + BLOCK_SIZE <= self.max_context, result, -1)
+
+    def can_verify(self, input_batch: "InputBatch") -> bool:
+        if input_batch.num_reqs != 1 or not input_batch.num_draft_tokens:
+            return False
+        request = self.requests.get(int(input_batch.idx_mapping_np[0]))
+        return request is not None and request.stops is not None
+
+    def _pages(self, input_batch: "InputBatch", attn_metadata) -> tuple[torch.Tensor, int]:
+        assert self.model is not None
+        layer = self.model.cache_layers[0]
+        page_size = layer.kv_cache[0].shape[1]
+        # The host upper bound is computed by MRV2 before the device rejection
+        # count is known. The actual prefix is masked by its device length.
+        prefix_upper = int(input_batch.seq_lens_cpu_upper_bound[0])
+        pages = attn_metadata[layer.layer_name].block_tables[0, : (prefix_upper + page_size - 1) // page_size].long()
+        return pages, page_size
+
+    def _single_token_logits(
+        self,
+        token: torch.Tensor,
+        position: torch.Tensor,
+        position_index: int,
+        row: torch.Tensor,
+        attn_metadata,
+    ) -> torch.Tensor:
+        assert self.model is not None
+        layer = self.model.cache_layers[0]
+        metadata = attn_metadata[layer.layer_name]
+        # Reuse the ordinary decode path for both the KV write and attention.
+        decode_metadata = replace(
+            metadata,
+            attn_state=AscendAttentionState.DecodeOnly,
+            num_actual_tokens=1,
+            num_decode_tokens=1,
+            num_prefills=0,
+            num_decodes=1,
+            seq_lens_list=[position_index + 1],
+            actual_seq_lengths_q=[1],
+            max_query_len=1,
+            block_tables=metadata.block_tables[:1],
+            slot_mapping=metadata.slot_mapping[row],
+        )
+        with set_forward_context(decode_metadata, self.vllm_config, num_tokens=1):
+            hidden = self.model(token, position)
+        return self.model.compute_logits(hidden)
+
+    def verify(self, input_batch: "InputBatch", attn_metadata) -> torch.Tensor:
+        """Verify drafts against native greedy decoding and keep its committed KV."""
+        rows = input_batch.logits_indices
+        tokens = input_batch.input_ids[rows]
+        positions = input_batch.positions[rows]
+        start_position = int(positions[0])
+        drafts = tokens[1:].tolist()
+        stops = self.requests[int(input_batch.idx_mapping_np[0])].stops
+        assert stops is not None
+        verified_logits = None
+        for index, row in enumerate(rows.split(1)):
+            logits = self._single_token_logits(
+                tokens[index : index + 1],
+                positions[index : index + 1],
+                start_position + index,
+                row,
+                attn_metadata,
+            )
+            if verified_logits is None:
+                verified_logits = logits.new_zeros((len(rows), logits.shape[-1]))
+            verified_logits[index : index + 1].copy_(logits)
+            if index == len(drafts):
+                break
+            predicted = int(logits.argmax())
+            if predicted != drafts[index]:
+                break
+            if predicted in stops:
+                # Commit the terminal token as a correction and leave its
+                # speculative suffix for the runner to roll back.
+                input_batch.input_ids.index_fill_(0, rows[index + 1 : index + 2], -1)
+                break
+        assert verified_logits is not None
+        return verified_logits
+
+    def propose(
+        self,
+        input_batch: "InputBatch",
+        attn_metadata,
+        slot_mappings,
+        last_hidden_states,
+        aux_hidden_states,
+        num_sampled,
+        num_rejected,
+        last_sampled,
+        next_prefill_tokens,
+        temperature,
+        seeds,
+        dp_sync_state=None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs=None,
+        is_profile: bool = False,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
+        if dummy_run or is_profile or not num_speculative_tokens:
+            return self.window_offsets.new_full((input_batch.num_reqs, MAX_DRAFT_TOKENS), -1)
+        assert self.model is not None and input_batch.num_reqs == 1
+        slot = int(input_batch.idx_mapping_np[0])
+        request = self.requests.get(slot)
+        if request is None or request.stops is None:
+            return self.window_offsets.new_full((1, MAX_DRAFT_TOKENS), -1)
+        computed = input_batch.num_computed_prefill_tokens_np[0]
+        if computed + input_batch.num_scheduled_tokens[0] < input_batch.prefill_len_np[0]:
+            # There is no sampled anchor until the final prefill chunk.
+            return self.window_offsets.new_full((1, MAX_DRAFT_TOKENS), -1)
+        if request.token_limit is not None:
+            # In the synchronous single-request runner, these CPU counters
+            # describe the committed sequence plus this step's incoming drafts.
+            committed_tokens = (
+                input_batch.num_computed_tokens_np[0]
+                + input_batch.num_scheduled_tokens[0]
+                - input_batch.num_draft_tokens
+            )
+            remaining = request.token_limit - committed_tokens
+            if remaining <= 1 or (remaining <= input_batch.num_draft_tokens + 1 and int(num_sampled[0]) >= remaining):
+                # Only an uncertain terminal step needs the sampled count.
+                return self.window_offsets.new_full((1, MAX_DRAFT_TOKENS), -1)
+        stops = torch.tensor(request.stops, dtype=torch.long, device=self.device)
+        prefix_length = input_batch.seq_lens[0] - num_rejected[0]
+        anchor = last_sampled[input_batch.idx_mapping].reshape(-1).long().clamp_min(0)
+        pages, _ = self._pages(input_batch, attn_metadata)
+        result = self._propose_window(anchor, prefix_length, pages, stops)
+        return torch.where(num_sampled.reshape(-1, 1) > 0, result.unsqueeze(0), -1)

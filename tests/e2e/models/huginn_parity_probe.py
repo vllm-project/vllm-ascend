@@ -37,13 +37,13 @@ def verify(base_url: str, graph_log: Path | None = None) -> None:
     assert sorted(choice["index"] for choice in batch) == list(range(len(prompts)))
     for choice in batch:
         prompt = prompts[choice["index"]]
-        single, = generate("completions", prompt=prompt)
+        (single,) = generate("completions", prompt=prompt)
         assert single["token_ids"] == choice["token_ids"] == CASES[prompt], (prompt, single, choice)
-    chat, = generate("chat/completions", messages=[{"role": "user", "content": prompts[0]}])
+    (chat,) = generate("chat/completions", messages=[{"role": "user", "content": prompts[0]}])
     assert chat["message"]["content"].strip()
 
     def at_depth(depth):
-        choice, = generate(
+        (choice,) = generate(
             "completions", prompt=prompts[1], max_tokens=5, ignore_eos=True, vllm_xargs={"num_steps": depth}
         )
         return choice["token_ids"]
@@ -60,7 +60,7 @@ def verify(base_url: str, graph_log: Path | None = None) -> None:
             paired = generate("completions", prompt=prompts, **options)
             assert len(paired) == 2
             for choice in paired:
-                single, = generate("completions", prompt=prompts[choice["index"]], **options)
+                (single,) = generate("completions", prompt=prompts[choice["index"]], **options)
                 assert single["token_ids"] == choice["token_ids"], (depth, single, choice)
         log = graph_log.read_text()
         for depth in (8, 16, 32):
@@ -83,9 +83,55 @@ def verify(base_url: str, graph_log: Path | None = None) -> None:
 # This repeated library prompt has a stable greedy continuation across the
 # stock and optimized BF16 benchmark runs with default initialization.
 LIBRARY = [
-    475, 4984, 286, 461, 6856, 305, 302, 3803, 1097, 259, 5830, 5723, 15200, 856, 12430, 46, 4256, 3544,
-    12073, 259, 15356, 786, 44, 259, 4241, 2596, 44, 295, 259, 8067, 286, 856, 2171, 5113, 46, 39691,
-    3709, 264, 10427, 1121, 5233, 295, 4820, 756, 5104, 337, 8607, 46, 32,
+    475,
+    4984,
+    286,
+    461,
+    6856,
+    305,
+    302,
+    3803,
+    1097,
+    259,
+    5830,
+    5723,
+    15200,
+    856,
+    12430,
+    46,
+    4256,
+    3544,
+    12073,
+    259,
+    15356,
+    786,
+    44,
+    259,
+    4241,
+    2596,
+    44,
+    295,
+    259,
+    8067,
+    286,
+    856,
+    2171,
+    5113,
+    46,
+    39691,
+    3709,
+    264,
+    10427,
+    1121,
+    5233,
+    295,
+    4820,
+    756,
+    5104,
+    337,
+    8607,
+    46,
+    32,
 ]
 
 

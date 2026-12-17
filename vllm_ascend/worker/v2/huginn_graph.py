@@ -10,6 +10,7 @@ from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from .aclgraph_utils import ModelAclGraphManager
+from .spec_decode.loopmax.config import is_loopmax, use_batch_invariant_verification
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -22,11 +23,13 @@ class HuginnGraphManager(ModelAclGraphManager):
         super().__init__(*args, **kwargs)
         config = self.vllm_config.model_config.hf_config
         self.default_steps = self.batch_steps = config.mean_recurrence
+        self.loopmax = is_loopmax(getattr(self.vllm_config, "speculative_config", None))
+        self.serial_loopmax = self.loopmax and not use_batch_invariant_verification()
         self.variants = {}
         shapes = self._capture_descs.get(CUDAGraphMode.FULL)
         if not shapes or self.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
             return
-        depths = config.decode_graph_steps()
+        depths = [self.default_steps] if self.loopmax else config.decode_graph_steps()
         for depth in depths:
             for shape in shapes:
                 self.variants[depth, shape] = HuginnDescriptor(**vars(shape), steps=depth)
@@ -48,7 +51,10 @@ class HuginnGraphManager(ModelAclGraphManager):
             return super().capture(model, model_state, *args, **kwargs)
         original = self._capture_descs
         # vLLM samples only the largest graphs during memory profiling.
-        descs = original[CUDAGraphMode.FULL][: self._max_full_descs_to_capture]
+        descs = original[CUDAGraphMode.FULL]
+        if self.serial_loopmax:
+            descs = [desc for desc in descs if desc.num_tokens == 1]
+        descs = descs[: self._max_full_descs_to_capture]
         try:
             for steps in dict.fromkeys(d.steps for d in descs):
                 model_state.capture_steps = steps
@@ -59,6 +65,16 @@ class HuginnGraphManager(ModelAclGraphManager):
             self._capture_descs = original
 
     def dispatch(self, num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len=None, num_ubatches=1):
+        if self.serial_loopmax and num_tokens > num_reqs:
+            # Multi-row target verification runs through native single-token
+            # decode. Proposal graphs are captured and replayed separately.
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=num_active_loras,
+                num_ubatches=num_ubatches,
+            )
         desc = super().dispatch(
             num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len, num_ubatches
         )
@@ -80,5 +96,10 @@ class HuginnGraphManager(ModelAclGraphManager):
 
     def run_fullgraph(self, desc):
         if isinstance(desc, HuginnDescriptor):
-            logger.info_once("Replaying Huginn decode ACLGraph with %d steps and %d tokens", desc.steps, desc.num_tokens)
+            if self.loopmax:
+                logger.info_once("Replaying Huginn LoopMax target ACLGraph with %d rows", desc.num_tokens)
+            else:
+                logger.info_once(
+                    "Replaying Huginn decode ACLGraph with %d steps and %d tokens", desc.steps, desc.num_tokens
+                )
         return super().run_fullgraph(desc)

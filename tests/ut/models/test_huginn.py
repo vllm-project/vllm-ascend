@@ -11,6 +11,18 @@ from vllm_ascend.models import huginn
 from vllm_ascend.models.huginn_config import HuginnConfig
 
 
+def test_loopmax_vocab_merge_preserves_argmax_order():
+    records = torch.zeros(3, 3, 8)
+    # Two groups tie on the first row. The remaining rows contain NaNs.
+    records[:, :, 0] = torch.tensor([[5.0, 7.0, -1.0], [5.0, 9.0, 2.0], [4.0, 11.0, 3.0]])
+    records[:, :, 1] = torch.tensor([[4, 6, 8], [100, 102, 103], [200, 201, 202]])
+    records[:, :, 2] = torch.tensor([[65536, 0, 65536], [65536, 101, 65536], [65536, 205, 204]])
+
+    ids = huginn.loopmax_vocab_token_ids(records)
+
+    torch.testing.assert_close(ids, torch.tensor([4, 0, 204]))
+
+
 def test_truncated_latents_match_legacy_inverse_cdf():
     state = torch.empty(8, dtype=torch.bfloat16)
     actual = huginn._init_truncated_latents(state, 0.1, torch.Generator().manual_seed(0))
@@ -93,6 +105,49 @@ def test_chunked_prefill_and_decode(model):
         layer.keys = layer.values = layer.keys[:, :0]
     chunks = [model(ids[i:j], pos[i:j]) for i, j in [(0, 2), (2, 4), (4, 5)]]
     torch.testing.assert_close(torch.cat(chunks), full, atol=1e-5, rtol=1e-5)
+
+
+@torch.inference_mode()
+def test_loopmax_shallow_coda_leaves_full_depth_output_unchanged(model, config):
+    hf = config.model_config.hf_config
+    hf.n_layers_in_recurrent_block = 4
+    hf.huginn_init_scale = 1
+    hf.update({"mean_recurrence": 32, "huginn_latent_seed": 0})
+    regular = huginn.RavenForCausalLM(vllm_config=config)
+    config.speculative_config = SimpleNamespace(custom_method="loopmax")
+    loopmax = huginn.RavenForCausalLM(vllm_config=config)
+    loopmax.load_state_dict(regular.state_dict())
+    ids = torch.tensor([3, 5, 2])
+    positions = torch.arange(len(ids))
+    torch.testing.assert_close(loopmax(ids, positions), regular(ids, positions), atol=0, rtol=0)
+    assert loopmax.final_coda == regular.final_coda == 130
+    assert loopmax.shallow_coda == 132
+    assert len(loopmax.cache_layers) == len(regular.cache_layers) + 2
+    for layer in loopmax.cache_layers:
+        assert layer.keys.size(1) == len(ids)
+
+
+@torch.inference_mode()
+def test_proposal_rms_kernels_are_scoped_to_the_block_call(model, monkeypatch):
+    block = model.transformer.core_block[0]
+    hidden = model.embed_input_ids(torch.arange(16))
+    cos, sin = model.rotation(torch.arange(16))
+    calls = []
+
+    def attention(q, k, v):
+        return q
+
+    def proposal_rms(x, weight, residual):
+        calls.append(residual is not None)
+        return torch.zeros_like(x)
+
+    expected, _ = block(hidden, cos, sin, attention, None)
+    monkeypatch.setattr(huginn, "dense_bf16", lambda *args: True)
+    proposal, _ = block(hidden, cos, sin, attention, None, rms_ops=SimpleNamespace(rms=proposal_rms))
+    after, _ = block(hidden, cos, sin, attention, None)
+    assert calls == [False, True, False, True]
+    assert not torch.equal(proposal, expected)
+    torch.testing.assert_close(after, expected, atol=0, rtol=0)
 
 
 def test_checkpoint_weights(model):
@@ -185,12 +240,78 @@ def test_packed_weight_reload(monkeypatch):
     assert "transformer.adapter.packed" not in model.state_dict()
 
 
+@pytest.mark.parametrize("kind", ["gate_up", "mlp_down", "qkv", "attn_out", "adapter"])
+def test_loopmax_projection_pack_and_reload(monkeypatch, kind, model):
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+    from vllm_ascend.models import huginn_c220 as backend
+
+    monkeypatch.setitem(backend._TILES, f"loopmax_{kind}", (16, 16))
+    config = SimpleNamespace(
+        hidden_size=32, intermediate_size=32, head_dim=16, num_attention_heads=2, num_key_value_heads=2, qk_bias=True
+    )
+    if kind == "adapter":
+        block = model
+        layer = nn.Linear(64, 32, bias=False)
+        model.transformer.adapter = layer
+    else:
+        block = huginn.RavenAttention(config) if kind in ("qkv", "attn_out") else huginn.RavenMLP(config)
+        layer = getattr(block, {"gate_up": "fc", "mlp_down": "proj", "qkv": "Wqkv", "attn_out": "proj"}[kind])
+    setattr(block, f"loopmax_{kind}_ops", object())
+    weight = torch.arange(layer.weight.numel(), dtype=torch.bfloat16).reshape_as(layer.weight)
+    layer.weight.data = layer.weight.data.T.contiguous().T
+    layer.weight.data.copy_(weight)
+    finalize_model_weights(block)
+    packed = layer.packed_loopmax
+    torch.testing.assert_close(packed, backend.pack_tiles(weight, 16, 16))
+
+    layer.weight.data.zero_()
+    finalize_model_weights(block)
+    assert layer.packed_loopmax is packed
+    assert torch.count_nonzero(packed) == 0
+    assert "packed_loopmax" not in layer.state_dict()
+
+
 def test_missing_library(monkeypatch, tmp_path):
     from vllm_ascend.models import huginn_c220 as backend
 
     anchor = SimpleNamespace(device=SimpleNamespace(type="npu", index=0), dtype=torch.bfloat16)
     monkeypatch.setattr(backend, "_LIBRARY", tmp_path / "absent.so")
     assert backend.load_kernels(HuginnConfig(), anchor) is None
+
+
+def test_loopmax_attention_output_accepts_contiguous_nchw(monkeypatch):
+    import torch_npu
+
+    from vllm_ascend.models import huginn_c220 as backend
+
+    def tensor(fmt, contiguous=True):
+        return SimpleNamespace(
+            device=SimpleNamespace(type="npu"),
+            dtype=torch.bfloat16,
+            ndim=2,
+            size=lambda dim: (16, 5280)[dim],
+            is_contiguous=lambda: contiguous,
+            fmt=fmt,
+        )
+
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda value: value.fmt)
+    packed = tensor(backend._ND)
+    marker = object()
+
+    class Layer:
+        packed_loopmax = packed
+
+        def __call__(self, x):
+            return x
+
+    layer = Layer()
+    ops = SimpleNamespace(loopmax_attn_out=lambda x, w: marker)
+    nchw = tensor(backend._NCHW)
+    assert backend.project(None, layer, nchw, "attn_out", loopmax_ops=ops) is marker
+    assert backend.project(None, layer, nchw, "qkv", loopmax_ops=ops) is nchw
+    strided = tensor(backend._NCHW, contiguous=False)
+    assert backend.project(None, layer, strided, "attn_out", loopmax_ops=ops) is strided
 
 
 def test_prefill_keeps_original_weights(monkeypatch):
@@ -284,6 +405,7 @@ def test_request_depth_lifecycle(model, monkeypatch, runner_state):
 
 
 def test_depth_prefix_isolation(monkeypatch):
+    from vllm.exceptions import VLLMValidationError
     from vllm.v1.engine.input_processor import InputProcessor
 
     from vllm_ascend.patch.platform.patch_huginn import install_huginn_validation
@@ -305,6 +427,13 @@ def test_depth_prefix_isolation(monkeypatch):
     assert continuous.sampling_params.skip_reading_prefix_cache
     assert default != processor.process_inputs(8, "tenant").cache_salt
     assert default != processor.process_inputs(32, "other").cache_salt
+    processor.speculative_config = SimpleNamespace(custom_method="loopmax")
+    with pytest.raises(VLLMValidationError, match="32 recurrence steps"):
+        processor.process_inputs(8, "tenant")
+    with pytest.raises(VLLMValidationError, match="continuous compute disabled"):
+        processor.process_inputs(32, "tenant", True)
+    assert processor.process_inputs(32, "tenant").cache_salt == default
+
     processor.model_config.hf_config = SimpleNamespace()
     assert processor.process_inputs(0, "tenant").cache_salt == "tenant"
 

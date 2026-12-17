@@ -23,11 +23,15 @@ def configure_kv_transfer(config) -> None:
 def register_model():
     from transformers import AutoConfig
     from vllm import ModelRegistry
+    from vllm.v1.worker.gpu.spec_decode import speculator_config
 
     from .huginn_config import HuginnConfig
 
     AutoConfig.register(HuginnConfig.model_type, HuginnConfig, exist_ok=True)
     ModelRegistry.register_model("RavenForCausalLM", "vllm_ascend.models.huginn:RavenForCausalLM")
+    speculator_config.register_speculative_method(
+        "loopmax", "vllm_ascend.worker.v2.spec_decode.loopmax.config.LoopMaxSpeculatorConfig"
+    )
 
     # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
     if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
@@ -58,8 +62,6 @@ def register_model():
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
     )
     # Ascend's DFly draft requires the target-specific Ascend speculator config.
-    from vllm.v1.worker.gpu.spec_decode import speculator_config
-
     target_configs = getattr(speculator_config, "_CONFIG_BY_TARGET_MODEL_TYPE", {}).get("dfly", {})
     if "hy_v4_flash" in target_configs:
         target_configs["hy_v4_flash"] = "vllm_ascend.models.hy_v4_flash.dfly_config.AscendFlashDFlyConfig"
