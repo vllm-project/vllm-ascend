@@ -404,8 +404,7 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
       "enable_npugraph_ex": true,
       "enable_static_kernel": false,
       "enable_super_kernel": false
-    },
-    "multistream_overlap_shared_expert": false
+    }
   }' \
   --kv-transfer-config '{
     "kv_connector": "MooncakeConnectorV2",
@@ -500,7 +499,6 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
       "enable_static_kernel": false,
       "enable_super_kernel": false
     },
-    "multistream_overlap_shared_expert": false,
     "scheduler_config": {"recompute_scheduler_enable": true}
   }' \
   --kv-transfer-config '{
