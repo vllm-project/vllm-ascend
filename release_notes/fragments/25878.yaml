@@ -1,0 +1,12 @@
+pr: 25878
+entries:
+  - category: performance
+    text: >-
+      On A3, Qwen3.5-397B with INT8 QFA and 128-token cache blocks now
+      prepares quantized attention inputs and writes the KV cache in one
+      launch at tensor parallel sizes 2, 4, 8 and 16.
+  - category: performance
+    text: >-
+      Qwen3.5 target attention with contiguous BF16 projections and a matching
+      BF16 rotary cache now looks up rotary values and adjusts normalization
+      weights during QKV splitting, avoiding separate launches on each layer.
