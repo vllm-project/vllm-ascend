@@ -48,10 +48,11 @@ per-token TND QLI fallback.
 
 The fused writer rounds K to the nearest even integer after FP32 division
 by the stored per-head scale. On A3, the device quotient can cross a
-half-integer boundary by one FP32 step. The kernel uses the quotient to
-locate that boundary and compares the input with the boundary times the
-scale, split into high and low parts. A half-ULP tolerance reproduces
-FP32 rounding before the integer tie break. This applies to both prefill
+half-integer boundary by one FP32 step. The kernel reuses a row reciprocal to
+locate a half step and splits the FP32 scale into high and low parts.
+It computes the small residual relative to that step before rescaling
+and rounding to even. The outermost steps are limited to 卤126.5 to
+keep the products finite at the BF16 maximum. This applies to both prefill
 and decode writes. See `test_qwen4_exp_c8_end_to_end` for both layouts.
 
 `store_qsa_c8_rows(compressed_cache, slots, rows)` writes strided

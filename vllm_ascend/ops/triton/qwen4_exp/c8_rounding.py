@@ -6,21 +6,14 @@ from vllm.triton_utils import tl, triton
 
 @triton.jit
 def round_c8_symmetric(x, scale):
-    # For BF16 inputs and |x/scale| <= 127, an approximate quotient
-    # suffices to locate the nearest half-integer boundary.
-    a = tl.abs(x)
-    n = tl.div_rn(a, scale).to(tl.int32)
-    half = n.to(tl.float32) + 0.5
-    # Split the FP32 scale into 16+8 bits. Both products with half
-    # (at most 8 significant bits) are exact. Near ties the two
-    # subtractions are exact by Sterbenz's lemma.
+    inv = tl.div_rn(1.0, scale)
+    # Bias only the locator toward zero by at most 0.25 codes. This keeps
+    # ties in the same interval and avoids 127.5 * scale overflowing at
+    # BF16 max. Use the unmodified reciprocal for the actual correction.
+    locator = inv * (126.75 / 127.0)
+    half = tl.floor(x * locator) + 0.5
+    # Products of a half step with the 16- and 8-bit parts are exact.
+    # Near a tie, rescale the small residual before rounding to even.
     hi = (scale.to(tl.int32, bitcast=True) & -256).to(tl.float32, bitcast=True)
-    residual = (a - half * hi) - half * (scale - hi)
-    # FP32 division rounds to half within half an ulp. At 0.5 the
-    # lower interval is shorter but both choices round to zero.
-    exponent = half.to(tl.int32, bitcast=True) & 0x7F800000
-    eps = (exponent - (24 << 23)).to(tl.float32, bitcast=True)
-    tol = scale * eps
-    up = tl.where((n & 1) == 0, residual > tol, residual >= -tol)
-    mag = (n + up.to(tl.int32)).to(tl.float32)
-    return tl.where(x < 0.0, -mag, mag)
+    residual = (x - half * hi) - half * (scale - hi)
+    return tl.extra.cann.libdevice.nearbyint(half + residual * inv)
