@@ -551,6 +551,14 @@ class TestDSAMetadataBuilders(TestCase):
                 self.assertIsNotNone(req.qli_metadata)
                 self.assertIsNotNone(req.start_pos)
                 self.assertIs(req.vision_swa_indices, indices)
+        with (
+            patch.object(dsa_v1, "split_decodes_and_prefills", return_value=(0, 1, 0, 2)),
+            patch.object(dsa_v1, "build_vision_bidirectional_swa_indices") as mock_vision_swa,
+        ):
+            empty_common = self.common.replace(causal=True, mm_req_doc_ranges={0: []})
+            empty_req = builder.build(0, empty_common, common_ratio_to_sas_metadata={}, build_query=False).req_metadata
+        mock_vision_swa.assert_not_called()
+        self.assertIsNone(empty_req.vision_swa_indices)
 
     def test_pcp_role_outputs_and_sharing_across_real_builders(self):
         for role, ratio in (("State", 4), ("SWA", 0), ("Attention", 4), ("Attention", 128), ("Indexer", 4)):

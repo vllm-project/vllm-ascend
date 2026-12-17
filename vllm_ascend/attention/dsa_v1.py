@@ -1847,7 +1847,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             > 0
             else 0
         )
-        if has_prefill and max_image_tokens > 0 and mm_ranges:
+        if has_prefill and max_image_tokens > 0 and mm_ranges and any(mm_ranges.values()):
             actual_reqs = num_reqs if num_actual_reqs is None else num_actual_reqs
             vision_swa_indices, _ = build_vision_bidirectional_swa_indices(
                 block_table=self.block_table[:actual_reqs],
