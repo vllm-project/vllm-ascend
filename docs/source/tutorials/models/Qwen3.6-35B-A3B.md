@@ -989,18 +989,15 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     {
       "kv_connector": "MultiConnector",
       "kv_role": "kv_consumer",
-      "kv_load_failure_policy": "fail",
       "kv_port": "56460",
       "engine_id": "6",
       "kv_connector_extra_config": {
-        "ascend_local_comm_res_path": "/etc/hixlep",
         "connectors": [
           {
             "kv_connector": "MooncakeConnectorV2",
             "kv_buffer_device": "npu",
             "kv_role": "kv_consumer",
             "kv_port": "56460",
-            "engine_id": "6",
             "kv_connector_extra_config": {
               "prefill": {
                 "dp_size": 1,
@@ -1018,8 +1015,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
             "kv_connector_extra_config": {
               "backend": "memcache",
               "lookup_rpc_port": "1",
-              "use_layerwise": false,
-              "enable_lookup": false
+              "use_layerwise": false
             }
           }
         ]
