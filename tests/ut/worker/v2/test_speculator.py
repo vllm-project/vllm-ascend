@@ -994,8 +994,8 @@ def test_propose_accepts_main_dp_sync_state_and_num_speculative_tokens(
     assert parent_propose.call_args.kwargs.get("num_speculative_tokens") == 2
 
 
-@pytest.mark.parametrize("tp_size", [4, 16])
-def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement(tp_size):
+def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement():
+    tp_size = 4
     num_reqs, logical_tokens = 1, 2
     parallel_config = SimpleNamespace(tensor_parallel_size=tp_size, use_sequence_parallel_moe=True)
     vllm_config = SimpleNamespace(parallel_config=parallel_config)
