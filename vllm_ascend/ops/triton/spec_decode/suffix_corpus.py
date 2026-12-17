@@ -83,13 +83,14 @@ def _corpus_draft(
     dup = (cpos[:, None] == cpos[None, :]) & ok[:, None] & (newer | same_entry_earlier)
     ok = ok & (tl.max(dup.to(tl.int32), axis=0) == 0)
 
+    # Keep corpus tokens in int32 to avoid A5 int64 vector selects during voting.
     # Continuations, cut at the first document separator.
     cont_pos = cpos[:, None] + k_iota[None, :]
     cont = tl.load(
         corpus_ptr + tl.minimum(cont_pos, corpus_len - 1),
         mask=ok[:, None] & (k_iota[None, :] < K) & (cont_pos < corpus_len),
         other=DOCUMENT_SEPARATOR,
-    ).to(tl.int64)
+    )
     # A5 can miscompile the compare/cumsum/select path for narrow rows
     # (K_PO2=2 or 4). Find the first separator instead of scanning its mask.
     stop = tl.min(tl.where(cont < 0, k_iota[None, :], K), axis=1)
@@ -105,7 +106,7 @@ def _corpus_draft(
     best_den = tl.full((), 1, tl.int64)
     best_len = tl.zeros((), tl.int64)
     best_n = tl.zeros((), tl.int64)
-    best_chain = tl.zeros([K_PO2], tl.int64)
+    best_chain = tl.zeros([K_PO2], tl.int32)
     for i in range(NUM_CANDIDATES):
         sel = c_iota == i
         if tl.sum(tl.where(sel, first.to(tl.int32), 0), axis=0) > 0:
@@ -115,7 +116,7 @@ def _corpus_draft(
             go = match_len > 0
             num = tl.zeros((), tl.int64)
             n_emit = tl.zeros((), tl.int64)
-            chain = tl.zeros([K_PO2], tl.int64)
+            chain = tl.zeros([K_PO2], tl.int32)
             for d in tl.static_range(K):
                 col = tl.sum(tl.where(k_iota[None, :] == d, cont, 0), axis=1)
                 has = alive & (col >= 0)

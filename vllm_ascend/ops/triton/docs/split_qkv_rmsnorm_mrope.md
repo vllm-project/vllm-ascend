@@ -12,8 +12,7 @@
   heads and norm weights, select rotary values, compute Q/K and write outputs.
 - **Caller**: the QSA `AscendQwen4ExpQSAAttention._project_qkv_gate` uses the new
   direct-position mode. Other shared callers may retain the legacy mode.
-- **Supported modes**: NPU shared operator; new QSA-mode tests select A3 only.
-  No new cross-device or cross-model validation is claimed by this document.
+- **Supported modes**: NPU shared operator. QSA direct-position tests target A2, A3 and A5.
 
 ## Parameters
 
@@ -98,7 +97,7 @@ BF16/FP32 weights, Q heads 2/12, KV heads 1, head size 256, partial width 64,
 and graph replay. These cases target direct-position mode and do not validate
 every shared caller.
 
-Additional A3/A5 device tests cover caller-owned gate output and explicit unit
+Additional A2/A3/A5 device tests cover caller-owned gate output and explicit unit
 offset in gathered/direct-position modes at 0/1/32/129/3584 tokens, using local
 12-head QSA geometry. These compare all Q/K/V/gate outputs exactly against the
 legacy gathered-cache launch with materialized effective weights. The tests
