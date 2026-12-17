@@ -369,14 +369,13 @@ class MooncakeBackend(Backend):
                     )
             if getattr(cache_config, "prefix_match_unit", None) is not None:
                 raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
-        # Stamped by the planning patch from every worker's projected groups.
-        owner_stages = getattr(kv_cache_config, "pp_group_owner_stages", None)
+        pp_size = parallel.pipeline_parallel_size
+        owner_stages = mooncake_layerwise.get_pp_group_owner_stages(kv_cache_config, pp_size)
         mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel, owner_stages)
         if stacked_cp:
             namespace = mooncake_layerwise.stacked_cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
         else:
             namespace = mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
-        pp_size = parallel.pipeline_parallel_size
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         if pp_size > 1:
             logger.info(
@@ -408,14 +407,14 @@ class MooncakeBackend(Backend):
                 )
 
             return LayerwiseKeyBuilder(
-                make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages or {}
+                make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages
             )
 
         def make_single_group_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return mooncake_layerwise.make_block_key(model_name, block_hash, head, namespace=namespace, pp_rank=stage)
 
         return LayerwiseKeyBuilder(
-            make_single_group_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages or {}
+            make_single_group_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages
         )
 
     @classmethod

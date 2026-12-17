@@ -69,7 +69,7 @@ The workflow matrices are:
 - `.github/workflows/configs/nightly_config.yaml`
 - `.github/workflows/configs/weekly_config.yaml`
 
-The `name` in a matrix entry is the identifier used by `/nightly` and `/weekly`.
+The `name` in a matrix entry is the identifier used by `/ci nightly` and `/ci weekly`.
 Keep it unique within the applicable SoC matrix and treat it as a stable case identifier.
 
 ## Choose a Test Style
@@ -793,8 +793,8 @@ Do not copy a case into a `nightly/` or `weekly/` directory to select its freque
 Example commands on an authorized pull request:
 
 ```text
-/nightly qwen-example
-/weekly qwen-example
+/ci nightly qwen-example
+/ci weekly qwen-example
 ```
 
 Use the exact matrix `name`, including capitalization.

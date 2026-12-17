@@ -12,6 +12,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import (
     gather_packed_c8_rows,
     gather_paged_field,
 )
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import copy_prefill_pool_keys, read_prefill_pool
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 
@@ -70,3 +71,56 @@ def test_paged_fields_preserve_bytes_strides_and_changed_graph_tables(kind, coun
         if count and previous is not None:
             assert not torch.equal(actual, previous)
         previous = actual
+
+
+@pytest.mark.parametrize("block_size", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("strided_keys", [False, True])
+@torch.inference_mode()
+def test_prefill_pool_copy_preserves_overlaid_storage(block_size, dtype, strided_keys):
+    rows, width = 6 * block_size, 1000
+    length = rows * width
+    offset = 6 * length
+    source = (torch.arange(8 * length, dtype=torch.int32) % 127).to(torch.uint8)
+    backing = source.to("npu")
+    cache = backing[offset : offset + length].view(rows, width)
+    table = torch.tensor([4, 1, 5, 2], dtype=torch.int32)
+    device_table = table.to("npu")
+    first, count = block_size // 4 - 2, 7
+    values = ((torch.arange(count * 128).view(count, 128) % 31 - 15).float() / 8).to(dtype)
+    keys = torch.empty((count, 256 if strided_keys else 128), dtype=dtype, device="npu")
+    if strided_keys:
+        keys = keys[:, ::2]
+    keys.copy_(values.to("npu"))
+
+    def copy():
+        copy_prefill_pool_keys(cache, device_table, keys, first, block_size, 4, write=True)
+
+    copy()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        copy()
+    backing.copy_(source.to("npu"))
+    expected = source.clone()
+    typed = expected[offset : offset + length].view(torch.bfloat16).view(rows, width // 2)
+    for _ in range(2):
+        table = table.flip(0)
+        values = -values
+        device_table.copy_(table)
+        keys.copy_(values.to("npu"))
+        for row in range(count):
+            group = first + row
+            slot = int(table[group * 4 // block_size]) * block_size + group * 4 % block_size
+            typed[slot : slot + 4, -32:] = values[row].bfloat16().view(4, 32)
+        graph.replay()
+        torch.npu.synchronize()
+        assert torch.equal(backing.cpu(), expected)
+
+        groups = first + count
+        pages = (groups * 4 + block_size - 1) // block_size
+        reference = typed.view(6, block_size, width // 2)[table[:pages].long(), :, -32:]
+        reference = reference.reshape(-1, 128)[:groups]
+        # A 128-page write must not widen the fixed-64-page gather predicate.
+        actual = read_prefill_pool(cache, device_table, groups, block_size, 4).cpu()
+        assert torch.equal(actual.view(torch.uint8), reference.contiguous().view(torch.uint8))
