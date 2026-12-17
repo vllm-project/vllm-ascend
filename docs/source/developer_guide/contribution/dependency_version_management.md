@@ -13,7 +13,7 @@ By default, update every file listed for a component in the same change.
 | torch | `requirements.txt`, the `[build-system]` section of `pyproject.toml`, `TORCH_REQUIRED_VERSION` in `CMakeLists.txt` | The three files must agree. The native build stops when the installed PyTorch differs from `TORCH_REQUIRED_VERSION`. |
 | torchvision, torchaudio | `requirements.txt` | Use the versions that match the pinned torch. |
 | torch-npu | `requirements.txt`, the `[build-system]` section of `pyproject.toml` | |
-| triton-ascend | `requirements.txt`, the `[build-system]` section of `pyproject.toml`, `.github/workflows/_selected_tests.yaml`, `.github/workflows/schedule_main2main.yaml` | |
+| triton-ascend | `requirements.txt`, the `[build-system]` section of `pyproject.toml`, `.github/workflows/_selected_tests.yaml`, `.github/workflows/schedule_main2main.yaml` | Install the development wheel from the [Ascend nightly index](https://repo.huaweicloud.com/ascend/repos/pypi/nightly). |
 | memfabric-hybrid, memcache-hybrid, mindie-motor-coord | `requirements.txt`, the `[build-system]` section of `pyproject.toml` | |
 | flashinfer-ascend-a2, flashinfer-ascend-a3 | `ARG FLASHINFER_ASCEND_VERSION` in `Dockerfile`, `Dockerfile.openEuler`, `Dockerfile.a3`, `Dockerfile.a3.openEuler`<br>`.github/workflows/_selected_tests.yaml`, `_selected_tests_upstream.yaml`, `schedule_e2e_upstream_test.yaml`, `schedule_main2main.yaml` | Linux aarch64 and x86_64 wheels from the Ascend nightly mirror. |
 | flash-linear-attention-npu (FLA) | `ARG FLA_VERSION` in the six `Dockerfile*` files for A2, A3, and A5; `.github/workflows/_selected_tests.yaml`, `_selected_tests_upstream.yaml`, `schedule_e2e_upstream_test.yaml`, `schedule_main2main.yaml` | One package per chip: `flash-linear-attention-npu-a2`, `-a3`, and `-a5`. Each has its own pin. |
@@ -21,7 +21,7 @@ By default, update every file listed for a component in the same change.
 | mooncake-transfer-engine-npu | `ARG MOONCAKE_VERSION` in the `Dockerfile*` files for A2 and A3, and a literal in the two A5 files; `.github/workflows/_selected_tests.yaml`, `schedule_main2main.yaml` | It is never added to `requirements.txt`, because its wheels require glibc 2.35. |
 | cannbotdsl, cannbot-arena-net-ops | The two `Dockerfile.a5*` files | A5 only, aarch64 only. |
 | tilelang, apache-tvm-ffi | `tilelang_packages` in the two `Dockerfile.a5*` files, `.github/workflows/_selected_tests.yaml` | The TileLang wheel bundles TVM. A5 only. |
-| deep-gemm-ascend, deep-ep-ascend, deep-select-ascend, flash-mla-ascend, tile-kernels, deep-jit-cache-a5 | The two `Dockerfile.a5*` files, `.github/workflows/_selected_tests.yaml` | Pinned with `===` to match the A5 CANN base image tag and `tilelang` version. A5 only, aarch64 only. |
+| deep-gemm-ascend, deep-gemm-pod, deep-ep-ascend, deep-select-ascend, flash-mla-ascend, tile-kernels, deep-jit-cache-a5 | The two `Dockerfile.a5*` files, `.github/workflows/_selected_tests.yaml` | Pinned with `===` to match the A5 CANN base image tag. `deep-jit-cache-a5` also tracks the `tilelang` version. A5 aarch64 only. |
 | CANN | The `FROM` line of the eight `Dockerfile*` files; `release_cann_version`, `cann_image_tag`, and `main_cann_version` in `mkdocs.yml` | The documentation variables follow after a release is validated with the new version. |
 | vLLM | `.github/vllm-main-verified.commit`, `.github/vllm-release-tag.commit`, `ARG VLLM_TAG` and `ARG VLLM_COMMIT` in the eight `Dockerfile*` files | See [vLLM pins](#vllm-pins). |
 
@@ -36,7 +36,7 @@ Two files in `.github/` decide which vLLM a branch is tested against:
 - `vllm-main-verified.commit` holds the vLLM main commit that the branch is verified against.
 - `vllm-release-tag.commit` holds the vLLM release tag that the branch is matched to.
 
-The PR workflow, the PR bot, the `/e2e` command, the main2main schedule, the daily test, and the coverage schedule read them. The Dockerfiles carry the same two values in `VLLM_TAG` and `VLLM_COMMIT`.
+The PR workflow, the PR bot, the `/ci e2e` command, the main2main schedule, the daily test, and the coverage schedule read them. The Dockerfiles carry the same two values in `VLLM_TAG` and `VLLM_COMMIT`.
 
 Change a pin only together with the changes that make the branch work with the new vLLM. The [Versioning Policy](../../community/versioning_policy.md) explains how a branch, a release, and a vLLM version relate.
 

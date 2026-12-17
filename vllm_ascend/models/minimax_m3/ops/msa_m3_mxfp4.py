@@ -150,7 +150,8 @@ def mxfp4_index_forward(layer, metadata, iq, packed_query, cache):
     if packed_query is None:
         packed_query = pack_mxfp4(iq)
     data, scales = packed_query
-    if data.shape != (*iq.shape[:-1], iq.shape[-1] // 2) or scales.shape != (*iq.shape[:-1], iq.shape[-1] // 32):
+    expected = (metadata.num_actual_tokens, layer.num_index_heads)
+    if data.shape != (*expected, layer.index_head_dim // 2) or scales.shape != (*expected, layer.index_head_dim // 32):
         raise ValueError("Prequantized queries do not match indexer metadata")
     split = metadata.num_decode_tokens
     topk_args = dict(topk=layer.topk_blocks, init_blocks=layer.init_blocks, local_blocks=layer.local_blocks)

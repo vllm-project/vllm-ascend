@@ -16,8 +16,9 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-"""Unit tests for the V2 DFlash2 speculator (worker/v2/spec_decode/dflash2)."""
+"""Unit tests for the DFlash2 speculator."""
 
+import sys
 from contextlib import nullcontext
 from dataclasses import make_dataclass
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ from vllm.forward_context import is_forward_context_available, override_forward_
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
 from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
@@ -46,24 +48,11 @@ from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     AscendDFlash2Speculator,
     _selector_walk_kernel_ascend,
 )
+from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
 
-try:
-    from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
 
-    from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import (
-        AscendLiLiCorrSpeculator,
-    )
-except ModuleNotFoundError as exc:
-    if exc.name not in (
-        "vllm.v1.worker.gpu.spec_decode.lilicorr",
-        "vllm.v1.worker.gpu.spec_decode.lilicorr.speculator",
-    ):
-        raise
-    HAS_LILICORR = False
-else:
-    HAS_LILICORR = True
-
-REQUIRES_LILICORR = pytest.mark.skipif(not HAS_LILICORR, reason="LiLiCorr is not supported by the paired vLLM version")
+def _loader_config(**fields):
+    return make_dataclass("LoaderConfig", [(name, object) for name in fields])(**fields)
 
 
 @pytest.mark.parametrize(
@@ -75,9 +64,12 @@ def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expec
 
     monkeypatch.setattr(AscendMLABackend, "get_impl_cls", staticmethod(lambda: object))
     groups = [
-        SimpleNamespace(
-            backend=AscendMLABackend,
-            get_metadata_builder=MagicMock(return_value=SimpleNamespace(flashmla_state=object(), use_a3_mla_sink=sink)),
+        AttentionGroup(
+            AscendMLABackend,
+            ["draft"],
+            MagicMock(),
+            0,
+            metadata_builders=[SimpleNamespace(flashmla_state=object(), use_a3_mla_sink=sink)],
         )
         for sink in a3_sinks
     ]
@@ -129,22 +121,19 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         kv_cache_dtype="auto",
         apply_draft_eplb_overrides=lambda config: config,
     )
-    # Keep the real V2 loader's config cloning, causality and model-tag scopes.
-    fields = {
-        "model_config": target_config,
-        "speculative_config": spec,
-        "attention_config": AttentionConfig(),
-        "cache_config": CacheConfig(cache_dtype="fp8"),
-        "load_config": object(),
-        "parallel_config": SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
-        "quant_config": None,
-    }
-    config_cls = make_dataclass("LoaderConfig", [(name, object) for name in fields])
-    config = config_cls(**fields)
+    # Keep the real loader's config cloning, causality and model-tag scopes.
+    config = _loader_config(
+        model_config=target_config,
+        speculative_config=spec,
+        attention_config=AttentionConfig(),
+        cache_config=CacheConfig(cache_dtype="fp8"),
+        load_config=object(),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
+        quant_config=None,
+    )
     draft_model = SimpleNamespace(model=object(), config=draft_config.hf_config)
     target_model = SimpleNamespace(model=object())
     monkeypatch.setattr(loader, "get_draft_load_config", lambda _: config.load_config)
-    # v0.34.0 resolves the PP-safe draft config through get_pp_group().
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.spec_decode.utils.get_pp_group",
         lambda: SimpleNamespace(world_size=1),
@@ -173,7 +162,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         selector = target_selector._replace(
             use_mla=False, use_sparse=False, kv_cache_dtype="auto", use_non_causal=not causal
         )
-        with set_current_vllm_config(vllm_config):
+        with set_current_vllm_config(vllm_config), patch.dict(sys.modules, {"flash_attn_npu_3": MagicMock()}):
             assert select(None, selector) == f"vllm_ascend.attention.{expected_backend}"
         return draft_model
 
@@ -195,7 +184,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         select.cache_clear()
 
 
-if not vllm_version_is("0.34.0"):
+if not vllm_version_is("0.35.0"):
 
     def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
         from vllm.config import AttentionConfig
@@ -209,14 +198,13 @@ if not vllm_version_is("0.34.0"):
             kv_cache_dtype=None,
             apply_draft_eplb_overrides=lambda config: config,
         )
-        fields = dict(
+        config = _loader_config(
             model_config=target_config,
             speculative_config=spec,
             attention_config=AttentionConfig(),
             cache_config=None,
             load_config=None,
         )
-        config = make_dataclass("LoaderConfig", [(name, object) for name in fields])(**fields)
         target = torch.nn.Module()
         target.lm_head = torch.nn.Linear(2, 2, bias=False, dtype=torch.float16)
         draft = torch.nn.Module()
@@ -254,8 +242,6 @@ if not vllm_version_is("0.34.0"):
 
 @pytest.mark.parametrize("causal", [False, True])
 def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeypatch, causal):
-    import sys
-
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
@@ -269,6 +255,7 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
     num_query = 6
     layer_names = ["draft.layers.0", "draft.layers.1"]
     builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
+    builder.use_pcp = False
     builder.model_config = SimpleNamespace(runner_type="generate")
     builder.attn_mask_builder = SimpleNamespace(get_splitfuse_attn_mask=lambda: None)
     kv_spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
@@ -442,10 +429,9 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
             "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator",
             "dflash2.speculator.AscendDFlash2Speculator",
         ),
-        pytest.param(
+        (
             "vllm.v1.worker.gpu.spec_decode.lilicorr.speculator.LiLiCorrSpeculator",
             "lilicorr.speculator.AscendLiLiCorrSpeculator",
-            marks=REQUIRES_LILICORR,
         ),
     ],
 )
@@ -468,7 +454,6 @@ def test_eager_speculator_keeps_target_compilation_and_graph_config(upstream_cla
     assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
 
 
-@REQUIRES_LILICORR
 def test_lilicorr_initializes_shared_runtime_once(monkeypatch):
     calls = []
     config = SimpleNamespace(hidden_size=4, dflash_config={"lilicorr_candidate_topk": 8})
@@ -495,7 +480,6 @@ def test_lilicorr_initializes_shared_runtime_once(monkeypatch):
     assert speculator._lmhead_tp_sample_draft_supported is False
 
 
-@REQUIRES_LILICORR
 def test_lilicorr_uses_ascend_dflash_runtime_hooks():
     assert issubclass(AscendLiLiCorrSpeculator, AscendDFlash2Speculator)
     assert AscendLiLiCorrSpeculator._build_attn_metadata is AscendDFlashSpeculator._build_attn_metadata
@@ -505,11 +489,65 @@ def test_lilicorr_uses_ascend_dflash_runtime_hooks():
     assert AscendLiLiCorrSpeculator._score_candidates is LiLiCorrSpeculator._score_candidates
 
 
-@REQUIRES_LILICORR
+@pytest.mark.parametrize("context_only", [False, True])
+def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, context_only):
+    from vllm.config import AttentionConfig, LoadConfig
+    from vllm.lora.layers.vocab_parallel_embedding import VocabParallelEmbeddingWithLoRA
+    from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+    from vllm.v1.worker.gpu.spec_decode.dflash import utils as loader
+
+    def embedding():
+        layer = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
+        torch.nn.Module.__init__(layer)
+        layer.weight = torch.nn.Parameter(torch.zeros(8, 4))
+        layer.embedding_dim = 4
+        layer.shard_indices = SimpleNamespace(num_added_elements=0)
+        return layer
+
+    base = embedding()
+    target = torch.nn.Module()
+    target.model = torch.nn.Module()
+    target.model.embed_tokens = VocabParallelEmbeddingWithLoRA(base)
+    target.lm_head = embedding()
+    draft = torch.nn.Module()
+    draft.model = torch.nn.Module()
+    draft.model.embed_tokens = draft.lm_head = None
+    draft.config = SimpleNamespace(hidden_size=4, has_own_lm_head=False)
+    draft.has_own_embed_tokens = draft.has_own_lm_head = False
+    draft.post_process = MagicMock()
+    monkeypatch.setattr(loader, "get_model", lambda **kwargs: draft)
+    spec = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            dtype=base.weight.dtype, hf_config=SimpleNamespace(dflash_config={}, num_hidden_layers=1)
+        ),
+        attention_backend=None,
+        draft_load_config=None,
+        kv_cache_dtype=None,
+        apply_draft_eplb_overrides=lambda cfg: cfg,
+    )
+    proposer = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
+    proposer.context_kv_only = context_only
+    proposer.vllm_config = _loader_config(
+        speculative_config=spec,
+        attention_config=AttentionConfig(),
+        cache_config=None,
+        load_config=LoadConfig(),
+        model_config=SimpleNamespace(dtype=base.weight.dtype),
+    )
+    if context_only:
+        assert proposer.load_draft_model(target, set()) is draft
+        assert draft.model.embed_tokens is base
+        draft.post_process.assert_called_once_with(proposer.vllm_config)
+    else:
+        with pytest.raises(ValueError, match="target input embedding"):
+            proposer.load_draft_model(target, set())
+
+
 @pytest.mark.parametrize("embedding_mode", [None, *VocabParallelMode])
 @pytest.mark.parametrize("head_mode", [None, *VocabParallelMode])
 def test_lilicorr_validates_selected_vocabulary_layouts(monkeypatch, embedding_mode, head_mode):
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
+    speculator.context_kv_only = False
     embedding = SimpleNamespace(parallel_mode=embedding_mode)
     model = SimpleNamespace(lm_head=SimpleNamespace(parallel_mode=head_mode))
     target, layers = object(), {"target.0"}
@@ -530,31 +568,19 @@ def test_lilicorr_validates_selected_vocabulary_layouts(monkeypatch, embedding_m
         assert speculator.target_embeddings is embedding
 
 
-@REQUIRES_LILICORR
-def test_lilicorr_rejects_lmhead_tp_before_candidate_sampling(monkeypatch):
-    monkeypatch.setattr("vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils.lmhead_tp_enable", lambda: True)
+@pytest.mark.parametrize("context_only,enforce_eager", [(False, True), (True, False), (False, False)])
+def test_lilicorr_requires_enforce_eager(context_only, enforce_eager):
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
-    with pytest.raises(NotImplementedError, match="lmhead TP does not support AscendLiLiCorrSpeculator"):
-        speculator._lmhead_tp_validate_draft_sampling()
-
-
-@REQUIRES_LILICORR
-def test_lilicorr_requires_enforce_eager(monkeypatch):
-    calls: list[CUDAGraphMode] = []
-    monkeypatch.setattr(
-        "vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator.init_cudagraph_manager",
-        lambda self, mode: calls.append(mode),
-    )
-    speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
-
-    speculator.speculative_config = SimpleNamespace(enforce_eager=True)
-    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-    assert calls == [CUDAGraphMode.NONE]
-
-    speculator.speculative_config = SimpleNamespace(enforce_eager=False)
-    with pytest.raises(NotImplementedError, match="graph mode"):
-        speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-    assert calls == [CUDAGraphMode.NONE]
+    speculator.context_kv_only = context_only
+    speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
+    with patch.object(AscendDFlashSpeculator, "init_cudagraph_manager") as init:
+        if context_only or enforce_eager:
+            speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+            init.assert_called_once_with(CUDAGraphMode.NONE)
+        else:
+            with pytest.raises(NotImplementedError, match="graph mode"):
+                speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+            init.assert_not_called()
 
 
 def test_selector_scores_without_forward_context():
@@ -750,7 +776,7 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
     speculator.max_num_tokens = 8
     speculator.draft_kv_cache_group_ids = [0, 1]
     speculator.draft_attn_layer_names = active_layers
-    speculator.attn_groups = [[SimpleNamespace(backend=AscendAttentionBackend, layer_names=["draft.0", "draft.1"])]]
+    speculator.attn_groups = [[AttentionGroup(AscendAttentionBackend, ["draft.0", "draft.1"], MagicMock(), 0)]]
     speculator.model = SimpleNamespace()
     speculator.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=128))
     backends = {name: object() for name in ("draft.0", "draft.1")}

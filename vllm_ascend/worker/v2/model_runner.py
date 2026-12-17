@@ -26,6 +26,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
@@ -60,7 +61,7 @@ from vllm.v1.worker.gpu.model_runner import (
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
-from vllm.v1.worker.utils import get_uniform_decode_token_count
+from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
@@ -71,14 +72,11 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_mask,
     set_mc2_tokens_capacity,
 )
-from vllm_ascend.attention.attention_c8_mxfp import (
-    AscendC8MXFPAttentionBackendImpl,
-    fill_mxfp_v_scale_cache,
-)
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -131,7 +129,6 @@ from vllm_ascend.utils import (
     lmhead_tp_max_num_logits,
     lmhead_tp_pad_rows,
     requires_lmhead_dp_sync,
-    set_potential_max_tokens,
     should_skip_allreduce_across_dp_group,
     vllm_version_is,
 )
@@ -141,13 +138,9 @@ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
+    get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
-
-if not vllm_version_is("0.34.0"):
-    from vllm.distributed.pp_transport import NcclBroadcast
-
-    from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -158,8 +151,7 @@ from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
-    C8KVBlockZeroer,
-    C8VScaleCacheEntry,
+    MXFPVScaleBlockZeroer,
     communicator_switch,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
@@ -182,6 +174,7 @@ class NPUModelRunner(GPUModelRunner):
 
     execute_model_state: ExecuteModelState | None
     attn_groups: list[list["AttentionGroup"]]
+    kv_block_zeroer: KVBlockZeroer | None
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
@@ -205,16 +198,12 @@ class NPUModelRunner(GPUModelRunner):
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
-        self._c8_mxfp_v_scale_caches: list[C8VScaleCacheEntry] = []
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
         self._target_uses_flashmla = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
-        # FusedMoE can be constructed by the parent initializer and reads this
-        # capacity while setting up MC2 communication.
-        set_potential_max_tokens(vllm_config)
         parallel_config = vllm_config.parallel_config
 
         spec_pp_support = resolve_spec_pp_support(vllm_config)
@@ -226,18 +215,11 @@ class NPUModelRunner(GPUModelRunner):
             # which torch_npu rejects during capture.
             if self.model_config.enforce_eager and offload_config.offload_backend == "prefetch":
                 set_offloader(create_offloader(offload_config))
-        if self.use_pp:
+        # Main creates pp_broadcast through GroupCoordinator, which already
+        # applies Ascend HCCL options and owns the group's lifetime.
+        if self.use_pp and vllm_version_is("0.35.0"):
             assert self.pp_handler is not None
-            broadcasts: list[NcclBroadcast] = []
-            if vllm_version_is("0.34.0"):
-                old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
-            else:
-                sampled_broadcast = self.pp_handler.broadcasts["sampled"]
-                assert isinstance(sampled_broadcast, NcclBroadcast)
-                old_broadcast_group = sampled_broadcast.group
-                for channel in self.pp_handler.broadcasts.values():
-                    assert isinstance(channel, NcclBroadcast) and channel.group is old_broadcast_group
-                    broadcasts.append(channel)
+            old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
             if torch.distributed.get_backend(old_broadcast_group) == "hccl":
                 broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
                     get_pp_group().group_ranks,
@@ -247,18 +229,14 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                if vllm_version_is("0.34.0"):
-                    self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
-                else:
-                    for channel in broadcasts:
-                        channel.group = broadcast_group
+                self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
                 torch.distributed.destroy_process_group(old_broadcast_group)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
         # use device lengths instead of exact CPU lengths.
         self.sync_spec_pp_cpu_counts = (
             self.use_pp
-            and self.num_speculative_steps > 0
+            and vllm_config.num_scheduled_spec_tokens > 0
             and self.model_config.architecture
             in (
                 "KimiLinearForCausalLM",
@@ -356,7 +334,7 @@ class NPUModelRunner(GPUModelRunner):
 
             bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
         verification_width = (
-            self.num_speculative_steps if vllm_version_is("0.34.0") else vllm_config.num_spec_tokens_for_verification
+            self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
         )
         self.decode_query_len = verification_width + bonus_tokens
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
@@ -364,7 +342,6 @@ class NPUModelRunner(GPUModelRunner):
         set_cos_and_sin(vllm_config, self.max_num_reqs, self.decode_query_len, self.dtype, self.device)
         set_mc2_tokens_capacity(vllm_config, self.max_num_reqs, self.decode_query_len)
         set_mc2_mask(vllm_config, self.device)
-        set_potential_max_tokens(vllm_config)
 
         # msprobe dump (same as v1 NPUModelRunner; not via DFX).
         dump_cfg = self.ascend_config.dump_config_path
@@ -425,7 +402,7 @@ class NPUModelRunner(GPUModelRunner):
             # memory profiling.
             join_nz_warm_thread()
 
-        if self.is_pooling_model and not vllm_version_is("0.34.0"):
+        if self.is_pooling_model:
             from vllm.model_executor.models.transformers.pooling import (
                 ClassifierWithReshape,
                 SequenceClassificationMixin,
@@ -501,38 +478,30 @@ class NPUModelRunner(GPUModelRunner):
         self._finalize_dump_data()
         return output
 
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_layer_configs(self):
-            configs = get_kv_cache_layer_configs(self.vllm_config)
-            draft_names = getattr(self.speculator, "draft_attn_layer_names", None)
-            if draft_names and getattr(self.speculator, "dcp_size", None) == 1 and self.dcp_size > 1:
-                for name in configs.keys() & draft_names:
-                    config = configs[name]
-                    configs[name] = replace(config, spec=replace(config.spec, dcp_sharded=False))
-            specs = apply_dspark_resident_kv_specs(
-                {name: config.spec for name, config in configs.items()},
-                self.vllm_config,
-                self.speculator,
-                sparse_offload_enabled=self.ascend_config.sparse_kv_offload_config.enabled,
-                is_last_pp_rank=self.is_last_pp_rank,
-                shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
-            )
-            return {name: replace(configs[name], spec=spec) for name, spec in specs.items()}
-
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        if not vllm_version_is("0.34.0"):
-            return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
-        kv_cache_spec = super().get_kv_cache_spec()
-
-        return apply_dspark_resident_kv_specs(
-            kv_cache_spec,
+    def get_kv_cache_layer_configs(self):
+        configs = get_kv_cache_layer_configs(self.vllm_config)
+        draft_names = getattr(self.speculator, "draft_attn_layer_names", None)
+        if draft_names and getattr(self.speculator, "dcp_size", None) == 1 and self.dcp_size > 1:
+            for name in configs.keys() & draft_names:
+                config = configs[name]
+                configs[name] = replace(config, spec=replace(config.spec, dcp_sharded=False))
+        specs = apply_dspark_resident_kv_specs(
+            {name: config.spec for name, config in configs.items()},
             self.vllm_config,
             self.speculator,
             sparse_offload_enabled=self.ascend_config.sparse_kv_offload_config.enabled,
             is_last_pp_rank=self.is_last_pp_rank,
             shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
         )
+        return {name: replace(configs[name], spec=spec) for name, spec in specs.items()}
+
+    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
+
+    def _zero_null_block(self) -> None:
+        # Dummy GDN state writes can alias the reserved attention block.
+        if self.kv_block_zeroer is not None:
+            self.kv_block_zeroer.zero_block_ids([0])
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
@@ -540,21 +509,19 @@ class NPUModelRunner(GPUModelRunner):
         excluded_cache_components = (
             offload_manager.get_topk_cache_components() if offload_manager is not None else set()
         )
-        self.kv_block_zeroer = AscendV2KVBlockZeroer(
+        all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
+        layers = self.compilation_config.static_forward_context
+        num_blocks = self.kv_cache_config.num_blocks
+        zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in self.attn_groups for g in groups),
+            attn_groups_iter=(g for groups in all_groups for g in groups),
             kernel_block_sizes=self.kernel_block_sizes,
-            static_forward_context=self.compilation_config.static_forward_context,
-            num_blocks=self.kv_cache_config.num_blocks,
-            cache_dtype=self.cache_config.cache_dtype,
+            static_forward_context=layers,
+            num_blocks=num_blocks,
             excluded_cache_components=excluded_cache_components,
         )
-        # Only scales stored in shared pages can be overwritten by Mamba.
-        entries = [entry for entry in getattr(self, "_c8_mxfp_v_scale_caches", ()) if entry.refill_on_reuse]
-        if entries:
-            self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
-                self.kv_block_zeroer, entries, fill_mxfp_v_scale_cache
-            )
+        scale_pages = MXFPScalePages(layers.values(), num_blocks)
+        self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
 
     def _initialize_kv_cache_upstream(
         self,
@@ -733,79 +700,9 @@ class NPUModelRunner(GPUModelRunner):
         )
         self.model_state.kvpp_runtime = self.kvpp
 
-        self._fill_c8_mxfp_v_scale_caches()
         if self.vllm_config.attention_config.hisparse_config is not None:
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
-
-    def _fill_c8_mxfp_v_scale_caches(self) -> None:
-        """Initialize C8 V scales and retain views for page reassignment."""
-        self._c8_mxfp_v_scale_caches = []
-        num_blocks = self.kv_cache_config.num_blocks
-        if num_blocks <= 0:
-            return
-        for layer in self.compilation_config.static_forward_context.values():
-            # KV-sharing consumers alias their owner's pages. Only the owner
-            # supplies the calibration used to restore those pages.
-            if getattr(layer, "kv_sharing_target_layer_name", None):
-                continue
-            refresh_scale = None
-            shared_pages = isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
-            if shared_pages:
-                scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
-            else:
-                getter = getattr(type(layer), "get_mxfp_v_scale_cache_entry", None)
-                entry = getter(layer) if getter is not None else None
-                if entry is None:
-                    continue
-                scale, value_scale_cache, refresh_scale = entry
-            # MRV2 can assign layer.kv_cache directly, bypassing the layer's bind hook.
-            fill_mxfp_v_scale_cache(scale, value_scale_cache)
-            assert value_scale_cache.shape[0] % num_blocks == 0
-            kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-            # Keep a host copy so kv_cache wake-up does not read weights-pool
-            # memory that may still be unmapped or discarded (level-2 sleep).
-            self._c8_mxfp_v_scale_caches.append(
-                C8VScaleCacheEntry(
-                    value_scale=scale,
-                    value_scale_cache=value_scale_cache,
-                    kernel_blocks_per_page=kernel_blocks_per_page,
-                    value_scale_cpu=scale.detach().to(device="cpu", copy=True),
-                    refresh_scale=refresh_scale,
-                    refill_on_reuse=shared_pages,
-                )
-            )
-
-    def restore_c8_mxfp_scale_weights(self) -> None:
-        # Seed discarded parameters before a partial update. This lets the layer
-        # distinguish an omitted scale from a valid, even entirely zero, calibration.
-        for entry in self._c8_mxfp_v_scale_caches:
-            if entry.refresh_scale is not None:
-                entry.value_scale.copy_(entry.value_scale_cpu)
-
-    def refresh_c8_mxfp_v_scale_cpu_copies(self, *, kv_resident: bool = False) -> None:
-        """Refresh host copies and resident dedicated scale banks after weight reload/update."""
-        for entry in self._c8_mxfp_v_scale_caches:
-            refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
-            if torch.equal(refreshed, entry.value_scale_cpu):
-                continue
-            if entry.refresh_scale is not None:
-                # Direct updates bypass post-load normalization. Snapshot the
-                # normalized bytes used by both the reciprocal and the cache.
-                entry.refresh_scale(kv_resident)
-                refreshed.copy_(entry.value_scale)
-            elif not bool((refreshed != 0).all()):
-                # Dense scales may still be discarded after a partial update.
-                continue
-            entry.value_scale_cpu = refreshed
-
-    def restore_c8_mxfp_v_scale_caches(self) -> None:
-        """Refill C8_MXFP static V scale caches after KV cache memory is remapped."""
-        for entry in self._c8_mxfp_v_scale_caches:
-            fill_mxfp_v_scale_cache(
-                entry.value_scale_cpu.to(device=entry.value_scale_cache.device),
-                entry.value_scale_cache,
-            )
 
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -830,15 +727,6 @@ class NPUModelRunner(GPUModelRunner):
             torch.npu.synchronize()
             breakable_cudagraph.BreakableCUDAGraphWrapper.clear_all_graphs()
             CUDAGraphWrapper.clear_all_graphs()
-        # Drop C8 packet views before the parent collects tensors and
-        # empties the allocator cache.
-        entries = getattr(self, "_c8_mxfp_v_scale_caches", None)
-        if entries is not None:
-            entries.clear()
-        zeroer = getattr(self, "kv_block_zeroer", None)
-        if isinstance(zeroer, C8KVBlockZeroer):
-            zeroer.entries.clear()
-            self.kv_block_zeroer = zeroer.delegate
         self._shared_engram_shutdown_pending = shared_embeddings
         if not getattr(self, "_shared_engram_parent_stopped", False):
             super().shutdown()
@@ -916,8 +804,12 @@ class NPUModelRunner(GPUModelRunner):
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
-                return super().capture_model()
-            return super().capture_model(profile_only=profile_only)
+                size = super().capture_model()
+            else:
+                size = super().capture_model(profile_only=profile_only)
+        if not profile_only:
+            self._zero_null_block()
+        return size
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -1142,7 +1034,7 @@ class NPUModelRunner(GPUModelRunner):
             req_ids = batch_state.req_ids
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
             if (
-                not vllm_version_is("0.34.0")
+                not vllm_version_is("0.35.0")
                 and self.adaptive_verification is not None
                 and batch_state.num_draft_tokens_np is not None
                 and batch_state.req_ids != req_ids
@@ -1173,7 +1065,16 @@ class NPUModelRunner(GPUModelRunner):
         Upstream warmup requests prompt_logprobs=1, which lmhead TP cannot
         serve, and fine-grained TP must dispatch through a captured graph, so a
         plain dummy forward would not exercise the same path.
+
+        LoRA is excluded for the same prompt-logprob reason: computing them runs
+        a second compute_logits over every scheduled token, and the punica
+        wrapper chooses the LoRA path from state cached by the previous step
+        instead of the current batch. With adapters loaded only for the dummy
+        runs, that second pass faults the device (ERR00100 on A2) inside the
+        prompt-logprob chunking and aborts engine startup.
         """
+        if getattr(self, "lora_config", None) is not None:
+            return False
         if lmhead_tp_enable():
             return False
         return not self._finegrained_tp_requires_graph
@@ -1236,7 +1137,7 @@ class NPUModelRunner(GPUModelRunner):
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
-            cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
+            cu_num_logits_np: npt.NDArray[np.int32] = np.arange(num_reqs + 1, dtype=np.int32)
             cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
             expanded_idx_mapping = idx_mapping
             expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
@@ -1265,7 +1166,7 @@ class NPUModelRunner(GPUModelRunner):
         # See _pad_query_start_loc_for_fia.
         # Inputs are still global here; eager PCP descriptors carry local counts.
         num_reqs_padded = max(num_reqs, graph_num_reqs or 0)
-        query_start_loc_np = np.empty(self.max_num_reqs + 2, dtype=np.int32)
+        query_start_loc_np: npt.NDArray[np.int32] = np.empty(self.max_num_reqs + 2, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
         # Pad for full CUDA graph mode.
@@ -1290,7 +1191,7 @@ class NPUModelRunner(GPUModelRunner):
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
             self._log_adaptive_verification_costs(adaptive_verification_manager, idx_mapping_np)
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 reallocated = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
             else:
                 reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
@@ -1389,7 +1290,7 @@ class NPUModelRunner(GPUModelRunner):
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
-        seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
+        seq_lens_cpu_upper_bound_np: npt.NDArray[np.int32] = np.zeros(num_reqs_padded, dtype=np.int32)
         np.add(
             num_computed_tokens_np,
             num_scheduled_tokens_upper_bound,
@@ -1502,7 +1403,7 @@ class NPUModelRunner(GPUModelRunner):
         )
         logits = self.model.compute_logits(hidden_states[sample_indices])
         logits = logits[:num_logits]
-        if not vllm_version_is("0.34.0") and self.masked_token_ids is not None:
+        if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
         # A diffusion prefill has no logit rows even when a bitmask row arrived.
@@ -1596,6 +1497,8 @@ class NPUModelRunner(GPUModelRunner):
         # step (v1 parity: v1 finalizes with dump=False at the end of
         # _dummy_run).
         self._finalize_dump_data(dump=False)
+        if not is_profile and not torch.npu.is_current_stream_capturing():
+            self._zero_null_block()
         return output
 
     def initialize_spec_cpu_length_sync(self) -> None:
@@ -1911,7 +1814,7 @@ class NPUModelRunner(GPUModelRunner):
         if not logger.isEnabledFor(logging.DEBUG):
             return
         scheduled, non_draft, budget = manager._batch_budget
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             slots = np.array([manager.req_states.req_id_to_index[req_id] for req_id in scheduled])
             capacities = np.array(list(scheduled.values()))
             base_tokens = sum(non_draft.values())
@@ -1974,7 +1877,9 @@ class NPUModelRunner(GPUModelRunner):
                 num_reqs_padded += 1
             return query_start_loc_np, num_reqs_padded
 
-        cumulative_padding = np.arange(1, num_padding_reqs + 1, dtype=np.int32) * num_padding_tokens // num_padding_reqs
+        cumulative_padding: npt.NDArray[np.int32] = (
+            np.arange(1, num_padding_reqs + 1, dtype=np.int32) * num_padding_tokens // num_padding_reqs
+        )
         query_start_loc_np[num_reqs + 1 : num_reqs_padded + 1] = last_loc + cumulative_padding
         return query_start_loc_np, num_reqs_padded
 

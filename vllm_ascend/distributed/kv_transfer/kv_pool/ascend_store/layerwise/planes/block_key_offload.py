@@ -224,6 +224,15 @@ def _open_puts(worker, slots):
                 view.transfer.save_block_keys[slot] = key
 
 
+def _local_cache_groups(worker: LayerwiseKVPoolWorker):
+    """Cache groups that have at least one locally owned layer."""
+    for group in worker.cacheable_group_ids:
+        if group not in worker.group_num_layers:
+            raise RuntimeError(f"Mooncake layerwise: missing group_num_layers entry for cache group {group}")
+        if worker.group_num_layers[group]:
+            yield group
+
+
 def prepare_offload_sessions(
     worker: LayerwiseKVPoolWorker, requests: list[ReqMeta], snapshot_batch_id: str | None
 ) -> dict[int, list[ReqMeta]]:
@@ -231,7 +240,7 @@ def prepare_offload_sessions(
     worker._layer_load_aborted.clear()
     worker._current_layerwise_request_ids = {request.req_id for request in requests}
     worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
-    groups: dict[int, list[ReqMeta]] = {group: [] for group in worker.cacheable_group_ids}
+    groups: dict[int, list[ReqMeta]] = {group: [] for group in _local_cache_groups(worker)}
     get_slots = []
     put_slots: list[tuple[ReqMeta, str, int | None, int]] = []
     next_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
@@ -247,7 +256,7 @@ def prepare_offload_sessions(
         # window for its full pages and let private snapshots cover the tail.
         aligned = cached // worker.cache_transfer_granularity * worker.cache_transfer_granularity
         masks = worker._compute_reachable_load_masks(request, aligned)
-        for group in worker.cacheable_group_ids:
+        for group in groups:
             view = copy(request)
             view.transfer.load_block_keys = []
             view.transfer.load_keys = []
