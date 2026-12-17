@@ -150,9 +150,6 @@ class _NpuAll2AllManager:
             output.copy_(hidden_states)
             return output
 
-        def destroy(self) -> None:
-            pass
-
     def orig_to_dense_rank_table(self) -> torch.Tensor:
         """Map each original EP rank to its densified rank (-1 for dead ranks)."""
         table = torch.full((self._ep_world_size,), -1, dtype=torch.int32)
