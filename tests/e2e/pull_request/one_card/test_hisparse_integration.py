@@ -618,7 +618,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(
     from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         from vllm.v1.hisparse.types import SparseKVRowMirror as HiSparseRowMirror
     else:
         from vllm.v1.hisparse.types import HiSparseRowMirror
@@ -694,7 +694,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(
                 host_pool=host_pool,
                 device=source.device,
                 max_num_reqs=max_num_reqs,
-                **({"resident_source_index": group} if vllm_version_is("0.34.0") else {"device_group_index": group}),
+                **({"resident_source_index": group} if vllm_version_is("0.35.0") else {"device_group_index": group}),
                 request_state_indices=states,
                 hot_backing=source,
                 hot=view,

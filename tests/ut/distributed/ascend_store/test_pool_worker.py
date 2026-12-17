@@ -31,7 +31,6 @@ import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
-from tests.ut.distributed.ascend_store.lookup_helpers import complete_memcache_lookup
 
 # isort: split
 import torch
@@ -1407,14 +1406,8 @@ class TestKVPPPoolWorker(unittest.TestCase):
                         self.assertFalse(worker.layer_save_tasks[6])  # PCP0 registers only layers 0 through 5.
 
                     if (stage, rank) == (0, 1):
-                        # Lookup threads create their clients lazily, after scheduler construction.
-                        client_patch = patch.object(
-                            worker.layerwise_backend, "create_scheduler_client", return_value=store
-                        )
-                        client_patch.start()
-                        self.addCleanup(client_patch.stop)
-                        scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
-                        self.addCleanup(scheduler.shutdown_async_lookup)
+                        with patch.object(worker.layerwise_backend, "create_scheduler_client", return_value=store):
+                            scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
                         store.batch_is_readable.side_effect = lambda keys: [key in published for key in keys]
                         hit_request = SimpleNamespace(
                             request_id="hit", prompt_token_ids=[1] * 17, num_tokens=17, block_hashes=[block_hash]
@@ -1428,13 +1421,13 @@ class TestKVPPPoolWorker(unittest.TestCase):
                         self.assertTrue(events[10].wait(timeout=5))
                         self.assertFalse(events[11].is_set())
                         store.batch_write_finish.assert_not_called()
-                        self.assertEqual(complete_memcache_lookup(scheduler, hit_request, 0), (0, False))
+                        self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (0, False))
 
                         worker.save_kv_layer(metadata)
                         self.assertTrue(events[11].wait(timeout=5))
                         self.assertFalse(events[41].is_set())
                         self.assertEqual(store.store.batch_copy.call_count, 6)
-                        self.assertEqual(complete_memcache_lookup(scheduler, hit_request, 0), (16, False))
+                        self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (16, False))
                         self.assertCountEqual(store.batch_is_readable.call_args.args[0], published)
 
                     while worker.current_layer < num_layers:
@@ -1702,6 +1695,85 @@ class _SparseSWAHitManager(SlidingWindowManager):
         return tuple([] for _ in kv_cache_group_ids), 0
 
 
+class TestShardedMambaLookup(unittest.TestCase):
+    """Lookup expansion for head-sharded Mamba/KDA under PCP + DCP.
+
+    Each rank writes one (head_or_tp_rank = idx, dcp_rank = idx % dcp_size)
+    coordinate with idx = tp_rank * pcp_size + pcp_rank, so only the diagonal
+    of the head x dcp grid ever exists in the pool. Expanding the full cross
+    product demands phantom keys and fails the all-present hit check even
+    when every written shard is stored (PR 24102 review).
+    """
+
+    @staticmethod
+    def _key_coordinates(key: str) -> tuple[int, int]:
+        head = int(key.split("@head_or_tp_rank:")[1].split("@")[0])
+        dcp = int(key.split("@dcp:")[1].split("@")[0])
+        return head, dcp
+
+    def _make_kda_worker(self, tp_size, pcp_size, dcp_size):
+        worker = make_worker(
+            self,
+            tp_size=tp_size,
+            pcp_size=pcp_size,
+            dcp_size=dcp_size,
+            use_mla=True,
+        )
+        worker.sharded_mamba_group_ids = {0}
+        worker.group_uses_align_state = [False]
+        return worker
+
+    def test_expand_covers_written_diagonal_only(self):
+        # (tp, pcp, dcp, expected (head, dcp) pairs), hand-derived from the
+        # grouping rule; covers the two layouts raised in PR 24102 review.
+        layouts = [
+            (1, 2, 2, {(0, 0), (1, 1)}),
+            (2, 2, 4, {(0, 0), (1, 1), (2, 2), (3, 3)}),
+            (2, 4, 4, {(0, 0), (1, 1), (2, 2), (3, 3), (4, 0), (5, 1), (6, 2), (7, 3)}),
+            (2, 2, 1, {(0, 0), (1, 0), (2, 0), (3, 0)}),
+        ]
+        for tp_size, pcp_size, dcp_size, expected in layouts:
+            with self.subTest(tp_size=tp_size, pcp_size=pcp_size, dcp_size=dcp_size):
+                worker = self._make_kda_worker(tp_size, pcp_size, dcp_size)
+                key = "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@hash0"
+                expanded = worker._expand_lookup_keys_by_rank([key], 0)
+                self.assertEqual({self._key_coordinates(k) for k in expanded}, expected)
+                self.assertEqual(len(expanded), len(expected))
+
+    def test_lookup_hits_when_all_written_shards_exist(self):
+        # TP2/PCP2/DCP4 Kimi K3: the pool holds exactly the four written
+        # shards. The legacy cross product queried 16 keys, 12 of them
+        # permanently absent, and reported a miss for every block.
+        worker = self._make_kda_worker(2, 2, 4)
+        worker.m_store.exists.side_effect = lambda keys: [
+            int(self._key_coordinates(key)[0] == self._key_coordinates(key)[1]) for key in keys
+        ]
+        # token_len covers two full transfer-granularity blocks (2 x 64).
+        self.assertEqual(worker.lookup_scheduler(128, ["h0", "h1"]), StoreLookupResult(128))
+        queried = worker.m_store.exists.call_args.args[0]
+        self.assertEqual(len(queried), 8)  # 4 written coordinates x 2 blocks
+
+    def test_mla_and_align_state_expansion_unchanged(self):
+        # MLA under DCP: the head field is always 0; expansion stays one key
+        # per dcp shard, exactly like the legacy cross product.
+        worker = make_worker(self, tp_size=2, pcp_size=2, dcp_size=4, use_mla=True)
+        key = "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@hash0"
+        expanded = worker._expand_lookup_keys_by_rank([key], 0)
+        self.assertEqual(
+            {self._key_coordinates(k) for k in expanded},
+            {(0, 0), (0, 1), (0, 2), (0, 3)},
+        )
+        # Align-state with dcp == pcp: the full tp x dcp grid really is
+        # written, so the legacy expansion was already correct.
+        worker = make_worker(self, tp_size=2, pcp_size=4, dcp_size=4, use_mla=True)
+        worker.group_uses_align_state = [True]
+        expanded = worker._expand_lookup_keys_by_rank([key], 0)
+        self.assertEqual(
+            {self._key_coordinates(k) for k in expanded},
+            {(head, dcp) for head in range(2) for dcp in range(4)},
+        )
+
+
 class TestKVPoolWorkerHelpers(unittest.TestCase):
     """Test the pure helper methods on KVPoolWorker without full init."""
 
@@ -1815,19 +1887,15 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
     def _make_sparse_swa_coordinator(self):
         import torch
 
-        from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowSpec
+        from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
-        from vllm_ascend.utils import vllm_version_is
 
         spec = SlidingWindowSpec(block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=256)
-        if vllm_version_is("0.34.0"):
-            group = KVCacheGroupSpec(["layer.0"], spec)
-        else:
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-            group = KVCacheGroup.from_layers(
-                {"layer.0": _SparseSWAHitManager.layer_config(spec, sliding_window=spec.sliding_window)}
-            )
+        group = KVCacheGroup.from_layers(
+            {"layer.0": _SparseSWAHitManager.layer_config(spec, sliding_window=spec.sliding_window)}
+        )
 
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",

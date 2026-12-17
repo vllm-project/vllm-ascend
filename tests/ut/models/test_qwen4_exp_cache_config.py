@@ -15,7 +15,6 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -33,7 +32,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     make_slab_view,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
@@ -160,6 +158,28 @@ def _ungrouped_qwen_specs() -> dict[str, KVCacheSpec]:
     specs["model.ple"] = ple
     assert len(specs) == 76
     return specs
+
+
+@pytest.fixture
+def bf16_alignment_groups() -> list[KVCacheGroupSpec]:
+    groups = _groups()
+    groups[1] = KVCacheGroupSpec(groups[1].layer_names, replace(groups[1].kv_cache_spec, head_size=36))
+    return groups
+
+
+@pytest.mark.parametrize("num_blocks", [4035, 4036])
+def test_bf16_qsa_slot_alignment(bf16_alignment_groups: list[KVCacheGroupSpec], num_blocks: int) -> None:
+    groups = bf16_alignment_groups
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=num_blocks)
+    assert layout is not None
+    end = layout.region("r5").end
+    assert end % 128 == (64 if num_blocks % 2 else 0)
+    assert layout.slot_backing_size == end + (-end % 128)
+    for name in groups[0].layer_names:
+        base, region = layout.owner_region(layout.owner(name))
+        assert (base + region.offset) % 128 == 0
+        assert region.block_stride == 65536
+    assert layout.backing_size == layout.slot_count * layout.slot_backing_size
 
 
 def test_block_packed_states_have_disjoint_components_and_aligned_kv_pages() -> None:
@@ -384,6 +404,45 @@ def _allocate_mrv2_kv_cache(
         config.num_blocks,
     )
     return raw, caches, layout
+
+
+@pytest.mark.parametrize("use_main", [False, True])
+def test_runner_materializes_three_recover_views_without_aliasing(monkeypatch, use_main):
+    groups = _groups()
+    layer = "model.layers.0.linear_attn"
+    group = next(group for group in groups if layer in group.layer_names)
+    gdn = group.kv_cache_spec
+    # Each replay row holds a value delta, a key and one decay scalar.
+    replay_shape = (1, 4, sum(gdn.shapes[1]) + 1)
+    group.kv_cache_spec = replace(gdn, shapes=(*gdn.shapes, replay_shape), dtypes=(*gdn.dtypes, torch.float32))
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
+        groups,
+        10**9,
+    )
+    assert config is not None
+    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch, use_main=use_main)
+    assert layout is not None
+    assert layout.owner(layer).role == GDN
+    assert layout.owner("model.ple").role == PLE
+    slot, conv, checkpoint, replay = (layout.region(name) for name in ("r0", "r1", "r2", "r3"))
+    assert checkpoint.offset + checkpoint.page_size_bytes <= replay.offset
+    assert replay.offset + replay.page_size_bytes <= slot.page_size_bytes
+
+    views = caches[layer]
+    assert views[2].dtype == torch.float32
+    for view, region in zip(views, (conv, checkpoint, replay), strict=True):
+        assert view.stride(0) * view.element_size() == region.block_stride == slot.block_stride
+        assert view.storage_offset() * view.element_size() == region.offset
+        view.zero_()
+
+    # Write all three middle pages before checking for overlap and changes to their neighbors.
+    values = (2, 3, 7.5)
+    for view, value in zip(views, values, strict=True):
+        view[1].fill_(value)
+    for view, value in zip(views, values, strict=True):
+        assert torch.all(view[1] == value)
+        assert torch.count_nonzero(view[0]) == torch.count_nonzero(view[2]) == 0
 
 
 @pytest.mark.parametrize("runner_kind", ["v2", "v2_main"])
@@ -837,17 +896,12 @@ def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     groups = _groups()
     layer = "model.layers.48.self_attn.attn"
     attention = dict(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
-    if vllm_version_is("0.34.0"):
-        sliding = SlidingWindowSpec(**attention, sliding_window=1024)
-        draft = KVCacheGroupSpec([layer], sliding, is_eagle_group=True)
-        target = KVCacheGroupSpec([layer], sliding)
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
-        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
-        spec = AttentionSpec(**attention)
-        draft = KVCacheGroup.from_layers({layer: DFlashSlidingWindowManager.layer_config(spec, sliding_window=1024)})
-        target = KVCacheGroup.from_layers({layer: SlidingWindowManager.layer_config(spec, sliding_window=1024)})
+    spec = AttentionSpec(**attention)
+    draft = KVCacheGroup.from_layers({layer: DFlashSlidingWindowManager.layer_config(spec, sliding_window=1024)})
+    target = KVCacheGroup.from_layers({layer: SlidingWindowManager.layer_config(spec, sliding_window=1024)})
 
     with pytest.raises(ValueError, match="unsupported"):
         build_qwen4_kv_cache_layout([*groups, target], num_blocks=3)
@@ -863,7 +917,7 @@ def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     assert builder._get_pool_bytes_per_block(config, groups) == pool_bytes
     # On main, Core passes the settled block count to the materializer.
     expected_blocks = override if override is not None else 3
-    num_blocks = 3 if vllm_version_is("0.34.0") else expected_blocks
+    num_blocks = expected_blocks
     result = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     expected = get_qwen4_exp_kv_cache_config(config, groups, 3 * pool_bytes)
     assert result.num_blocks == expected_blocks
@@ -948,15 +1002,12 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
 
 def _create_qsa_metadata_builders(group, cache_group, runtime_config, device, kernel_block_size):
     kwargs = {}
-    if not vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        from tests.ut.kvpp_utils import make_layer_cache_configs
-        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 
-        kwargs["kv_cache_group"] = KVCacheGroup.from_layers(
-            make_layer_cache_configs(get_group_layer_layouts(cache_group))
-        )
+    kwargs["kv_cache_group"] = KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(cache_group)))
     group.create_metadata_builders(runtime_config, device, kernel_block_size=kernel_block_size, **kwargs)
 
 
@@ -1185,26 +1236,12 @@ def test_large_page_gate_accepts_config_without_kv_transfer_field() -> None:
     assert cache.get_attn_backend() is qsa.AscendQSACompressedKeyBackend
 
 
-@pytest.mark.parametrize(
-    ("manager_block_size", "expected_group_block_size", "expected_main_factor", "expected_compressed_factor"),
-    [
-        (1024, 1024, 8, 2),
-        (768, 128, 6, 6),
-    ],
-)
-def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
-    monkeypatch,
-    manager_block_size,
-    expected_group_block_size,
-    expected_main_factor,
-    expected_compressed_factor,
-):
+def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compressed_cache_cls):
     from vllm.v1.worker.utils import AttentionGroup
 
     from vllm_ascend.models.qwen4_exp import qsa
     from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
-    groups, runtime_config = _qsa_page_test_config(manager_block_size)
     specs = {name: group.kv_cache_spec for group in groups for name in group.layer_names}
     owners = _prepare_qsa_composite_groups(specs)
     assert owners is not None
@@ -1217,7 +1254,7 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     layers = {}
     for name, spec in specs.items():
         if name in compressed_names:
-            layers[name] = qsa.AscendQSACompressedKeyCache(
+            layers[name] = compressed_cache_cls(
                 head_size=spec.head_size,
                 dtype=spec.dtype,
                 prefix=name,
@@ -1238,17 +1275,40 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     grouped: list[list[AttentionGroup]] = [[] for _ in config.kv_cache_groups]
     for group in attn_groups:
         grouped[group.kv_cache_group_id].append(group)
-    main_group, compressed_group = grouped[0]
+    block_sizes = prepare_ascend_kernel_block_sizes(config, grouped)
+    caches = attn_utils_v2.allocate_kv_cache_main(config, device, KVCacheLayout.BLNHC, block_sizes)
+    return config, grouped[0], block_sizes[0], caches
+
+
+@pytest.mark.parametrize(
+    ("manager_block_size", "expected_group_block_size", "expected_main_factor", "expected_compressed_factor"),
+    [
+        (1024, 1024, 8, 2),
+        (768, 128, 6, 6),
+    ],
+)
+def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
+    monkeypatch,
+    manager_block_size,
+    expected_group_block_size,
+    expected_main_factor,
+    expected_compressed_factor,
+):
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    groups, runtime_config = _qsa_page_test_config(manager_block_size)
+    config, (main_group, compressed_group), group_block_size, caches = _allocate_qsa_composite_cache(
+        monkeypatch, groups, runtime_config, qsa.AscendQSACompressedKeyCache
+    )
     expected_compressed_backend = (
         qsa.AscendQSACompressedKeyBackend if manager_block_size % 512 == 0 else qsa.QSAIndexerBackend
     )
     assert compressed_group.backend is expected_compressed_backend
-    block_sizes = prepare_ascend_kernel_block_sizes(config, grouped)
-    assert block_sizes[0] == expected_group_block_size
-    caches = attn_utils_v2.allocate_kv_cache_main(config, device, KVCacheLayout.BLNHC, block_sizes)
+    assert group_block_size == expected_group_block_size
 
+    device = torch.device("cpu")
     for group in (main_group, compressed_group):
-        _create_qsa_metadata_builders(group, config.kv_cache_groups[0], runtime_config, device, block_sizes[0])
+        _create_qsa_metadata_builders(group, config.kv_cache_groups[0], runtime_config, device, group_block_size)
     manager_table = torch.tensor([[1, 2]], dtype=torch.int32)
     common = _qsa_page_boundary_metadata(manager_block_size, manager_table)
     main_metadata = main_group.build_metadata(common)
@@ -1268,6 +1328,62 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     expected_keys_per_page = (manager_block_size // expected_compressed_factor) // 4
     assert compressed_cache.shape == (config.num_blocks * expected_compressed_factor, expected_keys_per_page, 1, 32)
     _assert_qsa_compressed_page_boundary(compressed_cache, compressed_metadata, manager_table, manager_block_size)
+
+
+@pytest.mark.parametrize("explicit_block_size,keys_per_page", [(False, 32), (True, 128)])
+def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_block_size, keys_per_page):
+    from vllm.v1.worker.workspace import WorkspaceManager
+
+    from vllm_ascend.models.qwen4_exp import qsa, qsa_dcp
+
+    manager_block_size = 1024
+    groups, config = _qsa_page_test_config(
+        manager_block_size,
+        user_specified_block_size=explicit_block_size,
+        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_producer"),
+    )
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.decode_context_parallel_size = 2
+    config.attention_config.sparse_mla_prefill_workspace_factor = 5
+    _, (main_group, compressed_group), _, caches = _allocate_qsa_composite_cache(
+        monkeypatch, groups, config, qsa.AscendPCPQSACompressedKeyCache
+    )
+    name = compressed_group.layer_names[0]
+    compressed = config.compilation_config.static_forward_context[name]
+    cache = caches[name]
+    assert cache.size(1) == keys_per_page
+    config.parallel_config.cp_kv_cache_interleave_size = manager_block_size
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.vllm_config = config
+    layer.indexer = SimpleNamespace(compressed_key_cache=compressed)
+    layer.attn_backend = main_group.backend
+    layer.num_kv_heads = main_group.kv_cache_spec.num_kv_heads
+    layer.head_dim = main_group.kv_cache_spec.head_size
+    layer.kv_cache_torch_dtype = main_group.kv_cache_spec.dtype
+    workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None))
+    dummy = torch.ones(1, 1, 1)
+    layer._run_qsa(dummy, torch.zeros(1), None, None, None, dummy)
+    workspace.lock()
+
+    monkeypatch.setattr(qsa_dcp, "get_dcp_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(qsa_dcp, "all_gather_async", lambda send, group, *, output, async_op: (output, None))
+
+    def gather_at_budget(*components, ratio):
+        budget = qsa_dcp._page_budget(config, components[0].size(1), ratio)
+        blocks = torch.zeros(budget, dtype=torch.long)
+        interleave = config.parallel_config.cp_kv_cache_interleave_size // ratio
+        return qsa_dcp.QSAGatherBatch(blocks, [], interleave, budget, request_end=1).gather(*components)
+
+    gather_at_budget(*caches[main_group.layer_names[0]], ratio=1)
+    (reserved,) = gather_at_budget(cache, ratio=compressed.compress_ratio)
+    config.model_config.max_model_len //= 2
+    (gathered,) = gather_at_budget(cache, ratio=compressed.compress_ratio)
+    assert gathered.size(0) < reserved.size(0)
+    assert gathered.data_ptr() == reserved.data_ptr()
 
 
 def test_whole_page_sharing_uses_one_tp4_page_for_qsa_or_complete_gdn():
@@ -1372,10 +1488,9 @@ def test_qwen4_exp_collector_aligned_planner_characterization() -> None:
     )
     from tests.ut.kvpp_utils import make_layer_cache_configs
     from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
-    from vllm_ascend.utils import vllm_version_is
 
     builder = AscendKVCacheConfigBuilder()
-    aligned_inputs = aligned if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned)
+    aligned_inputs = make_layer_cache_configs(aligned)
     groups = builder.get_kv_cache_groups(vllm_config, aligned_inputs)
     plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=5)
 
@@ -1447,10 +1562,9 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
         attention_config=SimpleNamespace(hisparse_config=None),
     )
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.utils import vllm_version_is
 
-    raw_inputs = raw_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(raw_specs)
-    aligned_inputs = aligned_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned_specs)
+    raw_inputs = make_layer_cache_configs(raw_specs)
+    aligned_inputs = make_layer_cache_configs(aligned_specs)
     raw_snapshot = dict(raw_inputs)
     aligned_snapshot = dict(aligned_inputs)
 

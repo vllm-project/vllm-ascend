@@ -83,7 +83,8 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             # initialize the state the impl relies on here.
             layer.impl.enable_hamming_sparse = False
 
-        # The checkpoint supplies the static V-cache scale.
+        # The checkpoint supplies the static V-cache scale in the fourth cache component.
+        layer.static_kv_cache_components = (3,)
         hidden_size = layer.num_kv_heads * layer.head_size_v
         weight_param = torch.nn.Parameter(
             torch.full((hidden_size,), 127, dtype=torch.uint8),
