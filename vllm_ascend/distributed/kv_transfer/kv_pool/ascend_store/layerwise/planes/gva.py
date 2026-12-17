@@ -85,7 +85,9 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         self._wait_for_ssd_prefetch = self.use_scheduler_lookup and memcache_meta_prefetch_configured()
         self._ssd_pending: dict[str, tuple[int, tuple[BlockHash, ...], LoadSpec, tuple[int | None, bool], float]] = {}
         self._ssd_probe_client = None
-        self._ssd_parallel_config = vllm_config.parallel_config
+        if self._wait_for_ssd_prefetch and self.enable_lookup:
+            assert self.layerwise_backend is not None
+            self._ssd_probe_client = self.layerwise_backend.create_scheduler_client(vllm_config.parallel_config)
 
     def close_lookup_resources(self) -> None:
         self._ssd_pending.clear()
@@ -108,14 +110,9 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
             for key, info in zip(keys, infos, strict=True)
             if info is not None and info.size() > 0 and ssd_media_type in info.type_list()
         ]
-        if not ssd_keys:
+        if not ssd_keys or self._ssd_probe_client is None:
             return False
 
-        # Keep readiness probes separate from the real step's read leases.
-        # Removing a probe lease must not remove an in-flight Worker's lease.
-        if self._ssd_probe_client is None:
-            assert self.layerwise_backend is not None
-            self._ssd_probe_client = self.layerwise_backend.create_scheduler_client(self._ssd_parallel_config)
         results = self._ssd_probe_client.batch_add_lease(ssd_keys, LAYERWISE_READ_LEASE_TTL_MS)
         if results is None or len(results) != len(ssd_keys):
             return False
@@ -135,9 +132,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         block_hashes = tuple(request.block_hashes)
         now = time.monotonic()
         pending = self._ssd_pending.get(request_id)
-        same_prefix = pending is not None and pending[:2] == (num_computed_tokens, block_hashes)
-        if same_prefix:
-            assert pending is not None
+        if pending is not None and pending[:2] == (num_computed_tokens, block_hashes):
             _, _, spec, result, retry_at = pending
             if now < retry_at:
                 return None, False
@@ -163,13 +158,10 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
             if wait_for_prefetch:
                 self._ssd_pending[request_id] = num_computed_tokens, block_hashes, spec, result, time.monotonic() + 0.02
                 self.load_specs.pop(request_id, None)
-                if not same_prefix:
-                    logger.info("FRC_LEASE_GATE deferred request=%s keys=%d", request_id, len(keys))
                 return None, False
             self.load_specs[request_id] = spec
 
-        if self._ssd_pending.pop(request_id, None) is not None:
-            logger.info("FRC_LEASE_GATE resumed request=%s hbm_tokens=%d", request_id, num_computed_tokens)
+        self._ssd_pending.pop(request_id, None)
         return result
 
     def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:

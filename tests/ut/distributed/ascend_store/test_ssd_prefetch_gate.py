@@ -63,3 +63,28 @@ def test_prefetch_lookup_and_cleanup():
     scheduler.close_lookup_resources()
     probe.close.assert_called_once_with()
     assert not scheduler._ssd_pending
+
+
+def test_probe_client_created_at_startup_only_when_enabled():
+    config = SimpleNamespace(parallel_config=Mock())
+    target = f"{MemCacheLayerwiseKVPoolScheduler.__module__}.memcache_meta_prefetch_configured"
+    with patch.object(LayerwiseKVPoolScheduler, "__init__", return_value=None), patch(target) as prefetch:
+        for lookup, scheduler_lookup, enabled in [
+            (True, True, True),
+            (False, True, True),
+            (True, False, True),
+            (True, True, False),
+        ]:
+            scheduler = object.__new__(MemCacheLayerwiseKVPoolScheduler)
+            scheduler.enable_lookup = lookup
+            scheduler.use_scheduler_lookup = scheduler_lookup
+            scheduler.layerwise_backend = Mock()
+            prefetch.return_value = enabled
+            scheduler.__init__(config, True)
+            create = scheduler.layerwise_backend.create_scheduler_client
+            if lookup and scheduler_lookup and enabled:
+                create.assert_called_once_with(config.parallel_config)
+                assert scheduler._ssd_probe_client is create.return_value
+            else:
+                create.assert_not_called()
+                assert scheduler._ssd_probe_client is None
