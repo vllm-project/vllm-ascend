@@ -57,6 +57,7 @@ permissions:
   contents: read
   issues: write
   pull-requests: read
+  statuses: write
 
 concurrency:
   # Serialize per head SHA: two nearly-simultaneous triggers (e.g. basic
@@ -183,8 +184,7 @@ jobs:
               github.event.workflow_run.event == 'pull_request' &&
               steps.inputs.outputs.wr_path == '.github/workflows/pr_test.yaml' }}
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-          ARTIFACT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ steps.inputs.outputs.wr_run_id }}
           WR_HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
           TARGET_URL: ${{ steps.inputs.outputs.target_url }}
@@ -204,18 +204,16 @@ jobs:
 
           run_id = sys.argv[1]
           repo = os.environ["GITHUB_REPOSITORY"]
-          status_token = os.environ["GH_TOKEN"]
-          artifact_token = os.environ.get("ARTIFACT_TOKEN") or status_token
+          token = os.environ["GH_TOKEN"]
           wr_head_sha = os.environ["WR_HEAD_SHA"]
           target_url = os.environ["TARGET_URL"]
-          artifact_headers = {"Authorization": f"Bearer {artifact_token}", "Accept": "application/vnd.github+json"}
-          status_headers = {"Authorization": f"Bearer {status_token}", "Accept": "application/vnd.github+json"}
+          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
 
           artifact = None
           for attempt in range(6):
               request = urllib.request.Request(
                   f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100",
-                  headers=artifact_headers,
+                  headers=headers,
               )
               with urllib.request.urlopen(request, timeout=30) as response:
                   for candidate in json.load(response).get("artifacts", []):
@@ -229,7 +227,7 @@ jobs:
               print("::warning::no ci-gate-result artifact on the basic-mode run; ci-basic not published.")
               raise SystemExit(1)
 
-          zip_bytes = cgs.download_artifact_zip(repo, int(artifact["id"]), artifact_token)
+          zip_bytes = cgs.download_artifact_zip(repo, int(artifact["id"]), token)
           archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
           member = next(name for name in archive.namelist() if name.endswith(".json"))
           result = json.loads(archive.read(member))
@@ -258,7 +256,7 @@ jobs:
               f"https://api.github.com/repos/{repo}/statuses/{wr_head_sha}",
               data=payload,
               method="POST",
-              headers={**status_headers, "Content-Type": "application/json"},
+              headers={**headers, "Content-Type": "application/json"},
           )
           with urllib.request.urlopen(request, timeout=30) as response:
               response.read()

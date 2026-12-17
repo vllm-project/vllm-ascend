@@ -829,7 +829,7 @@ def gather_and_evaluate(
         )
         return 0
 
-    run_ids = find_suite_runs(repo, sha, token, suites=suites)
+    run_ids = find_suite_runs(repo, sha, effective_check_token, suites=suites)
     attach_suite_results(repo, suites, run_ids, effective_check_token)
     facts = read_pr_path_facts(repo, pr_number, token)
     nightly_failure, nightly_check_failed = read_nightly_label(repo, pr_number, token)

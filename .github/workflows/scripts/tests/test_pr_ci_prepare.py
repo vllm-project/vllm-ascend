@@ -311,7 +311,7 @@ class TestPrCiPrepare(unittest.TestCase):
 
         def fake_req(url, token, body=None, method=None):
             if method == "POST" and isinstance(body, dict) and "context" in body:
-                posted_contexts.append(f"{body['context']}:{body['state']}")
+                posted_contexts.append(f"{body['context']}:{body['state']}:{token}")
             elif method == "POST" and isinstance(body, dict) and body.get("name") == "ci-gate":
                 posted_contexts.append(f"ci-gate:{body['status']}:{token}")
             return next(responses)
@@ -319,7 +319,7 @@ class TestPrCiPrepare(unittest.TestCase):
         with mock.patch.object(prep, "gh_request", side_effect=fake_req):
             rc, out = self._run_cmd(prep.cmd_resolve, {**base_env, "CHECK_TOKEN": "gh-tok"})
         self.assertEqual((rc, out["proceed"], out["accepted"]), (0, "true", "true"))
-        self.assertEqual(posted_contexts, ["ci-basic:pending", "ci-gate:in_progress:gh-tok"])
+        self.assertEqual(posted_contexts, ["ci-basic:pending:gh-tok", "ci-gate:in_progress:gh-tok"])
 
     def test_cmd_resolve_accepts_legacy_write_permission_fallback(self) -> None:
         base_env = {
