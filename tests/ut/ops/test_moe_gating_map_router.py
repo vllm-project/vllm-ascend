@@ -218,7 +218,8 @@ def test_parent_fallback_does_not_mark_ids_as_mapped():
 
 @pytest.mark.parametrize("vision_supported", [False, True])
 def test_vision_branch_selects_mapping_once(hardware_profile, vision_supported):
-    router, logits, table = make_router(bias_vl=torch.ones(2048))
+    router, logits, table = make_router(bias_vl=torch.ones(2048), image_sentinel_lo=1000)
+    assert router.native_only_token_range == (1000, 1005)
     hardware_profile.supports.side_effect = lambda capability: (
         capability != module.HardwareCapability.MOE_GATING_TOP_K_HASH_VISION or vision_supported
     )

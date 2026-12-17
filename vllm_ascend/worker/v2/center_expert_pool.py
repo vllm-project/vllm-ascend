@@ -44,28 +44,32 @@ def build_roles(batch, protected_positions: int, verify_width: int, padded_rows:
 
 class CenterExpertPool:
     def __init__(
-        self, device, capacity: int, verify_width: int, tp_size: int, *, protected_positions: int, suffix_experts: int
+        self,
+        device,
+        capacity: int,
+        verify_width: int,
+        token_shards: int,
+        *,
+        protected_positions: int,
+        suffix_experts: int,
     ):
         self.protected_positions = protected_positions
         self.suffix_experts = suffix_experts
         self.verify_width = verify_width
-        self.tp_size = tp_size
+        self.token_shards = token_shards
         self.capturing = False
         self.active = False
-        self.image_sentinel_range: tuple[int, int] | None = None
-        self.local_capacity = (capacity + tp_size - 1) // tp_size
+        self.native_only_token_range: tuple[int, int] | None = None
+        self.local_capacity = (capacity + token_shards - 1) // token_shards
         self.triton_scratch: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         # The last row absorbs ignored writes when adaptive verification compacts the batch.
-        self.roles = torch.zeros(self.local_capacity * tp_size + 1, dtype=torch.int32, device=device)
+        self.roles = torch.zeros(self.local_capacity * token_shards + 1, dtype=torch.int32, device=device)
         self.verification_positions = torch.arange(verify_width, dtype=torch.int32, device=device)
         self.local_padding_roles = self.roles.new_zeros((self.local_capacity,))
 
     def bind(self, model) -> int:
         from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-        from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
-            DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
-            AscendFusedTopKRouter,
-        )
+        from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
         from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 
         attached = 0
@@ -82,24 +86,24 @@ class CenterExpertPool:
             ):
                 continue
             fused = isinstance(router, AscendFusedTopKRouter)
-            if fused and (router.tid2eid is not None or router.custom_routing_function):
+            if fused and (
+                router.tid2eid is not None
+                or router.custom_routing_function
+                or (router.bias_vl is not None and router.scoring_func != "sqrtsoftplus")
+            ):
                 continue
             if not router.use_grouped_topk and router.e_score_correction_bias is not None:
                 # The generic non-grouped router uses biased weights. Only the
                 # fused sqrtsoftplus path has the unbiased contract we need.
                 if not (fused and router.scoring_func == "sqrtsoftplus"):
                     continue
+            bounds = router.native_only_token_range
+            if attached and self.native_only_token_range != bounds:
+                continue
             has_scratch = self.reserve_triton_scratch(router)
             if router.scoring_func == "sqrtsoftplus" and (not has_scratch or not router.renormalize):
                 continue
-            if fused and router.bias_vl is not None:
-                if router.scoring_func != "sqrtsoftplus":
-                    continue
-                lo = router.image_sentinel_lo
-                bounds = (lo, lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT)
-                if self.image_sentinel_range is not None and self.image_sentinel_range != bounds:
-                    continue
-                self.image_sentinel_range = bounds
+            self.native_only_token_range = bounds
             router.center_expert_pool = self
             attached += 1
         return attached
@@ -116,8 +120,10 @@ class CenterExpertPool:
 
     def reserve_triton_scratch(self, router: "AscendGroupedTopKRouter") -> bool:
         """Reserve graph-stable buffers before graph capture, one set per expert width."""
+        from vllm.triton_utils import HAS_TRITON
+
         experts = self._triton_expert_count(router)
-        if experts is None:
+        if not HAS_TRITON or experts is None:
             return False
         if experts not in self.triton_scratch:
             device = self.roles.device
@@ -195,10 +201,9 @@ class CenterExpertPool:
             if self.roles.device.type == "npu":
                 source = source.pin_memory()
             self.roles[:capacity].copy_(source, non_blocking=True)
-        if self.image_sentinel_range is not None and self.active:
-            # Mask before TP slicing. Vision rows keep native IDs and weights
-            # and their expert IDs never contribute to the text pool.
-            lo, hi = self.image_sentinel_range
+        if self.native_only_token_range is not None and self.active:
+            # Exclude native-only rows before slicing so they never vote on any rank.
+            lo, hi = self.native_only_token_range
             ids = batch.input_ids[: batch.num_tokens]
             self.roles[: batch.num_tokens].masked_fill_((ids >= lo) & (ids < hi), UNRESTRICTED)
 
@@ -206,12 +211,15 @@ class CenterExpertPool:
         from vllm.distributed import tensor_model_parallel_all_reduce
 
         from vllm_ascend.ascend_forward_context import MoECommType
+        from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithMC2
 
         prepare = context.moe_comm_method.prepare_finalize
         comm_type = context.moe_comm_type
+        shards = self.token_shards
         valid_rows = rows
         if comm_type in (MoECommType.MC2, MoECommType.FUSED_MC2):
-            if rows * self.tp_size >= self.roles.numel():
+            # DeepGEMM advertises FUSED_MC2 but preserves local rows via All2All prepare.
+            if not isinstance(prepare, PrepareAndFinalizeWithMC2):
                 return None
             if prepare.replace_allreduce:
                 # MC2 pads each already-sharded input separately.
@@ -219,13 +227,13 @@ class CenterExpertPool:
             start = prepare.tp_rank * valid_rows
         elif comm_type is MoECommType.ALLTOALL and not prepare.replace_allreduce:
             # The unsharded AllToAll path uses tensor_split, including uneven shards.
-            total = max(prepare.num_tokens, self.tp_size)
-            size, remainder = divmod(total, self.tp_size)
+            total = max(prepare.num_tokens, shards)
+            size, remainder = divmod(total, shards)
             if total >= self.roles.numel() or rows != size + (prepare.tp_rank < remainder):
                 return None
             start = prepare.tp_rank * size + min(prepare.tp_rank, remainder)
-        elif comm_type is MoECommType.ALLGATHER and self.tp_size == 1:
-            # No gather changes the row layout in this case.
+        elif comm_type is MoECommType.ALLGATHER and shards == 1:
+            # Without EP, TP ranks see identical rows unless prepare gathers other batches.
             moe = prepare.moe_config
             if moe.is_sequence_parallel or moe.dp_size > 1 or moe.pcp_size > 1:
                 return None
@@ -237,7 +245,7 @@ class CenterExpertPool:
         roles = self.roles[start : start + valid_rows]
         if valid_rows < rows:
             roles = torch.cat((roles, self.local_padding_roles[: rows - valid_rows]))
-        return roles, tensor_model_parallel_all_reduce if self.tp_size > 1 else None
+        return roles, tensor_model_parallel_all_reduce if shards > 1 else None
 
     def select(self, router, hidden_states, logits, input_ids):
         from vllm.config.compilation import CUDAGraphMode
