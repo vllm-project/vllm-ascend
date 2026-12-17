@@ -50,15 +50,16 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
         else:
             self.assertIsNot(engine_core.plan_kv_cache, kv_cache_planning.plan_kv_cache)
             scheduler = SimpleNamespace()
-            vllm_config.attention_config = SimpleNamespace(hisparse_config=None)
-            vllm_config.speculative_config = None
+            configs[0].scheduler_metadata_fields = ("kv_transfer_config",)
             configs[0].kv_transfer_config = object()
+            configs[0].worker_only = object()
             with patch.object(kv_cache_planning, "plan_kv_cache", return_value=(scheduler, configs)) as original:
                 planned, workers = engine_core.plan_kv_cache(vllm_config, [{}, {}], [0, 0], [])
             original.assert_called_once_with(vllm_config, [{}, {}], [0, 0], [])
             self.assertIs(planned, scheduler)
             self.assertIs(workers, configs)
             self.assertIs(planned.kv_transfer_config, configs[0].kv_transfer_config)
+            self.assertFalse(hasattr(planned, "worker_only"))
             for config in (planned, *workers):
                 self.assertFalse(hasattr(config, "pp_group_owner_stages"))
 
