@@ -122,7 +122,12 @@ def test_same_step_preemption_refunds_encoder_compute_budget(scheduler_cls):
         scheduler.connector.update_state_before_preempt.return_value = True
 
     # All three images are due. Making KV space for urgent refunds victim's encode.
-    output = scheduler.schedule()
+    computed = victim.num_computed_tokens
+    with patch.object(
+        scheduler.kv_cache_manager, "evict_uncomputed_blocks", wraps=scheduler.kv_cache_manager.evict_uncomputed_blocks
+    ) as evict:
+        output = scheduler.schedule()
+    evict.assert_called_once_with(victim.request_id, computed)
     assert victim.status == RequestStatus.PREEMPTED
     assert output.scheduled_encoder_inputs == {"urgent": [0], "later": [0]}
 
