@@ -189,6 +189,7 @@ class _ExpertOffloadAudit(TypedDict):
     replays: int
     prefetches: int
     prefetch_after_replay: int
+    first_layer_prefetches: int
 
 
 class ExpertOffloadAuditWorker:
@@ -202,7 +203,13 @@ class ExpertOffloadAuditWorker:
         assert manager is not None
         if action == "install":
             assert manager.bindings
-            audit: _ExpertOffloadAudit = {"steps": [], "replays": 0, "prefetches": 0, "prefetch_after_replay": 0}
+            audit: _ExpertOffloadAudit = {
+                "steps": [],
+                "replays": 0,
+                "prefetches": 0,
+                "prefetch_after_replay": 0,
+                "first_layer_prefetches": 0,
+            }
             runner._expert_offload_test_audit = audit
             pool = manager.full_pool
             assert len(pool.buffers) == 2
@@ -211,6 +218,8 @@ class ExpertOffloadAuditWorker:
             def observed_prefetch(binding, slot, *, stream=None):
                 if stream is not None:
                     audit["prefetches"] += 1
+                    if binding is pool.bindings[0]:
+                        audit["first_layer_prefetches"] += 1
                     if audit["replays"]:
                         audit["prefetch_after_replay"] += 1
                 return load_buffer(binding, slot, stream=stream)
@@ -243,6 +252,7 @@ class ExpertOffloadAuditWorker:
             "replays": audit["replays"],
             "prefetches": audit["prefetches"],
             "prefetch_after_replay": audit["prefetch_after_replay"],
+            "first_layer_prefetches": audit["first_layer_prefetches"],
             "pool_addresses": [
                 {name: tensor.data_ptr() for name, tensor in buffer.items()} for buffer in manager.full_pool.buffers
             ],
@@ -374,7 +384,7 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
     )
     llm = LLM(
         **common,
-        additional_config={"expert_offload_config": {"enabled": True, "num_device_experts": 4}},
+        additional_config={"expert_offload_config": {"enabled": True, "num_device_experts": 4, "wrap_prefetch": True}},
         compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
     )
     try:
@@ -391,6 +401,7 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         assert before["pool_addresses"][0] != before["pool_addresses"][1]
         assert after["pool_addresses"] == before["pool_addresses"]
         assert after["prefetches"] > 0
+        assert after["first_layer_prefetches"] > 0
         assert after["prefetch_after_replay"] > replayed["prefetch_after_replay"]
         assert after["replays"] > 0
         assert all(step == 0 for step in before["policy_steps"].values())
