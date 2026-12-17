@@ -509,3 +509,28 @@ def test_capture_inner_cudagraphs_skips_without_trim_threshold():
     state = SimpleNamespace(decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=None)))
 
     assert AscendModelState.capture_inner_cudagraphs(state, None, None, None, None, None) is None
+
+
+def test_trim_threshold_must_exceed_the_replay_window():
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_decoder_replay=True,
+                cudagraph_mode=CUDAGraphMode.PIECEWISE,
+                use_breakable_cudagraph=True,
+                decoder_replay_trim_threshold=64,
+            ),
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1,
+                data_parallel_size=1,
+            ),
+            lora_config=None,
+            model_config=SimpleNamespace(enable_prompt_embeds=False),
+        )
+    )
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    with pytest.raises(ValueError, match="must exceed the replay window"):
+        AscendModelState._initialize_replay_trim_threshold(state, layers)
