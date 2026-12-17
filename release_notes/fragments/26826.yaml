@@ -1,0 +1,6 @@
+pr: 26826
+entries:
+  - category: performance
+    text: On Ascend A3, W4A8 MoE prefill now uses AllGather instead of AllToAllV when the expert-parallel world size is at most top_k, reducing prefill TTFT for Qwen4-35B-A3B and Qwen3.8-Flash-Next. Set VLLM_ASCEND_FORCE_PREFILL_ALLTOALL=1 to restore the previous AllToAllV path.
+    highlight: true
+    hardware: [A3]
