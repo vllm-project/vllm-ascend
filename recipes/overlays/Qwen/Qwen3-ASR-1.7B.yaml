@@ -1,12 +1,27 @@
 # Overlay for Qwen/Qwen3-ASR-1.7B on Huawei Ascend.
-# Verified end-to-end on Atlas 300I DUO (310P). The recipes renderer has no
-# dedicated 310P hardware profile yet, so the structured variant targets the
-# closest public Ascend profile (ascend_910b) for command-builder coverage
-# while guide_sections.ascend keeps the verified 310P serve recipe.
+# Historical deployment: Qwen3-ASR-1.7B was discontinued in vLLM Ascend v0.30.0
+# and no longer receives support or fixes. The configuration below is the last
+# verified state (vLLM Ascend v0.23.0 on Atlas 300I DUO / 310P).
+# The recipes renderer has no dedicated 310P hardware profile yet, so the
+# structured variant targets the closest public Ascend profile (ascend_910b) for
+# command-builder coverage while guide_sections.ascend keeps the verified 310P
+# serve recipe.
 meta:
-  date_updated: 2026-11-27
+  date_updated: 2026-12-18
   hardware:
     ascend_910b: supported
+
+notes:
+  - title: Discontinued in vLLM Ascend v0.30.0
+    when:
+      hardware:
+        - ascend_910b
+    body: |
+      Qwen3-ASR-1.7B is no longer maintained since vLLM Ascend v0.30.0 and will
+      not receive support or fixes. This page keeps the last verified
+      configuration: vLLM Ascend v0.23.0 on Atlas 300I DUO (310P). For deployment,
+      use the historical v0.23.0 tutorial:
+      https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/Qwen3-ASR-1.7B.html
 
 hardware_notes:
   ascend_910b:
@@ -59,6 +74,12 @@ dependencies:
 
 guide_sections:
   ascend: |
+    > **Discontinued since vLLM Ascend v0.30.0.** Qwen3-ASR-1.7B no longer
+    > receives support or fixes. The configuration below is the last verified
+    > state (vLLM Ascend v0.23.0, Atlas 300I DUO / 310P); see the
+    > [historical v0.23.0 tutorial](https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/Qwen3-ASR-1.7B.html)
+    > for deployment.
+
     ### Ascend Atlas 300I DUO (310P)
 
     Verified end-to-end on one Atlas 300I DUO die (310P3, about 44 GB HBM) with
