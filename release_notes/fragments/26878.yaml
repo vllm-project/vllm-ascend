@@ -1,7 +1,7 @@
 pr: 26878
 entries:
   - category: bugfix
-    text: The Qwen3-0.6B Ascend recipe no longer offers the Rust frontend,
-      which could not start because the Ascend images do not contain the
-      `vllm-rs` binary. Commands use the Python frontend; no deployment change
-      is needed.
+    text: Users no longer see the Rust frontend as selectable for the
+      Qwen3-0.6B Ascend recipe: the Ascend images do not contain the
+      `vllm-rs` binary, so commands use the Python frontend. Existing
+      deployments need no change.
