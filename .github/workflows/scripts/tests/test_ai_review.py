@@ -104,8 +104,8 @@ class FakeGitHub:
         pr = self.pull["number"]
         repo = "repos/org/repo"
 
-        if endpoint == "user":
-            return {"id": BOT_ID, "login": "ai-bot", "type": "Bot"}
+        if endpoint == "users/github-actions[bot]":
+            return {"id": BOT_ID, "login": "github-actions[bot]", "type": "Bot"}
         if endpoint.startswith(f"{repo}/collaborators/") and endpoint.endswith("/permission"):
             actor = endpoint.split("/")[-2]
             return {"permission": "read", "user": {"permissions": {"triage": actor in self.triagers}}}
@@ -333,6 +333,15 @@ def test_gh_retries_only_safe_requests(monkeypatch, method, error, attempts):
     assert len(calls) == attempts
 
 
+def test_bot_user_id_looks_up_the_actions_bot(monkeypatch):
+    """The workflow token is an installation token with no user of its own; resolve the Actions bot user."""
+    endpoints = []
+    monkeypatch.setattr(ai, "gh", lambda endpoint, *a, **kw: endpoints.append(endpoint) or {"id": BOT_ID})
+
+    assert ai.bot_user_id() == BOT_ID
+    assert endpoints == ["users/github-actions[bot]"]
+
+
 @pytest.mark.parametrize("reply_to", [None, 31])
 def test_post_comment_recovers_only_new_matching_bot_comment(monkeypatch, reply_to):
     comment = {"user": {"id": BOT_ID}, "body": "same", "in_reply_to_id": reply_to, "created_at": "2031-01-01T00:00:00Z"}
@@ -348,7 +357,7 @@ def test_post_comment_recovers_only_new_matching_bot_comment(monkeypatch, reply_
         if kwargs.get("input"):
             posted.append(cmd[2])
             return subprocess.CompletedProcess(cmd, 1, "", "HTTP 504")
-        result = {"id": BOT_ID} if cmd[2] == "user" else [history]
+        result = {"id": BOT_ID} if cmd[2] == "users/github-actions[bot]" else [history]
         return subprocess.CompletedProcess(cmd, 0, json.dumps(result), "")
 
     monkeypatch.setattr(subprocess, "run", lost_response)
