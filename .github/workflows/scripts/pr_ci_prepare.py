@@ -672,6 +672,7 @@ def cmd_resolve(output_path: str) -> int:
     basic_missing = basic_state != "success"
     base_out["basic_missing"] = str(basic_missing).lower()
 
+    gh_app_token = env.get("CHECK_TOKEN") or token
     if mode != "e2e":
         if basic_missing:
             print(f"::notice::ci-basic is not green on {head_sha}; skipping {mode} suite.")
@@ -685,13 +686,13 @@ def cmd_resolve(output_path: str) -> int:
             base_out["proceed"] = "false"
             emit_outputs(base_out, output_path)
             return 0
-        if own_state == "pending" and is_run_in_flight(repo, extract_run_id(own_url), run_id, token):
+        if own_state == "pending" and is_run_in_flight(repo, extract_run_id(own_url), run_id, gh_app_token):
             print(f"::notice::{own_ctx} is already running on {head_sha}; nothing to do.")
             base_out["proceed"] = "false"
             emit_outputs(base_out, output_path)
             return 0
-        write_pending_status(repo, head_sha, own_ctx, target_url, token)
-        write_gate_pending(repo, head_sha, target_url, env.get("CHECK_TOKEN") or token)
+        write_pending_status(repo, head_sha, own_ctx, target_url, gh_app_token)
+        write_gate_pending(repo, head_sha, target_url, gh_app_token)
         base_out.update({"guard": "idle", "precise_skip": "false", "proceed": "true"})
         emit_outputs(base_out, output_path)
         return 0
@@ -701,9 +702,9 @@ def cmd_resolve(output_path: str) -> int:
     # no pending status because fork pull_request runs have no secrets).
     active_contexts: set[str] = set()
     for ctx, (st, url) in suites.items():
-        if st == "pending" and is_run_in_flight(repo, extract_run_id(url), run_id, token):
+        if st == "pending" and is_run_in_flight(repo, extract_run_id(url), run_id, gh_app_token):
             active_contexts.add(ctx)
-    if "ci-basic" not in active_contexts and has_in_flight_basic_run(repo, head_sha, run_id, token):
+    if "ci-basic" not in active_contexts and has_in_flight_basic_run(repo, head_sha, run_id, gh_app_token):
         active_contexts.add("ci-basic")
 
     guard = classify_e2e_guard(
@@ -723,14 +724,14 @@ def cmd_resolve(output_path: str) -> int:
     base_out["precise_skip"] = str(precise_skip).lower()
 
     if basic_missing:
-        write_pending_status(repo, head_sha, "ci-basic", target_url, token)
+        write_pending_status(repo, head_sha, "ci-basic", target_url, gh_app_token)
     if has_rp and not has_mm and not precise_skip:
-        write_pending_status(repo, head_sha, "ci-e2e", target_url, token)
+        write_pending_status(repo, head_sha, "ci-e2e", target_url, gh_app_token)
 
     # Reset ci-gate to in_progress immediately before dispatching/running new suites
     # (e.g. adding ready-a5 or main2main after ci-e2e already passed) so the PR
     # cannot be merged while the newly requested suite is in flight.
-    write_gate_pending(repo, head_sha, target_url, env.get("CHECK_TOKEN") or token)
+    write_gate_pending(repo, head_sha, target_url, gh_app_token)
 
     # When ci-basic is already green, fan out a5 / main2main right away (no extra job).
     if not basic_missing:
