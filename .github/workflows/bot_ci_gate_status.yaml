@@ -29,9 +29,11 @@ name: CI Gate Status
 # - completed `pull_request` (basic mode) runs of the PR CI workflow (fork PRs
 #   have no secrets on `pull_request`, so this bot publishes `ci-basic` from
 #   the run's artifact and evaluates `ci-gate`); dispatched e2e / a5 / main2main
-#   runs evaluate `ci-gate` in-place and are skipped at the job level here;
+#   runs dispatch `ci-gate-evaluate` explicitly from `publish-suite-status`, so
+#   their `workflow_run` completions are skipped at the job level here;
 # - completed runs of the CI Gate Review Signal relay (review approvals changed);
-# - the `ci-gate-evaluate` repository dispatch (nightly-result bot).
+# - the `ci-gate-evaluate` repository dispatch (from `publish-suite-status`,
+#   `/ci skip`, `/ci ignore-owner`, and the nightly-result bot).
 #
 # This bot is trusted infrastructure: every script runs from the default
 # branch, path categories are computed live from the GitHub API, CODEOWNERS
@@ -61,9 +63,10 @@ concurrency:
 
 jobs:
   evaluate:
-    # Dispatched PR CI runs (e2e / a5 / main2main) already evaluate ci-gate
-    # in-place in their own gate job; skip at the job level so zero runners
-    # are allocated for those completions.
+    # Dispatched PR CI runs (e2e / a5 / main2main) trigger ci-gate evaluation
+    # via `ci-gate-evaluate` dispatch from `publish-suite-status`; skip their
+    # `workflow_run` completions at the job level so zero duplicate runners are
+    # allocated.
     if: >-
       ${{ github.event_name != 'workflow_run' ||
           github.event.workflow_run.event != 'repository_dispatch' }}

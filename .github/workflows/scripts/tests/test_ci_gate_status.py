@@ -14,6 +14,7 @@ update these cases explicitly.
 from __future__ import annotations
 
 import ci_gate_status as cgs
+import pytest
 
 
 def suite(state: str, reason: str = "") -> cgs.SuiteInput:
@@ -328,6 +329,72 @@ class TestVerifyWaiver:
         assert "protected paths" in why
 
 
+class TestHasActiveSkipCommand:
+    """Direct coverage of maintain+ /ci skip grant/revoke comment scanning."""
+
+    @pytest.mark.parametrize(
+        "comments,perms,expected",
+        [
+            (
+                [{"user": {"login": "alice", "type": "User"}, "body": "/ci skip"}],
+                {"alice": {"role_name": "maintain", "permission": "write"}},
+                True,
+            ),
+            (
+                [
+                    {"user": {"login": "alice", "type": "User"}, "body": "/ci skip"},
+                    {"user": {"login": "bob", "type": "User"}, "body": "/ci skip revoke"},
+                ],
+                {
+                    "alice": {"role_name": "maintain", "permission": "write"},
+                    "bob": {"role_name": "admin", "permission": "admin"},
+                },
+                False,
+            ),
+            (
+                [{"user": {"login": "bob", "type": "User"}, "body": "/ci skip"}],
+                {"bob": {"role_name": "write", "permission": "write"}},
+                False,
+            ),
+            (
+                [{"user": {"login": "alice", "type": "User"}, "body": "/ci   SKIP  reason"}],
+                {"alice": {"role_name": "custom-admin", "permission": "admin"}},
+                True,
+            ),
+            (
+                [{"user": {"login": "bot[bot]", "type": "Bot"}, "body": "/ci skip"}],
+                {"bot[bot]": {"role_name": "admin", "permission": "admin"}},
+                False,
+            ),
+            (
+                [
+                    {"user": {"login": "alice", "type": "User"}, "body": "/ci skip"},
+                    {"user": {"login": "outsider", "type": "User"}, "body": "/ci skip revoke"},
+                ],
+                {
+                    "alice": {"role_name": "maintain", "permission": "write"},
+                    "outsider": OSError("HTTP 404"),
+                },
+                True,
+            ),
+        ],
+    )
+    def test_skip_command_resolution(self, monkeypatch, comments, perms, expected):
+        def fake_gh(url, token):
+            if "/issues/7/comments" in url:
+                return comments
+            if "/collaborators/" in url:
+                login = url.split("/collaborators/")[1].split("/permission")[0]
+                res = perms[login]
+                if isinstance(res, Exception):
+                    raise res
+                return res
+            raise AssertionError(f"unexpected url: {url}")
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        assert cgs.has_active_skip_command("https://api.github.com/repos/o/r", "t", 7) is expected
+
+
 class TestSuiteResultsAttachment:
     """Reasons map by the artifact's status_context; the newest run with a
     context artifact holds the authoritative path facts (one workflow
@@ -484,3 +551,17 @@ class TestReport:
         assert verdict.state == "success"
         report = cgs.render_report(verdict, gate, "u")
         assert "read failed (gate failed open)" in report
+
+    def test_waived_and_self_owned_files_are_rendered_in_report(self):
+        gate = cgs.GateInput(
+            labels=set(),
+            suites=green({}, ["ci-basic"]),
+            context_facts=source_facts(non_ut_src="false", src="false"),
+            ignored_files=["vllm_ascend/a.py (@owner1)"],
+            self_owned_files=["vllm_ascend/b.py (@author)"],
+        )
+        report = cgs.render_report(cgs.build_verdict(gate), gate, "u")
+        assert "Waived owner approvals" in report
+        assert "vllm_ascend/a.py (@owner1)" in report
+        assert "Self-owned files" in report
+        assert "vllm_ascend/b.py (@author)" in report

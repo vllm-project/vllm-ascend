@@ -227,6 +227,19 @@ class TestPrCiPrepare(unittest.TestCase):
         self.assertEqual(out["proceed"], "true")
         self.assertEqual(out["has_ready_precise"], "true")
 
+    @staticmethod
+    def _make_pr(state="open", merged=False, base_ref="main", author="alice", labels=()):
+        return {
+            "number": 42,
+            "state": state,
+            "merged": merged,
+            "title": "[CI] ok",
+            "user": {"login": author},
+            "head": {"sha": "abc1234", "repo": {"full_name": "fork/r"}},
+            "base": {"ref": base_ref, "sha": "def5678"},
+            "labels": [{"name": lbl} for lbl in labels],
+        }
+
     def test_cmd_resolve_dispatch_refusals_and_inflight_basic(self) -> None:
         base_env = {
             "EVENT_NAME": "repository_dispatch",
@@ -238,18 +251,7 @@ class TestPrCiPrepare(unittest.TestCase):
             "PAYLOAD_COMMENT": "77",
             "PAYLOAD_ACTOR": "alice",
         }
-
-        def make_pr(state="open", merged=False, base_ref="main", author="alice", labels=()):
-            return {
-                "number": 42,
-                "state": state,
-                "merged": merged,
-                "title": "[CI] ok",
-                "user": {"login": author},
-                "head": {"sha": "abc1234", "repo": {"full_name": "fork/r"}},
-                "base": {"ref": base_ref, "sha": "def5678"},
-                "labels": [{"name": lbl} for lbl in labels],
-            }
+        make_pr = self._make_pr
 
         # Unauthorized non-author
         with mock.patch.object(
@@ -315,6 +317,99 @@ class TestPrCiPrepare(unittest.TestCase):
             rc, out = self._run_cmd(prep.cmd_resolve, base_env)
         self.assertEqual((rc, out["proceed"], out["accepted"]), (0, "true", "true"))
         self.assertEqual(posted_contexts, ["ci-basic:pending", "ci-gate:pending"])
+
+    def test_cmd_resolve_accepts_legacy_write_permission_fallback(self) -> None:
+        base_env = {
+            "GITHUB_REPOSITORY": "o/r",
+            "GITHUB_TOKEN": "tok",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_RUN_ID": "10",
+            "EVENT_NAME": "repository_dispatch",
+            "EVENT_ACTION": "pr-ci-run",
+            "PAYLOAD_PR": "42",
+            "PAYLOAD_COMMENT": "77",
+            "PAYLOAD_ACTOR": "reviewer",
+        }
+        responses = iter(
+            [
+                (200, self._make_pr(labels=["ready-precise"])),
+                (200, {"role_name": "custom-writer", "permission": "write"}),
+                (200, {"state": "success", "statuses": [{"context": "ci-basic", "state": "success"}]}),
+                (200, {"workflow_runs": []}),
+                (201, {}),
+                (201, {}),
+            ]
+        )
+        with mock.patch.object(prep, "gh_request", side_effect=lambda *a, **k: next(responses)):
+            rc, out = self._run_cmd(prep.cmd_resolve, base_env)
+        self.assertEqual((rc, out["proceed"], out["accepted"]), (0, "true", "true"))
+
+    def test_cmd_resolve_a5_and_main2main_guards_and_gate_reset(self) -> None:
+        cases = [
+            ("pr-ci-a5", ["ready-a5"], [], [], "false", []),
+            (
+                "pr-ci-a5",
+                ["ready-a5"],
+                [{"context": "ci-basic", "state": "success"}, {"context": "ci-e2e-a5", "state": "success"}],
+                [],
+                "false",
+                [],
+            ),
+            (
+                "pr-ci-main2main",
+                ["main2main"],
+                [
+                    {"context": "ci-basic", "state": "success"},
+                    {
+                        "context": "ci-e2e-main2main",
+                        "state": "pending",
+                        "target_url": "https://github.com/o/r/actions/runs/888",
+                    },
+                ],
+                [(200, {"status": "in_progress"})],
+                "false",
+                [],
+            ),
+            (
+                "pr-ci-a5",
+                ["ready-a5"],
+                [{"context": "ci-basic", "state": "success"}],
+                [(201, {}), (201, {})],
+                "true",
+                ["ci-e2e-a5:pending", "ci-gate:pending"],
+            ),
+        ]
+        for action, labels, statuses, extra_responses, expected_proceed, expected_posts in cases:
+            with self.subTest(action=action, statuses=statuses):
+                env = {
+                    "GITHUB_REPOSITORY": "o/r",
+                    "GITHUB_TOKEN": "tok",
+                    "GITHUB_SERVER_URL": "https://github.com",
+                    "GITHUB_RUN_ID": "10",
+                    "EVENT_NAME": "repository_dispatch",
+                    "EVENT_ACTION": action,
+                    "PAYLOAD_PR": "42",
+                    "PAYLOAD_COMMENT": "0",
+                    "PAYLOAD_ACTOR": "alice",
+                }
+                posted_contexts: list[str] = []
+                responses = iter(
+                    [
+                        (200, self._make_pr(labels=labels)),
+                        (200, {"state": "pending", "statuses": statuses}),
+                        *extra_responses,
+                    ]
+                )
+
+                def fake_req(url, token, body=None, method=None, _responses=responses, _posted=posted_contexts):
+                    if method == "POST" and isinstance(body, dict) and "context" in body:
+                        _posted.append(f"{body['context']}:{body['state']}")
+                    return next(_responses)
+
+                with mock.patch.object(prep, "gh_request", side_effect=fake_req):
+                    rc, out = self._run_cmd(prep.cmd_resolve, env)
+                self.assertEqual((rc, out["proceed"]), (0, expected_proceed))
+                self.assertEqual(posted_contexts, expected_posts)
 
     def test_cmd_context_validates_title_and_falls_back_to_base_repo(self) -> None:
         base_env = {

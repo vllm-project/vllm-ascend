@@ -361,3 +361,37 @@ def test_uses_commit_status_gate_reraises_non_404_http_error() -> None:
 
     with mock.patch.object(cr, "github_request", side_effect=boom), pytest.raises(urllib.error.HTTPError):
         cr.uses_commit_status_gate("o/r", "main", "tok")
+
+
+@pytest.mark.parametrize(
+    "actor,pr_author,perm_result,expected",
+    [
+        ("alice", "alice", None, True),
+        ("", "alice", None, False),
+        ("bob", "alice", {"role_name": "triage", "permission": "read"}, True),
+        ("bob", "alice", {"role_name": "write", "permission": "write"}, True),
+        ("bob", "alice", {"role_name": "maintain", "permission": "write"}, True),
+        ("bob", "alice", {"role_name": "admin", "permission": "admin"}, True),
+        ("bob", "alice", {"role_name": "custom-writer", "permission": "write"}, True),
+        ("bob", "alice", {"role_name": "read", "permission": "read"}, False),
+        ("bob", "alice", urllib.error.URLError("down"), False),
+    ],
+)
+def test_is_ci_run_authorized(
+    actor: str,
+    pr_author: str,
+    perm_result: dict[str, Any] | Exception | None,
+    expected: bool,
+) -> None:
+    def fake_request(
+        method: str,
+        url: str,
+        token: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if isinstance(perm_result, Exception):
+            raise perm_result
+        return perm_result
+
+    with mock.patch.object(cr, "github_request", side_effect=fake_request):
+        assert cr.is_ci_run_authorized("o/r", actor, pr_author, "tok") is expected

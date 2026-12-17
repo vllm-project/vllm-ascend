@@ -42,7 +42,8 @@ name: PR CI
 #     │     ├─> unit-test
 #     │     └─> prepare-csrc-cache ─> end-to-end-test (+ end-to-end-test-upstream)
 #     └─> publish-suite-status   (bare CPU, no container: suite verdict, status
-#                                 publish, delayed a5/m2m fan-out, in-place ci-gate)
+#                                 publish, delayed a5/m2m fan-out, and
+#                                 ci-gate-evaluate dispatch to bot_ci_gate_status.yaml)
 #
 # ============ end reader's guide ============
 
@@ -128,7 +129,7 @@ jobs:
       - name: Resolve mode, auth, guards, and pending statuses
         id: resolve
         env:
-          GITHUB_TOKEN: ${{ github.event_name == 'pull_request' && '' || secrets.PAT_TOKEN }}
+          GITHUB_TOKEN: ${{ github.event_name != 'pull_request' && secrets.PAT_TOKEN || '' }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
           PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}

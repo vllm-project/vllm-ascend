@@ -194,7 +194,7 @@ jobs:
             > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }}
             > ${{ steps.cmd.outputs.effect }} The CODEOWNERS coverage health check is never waived.
             >
-            > Re-evaluated the `ci-gate` commit status in place (no CI jobs re-run; code/test failures stay red).
+            > Queued `ci-gate` commit status re-evaluation (no CI jobs re-run; code/test failures stay red).
           reactions: rocket
 
       # ---------- Legacy check-run gate (frozen release branches like 0.34) ----------
@@ -207,71 +207,91 @@ jobs:
           PR_NUMBER: ${{ github.event.client_payload.pull_request.number }}
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
         run: |
-          RUNS=$(curl -sS --compressed -H "Authorization: Bearer $GITHUB_TOKEN" \
-            "https://api.github.com/repos/$REPO/actions/runs?head_sha=$PR_SHA&per_page=100")
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import urllib.error
+          import urllib.request
 
-          RUN=$(printf '%s' "$RUNS" | jq -c '[.workflow_runs[]
-            | select(.path == ".github/workflows/pr_test.yaml" and .event == "pull_request"
-              and (((.display_title // "") | startswith("E2E (ignored label): ")) | not))]
-            | sort_by(.created_at) | last // {} | {id, status, conclusion}')
+          token = os.environ["GITHUB_TOKEN"]
+          pr_sha = os.environ["PR_SHA"]
+          pr_number = os.environ["PR_NUMBER"]
+          repo = os.environ["REPO"]
+          base = f"https://api.github.com/repos/{repo}"
 
-          if [ "$(printf '%s' "$RUN" | jq -r '.id // empty')" = "" ]; then
-            echo "state=no_run" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          def api_get(path):
+              req = urllib.request.Request(
+                  f"{base}/{path}",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
 
-          CURRENT_HEAD=$(curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" \
-            "https://api.github.com/repos/$REPO/pulls/$PR_NUMBER" | jq -r '.head.sha // empty')
-          if [ -n "$CURRENT_HEAD" ] && [ "$CURRENT_HEAD" != "$PR_SHA" ]; then
-            echo "state=stale_head" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          def api_post(path):
+              req = urllib.request.Request(
+                  f"{base}/{path}",
+                  data=b"",
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return str(resp.status)
+              except urllib.error.HTTPError as exc:
+                  return str(exc.code)
 
-          STATUS=$(printf '%s' "$RUN" | jq -r '.status')
-          CONCLUSION=$(printf '%s' "$RUN" | jq -r '.conclusion // empty')
-          RUN_ID=$(printf '%s' "$RUN" | jq -r '.id')
+          runs = api_get(f"actions/runs?head_sha={pr_sha}&per_page=100").get("workflow_runs") or []
+          matching = [
+              r for r in runs
+              if r.get("path") == ".github/workflows/pr_test.yaml"
+              and r.get("event") == "pull_request"
+              and not (r.get("display_title") or "").startswith("E2E (ignored label): ")
+          ]
+          matching.sort(key=lambda r: r.get("created_at") or "")
+          if not matching:
+              print("state=no_run")
+              raise SystemExit(0)
 
-          case "$STATUS" in
-            queued|requested|waiting|in_progress)
-              echo "state=in_flight" >> "$GITHUB_OUTPUT"
-              exit 0 ;;
-          esac
+          run = matching[-1]
+          current_head = ((api_get(f"pulls/{pr_number}").get("head") or {}).get("sha") or "")
+          if current_head and current_head != pr_sha:
+              print("state=stale_head")
+              raise SystemExit(0)
 
-          rerun() {
-            curl -s -o /dev/null -w "%{http_code}" -X POST \
-              -H "Authorization: Bearer $GITHUB_TOKEN" \
-              -H "Accept: application/vnd.github+json" "$1"
-          }
+          if run.get("status") in ("queued", "requested", "waiting", "in_progress"):
+              print("state=in_flight")
+              raise SystemExit(0)
 
-          JOBS=$(curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" \
-            "https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100")
-          GATE_JOB_ID=$(printf '%s' "$JOBS" | jq -r '[.jobs[] | select(.name == "ci-gate")][0].id // empty')
+          run_id = run["id"]
+          conclusion = run.get("conclusion") or ""
+          jobs = api_get(f"actions/runs/{run_id}/jobs?per_page=100").get("jobs") or []
+          gate_job_id = next((j.get("id") for j in jobs if j.get("name") == "ci-gate"), None)
 
-          CODE=""
-          if [ -n "$GATE_JOB_ID" ]; then
-            CODE=$(rerun "https://api.github.com/repos/$REPO/actions/jobs/$GATE_JOB_ID/rerun")
-          fi
+          code = ""
+          if gate_job_id is not None:
+              code = api_post(f"actions/jobs/{gate_job_id}/rerun")
 
-          if [ "$CODE" != "201" ] && [ "$CODE" != "409" ]; then
-            if [ "$CONCLUSION" = "success" ]; then
-              CODE=$(rerun "https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/rerun")
-            else
-              CODE=$(rerun "https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs")
-              if [ "$CODE" != "201" ] && [ "$CODE" != "409" ]; then
-                CODE=$(rerun "https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/rerun")
-              fi
-            fi
-          fi
+          if code not in ("201", "409"):
+              if conclusion == "success":
+                  code = api_post(f"actions/runs/{run_id}/rerun")
+              else:
+                  code = api_post(f"actions/runs/{run_id}/rerun-failed-jobs")
+                  if code not in ("201", "409"):
+                      code = api_post(f"actions/runs/{run_id}/rerun")
 
-          if [ "$CODE" = "201" ] || [ "$CODE" = "409" ]; then
-            echo "state=rerun_started" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::re-running the ci-gate job returned HTTP $CODE"
-            {
-              echo "state=rerun_failed"
-              echo "http_code=$CODE"
-            } >> "$GITHUB_OUTPUT"
-          fi
+          if code in ("201", "409"):
+              print("state=rerun_started")
+          else:
+              print(f"::error::re-running the ci-gate job returned HTTP {code}", flush=True)
+              print("state=rerun_failed")
+              print(f"http_code={code}")
+          PY
 
       - name: Comment re-run started on PR (legacy)
         if: steps.rerun.outputs.state == 'rerun_started'

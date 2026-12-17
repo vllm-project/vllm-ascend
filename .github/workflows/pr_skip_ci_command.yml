@@ -244,7 +244,7 @@ jobs:
             ***
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · `/ci skip` accepted
-            > The CI waiver for this eligible revert PR is granted: the `ci-gate` status has been updated for commit `${{ github.event.client_payload.pull_request.head.sha }}`. Comment `/ci skip revoke` to revoke it; a failed `/ci nightly` still blocks.
+            > The CI waiver for this eligible revert PR is granted: `ci-gate` status re-evaluation has been queued for commit `${{ github.event.client_payload.pull_request.head.sha }}`. Comment `/ci skip revoke` to revoke it; a failed `/ci nightly` still blocks.
           reactions: rocket
 
       - name: Comment revoke accepted on PR
@@ -258,5 +258,5 @@ jobs:
             ***
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · `/ci skip revoke` accepted
-            > The `skip_ci` waiver is revoked (label removed: ${{ steps.revoke.outputs.removed == 'true' && 'yes' || 'it was not on the PR' }}). The `ci-gate` status has been re-evaluated; comment `/ci run` on the latest commit to run regular CI.
+            > The `skip_ci` waiver is revoked (label removed: ${{ steps.revoke.outputs.removed == 'true' && 'yes' || 'it was not on the PR' }}). `ci-gate` status re-evaluation has been queued; comment `/ci run` on the latest commit to run regular CI.
           reactions: rocket

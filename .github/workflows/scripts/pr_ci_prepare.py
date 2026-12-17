@@ -572,7 +572,10 @@ def cmd_resolve(output_path: str) -> int:
         role = ""
         if actor != pr_author:
             pcode, pdata = gh_request(f"{API_ROOT}/repos/{repo}/collaborators/{actor}/permission", token)
-            role = (pdata or {}).get("role_name", "") if pcode == 200 and isinstance(pdata, dict) else ""
+            data = pdata if pcode == 200 and isinstance(pdata, dict) else {}
+            role = data.get("role_name") or ""
+            if data.get("permission") in ("write", "admin") and role not in ALLOWED_ROLES:
+                role = "write"
         ok, auth_reason = is_actor_authorized(actor, pr_author, role)
         if not ok:
             print(f"::error::User {actor} denied /ci run ({auth_reason}).")

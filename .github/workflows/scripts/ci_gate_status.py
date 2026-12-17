@@ -51,11 +51,11 @@ CLOSED (a red gate re-evaluates on the next trigger); the nightly label
 read fails open.
 
 Runs from:
-- ``bot_ci_gate_status.yaml`` (basic-mode ``pull_request`` completions,
-  review signals, and ``ci-gate-evaluate`` dispatches from nightly bot);
-- ``pr_test.yaml``'s ``publish-suite-status`` job (dispatched e2e / a5 /
-  main2main runs, evaluated in place);
-- ``pr_skip_ci_command.yml`` and ``pr_ignore_owner_command.yml`` (in place).
+- ``bot_ci_gate_status.yaml`` (the single serialized writer of ``ci-gate``,
+  triggered by basic-mode ``pull_request`` completions, review signals, and
+  ``ci-gate-evaluate`` dispatches from ``pr_test.yaml``'s
+  ``publish-suite-status`` job, ``pr_skip_ci_command.yml``,
+  ``pr_ignore_owner_command.yml``, and the nightly-result bot).
 
 Needs a PAT: status writes on fork heads require a user token.
 
@@ -125,6 +125,8 @@ class GateInput:
     waiver_ineligible_reason: str = ""
     codeowners_ok: bool = True
     codeowners_reasons: list[str] = field(default_factory=list)
+    self_owned_files: list[str] = field(default_factory=list)
+    ignored_files: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -479,7 +481,10 @@ def has_active_skip_command(repo_url: str, token: str, pr_number: int) -> bool:
     def is_maintainer(login: str) -> bool:
         if login in perm_cache:
             return perm_cache[login]
-        data = gh_request(f"{repo_url}/collaborators/{login}/permission", token) or {}
+        try:
+            data = gh_request(f"{repo_url}/collaborators/{login}/permission", token) or {}
+        except (OSError, ValueError):
+            data = {}
         role = data.get("role_name") or ""
         legacy = data.get("permission") or ""
         allowed = role in ("maintain", "admin") or legacy == "admin"
@@ -491,14 +496,14 @@ def has_active_skip_command(repo_url: str, token: str, pr_number: int) -> bool:
         if user.get("type") != "User":
             continue
         first_line = next((line.strip() for line in (comment.get("body") or "").splitlines() if line.strip()), "")
-        lowered = first_line.lower()
-        if lowered == "/ci skip revoke":
+        tokens = first_line.lower().split()
+        if len(tokens) < 2 or tokens[0] != "/ci" or tokens[1] != "skip":
+            continue
+        if " ".join(tokens[2:]) == "revoke":
             if is_maintainer(user.get("login") or ""):
                 return False
-        elif lowered == "/ci skip" or lowered.startswith("/ci skip "):
-            # Ignore unrecognized subcommands other than bare `/ci skip`
-            if lowered == "/ci skip" and is_maintainer(user.get("login") or ""):
-                return True
+        elif is_maintainer(user.get("login") or ""):
+            return True
     return False
 
 
@@ -566,12 +571,28 @@ def run_codeowners_checks(pr_number: int) -> tuple[bool, list[str]]:
                 " (missing owners, missing owner approvals, or stale rules)."
             )
     temp_dir = Path(os.environ.get("RUNNER_TEMP", "."))
-    failures = temp_dir / "approval_failures.txt"
+    failures = Path(os.environ.get("APPROVAL_FAILURES_OUT") or (temp_dir / "approval_failures.txt"))
     if failures.exists():
         missing = [line for line in failures.read_text(encoding="utf-8").splitlines() if line.strip()]
         if missing:
             reasons.append("Files still missing owner approval:\n" + "\n".join(f"  - {line}" for line in missing))
     return ok, reasons
+
+
+def read_codeowner_notices() -> tuple[list[str], list[str]]:
+    """Read self-owned and waived file lists written by codeowner_gate.py."""
+    temp_dir = Path(os.environ.get("RUNNER_TEMP", "."))
+
+    def read_lines(env_var: str, default_name: str) -> list[str]:
+        path = Path(os.environ.get(env_var) or (temp_dir / default_name))
+        if not path.exists():
+            return []
+        return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    return (
+        read_lines("SELF_OWNED_OUT", "self_owned_files.txt"),
+        read_lines("IGNORED_OUT", "ignored_files.txt"),
+    )
 
 
 def write_status(repo: str, sha: str, verdict: GateVerdict, target_url: str, token: str) -> None:
@@ -615,6 +636,18 @@ def render_report(verdict: GateVerdict, gate: GateInput, target_url: str) -> str
         lines.append("")
         for reason in verdict.reasons:
             lines.append(f"- {reason}")
+        lines.append("")
+    if gate.ignored_files:
+        lines.append("**Waived owner approvals (warning):**")
+        lines.append("")
+        for entry in gate.ignored_files:
+            lines.append(f"- `{entry}`")
+        lines.append("")
+    if gate.self_owned_files:
+        lines.append("**Self-owned files (sole owner is PR author):**")
+        lines.append("")
+        for entry in gate.self_owned_files:
+            lines.append(f"- `{entry}`")
         lines.append("")
     lines.append(
         f"Details: [gate run]({target_url}). Re-evaluated on every CI-suite"
@@ -663,6 +696,7 @@ def gather_and_evaluate(repo: str, pr_number: int, sha: str, target_url: str, to
     nightly_failure, nightly_check_failed = read_nightly_label(repo, pr_number, token)
     waiver_ok, waiver_why = verify_waiver(pull, f"{API_ROOT}/repos/{repo}", token)
     codeowners_ok, codeowners_reasons = run_codeowners_checks(pr_number)
+    self_owned_files, ignored_files = read_codeowner_notices()
 
     gate = GateInput(
         labels=labels,
@@ -674,6 +708,8 @@ def gather_and_evaluate(repo: str, pr_number: int, sha: str, target_url: str, to
         waiver_ineligible_reason=waiver_why,
         codeowners_ok=codeowners_ok,
         codeowners_reasons=codeowners_reasons,
+        self_owned_files=self_owned_files,
+        ignored_files=ignored_files,
     )
     verdict = build_verdict(gate)
     write_status(repo, sha, verdict, target_url, token)
