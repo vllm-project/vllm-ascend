@@ -415,44 +415,6 @@ def test_launch_async_qsa_metadata_avoids_tensor_step_index_sync() -> None:
     assert outer.launch_async_qsa_metadata({}, spec_step_idx=_NoSyncStepTensor()) is None
 
 
-@pytest.mark.parametrize("with_gate", [True, False])
-def test_shared_expert_gate_add_shard_cpu_parity(with_gate: bool) -> None:
-    from vllm_ascend.ops.triton.shared_expert_gate_add import shared_expert_gate_add_shard
-
-    torch.manual_seed(7)
-    routed = torch.randn((5, 64), dtype=torch.bfloat16)
-    shared = torch.randn((5, 64), dtype=torch.bfloat16)
-    gate = torch.randn((5, 1), dtype=torch.bfloat16) if with_gate else None
-
-    got = shared_expert_gate_add_shard(routed, shared, gate)
-    if with_gate:
-        assert gate is not None
-        expected = routed + torch.sigmoid(gate) * shared
-    else:
-        expected = routed + shared
-    torch.testing.assert_close(got, expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("text_type", ["qwen4_exp_text", "qwen4_exp", "qwen4_exp_mtp", "qwen4_moe_text"])
-def test_shared_expert_local_dp_combine_scope(text_type) -> None:
-    from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
-
-    text = SimpleNamespace(model_type=text_type)
-    model = SimpleNamespace(hf_text_config=text, quantization=None, dtype=torch.bfloat16)
-    config = SimpleNamespace(model_config=model, lora_config=None)
-    assert AscendSharedExperts.supports_local_dp_combine(config)
-    for obj, key, value in (
-        (text, "model_type", "qwen3_next"),
-        (model, "quantization", "ascend"),
-        (model, "dtype", torch.float16),
-        (config, "lora_config", object()),
-    ):
-        old = getattr(obj, key)
-        setattr(obj, key, value)
-        assert not AscendSharedExperts.supports_local_dp_combine(config)
-        setattr(obj, key, old)
-
-
 def test_target_model_can_fuse_vocab_embedding() -> None:
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 

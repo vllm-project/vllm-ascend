@@ -1,11 +1,9 @@
 pr: 26186
 entries:
   - category: performance
-    text: Qwen4Exp accelerates multi-token prediction by fusing BF16 QSA projections, overlapping attention metadata preparation, and processing only selected rows after attention. The shared expert path combines local BF16 shards before a single all-gather while preserving gate and product rounding.
+    text: Qwen4Exp accelerates multi-token prediction by fusing BF16 QSA projections, overlapping attention metadata preparation, and processing only selected rows after attention.
   - category: performance
     text: >-
       Qwen4Exp BF16 users on Atlas A3 can build the optional AscendC extension
       and set `qwen4_exp.fused_hc_combine_mix` to `true` in `--additional-config`
-      to fuse residual updates during prefill. With eight concurrent 16K prompts
-      and 512 output tokens per request on four A3 devices, output throughput
-      increased by 4.4%. This option defaults to `false`.
+      to fuse residual updates during prefill. This option defaults to `false`.
