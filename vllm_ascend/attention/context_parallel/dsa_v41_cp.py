@@ -30,7 +30,6 @@ from vllm_ascend.attention.utils import (
     apply_prefill_as_decode_mask,
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
-    uses_pcp_sharded_layout,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
@@ -41,10 +40,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
 def get_v41_cp_classes():
-    # Read the current model config: DSpark's target uses PCP, while its
-    # replicated draft is constructed under a separate PCP=1 config.
-    use_pcp = is_pcp_enabled()
-    if use_pcp:
+    if is_pcp_enabled():
         return AscendDSAV41PCPMetadataBuilder, AscendDSAV41PCPImpl
     return AscendDSAV41MetadataBuilder, AscendDSAV41Impl
 
@@ -267,9 +263,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, build_local_compressor_metadata=True)
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.use_pcp = self._pcp_world_size > 1
-        # DSpark drafts use a replicated PCP=1 configuration even on a sharded target.
-        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size if self.use_pcp else 1
+        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size if is_pcp_enabled(vllm_config) else 1
         self._pcp_rank = get_pcp_group().rank_in_group
         self._is_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -485,19 +479,16 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         num_actual_reqs: int | None = None,
         **kwargs: Any,
     ) -> AscendDSAV41Metadata:
-        pcp_context = common_attn_metadata.pcp_context
-        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
-        if not uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp):
-            # Without a PCP context the batch runs replicated on every rank,
-            # like a PCP=1 model (e.g. a replicated draft decode), so build the
-            # ordinary V4.1 metadata that the impl executes without PCP.
+        if not common_attn_metadata.pcp_partitioned:
+            # Replicated draft decode uses the ordinary metadata on every rank.
             if num_actual_reqs is not None:
                 kwargs["num_actual_reqs"] = num_actual_reqs
             metadata = super().build(common_prefix_len, common_attn_metadata, fast_build, **kwargs)
             self._attach_dcp_read_layout(metadata)
             return metadata
-        assert pcp_context is not None
-        assert pcp_cache_group_idx is not None
+        pcp_context = common_attn_metadata.pcp_context
+        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
+        assert pcp_context is not None and pcp_cache_group_idx is not None
         batch_shared = kwargs.get("common_v41_batch_metadata")
         if batch_shared is None:
             batch_shared = {}

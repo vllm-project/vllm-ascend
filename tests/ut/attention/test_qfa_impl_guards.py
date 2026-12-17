@@ -49,6 +49,15 @@ def test_rejects_prefill_context_parallelism():
         _impl_with(_config(pcp=2))._validate_supported_config()
 
 
+@pytest.mark.parametrize("tag", ["dflash_head", "dspark_head"])
+def test_replicated_draft_allows_physical_pcp(tag):
+    from vllm.compilation.backends import set_model_tag
+
+    impl = _impl_with(_config(pcp=4))
+    with set_model_tag(tag), patch(PROFILE_PATCH, return_value=_profile(True)):
+        impl._validate_supported_config()
+
+
 def test_rejects_skip_layers():
     with (
         patch(PROFILE_PATCH, return_value=_profile(True)),

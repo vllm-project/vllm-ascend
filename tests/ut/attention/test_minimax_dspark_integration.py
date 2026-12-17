@@ -90,3 +90,12 @@ def test_flash_draft_selection(selector_runtime, architecture, dtype, model_type
     r.config.speculative_config.target_model_config.hf_text_config.model_type = model_type
     r.selector.dtype = dtype
     assert r.select((False, False, False), r.selector)
+
+
+def test_flash_draft_selection_preserves_physical_pcp_when_selector_clears_use_pcp(selector_runtime):
+    r = selector_runtime
+    r.config.parallel_config.prefill_context_parallel_size = 4
+    r.selector.use_pcp = False
+    assert r.select((False, False, False), r.selector)
+    r.selector.use_pcp = True
+    assert not r.select((False, False, False), r.selector)

@@ -85,6 +85,7 @@ from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
     scatter_cache_sk,
 )
+from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -1185,6 +1186,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         quant_config = vllm_config.quant_config
         parallel_config = vllm_config.parallel_config
         self.prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
+        # Capture the layer layout while the DSpark draft tag is still active.
+        self.use_pcp = is_pcp_enabled(vllm_config)
 
         self.hidden_size = config.hidden_size
         max_position_embeddings = config.rope_parameters["original_max_position_embeddings"]
@@ -1328,7 +1331,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             if (
                 fused_ffn is not None
                 and not self.use_sequence_parallel
-                and self.prefill_context_parallel_size == 1
+                and not self.use_pcp
                 and self.mlp.tp_size == 1
                 and x.shape[0] > 0
             ):
@@ -1374,7 +1377,7 @@ class DeepseekV41DecoderLayer(nn.Module):
     def _can_emit_packed_attention_input(self, x):
         if (
             self.use_sequence_parallel
-            or self.prefill_context_parallel_size != 1
+            or self.use_pcp
             or x.dtype != torch.bfloat16
             or not hasattr(self.self_attn, "packed_qkv_weight")
             or not is_forward_context_available()

@@ -103,18 +103,22 @@ def combine_cache_components(data: torch.Tensor, scales: torch.Tensor) -> torch.
     return torch.as_strided(data, shape, (data.stride(0), *inner), storage_offset=data.storage_offset())
 
 
-def use_component_major_mla_pd_layout(vllm_config: VllmConfig) -> bool:
+def use_component_major_mla_pd_layout(vllm_config: VllmConfig, *, impl: Any = None) -> bool:
     """Preserve direct connector layouts; single-child wrappers are validated on A3 Kimi DSpark."""
     if not supports_component_major_mla_pd(vllm_config):
         return False
     if getattr(vllm_config.kv_transfer_config, "kv_connector", None) != "MultiConnector":
         return True
+    # Post-load uses the layer's saved PCP state. The runner checks physical PCP before looking up the layer.
+    use_pcp = getattr(impl, "use_pcp", None)
+    if use_pcp is None:
+        use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
     return (
         vllm_config.model_config.hf_config.model_type == "kimi_k31"
         and vllm_config.speculative_config is not None
         and vllm_config.speculative_config.method == "dspark"
         and vllm_config.parallel_config.pipeline_parallel_size == 1
-        and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        and not use_pcp
         and get_ascend_device_type() == AscendDeviceType.A3
     )
 
@@ -133,6 +137,7 @@ def supports_strided_mla_cache(
         kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
     ):
         return False
+    impl = getattr(attn_module, "impl", None)
     if (
         get_kv_cache_compression_ratio(kv_cache_spec) != 1
         or getattr(kv_cache_spec, "model_version", None) is not None
@@ -140,11 +145,10 @@ def supports_strided_mla_cache(
         or getattr(kv_cache_spec, "indexes_kv_by_block_stride", False)
         or getattr(attn_module, "indexes_kv_by_block_stride", False)
         or getattr(kv_cache_spec, "cache_sparse_sfa_c8", False)
-        or not use_component_major_mla_pd_layout(vllm_config)
+        or not use_component_major_mla_pd_layout(vllm_config, impl=impl)
         or getattr(attn_module, "indexer", None) is not None
     ):
         return False
-    impl = getattr(attn_module, "impl", None)
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         return False
     if getattr(impl, "use_dcp", False):
@@ -368,31 +372,29 @@ def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAt
     )
 
 
-def is_dcp_enabled():
-    parallel_config = get_current_vllm_config().parallel_config
-    return parallel_config.decode_context_parallel_size > 1
+def is_dcp_enabled(vllm_config: VllmConfig | None = None) -> bool:
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config()
+    return vllm_config.parallel_config.decode_context_parallel_size > 1
 
 
-def is_pcp_enabled():
-    parallel_config = get_current_vllm_config().parallel_config
-    return parallel_config.prefill_context_parallel_size > 1
+def is_replicated_draft_model_tag() -> bool:
+    """DFlash and DSpark run the same draft queries on every PCP rank."""
+    from vllm.compilation import backends
+
+    return backends.model_tag in ("dflash_head", "dspark_head")
 
 
-def uses_pcp_sharded_layout(common_attn_metadata: "AscendCommonAttentionMetadata", use_pcp: bool) -> bool:
-    """Return whether this step should use the PCP-sharded layout.
+def is_pcp_enabled(vllm_config: VllmConfig | None = None) -> bool:
+    """Whether to enable PCP for the attention layer being constructed.
 
-    Under PCP, metadata built without a PCP context (e.g. a replicated draft
-    decode) runs replicated on every rank, so its slot mapping must not be
-    expanded to every rank's tokens.
+    DFlash and DSpark set their model tag while loading the draft and
+    creating its metadata builders. Outside those scopes this check sees
+    the physical PCP size. Use ``pcp_partitioned`` for the current batch.
     """
-    if not use_pcp:
-        return False
-    if common_attn_metadata.pcp_context is None:
-        assert common_attn_metadata.slot_mapping.shape[0] <= common_attn_metadata.num_input_tokens, (
-            "PCP metadata without a PCP context must keep a rank-local slot mapping."
-        )
-        return False
-    return True
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config()
+    return vllm_config.parallel_config.prefill_context_parallel_size > 1 and not is_replicated_draft_model_tag()
 
 
 @dataclass
@@ -473,6 +475,15 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
 
+    # TODO(vllm-project/vllm#65643): Remove this read-only property when
+    # CommonAttentionMetadata adds the writable pcp_partitioned field.
+    # Pass `input_batch.pcp is not None` through build_attn_metadata and
+    # preserve the flag in unpadded().
+    @property
+    def pcp_partitioned(self) -> bool:
+        """Whether this forward uses PCP-partitioned tokens and slots."""
+        return self.pcp_context is not None
+
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
         # This only use to eagle now. It will be use to enforce_eager in future.
@@ -489,6 +500,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_reqs=num_actual_reqs,
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
+            pcp_context=self.pcp_context,
+            pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
             # NOTE: keep all tokens for block_table_tensor and slot_mapping otherwise

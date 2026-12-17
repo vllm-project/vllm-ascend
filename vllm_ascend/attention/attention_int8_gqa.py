@@ -35,7 +35,10 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
-from vllm_ascend.attention.utils import notify_kv_cache_written
+from vllm_ascend.attention.utils import (
+    is_pcp_enabled,
+    notify_kv_cache_written,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -200,7 +203,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         actionable startup error instead of a cryptic operator or numerics
         failure later in the serve path.
         """
-        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+        if is_pcp_enabled(self.vllm_config):
             raise NotImplementedError(
                 "A3 QFA INT8 does not support prefill context parallelism: the "
                 "packed write path scatters only the local rank's K/V, while the "
