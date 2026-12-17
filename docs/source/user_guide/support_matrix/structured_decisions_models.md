@@ -32,11 +32,59 @@ The Gemma 4 run used an older snapshot with the ModelSlim fix applied. The fix h
 
 ## Online serving
 
-See the [upstream System One guide](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#typesafe-system-one-endpoint) for request examples and question types.
+Use the software revisions in the validation table. Send `state` and `questions` to
+`POST /v1/systemone` using the [upstream request examples](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#example).
+
+### Decision 3.0
+
+```bash
+vllm serve vllm-sr/d3-edge --max-model-len 4096 --limit-mm-per-prompt '{"image":0,"video":0}'
+```
+
+Use the same command with `vllm-sr/d3-nano`. Ascend validation covered text.
+
+### Liquid d1-3B
+
+```bash
+vllm serve LiquidAI/d1-3B --max-model-len 4096
+```
+
+Send text and optional top-level `images` to `/v1/systemone`.
 
 ### DiffusionGemma
 
-Use the [optional structured diffusion server](https://github.com/vllm-project/vllm-ascend/pull/22665) for `POST /v1/systemone`.
+Start the vLLM engine:
+
+```bash
+vllm serve google/diffusiongemma-26B-A4B-it --served-model-name dgemma \
+    --host 127.0.0.1 --port 8010 --dtype bfloat16 --max-model-len 2048 \
+    --diffusion-config '{"canvas_length":64}'
+```
+
+From the matching vLLM source checkout, run the [structured diffusion server](https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/examples/features/structured_diffusion/structured_server.py) in a second terminal:
+
+```bash
+python examples/features/structured_diffusion/structured_server.py \
+    --upstream http://127.0.0.1:8010 --model dgemma \
+    --tokenizer google/diffusiongemma-26B-A4B-it --canvas 64 --host 127.0.0.1 --port 8011
+```
+
+Send text or image decisions to `http://127.0.0.1:8011/v1/systemone`. The two canvas sizes must match.
+
+### Elephant-1 and Mammoth-1
+
+Text serving requires the local PrefixLM prototype described in the [validation report](https://github.com/vllm-project/vllm-ascend/pull/24247). The tested prototype used eager mode with prefix caching disabled.
+
+### Gemma 4 31B MXFP4
+
+This is the experimental configuration from the validation table. Use the ModelSlim fix and four Ascend 950DTs.
+
+```bash
+vllm serve Eco-Tech/gemma-4-31B-it-w4a4-mxfp4 --quantization ascend \
+    --tensor-parallel-size 4 --max-model-len 2048 --enforce-eager
+```
+
+Send text and optional top-level `images` to `/v1/systemone`.
 
 ### Nemotron 3.5 Decision 8B
 
@@ -47,9 +95,20 @@ vllm serve nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --max-model-len 32768 --m
 - Requires Transformers 5.23.0 or newer.
 - `/v1/systemone` and `/v1/decisions` accept text and score one question per read. Packed reads are unavailable on the tested Ascend backend.
 
+### CLEF and CLEF-Flash
+
+Choose one checkpoint:
+
+```bash
+vllm serve Cloudflare/clef --max-model-len 16384
+vllm serve Cloudflare/clef-flash --max-model-len 16384
+```
+
+Ascend validation covered text and images through `/v1/systemone`.
+
 ### CLEF-Omni
 
-Send requests to `POST /v1/systemone`.
+Send text and optional `images`, `audio`, or `videos` to `/v1/systemone`.
 
 ```bash
 vllm serve Cloudflare/clef-omni --revision 189097bdeaaaea246bd876310d4ae30f9a50415a --dtype bfloat16 --enforce-eager --max-model-len 4096
