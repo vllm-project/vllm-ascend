@@ -7,8 +7,8 @@ dp_load_balancing: external
 routing:
   type: "disaggregated_prefill"
   groups:
-    prefiller: [0]
-    decoder: [1]
+    prefiller: [0,1]
+    decoder: [2]
 
 config:
   - node_index: 0
@@ -22,11 +22,20 @@ config:
   - node_index: 1
     port_start: 7100
     dp_rpc_port: 12321
+    dp_size: 2
+    dp_size_local: 2
+    dp_rank_start: 2
+    tp_size: 2
+    dp_address: "${NODE_0_IP}"
+
+  - node_index: 2
+    port_start: 7100
+    dp_rpc_port: 12321
     dp_size: 1
     dp_size_local: 1
     dp_rank_start: 0
     tp_size: 2
-    dp_address: "${NODE_1_IP}"
+    dp_address: "${NODE_2_IP}"
 
 env_common: &env_common
   VLLM_USE_MODELSCOPE: "true"
@@ -71,7 +80,6 @@ templates:
       - ${DP_RPC_PORT}
       - --tensor-parallel-size
       - ${TP_SIZE}
-
       - --max-model-len
       - "262144"
       - --max-num-batched-tokens
@@ -109,6 +117,60 @@ templates:
       - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "59110", "engine_id": "0", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 2}, "decode": {"dp_size": 1, "tp_size": 2}}}'
 
   - node_index: 1
+    envs:
+      <<: *env_prefill
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --max-model-len
+      - "262144"
+      - --max-num-batched-tokens
+      - "16384"
+      - --max-num-seqs
+      - "1"
+      - --gpu-memory-utilization
+      - "0.90"
+      - --enforce-eager
+      - --enable-prefix-caching
+      - --speculative-config
+      - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
+      - --trust-remote-code
+      - --async-scheduling
+      - --allowed-local-media-path
+      - "/"
+      - --quantization
+      - "ascend"
+      - --dtype
+      - "bfloat16"
+      - --kv-cache-dtype
+      - "int8"
+      - --mm-processor-cache-gb
+      - "0"
+      - --mm-encoder-tp-mode
+      - "data"
+      - --mm-processor-cache-type
+      - "shm"
+      - --additional-config
+      - '{"enable_cpu_binding": true, "enable_flashcomm1": true, "gdn_prefill_backend": "fla_npu"}'
+      - --distributed-executor-backend
+      - "mp"
+      - --no-disable-hybrid-kv-cache-manager
+      - --kv-transfer-config
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "59110", "engine_id": "0", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 2}, "decode": {"dp_size": 1, "tp_size": 2}}}'
+
+  - node_index: 2
     envs:
       <<: *env_decode
     server_cmd_template:
@@ -187,6 +249,3 @@ benchmarks:
     request_rate: 0
     baseline: 491.6434
     threshold: 0.97
-
-
-
