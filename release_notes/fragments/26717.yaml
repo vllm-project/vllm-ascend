@@ -1,0 +1,7 @@
+pr: 26717
+entries:
+  - category: bugfix
+    text: >-
+      Users running multimodal prefix-LM models (such as DeepSeek-V4 Vision)
+      with Model Runner V2 and pipeline parallelism no longer lose
+      bidirectional attention over image tokens on Ascend NPUs.
