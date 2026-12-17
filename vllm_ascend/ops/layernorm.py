@@ -275,9 +275,13 @@ class AscendRMSNormGated(RMSNormGated):
             and x.is_contiguous()
             and self.weight.is_contiguous()
         ):
-            return torch.ops.vllm.ascend_gated_rms_inference(
+            result = torch.ops.vllm.ascend_gated_rms_inference(
                 x, z, self.weight, self.eps, self.norm_before_gate, self.activation
             )
+            if out is not None:
+                out.copy_(result)
+                return out
+            return result
         return LayerNormFn.apply(
             x,
             self.weight,

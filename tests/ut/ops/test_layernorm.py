@@ -162,6 +162,26 @@ def test_RMSNormGated_forwards_activation(default_vllm_config, activation):
     assert apply.call_args.args[-2:] == (activation, None)
 
 
+@torch.no_grad()
+def test_gated_rms_inference_honors_out(default_vllm_config):
+    layer = AscendRMSNormGated(hidden_size=128)
+    x = MagicMock()
+    x.device.type = "npu"
+    x.dtype = torch.bfloat16
+    x.shape = (2, 3, 128)
+    x.is_contiguous.return_value = True
+    z = torch.zeros(x.shape, dtype=x.dtype)
+    expected = torch.ones_like(z)
+    padded = torch.full((3, 3, 128), -1.0, dtype=x.dtype)
+    out = padded[:2]
+    with patch("torch.ops.vllm.ascend_gated_rms_inference", return_value=expected) as fused:
+        assert layer.forward_oot(x, z, out=out) is out
+        assert layer.forward_oot(x, z) is expected
+    assert fused.call_count == 2
+    torch.testing.assert_close(out, expected)
+    assert torch.all(padded[2] == -1)
+
+
 def test_RMSNormGated_writes_directly_to_output(default_vllm_config):
     layer = AscendRMSNormGated(
         hidden_size=8,
