@@ -198,13 +198,12 @@ class PreemptOffloadWorker:
         else:
             self.num_cpu_blocks = max(1, self.cpu_capacity_bytes // total_bytes_per_block)
         if self.num_cpu_blocks != scheduler_num_cpu_blocks:
-            self.num_cpu_blocks = scheduler_num_cpu_blocks
             logger.warning(
-                "PreemptOffloadScheduler has different num_blocks: %d,"
-                "worker-side num_block is set to %d to align with scheduler.",
-                scheduler_num_cpu_blocks,
+                "PreemptOffloadWorker computed %d CPU blocks, adjusting to %d to align with the scheduler.",
+                self.num_cpu_blocks,
                 scheduler_num_cpu_blocks,
             )
+            self.num_cpu_blocks = scheduler_num_cpu_blocks
 
         self.gpu_kv_caches = unique_gpu_caches
         self.cpu_kv_caches = {}
