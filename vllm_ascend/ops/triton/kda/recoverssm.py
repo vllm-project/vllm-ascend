@@ -8,7 +8,7 @@ verify/commit contracts. Nonzero Q/K vectors are normalized to unit L2 norm.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
@@ -20,6 +20,11 @@ from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace,
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, init_device_properties_triton
+
+if TYPE_CHECKING:
+    from vllm_ascend.ops.tilelang.kda_commit import CommitKernel
+
+TILELANG_COMMIT_ATTRIBUTE = "_ascend_tilelang_kda_commit"
 
 # Conservative UB budgets in BV x BK FP32 matrix equivalents. Boundary recovery
 # includes final/boundary accumulators and merge temporaries; these estimates
@@ -762,6 +767,7 @@ class KDARecoverSSMCommitContext:
     spec_query_len: int
     conv_dim_stride: int | None
     cache_bindings: tuple[tuple[torch.Tensor, ...], ...]
+    tilelang_commit: "CommitKernel | None" = None
 
     def is_bound_to(self, layers: Sequence[Any]) -> bool:
         """Detect cache or scratch-buffer replacement between worker bindings."""
@@ -903,7 +909,12 @@ class KDARecoverSSMCommitContext:
         decay_base_addrs = _base_addrs(decay_caches)
         normalized_key_base_addrs = _base_addrs(normalized_key_caches)
 
+        tilelang_commit = getattr(correction_ref, TILELANG_COMMIT_ATTRIBUTE, None)
+        if tilelang_commit is not None and not tilelang_commit.supports(checkpoints, correction_caches, verify_dtype):
+            tilelang_commit = None
+
         return cls(
+            tilelang_commit=tilelang_commit,
             decay_caches=decay_caches,
             decay_base_addrs=decay_base_addrs,
             normalized_key_caches=normalized_key_caches,
@@ -1019,6 +1030,12 @@ class KDARecoverSSMCommitContext:
             null_block_id=NULL_BLOCK_ID,
         )
 
+        align_mode = block_table is not None
+        lengths = self.state_commit_lens if align_mode else self.commit_lens
+        committed = self.tilelang_commit is not None and self.tilelang_commit(self, state_indices, lengths)
+        if committed and not align_mode:
+            return
+
         num_layers = len(self.checkpoints)
         state_ref = self.checkpoints[0]
         correction_ref = self.correction_caches[0]
@@ -1027,7 +1044,6 @@ class KDARecoverSSMCommitContext:
         block_k = triton.next_power_of_2(key_dim)
         matrix_element_size = correction_ref.element_size()
         is_a5 = is_950()
-        align_mode = block_table is not None
         # Most aligned decode steps do not cross a cache-block boundary. Recover
         # them without boundary matrices; only crossing requests use the full path.
         # Both kernels select requests on-device, without synchronizing graph replay.
@@ -1079,14 +1095,15 @@ class KDARecoverSSMCommitContext:
             grid = (get_vectorcore_num(),)
             ordinary_options = {"batch": batch}
             ordinary_meta = {**commit_meta, "num_stages": 1}
-        _commit_kda_state_kernel[grid](
-            *commit_prefix_args,
-            self.state_commit_lens if align_mode else self.commit_lens,
-            *commit_suffix_args,
-            **ordinary_meta,
-            ALIGN_MODE=False,
-            **ordinary_options,
-        )
+        if not committed:
+            _commit_kda_state_kernel[grid](
+                *commit_prefix_args,
+                lengths,
+                *commit_suffix_args,
+                **ordinary_meta,
+                ALIGN_MODE=False,
+                **ordinary_options,
+            )
         if align_mode:
             # Boundary snapshots need six matrices per head.
             bytes_per_row = RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES * block_k * matrix_element_size

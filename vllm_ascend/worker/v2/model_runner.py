@@ -443,7 +443,7 @@ class NPUModelRunner(GPUModelRunner):
             layers = [
                 layer
                 for layer in getattr(self.compilation_config, "static_forward_context", {}).values()
-                if getattr(layer, "_requires_kda_state_copy", False)
+                if getattr(layer, "_requires_kda_state_copy", False) or hasattr(layer, "recoverssm_beta_stride")
             ]
             if layers:
                 from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import prepare_kda_verify
@@ -678,7 +678,10 @@ class NPUModelRunner(GPUModelRunner):
             )
             layers = self.vllm_config.compilation_config.static_forward_context
             kernel_config = getattr(self.vllm_config, "kernel_config", None)
-            if HAS_TILELANG and any(getattr(layer, "_requires_kda_state_copy", False) for layer in layers.values()):
+            if HAS_TILELANG and any(
+                getattr(layer, "_requires_kda_state_copy", False) or hasattr(layer, "recoverssm_beta_stride")
+                for layer in layers.values()
+            ):
                 from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import register_kda_verify
 
                 register_kda_verify(

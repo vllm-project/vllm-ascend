@@ -537,6 +537,10 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
         calls.append("recover_verify")
         # RecoverSSM verification records compact updates without mutating the
         # persistent checkpoint. The accepted updates are committed later.
+        if spec_only:
+            assert kwargs["out"].data_ptr() == out.data_ptr()
+            return kwargs["out"].copy_(q * 2)
+        assert kwargs["out"] is None
         return q * 2
 
     monkeypatch.setattr(model_kda, "kda_recoverssm_verify", verify)

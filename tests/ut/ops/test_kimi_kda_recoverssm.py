@@ -183,3 +183,32 @@ def test_commit_launches_for_request_records(monkeypatch, verify_dtype, is_a5, a
             assert kwargs["batch"] == 2
         else:
             assert "batch" not in kwargs
+
+
+@pytest.mark.parametrize("align", [False, True])
+@pytest.mark.parametrize("launch", [False, True])
+def test_glm_tilelang_commit_only_handles_ordinary_rows(monkeypatch, align, launch):
+    monkeypatch.setattr(recoverssm, "is_950", lambda: True)
+    monkeypatch.setattr(recoverssm, "prepare_commit_plan", Mock())
+    monkeypatch.setattr(recoverssm, "compact_conv_state", Mock())
+    fallback = RecordingKernel()
+    monkeypatch.setattr(recoverssm, "_commit_kda_state_kernel", fallback)
+    layer = make_layer(dim=128, capacity=6, verify_dtype=torch.float32)
+    tilelang = Mock(return_value=launch)
+    tilelang.supports.return_value = True
+    setattr(layer.recoverssm_records.correction, recoverssm.TILELANG_COMMIT_ATTRIBUTE, tilelang)
+    context = recoverssm.KDARecoverSSMCommitContext.create([layer], spec_query_len=6, max_num_reqs=4)
+    metadata = {}
+    if align:
+        metadata = {
+            "block_table": torch.tensor([[7, 8], [3, 4]], dtype=torch.int32),
+            "num_computed_tokens": torch.tensor([7, 3], dtype=torch.int32),
+            "mamba_block_size": 8,
+        }
+    pages = torch.tensor([7, 3], dtype=torch.int32)
+    context.commit(
+        torch.tensor([2, 1], dtype=torch.int32), pages, torch.tensor([0, 3, 5], dtype=torch.int32), **metadata
+    )
+    tilelang.assert_called_once_with(context, pages, context.state_commit_lens if align else context.commit_lens)
+    expected = ([] if launch else [False]) + ([True] if align else [])
+    assert [kwargs["ALIGN_MODE"] for _, _, kwargs in fallback.calls] == expected
