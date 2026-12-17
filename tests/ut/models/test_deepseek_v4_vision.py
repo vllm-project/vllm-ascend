@@ -8,6 +8,7 @@ from torch import nn
 from vllm.model_executor.models.interfaces import supports_eagle3
 from vllm.models.deepseek_v4.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
+from vllm_ascend.models.deepseek_v4 import vision as vision_mod
 from vllm_ascend.models.deepseek_v4.vl_model import (
     AscendDeepseekV4ForConditionalGeneration,
 )
@@ -101,8 +102,6 @@ def test_embed_input_ids_without_image_params_is_passthrough(vision_wrapper):
 
 
 def _make_vision_attention(n_tokens: int):
-    from vllm_ascend.models.deepseek_v4 import vision as vision_mod
-
     cfg = SimpleNamespace(vision_dim=64, vision_n_heads=4)
     attn = vision_mod.DeepseekV4VisionAttention(cfg).eval()
     torch.manual_seed(0)
@@ -121,8 +120,6 @@ def test_vision_attention_passes_batched_input_to_sdpa(monkeypatch):
     (heads, n, dim) input falls back to the naive matmul + softmax + matmul
     decomposition, which is 5x-12.8x slower on A2 (910B) for 256-4096 tokens.
     """
-    from vllm_ascend.models.deepseek_v4 import vision as vision_mod
-
     attn, x, cos, sin = _make_vision_attention(n_tokens=16)
     real_sdpa = F.scaled_dot_product_attention
     seen = {}
@@ -141,8 +138,6 @@ def test_vision_attention_passes_batched_input_to_sdpa(monkeypatch):
 
 def test_vision_attention_output_unchanged_by_batching():
     """Batching the SDPA input must not change the result vs. the 3D form."""
-    from vllm_ascend.models.deepseek_v4 import vision as vision_mod
-
     attn, x, cos, sin = _make_vision_attention(n_tokens=16)
     n = x.size(0)
     with torch.no_grad():
