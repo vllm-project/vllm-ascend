@@ -23,6 +23,7 @@ from vllm_ascend.distributed.weight_transfer.hccl_engine import (
     HCCLWeightTransferEngine,
     HCCLWeightTransferUpdateInfo,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -306,6 +307,7 @@ def test_worker_update_binds_assigned_device_for_base_sync():
 @pytest.mark.parametrize("sender", [False, True])
 def test_send_reuses_real_upstream_round_trip(sender):
     engine = _trainer(sender)
+    engine.client.is_paused.return_value = False
     param = ParamMeta(name="w", dtype=torch.float32, shape=(1,))
     # vLLM main exposes WeightSource.metadata as a property and sends one
     # slice per broadcasting rank.
@@ -315,11 +317,10 @@ def test_send_reuses_real_upstream_round_trip(sender):
     broadcast.assert_called_once_with([param], 0)
     sync.assert_called_once_with()
     if sender:
-        assert [call[0] for call in engine.client.method_calls] == [
-            "start_weight_update",
-            "update_weights",
-            "finish_weight_update",
-        ]
+        expected = ["start_weight_update", "update_weights", "finish_weight_update"]
+        if not vllm_version_is("0.35.0"):
+            expected = ["is_paused", "pause_generation", *expected, "resume_generation"]
+        assert [call[0] for call in engine.client.method_calls] == expected
     else:
         assert engine.client.method_calls == []
 
