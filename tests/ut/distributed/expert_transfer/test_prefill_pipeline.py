@@ -35,18 +35,25 @@ class Stream:
         self.calls.append((self.name, "wait", other.name))
         self.submit(dependencies=(other.tail,) if other.tail else ())
 
+    def record_event(self):
+        return self.submit()
+
+    def wait_event(self, event):
+        self.submit(dependencies=(event,))
+
     def synchronize(self):
         self.calls.append((self.name, "sync"))
         if self.tail:
             self.tail.run()
 
 
-def make_pool(monkeypatch, layers=4):
+def make_pool(monkeypatch, layers=4, *, wrap_prefetch=False):
     calls: list[tuple[str, str] | tuple[str, str, str | int]] = []
     compute, load = Stream("compute", calls), Stream("load", calls)
     manager = mod.ExpertOffloadManager()
     pool = manager.full_pool
-    state = SimpleNamespace(compute=compute, fail=None, copies={})
+    pool.wrap_prefetch = wrap_prefetch
+    state = SimpleNamespace(compute=compute, fail=None, copies={}, capturing=False)
     bindings = [
         SimpleNamespace(
             layer_name=str(i),
@@ -86,6 +93,7 @@ def make_pool(monkeypatch, layers=4):
         "npu",
         SimpleNamespace(
             current_stream=lambda _: state.compute,
+            is_current_stream_capturing=lambda: state.capturing,
             synchronize=synchronize,
             Stream=lambda **kwargs: load,
         ),
@@ -101,7 +109,9 @@ def submit_compute(pool, binding, state):
     def read():
         assert weights["layer"] == binding.adapter, "buffer overwritten before computation finished"
 
-    return state.compute.submit(read)
+    task = state.compute.submit(read)
+    pool.finish_layer(binding)
+    return task
 
 
 @pytest.mark.parametrize("load_first", [False, True])
@@ -122,11 +132,115 @@ def test_prefetch_overlaps_compute_and_preserves_weights(monkeypatch, load_first
     assert sum(call[:2] == ("compute", "copy") for call in calls) == 2
 
 
-@pytest.mark.parametrize("switch_stream", [False, True])
-def test_interrupted_order_and_partial_compute_are_fenced(monkeypatch, switch_stream):
-    _, pool, bindings, state, load, calls = make_pool(monkeypatch)
+@pytest.mark.parametrize("layers", [3, 4])
+def test_wrap_prefetch_overlaps_both_sides_of_batch_boundary(monkeypatch, layers):
+    _, pool, bindings, state, load, calls = make_pool(monkeypatch, layers, wrap_prefetch=True)
+    addresses = list(map(id, pool.buffers))
     submit_compute(pool, bindings[0], state)
-    # Simulate a partial MoE submission followed by an exception: no finish hook.
+    for _ in range(2):
+        for binding in bindings[1:]:
+            last = submit_compute(pool, binding, state)
+        head, second = state.copies[0], state.copies[1]
+        assert not last.depends_on(head) and not head.depends_on(last)
+        assert second.depends_on(last)
+        first = submit_compute(pool, bindings[0], state)
+        assert first.depends_on(head)
+        assert not first.depends_on(second) and not second.depends_on(first)
+        assert state.copies[1] is second
+    load.synchronize()
+    state.compute.synchronize()
+    assert list(map(id, pool.buffers)) == addresses
+    assert [call for call in calls if call[:2] == ("compute", "copy")] == [("compute", "copy", 0)]
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_wrap_prefetch_drains_before_resident_changes(monkeypatch, graph):
+    manager, pool, bindings, state, load, calls = make_pool(monkeypatch, wrap_prefetch=True)
+    for binding in bindings:
+        submit_compute(pool, binding, state)
+    assert not state.copies[1].done
+    if graph:
+        manager.graph_streams.add(object())
+        # A prompt tail can run a decode graph while has_prefill is still true.
+        manager.run_fullgraph(lambda: None)
+        state.capturing = True
+        pool.finish_layer(bindings[-1])
+        state.capturing = False
+    else:
+        manager.has_prefill = False
+        for binding in bindings:
+            submit_compute(pool, binding, state)
+    assert state.copies[1].done and not pool.inflight
+    assert calls.count(("load", "sync")) == 1
+    manager.has_prefill = True
+    for binding in bindings:
+        submit_compute(pool, binding, state)
+    load.synchronize()
+    state.compute.synchronize()
+
+
+@pytest.mark.parametrize("failed_head", [0, 1])
+def test_wrap_failure_invalidates_destination_and_allows_retry(monkeypatch, failed_head):
+    _, pool, bindings, state, load, _ = make_pool(monkeypatch, layers=3, wrap_prefetch=True)
+    for binding in bindings[:-1]:
+        submit_compute(pool, binding, state)
+    state.fail = failed_head
+    with pytest.raises(RuntimeError, match="copy failed"):
+        submit_compute(pool, bindings[-1], state)
+    assert pool.owners[1 - failed_head] is None
+    state.fail = None
+    for binding in bindings:
+        submit_compute(pool, binding, state)
+    load.synchronize()
+    state.compute.synchronize()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_last_moe_releases_its_buffer_only_after_success(monkeypatch, load_hook_class, fail):
+    _, pool, bindings, state, load, _ = make_pool(monkeypatch, layers=3, wrap_prefetch=True)
+    for binding in bindings[:-1]:
+        submit_compute(pool, binding, state)
+    tail = bindings[-1]
+    tail.prepare = lambda layer, ids, weights: (pool.load_layer(tail)[0], ids, weights, "offload")
+    context = SimpleNamespace(moe_comm_method="original")
+
+    class Reader:
+        def apply(self, layer, **kwargs):
+            def read():
+                assert layer["layer"] == tail.adapter
+
+            task = state.compute.submit(read)
+            if fail:
+                raise RuntimeError("partial MoE")
+            return task
+
+    method = load_hook_class(
+        "vllm_ascend/distributed/expert_transfer/expert_offload_method.py",
+        "ExpertOffloadMoEMethod",
+        {"apply"},
+        Reader,
+        {"_EXTRA_CTX": context},
+    )()
+    layer = SimpleNamespace(_expert_offload_binding=tail)
+    if fail:
+        with pytest.raises(RuntimeError, match="partial MoE"):
+            method.apply(layer, None, None, None)
+        assert pool.owners[0] is tail
+    else:
+        reader = method.apply(layer, None, None, None)
+        assert state.copies[1].depends_on(reader)
+    assert context.moe_comm_method == "original"
+    submit_compute(pool, bindings[0], state)
+    load.synchronize()
+    state.compute.synchronize()
+
+
+@pytest.mark.parametrize("switch_stream", [False, True])
+@pytest.mark.parametrize("wrap_prefetch", [False, True])
+def test_interrupted_order_and_partial_compute_are_fenced(monkeypatch, switch_stream, wrap_prefetch):
+    _, pool, bindings, state, load, calls = make_pool(monkeypatch, wrap_prefetch=wrap_prefetch)
+    submit_compute(pool, bindings[0], state)
+    # Simulate an interrupted MoE order and a possible compute stream change.
     if switch_stream:
         state.compute = Stream("replacement", calls)
     for index in (3, 0, 1, 2):
@@ -251,8 +365,9 @@ def test_failed_prefetch_invalidates_buffer_and_can_retry(monkeypatch):
     state.compute.synchronize()
 
 
-def test_single_layer_keeps_two_buffers_without_prefetch(monkeypatch):
-    _, pool, bindings, state, _, calls = make_pool(monkeypatch, layers=1)
+@pytest.mark.parametrize("wrap_prefetch", [False, True])
+def test_single_layer_keeps_two_buffers_without_prefetch(monkeypatch, wrap_prefetch):
+    _, pool, bindings, state, _, calls = make_pool(monkeypatch, layers=1, wrap_prefetch=wrap_prefetch)
     for _ in range(2):
         submit_compute(pool, bindings[0], state)
     state.compute.synchronize()
@@ -260,6 +375,16 @@ def test_single_layer_keeps_two_buffers_without_prefetch(monkeypatch):
     assert not pool.inflight
     assert len(pool.buffers) == 2
     assert not any(call[:2] == ("load", "copy") for call in calls)
+
+
+def test_two_layers_need_no_wrap_copies(monkeypatch):
+    _, pool, bindings, state, load, calls = make_pool(monkeypatch, layers=2, wrap_prefetch=True)
+    for _ in range(2):
+        for binding in bindings:
+            submit_compute(pool, binding, state)
+    load.synchronize()
+    state.compute.synchronize()
+    assert [call for call in calls if call[1] == "copy"] == [("compute", "copy", 0), ("load", "copy", 1)]
 
 
 @pytest.mark.parametrize("layers", [1, 2, 4])
@@ -276,3 +401,183 @@ def test_native_allocation_always_uses_two_buffers(monkeypatch, layers, device_t
     assert len(pool.buffers) == 2
     assert len({id(buffer) for buffer in pool.buffers}) == 2
     assert (pool.load_stream is not None) == (device_type == "npu")
+
+
+def make_static_pool(monkeypatch, layers, *, slots=2, wrap=True, prefetch=True, sparse=False):
+    """Drive the real planner and dual-stream submission with deferred CPU memmoves."""
+    import ctypes
+    import sys
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    import torch
+
+    from vllm_ascend.ascend_config import ExpertOffloadConfig
+    from vllm_ascend.distributed.expert_transfer import static_policy
+    from vllm_ascend.quantization.quant_type import QuantType
+
+    events: list[tuple[str, str] | tuple[str, str, str | int]] = []
+
+    class Event:
+        def record(self, stream=None):
+            self.task = (stream or compute).record_event()
+
+    class Queue(Stream):
+        def wait_event(self, event):
+            super().wait_event(event.task)
+
+    compute, upload, gather = [Queue(name, events) for name in ("compute", "h2d", "d2d")]
+    streams = iter((upload, gather))
+    npu = SimpleNamespace(
+        Stream=lambda **kw: next(streams),
+        Event=Event,
+        current_stream=lambda *a: compute,
+        stream=lambda _: nullcontext(),
+        is_current_stream_capturing=lambda: False,
+        synchronize=lambda: [s.synchronize() for s in (compute, upload, gather)],
+    )
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(get_npu_format=lambda _: 0))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_forward_context",
+        SimpleNamespace(
+            _EXTRA_CTX=SimpleNamespace(capturing=False, moe_comm_type=None, moe_comm_method=None),
+            MoECommType=SimpleNamespace(FUSED_MC2=1),
+        ),
+    )
+    cfg = ExpertOffloadConfig(
+        enabled=True,
+        residency_policy="static",
+        num_device_experts=2,
+        wrap_prefetch=wrap,
+        num_layer_buffers=slots,
+        prefetch_enabled=prefetch,
+        host_allocator="memfabric" if sparse else "torch",
+        transfer_backend="memfabric" if sparse else "acl",
+        memfabric_pool_size_gb=1 if sparse else None,
+    )
+    policy = static_policy.StaticExpertPolicy(SimpleNamespace(expert_offload_config=cfg, enable_fused_mc2=0))
+    pool = mod.FullExpertPool()
+    bindings = []
+    policy.memfabric = Mock(prepare=lambda records, device, *, sparse: records) if sparse else None
+    originals = []
+    for mid in range(layers):
+        original = torch.arange(mid * 6, mid * 6 + 6, dtype=torch.uint8).view(6, 1)
+        originals.append(original)
+        layer = SimpleNamespace(layer_name=str(mid), local_num_experts=6)
+        b = policy.bind_layer()
+        b.layer_name, b.num_experts, b.num_rotating = str(mid), 6, 4
+        b.manager = SimpleNamespace(full_pool=pool)
+        b.slot_to_expert = (0, 1)
+        b.resident = {"w1": original[:2].clone()}
+        b.host_store = mod.HostExpertStore(layer, ("w1",))
+        b.host_store.prepared = {"w1": mod.PreparedExpertTensor(original[2:].clone(), 1, first_local_expert=2)}
+        b.adapter = SimpleNamespace(
+            quant_scheme=SimpleNamespace(quant_type=QuantType.NONE),
+            allocate_weights=lambda store, n, device: {"w1": torch.empty((n, 1), dtype=torch.uint8)},
+        )
+        b.device = SimpleNamespace(type="npu")
+        bindings.append(b)
+    state = SimpleNamespace(fail=None, copies=[], epochs=[])
+
+    def enqueue(records, stream):
+        for dst, src, size, kind in records:
+            assert stream is ((upload if kind == 1 else gather) if prefetch else compute)
+            task = stream.submit(lambda d=dst, s=src, n=size: ctypes.memmove(d, s, n))
+            state.copies.append((kind, task))
+            if state.fail == kind:
+                raise RuntimeError("copy failed")
+
+    policy.acl_submit = enqueue
+    if policy.memfabric is not None:
+        policy.memfabric.submit.side_effect = lambda records, device: enqueue(records, upload)
+    pool.allocate(reversed(bindings))
+
+    def forward(mid, *, completed=True):
+        binding = bindings[mid]
+        binding.prefetch()
+        view, *_ = binding.prepare(None, None, None)
+
+        def read():
+            assert torch.equal(view.w1, originals[mid]), mid
+
+        task = compute.submit(read)
+        state.epochs.append(task)
+        pool.finish_layer(binding, completed=completed)
+        return task
+
+    return SimpleNamespace(
+        policy=policy, pool=pool, state=state, forward=forward, compute=compute, events=events, npu=npu
+    )
+
+
+@pytest.mark.parametrize(
+    "layers,slots,wrap,prefetch,sparse",
+    [
+        (1, 2, True, True, False),
+        (2, 2, True, True, False),
+        (5, 2, True, True, False),
+        (6, 2, True, True, True),
+        (8, 4, False, True, False),
+        (9, 4, False, True, True),
+        (6, 2, False, False, False),
+        (6, 2, False, True, True),
+    ],
+)
+def test_static_lookahead_and_dual_stream_readers(monkeypatch, layers, slots, wrap, prefetch, sparse):
+    env = make_static_pool(monkeypatch, layers, slots=slots, wrap=wrap, prefetch=prefetch, sparse=sparse)
+    assert len(env.pool.buffers) == slots
+    for epoch in range(3):
+        env.pool.set_batch_phase(epoch != 1)
+        for mid in range(layers):
+            env.forward(mid)
+        if wrap and layers > 2:
+            assert env.pool.owners == env.pool.bindings[:2]
+            assert [kind for kind, _ in env.state.copies].count(1) == (epoch + 1) * layers + 2
+    assert not [e for e in env.events if e[1] == "sync"]
+    for mid in (layers - 1, 0, layers // 2, 0):
+        env.forward(mid)
+    env.npu.synchronize()
+    assert all(task.done for task in env.state.epochs)
+    assert {kind for kind, _ in env.state.copies} == {1, 3}
+    if sparse:
+        assert env.policy.memfabric.submit.called
+
+
+@pytest.mark.parametrize("layers", [5, 6])
+def test_static_wrap_waits_only_for_its_own_last_reader(monkeypatch, layers):
+    env = make_static_pool(monkeypatch, layers)
+    for i in range(layers - 1):
+        env.forward(i)
+    binding = env.pool.bindings[-1]
+    binding.prefetch()
+    slot = (layers - 1) % 2
+    assert env.pool.owners[slot] is env.pool.bindings[-1]
+    assert env.pool.owners[1 - slot] is env.pool.bindings[1 - slot]
+    binding.prepare(None, None, None)
+    final = env.compute.submit()
+    env.pool.finish_layer(binding)
+    assert env.pool.owners == env.pool.bindings[:2]
+    last_upload, last_gather = env.state.copies[-2:]
+    assert last_upload[1].depends_on(final) and last_gather[1].depends_on(final)
+    assert not last_upload[1].depends_on(last_gather[1])
+    env.forward(0)
+    env.npu.synchronize()
+
+
+@pytest.mark.parametrize("kind", [1, 3])
+def test_failed_static_prefetch_drains_both_streams_before_retry(monkeypatch, kind):
+    env = make_static_pool(monkeypatch, 5)
+    env.forward(0)
+    env.state.fail = kind
+    with pytest.raises(RuntimeError, match="copy failed"):
+        env.forward(1)
+    assert env.pool.owners[0] is None
+    assert ("h2d", "sync") in env.events and ("d2d", "sync") in env.events
+    env.state.fail = None
+    for i in range(1, 5):
+        env.forward(i, completed=i != 4)
+    assert env.pool.owners[0] is env.pool.bindings[-1]
+    env.forward(0)
+    env.npu.synchronize()

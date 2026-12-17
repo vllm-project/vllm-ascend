@@ -77,17 +77,23 @@ The following table lists additional configuration options available in vLLM Asc
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
-| `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_offload_config` | dict | `{}` | MoE expert offload with a dynamic cache or a fixed resident prefix, plus optional DSpark routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-Single-device expert offload stores routed expert weights in CPU memory
-and caches selected experts on the NPU. It requires compatible quantized
-expert layers and Ascend 950 hardware. Tensor, data, pipeline, expert,
-and context parallelism are not supported by this offload path.
+ModelRunner V2 supports two placement policies. Choose one before loading the checkpoint.
+
+- `dynamic` keeps all local expert weights on the host and caches selected experts on the device.
+  This is the default for enabled offload. It requires a supported MXFP scheme on a single Ascend 950.
+  Tensor, data, pipeline, expert and context parallelism must each use one rank.
+- `static` keeps the first `S` local experts on the device and only the remaining `E - S` experts on
+  the host, where `E` is the local count after expert parallel sharding. Prefill and decode use the same
+  fixed placement. The native router and EP map are preserved. Use eager execution with fixed weights,
+  and disable EPLB, overlapping forwards, LoRA, sleep mode and generic CPU weight offload.
+  The K31 streaming loader supports PP and PCP with fixed EP and CANN MegaMoE.
 
 See the [MoE Expert Offload Guide](../feature_guide/moe_expert_offload.md)
 for a complete launch command, verification steps, and memory tuning.
@@ -95,9 +101,59 @@ for a complete launch command, verification steps, and memory tuning.
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
-| `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
-| `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
-| `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+| `residency_policy` | str | `"dynamic"` | Select `dynamic` or `static`. |
+| `num_device_experts` | int or null | `null` | Required when enabled. Per-layer, per-rank resident count `S`. Dynamic requires `top_k <= S < E`. Static requires `0 < S < E`. |
+| `host_allocator` | str | `"torch"` | Torch pinned memory in chunks of up to 32 experts. Static also accepts `"va0"` for CANN host memory with VA flag 0, `"linux_hugetlb_2m"` for registered 2 MiB HugeTLB pages or `"memfabric"` for a LOCAL pool. |
+| `host_numa_nodes` | list of int or null | `null` | Required only with `"linux_hugetlb_2m"`. Each logical NPU indexes the NUMA node to use for its expert weights. Reserve enough 2 MiB pages on each selected node before launch. |
+| `transfer_backend` | str | `"acl"` | Inference H2D transport. `"acl"` works with all allocators. `"memfabric"` requires the memfabric allocator and selects AICPU sparse copies. D2D always uses ACL. |
+| `memfabric_pool_size_gb` | float or null | `null` | Required only for the memfabric allocator. Capacity in GiB per worker, positive and aligned to 2 MiB. |
+| `num_layer_buffers` | int | `2` | Shared device buffers for all offloaded layers. Static also supports `4`. Each combined buffer holds `E` experts in addition to the per-layer resident memory. |
+| `prefetch_enabled` | bool | `true` | Static can disable lookahead and submit transfers on the compute stream. |
+| `wrap_prefetch` | bool | `false` | Prefetch the first two layers for the next batch. Requires two buffers and prefetch enabled. |
+| `verify_split` | bool | `false` | In static mode, read back native physical bytes to check the weight split during loading. |
+| `protected_positions` | int or null | `null` | Dynamic DSpark routing only. Leading protected verification positions, including the anchor. Range is `1` through `num_speculative_tokens + 1`. |
+| `suffix_experts` | int or null | `null` | Dynamic DSpark routing only. Candidates per restricted verification row, from `0` through the router's TopK. Each row still selects TopK experts from the shared pool. |
+
+For example, on a K31 rank with 112 local experts, the following configuration keeps 34 resident
+and places 78 in memfabric memory. Memfabric sparse copies move their weights to the device.
+
+```json
+{
+  "expert_offload_config": {
+    "enabled": true,
+    "residency_policy": "static",
+    "num_device_experts": 34,
+    "host_allocator": "memfabric",
+    "transfer_backend": "memfabric",
+    "memfabric_pool_size_gb": 64,
+    "wrap_prefetch": true
+  }
+}
+```
+
+Static ACL copies also support the W4A4 MXFP GMM layout with packed FP4 activations and
+transposed weights. The W4A4 path requires MegaMoE to be disabled.
+
+Memfabric requires the installed runtime and W4A8 MXFP tensors whose converted bytes fit
+their original allocations. Reserve enough 2 MiB HugeTLB pages for each worker's LOCAL pool
+and disable 4 KiB pages in memfabric (`MF_HYBM_ENABLE_4K_PAGE=0`). With `verify_split` enabled,
+include an extra 16 MiB in the pool for the shared verification buffer.
+
+Before loading the first shard, each worker checks every allocated range in `/proc/self/smaps`.
+Loading fails if the pool is too small, a range includes ordinary pages, or the worker cannot
+confirm 2 MiB HugeTLB backing. The same checks apply when `transfer_backend` is `"acl"`.
+The converted weights reuse the original host addresses for either transfer backend.
+
+Each static buffer holds all local experts in EP order. A device copy fills the first S rows
+and a host copy fills the remaining R rows. The native MoE method receives the entire buffer
+in one call. CANN MegaMoE receives a single stacked tensor for each weight and scale.
+
+With `wrap_prefetch` and more than two layers, the free buffer is refilled during the last MoE.
+The second buffer is refilled after the final reader is enqueued. Static placement follows layer
+index modulo buffer count, so an odd number of layers starts with layer 1 and then loads layer 0.
+Dynamic placement loads layer 0 first and follows the actual buffer owner. If decode follows,
+the dynamic cache waits for speculative copies before updating its resident weights, which can
+increase latency on mixed workloads.
 
 To keep native routing, set only `enabled` and `num_device_experts`.
 The following example reserves 84 slots per layer.

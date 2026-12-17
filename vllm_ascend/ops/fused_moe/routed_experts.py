@@ -401,12 +401,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         n_shared_experts: int = 0,
         **kwargs,
     ):
-        with expert_offload_weights(self, get_ascend_config()):
+        moe_config = kwargs.get("moe_config", args[2] if len(args) > 2 else None)
+        with expert_offload_weights(self, get_ascend_config(), moe_config):
             super().__init__(*args, **kwargs)
-        if self.quant_config is None:
-            # Preserve the pre-refactor BF16 lifecycle: let upstream create
-            # weights first, then install the Ascend execution method.
-            self._replace_quant_method(AscendUnquantizedFusedMoEMethod(self.moe_config))
+            if self.quant_config is None:
+                self._replace_quant_method(AscendUnquantizedFusedMoEMethod(self.moe_config))
         self.router: FusedMoERouter | None = None
         ascend_config = get_ascend_config()
         vllm_config = get_current_vllm_config()
@@ -615,6 +614,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     def can_use_mega_gate(self, backend, gate, hidden_states, image_token_mask=None):
         return (
             not _EXTRA_CTX.in_profile_run
+            and not hasattr(self, "_expert_offload_binding")
             and not self.mix_placement
             and isinstance(self.router, AscendFusedTopKRouter)
             and get_moe_comm_type_for_layer(_EXTRA_CTX, self.layer_name) is MoECommType.FUSED_MC2
@@ -681,6 +681,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         assert moe_comm_method is not None
         if lora_context is not None:
             sync_lora_context(self.quant_method, lora_context)
+
+        # Static placement can submit the next layer before top-k is known.
+        binding = getattr(self, "_expert_offload_binding", None)
+        if binding is not None and getattr(binding, "static_policy", None) is not None:
+            binding.prefetch()
 
         num_source_tokens = hidden_states.shape[0]
         prepare_quant_type = self.quant_type
