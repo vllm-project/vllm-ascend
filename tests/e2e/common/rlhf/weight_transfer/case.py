@@ -22,7 +22,6 @@ from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
     expand_glm53_flash_params,
     expand_minimax_m3_params,
     glm53_flash_checkpoint_name,
-    glm53_flash_meta_model,
     minimax_m3_checkpoint_name,
     qwen3_draft_parameters,
 )
@@ -410,6 +409,17 @@ GLM51_CASE = WeightUpdateModelCase(
 GLM_CASES = (GLM51_CASE,)
 
 
+def _glm53_flash_meta_model(config: Any) -> torch.nn.Module:
+    """Transformers exposes the GLM-5.3 Flash text backbone without a causal LM head."""
+    import torch
+    from transformers import Glm5NextTextModel
+
+    model = torch.nn.Module()
+    model.model = Glm5NextTextModel(config)
+    model.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    return model
+
+
 GLM53_FLASH_CASE = WeightUpdateModelCase(
     id="glm-5.3-flash-kda-sfa-mhc",
     # ModelScope's zai-org mirror lacks the tokenizer files.
@@ -428,7 +438,7 @@ GLM53_FLASH_CASE = WeightUpdateModelCase(
         },
     },
     meta_config_attribute="text_config",
-    meta_model_factory=glm53_flash_meta_model,
+    meta_model_factory=_glm53_flash_meta_model,
     checkpoint_name_map=glm53_flash_checkpoint_name,
     checkpoint_param_expander=expand_glm53_flash_params,
     extra_server_args=(

@@ -209,16 +209,6 @@ def deepseek_v4_vision_params(config: Any) -> list[tuple[str, tuple[int, ...], t
     return params
 
 
-def glm53_flash_meta_model(config: Any) -> torch.nn.Module:
-    """Transformers exposes the GLM-5.3 Flash text backbone without a causal LM head."""
-    from transformers import Glm5NextTextModel
-
-    model = torch.nn.Module()
-    model.model = Glm5NextTextModel(config)
-    model.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-    return model
-
-
 def glm53_flash_checkpoint_name(name: str) -> str:
     """Map the HF mHC and KDA names to the GLM-5.3 Flash checkpoint."""
     return name.replace(".attn_hc.", ".hc_attn_").replace(".ffn_hc.", ".hc_ffn_").replace(".forget_gate.", ".")
