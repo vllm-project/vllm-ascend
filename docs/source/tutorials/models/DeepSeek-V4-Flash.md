@@ -484,7 +484,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
             export VLLM_USE_V2_MODEL_RUNNER=1
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-            export HCCL_EXEC_TIMEOUT=204
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=120
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -557,7 +557,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
             export VLLM_USE_V2_MODEL_RUNNER=1
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-            export HCCL_EXEC_TIMEOUT=204
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=120
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -820,7 +820,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
             export HCCL_SOCKET_IFNAME=$nic_name
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=204
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=120
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -887,7 +887,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
             export TASK_QUEUE_ENABLE=1
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=204
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=120
             export HCCL_IF_IP=$local_ip
             export GLOO_SOCKET_IFNAME=$nic_name
@@ -1253,7 +1253,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_CONNECT_TIMEOUT=120
         export PYTHONHASHSEED=0
         export OMP_PROC_BIND=false
@@ -1351,7 +1351,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_CONNECT_TIMEOUT=120
         export PYTHONHASHSEED=0
         export OMP_PROC_BIND=false
@@ -1646,7 +1646,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         export HCCL_SOCKET_IFNAME=$nic_name
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_CONNECT_TIMEOUT=120
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
@@ -1750,7 +1750,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         export TASK_QUEUE_ENABLE=1
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_CONNECT_TIMEOUT=120
         export HCCL_IF_IP=$local_ip
         export GLOO_SOCKET_IFNAME=$nic_name
