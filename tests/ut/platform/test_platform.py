@@ -420,10 +420,19 @@ def test_speculative_watermarking_preserves_other_configs(draft_method, watermar
     _validate_speculative_watermarking(config)
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_adaptive_rejects_draft_early_exit():
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(enable_adaptive_verification=True, draft_early_exit=True)
+    )
+    with pytest.raises(ValueError, match="draft_early_exit"):
+        _validate_adaptive_verification_config(config)
+
+
 @pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
 def test_validate_adaptive_rejects_cp(pcp_size, dcp_size):
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
+        speculative_config=SimpleNamespace(enable_adaptive_verification=True, draft_early_exit=False),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=dcp_size),
     )
     with pytest.raises(ValueError, match=rf"Adaptive verification.*PCP={pcp_size}, DCP={dcp_size}") as exc:
@@ -436,7 +445,9 @@ def test_validate_adaptive_rejects_cp(pcp_size, dcp_size):
 @pytest.mark.parametrize("adaptive,cp_size", [(None, 2), (False, 2), (True, 1)])
 def test_validate_adaptive_preserves_other_configs(adaptive, cp_size):
     config = SimpleNamespace(
-        speculative_config=None if adaptive is None else SimpleNamespace(enable_adaptive_verification=adaptive),
+        speculative_config=None
+        if adaptive is None
+        else SimpleNamespace(enable_adaptive_verification=adaptive, draft_early_exit=False),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=cp_size, decode_context_parallel_size=cp_size),
     )
     _validate_adaptive_verification_config(config)

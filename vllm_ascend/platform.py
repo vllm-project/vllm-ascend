@@ -2769,6 +2769,9 @@ def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
     if spec is None or not spec.enable_adaptive_verification:
         return
 
+    if not vllm_version_is("0.35.0") and spec.draft_early_exit:
+        raise ValueError("draft_early_exit requires CUDA graph WHILE nodes and is not supported on Ascend.")
+
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     dcp_size = parallel.decode_context_parallel_size
