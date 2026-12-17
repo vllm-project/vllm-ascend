@@ -525,11 +525,9 @@ _PREFILL_QUERY_CHUNK = 64
 _WINDOW_PREFILL_QUERY_CHUNK = 128
 _SPARSE_PREFILL_MAX_HISTORY_LEN = 8192
 
-# Sizing dimensions. Actual heads, keys and window lengths come from the request and layer.
-_DENSE_PREFILL_LOCAL_HEADS = 4
+# Query and candidate lengths used to size the eager prefill work.
 _DENSE_PREFILL_QUERY_LEN = 2048
 _PREFILL_CANDIDATE_LEN = 2048
-_PREFILL_WINDOW_LEN = 512
 
 
 def _prefill_kv_row_limit(layer, c8_rows):
@@ -548,7 +546,9 @@ def _dense_prefill_chunk(layer, seq_len):
     # Match the width of window_candidates, including short requests.
     window_keys = min(seq_len, layer.window)
     limit = _WINDOW_PREFILL_QUERY_CHUNK if window_keys <= _PREFILL_CANDIDATE_LEN else QUERY_CHUNK
-    max_rows = _WINDOW_PREFILL_QUERY_CHUNK * _PREFILL_WINDOW_LEN
+    # Bound the gather by the existing A5 TP8 shape even for models with wider windows.
+    _, tp8_window = BATCH_VERIFY_SWA_SHAPE
+    max_rows = _WINDOW_PREFILL_QUERY_CHUNK * tp8_window
     return _prefill_gather_chunk(layer, limit, window_keys, max_rows)
 
 
@@ -580,7 +580,9 @@ def _use_dense_prefill_gemm(layer, query, kv):
         case (num_queries, local_heads, query_width), (num_keys, kv_width):
             if query_width != layer.kv_width or kv_width < layer.kv_width:
                 return False
-            max_scores = _DENSE_PREFILL_LOCAL_HEADS * _DENSE_PREFILL_QUERY_LEN * _PREFILL_CANDIDATE_LEN
+            # Keep the A5 TP8 score limit fixed as the actual head count changes.
+            tp8_heads, _ = BATCH_VERIFY_SPARSE_SHAPE
+            max_scores = tp8_heads * _DENSE_PREFILL_QUERY_LEN * _PREFILL_CANDIDATE_LEN
             return local_heads * num_queries * num_keys <= max_scores
         case _:
             return False

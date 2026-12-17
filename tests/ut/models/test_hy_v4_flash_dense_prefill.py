@@ -118,22 +118,25 @@ def _c8_kv_width():
     return dequantize_c8_rows(packed_row).shape[-1]
 
 
-def test_window_prefill_limits_chunk_gather():
+def test_window_prefill_chunk_tail_snapshot():
     layer = _layer(indexed=False)
     layer.window = _PREFIX + 1
     layer.kv_width = _c8_kv_width()
-    chunk = 32
+    chunk = 128
     n = chunk + 1
     layer.topk_snapshot = torch.full((n, layer.window), -1, dtype=torch.long)
-    # A sizing window of two keys fits 32 queries at the actual eight-key window.
-    with patch.object(backend, "_PREFILL_WINDOW_LEN", 2):
-        assert _run(layer, n) == [chunk, 1]
+    assert _run(layer, n) == [chunk, 1]
     expected = torch.arange(_PREFIX, _PREFIX + n)[:, None] + torch.arange(1 - layer.window, 1)
     torch.testing.assert_close(layer.topk_snapshot, expected)
 
 
 def test_window_prefill_chunk_uses_layer_dimensions():
     layer = _layer(indexed=False)
+    layer.kv_width = _c8_kv_width()
+    layer.window = 1024
+    assert backend._dense_prefill_chunk(layer, layer.window) == 64
+    assert backend._dense_prefill_chunk(layer, layer.window // 2) == 128
+
     # Use a nonstandard shape to catch assumptions about the model dimensions.
     layer.kv_width = 768
     layer.window = 384
@@ -217,7 +220,7 @@ def test_sparse_prefill_limits():
 
 @pytest.mark.parametrize(
     "num_queries, local_heads, max_keys",
-    [(1024, 4, 4096), (1024, 8, 2048), (256, 8, 8192), (4096, 1, 4096)],
+    [(1024, 4, 4096), (1024, 8, 2048), (1024, 16, 1024), (256, 8, 8192), (4096, 1, 4096)],
 )
 def test_dense_prefill_gemm_limits(num_queries, local_heads, max_keys):
     layer = _layer()
