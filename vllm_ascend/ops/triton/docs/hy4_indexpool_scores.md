@@ -31,19 +31,22 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 
 ## Batched decode
 
-For 9–32 C8 requests, the grid spans logical group tiles and requests.
+For 9–32 C8 requests, four persistent programs per request stride over
+64-group tiles up to the device-side visibility bound. Graph replay uses
+the same grid for all context lengths.
 Queries and weights flatten the first two axes of [B,6,16,128] and [B,6,16].
 Tables have unit inner stride. Each row uses its own visible position.
 BF16 keys come from the transferable cache. FP32 scores occupy
-`4 * B * 6 * max_groups` bytes. TopK supplies the threshold and the count
-above it. A per-row Triton scan fills the remaining slots in logical order,
+`4 * B * 6 * max_groups` bytes. Each row merges up to 1536 live scores with
+512 running candidates, retaining the highest 512 FP32 values. The 511th
+value sets the selection threshold. Unwritten tiles are never scanned. A per-row Triton scan fills the remaining slots in logical order,
 including ties across tile boundaries. Dense and padded rows use the shared
 2048-token expansion. Exact B1 parity requires the A5 graph test in
 [test_hy4_select_indexpool.py](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py).
 
 ## Constraints
 
-The scorer kernel is designed around six queries. The group-major specialization additionally requires Q=6, H=16, D=128, ratio=4 and budget=511 with contiguous query/weights/visible/scores; other layouts retain its query-major dispatch, not arbitrary query-count support. Scores beyond visible complete groups are -inf. The caller owns the score destination and must supply full capacity. Inputs other than scores are read-only. Graph variants use the same score buffers and visibility tensor.
+The scorer kernel is designed around six queries. The group-major specialization additionally requires Q=6, H=16, D=128, ratio=4 and budget=511 with contiguous query/weights/visible/scores; other layouts retain its query-major dispatch, not arbitrary query-count support. The single-request scorer fills unused scores with -inf. The caller owns the score destination and must supply full capacity. Inputs other than scores are read-only. Graph variants use the same score buffers and visibility tensor.
 
 ### JIT specialization and graph lifetime
 
