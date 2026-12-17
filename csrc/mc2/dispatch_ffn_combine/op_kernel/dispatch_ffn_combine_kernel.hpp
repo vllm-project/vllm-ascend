@@ -988,17 +988,19 @@ private:
         // Keep the original peer loop for other launch configurations.
         constexpr uint32_t epSize = 8;
         constexpr uint32_t aivsPerPeer = 6;
-        const bool splitRows = params.EP == epSize && coreNum == epSize * aivsPerPeer;
-        const uint32_t firstPeer = splitRows ? coreIdx % epSize : coreIdx;
+        const bool splitRows = static_cast<uint32_t>(params.EP) == epSize && coreNum == epSize * aivsPerPeer;
+        const int32_t firstPeer = static_cast<int32_t>(splitRows ? coreIdx % epSize : coreIdx);
+        const int32_t peerStride = static_cast<int32_t>(coreNum);
         const uint32_t worker = coreIdx / epSize;
         // Batch up to three experts to reduce barriers while overlapping combine with GMM2.
+        const uint32_t expertCount = static_cast<uint32_t>(params.expertPerRank);
         const uint32_t expertsPerSync = splitRows ? 3 : 1;
 
         icache_preload(8);
-        for (uint32_t t_groupIdx = 0; t_groupIdx < params.expertPerRank; ++t_groupIdx) {
+        for (uint32_t t_groupIdx = 0; t_groupIdx < expertCount; ++t_groupIdx) {
             // Consume one flag per expert, including a partial final group.
             if (t_groupIdx % expertsPerSync == 0) {
-                for (uint32_t i = 0; i < expertsPerSync && t_groupIdx + i < params.expertPerRank; ++i) {
+                for (uint32_t i = 0; i < expertsPerSync && t_groupIdx + i < expertCount; ++i) {
                     AscendC::CrossCoreWaitFlag<0x2>((t_groupIdx + i) / CROSS_CORE_FLAG_MAX_SET_COUNT);
                 }
                 AscendC::SyncAll<true>();
@@ -1006,7 +1008,7 @@ private:
 
             uint32_t groupIdx = t_groupIdx;
 
-            for (int32_t dstEpIdx = firstPeer; dstEpIdx < params.EP; dstEpIdx += coreNum) {
+            for (int32_t dstEpIdx = firstPeer; dstEpIdx < params.EP; dstEpIdx += peerStride) {
                 __gm__ void* dstPeermemPtr = shmem(peermemInfo.offsetD, dstEpIdx);
                 AscendC::GlobalTensor<ElementD2> gmRemotePeer;
                 gmRemotePeer.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD2*>(dstPeermemPtr));
