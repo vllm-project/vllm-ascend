@@ -1045,15 +1045,15 @@ class BaseDeviceAdaptor:
         cu_seqlens = prebuilt_meta.cu_seqlens_host
         chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
         keep_meta = prebuilt_meta.keep_meta
-        initial_state_kern = initial_state
-        if keep_meta is not None:
-            cu_seqlens = prebuilt_meta.cu_seqlens_kern
-            initial_state_kern = initial_state[keep_meta]
-
         # Keep the kernel's intermediate chunk states in (V, K) layout
         # (state_v_first=False) and transpose only the boundary states.  The
-        # adaptor contract stays [N, Hv, Dk, Dv] for callers.
-        initial_state_kern = initial_state_kern.transpose(-2, -1).contiguous()
+        # adaptor contract stays [N, Hv, Dk, Dv] for callers.  Advanced indexing
+        # of the transposed view returns a contiguous (V, K) tensor directly.
+        if keep_meta is not None:
+            cu_seqlens = prebuilt_meta.cu_seqlens_kern
+            initial_state_kern = initial_state.transpose(-2, -1)[keep_meta]
+        else:
+            initial_state_kern = initial_state.transpose(-2, -1).contiguous()
 
         output, final_state, *_ = fused_fwd(
             q,
@@ -1075,11 +1075,13 @@ class BaseDeviceAdaptor:
             disable_recompute=False,
             state_v_first=False,
         )
-        final_state = final_state.transpose(-2, -1).contiguous()
+        final_state = final_state.transpose(-2, -1)
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
             final_state = full_final_state
+        else:
+            final_state = final_state.contiguous()
         return output, final_state
 
     @staticmethod
