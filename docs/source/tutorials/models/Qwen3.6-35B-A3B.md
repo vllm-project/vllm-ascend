@@ -940,7 +940,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     ```
 
-    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
+    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. Both sides use non-layerwise MemCache operation. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
 
     **Prefill (`run_p.sh`)**
 
@@ -948,29 +948,37 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     {
       "kv_connector": "MultiConnector",
       "kv_role": "kv_producer",
-      "kv_port": "55220",
-      "engine_id": "0",
+      "kv_load_failure_policy": "fail",
+      "kv_port": "55440",
+      "engine_id": "4",
       "kv_connector_extra_config": {
+        "ascend_local_comm_res_path": "/etc/hixlep",
         "connectors": [
           {
             "kv_connector": "MooncakeConnectorV2",
-            "kv_role": "kv_producer",
             "kv_buffer_device": "npu",
-            "kv_port": "55220",
+            "kv_role": "kv_producer",
+            "kv_port": "55440",
+            "engine_id": "4",
             "kv_connector_extra_config": {
-              "use_ascend_direct": true,
-              "prefill": {"dp_size": 1, "tp_size": 1},
-              "decode": {"dp_size": 1, "tp_size": 1}
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 1
+              },
+              "decode": {
+                "dp_size": 1,
+                "tp_size": 1
+              }
             }
           },
           {
             "kv_connector": "AscendStoreConnector",
             "kv_role": "kv_producer",
             "kv_connector_extra_config": {
-              "lookup_rpc_port": "0",
               "backend": "memcache",
-              "use_layerwise": true,
-              "layerwise_prefetch_layers": 3
+              "lookup_rpc_port": "0",
+              "use_layerwise": false,
+              "enable_lookup": true
             }
           }
         ]
@@ -984,28 +992,37 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     {
       "kv_connector": "MultiConnector",
       "kv_role": "kv_consumer",
-      "kv_port": "56010",
-      "engine_id": "1",
+      "kv_load_failure_policy": "fail",
+      "kv_port": "56460",
+      "engine_id": "6",
       "kv_connector_extra_config": {
+        "ascend_local_comm_res_path": "/etc/hixlep",
         "connectors": [
           {
             "kv_connector": "MooncakeConnectorV2",
-            "kv_role": "kv_consumer",
             "kv_buffer_device": "npu",
-            "kv_port": "56010",
+            "kv_role": "kv_consumer",
+            "kv_port": "56460",
+            "engine_id": "6",
             "kv_connector_extra_config": {
-              "use_ascend_direct": true,
-              "prefill": {"dp_size": 1, "tp_size": 1},
-              "decode": {"dp_size": 1, "tp_size": 1}
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 1
+              },
+              "decode": {
+                "dp_size": 1,
+                "tp_size": 1
+              }
             }
           },
           {
             "kv_connector": "AscendStoreConnector",
             "kv_role": "kv_consumer",
             "kv_connector_extra_config": {
-              "lookup_rpc_port": "0",
               "backend": "memcache",
-              "use_layerwise": false
+              "lookup_rpc_port": "1",
+              "use_layerwise": false,
+              "enable_lookup": false
             }
           }
         ]
