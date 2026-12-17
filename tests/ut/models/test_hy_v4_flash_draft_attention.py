@@ -108,8 +108,7 @@ def test_residual_fallback_preserves_inputs_and_rounding():
         torch.testing.assert_close(actual, original, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("absorbed", [False, True])
-def test_paged_c8_preserves_absorbed_query_across_tiles(monkeypatch, absorbed):
+def test_paged_c8_preserves_absorbed_query_across_tiles(monkeypatch):
     batch, width, block_size = 11, 6, 64
     layer = DFlyAttention.__new__(DFlyAttention)
     torch.nn.Module.__init__(layer)
@@ -143,16 +142,8 @@ def test_paged_c8_preserves_absorbed_query_across_tiles(monkeypatch, absorbed):
         return q[..., :1]
 
     monkeypatch.setattr(dfly_attention, "draft_paged_c8_attention", attend)
-    layer.local_heads = layer.v_dim = 1
-    layer.fuse_output_gate = False
-    layer.linear_gate = lambda x: (torch.zeros_like(x),)
-    layer.o_proj = lambda x: (x,)
-    layer.post_proj_norm = None
-    layer.mla_prolog = lambda *_: (query * 3, rope, query, rope)
-    monkeypatch.setattr(layer, "_project_qkv", lambda *_: (query, rope, query, rope))
-    out = layer(positions.flatten(), query.flatten(1), object() if absorbed else None)
-    # One key projection, one value projection and sigmoid(0) for the output gate.
-    torch.testing.assert_close(out, query.flatten(1) * (3 * 5 * 0.5))
+    out = layer._forward_paged(query, rope, query, rope, torch.empty_like(query.flatten(1)))
+    torch.testing.assert_close(out, query.flatten(1) * 15)
     assert seen == [8, 3]
 
 

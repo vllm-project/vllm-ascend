@@ -2,7 +2,7 @@ pr: 26563
 entries:
   - category: performance
     text: >-
-      HY4 Flash DFly on Ascend 950 can fuse BF16 draft projections with MLA
-      Prolog V3 and read packed C8 history directly for local FP8 KV.
+      HY4 Flash DFly on Ascend 950 can read packed C8 history directly for
+      local FP8 KV.
       Direct reads reserve an additional mirror for the reused target layers,
       reducing the available KV block count. KV transfer retains the existing path.
