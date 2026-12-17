@@ -31,11 +31,12 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
     speculative = vllm_config.speculative_config
     load_config = getattr(vllm_config, "load_config", None)
     revision = getattr(model, "revision", None)
+    model_hash = getattr(model, "_ascend_cp_pool_model_hash", None)
     identity = (
         str(model.model),
         str(getattr(revision, "resolved", revision)),
         str(getattr(model, "code_revision", None)),
-        hash_config(model),
+        model_hash if isinstance(model_hash, str) else hash_config(model),
         hash_config(cache),
         hash_config(speculative) if speculative is not None else None,
         hash_config(load_config) if load_config is not None else None,
