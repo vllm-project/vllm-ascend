@@ -87,7 +87,11 @@ from vllm_ascend.ops.triton.kda.kda import (
     fused_kda_gate,
     fused_recurrent_kda,
 )
-from vllm_ascend.ops.triton.mamba.precopy import precopy_mamba_align_fused_kernel
+from vllm_ascend.ops.triton.mamba.aligned_indices import (
+    launch_get_aligned_state_indices_multi_group_kernel,
+)
+from vllm_ascend.ops.triton.mamba.postprocess import launch_postprocess_mamba_fused_kernel
+from vllm_ascend.ops.triton.mamba.precopy import launch_precopy_mamba_align_fused_kernel
 from vllm_ascend.ops.triton.metrics.num_nans import get_num_nans
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.ops.triton.sample.fill_logprob_token_idx import (
@@ -232,7 +236,17 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     # fill-value argument.
     _TOP_K_TOP_P_TARGET: apply_top_k_top_p,
     "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": apply_grammar_bitmask_npu,
-    "vllm.v1.worker.mamba_utils.precopy_mamba_align_fused_kernel": precopy_mamba_align_fused_kernel,
+    # Mamba state gather/copy kernels. Upstream launches the copy kernels
+    # with a 16-tile temporal grid; Triton-Ascend flattens the grid into one
+    # coreDim capped at 65535, so the launchers keep one temporal tile and
+    # derive the state count from the metadata slice. The gather launcher
+    # uses one program per (request, group) instead of the upstream blocked
+    # rows.
+    "vllm.v1.worker.mamba_utils.get_aligned_state_indices_multi_group_kernel": (
+        launch_get_aligned_state_indices_multi_group_kernel
+    ),
+    "vllm.v1.worker.mamba_utils.postprocess_mamba_fused_kernel": launch_postprocess_mamba_fused_kernel,
+    "vllm.v1.worker.mamba_utils.precopy_mamba_align_fused_kernel": launch_precopy_mamba_align_fused_kernel,
     # ---- vllm.third_party.flash_linear_attention.* ------------------------
     # chunk_gated_delta_rule is defined in ops/chunk.py; the ops package
     # re-exports it and the olmo/qwen GDN layers import that copy. The

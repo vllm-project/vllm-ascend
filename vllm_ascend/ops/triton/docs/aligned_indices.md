@@ -2,9 +2,11 @@
 
 ## Description
 
-`ctx.compute_aligned_state_indices(seq_lens, num_reqs)` gathers physical Mamba state IDs for all cache
-groups in one Ascend Triton launch. It writes into the output buffer owned by
-the vLLM context and returns the view `output[:, :num_reqs]`. An empty batch
+Upstream `MambaSpecDecodeGPUContext.compute_aligned_state_indices(seq_lens, num_reqs)` gathers
+physical Mamba state IDs for all cache groups in one Triton launch. The NPU kernel
+override table routes the launch to `launch_get_aligned_state_indices_multi_group_kernel`,
+which writes into the output buffer owned by the vLLM context; the upstream method returns
+the view `output[:, :num_reqs]`. An empty batch
 returns the empty view without launching a kernel.
 
 For each group, live row and state slot, the result is
@@ -18,7 +20,7 @@ output[group, row, slot] = table[group][row, first_slot + slot]
 
 | Parameter | Type and layout | Use |
 | --- | --- | --- |
-| `ctx.aligned_index_block_table_ptrs` (or `ctx.block_table_ptrs` on older contexts) | Contiguous INT64 vector, one pointer per group | Addresses of the groups' INT32 block tables |
+| `ctx.aligned_index_block_table_ptrs` | Contiguous INT64 vector, one pointer per group | Addresses of the groups' INT32 block tables |
 | `seq_lens` | INT32 or INT64 vector, possibly strided | Current sequence lengths for the live rows |
 | `ctx.aligned_state_indices` | Contiguous INT32 tensor shaped `[num_groups, max_reqs, state_slots]` | Caller-owned destination. Rows beyond `num_reqs` retain their contents. |
 | `num_reqs` | Integer from zero to `min(max_reqs, len(seq_lens))` | Number of live rows |

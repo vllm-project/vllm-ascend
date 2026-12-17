@@ -5,10 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mamba.aligned_indices import compute_aligned_state_indices
 
 pytestmark = pytest.mark.skipif(
     not hasattr(torch, "npu") or not torch.npu.is_available(),
@@ -32,15 +32,18 @@ def test_aligned_state_indices_match_torch_gather(num_groups, max_reqs, slots, l
     storage[0, 0, :8] = torch.tensor([0, 1, -1, 2**24 + 1, 2**31 - 1, -(2**31), 0x7F800001, -0x7FFFFF])
     tables = storage.to("npu")[:, :, :columns]
     output = torch.full((num_groups, max_reqs, slots), -99, dtype=torch.int32, device="npu")
+    table_ptrs = torch.tensor([table.data_ptr() for table in tables], dtype=torch.int64, device="npu")
     ctx = SimpleNamespace(
         is_initialized=True,
-        block_table_ptrs=torch.tensor([table.data_ptr() for table in tables], dtype=torch.int64, device="npu"),
+        block_table_ptrs=table_ptrs,
+        aligned_index_block_table_ptrs=table_ptrs,
         block_table_stride_req=tables.stride(1),
         block_size=block_size,
+        num_groups=num_groups,
         aligned_state_indices=output,
     )
     seq_lens = torch.tensor(lengths, dtype=seq_dtype)
-    actual = compute_aligned_state_indices(ctx, seq_lens.to("npu"), num_reqs)
+    actual = MambaSpecDecodeGPUContext.compute_aligned_state_indices(ctx, seq_lens.to("npu"), num_reqs)
 
     first_slot = ((seq_lens.long() - 1) // block_size).clamp_min(0)
     indices = (first_slot[:, None] + torch.arange(slots)).expand(num_groups, -1, -1)

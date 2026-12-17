@@ -262,3 +262,68 @@ def postprocess_mamba_fused_kernel(
                 COPY_BLOCK_SIZE,
                 TEMPORAL_TILES,
             )
+
+
+def launch_postprocess_mamba_fused_kernel(
+    num_accepted_tokens_ptr,
+    mamba_state_idx_ptr,
+    num_scheduled_tokens_ptr,
+    num_computed_tokens_ptr,
+    num_draft_tokens_ptr,
+    block_table_ptrs_ptr,
+    block_table_stride_req,
+    state_base_addrs_ptr,
+    state_block_strides_ptr,
+    state_elem_sizes_ptr,
+    state_inner_sizes_ptr,
+    state_conv_widths_ptr,
+    state_group_indices_ptr,
+    state_dim_row_count_ptr,
+    state_dim_row_stride_ptr,
+    num_accepted_tokens_out_ptr,
+    idx_mapping_ptr,
+    num_reqs,
+    block_size,
+    COPY_BLOCK_SIZE,
+    CONV_STATE_DIM_FIRST,
+    HAS_IDX_MAPPING=False,
+    PRECOMPUTED_NEW_COMPUTED=False,
+    SKIP_TEMPORAL_STATE_COPY=False,
+    TEMPORAL_TILES=1,
+    **launch_options,
+):
+    """Launch the Ascend kernel with the untiled grid shape.
+
+    Upstream launches ``(num_reqs, num_states, 16)`` with
+    ``TEMPORAL_TILES=16``; Triton-Ascend flattens the grid into one coreDim
+    capped at 65535, so keep a single tile and derive the state count from the
+    metadata slice.
+    """
+    grid = (num_reqs, state_base_addrs_ptr.shape[0], 1)
+    postprocess_mamba_fused_kernel[grid](
+        num_accepted_tokens_ptr,
+        mamba_state_idx_ptr,
+        num_scheduled_tokens_ptr,
+        num_computed_tokens_ptr,
+        num_draft_tokens_ptr,
+        block_table_ptrs_ptr,
+        block_table_stride_req,
+        state_base_addrs_ptr,
+        state_block_strides_ptr,
+        state_elem_sizes_ptr,
+        state_inner_sizes_ptr,
+        state_conv_widths_ptr,
+        state_group_indices_ptr,
+        state_dim_row_count_ptr,
+        state_dim_row_stride_ptr,
+        num_accepted_tokens_out_ptr,
+        idx_mapping_ptr,
+        num_reqs,
+        block_size=block_size,
+        COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
+        CONV_STATE_DIM_FIRST=CONV_STATE_DIM_FIRST,
+        HAS_IDX_MAPPING=HAS_IDX_MAPPING,
+        PRECOMPUTED_NEW_COMPUTED=PRECOMPUTED_NEW_COMPUTED,
+        SKIP_TEMPORAL_STATE_COPY=SKIP_TEMPORAL_STATE_COPY,
+        TEMPORAL_TILES=1,
+    )

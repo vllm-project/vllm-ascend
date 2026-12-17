@@ -44,7 +44,9 @@ from vllm_ascend.utils import vllm_version_is
 # register as raw kernels -- swapped in directly, never wrapped).
 # MRV2 suffix decoding adds four launch adapters.
 # XPress adds two host wrappers.
-EXPECTED_OVERRIDE_COUNT = 29
+# The Mamba override adds aligned-index gather and postprocess launchers
+# next to the existing pre-copy entry.
+EXPECTED_OVERRIDE_COUNT = 31
 
 
 def _resolve(key: str):

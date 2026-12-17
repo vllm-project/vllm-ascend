@@ -163,6 +163,8 @@ def _make_defer_state(kv_cache_config):
     state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32)
     state._layerwise_mamba_copy = None
     state._layer_state_ranges = None
+    state._mamba_persistent_block_tables = None
+    state._mamba_input_block_tables = None
     state._mamba_state_copy_funcs = {
         group.kv_cache_spec.mamba_type: tuple(MagicMock() for _ in group.kv_cache_spec.shapes)
         for group in kv_cache_config.kv_cache_groups
@@ -280,6 +282,10 @@ def test_ensure_align_ctx_lazily_recreates_mamba_ctx():
     state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     copy_funcs = {"mamba": [MagicMock()]}
     state.model = SimpleNamespace(get_mamba_state_copy_funcs=MagicMock(return_value=copy_funcs))
+    persistent_table = torch.zeros(4, 8, dtype=torch.int32)
+    input_table = torch.zeros(4, 8, dtype=torch.int32)
+    state._mamba_persistent_block_tables = [persistent_table]
+    state._mamba_input_block_tables = [input_table]
 
     ctx = MagicMock()
     ctx.is_initialized = False
@@ -295,10 +301,10 @@ def test_ensure_align_ctx_lazily_recreates_mamba_ctx():
             return_value=ctx,
         ) as mock_create,
     ):
-        block_table = torch.zeros(3, dtype=torch.int32)
-        result = state._ensure_align_ctx(kv_cache_config, [0], (block_table,))
+        batch_table = torch.zeros(3, dtype=torch.int32)
+        result = state._ensure_align_ctx(kv_cache_config, [0], (batch_table,))
         ctx.is_initialized = True
-        assert state._ensure_align_ctx(kv_cache_config, [0], (block_table,)) is ctx
+        assert state._ensure_align_ctx(kv_cache_config, [0], (batch_table,)) is ctx
 
     assert result is ctx
     assert state._mamba_ctx is ctx
@@ -313,8 +319,72 @@ def test_ensure_align_ctx_lazily_recreates_mamba_ctx():
         kv_cache_config,
         state.vllm_config.compilation_config.static_forward_context,
         copy_funcs,
-        [block_table],
+        [persistent_table],
+        [input_table],
     )
+
+
+def test_ensure_align_ctx_falls_back_to_batch_tables_without_saved_tables():
+    spec = _mamba_spec()
+    kv_cache_config = _kv_cache_config(spec)
+    state = _make_defer_state(kv_cache_config)
+    state._mamba_state_copy_funcs = None
+    state.max_num_reqs = 4
+    state.device = torch.device("cpu")
+    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    copy_funcs = {"mamba": [MagicMock()]}
+    state.model = SimpleNamespace(get_mamba_state_copy_funcs=MagicMock(return_value=copy_funcs))
+    ctx = MagicMock()
+    ctx.is_initialized = False
+    with (
+        patch(
+            "vllm_ascend.worker.v2.model_states.mamba_hybrid.get_mamba_groups",
+            return_value={spec: [0]},
+        ),
+        patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.validate_mamba_state_copy_funcs"),
+        patch(
+            "vllm_ascend.worker.v2.model_states.mamba_hybrid.MambaSpecDecodeGPUContext.create",
+            autospec=True,
+            return_value=ctx,
+        ),
+    ):
+        batch_table = torch.zeros(3, dtype=torch.int32)
+        assert state._ensure_align_ctx(kv_cache_config, [0], (batch_table,)) is ctx
+
+    ctx.initialize_from_forward_context.assert_called_once_with(
+        kv_cache_config,
+        state.vllm_config.compilation_config.static_forward_context,
+        copy_funcs,
+        [batch_table],
+        [batch_table],
+    )
+
+
+def test_initialize_kv_cache_records_block_tables_for_lazy_align_ctx():
+    spec = _mamba_spec()
+    kv_cache_config = _kv_cache_config(spec)
+    state = _make_defer_state(kv_cache_config)
+    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    persistent_table = torch.zeros(4, 8, dtype=torch.int32)
+    aligned_index_table = torch.zeros(4, 8, dtype=torch.int32)
+    block_tables = SimpleNamespace(
+        block_tables={0: SimpleNamespace(gpu=persistent_table)},
+        input_block_tables={0: aligned_index_table},
+    )
+    ctx = SimpleNamespace(mamba_group_ids=[0])
+    parent_calls = []
+
+    def fake_parent_initialize(self, cfg, tables):
+        parent_calls.append((cfg, tables))
+        self._mamba_ctx = ctx
+
+    with patch.object(MambaHybridModelState, "initialize_kv_cache", fake_parent_initialize):
+        state.initialize_kv_cache(kv_cache_config, block_tables)
+
+    assert parent_calls == [(kv_cache_config, block_tables)]
+    assert state._mamba_ctx is ctx
+    assert state._mamba_persistent_block_tables == [persistent_table]
+    assert state._mamba_input_block_tables == [aligned_index_table]
 
 
 @patch("vllm.v1.worker.mamba_utils.precopy_mamba_align_fused_kernel")

@@ -550,38 +550,6 @@
 #       chunk metadata, spec-decode input layout, backend selection, and
 #       vision rot_pos_emb that does not race on 310P RC.
 #
-# ** 9. File: worker/patch_mamba_utils.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Both overrides below are read by the V2 Mamba-Hybrid state at call time:
-#   `_TEMPORAL_TILES` by the preprocess/precopy kernels (the precopy kernel
-#   itself is rebound by the NPU Triton kernel override registration in
-#   `vllm_ascend/triton_kernel_overrides.py`), and
-#   `postprocess_mamba_fused_kernel` by
-#   `MambaSpecDecodeGPUContext.run_fused_postprocess_align`.
-#   1. `vllm.v1.worker.mamba_utils._TEMPORAL_TILES = 1`
-#    Why:
-#       vLLM uses 16 temporal-copy tiles to saturate H100/GB200. K3 already
-#       exposes 138 independent state programs per request, while Triton-Ascend
-#       flattens all grid dimensions into a coreDim that cannot exceed 65535.
-#    How：
-#       Keep the pre-tiling launch shape on Ascend.
-#    Future Plan:
-#       Remove this patch when triton-ascend accepts the tiled grid.
-#   2. `vllm.v1.worker.mamba_utils.postprocess_mamba_fused_kernel = postprocess_mamba_fused_kernel`
-#    Why:
-#       Upstream's kernel is CUDA-specific; it fails on Ascend when prefix
-#       caching is active during decode.
-#    How：
-#       Replace it with the Ascend implementation in
-#       `ops/triton/mamba/postprocess.py`, gated on the `TRITON_BATCH_MEMCPY`
-#       capability.
-#    Future Plan:
-#       Remove this patch when the upstream kernel can run on Ascend hardware.
-#
-#   3. MambaSpecDecodeGPUContext.compute_aligned_state_indices
-#      Route NPU inputs to the Ascend gather using the context's table pointers
-#      and output. Remove when the upstream method and kernel support NPU.
-#
 # ** 12. File: worker/patch_ascend_ops.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_update`,

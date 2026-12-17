@@ -45,6 +45,7 @@ def test_hybrid_model_initializes_kda_state_views(monkeypatch, model_state, hisp
     bind_kv_cache_to_layers(allocated, layers)
     state = object.__new__(model_state)
     state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+    state._mamba_ctx = None
     group = SimpleNamespace(layer_names=[*layers, "connector_only"])
     parent_views = []
     monkeypatch.setattr(

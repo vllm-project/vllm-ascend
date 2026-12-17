@@ -180,3 +180,58 @@ def precopy_mamba_align_fused_kernel(
         CONV_STATE_DIM_FIRST,
         TEMPORAL_TILES,
     )
+
+
+def launch_precopy_mamba_align_fused_kernel(
+    mamba_state_idx_ptr,
+    src_col_ptr,
+    token_bias_ptr,
+    block_table_ptrs_ptr,
+    block_table_stride_req,
+    state_base_addrs_ptr,
+    state_block_strides_ptr,
+    state_elem_sizes_ptr,
+    state_inner_sizes_ptr,
+    state_conv_widths_ptr,
+    state_group_indices_ptr,
+    state_dim_row_count_ptr,
+    state_dim_row_stride_ptr,
+    idx_mapping_ptr,
+    num_reqs,
+    COPY_BLOCK_SIZE,
+    CONV_STATE_DIM_FIRST,
+    HAS_IDX_MAPPING=True,
+    ZERO_TEMPORAL_TOKEN_BIAS=False,
+    TEMPORAL_TILES=1,
+    **launch_options,
+):
+    """Launch the Ascend kernel with the untiled grid shape.
+
+    Upstream launches ``(num_reqs, num_states, 16)`` with
+    ``TEMPORAL_TILES=16``; Triton-Ascend flattens the grid into one coreDim
+    capped at 65535, so keep a single tile and derive the state count from the
+    metadata slice.
+    """
+    grid = (num_reqs, state_base_addrs_ptr.shape[0], 1)
+    precopy_mamba_align_fused_kernel[grid](
+        mamba_state_idx_ptr,
+        src_col_ptr,
+        token_bias_ptr,
+        block_table_ptrs_ptr,
+        block_table_stride_req,
+        state_base_addrs_ptr,
+        state_block_strides_ptr,
+        state_elem_sizes_ptr,
+        state_inner_sizes_ptr,
+        state_conv_widths_ptr,
+        state_group_indices_ptr,
+        state_dim_row_count_ptr,
+        state_dim_row_stride_ptr,
+        idx_mapping_ptr,
+        num_reqs,
+        COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
+        CONV_STATE_DIM_FIRST=CONV_STATE_DIM_FIRST,
+        HAS_IDX_MAPPING=HAS_IDX_MAPPING,
+        ZERO_TEMPORAL_TOKEN_BIAS=ZERO_TEMPORAL_TOKEN_BIAS,
+        TEMPORAL_TILES=1,
+    )
