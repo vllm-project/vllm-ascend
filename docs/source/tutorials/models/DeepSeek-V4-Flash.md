@@ -170,7 +170,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --no-disable-hybrid-kv-cache-manager \
         --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
-        --additional-config '{"enable_cpu_binding":"True","multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}' \
+        --additional-config '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}' \
     ```
 
 === "A3 series"
