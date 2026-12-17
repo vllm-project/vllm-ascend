@@ -533,26 +533,3 @@ def test_multi_module_param_source_keeps_fia_parameters():
     assert isinstance(source, SharedSource)
     assert source.params is params
     speculator.build_fia_params.assert_called_once_with(2, metadata, False, num_tokens=4)
-
-
-@pytest.mark.parametrize(
-    ("bound", "expected"),
-    [(None, 1048576), (32768, 32768), (32769, 131072), (131072, 131072), (131073, 1048576)],
-)
-def test_indexpool_replay_selects_covering_graph_and_restores_default(bound, expected):
-    desc = cudagraph_utils.BatchExecutionDescriptor(
-        cg_mode=CUDAGraphMode.FULL, num_tokens=96, num_reqs=16, uniform_token_count=6
-    )
-    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
-    state = SimpleNamespace(attn_metadata={}, indexpool_length=bound)
-    manager.model_runner = SimpleNamespace(model_state=state)
-    manager.update_stream = MagicMock()
-    manager.recovery_replayed_graphs = None
-    default = SimpleNamespace(tasks=[], limit=1048576)
-    manager.graphs = {desc: default}
-    manager._indexpool_graphs = {limit: {desc: SimpleNamespace(tasks=[], limit=limit)} for limit in (32768, 131072)}
-    with patch.object(
-        aclgraph_utils.ModelCudaGraphManager, "run_fullgraph", side_effect=lambda d: manager.graphs[d].limit
-    ):
-        assert manager.run_fullgraph(desc) == expected
-    assert manager.graphs[desc] is default

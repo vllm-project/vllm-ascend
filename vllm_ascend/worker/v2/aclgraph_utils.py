@@ -111,7 +111,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
-        self._indexpool_graphs: dict[int, dict[BatchExecutionDescriptor, Any]] = {}
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
@@ -127,7 +126,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
-        default_graph = self.graphs[desc]
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
@@ -150,13 +148,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     ),
                 ):
                     prepare_engram()
-            bound = getattr(self.model_runner.model_state, "indexpool_length", None)
-            if bound is not None:
-                for limit, variants in self._indexpool_graphs.items():
-                    if bound <= limit and desc in variants:
-                        self.graphs[desc] = variants[desc]
-                        logger.info_once("IndexPool replay bucket=%d reqs=%d", limit, desc.num_reqs)
-                        break
             if self.graphs[desc].tasks:
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:
@@ -166,7 +157,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
             return result
         finally:
-            self.graphs[desc] = default_graph
             if metadata is not None:
                 metadata.finish_replay()
 
@@ -178,10 +168,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
         return ret
-
-    def release_graphs(self) -> None:
-        self._indexpool_graphs = {}
-        super().release_graphs()
 
     def capture(
         self,
@@ -206,59 +192,20 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                capture = super().capture
-
-                def capture_once() -> None:
-                    return capture(
-                        model,
-                        model_state,
-                        input_buffers,
-                        intermediate_tensors,
-                        block_tables,
-                        attn_groups,
-                        kv_cache_config,
-                        pcp_manager=pcp_manager,
-                        use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
-                        lora_capture_hook=lora_capture_hook,
-                        progress_bar_desc=progress_bar_desc,
-                        **capture_kwargs,
-                    )
-
-                self._indexpool_graphs = {}
-                capture_once()
-                if not (
-                    getattr(model_state, "_decode_optimizations", False)
-                    and getattr(model_state, "_pool_refresh", None) is not None
-                    and self._max_full_descs_to_capture is None
-                ):
-                    return
-                from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import INDEXPOOL_CONTEXT
-
-                # Keep the full-context graphs for missing bounds and long requests.
-                # Reuse the same inputs, output buffers and graph pool for each shorter capture.
-                original, graphs = self._capture_descs, self.graphs
-                descs = [
-                    d
-                    for d in original.get(CUDAGraphMode.FULL, ())
-                    if d.num_reqs in (16, 32) and d.uniform_token_count == 6
-                ]
-                if not descs:
-                    return
-                try:
-                    self._capture_descs = {CUDAGraphMode.FULL: descs}
-                    for limit in (32768, 131072):
-                        if limit >= self.vllm_config.model_config.max_model_len:
-                            continue
-                        self.graphs = {}
-                        token = INDEXPOOL_CONTEXT.set(limit)
-                        try:
-                            capture_once()
-                        finally:
-                            INDEXPOOL_CONTEXT.reset(token)
-                        self._indexpool_graphs[limit] = self.graphs
-                        logger.info("IndexPool captured bucket=%d graphs=%d", limit, len(self.graphs))
-                finally:
-                    self._capture_descs, self.graphs = original, graphs
+                return super().capture(
+                    model,
+                    model_state,
+                    input_buffers,
+                    intermediate_tensors,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    pcp_manager=pcp_manager,
+                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                    lora_capture_hook=lora_capture_hook,
+                    progress_bar_desc=progress_bar_desc,
+                    **capture_kwargs,
+                )
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

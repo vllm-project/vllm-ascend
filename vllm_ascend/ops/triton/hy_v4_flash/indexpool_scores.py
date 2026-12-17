@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash indexpool scores."""
 
-from contextvars import ContextVar
-
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -13,8 +11,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import pool_key_addresse
 _QUERIES = 6
 
 _GROUP_TILE = 128
-
-INDEXPOOL_CONTEXT: ContextVar[int | None] = ContextVar("indexpool_context", default=None)
 
 _GROUP_MAJOR_TILE = 64
 
@@ -267,10 +263,6 @@ def select_batched_pool(query, weights, cache, tables, visible, page_size, max_g
     assert query.is_contiguous() and weights.is_contiguous() and cache.is_contiguous()
     visible = visible.contiguous()
     cache = cache.view(torch.bfloat16)
-    # The graph dispatcher guarantees this capacity covers all live rows.
-    context = INDEXPOOL_CONTEXT.get()
-    if context is not None:
-        max_groups = min(max_groups, context // 4)
     scores = torch.empty((batch * queries, max_groups), device=query.device, dtype=torch.float32)
     _score_paged_pool[(triton.cdiv(max_groups, 64), batch)](
         query,
