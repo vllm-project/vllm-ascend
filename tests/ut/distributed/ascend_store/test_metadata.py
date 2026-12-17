@@ -90,17 +90,24 @@ def test_invalid_layer_does_not_alias_another_layer(layer_id):
 # Verify uneven and empty PP partitions preserve every key, address, and size.
 def test_uneven_pp_partitions_preserve_all_entries(partitions):
     db = ChunkedTokenDatabase([KeyMetadata("llama", 0, 0, 0)], [16], partitions)
-    db.set_group_buffers({0: list(range(8))}, {0: [16] * 8}, group_num_layers={0: 4})
+    db.set_group_buffers(
+        {0: list(range(8))},
+        {0: [16] * 8},
+        group_num_layers={0: 4},
+        group_physical_layer_indices={0: [0, 1, 2, 3]},
+        group_layer_cache_entry_offsets={0: [0, 2, 4, 6, 8]},
+    )
     keys = ["model@pp_rank:0@hash-a", "model@pp_rank:0@hash-b"]
     addresses = [list(range(8)), list(range(100, 108))]
     sizes = [[16] * 8, [32] * 8]
     actual_keys, actual_addresses, actual_sizes = db.decode_adaptor_prefill_pp(keys, addresses, sizes)
-    width = len(partitions)
+    owners = [rank for rank, count in enumerate(partitions) if count]
+    width = len(owners)
     assert len(actual_keys) == 2 * width
     for chunk in range(2):
         rows = slice(chunk * width, (chunk + 1) * width)
-        assert actual_keys[rows] == [keys[chunk].replace("@pp_rank:0", f"@pp_rank:{rank}") for rank in range(width)]
-        assert [len(row) for row in actual_addresses[rows]] == [2 * count for count in partitions]
+        assert actual_keys[rows] == [keys[chunk].replace("@pp_rank:0", f"@pp_rank:{rank}") for rank in owners]
+        assert [len(row) for row in actual_addresses[rows]] == [2 * partitions[rank] for rank in owners]
         assert [value for row in actual_addresses[rows] for value in row] == addresses[chunk]
         assert [value for row in actual_sizes[rows] for value in row] == sizes[chunk]
     assert addresses == [list(range(8)), list(range(100, 108))]

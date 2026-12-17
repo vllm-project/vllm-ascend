@@ -92,16 +92,20 @@ def test_gdn_head_shard_planner_rejects_unsafe_geometry(change):
 @pytest.mark.parametrize("role,local_pcp,peer_pcp", [("kv_producer", 2, 1), ("kv_consumer", 1, 2)])
 def test_actual_outer_and_text_config_types_enable_the_same_wire(model_type, role, local_pcp, peer_pcp):
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.head_shard_transfer import resolve_gdn_wire_heads
+    from vllm_ascend.models import uses_gdn_head_sharding
 
-    assert resolve_gdn_wire_heads(model_type, role, 2, local_pcp, 2, peer_pcp) == 4
-    assert resolve_gdn_wire_heads(model_type, role, 2, 1, 2, 1) == 0
+    assert uses_gdn_head_sharding(model_type)
+    assert resolve_gdn_wire_heads(True, role, 2, local_pcp, 2, peer_pcp) == 4
+    assert resolve_gdn_wire_heads(True, role, 2, 1, 2, 1) == 0
 
 
 def test_gdn_wire_does_not_silently_accept_unimplemented_topologies():
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.head_shard_transfer import resolve_gdn_wire_heads
+    from vllm_ascend.models import uses_gdn_head_sharding
 
-    assert resolve_gdn_wire_heads("other_model", "kv_consumer", 2, 1, 2, 2) == 0
+    assert not uses_gdn_head_sharding("other_model")
+    assert resolve_gdn_wire_heads(False, "kv_consumer", 2, 1, 2, 2) == 0
     with pytest.raises(NotImplementedError):
-        resolve_gdn_wire_heads("qwen4_exp_text", "kv_consumer", 2, 1, 4, 2)
+        resolve_gdn_wire_heads(True, "kv_consumer", 2, 1, 4, 2)
     with pytest.raises(NotImplementedError):
-        resolve_gdn_wire_heads("qwen4_exp_text", "kv_producer", 2, 2, 2, 1, layerwise=True)
+        resolve_gdn_wire_heads(True, "kv_producer", 2, 2, 2, 1, layerwise=True)

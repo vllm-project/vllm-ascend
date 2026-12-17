@@ -2395,10 +2395,14 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         expected_addresses = [base + 2 * size for base, size in zip(bases, lengths)]
         for (partitions, stage_entries), tp_rank, failed in product(plans, (0, 1), (False, True)):
             with self.subTest(partitions=partitions, tp_rank=tp_rank, failed=failed):
-                worker = self._make_worker(
-                    kv_role="kv_consumer", extra_config={"backend": "memcache", "load_async": False}
+                worker = make_worker(
+                    self,
+                    kv_role="kv_consumer",
+                    tp_rank=tp_rank,
+                    tp_size=2,
+                    num_kv_heads=2,
+                    extra_config={"backend": "memcache", "load_async": False},
                 )
-                worker.tp_rank = tp_rank
                 worker.token_database.partitions = partitions
                 worker.token_database.set_group_buffers(
                     {0: bases},
@@ -3165,8 +3169,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         worker.configure_dspark_prefix_cache(DSparkPrefixKeys("checkpoint", pp_size=1, tp_size=1))
                     expected_groups = [0, 2] if paired else [0, 1, 2]
                     expected_keys = [f"llama-7b@{group}@h0@0" for group in expected_groups]
-                    worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [101] * len(
-                        keys
+                    worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: (
+                        [101] * len(keys)
                     )
                     info = SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])
                     worker.m_store.batch_get_key_info.side_effect = lambda keys, info=info, **kwargs: [info] * len(keys)
@@ -3179,8 +3183,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         [key for call in worker.m_store.batch_alloc.call_args_list for key in call.args[0]],
                         expected_keys,
                     )
-                    for call in worker.m_store.batch_alloc.call_args_list:
-                        self.assertEqual(call.args[3], ["r1"] * len(call.args[0]))
+                    for allocation in worker.m_store.batch_alloc.call_args_list:
+                        self.assertEqual(allocation.args[3], ["r1"] * len(allocation.args[0]))
                     self.assertEqual(
                         [blocks.tolist() for blocks in save.transfer.block_ids_by_group_np], [[7], [8], [9]]
                     )

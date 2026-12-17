@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.worker.mamba_utils import get_mamba_groups
+
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
@@ -161,7 +162,7 @@ class BaseKVPoolWorker(ABC):
         self._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self._group_pp_ranks = self._collect_group_pp_ranks()
         self._init_key_head_config(model_config)
-        self._init_metadata(model_config, vllm_config, extra_config)
+        self._init_metadata(vllm_config, extra_config)
         self._init_backend(parallel_config, extra_config)
         self._init_kv_events(vllm_config)
         self._previous_save_batch: KVCacheStoreBatch | None = None
@@ -397,33 +398,20 @@ class BaseKVPoolWorker(ABC):
             groups.append((group_id, self.get_group_tp_size(group_id)))
         return tuple(groups)
 
-    def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
-        partitions = None
+    def _init_metadata(self, vllm_config, extra_config) -> None:
+        consumer = self.kv_role == "kv_consumer"
         local_pp_size = getattr(self, "pp_size", 1)
+        producer_size = int(extra_config.get("prefill_pp_size", local_pp_size)) if consumer else local_pp_size
+        plan = extra_config.get("prefill_pp_layer_partition") if consumer else None
+        if plan is None and producer_size == local_pp_size and local_pp_size > 1:
+            plan = envs.VLLM_PP_LAYER_PARTITION
         pool_partitions = None
-        num_hidden_layers = getattr(self, "total_layers", None)
-        if self.kv_role == "kv_consumer":
-            prefill_pp_size = int(extra_config.get("prefill_pp_size", local_pp_size))
-            partition_string = extra_config.get("prefill_pp_layer_partition")
-            if partition_string is None and prefill_pp_size == local_pp_size and local_pp_size > 1:
-                partition_string = envs.VLLM_PP_LAYER_PARTITION
-            if prefill_pp_size > 1 or partition_string is not None:
-                pool_partitions = resolve_pp_partitions(
-                    num_hidden_layers
-                    if isinstance(num_hidden_layers, int)
-                    else model_config.hf_text_config.num_hidden_layers,
-                    prefill_pp_size,
-                    partition_string,
-                )
-                partitions = list(pool_partitions)
-        elif local_pp_size > 1:
-            pool_partitions = resolve_pp_partitions(
-                num_hidden_layers
-                if isinstance(num_hidden_layers, int)
-                else model_config.hf_text_config.num_hidden_layers,
-                local_pp_size,
-                envs.VLLM_PP_LAYER_PARTITION,
-            )
+        if producer_size > 1 or plan is not None:
+            layers = getattr(self, "total_layers", None)
+            if not isinstance(layers, int):
+                layers = getattr(self.hf_config, "num_hidden_layers", 0)
+            pool_partitions = resolve_pp_partitions(layers, producer_size, plan)
+        partitions = list(pool_partitions) if consumer and pool_partitions else None
 
         pool_key_namespace = build_pool_key_namespace(
             vllm_config,
@@ -433,18 +421,20 @@ class BaseKVPoolWorker(ABC):
             group_sharding=self._hisparse_pcp_group_sharding(),
         )
         pool_key_namespace = pp_pool_namespace(pool_key_namespace, pool_partitions)
-        # Qwen4 GDN state is head-sharded across TP*PCP. The blockwise
+        # GDN state can be head-sharded across TP*PCP. The blockwise
         # wire descriptors must agree when the consumer has fewer head shards.
         peer_pcp = int(
             extra_config.get("prefill_pcp_size" if self.kv_role == "kv_consumer" else "decode_pcp_size", self.pcp_size)
         )
+        from vllm_ascend.models import uses_gdn_head_sharding
+
         from .head_shard_transfer import resolve_gdn_wire_heads
 
         peer_tp = int(
             extra_config.get("prefill_tp_size" if self.kv_role == "kv_consumer" else "decode_tp_size", self.tp_size)
         )
         self._gdn_wire_heads = resolve_gdn_wire_heads(
-            getattr(self.hf_config, "model_type", None),
+            uses_gdn_head_sharding(getattr(self.hf_config, "model_type", None)),
             self.kv_role,
             self.tp_size,
             self.pcp_size,
@@ -1027,9 +1017,8 @@ class BaseKVPoolWorker(ABC):
             group_layer_cache_entry_offsets=self.group_layer_cache_entry_offsets,
             group_cache_entry_segments=self.group_cache_entry_segments,
             group_physical_layer_indices=self.group_physical_layer_indices,
+            group_head_ranks=self.group_head_ranks,
         )
-
-        self.token_database.group_head_ranks = self.group_head_ranks
 
         if self.tp_mismatch:
             first_cache = self._as_cache_tuple(next(iter(kv_caches.values())))[0]
@@ -1768,6 +1757,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 invalid_block_ids=self._invalid_block_ids,
                 invalid_block_ids_lock=self._invalid_block_ids_lock,
                 worker=self if self.tp_mismatch else None,
+                kv_role=self.kv_role,
                 record_operation=self._record_kv_connector_operation,
                 host_memory_group_ids=host_memory_group_ids,
             )

@@ -6,6 +6,7 @@ import hashlib
 import re
 from bisect import bisect_right
 from collections.abc import Sequence
+from itertools import accumulate
 
 
 def resolve_pp_partitions(num_layers: int, pp_size: int, value: str | None = None) -> tuple[int, ...]:
@@ -30,11 +31,7 @@ def layer_pp_rank(layer: int, partitions: Sequence[int]) -> int:
     """Physical draft layers follow target layers and belong to the final stage."""
     if layer < 0 or not partitions or any(part < 0 for part in partitions) or sum(partitions) <= 0:
         raise ValueError("Invalid physical layer or PP partition")
-    ends = []
-    end = 0
-    for count in partitions:
-        end += count
-        ends.append(end)
+    ends = list(accumulate(partitions))
     return min(bisect_right(ends, layer), len(partitions) - 1)
 
 

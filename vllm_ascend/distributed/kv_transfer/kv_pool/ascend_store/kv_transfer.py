@@ -1276,6 +1276,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         worker: Any = None,
         record_operation: Callable[[str, float, int], None] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
+        kv_role: str = "kv_consumer",
     ):
         super().__init__(
             m_store,
@@ -1290,6 +1291,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
+        self.kv_role = kv_role
         self._record_operation_cb = record_operation
 
     def _handle_request_exception(self, request_data: ReqMeta) -> None:
@@ -1394,11 +1396,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                         block_id=block_id,
                     )
                     partitions = getattr(self.token_database, "partitions", None)
-                    if (
-                        getattr(self.worker, "kv_role", None) == "kv_consumer"
-                        and partitions is not None
-                        and len(partitions) > 1
-                    ):
+                    if self.kv_role == "kv_consumer" and partitions is not None and len(partitions) > 1:
                         chunk_keys, chunk_addrs, chunk_sizes = self._decode_adaptor_prefill_pp(
                             [key], [addr], [size], kv_cache_group_id=group_id
                         )

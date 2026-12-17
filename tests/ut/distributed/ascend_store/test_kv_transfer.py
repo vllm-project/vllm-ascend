@@ -2718,8 +2718,9 @@ def test_consumer_get_splits_sparse_group_by_actual_pp_owners(host_group):
         16,
         tp_rank=0,
         host_memory_group_ids=frozenset({0}) if host_group else frozenset(),
+        kv_role="kv_consumer",
     )
-    thread.worker = SimpleNamespace(kv_role="kv_consumer", tp_mismatch=False)
+    assert thread.worker is None
     request = ReqMeta(
         req_id="pp-consumer",
         token_len_chunk=16,

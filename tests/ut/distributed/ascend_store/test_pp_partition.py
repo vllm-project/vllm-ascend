@@ -5,12 +5,12 @@
 import re
 
 import pytest
+
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ChunkedTokenDatabase,
     KeyMetadata,
 )
-
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pp_partition import (
     PPTransferAddresses,
     cache_entry_layer_ids,
@@ -166,8 +166,8 @@ def test_gdn_head_and_pp_ownership_survive_full_checkpoint_address_preparation(p
         group_num_layers={0: 2},
         group_layer_cache_entry_offsets={0: [0, 2, 4]},
         group_physical_layer_indices={0: [0, 47]},
+        group_head_ranks={0: (2, 3, 2, 3)},
     )
-    db.group_head_ranks = {0: (2, 3, 2, 3)}
     addresses, sizes, _ = db.prepare_value(0, 16, [2])
     key = "m@head_or_tp_rank:1@pp_rank:0@group:0@cache_role:kv@hash"
     keys, destination, lengths = db.decode_adaptor_prefill_pp([key], [addresses], [sizes])
@@ -178,3 +178,36 @@ def test_gdn_head_and_pp_ownership_survive_full_checkpoint_address_preparation(p
     assert [int(re.search(r"@pp_rank:(\d+)", k)[1]) for k in keys] == [0, 0, len(parts) - 1, len(parts) - 1]
     with pytest.raises(ValueError, match="complete state"):
         db.prepare_value(0, 8, [2])
+
+
+def test_full_block_groups_reused_and_replaced_on_registration(monkeypatch):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import token_database
+
+    db = ChunkedTokenDatabase([KeyMetadata("m", 0, 0, 0)], [16], [24, 24])
+    key = "m@pp_rank:0@group:0@cache_role:kv@hash"
+    calls = []
+
+    def rank(layer, parts):
+        calls.append(layer)
+        return layer_pp_rank(layer, parts)
+
+    monkeypatch.setattr(token_database, "layer_pp_rank", rank)
+    for layers, expected in [([0, 47], [[100], [200]]), ([25, 47], [[100, 200]])]:
+        db.set_group_buffers(
+            {0: [100, 200]},
+            {0: [16, 16]},
+            group_layer_cache_entry_offsets={0: [0, 1, 2]},
+            group_physical_layer_indices={0: layers},
+        )
+        calls.clear()
+        addr, sizes, _ = db.prepare_value(0, 16, [0])
+        _, dest, _ = db.decode_adaptor_prefill_pp([key] * 256, [addr] * 256, [sizes] * 256)
+        assert dest == expected * 256
+        assert not calls
+        clipped = PPTransferAddresses([200], [47])
+        assert db.decode_adaptor_prefill_pp([key], [clipped], [[8]]) == (
+            [key.replace("@pp_rank:0", "@pp_rank:1")],
+            [[200]],
+            [[8]],
+        )
+        assert calls == [47]

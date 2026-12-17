@@ -70,9 +70,9 @@ def plan_gdn_head_shards(
     return tuple(plans)
 
 
-def resolve_gdn_wire_heads(model_type, role, local_tp, local_pcp, peer_tp, peer_pcp, layerwise=False):
+def resolve_gdn_wire_heads(enabled: bool, role, local_tp, local_pcp, peer_tp, peer_pcp, layerwise=False):
     """Enable only the validated Qwen4 blockwise producer-PCP to consumer layout."""
-    if model_type not in ("qwen4_exp", "qwen4_exp_text") or local_pcp == peer_pcp:
+    if not enabled or local_pcp == peer_pcp:
         return 0
     if role not in ("kv_producer", "kv_consumer"):
         raise NotImplementedError("Cross-PCP GDN transfer requires explicit producer/consumer roles")
