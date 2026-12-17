@@ -5,6 +5,12 @@ import torch
 import torch.nn.functional as F
 
 
+def routed_clamped_relu2(x, limit):
+    # Match vLLM's CLAMPED_RELU2_NO_MUL rounding point for routed experts.
+    clamped = (limit * torch.tanh(x.float() / limit)).to(x.dtype)
+    return F.relu(clamped).square()
+
+
 def causal_conv(x, history, weight):
     """Filter real tokens before expanding the Householder steps."""
     inputs = torch.cat((history.T, x))
@@ -12,6 +18,22 @@ def causal_conv(x, history, weight):
     windows = inputs.unfold(0, width, 1)
     output = (windows.float() * weight.float()).sum(-1)
     return F.silu(output).to(x.dtype), inputs[1 - width :].T
+
+
+def batch_causal_conv(x, history, weight, num_decodes, prefill_offsets):
+    """Update raw token history. Prefill offsets are relative to the prefill suffix."""
+    output = torch.empty_like(x)
+    if num_decodes:
+        inputs = torch.cat((history[:num_decodes], x[:num_decodes, :, None]), dim=-1)
+        values = (inputs.float() * weight.float()).sum(-1)
+        output[:num_decodes] = F.silu(values)
+        history[:num_decodes].copy_(inputs[..., 1:])
+    for row, (start, end) in enumerate(zip(prefill_offsets, prefill_offsets[1:]), start=num_decodes):
+        span = slice(num_decodes + start, num_decodes + end)
+        values, tail = causal_conv(x[span], history[row], weight)
+        output[span] = values
+        history[row].copy_(tail)
+    return output
 
 
 def gdp_decode(q, k, v, log_decay, beta, state):

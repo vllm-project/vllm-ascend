@@ -23,7 +23,7 @@ class NanoConfig:
         del config.index_topk
 
         # The model loader consumes the packed weights itself. Do this before
-        # vLLM resolves the checkpoint's mixed ModelOpt/FlashInfer method.
+        # vLLM resolves the checkpoint's mixed mistral_large5 quantization.
         model_config.model_arch_config.quantization_config = None
         for cfg in (model_config.hf_config, config):
             if hasattr(cfg, "quantization_config"):
@@ -35,12 +35,17 @@ class NanoConfig:
         parallel = vllm_config.parallel_config
         if cache.enable_prefix_caching or vllm_config.speculative_config:
             raise ValueError("Nano requires --no-enable-prefix-caching and speculation disabled")
-        if cache.cache_dtype not in ("auto", "bfloat16") or cache.mamba_ssm_cache_dtype not in ("auto", "float32"):
-            raise ValueError("Nano requires BF16 KV and FP32 recurrent state")
+        if (
+            cache.cache_dtype not in ("auto", "bfloat16")
+            or cache.mamba_cache_dtype not in ("auto", "bfloat16")
+            or cache.mamba_ssm_cache_dtype not in ("auto", "float32")
+        ):
+            raise ValueError("Nano requires BF16 KV and convolution history with FP32 recurrent state")
         if parallel.tensor_parallel_size not in (1, 2, 4, 8):
             raise ValueError("Nano TP size must divide both 16 attention heads and 24 GDP heads")
         if (
             parallel.enable_expert_parallel
+            or parallel.data_parallel_size != 1
             or parallel.pipeline_parallel_size != 1
             or parallel.decode_context_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1

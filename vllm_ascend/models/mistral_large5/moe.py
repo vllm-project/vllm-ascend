@@ -5,11 +5,13 @@ from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size, tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
-from vllm.models.mistral.mistral_large5.nvidia.moe import clamped_relu2, sigmoid_bias_routing
-from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
+from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward  # type: ignore[import-not-found]
+from vllm.models.mistral.mistral_large5.nvidia.moe import sigmoid_bias_routing  # type: ignore[import-not-found]
+from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (  # type: ignore[import-not-found]
+    WideResidualReadout,
+)
 
-from .ops import combine_tokens, route_tokens
+from .ops import combine_tokens, route_tokens, routed_clamped_relu2
 
 
 class NanoFFN(ClampedReLU2FeedForward):
@@ -40,7 +42,7 @@ class NanoExperts(nn.Module):
         hidden = torch_npu.npu_grouped_matmul(
             x=[grouped], weight=[self.w1], group_list=ends, group_list_type=0, split_item=2, group_type=0
         )[0]
-        activated = clamped_relu2(hidden, self.limit)
+        activated = routed_clamped_relu2(hidden, self.limit)
         output = torch_npu.npu_grouped_matmul(
             x=[activated], weight=[self.w2], group_list=ends, group_list_type=0, split_item=2, group_type=0
         )[0]

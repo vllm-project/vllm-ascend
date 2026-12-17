@@ -5,17 +5,26 @@ import torch
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequantize_mxfp4_e8m0
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
-from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers, get_ml5_layer_specs
-from vllm.models.mistral.mistral_large5.nvidia.model import (
+
+# The registry only enables this module on vLLM builds with #75326.
+from vllm.models.mistral.common.layer_pattern import (  # type: ignore[import-not-found]
+    blocks_of_sublayers,
+    get_ml5_layer_specs,
+)
+from vllm.models.mistral.mistral_large5.nvidia.model import (  # type: ignore[import-not-found]
     MistralLarge5ForCausalLM,
     _make_empty_wide_residual_intermediate_tensors_factory,
     map_ml5_weight_name,
 )
-from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualConnection, WideResidualReadout
+from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (  # type: ignore[import-not-found]
+    WideResidualConnection,
+    WideResidualReadout,
+)
 
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoFFN, NanoMoE
@@ -120,7 +129,7 @@ class AscendNanoForCausalLM(MistralLarge5ForCausalLM):
         rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
         loaded_experts = set()
-        pending = {}
+        pending: dict[tuple[str, int], dict[str, torch.Tensor]] = {}
         params = dict(self.named_parameters())
 
         def text_weights():
@@ -129,6 +138,8 @@ class AscendNanoForCausalLM(MistralLarge5ForCausalLM):
                 if name is None or ".indexer." in name or name.endswith((".qscale_weight", ".qscale_act")):
                     continue
                 if ".experts." not in name:
+                    if tensor.dtype not in (torch.bfloat16, torch.float32):
+                        raise ValueError(f"Expected BF16 or FP32 text weight for {raw_name}, got {tensor.dtype}")
                     yield name, tensor
                     continue
 
@@ -160,4 +171,12 @@ class AscendNanoForCausalLM(MistralLarge5ForCausalLM):
                 f"Incomplete Nano expert checkpoint: loaded {len(loaded_experts)} of {expected} projections"
             )
         loaded.update(name for name, _ in loaded_experts)
+        # Pixtral consumes the inner loader's result, so the outer default loader
+        # cannot detect missing parameters or a partially filled QKV/conv stack.
+        missing = params.keys() - loaded
+        for name, module in self.named_modules():
+            if isinstance(module, StackedColumnParallelLinear):
+                missing.update(f"{name}.{shard}" for shard in module.pop_missing_shards())
+        if missing:
+            raise ValueError(f"Incomplete Nano text checkpoint, missing {sorted(missing)[:8]}")
         return loaded
