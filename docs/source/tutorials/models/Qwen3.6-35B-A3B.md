@@ -940,7 +940,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     ```
 
-    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. Both sides use non-layerwise MemCache operation. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
+    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
 
     **Prefill (`run_p.sh`)**
 
@@ -948,18 +948,15 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     {
       "kv_connector": "MultiConnector",
       "kv_role": "kv_producer",
-      "kv_load_failure_policy": "fail",
       "kv_port": "55440",
       "engine_id": "4",
       "kv_connector_extra_config": {
-        "ascend_local_comm_res_path": "/etc/hixlep",
         "connectors": [
           {
             "kv_connector": "MooncakeConnectorV2",
             "kv_buffer_device": "npu",
             "kv_role": "kv_producer",
             "kv_port": "55440",
-            "engine_id": "4",
             "kv_connector_extra_config": {
               "prefill": {
                 "dp_size": 1,
@@ -977,8 +974,8 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
             "kv_connector_extra_config": {
               "backend": "memcache",
               "lookup_rpc_port": "0",
-              "use_layerwise": false,
-              "enable_lookup": true
+              "use_layerwise": true,
+              "layerwise_prefetch_layers": 3
             }
           }
         ]
