@@ -119,4 +119,4 @@ class MooncakeMemFabricBackend(MooncakeBackend):
 
     def get(self, keys, addrs, sizes, *, memory_location: MemoryLocation | None = None) -> list[int]:
         values = self._transfer(keys, addrs, sizes, put=False)
-        return [0 if size == sum(parts) else -1 for size, parts in zip(values, sizes)]
+        return self._hisparse_get_statuses(zip(values, sizes))

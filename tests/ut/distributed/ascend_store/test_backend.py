@@ -1078,6 +1078,19 @@ class TestMooncakeBackendMethods(unittest.TestCase):
                 store.batch_get_into_multi_buffers.return_value = counts
                 self.assertEqual(backend.get(*args, memory_location=location), expected)
 
+    def test_mixed_get_checks_each_key_even_when_total_bytes_match(self):
+        backend, store = self._registered_mixed_backend()
+        store.batch_get_into_multi_buffers.return_value = [3, 5]
+        for location, addr in [(MemoryLocation.HOST, 100), (MemoryLocation.DEVICE, 200)]:
+            result = backend.get(["a", "b"], [[addr, addr + 2], [addr + 4]], [[2, 2], [4]], memory_location=location)
+            self.assertEqual(result, [-1, -1])
+
+    def test_device_only_get_keeps_original_status_conversion(self):
+        backend = self._make_backend()
+        backend.store.batch_get_into_multi_buffers.return_value = [3, 0, -5]
+        result = backend.get(["a", "b", "c"], [[100], [104], [108]], [[4], [4], [4]])
+        self.assertEqual(result, [0, 0, -5])
+
     def test_mixed_store_rolls_back_partial_registration(self):
         for failure in (-1, RuntimeError("register_buffer raised")):
             backend = self._make_backend()

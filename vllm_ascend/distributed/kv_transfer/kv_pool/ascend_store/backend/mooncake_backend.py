@@ -3,6 +3,7 @@ import functools
 import json
 import os
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -683,11 +684,10 @@ class MooncakeBackend(Backend):
                     else:
                         logger.error("Failed to register buffer via store: ptr=%s, length=%s, ret=%s", ptr, size, ret)
             except Exception:
-                if self._has_host_buffers:
-                    try:
-                        self.close()
-                    except Exception:
-                        logger.exception("Mooncake Store cleanup also failed after mixed buffer registration failure")
+                try:
+                    self.close()
+                except Exception:
+                    logger.exception("Mooncake Store cleanup also failed after mixed buffer registration failure")
                 raise
         elif not self._use_fabric_mem:
             local_hostname = get_ip()
@@ -878,6 +878,16 @@ class MooncakeBackend(Backend):
                 logger.warning("First DSV4(compress) request failure is expected. This is normal behavior.")
             return False
 
+    @staticmethod
+    def _hisparse_get_statuses(reads: Iterable[tuple[int, list[int]]]) -> list[int]:
+        """Require a complete key and preserve negative Store errors."""
+        statuses = []
+        for count, parts in reads:
+            if count >= 0:
+                count = 0 if count == sum(parts) else -1
+            statuses.append(count)
+        return statuses
+
     def get(
         self,
         keys: list[str],
@@ -919,11 +929,7 @@ class MooncakeBackend(Backend):
                 )
                 logger.debug("Failed to get key details. keys=%s, result=%s", keys, res_list)
             if self._has_host_buffers:
-                # Both main KV and Indexer K must be complete before reusing a prefix.
-                for i, (count, parts) in enumerate(zip(res_list, sizes, strict=True)):
-                    if count >= 0:
-                        res_list[i] = 0 if count == sum(parts) else -1
-                return res_list
+                return self._hisparse_get_statuses(zip(res_list, sizes, strict=True))
             for i, value in enumerate(res_list):
                 if value > 0:
                     res_list[i] = 0
