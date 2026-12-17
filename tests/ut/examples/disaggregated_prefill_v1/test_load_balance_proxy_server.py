@@ -40,6 +40,11 @@ def _worker_port(port: int) -> int:
             return port + int(worker[2:]) * 200
         except ValueError:
             pass
+    # The pre_ci batch runs the main and release lanes concurrently in
+    # separate processes; the release lane sets VLLM_VERSION. Separate the
+    # fixed ports so one lane's mock backends/proxy never race the other's.
+    if os.environ.get("VLLM_VERSION"):
+        return port + 400
     return port
 
 
@@ -1126,7 +1131,8 @@ def test_usage_rewrite_does_not_duplicate_coalesced_content(proxy_server):
 
 @pytest.mark.parametrize("shared_listener", [False, True], ids=["auto", "shared-fallback"])
 def test_worker_connections_restart_and_shutdown(tmp_path, shared_listener):
-    from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
+    sys.path.insert(0, str(PROXY_SCRIPT.parent))
+    import load_balance_proxy_server_example as proxy  # type: ignore[import-not-found]
 
     script = tmp_path / "probe.py"
     script.write_text(

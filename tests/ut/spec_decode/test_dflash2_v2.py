@@ -407,7 +407,7 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         architectures=["DFlash2DraftModel"],
     )
     assert type(speculative.speculator_config) is DFlash2SpeculatorConfig
-    assert speculative.speculator_config.supports_watermarking is False
+    assert speculative.speculator_config.supports_watermarking is not vllm_version_is("0.35.0")
     assert speculative.speculator_config.speculator_class == (
         "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator"
     )

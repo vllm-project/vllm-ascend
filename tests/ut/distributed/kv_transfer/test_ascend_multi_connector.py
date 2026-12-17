@@ -84,7 +84,7 @@ def test_memfabric_hisparse_pd_async_restore(layerwise, role):
     config.kv_transfer_config.kv_connector_extra_config["connectors"][1] = child
     cls = MooncakeConnectorV2._get_connector_cls(KVTransferConfig(**child), use_hisparse=True)
     source = HiSparseConnector.__new__(HiSparseConnector)
-    source.connector_worker = SimpleNamespace(async_restore=False) if role == KVConnectorRole.WORKER else None
+    source.connector_worker = SimpleNamespace(async_restore=False) if role == KVConnectorRole.WORKER else None  # type: ignore[assignment]
     children = [source, cls.__new__(cls)]
     with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
         AscendMultiConnector(config, role, None)
@@ -155,7 +155,7 @@ def test_hisparse_source_outlives_store_receive(source_first):
 
     receiver = Receiver()
     store = KVPoolWorker.__new__(KVPoolWorker)
-    store.kv_recv_thread = receiver
+    store.kv_recv_thread = receiver  # type: ignore[assignment]
     store.kv_send_thread = None
     store.m_store = SimpleNamespace(close=MagicMock())
     store._closed = False
@@ -624,10 +624,12 @@ def test_layerwise_store_does_not_receive_sibling_hit_length():
         load_specs={request.request_id: load_spec},
     )
     update = BaseKVPoolScheduler.update_state_after_alloc
-    scheduler.update_state_after_alloc = MagicMock(wraps=lambda *args: update(scheduler, *args))
+    scheduler.update_state_after_alloc = MagicMock(
+        wraps=lambda *args: update(scheduler, *args)  # type: ignore[arg-type]
+    )
     store = AscendStoreConnector.__new__(AscendStoreConnector)
     store.use_layerwise = True
-    store.connector_scheduler = scheduler
+    store.connector_scheduler = scheduler  # type: ignore[assignment]
     chosen = _make_connector()
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [chosen, store]
@@ -670,6 +672,9 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
         offloading_scheduler._current_batch_allocated_block_ids = recorded_block_ids
     else:
         offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
+    # The upstream wrapper reads _step_region to decide whether to hold the
+    # manager lock for this call; a __new__-built scheduler has none.
+    offloading_scheduler._step_region = None
     sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
 
     chosen = _make_connector()
@@ -722,7 +727,7 @@ def test_multi_connector_disables_push_delay_free(role):
     assert scheduler.delay_free and worker.delay_free
     with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
         AscendMultiConnector(config, role, None)
-    assert not (scheduler if role == KVConnectorRole.SCHEDULER else worker).delay_free
+    assert not (scheduler if role == KVConnectorRole.SCHEDULER else worker).delay_free  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])
@@ -755,9 +760,9 @@ def test_mooncake_shared_buffers_require_a_push_fence(has_layout, has_fence):
     with patch.object(MultiConnector, "__init__", return_value=None):
         if has_layout and not has_fence:
             with pytest.raises(ValueError, match="slot-release fence for every PD connector"):
-                connector.__init__(config, KVConnectorRole.WORKER, layout)
+                connector.__init__(config, KVConnectorRole.WORKER, layout)  # type: ignore[misc]
         else:
-            connector.__init__(config, KVConnectorRole.WORKER, layout if has_layout else None)
+            connector.__init__(config, KVConnectorRole.WORKER, layout if has_layout else None)  # type: ignore[misc]
     assert store.set_external_slot_release_waiter.called is has_fence
 
 

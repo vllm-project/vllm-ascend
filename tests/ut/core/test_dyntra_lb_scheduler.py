@@ -35,6 +35,7 @@ from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     DyntraLBRecomputeScheduler,
 )
+from vllm_ascend.utils import vllm_version_is
 
 SchedulerT = TypeVar("SchedulerT", bound=Scheduler)
 
@@ -231,7 +232,12 @@ def test_dyntra_lb_invalid_async_load_scans_kv_holding_waiting(monkeypatch):
         _capture_requests,
     )
 
-    assert scheduler._handle_invalid_blocks({1}, {}) == set()
+    if vllm_version_is("0.35.0"):
+        assert scheduler._handle_invalid_blocks({1}, {}) == set()
+    else:
+        # vLLM main derives the scheduled tokens itself; the signature lost the
+        # second argument.
+        assert scheduler._handle_invalid_blocks({1}) == set()
     assert scanned_requests[0] == [request]
 
 
@@ -415,11 +421,11 @@ def test_dyntra_lb_v026_waits_for_paused_in_flight_output():
     )
 
     assert DyntraLBPolicyMixin._has_pending_deliverable_output(
-        scheduler,
+        scheduler,  # type: ignore[arg-type]
         paused_request,
     )
     assert not DyntraLBPolicyMixin._has_pending_deliverable_output(
-        scheduler,
+        scheduler,  # type: ignore[arg-type]
         normally_preempted_request,
     )
 

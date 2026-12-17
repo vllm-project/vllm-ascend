@@ -115,7 +115,7 @@ def test_drain_async_accepts_last_changed_layer_before_model_end():
         model_states={"model": model_state},
     )
 
-    AscendEplbState.drain_async(state)
+    AscendEplbState.drain_async(state)  # type: ignore[arg-type]
 
     assert not model_state.rebalanced
     assert model_state.pending_result is None
@@ -130,7 +130,7 @@ def test_drain_async_fails_when_worker_stops():
     )
 
     with pytest.raises(RuntimeError, match="background worker terminated"):
-        AscendEplbState.drain_async(state)
+        AscendEplbState.drain_async(state)  # type: ignore[arg-type]
 
 
 def test_layer_state_builds_routing_table_and_preserves_captured_tensor(
@@ -454,6 +454,8 @@ def test_from_mapping_requires_release_valid_expert_count(monkeypatch):
 def test_init_sets_cuda_device_index_for_npu(monkeypatch):
     parallel_config = MagicMock()
     parallel_config.eplb_config.policy = None
+    parallel_config.eplb_config.window_size = 2
+    parallel_config.eplb_config.rebalance = True
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
     monkeypatch.setattr(upstream_eplb_state, "CpuGpuEvent", MagicMock)
 

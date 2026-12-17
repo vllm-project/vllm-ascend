@@ -332,6 +332,7 @@ class RecomputeScheduler(Scheduler):
             duplicate_encoder_inputs: list[int] = []
             encoder_evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
+            encoder_compute_cost = 0
             if request.has_encoder_inputs:
                 if vllm_version_is("0.35.0"):
                     (
@@ -363,6 +364,7 @@ class RecomputeScheduler(Scheduler):
                         shift_computed_tokens=self.num_prefill_lookahead,
                         publication_inputs=publication_inputs,
                     )
+                    encoder_compute_cost = encoder_compute_budget - new_encoder_compute_budget
 
             if vllm_version_is("0.35.0"):
                 num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
@@ -522,7 +524,10 @@ class RecomputeScheduler(Scheduler):
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                encoder_compute_budget = new_encoder_compute_budget
+                if vllm_version_is("0.35.0"):
+                    encoder_compute_budget = new_encoder_compute_budget
+                else:
+                    encoder_compute_budget -= encoder_compute_cost
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 if vllm_version_is("0.35.0"):
                     self._allocate_encoder_inputs(
@@ -724,6 +729,7 @@ class RecomputeScheduler(Scheduler):
                 duplicate_encoder_inputs = []
                 encoder_evictions = []
                 new_encoder_compute_budget = encoder_compute_budget
+                encoder_compute_cost = 0
                 pad_spec_decode = False
 
                 if load_kv_async:
@@ -835,6 +841,7 @@ class RecomputeScheduler(Scheduler):
                                 shift_computed_tokens=self.num_prefill_lookahead,
                                 publication_inputs=publication_inputs,
                             )
+                            encoder_compute_cost = encoder_compute_budget - new_encoder_compute_budget
 
                     if vllm_version_is("0.35.0"):
                         num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
@@ -1010,7 +1017,10 @@ class RecomputeScheduler(Scheduler):
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                     if iteration_details is not None:
                         num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                    encoder_compute_budget = new_encoder_compute_budget
+                    if vllm_version_is("0.35.0"):
+                        encoder_compute_budget = new_encoder_compute_budget
+                    else:
+                        encoder_compute_budget -= encoder_compute_cost
                 if encoder_inputs_to_schedule or external_load_encoder_input:
                     if vllm_version_is("0.35.0"):
                         self._allocate_encoder_inputs(

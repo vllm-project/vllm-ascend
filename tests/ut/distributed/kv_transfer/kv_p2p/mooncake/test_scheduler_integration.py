@@ -77,12 +77,15 @@ def _preserve_global_kv_state():
 @pytest.mark.parametrize("speculative_method", [None, "mtp", "dspark"])
 def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_connector, block_size, monkeypatch):
     monkeypatch.setattr(KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy())
-    if kv_connector not in KVConnectorFactory._registry:
-        KVConnectorFactory.register_connector(
-            kv_connector,
-            "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
-            CONNECTOR_CLASSES[kv_connector],
-        )
+    # vLLM main pre-registers its own MooncakePullConnector; Ascend takes the
+    # name over (see vllm_ascend/distributed/kv_transfer/__init__.py), so force
+    # the Ascend implementation the regression targets on both trees.
+    KVConnectorFactory._registry.pop(kv_connector, None)
+    KVConnectorFactory.register_connector(
+        kv_connector,
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
+        CONNECTOR_CLASSES[kv_connector],
+    )
     config = create_vllm_config(
         max_num_batched_tokens=2 * block_size,
         block_size=block_size,
@@ -143,11 +146,15 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
             scheduler.update_from_output(output, result)
             if request.is_finished():
                 # Remote transport completion is downstream of the failing lookup.
-                output = scheduler.schedule()
-                result = create_model_runner_output([])
-                result.kv_connector_output = KVConnectorOutput(finished_sending={req_id})
-                scheduler.update_from_output(output, result)
-                scheduler.schedule()
+                # Main frees the request as soon as it finishes, so a later
+                # finished_sending report would target a request upstream no
+                # longer tracks; only report it while the scheduler still owns it.
+                if req_id in scheduler.requests:
+                    output = scheduler.schedule()
+                    result = create_model_runner_output([])
+                    result.kv_connector_output = KVConnectorOutput(finished_sending={req_id})
+                    scheduler.update_from_output(output, result)
+                    scheduler.schedule()
                 break
         assert request.is_finished()
         assert request.num_prompt_tokens == length - 1

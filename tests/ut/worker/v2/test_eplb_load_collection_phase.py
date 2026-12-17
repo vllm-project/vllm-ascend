@@ -50,6 +50,8 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
                 log_balancedness=log_balancedness,
                 policy=policy,
                 communicator="torch_gloo",
+                window_size=2,
+                rebalance=True,
             ),
         )
         controller = AscendEPLBController(
@@ -134,6 +136,8 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state.expert_rearrangement_step_interval = 2
         state.expert_load_window_step = 0
         state.expert_load_window_size = 2
+        state.step_has_prefill = False
+        state.expert_load_window_has_prefill = torch.zeros(2, dtype=torch.bool)
         state.should_record_tensor = None
         state._should_record_value = None
         state._has_fresh_recorded_load = False

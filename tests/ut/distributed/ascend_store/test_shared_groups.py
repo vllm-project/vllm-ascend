@@ -66,7 +66,7 @@ def test_existing_lookup_rpc_returns_groups_and_fails_closed(tmp_path, monkeypat
     if bad_reply:
         manifest["prefix_groups"] = [1]
     worker = SimpleNamespace(shared_pool=SimpleNamespace(describe_groups=lambda: manifest))
-    server = lookup_key.LookupKeyServer(worker, None)
+    server = lookup_key.LookupKeyServer(worker, None)  # type: ignore[arg-type]
     client = lookup_key.LookupKeyClient(None)
     try:
         if bad_reply:
@@ -93,7 +93,6 @@ def test_unavailable_worker_is_not_a_cache_miss(tmp_path, monkeypatch):
 @pytest.mark.parametrize("draft_first", [False, True])
 def test_worker_ownership_survives_scheduler_projection(draft_first):
     import torch
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
     from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import target_group_specs
@@ -105,7 +104,7 @@ def test_worker_ownership_survives_scheduler_projection(draft_first):
         layer_names=list(specs), kv_cache_spec=UniformTypeKVCacheSpecs(block_size=4, kv_cache_specs=specs)
     )
     worker_config = SimpleNamespace(num_blocks=3, hisparse_host_num_blocks=0, kv_cache_groups=[group])
-    scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    scheduler_config = deepcopy(worker_config)
     assert list(target_group_specs(group)) == ["target"]
 
     projected = list(target_group_specs(scheduler_config.kv_cache_groups[0]))

@@ -95,7 +95,7 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
     impl.enable_sparse_sfa_c8 = True
     impl.pcp_enabled = True
     impl.c8_cache_dtype = cache_dtype
-    impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=method.__new__(method)))
+    impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=method.__new__(method)))  # type: ignore[type-abstract]
     impl.is_kv_consumer, impl.has_indexer = False, False
     impl.dcp_group = None
     impl.qk_rope_head_dim = 64
@@ -819,7 +819,9 @@ def registered_kv_cache_specs():
 
 def _plan_hisparse_c8_allocation(monkeypatch, *, block_size: int, num_layers: int, use_c8_indexer: bool):
     vllm_config = NS(
-        attention_config=NS(hisparse_config=NS(device_buffer_size=None, eager_host_mirror=True)),
+        attention_config=NS(
+            hisparse_config=NS(device_buffer_size=None, eager_host_mirror=True, auto_total_host_mem_gib=None)
+        ),
         cache_config=NS(
             kv_cache_layout=KVCacheLayout.BLHNC,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
@@ -1066,8 +1068,8 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
         observed.append(logical.clone())
         return query
 
-    impl._try_c8_resident_prefill = resident_prefill
-    impl._attention_physical = lambda query, *args, **kwargs: query
+    impl._try_c8_resident_prefill = resident_prefill  # type: ignore[method-assign]
+    impl._attention_physical = lambda query, *args, **kwargs: query  # type: ignore[method-assign]
     query = torch.zeros((rows, 1, 4))
     logical = torch.arange(rows * 4, dtype=torch.int32).reshape(rows, 4)
     logical[0, 0] = -1
