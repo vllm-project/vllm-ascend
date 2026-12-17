@@ -993,8 +993,6 @@ def _attend_eager(
                 query_fp32=cast(torch.Tensor, prefill_query)[lo - start : hi - start] if reuse_window else None,
                 fuse_prefill_logits=early_fusion and reuse_window,
             )
-            # Drop this chunk's reference before the next gather allocates its KV.
-            del kv_selected
             write_output(lo, hi, value)
         if loop_stop < stop:
             value = _attend_prefill_window_tail(
