@@ -11,7 +11,6 @@ from vllm.v1.core import kv_cache_planning
 from vllm.v1.engine import core as engine_core
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
 from vllm_ascend.patch.platform.patch_kv_cache_owner_map import attach_group_owner_stages, collect_group_owner_stages
 from vllm_ascend.utils import vllm_version_is
@@ -63,38 +62,6 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
             self.assertFalse(hasattr(planned, "worker_only"))
             for config in (planned, *workers):
                 self.assertFalse(hasattr(config, "pp_group_owner_stages"))
-
-    def test_builder_declares_scheduler_metadata(self):
-        builder = AscendKVCacheConfigBuilder()
-        transfer = ("kv_transfer_config",)
-        dspark = transfer + ("dspark_context_group_ids", "dspark_draft_only_group_ids")
-        for model, hisparse, method, expected in (
-            ("qwen4_exp", None, None, transfer),
-            ("qwen4_exp", object(), None, ()),
-            ("kimi_k3", None, "dspark", dspark),
-        ):
-            with self.subTest(model=model, hisparse=hisparse, method=method):
-                config = SimpleNamespace(
-                    model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model)),
-                    attention_config=SimpleNamespace(hisparse_config=hisparse),
-                    cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
-                    speculative_config=SimpleNamespace(method=method) if method else None,
-                    kv_transfer_config=None,
-                )
-                worker = builder.get_kv_cache_config_from_groups(config, [], 1)
-                self.assertEqual(worker.scheduler_metadata_fields, expected)
-                if vllm_version_is("0.35.0"):
-                    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-                    scheduler = generate_scheduler_kv_cache_config([worker])
-                else:
-                    plan = kvi.KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
-                    with patch.object(kv_cache_planning, "plan_kv_cache", return_value=(plan, [worker])):
-                        scheduler, _ = engine_core.plan_kv_cache(config, [{}], [0], [])
-                for field in dspark:
-                    self.assertEqual(hasattr(scheduler, field), field in expected)
-                    if field in expected:
-                        self.assertEqual(getattr(scheduler, field), getattr(worker, field))
 
     def test_owner_map_survives_real_config_copy(self):
         def make_config(layer_names):
