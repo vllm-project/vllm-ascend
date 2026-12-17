@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Sequence
+import zlib
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -69,7 +71,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    AscendStoreKVConnectorWorkerMetadata,
     ReqMeta,
+    SchedulerGvaReadLease,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
@@ -82,6 +86,8 @@ if TYPE_CHECKING:
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
+    pcp_size: int = 1
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -122,6 +128,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             and vllm_config.model_config.enforce_eager
         )
         self._step_load_keys: set[str] = set()
+        self._scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
+        self._uses_scheduler_lease = False
+        # Pending scheduler read lease completions: event_id -> 1 for this worker.
+        # build_connector_worker_meta() drains these so each completion is reported once.
+        self._completed_scheduler_read_leases: dict[int, int] = {}
         # Request ID -> cache group ID -> request block index -> private pool key.
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
         self._snapshot_batch_id: str | None = None
@@ -362,6 +373,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     raise ValueError("layerwise_prefetch_layers must be a positive integer") from exc
                 if self.num_prefetch_layers <= 0:
                     raise ValueError("layerwise_prefetch_layers must be a positive integer")
+        self._stagger_gva_reads = (
+            self.pcp_size > 1
+            and self.pcp_rank > 0
+            and self.backend_name == "memcache"
+            and self.num_kv_cache_groups == 1
+            and not self.layerwise_offload
+        )
         self.sync_save_events: list[torch.npu.Event] | None = None
 
         logger.info(
@@ -618,16 +636,27 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
+        if (self._step_load_keys or self._uses_scheduler_lease) and self.kv_recv_thread is not None:
+            self._drain_attention_transfers(full=True)
         if self._step_load_keys:
-            if self.kv_recv_thread is not None:
-                self._drain_attention_transfers(full=True)
             keys, self._step_load_keys = list(self._step_load_keys), set()
             result = self.m_store.batch_remove_lease(keys)
             if result != 0:
                 logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
         if self.use_block_key_layerwise:
             self._release_layerwise_requests_terminal(finished_req_ids | meta.preempted_req_ids)
+        scheduler_lease = meta.scheduler_gva_read_lease
+        if scheduler_lease is not None:
+            self._completed_scheduler_read_leases[scheduler_lease.event_id] = 1
+            meta.scheduler_gva_read_lease = None
         return super().get_finished(finished_req_ids, meta)
+
+    def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        if self._completed_scheduler_read_leases:
+            completed_events = self._completed_scheduler_read_leases
+            self._completed_scheduler_read_leases = {}
+            return AscendStoreKVConnectorWorkerMetadata(completed_events)
+        return super().build_connector_worker_meta()
 
     def _build_lookup_keys(
         self,
@@ -679,20 +708,24 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.kv_recv_thread is not None:
             self.kv_recv_thread.load_disabled.clear()
         self._snapshot_batch_id = metadata.snapshot_batch_id
+        self._scheduler_gva_read_lease = metadata.scheduler_gva_read_lease
+        # This step may use none of the addresses in the scheduler lease.
+        # _lease_step_load_gvas sets the flag when a request is ready to load and uses one of them.
+        self._uses_scheduler_lease = False
         self.process_layer_data(metadata.requests, store_masks=store_masks)
 
     def _is_layerwise_save_leader(self) -> bool:
-        """Exactly one rank per (pcp, dcp, head_or_tp) group saves/allocates.
+        """Elect the writer for the backend's KV layout."""
+        if self.use_block_key_layerwise:
+            if self.dcp_size > 1 and self.pcp_size > 1:
+                if self.dcp_size == self.pcp_size:
+                    return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
+                return True
+            return self.tp_rank % self.put_step < self.dcp_size
 
-        Without DCP the plain ``tp_rank % put_step == 0`` dedup is correct
-        because all TP ranks hold identical KV. With DCP the context is
-        sharded: ranks sharing (dcp_rank, head_or_tp_rank) hold the same
-        shard, while the put_step groups span DIFFERENT shards -- the plain
-        dedup would drop every non-zero DCP shard from the pool. The leader
-        is the smallest tp_rank inside the rank's own (dcp, head) group.
-        """
         if self.dcp_size <= 1:
             return self.tp_rank % self.put_step == 0
+        # GVA writers share a region per head and keep the existing TP peer election.
         head = self.tp_rank // self.put_step
         peers = [
             t for t in range(head * self.put_step, (head + 1) * self.put_step) if t % self.dcp_size == self.dcp_rank
@@ -705,6 +738,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
             return False
 
+        # With PCP, the block mask selects a writer among the KV replicas.
+        if self.pcp_size > 1 and self.dcp_size == 1:
+            return True
+
         # KVPP owners persist disjoint layer shards; every owner saves.
         if getattr(self, "use_kvpp", False):
             return True
@@ -713,11 +750,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if group_id in self.sharded_mamba_group_ids:
             return True
 
-        # Deduplicate PCP replicas only when DCP does not shard their KV.
-        if self.dcp_size == 1 and self.pcp_rank != 0:
-            return False
-
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
+
+    def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
+        if self.pcp_size == 1 or self.dcp_size > 1 or self.use_kvpp or group_id in self.sharded_mamba_group_ids:
+            return None
+        tp_replicas = 1 if self.group_uses_align_state[group_id] else self.put_step
+        writer_count = self.pcp_size * tp_replicas
+        writer_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
+        # A shared key must stay on the same writer while other ranks advance to the next step.
+        return [zlib.crc32(key.encode("utf-8")) % writer_count == writer_rank for key in keys]
 
     def _groups_for_layerwise_transfer(self, local_layer: int) -> list[tuple[int, int]]:
         if self.use_block_key_layerwise:
@@ -972,7 +1014,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         group_id: int = 0,
         layer_idx_in_group: int = 0,
     ) -> None:
-        # MLA replicas share a writer; recurrent state is saved by every TP rank.
         if not self._is_layerwise_save_owner(group_id):
             return
         block_size = get_group_block_size(self.grouped_block_size, group_id)
@@ -1170,7 +1211,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         for group, block_size, ids, window in windows:
             self._validate_window_endpoint(request, group, ids, window, private_tail=private_tail)
-            mask = np.zeros(len(ids), dtype=np.bool_)
+            mask: npt.NDArray[np.bool_] = np.zeros(len(ids), dtype=np.bool_)
 
             if include_checkpoint:
                 checkpoint = masks[group]
@@ -1431,6 +1472,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self._layer_load_aborted.set()
                 raise RuntimeError("Layerwise transfer failed; refusing incomplete KV/state")
 
+    def _stagger_shared_read(self, shared: SharedBlockData) -> None:
+        """Rotate paired GVA sources and block destinations once per shared load batch."""
+        ids, gvas = shared.block_ids_arr, shared.block_gvas_arr
+        if ids is None or gvas is None or ids.ndim != 1 or ids.shape != gvas.shape:
+            return
+        # With repeated destinations the copy order can affect the result.
+        if ids.size < self.pcp_size or np.unique(ids).size != ids.size:
+            return
+        shift = -(ids.size * self.pcp_rank // self.pcp_size)
+        shared.block_ids_arr = np.roll(ids, shift)
+        shared.block_gvas_arr = np.roll(gvas, shift)
+
     def _build_shared_load_data(self) -> None:
         """Share load metadata, preserving layer-specific selections for reuse."""
         if not isinstance(self.kv_recv_thread, KVCacheStoreLayerRecvingThread):
@@ -1451,6 +1504,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     continue
                 shared = self.kv_recv_thread.build_shared_data(first_task)
                 if shared is not None:
+                    if self._stagger_gva_reads:
+                        self._stagger_shared_read(shared)
                     for layer_id in range(self.num_layers):
                         for task in self.layer_load_tasks[layer_id]:
                             if task.group_id == group_id:
@@ -1681,6 +1736,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     layer_id=layer_id,
                     load_gate=load_gate,
                     compute_boundary=boundary,
+                    uses_scheduler_lease=self._uses_scheduler_lease,
                 )
             )
             return True

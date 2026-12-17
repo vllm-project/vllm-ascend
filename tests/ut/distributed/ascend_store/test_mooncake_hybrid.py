@@ -41,7 +41,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import _LayerRevokeTask
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata, LoadSpec, ReqMeta
-from vllm_ascend.utils import vllm_version_is
 
 
 class MemoryRangeStore:
@@ -166,14 +165,11 @@ class TestMooncakeHybrid(unittest.TestCase):
 
             name = "model.layers.2.indexer.tail_cache"
             tail = PrivateTailSpec(block_size=7, num_kv_heads=1, head_size=1, dtype="uint8")
-            if vllm_version_is("0.34.0"):
-                groups.append(KVCacheGroupSpec([name], UniformTypeKVCacheSpecs.from_specs({name: tail})))
-            else:
-                from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-                from vllm.v1.kv_cache_interface import KVCacheGroup
+            from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+            from vllm.v1.kv_cache_interface import KVCacheGroup
 
-                layer = SlidingWindowManager.layer_config(tail, sliding_window=7, bounded_replay=True)
-                groups.append(KVCacheGroup.from_layers({name: layer}, enable_kv_transfer=False))
+            layer = SlidingWindowManager.layer_config(tail, sliding_window=7, bounded_replay=True)
+            groups.append(KVCacheGroup.from_layers({name: layer}, enable_kv_transfer=False))
         config = KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups)
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.BaseKVPoolWorker._build_cache_coordinator",
@@ -302,9 +298,8 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [False])
 
         scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [True] * len(keys)
-        for eagle in (False, True):
-            scheduler.use_eagle = vllm_version_is("0.34.0") and eagle
-            lookahead_tokens = 2 if eagle and not vllm_version_is("0.34.0") else 0
+        scheduler.use_eagle = False
+        for lookahead_tokens in (0, 2):
             scheduler.vllm_config.num_hash_lookahead_tokens = lookahead_tokens
             scheduler.num_hash_lookahead_tokens = lookahead_tokens
             request = SimpleNamespace(
@@ -313,21 +308,38 @@ class TestMooncakeHybrid(unittest.TestCase):
             self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (32, False))
             load = scheduler.load_specs[request.request_id]
             self.assertEqual(load.kvpool_cached_tokens, 32)
-            self.assertEqual(load.kvpool_store_skip_tokens, 64 if vllm_version_is("0.34.0") and eagle else 32)
-        # The full hit is a write-skip extent, not the recurrent resume point.
+            self.assertEqual(load.kvpool_store_skip_tokens, 0)
+        # Restore just the verified recurrent checkpoint.
         worker.use_eagle = False
         request = ReqMeta(
             "load",
             token_len_chunk=64,
             block_ids_by_group=[[1, 2, 3, 4], [1, 2], [1, 2, 3, 4], [7]],
             block_hashes=[b"h0", b"h1", b"h2", b"h3"],
-            load_spec=LoadSpec(0, 32, True, 64),
+            load_spec=load,
         )
         with patch.object(worker, "_open_layerwise_get_sessions") as open_get:
             views = worker._data_plane.prepare_sessions([request])
         worker.token_database.load_mask.assert_called_with(request.block_hashes, 32)
         self.assertFalse(views[3])
         self.assertTrue(all(slot < 2 for _, _, _, slot in open_get.call_args.args[0]))
+
+    def test_ordinary_hybrid_get_uses_the_resolved_checkpoint(self):
+        worker, _, _, _, _ = self.make_hybrid()
+        worker.use_eagle = False
+        request = ReqMeta(
+            "resume",
+            token_len_chunk=64,
+            block_ids_by_group=[[1, 2, 3, 4], [1, 2], [1, 2, 3, 4]],
+            block_hashes=[b"h0", b"h1", b"h2", b"h3"],
+            load_spec=LoadSpec(0, 32, True, kvpool_store_skip_tokens=0),
+        )
+        with patch.object(worker, "_open_layerwise_get_sessions") as open_get:
+            worker._data_plane.prepare_sessions([request])
+        worker.token_database.load_mask.assert_called_with(request.block_hashes, 32)
+        slots = open_get.call_args.args[0]
+        self.assertTrue(slots)
+        self.assertTrue(all(slot < 2 for _, _, _, slot in slots))
 
     def _roundtrip(self, private_tail=False):
         worker, store, arrays, jobs, errors = self.make_hybrid(private_tail=private_tail)

@@ -53,7 +53,7 @@ constexpr ExpSpecificMode kAccurateExp = {MaskMergeMode::ZEROING, ExpAlgo::PRECI
 constexpr uint32_t kVlFp32 = AscendC::VECTOR_REG_WIDTH / static_cast<uint32_t>(sizeof(float));
 
 // Add in FP32 and round to BF16 before residual score and value computation.
-template <typename T>
+template <bool SWAP_INPUTS = false, typename T>
 __aicore__ inline void AddB16(const LocalTensor<T> &dst, const LocalTensor<T> &rhs, uint32_t count)
 {
     __local_mem__ T *dstAddr = (__local_mem__ T *)dst.GetPhyAddr();
@@ -70,7 +70,11 @@ __aicore__ inline void AddB16(const LocalTensor<T> &dst, const LocalTensor<T> &r
             DataCopy<T, LoadDist::DIST_UNPACK_B16>(rhs16, rhsAddr + i * kVlFp32);
             Cast<float, T, kCastB16ToB32>(lhs32, lhs16, mask);
             Cast<float, T, kCastB16ToB32>(rhs32, rhs16, mask);
-            AscendC::MicroAPI::Add(out32, lhs32, rhs32, mask);
+            if constexpr (SWAP_INPUTS) {
+                AscendC::MicroAPI::Add(out32, rhs32, lhs32, mask);
+            } else {
+                AscendC::MicroAPI::Add(out32, lhs32, rhs32, mask);
+            }
             Cast<T, float, kCastB32ToB16Rint>(out16, out32, mask);
             DataCopy<T, StoreDist::DIST_PACK_B32>(dstAddr + i * kVlFp32, out16, mask);
         }
