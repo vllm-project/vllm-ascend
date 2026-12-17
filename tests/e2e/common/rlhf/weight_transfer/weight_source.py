@@ -51,6 +51,7 @@ from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 CHECKPOINT_ASSET_PATTERNS: tuple[str, ...] = (
     "config.json",
     "*token*.json",
+    "tiktoken.model",
     "*preprocessor*.json",
     "vocab.json",
     "merges.txt",
