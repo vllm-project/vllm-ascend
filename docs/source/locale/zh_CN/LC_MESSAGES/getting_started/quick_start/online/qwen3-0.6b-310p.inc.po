@@ -33,9 +33,6 @@ msgstr ""
 msgid "If you see the following logs:"
 msgstr "如果您看到以下日志："
 
-msgid "Congratulations! You have successfully started the vLLM server."
-msgstr "恭喜！您已成功启动 vLLM 服务器。"
-
 msgid "You can query the model list:"
 msgstr "您可以查询模型列表："
 
@@ -79,3 +76,6 @@ msgid ""
 "The following Qwen3-0.6B example has been validated on Atlas 300I Duo and "
 "Atlas 200I Pro."
 msgstr "以下 Qwen3-0.6B 示例已在 Atlas 300I Duo 和 Atlas 200I Pro 上通过验证。"
+
+msgid "Congratulations. You have successfully started the vLLM server."
+msgstr "恭喜，您已成功启动 vLLM 服务。"

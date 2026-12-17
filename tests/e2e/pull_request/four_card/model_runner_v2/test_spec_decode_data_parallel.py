@@ -71,6 +71,7 @@ POOL_KV_TRANSFER_CONFIG = {
 
 def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
     return MemcacheKVPoolConfig(
+        standalone_dram_size="40GB",  # DP2 x TP2 x 10GB
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config={

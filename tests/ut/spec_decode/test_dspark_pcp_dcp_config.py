@@ -9,6 +9,7 @@ import pytest
 import torch
 from vllm.config import ParallelConfig, replace
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
@@ -28,16 +29,14 @@ def _config(*, pp=1, pcp=8, dcp=8, use_mla=True, model_type="k3_dspark"):
         cp_kv_cache_interleave_size=128,
     )
     draft = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type), use_mla=use_mla)
-    return SimpleNamespace(
-        parallel_config=parallel,
-        engram_config=None,
-        speculative_config=SimpleNamespace(
-            method="dspark",
-            draft_model_config=draft,
-            target_parallel_config=parallel,
-            draft_decode_context_parallel_size=dcp if use_mla else 1,
-        ),
+    speculative = SimpleNamespace(
+        method="dspark",
+        draft_model_config=draft,
+        target_parallel_config=parallel,
+        draft_decode_context_parallel_size=dcp if use_mla else 1,
     )
+    speculative.speculator_config = DSparkSpeculatorConfig(speculative)
+    return SimpleNamespace(parallel_config=parallel, engram_config=None, speculative_config=speculative)
 
 
 @pytest.mark.parametrize("pcp,dcp", [(2, 2), (8, 8)])
@@ -84,7 +83,6 @@ def test_runner_parent_can_construct_upstream_dspark_with_physical_dcp(monkeypat
         raise DraftBaseReached
 
     monkeypatch.setattr(model_runner, "get_ascend_config", lambda: SimpleNamespace())
-    monkeypatch.setattr(model_runner, "set_potential_max_tokens", lambda config: None)
     monkeypatch.setattr(model_runner, "resolve_spec_pp_support", lambda config: None)
     monkeypatch.setattr(model_runner, "torch_cuda_wrapper", nullcontext)
     monkeypatch.setattr(model_runner.GPUModelRunner, "__init__", construct_upstream_draft)

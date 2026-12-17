@@ -81,7 +81,7 @@ MLAPO_MAX_SUPPORTED_TOKENS = 1024
 MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
 
 
-# Block, head, token and page-internal content dimensions, with the last in bytes.
+# Physical per-component shape in storage dtype elements (e.g. [B, N, H, D] or [B, H, N, D]).
 RuntimeComponentShape = tuple[int, ...]
 KVCacheRuntimeShapes = tuple[RuntimeComponentShape, ...]
 
@@ -218,7 +218,6 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
 class PreprocessType(enum.Enum):
     NATIVE = "native"
     PROLOG_V3 = "prolog_v3"
-    MLAPO = "mlapo"
 
 
 def mark_fused_preprocess_weights(impl: MLAAttentionImpl) -> None:
@@ -312,28 +311,6 @@ class PagedAttentionGraphParam:
 
     def __iter__(self):
         return iter(self.params)
-
-
-def cache_graph_workspace(
-    graph_params,
-    num_tokens: int,
-    candidate_workspace: torch.Tensor,
-    *,
-    use_max_workspace: bool,
-) -> torch.Tensor:
-    # Most models keep the original first-workspace cache behavior. Models with
-    # mixed attention layer shapes may need the largest workspace for a graph
-    # size because layers can require different FIA workspace sizes.
-    current_workspace = graph_params.workspaces.get(num_tokens)
-    if use_max_workspace:
-        if current_workspace is None or (
-            candidate_workspace.numel() * candidate_workspace.element_size()
-            > current_workspace.numel() * current_workspace.element_size()
-        ):
-            graph_params.workspaces[num_tokens] = candidate_workspace
-    elif current_workspace is None:
-        graph_params.workspaces[num_tokens] = candidate_workspace
-    return graph_params.workspaces[num_tokens]
 
 
 @lru_cache(maxsize=1)
@@ -493,6 +470,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
 
+    # Target verification and the initial draft pass both use index zero.
+    draft_index: int = 0
+
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
         # This only use to eagle now. It will be use to enforce_eager in future.
@@ -509,6 +489,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_reqs=num_actual_reqs,
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
+            draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
             # NOTE: keep all tokens for block_table_tensor and slot_mapping otherwise
             # there will be error about shape mismatch during reshape and cache.
@@ -769,32 +750,6 @@ def get_sparse_flash_mla_plan_buffer_size(device: torch.device) -> int:
         + SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIV * properties.vector_core_num
     )
     return round_up(entries, SPARSE_FLASH_MLA_PLAN_ALIGNMENT)
-
-
-def trans_rope_weight(weight, rope_dim):
-    if rope_dim == 0:
-        return weight.contiguous()
-    nope_part = weight[..., :-rope_dim, :]
-    rope_part = weight[..., -rope_dim:, :]
-    reordered_rope_part = torch.cat((rope_part[..., ::2, :], rope_part[..., 1::2, :]), dim=-2)
-    return torch.cat((nope_part, reordered_rope_part), dim=-2).contiguous()
-
-
-def transdata(nd_mat, block_size: tuple = (16, 16)):
-    r = round_up(nd_mat.shape[0], block_size[0])
-    c = round_up(nd_mat.shape[1], block_size[1])
-    r_pad = r - nd_mat.shape[0]
-    c_pad = c - nd_mat.shape[1]
-    nd_mat = F.pad(nd_mat, (0, r_pad, 0, c_pad))
-    nz_mat = torch.permute(
-        torch.reshape(
-            nd_mat,
-            (r // block_size[0], block_size[0], c // block_size[1], block_size[1]),
-        ),
-        [2, 0, 1, 3],
-    )
-    nz_mat = torch.reshape(nz_mat, (nz_mat.shape[0], nz_mat.shape[1] * nz_mat.shape[2], nz_mat.shape[3]))
-    return nz_mat
 
 
 def enabling_mlapo(vllm_config: VllmConfig) -> bool:

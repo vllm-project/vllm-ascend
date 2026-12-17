@@ -125,7 +125,7 @@ def test_float32_input_keeps_stock_pipeline():
     """Floating-point pixels must not be quantized by the raw device path
     (review example: a constant 128.4 image must survive, not round to 128)."""
     proc = _make_image_processor()
-    img = np.full((56, 56, 3), 128.4, dtype=np.float32)
+    img: np.ndarray = np.full((56, 56, 3), 128.4, dtype=np.float32)
     out = proc(images=[img], return_tensors="pt", **RAW_KWARGS)
     assert "image_hw" not in out
     assert out["pixel_values"].shape == (16, PATCH_DIM)

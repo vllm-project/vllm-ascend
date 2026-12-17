@@ -42,7 +42,6 @@ from vllm_ascend.distributed.eplb.eplb_state import (
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
-from vllm_ascend.utils import vllm_version_is
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -364,8 +363,8 @@ def _wrap_communicator_factory(original_factory):
                 cpu_group=bound.arguments["group_coordinator"].cpu_group,
                 # Host staging has to rebuild an NZ source for each receive
                 # destination, which needs the cast behind the buffer it
-                # receives into. The weights come along to validate that every
-                # layer agrees with those shared buffers.
+                # receives into. The weights come along so that layers of
+                # another expert layout get their own receive buffer.
                 expert_buffer=bound.arguments["expert_buffer"],
                 all_expert_weights=bound.arguments["expert_weights"],
             )
@@ -663,7 +662,7 @@ def _wrap_async_worker(original_worker):
                         "old_layer_indices": old_mapping[layer_idx],
                         "new_layer_indices": new_mapping[layer_idx],
                         "expert_weights": model_state.model.expert_weights[layer_idx],
-                        "expert_weights_buffer": model_state.expert_buffer,
+                        "expert_weights_buffer": _receive_buffer_for_layer(model_state, layer_idx),
                         "communicator": model_state.communicator,
                         "ep_group": eplb_group,
                         "is_profile": is_profile,
@@ -765,6 +764,28 @@ def _wrap_async_worker(original_worker):
     return _transfer_run_periodically
 
 
+def _receive_buffer_for_layer(model_state, layer_idx: int) -> Sequence[Any]:
+    """Return the receive buffer that ``layer_idx`` transfers its experts through.
+
+    Ascend communicators pick a buffer by the expert layout of the layer. The
+    communicators of other backends have no such method and keep the single
+    buffer that every layer shares.
+    """
+    communicator = model_state.communicator
+    expert_buffer_for_layer = getattr(communicator, "expert_buffer_for_layer", None)
+    if expert_buffer_for_layer is None:
+        if isinstance(communicator, (AscendGlooEplbCommunicator, AscendHixlEplbCommunicator)):
+            raise RuntimeError(
+                f"{type(communicator).__name__} must implement expert_buffer_for_layer(): "
+                "the layers of a mixed-quantization model cannot share one receive buffer"
+            )
+        # Upstream communicators only rearrange models whose layers share the
+        # layout of the first one, so the shared buffer is the right one there.
+        logger.debug("EPLB communicator %s shares one expert buffer across layers", type(communicator).__name__)
+        return model_state.expert_buffer
+    return expert_buffer_for_layer(layer_idx)
+
+
 def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
     result = model_state.pending_result
     assert result is not None
@@ -774,7 +795,7 @@ def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
         assert result.new_logical_replica_count is not None
         _eplb_state.move_from_buffer(
             expert_weights=model_state.model.expert_weights[result.layer_idx],
-            expert_weights_buffers=model_state.expert_buffer,
+            expert_weights_buffers=_receive_buffer_for_layer(model_state, result.layer_idx),
             transfer_metadata=result.transfer_metadata,
             new_indices=result.new_physical_to_logical_map.numpy(),
             ep_rank=ep_rank,
@@ -999,12 +1020,6 @@ def _patch_static_weight_loading() -> None:
 
 
 def _patch_async_move_to_workspace() -> None:
-    if vllm_version_is("0.34.0"):
-        original_move = _eplb_state._move_to_workspace
-        if not getattr(original_move, _PATCH_MARKER, False):
-            _eplb_state._move_to_workspace = _wrap_move_to_workspace(original_move)
-        return
-
     base_state = _eplb_state.EplbState.model_state_cls
     if getattr(base_state._move_to_workspace, _PATCH_MARKER, False):
         return
@@ -1016,10 +1031,6 @@ def _patch_async_move_to_workspace() -> None:
     _eplb_state.EplbState.model_state_cls = AscendEplbModelState
 
 
-if vllm_version_is("0.34.0"):
-    _patch_eplb_policy_config()
-    _patch_eplb_communicator_config()
-    _patch_parallel_config()
 _patch_initial_expert_layout()
 _patch_communicator_factory()
 _patch_explicit_transfer_execution()

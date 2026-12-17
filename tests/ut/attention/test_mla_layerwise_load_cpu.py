@@ -43,6 +43,9 @@ def make_pool(has_load):
     worker = SimpleNamespace(
         current_layer=3,
         num_layers=4,
+        pp_size=1,
+        use_block_key_layerwise=False,
+        _enable_early_tail_save=False,
         use_kvpp=False,
         layer_load_finished_events=[Event(), Event(), Event(), tracked_event],
         layer_load_tasks=[[], [], [], [object()] if has_load else []],
@@ -56,7 +59,8 @@ def make_pool(has_load):
         "is_kv_save_role": lambda *_: True,
         "logger": Mock(),
     }
-    worker.wait_for_layer_load = MethodType(load(POOL, "wait_for_layer_load", scope, "LayerwiseKVPoolWorker"), worker)
+    for name in ("_get_num_local_layers", "wait_for_layer_load"):
+        setattr(worker, name, MethodType(load(POOL, name, scope, "LayerwiseKVPoolWorker"), worker))
     return worker, event, tracked_event
 
 
@@ -308,11 +312,12 @@ def test_ascend_store_saves_only_at_layer_end(block_key_hybrid, can_put, use_lay
         _finish_attention_window=lambda: order.append("finish"),
     )
     worker_scope = {"cast": lambda _, value: value, "KVCacheStoreLayerSendingThreadBase": object}
-    for name in ("_submit_layer_save", "save_kv_layer"):
+    for name in ("_get_num_local_layers", "_submit_layer_save", "save_kv_layer"):
         setattr(worker, name, MethodType(load(POOL, name, worker_scope, "LayerwiseKVPoolWorker"), worker))
     connector = SimpleNamespace(
         use_layerwise=use_layerwise,
         can_put=can_put,
+        shared_pool_enabled=False,
         connector_worker=worker,
         _get_connector_metadata=lambda: object(),
     )

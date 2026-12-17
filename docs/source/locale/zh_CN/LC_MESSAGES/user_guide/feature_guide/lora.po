@@ -25,8 +25,8 @@ msgid "| W8A8 dynamic quantization | Supported | Supported |"
 msgstr "| W8A8 动态量化 | 支持 | 支持 |"
 
 msgid ""
-"Other MoE quantization methods, Fused MC2, and EPLB are not "
-"supported with LoRA."
+"Other MoE quantization methods, Fused MC2, and EPLB are not supported with "
+"LoRA."
 msgstr "其他 MoE 量化方法、Fused MC2 和 EPLB 不支持与 LoRA 一起使用。"
 
 msgid "# LoRA Adapters"
@@ -105,9 +105,6 @@ msgstr ""
 "| `--fully-sharded-loras` | flag | off | 将完整的 LoRA 计算分片到张量并行 rank "
 "上。默认情况下仅对该计算的一部分进行分片。 |"
 
-msgid "### `--enable-lora`"
-msgstr "### `--enable-lora`"
-
 msgid ""
 "`--enable-lora` turns LoRA serving on. Adapters listed in `--lora-modules` "
 "are loaded only when this flag is set. Runtime load and unload also require "
@@ -115,9 +112,6 @@ msgid ""
 msgstr ""
 "`--enable-lora` 开启 LoRA 服务。只有在设置此标志时，才会加载 `--lora-modules` "
 "中列出的适配器。运行时加载和卸载也需要它。"
-
-msgid "### `--lora-modules`"
-msgstr "### `--lora-modules`"
 
 msgid ""
 "`name` is the value the client sends as `model`. `path` is the PEFT adapter "
@@ -128,9 +122,6 @@ msgstr ""
 "`name` 是客户端作为 `model` 发送的值。`path` 是 PEFT 适配器目录，其中包含 `adapter_config.json` "
 "和权重文件。`base_model_name` 记录适配器训练所基于的基础检查点。客户端不发送 `base_model_name`。"
 
-msgid "### `--max-loras` and `--max-lora-rank`"
-msgstr "### `--max-loras` 和 `--max-lora-rank`"
-
 msgid ""
 "`--max-lora-rank` must be one of 8, 16, 32, or 64, and it must be at least "
 "the rank `r` in `adapter_config.json`. `--max-loras 1` keeps a single device"
@@ -138,9 +129,6 @@ msgid ""
 msgstr ""
 "`--max-lora-rank` 必须是 8、16、32 或 64 之一，并且必须至少为 `adapter_config.json` 中的秩 "
 "`r`。`--max-loras 1` 保留单个设备槽位。这是下一节中快速路径所使用的设置。"
-
-msgid "### `--fully-sharded-loras`"
-msgstr "### `--fully-sharded-loras`"
 
 msgid ""
 "Without this flag, tensor parallelism shards only part of the LoRA "
@@ -255,3 +243,24 @@ msgstr ""
 "`experts.gate_up_proj` 和 `experts.down_proj`。按专家划分的键使用 `false`。非 MoE "
 "模型会忽略此字段。布局规则见上游 [vLLM LoRA "
 "指南](https://docs.vllm.ai/en/latest/features/lora/)。"
+
+msgid ""
+"This document describes how to enable and configure LoRA adapters for vLLM-"
+"Ascend serving, covering supported hardware, LoRA parameters, the single-"
+"slot fast path, and base and LoRA request examples. It applies to users "
+"deploying LoRA adapters on Atlas A2 and Atlas A3."
+msgstr ""
+"本文档介绍如何为 vLLM-Ascend 服务启用和配置 LoRA 适配器，涵盖支持的硬件、LoRA 参数、单槽快速路径，以及基础请求和 LoRA "
+"请求示例。本文档适用于在 Atlas A2 和 Atlas A3 上部署 LoRA 适配器的用户。"
+
+msgid "### --enable-lora"
+msgstr "### --enable-lora"
+
+msgid "### --lora-modules"
+msgstr "### --lora-modules"
+
+msgid "### --max-loras and --max-lora-rank"
+msgstr "### --max-loras 和 --max-lora-rank"
+
+msgid "### --fully-sharded-loras"
+msgstr "### --fully-sharded-loras"

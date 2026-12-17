@@ -38,6 +38,30 @@ def parse_qos_from_extra_config(extra_config: dict[str, Any] | None) -> int | No
     return qos
 
 
+def query_block_hits(backend: Backend, keys_by_block: list[list[str]], max_transfer_blocks: int = 0) -> list[bool]:
+    """Query a cache group's physical keys in batches, then require every shard of each block."""
+    all_keys = [key for block_keys in keys_by_block for key in block_keys]
+    if not all_keys:
+        return []
+
+    keys_per_block = max(len(block_keys) for block_keys in keys_by_block)
+    batch_size = max_transfer_blocks * keys_per_block if max_transfer_blocks > 0 else len(all_keys)
+    readable: list[bool] = []
+    for start in range(0, len(all_keys), batch_size):
+        batch = all_keys[start : start + batch_size]
+        batch_readable = backend.batch_is_readable(batch)
+        if len(batch_readable) != len(batch) or any(type(state) is not bool for state in batch_readable):
+            raise RuntimeError("Layerwise readability probe returned invalid results")
+        readable.extend(batch_readable)
+
+    block_hits = []
+    offset = 0
+    for block_keys in keys_by_block:
+        block_hits.append(all(readable[offset : offset + len(block_keys)]))
+        offset += len(block_keys)
+    return block_hits
+
+
 class BatchResultShapeError(RuntimeError):
     """Raised when a backend returns malformed per-key batch results."""
 
@@ -97,6 +121,10 @@ class Backend(ABC):
         """Release backend resources after all store operations have stopped."""
         return None
 
+    def release_for_recovery(self) -> None:
+        """Release backend resources before an in-place worker recovery."""
+        self.close()
+
     def ensure_initialized(self) -> None:
         """Initialize the store if this backend supports lazy initialization."""
         return None
@@ -131,6 +159,14 @@ class Backend(ABC):
         """Register typed ranges; Host buffers require checked registration."""
         pass
 
+    def unregister_kv_caches(self) -> None:
+        """Release backend-owned KV registrations before the device memory is unmapped."""
+        return None
+
+    def restore_kv_caches(self) -> None:
+        """Restore backend-owned KV registrations after the device memory is remapped."""
+        return None
+
     @abstractmethod
     def exists(self, keys: list[str]) -> list[int]:
         pass
@@ -146,10 +182,18 @@ class Backend(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not support batch_is_readable")
 
-    def batch_get_key_info(self, keys: list[str], *, for_load: bool = False):
+    def batch_get_key_info(self, keys: list[str]):
         raise NotImplementedError(f"{type(self).__name__} does not support batch_get_key_info")
 
-    def batch_alloc(self, keys: list[str], sizes: list[int], lease_ttl_ms: int = 0) -> list[int]:
+    def batch_alloc(
+        self,
+        keys: list[str],
+        sizes: list[int],
+        lease_ttl_ms: int = 0,
+        session_ids: list[str] | None = None,
+    ) -> list[int]:
+        # session_ids (per-key session affinity) is a MemCache-only placement
+        # hint; backends without placement control ignore it.
         raise NotImplementedError(f"{type(self).__name__} does not support batch_alloc")
 
     def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
@@ -203,6 +247,7 @@ class Backend(ABC):
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
+        session_ids: list[str] | None = None,
         *,
         memory_location: MemoryLocation | None = None,
     ) -> bool | list[bool] | None:
@@ -210,6 +255,9 @@ class Backend(ABC):
 
         A per-key boolean list preserves partial-success information. ``None``
         remains valid for legacy backends that report failures by raising.
+        ``session_ids`` optionally carries one session id per key so backends
+        can co-locate the KV cache of the same request; backends without
+        placement control ignore it.
         ``memory_location`` identifies the local source buffers for this batch.
         ``None`` uses the original backend path and its result conventions.
         """

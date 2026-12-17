@@ -7,6 +7,7 @@ The runner skips both the exact-count D2H producer and its synchronized
 consumer; rejection-corrected positions and execution lengths stay on device.
 """
 
+import sys
 from typing import Any
 
 
@@ -44,13 +45,13 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendQSAImpl,
             AscendQSAMetadataBuilder,
         )
+        from vllm_ascend.models.qwen4_exp.recoverssm_config import QWEN4_GDN_ARCHITECTURES
         from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
         state = runner.model_state
         if (
             type(state) is not AscendQwen4ExpModelState
-            or type(runner.speculator) is not AscendMTPSpeculator
-            or runner.model_config.architecture not in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+            or runner.model_config.architecture not in QWEN4_GDN_ARCHITECTURES
         ):
             return False
 
@@ -98,14 +99,47 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             for cache_groups in runner.speculator.attn_groups
             for group in cache_groups
         )
+        if type(runner.speculator) is AscendMTPSpeculator:
+            if getattr(getattr(runner, "cache_config", None), "use_replayssm", False):
+                from vllm_ascend.attention.gdn_recoverssm_metadata import (
+                    AscendGDNRecoverSSMAttentionBackend,
+                    AscendGDNRecoverSSMMetadataBuilder,
+                )
+                from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
+
+                allowed_builders[AscendGDNRecoverSSMAttentionBackend] = (AscendGDNRecoverSSMMetadataBuilder,)
+                allowed_builders[AscendPLEBackend] = (AscendPLEMetadataBuilder,)
+                allowed_builders[PleShortConvAttentionBackend] += (AscendPLEMetadataBuilder,)
+            draft_supported = (
+                any(backend is AscendQSABackend for backend, _ in draft_pairs)
+                and runner.speculator.attn_architecture == "QSA"
+                and runner.speculator.attn_backend is AscendQSABackend
+            )
+        else:
+            from vllm_ascend.attention import fa_v1
+            from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+
+            if (
+                type(runner.speculator) is not AscendDFlash2Speculator
+                or runner.vllm_config.kv_transfer_config is not None
+            ):
+                return False
+
+            # The runner also contains draft groups. Validate both inventories
+            # by their actual backend/builder pairs without loading optional FA3 kernels.
+            flash_builders = {
+                flash.AscendFlashAttentionBackend: (flash.AscendFlashAttentionMetadataBuilder,)
+                for flash in (fa_v1, sys.modules.get("vllm_ascend.attention.flash_attention_v3"))
+                if flash is not None
+            }
+            allowed_builders.update(flash_builders)
+            draft_backends = {backend for backend, _ in draft_pairs}
+            draft_supported = len(draft_backends) == 1 and draft_backends.issubset(flash_builders)
         return (
-            bool(target_pairs)
+            draft_supported
             and bool(draft_pairs)
             and all(builder in allowed_builders.get(backend, ()) for backend, builder in (*target_pairs, *draft_pairs))
             and any(backend is AscendQSABackend for backend, _ in target_pairs)
-            and any(backend is AscendQSABackend for backend, _ in draft_pairs)
-            and runner.speculator.attn_architecture == "QSA"
-            and runner.speculator.attn_backend is AscendQSABackend
             and AscendQSABackend.get_impl_cls() is AscendQSAImpl
         )
     except Exception:

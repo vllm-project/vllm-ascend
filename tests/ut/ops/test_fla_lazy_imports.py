@@ -158,7 +158,13 @@ class TestFLALazyImports(unittest.TestCase):
 
 class TestFLAImportBoundaries(unittest.TestCase):
     def test_discovery_paths_have_no_eager_fla_imports(self):
-        paths = ["device/device_op.py", "ops/kda.py", "ops/layernorm.py", "models/glm5next/kda.py"]
+        paths = [
+            "device/device_op.py",
+            "ops/kda.py",
+            "ops/layernorm.py",
+            "models/glm5next/kda.py",
+            "models/glm5next/ops/kda.py",
+        ]
 
         class CheckImports(ast.NodeVisitor):
             def visit_FunctionDef(self, node):
@@ -173,9 +179,9 @@ class TestFLAImportBoundaries(unittest.TestCase):
                     self.generic_visit(node)
 
             def visit_ImportFrom(self, node):
-                # Importing a Kimi submodule also loads its model package and FLA.
+                # Importing a Kimi or GLM5Next submodule also loads its model package and FLA.
                 if node.module and node.module.startswith(
-                    ("vllm.third_party.flash_linear_attention", "vllm.models.kimi_k3")
+                    ("vllm.third_party.flash_linear_attention", "vllm.models.kimi_k3", "vllm.models.glm5next")
                 ):
                     raise AssertionError(f"eager FLA import at line {node.lineno}: {node.module}")
 

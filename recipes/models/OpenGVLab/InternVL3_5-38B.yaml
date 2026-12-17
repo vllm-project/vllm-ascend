@@ -45,10 +45,8 @@ model:
     - --safetensors-load-strategy
     - prefetch
     - --revision
-    - 6f09b8ec4d0bc84c27dd7fc40c286de3976c0475
+    - master
   base_env:
-    VLLM_USE_MODELSCOPE: "True"
-    MODELSCOPE_CACHE: /root/.cache/huggingface/modelscope
     PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
     TASK_QUEUE_ENABLE: "1"
     HCCL_OP_EXPANSION_MODE: AIV
@@ -63,6 +61,7 @@ model:
       note: "InternVL3.5 is discontinued since vLLM Ascend v0.30.0. No support is claimed for later releases. Start the container using the Guide."
 variants:
   default:
+    hub: modelscope
     model_id: Eco-Tech/InternVL3_5-38B-w8a8
     precision: int8
     label: W8A8 (Ascend)
@@ -112,7 +111,7 @@ guide: |-
 
   Start the Guide's Docker container on the host. It maps devices 0–3, mounts the host's /models and uses /models as the working directory. Start the service in that container and use the Guide's verification commands on port 2002.
 
-  The generated Docker command is configured to load the same checkpoint revision from ModelScope. Its host cache needs room for the checkpoint and access to ModelScope. For an image request against that server, use an HTTPS image URL or a Base64 data URL in `image_url.url`. The generated Docker path has not been run on A3. The steps below reproduce the tested local deployment.
+  The generated Docker command loads the W8A8 checkpoint from the ModelScope `master` branch. Its host cache needs room for the checkpoint and access to ModelScope. For an image request against that server, use an HTTPS image URL or a Base64 data URL in `image_url.url`. The generated Docker path has not been run on A3. The steps below reproduce the tested local deployment from a fixed Git commit.
 
   ### Prepare the checkpoint
 

@@ -45,7 +45,7 @@ from vllm.model_executor.models.vision import (
 )
 from vllm.models.common.ops import fused_q_kv_rmsnorm
 from vllm.multimodal.inputs import MultiModalKwargsItems
-from vllm.multimodal.parse import ImageSize, MultiModalDataItems
+from vllm.multimodal.parse import DictEmbeddingItems, ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import PromptReplacement, PromptUpdate, PromptUpdateDetails
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -724,11 +724,14 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         frame_token = hf_processor.image_token_id
         tokenizer = self.get_tokenizer()
         placeholder = [config.video_start_token_id]
+        timestamp_tokens: dict[int, list[int]] = {}
         for timestamp in timestamps:
             placeholder.append(config.image_start_token_id)
             placeholder.extend([frame_token] * tokens_per_frame)
             placeholder.append(config.image_end_token_id)
-            placeholder.extend(tokenizer.encode(f"{timestamp:.1f} seconds", add_special_tokens=False))
+            if timestamp not in timestamp_tokens:
+                timestamp_tokens[timestamp] = tokenizer.encode(f"{timestamp:.1f} seconds", add_special_tokens=False)
+            placeholder.extend(timestamp_tokens[timestamp])
         placeholder.append(config.video_end_token_id)
         return placeholder
 
@@ -804,7 +807,9 @@ class Glm5NextMultiModalProcessor(Glm4vMultiModalProcessor):
         out_mm_kwargs: MultiModalKwargsItems,
     ) -> list[PromptUpdate]:
         updates = super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs)
-        if "video" not in mm_items:
+        # Precomputed video inputs carry timestamps instead of raw frames.
+        # Keep the parent replacement that expands those timestamps directly.
+        if "video" not in mm_items or isinstance(mm_items["video"], DictEmbeddingItems):
             return list(updates)
         hf_processor = self.info.get_hf_processor()
         # Resolve flat and videos_kwargs overrides exactly as the pixel path
