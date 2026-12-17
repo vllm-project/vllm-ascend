@@ -40,7 +40,7 @@ notes:
   - when: {hardware: [ascend_950dt], variants: [ascend_a5_w4a8c8_mxfp]}
     title: 950DT W4A8C8-MXFP setup
     body: |-
-      Start the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L90-L110) with `docker run` and 500g of shared memory. For P/D, mount `/etc/hixlep` and use the container-side HIXL resource directory described in the runbook.
+      Start the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L90-L110) with `docker run` and 500g of shared memory. For P/D, follow the Mooncake and HIXL environment setup described in the runbook.
       Inside the container, initialize CANN and ATB, then set `LOCAL_SERVICE_IP` to the host IP in the serving shell.
       Run the [QSA/GBSA import check](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L127-L133), then run the generated shell `vllm serve` command in that shell.
       The colocated preset uses device 2.
@@ -479,6 +479,7 @@ presets:
           - '--enforce-eager'
           - '--enable-prefix-caching'
         env:
+          ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
           HCCL_IF_IP: '$PREFILL_NODE_1'
           VLLM_HOST_IP: '$PREFILL_NODE_1'
           VLLM_ENGINE_READY_TIMEOUT_S: '2400'
@@ -487,8 +488,6 @@ presets:
             MooncakeConnectorV2:
               kv_buffer_device: npu
               kv_port: '32000'
-              kv_connector_extra_config:
-                ascend_local_comm_res_path: /etc/hixlep
       decode:
         nodes: 1
         parallelism: tp
@@ -509,6 +508,7 @@ presets:
           - '0.85'
           - '--no-enable-prefix-caching'
         env:
+          ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
           HCCL_IF_IP: '$DECODE_NODE_1'
           VLLM_HOST_IP: '$DECODE_NODE_1'
           VLLM_ENGINE_READY_TIMEOUT_S: '4800'
@@ -524,14 +524,12 @@ presets:
             MooncakeConnectorV2:
               kv_buffer_device: npu
               kv_port: '32100'
-              kv_connector_extra_config:
-                ascend_local_comm_res_path: /etc/hixlep
     runbook: |-
       Run both workers on one 950DT host even if the page counts two nodes.
       In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
       reachable service IP. Use NPU 2 for Prefill and NPU 3 for Decode (TP1 each).
 
-      1. Start the container with `/etc/hixlep` mounted and ensure `ub_endpoint_npu_2.json` and `ub_endpoint_npu_3.json` are readable under `/etc/hixlep`. Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L319-L321) in that container.
+      1. Start the container and prepare [Mooncake](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L319-L321) in that container.
       2. Initialize CANN and ATB in each serving shell, unset proxy variables, and prepend the Mooncake library path:
 
          ```bash
