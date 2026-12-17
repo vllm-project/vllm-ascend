@@ -327,6 +327,7 @@ def test_sfa_dcp_state_and_postload_cooperate_with_projection(pcp_enabled, switc
     impl.kv_b_proj = SimpleNamespace(weight=torch.ones(6, 2))
     impl.rl_weight_update_enabled = True
     impl.has_indexer = impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
+    impl.topk_indices_buffer = None
     monkeypatch.setattr(sfa_v1, "enable_pcp_o_proj_weight_sharding", lambda: switch_enabled)
     for name in ("get_tp_group", "get_pcp_group"):
         monkeypatch.setattr(sfa_v1, name, lambda: group)

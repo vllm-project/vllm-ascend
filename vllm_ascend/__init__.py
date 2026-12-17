@@ -72,9 +72,7 @@ def _ensure_global_patch():
     from vllm.platforms import current_platform
 
     # General plugins are loaded in workers as well as the launcher.
-    if current_platform.device_type == "npu" and hasattr(
-        OnlineQuantizationConfig, "get_draft_lm_head_quantization_method"
-    ):
+    if current_platform.device_type == "npu" and hasattr(OnlineQuantizationConfig, "for_draft_lm_head"):
         from vllm_ascend.quantization.draft_lm_head import AscendOnlineQuantizationConfig
 
         register_quantization_config("online")(AscendOnlineQuantizationConfig)

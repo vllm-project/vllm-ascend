@@ -136,7 +136,7 @@ python -c "import cann_ops_transformer; from vllm_ascend.ops.gbsa import generic
 
 ### 5.1 Single-Node Online Deployment
 
-Prefill and decode run in the same service. Select the hardware tab below.
+Prefill and Decode run in the same service. Select the hardware tab below.
 
 Before starting:
 
@@ -185,13 +185,13 @@ Before starting:
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
+        --additional-config '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"enable_shared_expert_dp":true}'
     ```
 
     **Key parameters:**
 
     - TP2 × DP1 uses two devices (`0,1`) with a native `1048576`-token context length and up to `32` concurrent sequences.
-    - Enables prefix caching, `FULL_DECODE_ONLY` graph capture, three-token MTP, Engram CPU offload (`dp_shared_memory=false`), CPU binding, shared expert DP, and shared expert multistream overlap.
+    - Enables prefix caching, `FULL_DECODE_ONLY` graph capture, three-token MTP, Engram CPU offload (`dp_shared_memory=false`), CPU binding, and shared expert DP. Shared expert multistream overlap is left disabled on A2 series.
 
 === "A3 series"
 
@@ -380,7 +380,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --enable-prefix-caching \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
     ```
 
@@ -432,7 +432,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
     ```
 
@@ -772,7 +772,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
 - Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
 - Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode uses `FULL_DECODE_ONLY`.
-- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
+- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, and `enable_fused_mc2=0` (shared expert multistream overlap is left disabled on A2 series), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
 - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 **A3 series key parameters:**
@@ -917,7 +917,7 @@ For instructions, see [Optix-for-PD-disaggregation](https://gitcode.com/Ascend/m
 
 ### 9.3 Model Runner V2 Decode Submission
 
-Model Runner V2 automatically reduces CPU synchronization during decode when the target and MTP attention implementations support it; no extra configuration switch is required. Exact token counts and state remain on the device. Unsupported configurations retain exact CPU synchronization; runtime compatibility checks select the behavior.
+Model Runner V2 automatically reduces CPU synchronization during decode when the target and MTP attention implementations support it; no extra configuration switch is required. Exact token counts and state remain on the device. However, unsupported configurations retain exact CPU synchronization; runtime compatibility checks select the behavior.
 
 ## 10 FAQ
 

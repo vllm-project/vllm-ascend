@@ -7,6 +7,7 @@ from hashlib import sha256
 
 import cbor2
 import numpy as np
+import numpy.typing as npt
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.utils.hashing import sha256_cbor
 from vllm.v1.core.kv_cache_utils import generate_block_hash_extra_keys
@@ -22,7 +23,7 @@ def _encode_prompt_tokens(tokens: list[int]) -> bytes:
     values = np.asarray(tokens, dtype=np.uint32)
     small, byte, short = values < 24, values < 256, values < 65536
     widths = np.select((small, byte, short), (1, 2, 3), default=5)
-    encoded = np.empty((len(values), 5), dtype=np.uint8)
+    encoded: npt.NDArray[np.uint8] = np.empty((len(values), 5), dtype=np.uint8)
     encoded[:, 0] = np.select((small, byte, short), (values, np.uint32(24), np.uint32(25)), default=np.uint32(26))
     encoded[:, 1] = np.select((byte, short), (values, values >> 8), default=values >> 24)
     encoded[:, 2] = np.where(short, values, values >> 16)
@@ -67,6 +68,8 @@ class PoolPDRequest:
     load_error: str | None = None
     draft_key_suffixes: list[int | str] = field(default_factory=list)
     handoff_id: str | None = None
+    store_tp: int | None = None
+    handoff_schema: str | None = None
 
 
 @dataclass

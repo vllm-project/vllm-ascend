@@ -45,6 +45,7 @@ from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
@@ -306,12 +307,17 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # TODO: Remove this workaround once the supported vLLM version preserves
         # uniform query lengths when rebuilding idle DP dummy batches:
         # https://github.com/vllm-project/vllm/pull/64878.
-        # An eager drafter only needs the agreed padded token count.
+        # Graphs can be disabled without setting enforce_eager on the drafter.
+        # Eager dispatch only needs the agreed padded token count.
         if (
             dummy_run
             and sync_state is not None
             and sync_state.uniform_token_count is not None
-            and (self.enable_adaptive_verification or self.speculative_config.enforce_eager)
+            and (
+                self.enable_adaptive_verification
+                or self.speculative_config.enforce_eager
+                or self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+            )
         ):
             sync_state = replace(sync_state, uniform_token_count=None)
         if attn_metadata is not None:
@@ -377,20 +383,17 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         block_tables: BlockTables,
         target_input_buffers: InputBuffers,
         target_attn_groups: list[list[AttentionGroup]],
-        kernel_block_sizes: list[int] | None = None,
+        kernel_block_sizes: list[int],
     ) -> None:
         # Initialize the draft attention backend with its PCP=1 config.
         with set_current_vllm_config(self.attn_vllm_config):
-            assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
-                "kernel_block_sizes is required by vLLM main"
-            )
             super().set_attn(
                 model_state,
                 kv_cache_config,
                 block_tables,
                 target_input_buffers,
                 target_attn_groups,
-                **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
+                kernel_block_sizes=kernel_block_sizes,
             )
 
             # Use the first executable draft attention layer as the architecture
@@ -406,6 +409,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             self.attn_architecture = "SFA"
         elif issubclass(self.attn_backend, AscendQSABackend):
             self.attn_architecture = "QSA"
+        elif self.attn_backend is AscendFlashAttentionBackend:
+            self.attn_architecture = "CANN_FLASH_ATTN"
         elif issubclass(self.attn_backend, AscendAttentionBackend):
             self.attn_architecture = "GQA"
         elif self.attn_backend.full_cls_name() == (
@@ -419,10 +424,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     def capture(self) -> None:
         self._eplb_dummy_run = True
         logger.info("Capturing model for speculator...")
-        # Reset indices to zeros to prevent stale values from prior
-        # dummy runs to cause out-of-bounds indexing during capture.
+        # Keep dummy hidden-state indexing in bounds.
         self.last_token_indices.zero_()
-        self.idx_mapping.zero_()
+        # Dummy draft steps must not write KV through stale request block IDs.
+        self.idx_mapping.fill_(-1)
 
         # Capture the prefill routine (model forward + compute_logits +
         # sample).
@@ -451,20 +456,22 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # A prefill producer can keep a multi-step drafter but verify no drafts.
         verification_width = (
             self.num_speculative_steps
-            if vllm_version_is("0.34.0")
+            if vllm_version_is("0.35.0")
             else self.vllm_config.num_spec_tokens_for_verification
         )
         if verification_width <= 1:
             return
 
-        # Capture all decode draft generation steps as a single graph.
+        # Match runtime dispatch: fused graph for in-place metadata updates,
+        # otherwise keep the existing merged multi-step decode graph.
         assert self.decode_cudagraph_manager is not None
         self.on_multi_step_decode_begin(self.max_num_reqs)
+        decode_fn = self._fused_multi_step_decode if self.supports_decode_metadata_update else self._multi_step_decode
         with (
             build_attn_metadata_wrapper(),
         ):
             self.decode_cudagraph_manager.capture(
-                self._multi_step_decode,
+                decode_fn,
                 self.model_state,
                 self.input_buffers,
                 self.block_tables,
@@ -513,7 +520,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 cudagraph_runtime_mode,
                 num_speculative_steps,
             )
-        if attn_metadata is not None:
+        if attn_metadata is not None and not self.supports_decode_metadata_update:
             self._update_decode_attn_metadata(attn_metadata, 1, num_reqs)
 
     def _multi_step_decode(
@@ -627,6 +634,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             batch_desc.num_tokens,
             is_prefilling,
             seq_lens_cpu=seq_lens_cpu,
+            draft_index=step,
             parallel_config=self.draft_vllm_config.parallel_config,
             offload_kwargs=offload_kwargs,
         ):
@@ -646,7 +654,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 metadata.attn_state = AscendAttentionState.DecodeOnly
             # Only draft decode steps (step > 0) update CPU-side lengths.
             # Step 0 is draft prefill and skips this decode update.
-            if step > 0:
+            if step > 0 and not self.supports_decode_metadata_update:
                 self._update_decode_attn_metadata(attn_metadata, step, num_reqs)
         return attn_metadata
 
@@ -682,7 +690,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             return
 
         # These backends build their own per-step metadata during draft decode.
-        if self.attn_architecture in ("DSA", "SFA", "FA3"):
+        if self.attn_architecture in ("DSA", "SFA", "FA3", "CANN_FLASH_ATTN"):
             return []
 
         # TODO: _build_attn_metadata pulls data (seq_lens, block_table,
@@ -735,7 +743,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             return
 
         # These backends have no host-side FIA lengths to patch.
-        if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3"):
+        if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3", "CANN_FLASH_ATTN"):
             return
 
         attn_meta = next(iter(attn_metadata.values()))

@@ -116,7 +116,7 @@ def build_hisparse_prefill_staging_plan(
     staging_block_capacity: int,
     first_request: int = 0,
 ) -> AscendHiSparsePrefillStagingPlan:
-    request_offset = {} if vllm_version_is("0.34.0") else {"first_request": first_request}
+    request_offset = {} if vllm_version_is("0.35.0") else {"first_request": first_request}
     plan = build_core_prefill_plan(block_table, seq_lens, block_size, staging_block_capacity, **request_offset)
     return AscendHiSparsePrefillStagingPlan(
         block_table=plan.block_table,
@@ -685,8 +685,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         view = cache.view
         state_indices = cache.runtime.request_state_indices
+        all_context_pages_on_device = (
+            cache.all_context_pages_resident if vllm_version_is("0.35.0") else cache.all_context_pages_on_device
+        )
         if (
-            not cache.all_context_pages_resident
+            not all_context_pages_on_device
             or cache.dummy_batch
             or cache.draft_layer
             or view is None
@@ -754,13 +757,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         if num_decode:
-            assert cache.source_block_table is not None
+            if vllm_version_is("0.35.0"):
+                resolve_residency = cache.swap_in
+                host_block_table = cache.source_block_table
+            else:
+                resolve_residency = cache.resolve_residency
+                host_block_table = cache.host_block_table
+            assert host_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            physical = cache.swap_in(
+            physical = resolve_residency(
                 metadata.req_id_per_token[:num_decode],
-                block_table=cache.source_block_table,
+                block_table=host_block_table,
                 logical_topk_indices=logical[:num_decode],
                 block_size=metadata.block_size,
                 num_valid_rows=metadata.query_start_loc[-1:],

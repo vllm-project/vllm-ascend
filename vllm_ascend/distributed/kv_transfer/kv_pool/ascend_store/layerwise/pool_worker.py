@@ -7,6 +7,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -372,6 +373,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     raise ValueError("layerwise_prefetch_layers must be a positive integer") from exc
                 if self.num_prefetch_layers <= 0:
                     raise ValueError("layerwise_prefetch_layers must be a positive integer")
+        self._stagger_gva_reads = (
+            self.pcp_size > 1
+            and self.pcp_rank > 0
+            and self.backend_name == "memcache"
+            and self.num_kv_cache_groups == 1
+            and not self.layerwise_offload
+        )
         self.sync_save_events: list[torch.npu.Event] | None = None
 
         logger.info(
@@ -1203,7 +1211,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         for group, block_size, ids, window in windows:
             self._validate_window_endpoint(request, group, ids, window, private_tail=private_tail)
-            mask = np.zeros(len(ids), dtype=np.bool_)
+            mask: npt.NDArray[np.bool_] = np.zeros(len(ids), dtype=np.bool_)
 
             if include_checkpoint:
                 checkpoint = masks[group]
@@ -1464,6 +1472,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self._layer_load_aborted.set()
                 raise RuntimeError("Layerwise transfer failed; refusing incomplete KV/state")
 
+    def _stagger_shared_read(self, shared: SharedBlockData) -> None:
+        """Rotate paired GVA sources and block destinations once per shared load batch."""
+        ids, gvas = shared.block_ids_arr, shared.block_gvas_arr
+        if ids is None or gvas is None or ids.ndim != 1 or ids.shape != gvas.shape:
+            return
+        # With repeated destinations the copy order can affect the result.
+        if ids.size < self.pcp_size or np.unique(ids).size != ids.size:
+            return
+        shift = -(ids.size * self.pcp_rank // self.pcp_size)
+        shared.block_ids_arr = np.roll(ids, shift)
+        shared.block_gvas_arr = np.roll(gvas, shift)
+
     def _build_shared_load_data(self) -> None:
         """Share load metadata, preserving layer-specific selections for reuse."""
         if not isinstance(self.kv_recv_thread, KVCacheStoreLayerRecvingThread):
@@ -1484,6 +1504,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     continue
                 shared = self.kv_recv_thread.build_shared_data(first_task)
                 if shared is not None:
+                    if self._stagger_gva_reads:
+                        self._stagger_shared_read(shared)
                     for layer_id in range(self.num_layers):
                         for task in self.layer_load_tasks[layer_id]:
                             if task.group_id == group_id:

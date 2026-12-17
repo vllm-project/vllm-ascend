@@ -19,7 +19,7 @@
 
 NPU vs CPU routing is determined by directory convention, not decorators.
 See ``.github/workflows/scripts/select_tests.py`` and
-``.github/workflows/scripts/test_config.yaml`` for the routing rules.
+``.github/workflows/configs/test_config.yaml`` for the routing rules.
 
 All UTs run on CPU: mock ``torch_npu``/``torch.npu`` are installed when no
 NPU is available. 310P-specific tests live in ``tests/ut/_310p/`` but also
@@ -297,15 +297,14 @@ if not _npu_available:
     torch.npu.is_current_stream_capturing = MagicMock(return_value=False)
     sys.modules["torch.npu"] = torch.npu
 
-    # adapt_patch() skips worker.patch_triton when vllm.triton_utils
-    # resolves Triton to TritonPlaceholder (x86 cpu-ut: triton-ascend is
-    # installed but triton.backends fails to import), and the placeholder
-    # ships cdiv without the next_power_of_2 that the host-side launch math
-    # in ops/triton/dcp reads. The retired gumbel-patch test imported
-    # patch_triton as a side effect and xdist's full-suite collection
-    # carried that import into every worker; keep the helper present
-    # explicitly in cpu UT processes.
-    import vllm_ascend.patch.worker.patch_triton  # noqa: F401
+    # TritonPlaceholder ships cdiv but not next_power_of_2, which host-side
+    # launch math reads; cpu-ut runs on the placeholder.
+    from vllm.triton_utils import triton as _triton
+
+    if not hasattr(_triton, "next_power_of_2"):
+        from vllm.utils.math_utils import next_power_of_2 as _next_power_of_2
+
+        _triton.next_power_of_2 = _next_power_of_2
 
 # Clean up any stale mock modules that may have been installed by
 # other test files (e.g., ascend_store/_mock_deps.py) which replace

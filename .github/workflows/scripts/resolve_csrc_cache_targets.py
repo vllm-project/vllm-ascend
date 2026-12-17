@@ -20,7 +20,7 @@ import json
 import os
 from pathlib import Path
 
-_CONFIG_PATH = Path(__file__).with_name("csrc_cache_targets.json")
+_CONFIG_PATH = Path(__file__).parent.parent / "configs" / "csrc_cache_targets.json"
 
 # Targets record the canonical image that matches the Dockerfile; runners pull
 # the same tag from the mirror in their own region. Cache keys only embed the

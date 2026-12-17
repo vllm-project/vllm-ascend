@@ -333,8 +333,8 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
 ##### Quantizing the draft LM head copy
 
 When the drafter shares the target's unquantized LM head, set
-`draft_lm_head_quantization` in `--speculative-config` to give the drafter a
-private quantized copy. The target verifies with its own head. This option
+`--quantization-config.draft_lm_head` to give the drafter a private quantized
+copy. The target verifies with its own head. This option
 requires Model Runner V2.
 
 ```shell
@@ -342,10 +342,13 @@ vllm serve /path/to/Qwen3.8-27B \
   --tensor-parallel-size 1 \
   --max-model-len 32768 \
   --trust-remote-code \
-  --speculative-config '{"method":"mtp","num_speculative_tokens":3,"draft_lm_head_quantization":"mxfp8"}'
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --quantization-config.draft_lm_head mxfp8
 ```
 
-Use `"mxfp8"` on A5-class devices and `"int8"` on A2/A3-class devices.
+Use `mxfp8` on A5-class devices and `int8` (`int8_per_channel_static`) on A2/A3.
+You can also set `draft_lm_head_quantization` in `--speculative-config`.
+Set only one of these options. Both formats use dynamic activation quantization.
 Unsupported values raise an error that lists the available formats. Ascend
 310P has no supported format.
 
@@ -623,8 +626,7 @@ vllm serve Qwen/Qwen3-8B \
 
 #### Block Verification
 
-Add this to `speculative_config` to verify draft tokens as a block while
-preserving the target sampling distribution.
+Add this to `speculative_config` to verify draft tokens as a block.
 
 ```json
 {
@@ -663,16 +665,17 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
-Greedy requests retain greedy verification. Use Block Verification separately
-from Entropy Verify and synthetic rejection sampling.
+Greedy requests retain greedy verification. Block Verification preserves the
+target distribution when Entropy Verify is disabled. Synthetic rejection
+sampling uses a separate verification method.
 
 #### Entropy Verify
 
 Entropy Verify changes the acceptance threshold for
 non-greedy requests to improve throughput.
 
-Keep `rejection_sample_method` at its default, `"standard"`, and add this to
-`additional_config` (`--additional-config` for online serving).
+Set `rejection_sample_method` to `"standard"` (the default) or `"block"` and add
+the following to `additional_config` (`--additional-config` for online serving).
 
 ```json
 {
@@ -731,10 +734,18 @@ vllm serve Qwen/Qwen3-8B \
 The threshold per position is `min(exp(-entropy * posterior_alpha), posterior_threshold)`,
 using entropy computed after request sampling settings.
 
+To combine the two features, change `"rejection_sample_method": "standard"` to
+`"rejection_sample_method": "block"` in either example above. Each draft
+prefix uses the entropy at its last position. Rejected tokens still use
+block verification's recovery distribution.
+
 !!! warning
 
-    Changing the acceptance threshold can change generated tokens. Evaluate
-    output quality on your workload before using Entropy Verify in production.
+    Entropy Verify can change the sampling distribution in both standard and
+    block verification. Increasing `posterior_alpha` can lower the acceptance
+    threshold for high-entropy tokens. This may improve throughput but reduce
+    output quality. Evaluate both on your workload before using Entropy Verify
+    in production.
 
 #### Synthetic Rejection Sampling
 
@@ -927,7 +938,6 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
   --dtype bfloat16 \
   --max-model-len 4096 \
   --no-enable-prefix-caching \
-  --mamba-cache-mode none \
   --mamba-ssm-cache-dtype float32 \
   --use-replayssm \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
