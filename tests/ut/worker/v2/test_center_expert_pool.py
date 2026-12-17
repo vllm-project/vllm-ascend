@@ -20,6 +20,7 @@ def pool_module():
     # This metadata module has no vLLM/NPU runtime dependencies.
     path = Path(__file__).resolve().parents[4] / "vllm_ascend/worker/v2/center_expert_pool.py"
     spec = importlib.util.spec_from_file_location("center_expert_pool_under_test", path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -91,6 +92,7 @@ def operator_module(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "vllm.triton_utils", utils)
     spec = importlib.util.spec_from_file_location("center_pool_operator_under_test", path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
