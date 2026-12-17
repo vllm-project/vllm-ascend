@@ -819,10 +819,7 @@ For DP>1, the launcher executes the role script without filtering.
 
     Before starting the services, replace `LOCAL_IP`, `NIC_NAME`, and
     `MODEL_PATH` in the following scripts with values for the deployment
-    environment. These scripts target an A3 series supernode using HCCS with its
-    device RoCE ports down. They explicitly select `hccs:device` for device
-    communication; the socket interface variables still select the host
-    network. Adjust the resource configuration for other network topologies.
+    environment.
 
     Both role scripts enable the fastokens tokenizer backend. Ensure the
     version of `fastokens` required by your vLLM build is installed in
@@ -843,7 +840,6 @@ For DP>1, the launcher executes the role script without filtering.
     # Usage: bash run_p.sh <visible_devices> <http_port> <dp_size> \
     #   <dp_rank> <dp_address> <rpc_port> <tp_size>
 
-    # This A3 series supernode uses HCCS; its device RoCE ports are down.
     export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["hccs:device"]}'
 
     LOCAL_IP="<PREFILL_NODE_IP>"
@@ -929,7 +925,6 @@ For DP>1, the launcher executes the role script without filtering.
     #!/usr/bin/env bash
     # Usage is the same as run_p.sh.
 
-    # This A3 series supernode uses HCCS; its device RoCE ports are down.
     export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["hccs:device"]}'
 
     LOCAL_IP="<DECODE_NODE_IP>"
@@ -1071,10 +1066,8 @@ For DP>1, the launcher executes the role script without filtering.
     - `MooncakeConnectorV2` uses `kv_producer` and engine ID `0` on Prefill,
       and `kv_consumer` and engine ID `1` on Decode. These IDs identify the
       roles in this deployment. Base KV ports are `36680` and `36580`.
-    - The HCCS resource settings select device communication; `HCCL_IF_IP`
-      and the socket interface variables select the host network. Both roles
-      set `HCCL_BUFFSIZE=1024`. The DP RPC, API, Mooncake and proxy ports
-      must be available on the respective hosts.
+    - Both roles set `HCCL_BUFFSIZE=1024`. The DP RPC, API, Mooncake and
+      proxy ports must be available on the respective hosts.
 
 === "A2 series"
 
@@ -1597,7 +1590,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ##### Prepare the Memcache Backend
 
     Follow [Scenario 2: Memcache Backend](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
-    for prerequisite checks and memory sizing. The A3 series HCCS
+    for prerequisite checks and memory sizing. The A3 series
     configuration uses `device_sdma`, which requires LingQu Computing Network
     1.5 or later. Also check the HDK and CANN requirements in the guide's
     [HDK and CANN Version Compatibility Reference](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#hdk-and-cann-version-compatibility-reference).
@@ -1669,16 +1662,11 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     export MMC_LOCAL_CONFIG_PATH="<CONFIG_DIRECTORY>/mmc-local.conf"
     export LD_LIBRARY_PATH="${MEMCACHE_PACKAGE_DIR}/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}"
 
-    # A3 series HCCS fabric-memory pooling.
     export ACL_OP_INIT_MODE=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     ```
 
     Use the same `PYTHONHASHSEED` and Memcache service endpoints on both nodes.
-    Keep the `hccs:device` setting in `ASCEND_GLOBAL_RESOURCE_CONFIG` from the
-    [A3 series PD scripts](#glm53-flash-5-3-a3) on both nodes. MemFabric uses
-    `sdma` for Prefill-to-Decode transfers, and Memcache uses `device_sdma`
-    for pool access. Both use HCCS.
 
     ##### Update the Prefill and Decode Connectors
 
@@ -1913,7 +1901,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ##### Prepare Memcache
 
     Follow the [Memcache backend setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for prerequisites and installation. For A2, check the guide's [HDK/CANN compatibility reference](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#hdk-and-cann-version-compatibility-reference): HDK 25.5 or later is recommended and CANN 9.1.0 or later is required.
-    Confirm `/etc/hccn.conf` is visible inside every engine container (mount the host file when needed), and that the Section 5.3 `LOCAL_IP` and `NIC_NAME` match the A2 RoCE interface. This A2 setup uses `device_rdma`; A3 HCCS-specific `device_sdma` and FabricMem settings belong in the A3 instructions. Install `memfabric-hybrid>=1.3.0` and `memcache-hybrid>=1.3.0`. All nodes must reach the same MetaService.
+    Confirm `/etc/hccn.conf` is visible inside every engine container (mount the host file when needed), and that the Section 5.3 `LOCAL_IP` and `NIC_NAME` match the A2 network interface. Install `memfabric-hybrid>=1.3.0` and `memcache-hybrid>=1.3.0`. All nodes must reach the same MetaService.
 
     Prepare `mmc-meta.conf` on the MetaService host:
 
@@ -1926,7 +1914,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     Prepare `mmc-local.conf` in shared storage or place an identical copy on
     every Prefill and Decode node. Keep its MetaService endpoints identical to
-    `mmc-meta.conf`. `device_rdma` is the A2 RoCE protocol. `dram.size` is the
+    `mmc-meta.conf`. `dram.size` is the
     allocation per LocalService; non-zero `device_*` allocations are aligned
     to 1GB. `40GB` is an example only. Check available host memory with
     `free -h`, reserve headroom for the OS and vLLM, and size the pool for the
@@ -1959,10 +1947,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     wrappers. Use `pip show memcache_hybrid` to find its `Location`; set
     `MEMCACHE_ROOT` to `<Location>/memcache_hybrid`. Set `PYTHON_LIB_DIR` to
     Python's `LIBDIR` (from `sysconfig`). Keep `PYTHONHASHSEED` and the
-    `MMC_LOCAL_CONFIG_PATH` consistent across nodes. Keep Section 5.3's A2
-    RoCE exports, including `HCCL_INTRA_ROCE_ENABLE=1` and the HCCL/GLOO/TP
-    socket interface settings, as well as the existing `LOCAL_IP`, `NIC_NAME`,
-    and `MODEL_PATH` wrapper settings.
+    `MMC_LOCAL_CONFIG_PATH` consistent across nodes. Keep the A2 environment
+    variables and wrapper settings from Section 5.3.
 
     ```shell
     export PYTHONHASHSEED=0
