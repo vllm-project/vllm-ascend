@@ -122,10 +122,14 @@ def test_matches_reference_implementation_on_random_inputs():
 
 
 def test_long_clip_does_not_materialize_per_frame_timestamps():
+    if tracemalloc.is_tracing():
+        pytest.skip("process-wide tracing is already active (e.g. PYTHONTRACEMALLOC=1)")
     tracemalloc.start()
-    glm_sample_frame_indices(216_000, 30.0, 7200.0)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    try:
+        glm_sample_frame_indices(216_000, 30.0, 7200.0)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
     # The reference allocates one float per source frame (~8 MB here); the walk
     # stops one pick past the output budget, so only the picks are kept.
     assert peak < 512_000
