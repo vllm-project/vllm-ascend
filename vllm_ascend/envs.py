@@ -90,6 +90,26 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # GDN ssm_state pool INT8 quantization (quantize-on-write / dequant-on-load)
+    # for gated delta net models (Qwen3-Next / Qwen3.5). "1" binds the GDN
+    # state pool as (conv, ssm_int8, scale): recurrent states are stored as
+    # int8 rows plus per-(head, Dv) fp32 scales, quantized on write and
+    # dequantized on read. Default "0" keeps every state pool path
+    # bit-identical to the unquantized behavior.
+    "VLLM_ASCEND_GDN_STATE_QUANT": lambda: _bool_env("VLLM_ASCEND_GDN_STATE_QUANT", False),
+    # Quantization bit width for VLLM_ASCEND_GDN_STATE_QUANT: 4, 6 or 8
+    # (symmetric ranges qmax = 7 / 31 / 127; the pool container is int8 for
+    # every width). Default 8.
+    "VLLM_ASCEND_GDN_STATE_BITS": lambda: int(os.getenv("VLLM_ASCEND_GDN_STATE_BITS", "8")),
+    # Self-built fused GDN decode recurrent operator (GdnFusedRecurrentQuant).
+    # "1": the decode legs of the GDN layer consume the int8 pool and scale
+    # pool directly through the compiled custom operator (in-kernel
+    # dequantization, fp32 math, per-step requantization) instead of the
+    # dequant-gather / quant-scatter scratch cycle. Requires
+    # VLLM_ASCEND_GDN_STATE_QUANT=1 with VLLM_ASCEND_GDN_STATE_BITS=8 and a
+    # Dk == Dv operator shape; precondition violations raise a config error
+    # instead of falling back silently. Default "0".
+    "VLLM_ASCEND_GDN_FUSED_RECURRENT": lambda: _bool_env("VLLM_ASCEND_GDN_FUSED_RECURRENT", False),
 }
 
 # end-env-vars-definition

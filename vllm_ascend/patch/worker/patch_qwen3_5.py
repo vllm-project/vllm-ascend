@@ -42,7 +42,9 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm_ascend.models.qwen_gdn_recoverssm import (
+    _gdn_state_quant_enabled,
     _uses_gdn_recoverssm,
+    gdn_mamba_state_copy_func_from_config,
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
@@ -404,8 +406,13 @@ def _patch_gdn_model_state_classmethods(target):
     def get_mamba_state_dtype_from_config(cls, config):
         return gdn_mamba_state_dtype_from_config(config)
 
+    @classmethod
+    def get_mamba_state_copy_func(cls):
+        return gdn_mamba_state_copy_func_from_config()
+
     target.get_mamba_state_shape_from_config = get_mamba_state_shape_from_config
     target.get_mamba_state_dtype_from_config = get_mamba_state_dtype_from_config
+    target.get_mamba_state_copy_func = get_mamba_state_copy_func
     target._gdn_recoverssm_state_patched = True
 
 
@@ -443,6 +450,8 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     def _ascend_gdn_replayssm_unsupported_reason(vllm_config: VllmConfig, beta_scale: float = 1.0) -> str | None:
         # The native ReplaySSM path only supports standard decode. Ascend
         # uses a separate RecoverSSM kernel for validated speculative config.
+        if _gdn_state_quant_enabled():
+            return "VLLM_ASCEND_GDN_STATE_QUANT does not support the ReplaySSM/RecoverSSM state lifecycle yet"
         if beta_scale == 1.0 and _uses_gdn_recoverssm(vllm_config):
             return None
         return _gdn_replayssm_unsupported_reason(vllm_config, beta_scale)
@@ -454,6 +463,9 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         _GDN_ORIGINAL_INIT(self, *args, **kwargs)
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         if self.use_gdn_recoverssm:
+            self.use_replayssm = False
+        if _gdn_state_quant_enabled():
+            # Quantized pools never carry the RecoverSSM replay state.
             self.use_replayssm = False
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)

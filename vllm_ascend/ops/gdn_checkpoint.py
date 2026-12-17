@@ -20,6 +20,18 @@ def _supports_checkpoint_boundary_policy(config) -> bool:
 def initialize_gdn_checkpoints(layer) -> None:
     if not get_ascend_config().gdn_internal_prefill_checkpoints:
         return
+    from vllm_ascend.ops.gdn_state_quant import gdn_state_quant_enabled
+
+    if gdn_state_quant_enabled():
+        # The checkpoint exporter writes raw recurrent states straight into
+        # layer.kv_cache[1]; under quantization that pool is int8 and its
+        # scales live in a separate state the exporter cannot fill. The
+        # prefill dispatch falls back to the fla/fused-chunk/Triton paths,
+        # which go through the quantizing scatter.
+        logger.warning_once(
+            "VLLM_ASCEND_GDN_STATE_QUANT is enabled: GDN internal prefill checkpoints are disabled for this run."
+        )
+        return
     # Do not advertise unsupported layers: the upstream all-layer capability
     # check keeps the scheduler's split fallback when any layer cannot export.
     config = layer.vllm_config
