@@ -104,7 +104,7 @@ A pull request is reviewed by maintainers and by bots. The bots tell you what to
 
 - **The welcome comment** lists the commands you can use and the labels that control the test scope.
 - **The description is rewritten on every push.** The bot removes all HTML comments and every line that starts with `- vLLM`, then appends the `- vLLM main:` line. If you edit the description through the API or the command line, keep that line.
-- **The gate comment** reports why `ci-gate` failed and what is missing. It is updated in place on each new failure and marked as resolved when the gate passes.
+- **The gate comment** reports the current `ci-gate` verdict, why it failed, and what is missing. It is edited in place on each evaluation and updates to a success note when the gate passes.
 - **The coverage comment** reports which lines of your change are covered by tests.
 
 ### Start CI
