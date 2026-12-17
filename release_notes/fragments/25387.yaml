@@ -1,0 +1,8 @@
+pr: 25387
+entries:
+  - category: bugfix
+    text: >-
+      Fixed dynamic EPLB with `--eplb-config.policy default` silently skipping
+      all expert rearrangements on Ascend A2 and A3 when
+      `additional_config.eplb_config.expert_placement_path` is not set.
+    hardware: [A2, A3]
