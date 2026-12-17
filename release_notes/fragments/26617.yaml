@@ -14,8 +14,10 @@ entries:
     text: >-
       With EPLB enabled, the new STAIR search defaults reduce planning cost. In a
       P/D-disaggregated prefill-stage test on A3 with 8 cards (16 dies) serving
-      GLM-5.3-Flash W8A8, TTFT was about 2% lower than with the previous
-      defaults, and the logs showed a comparable number of expert moves with
-      both settings. No configuration changes are required.
+      GLM-5.3-Flash W8A8, the previous defaults (64/32) showed about 2% higher
+      mean TTFT (with only about 1% less fluctuation), about 13% higher TTFT P90
+      and about 30% higher TTFT P99 than the new defaults (16/8), with a
+      comparable number of expert moves in the logs. No configuration changes
+      are required.
     model: glm-5.3-flash
     hardware: [A3]
