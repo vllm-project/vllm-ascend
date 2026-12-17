@@ -1842,22 +1842,26 @@ class KVPoolWorker(BaseKVPoolWorker):
             for request in requests:
                 request.skip_null_blocks_by_group = self.group_uses_align_state
                 request.current_event = current_event
-            self._previous_save_batch = send_thread.add_save_batch(requests)
+            wait_final = self.wait_for_final_save and any(request.is_last_chunk for request in requests)
+            self._previous_save_batch = send_thread.add_save_batch(requests, track_final=wait_final)
             if send_thread.host_memory_group_ids:
                 # Device block references do not reserve HiSparse's host mirror pages.
                 send_thread.request_queue.join()
-            if self.wait_for_final_save and any(request.is_last_chunk for request in requests):
+            if wait_final:
                 self._wait_for_final_save(send_thread, requests)
                 return
         send_thread.raise_if_failed()
 
     def _wait_for_final_save(self, send_thread: KVCacheStoreSendingThread, requests: list[ReqMeta]) -> None:
-        # A completed FIFO fence includes failed puts. Only successful saves
-        # advance the offset to the scheduler's cacheable length.
+        batch = self._previous_save_batch
+        assert batch is not None
         self.wait_for_previous_save()
         send_thread.raise_if_failed()
         for request in requests:
             if request.is_last_chunk:
+                # Boundary-only puts can fail without changing the expected offset of zero.
+                if request.store_job_id not in batch.successful_jobs:
+                    raise RuntimeError(f"Final KV save failed for {request.req_id}")
                 saved = send_thread.get_saved_offset(request.req_id)
                 if saved < request.token_len_chunk:
                     raise RuntimeError(

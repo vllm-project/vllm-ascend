@@ -2340,7 +2340,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         with patch(f"{module}.torch.npu", create=True):
             worker.wait_for_save(meta)
         worker.kv_send_thread.raise_if_failed.assert_called_once_with()
-        worker.kv_send_thread.add_save_batch.assert_called_once_with([req])
+        worker.kv_send_thread.add_save_batch.assert_called_once_with([req], track_final=False)
         worker.kv_send_thread.request_queue.join.assert_not_called()
         self.assertIs(worker._previous_save_batch, save_batch)
 
@@ -2355,7 +2355,8 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         with patch.object(torch, "npu", create=True):
             worker.wait_for_save(meta)
             batch.done.wait.assert_not_called()
-            meta.add_request(ReqMeta("final", token_len_chunk=32, can_save=True, is_last_chunk=True))
+            meta.add_request(ReqMeta("final", token_len_chunk=32, can_save=True, is_last_chunk=True, store_job_id=1))
+            batch.successful_jobs = {1}
             for saved in (32, 16):
                 with self.subTest(saved=saved):
                     offsets = {"final": 0}
@@ -2373,6 +2374,28 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "saved 16 of 32"):
                             worker.wait_for_save(meta)
                     self.assertIsNone(worker._previous_save_batch)
+
+    def test_final_save_detects_failed_boundary_put_at_zero_offset(self):
+        worker = make_worker(self, wait_for_final_save=True)
+        sender = KVCacheStoreSendingThread(MagicMock(), MagicMock(), 16, tp_rank=0)
+        worker.kv_send_thread = sender
+        meta = AscendConnectorMetadata(set(), set())
+        for req_id in ("first", "middle", "last"):
+            meta.add_request(
+                ReqMeta(req_id, token_len_chunk=0, can_save=True, is_last_chunk=True, boundary_puts=[(0, 1, 8)])
+            )
+
+        def drain_sender():
+            while not sender.request_queue.empty():
+                sender._handle_request(sender.request_queue.get_nowait())
+
+        with (
+            patch.object(torch, "npu", create=True),
+            patch.object(sender, "_store_boundary_puts", side_effect=[True, False, True]),
+            patch.object(sender, "raise_if_failed", side_effect=drain_sender),
+            self.assertRaisesRegex(RuntimeError, "Final KV save failed for middle"),
+        ):
+            worker.wait_for_save(meta)
 
     def test_final_save_requires_blockwise_producer(self):
         for role, layerwise in (("kv_consumer", False), ("kv_both", False), ("kv_producer", True)):
