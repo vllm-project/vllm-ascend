@@ -6,11 +6,11 @@
 import pytest
 
 from tests.e2e.common.rlhf.weight_transfer.case import (
+    GLM53_FLASH_CASE,
     GLM_CASES,
     WeightUpdateModelCase,
     pytest_model_cases,
 )
-from tests.e2e.common.rlhf.weight_transfer.glm53 import GLM53_FLASH_CASE
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import (
     run_npu_ipc_weight_transfer_transaction,
 )

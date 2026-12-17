@@ -7,8 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from tests.e2e.common.rlhf.weight_transfer.case import QWEN38_CASE, WeightUpdateModelCase, mxfp8_case
-from tests.e2e.common.rlhf.weight_transfer.glm53 import GLM53_FLASH_CASE
+from tests.e2e.common.rlhf.weight_transfer.case import GLM53_FLASH_CASE, QWEN38_CASE, WeightUpdateModelCase, mxfp8_case
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_npu_ipc_weight_transfer_transaction
 from vllm_ascend.utils import is_950
 
