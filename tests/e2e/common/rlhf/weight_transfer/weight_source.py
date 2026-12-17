@@ -521,7 +521,9 @@ MXFP8_SCHEME = MXQuantScheme(
 )
 
 
-def build_msmodelslim_quant_description(source: FixedRandomWeightSource, scheme: MXQuantScheme) -> dict[str, str | int]:
+def build_msmodelslim_quant_description(
+    parameters: list[tuple[str, tuple[int, ...], torch.dtype]], scheme: MXQuantScheme, *, case_id: str
+) -> dict[str, str | int]:
     """Build a synthetic ModelSlim recipe from the reduced model's expanded checkpoint metadata."""
     description: dict[str, str | int] = {
         "quant_method": "ascend",
@@ -536,18 +538,18 @@ def build_msmodelslim_quant_description(source: FixedRandomWeightSource, scheme:
         "router",
         "shared_expert_gate",
     }
-    for param in source.metadata:
-        if not param.name.endswith(".weight"):
+    for name, shape, _ in parameters:
+        if not name.endswith(".weight"):
             continue
-        module = param.name.removesuffix(".weight").rsplit(".", 1)[-1]
-        quantized = len(param.shape) == 2 and module not in float_modules and "norm" not in module
-        description[param.name] = scheme.quant_type if quantized else "FLOAT"
+        module = name.removesuffix(".weight").rsplit(".", 1)[-1]
+        quantized = len(shape) == 2 and module not in float_modules and "norm" not in module
+        description[name] = scheme.quant_type if quantized else "FLOAT"
     if not any(name.endswith(".weight") and value == scheme.quant_type for name, value in description.items()):
-        raise ValueError(f"{source.case_id}: no projection weights selected for {scheme.quant_type}")
+        raise ValueError(f"{case_id}: no projection weights selected for {scheme.quant_type}")
     return description
 
 
-class MXFPWeightSource(WeightSource):
+class MXFPWeightSource(FixedRandomWeightSource):
     """Simulate a trainer exporting BF16 master weights as MX weights/scales.
 
     The case selects the export scheme. The same iterator writes the
@@ -562,41 +564,29 @@ class MXFPWeightSource(WeightSource):
         seed: int = FIXED_WEIGHT_SEED,
         scheme: MXQuantScheme = MXFP8_SCHEME,
     ) -> None:
-        self._source = FixedRandomWeightSource(case, device, seed=seed)
-        self._case = case
+        super().__init__(case, device, seed=seed)
         self._scheme = scheme
-        self.quant_description = build_msmodelslim_quant_description(self._source, scheme)
-
-    @property
-    def case_id(self) -> str:
-        return self._case.id
-
-    @property
-    def seed(self) -> int:
-        return self._source.seed
-
-    @seed.setter
-    def seed(self, value: int) -> None:
-        self._source.seed = value
+        self.quant_description = build_msmodelslim_quant_description(self._parameters, scheme, case_id=self.case_id)
 
     @cached_property
     def metadata(self) -> list[ParamMeta]:
+        # Use the original checkpoint shapes. Only the exported metadata is cached.
         result = []
-        for param in self._source.metadata:
-            if self.quant_description.get(param.name) != self._scheme.quant_type:
-                result.append(param)
+        for name, shape, dtype in self._parameters:
+            if self.quant_description.get(name) != self._scheme.quant_type:
+                result.append(ParamMeta(name, dtype, shape))
                 continue
-            if param.shape[-1] % self._scheme.weight_pack_factor:
-                raise ValueError(f"{param.name}: input dimension is not divisible by {self._scheme.weight_pack_factor}")
-            groups = math.ceil(param.shape[-1] / MX_GROUP_SIZE)
-            shape = (*param.shape[:-1], param.shape[-1] // self._scheme.weight_pack_factor)
-            result.append(ParamMeta(param.name, self._scheme.weight_dtype, shape))
-            result.append(ParamMeta(param.name + "_scale", torch.uint8, (*param.shape[:-1], groups)))
+            if shape[-1] % self._scheme.weight_pack_factor:
+                raise ValueError(f"{name}: input dimension is not divisible by {self._scheme.weight_pack_factor}")
+            groups = math.ceil(shape[-1] / MX_GROUP_SIZE)
+            weight_shape = (*shape[:-1], shape[-1] // self._scheme.weight_pack_factor)
+            result.append(ParamMeta(name, self._scheme.weight_dtype, weight_shape))
+            result.append(ParamMeta(name + "_scale", torch.uint8, (*shape[:-1], groups)))
         return result
 
     def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
         with torch.no_grad():
-            for name, tensor in self._source:
+            for name, tensor in super().__iter__():
                 if self.quant_description.get(name) != self._scheme.quant_type:
                     yield name, tensor
                     continue
@@ -605,9 +595,6 @@ class MXFPWeightSource(WeightSource):
                 shape = (*tensor.shape[:-1], tensor.shape[-1] // self._scheme.weight_pack_factor)
                 yield name, weight.view(self._scheme.weight_dtype).reshape(shape).contiguous()
                 yield name + "_scale", scale.view(torch.uint8).flatten(-2, -1)[..., :groups].contiguous()
-
-    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        yield from self
 
     def write_model_config(self, directory: str | Path) -> None:
         """Write the two files needed to initialize a dummy ModelSlim model."""
