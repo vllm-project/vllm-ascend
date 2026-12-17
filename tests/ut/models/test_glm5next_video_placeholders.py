@@ -11,6 +11,7 @@ from tokenizers import Tokenizer  # type: ignore[import-untyped]
 from tokenizers.models import WordLevel  # type: ignore[import-untyped]
 from transformers import PreTrainedTokenizerFast
 from transformers.video_utils import VideoMetadata
+from vllm.model_executor.models.glm4_1v import Glm4vDummyInputsBuilder
 
 from vllm_ascend.models.glm5next.multimodal import Glm5NextMultiModalProcessor, Glm5NextProcessingInfo
 from vllm_ascend.models.glm5next.processor import (
@@ -197,6 +198,43 @@ def test_video_prompt_uses_supplied_timestamps(processor, metadata_only):
     expected = processor.info._placeholder_from_timestamps([0, 3], data["video_grid_thw"][0])
     assert replacement.full == expected
     assert int(replacement.is_embed(replacement.full).sum()) == 2
+
+
+@pytest.fixture
+def profiling_info(processor):
+    info = processor.info
+    info.get_hf_config().vision_config = SimpleNamespace(patch_size=14, spatial_merge_size=2, temporal_patch_size=2)
+    info.ctx.get_merged_mm_kwargs = lambda kwargs: kwargs
+    return info
+
+
+@pytest.mark.parametrize("tokens,expand", [(8000, 1), (1024, 1), (8000, 2)])
+def test_image_profile_covers_aligned_token_budget(profiling_info, tokens, expand):
+    image_processor = profiling_info.get_image_processor()
+    image_processor.max_image_tokens = tokens
+    image_processor.patch_expand_factor = expand
+    width, height = profiling_info.get_image_size_with_most_features()
+    assert width % (28 * expand) == height % (28 * expand) == 0
+    assert profiling_info.get_max_image_tokens() == tokens
+    if tokens == 8000 and expand == 1:
+        assert (width, height) == (2800, 2240)
+
+
+def test_prime_image_budget_fits_vision_rotary_cache(profiling_info):
+    profiling_info.get_image_processor().max_image_tokens = 7919
+    width, height = profiling_info.get_image_size_with_most_features()
+    # A 7919 x 1 grid would need 15838 rotary positions along the wide axis.
+    assert max(width, height) // 14 <= 8192
+    assert profiling_info.get_max_image_tokens() == 7918
+
+
+@pytest.mark.parametrize("pixels", [200704, 401408])
+def test_small_pixel_budget_allows_image_only_profiling(profiling_info, pixels):
+    profiling_info.ctx.get_merged_mm_kwargs = lambda kwargs: {"max_pixels": pixels, **kwargs}
+    builder = Glm4vDummyInputsBuilder(profiling_info)
+    data = builder.get_dummy_mm_data(2048, {"image": 1}, {})
+    assert len(data["image"]) == 1 and not data["video"]
+    assert profiling_info._get_max_video_frames(2048) == 2
 
 
 def test_image_prompt_update_is_unchanged(processor):
