@@ -1,0 +1,6 @@
+pr: 26478
+entries:
+  - category: bugfix
+    text: >-
+      Resetting or saving the KV pool no longer hangs when the send thread has
+      already exited; the failure is surfaced instead of blocking forever.
