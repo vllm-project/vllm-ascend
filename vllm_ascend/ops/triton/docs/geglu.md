@@ -28,7 +28,7 @@ TP4 and TP8 respectively. The 3072-element tile takes priority when both fit.
 ## Origin and Differences
 
 The reference is vLLM's `GeluAndMul.forward_native`. For gate value x,
-the kernel evaluates x / (1 + exp(-sqrt(8/pi) * x * (1 + 0.044715 * x²)))
+the kernel evaluates x / (1 + exp(-sqrt(8/pi) * x * (1 + 0.044715 * xÃ‚Â²)))
 in FP32. It rounds the activation to BF16 before multiplication, preserving
 the intermediate rounding of the two PyTorch operations without writing
 the activation to global memory. Rounding only the final product can
@@ -90,15 +90,30 @@ served as `gemma4` and its tokenizer at `/model`:
 
 ```bash
 vllm bench serve --model gemma4 --tokenizer /model --backend openai \
+  --served-model-name gemma4 --endpoint /v1/completions --port 8019 \
   --dataset-name random --random-input-len 8192 --random-output-len 128 \
   --random-range-ratio 0 --max-concurrency 32 --num-prompts 32 \
   --seed 42 --num-warmups 1 --ignore-eos --temperature 0
 ```
 
-Repeat with seeds 42 and 43, swapping cards between the two implementations.
-At 8192 input tokens and concurrency 32 the pooled output rate was 50.57
-tokens/s for native and 51.23 tokens/s for fused. At 2048 tokens and
-concurrency 32 the throughput delta changed sign after swapping cards.
+Use seeds 42, 43 and 44 on both card assignments. Set the prompt count
+to the larger of 5 and the concurrency. Excluding warmups, each implementation
+served 540 requests. Output rate is total generated tokens divided by summed
+benchmark duration. A win means higher output rate for a paired seed and
+card assignment.
+
+| Input tokens | Concurrency | Native tokens/s | Fused tokens/s | Wins |
+|---:|---:|---:|---:|---:|
+| 2048 | 1 | 32.17 | 33.24 | 6/6 |
+| 2048 | 8 | 133.63 | 137.30 | 4/6 |
+| 2048 | 32 | 153.48 | 155.52 | 3/6 |
+| 8192 | 1 | 23.06 | 23.61 | 6/6 |
+| 8192 | 8 | 45.53 | 46.12 | 3/6 |
+| 8192 | 32 | 50.93 | 51.50 | 5/6 |
+
+At concurrency 8 and 32, swapping cards reversed the direction of the
+throughput change for seed 44 in all four cases. The 26,075-token KV
+cache also limits how many long prompts can run together.
 The 512-row threshold targets prefill. Small decode steps use the native
 path, so serving TPOT differences do not establish a decode kernel speedup.
 
