@@ -92,6 +92,14 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
         _sin = torch.zeros(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
 
 
+def apply_mla_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    B, N, D = x.shape
+    S = 1
+    x = x.view(B, N, S, D)
+    x = torch_npu.npu_interleave_rope(x, cos, sin)
+    return x.view(B, N, D)
+
+
 def apply_indexer_rope(
     states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rope_dim: int, *, is_neox_style: bool
 ) -> torch.Tensor:

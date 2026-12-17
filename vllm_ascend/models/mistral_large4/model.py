@@ -331,8 +331,9 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         use_rope = self.spec.use_rope
         q = projected_query.view(-1, self.num_local_heads, self.qk_head_dim)
         ssmax = self.ssmax
-        log_positions = None
+        log_positions = weight = bias = None
         if ssmax is not None:
+            weight, bias = ssmax.s, ssmax.b
             log_positions = self._query_log_positions
             if log_positions is None:
                 raise RuntimeError("Mistral Large 4 SFA query is missing log positions for SSMax.")
@@ -348,8 +349,8 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         return DeviceOperator.mistral_mla_query(
             q,
             log_positions,
-            ssmax.s if ssmax is not None else None,
-            ssmax.b if ssmax is not None else None,
+            weight,
+            bias,
             cos,
             sin,
             qk_nope_head_dim=self.qk_nope_head_dim,

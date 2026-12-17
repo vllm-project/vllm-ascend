@@ -37,7 +37,6 @@ def load_method(relative, class_name, method_name, scope):
         ({"latent_dim": 256}, False),
         ({"rope_dim": 32}, False),
         ({"cache_dtype": torch.int8}, False),
-        ({"triton": False}, False),
     ],
 )
 def test_key_fusion_dispatch(monkeypatch, overrides, eligible):
@@ -72,7 +71,6 @@ def test_key_fusion_dispatch(monkeypatch, overrides, eligible):
     quant = Mock(return_value=(torch.zeros(1, 1, latent_dim, dtype=cache_dtype), torch.ones(1, 1, 4)))
     monkeypatch.setattr(sfa_v1, "get_forward_context", lambda: context)
     monkeypatch.setattr(sfa_v1, "DeviceOperator", device_op.A5DeviceAdaptor)
-    monkeypatch.setattr(device_op, "HAS_TRITON", overrides.get("triton", True))
     monkeypatch.setattr(mla_k_rope, "try_slice_k_rope", fused)
     monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", native, raising=False)
     monkeypatch.setattr(device_op.torch_npu, "npu_rms_norm", lambda x, *a, **kw: (x, None), raising=False)
@@ -169,7 +167,6 @@ def test_indexer_preserves_native_order_and_weights(monkeypatch, allow_fusion):
     scale_weight = torch.ones(32)
     scale_bias = torch.full((32,), 2.0)
     kernel = Mock(return_value=None)
-    monkeypatch.setattr(device_op, "HAS_TRITON", True)
     monkeypatch.setattr(indexer_q, "try_fused_indexer_query", kernel)
     monkeypatch.setattr(rotary_embedding, "HAS_TRITON", True)
     monkeypatch.setattr(rotary_embedding, "rope_forward_triton_siso", lambda q, *a, **kw: q + 1, raising=False)
@@ -193,7 +190,6 @@ def test_indexer_preserves_native_order_and_weights(monkeypatch, allow_fusion):
 @pytest.mark.parametrize("tokens", [17, 129])
 def test_decode_token_limit_uses_native_rope(monkeypatch, tokens):
     # Run the real wrappers up to the token guards. Neither case should launch Triton.
-    monkeypatch.setattr(device_op, "HAS_TRITON", True)
     monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", lambda x, c, s: x + 2, raising=False)
     cos = torch.ones(tokens, 1, 1, 64, dtype=torch.bfloat16)
     sin = torch.zeros_like(cos)
@@ -259,7 +255,6 @@ def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, 
 
     fused = object()
     kernel = Mock(side_effect=[fused, RuntimeError("kernel failed")])
-    monkeypatch.setattr(device_op, "HAS_TRITON", True)
     monkeypatch.setitem(sys.modules, f"vllm_ascend.ops.triton.mistral.{module}", SimpleNamespace(**{wrapper: kernel}))
     execute = getattr(device_op.A5DeviceAdaptor, method)
     assert execute(*args, **kwargs) is fused

@@ -1258,13 +1258,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         use_rope: bool,
         decode_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if (
-            HAS_TRITON
-            and weight is not None
-            and decode_only
-            and use_rope
-            and qk_nope_head_dim == qk_rope_head_dim == 64
-        ):
+        if weight is not None and decode_only and use_rope and qk_nope_head_dim == qk_rope_head_dim == 64:
             from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
 
             assert log_positions is not None and bias is not None
@@ -1275,12 +1269,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         native_q = query
         # RoPE precedes SSMax to preserve the upstream intermediate rounding.
         if use_rope and cos is not None and sin is not None:
+            from vllm_ascend.ops.rotary_embedding import apply_mla_rope
+
             rope = native_q[..., qk_nope_head_dim:]
-            B, N, D = rope.shape
-            S = 1
-            rope = rope.view(B, N, S, D)
-            rope = torch_npu.npu_interleave_rope(rope, cos, sin)
-            native_q[..., qk_nope_head_dim:] = rope.view(B, N, D)
+            native_q[..., qk_nope_head_dim:] = apply_mla_rope(rope, cos, sin)
         if weight is not None:
             assert log_positions is not None and bias is not None
             if use_rope:
@@ -1307,13 +1299,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         full_decode: bool,
     ) -> torch.Tensor:
         qk_rope_head_dim = kv.shape[-1] - kv_lora_rank
-        if (
-            HAS_TRITON
-            and kv_lora_rank == 512
-            and qk_rope_head_dim == 64
-            and cache_dtype == torch.float8_e4m3fn
-            and full_decode
-        ):
+        if kv_lora_rank == 512 and qk_rope_head_dim == 64 and cache_dtype == torch.float8_e4m3fn and full_decode:
             from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
 
             fused = try_slice_k_rope(kv, cos, sin)
@@ -1338,7 +1324,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         """Preserve absent score weights on the query-only path."""
         if scale_weight is not None:
             assert log_positions is not None and scale_bias is not None
-            if HAS_TRITON and allow_fusion and weights is not None:
+            if allow_fusion and weights is not None:
                 from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
 
                 fused = try_fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
