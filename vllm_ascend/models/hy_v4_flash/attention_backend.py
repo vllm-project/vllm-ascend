@@ -535,30 +535,35 @@ class _SparsePrefillAttention:
 # Window rows have fewer keys, so the window path can batch more queries.
 _PREFILL_QUERY_CHUNK = 64
 _WINDOW_PREFILL_QUERY_CHUNK = 128
-# Limit wider dense blocks to the standard HY4 recall width, even for
-# custom indexers with a larger budget. Include the current partial group.
-_DENSE_PREFILL_MAX_CHUNK_KEYS = (BUDGET + 1) * RATIO
 
-# Fixed FP32 element limits per tensor, independent of TP and layer dimensions.
-# The KV products use a reference width of 576 (512 latent + 64 rotary).
-_DENSE_PREFILL_MAX_SCORE_ELEMENTS = 16 * 1024 * 1024  # 64 MiB
-_SPARSE_PREFILL_MAX_HISTORY_ELEMENTS = 8192 * 576  # 18 MiB, history rows × KV width
-_SPARSE_PREFILL_MAX_GATHER_ELEMENTS = 64 * 2048 * 576  # 288 MiB, queries × candidates × KV width
-_WINDOW_PREFILL_MAX_GATHER_ELEMENTS = 128 * 512 * 576  # 144 MiB, queries × window × KV width
+# Fixed MiB budgets for individual FP32 tensors, independent of TP and layer dimensions.
+_DENSE_PREFILL_MAX_SCORE_MIB = 64
+_SPARSE_PREFILL_MAX_HISTORY_MIB = 18
+_SPARSE_PREFILL_MAX_GATHER_MIB = 288
+_WINDOW_PREFILL_MAX_GATHER_MIB = 144
 
 
-def _prefill_gather_chunk(layer, max_queries, keys_per_query, max_elements):
+def _fp32_element_limit(budget_mib):
+    """Convert a MiB budget to a count of four-byte FP32 elements."""
+    return budget_mib * (1024**2 // 4)
+
+
+def _prefill_gather_chunk(layer, max_queries, keys_per_query, budget_mib):
     """Size a [queries, keys, KV width] gather using the current layer's dimensions."""
     elements_per_query = keys_per_query * layer.kv_width
-    rows_in_budget = max_elements // max(1, elements_per_query)
+    rows_in_budget = _fp32_element_limit(budget_mib) // max(1, elements_per_query)
     return max(1, min(max_queries, rows_in_budget))
 
 
-def _window_prefill_chunk(layer, seq_len):
+def _dense_prefill_chunk(layer, seq_len):
+    # Limit wider blocks to the standard HY4 recall width, including the current group.
+    max_chunk_keys = (BUDGET + 1) * RATIO
+    if layer.indexer is not None:
+        return _PREFILL_QUERY_CHUNK if seq_len <= max_chunk_keys else QUERY_CHUNK
     # Match the width of window_candidates, including short requests.
     window_keys = min(seq_len, layer.window)
-    limit = _WINDOW_PREFILL_QUERY_CHUNK if window_keys <= _DENSE_PREFILL_MAX_CHUNK_KEYS else QUERY_CHUNK
-    return _prefill_gather_chunk(layer, limit, window_keys, _WINDOW_PREFILL_MAX_GATHER_ELEMENTS)
+    limit = _WINDOW_PREFILL_QUERY_CHUNK if window_keys <= max_chunk_keys else QUERY_CHUNK
+    return _prefill_gather_chunk(layer, limit, window_keys, _WINDOW_PREFILL_MAX_GATHER_MIB)
 
 
 def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
@@ -567,11 +572,11 @@ def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
     # Skip the extra index_select when a full read would fetch as many rows or more.
     candidate_reads = num_queries * candidates
     history_elements = seq_len * layer.kv_width
-    reuse = candidate_reads > seq_len and history_elements <= _SPARSE_PREFILL_MAX_HISTORY_ELEMENTS
+    reuse = candidate_reads > seq_len and history_elements <= _fp32_element_limit(_SPARSE_PREFILL_MAX_HISTORY_MIB)
     # C8 Lightning Indexer dispatch requires a full QUERY_CHUNK tile.
     if use_c8_indexer:
         return reuse, QUERY_CHUNK
-    chunk = _prefill_gather_chunk(layer, _PREFILL_QUERY_CHUNK, candidates, _SPARSE_PREFILL_MAX_GATHER_ELEMENTS)
+    chunk = _prefill_gather_chunk(layer, _PREFILL_QUERY_CHUNK, candidates, _SPARSE_PREFILL_MAX_GATHER_MIB)
     return reuse, chunk
 
 
@@ -590,7 +595,7 @@ def _use_dense_prefill_gemm(layer, query, kv):
             if query_width != layer.kv_width or kv_width < layer.kv_width:
                 return False
             score_elements = local_heads * num_queries * num_keys
-            return score_elements <= _DENSE_PREFILL_MAX_SCORE_ELEMENTS
+            return score_elements <= _fp32_element_limit(_DENSE_PREFILL_MAX_SCORE_MIB)
         case _:
             return False
 
@@ -840,10 +845,7 @@ def _attend_eager(
             )
             processed_until = loop_stop
         if dense_prefill:
-            if layer.indexer is None:
-                chunk = _window_prefill_chunk(layer, seq_len)
-            elif seq_len <= _DENSE_PREFILL_MAX_CHUNK_KEYS:
-                chunk = _PREFILL_QUERY_CHUNK
+            chunk = _dense_prefill_chunk(layer, seq_len)
         early_fusion = layer.use_eager_prefill_fusions and is_prefill and snapshot is None
         sparse_prefill = None
         if use_cann_sparse:
