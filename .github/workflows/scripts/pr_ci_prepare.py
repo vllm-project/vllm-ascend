@@ -449,9 +449,10 @@ def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None
             method="PATCH",
         )
         print(f"ci-gate -> in_progress (PATCH HTTP {code})")
-        if code != 200:
+        if code == 200:
+            return
+        if code not in (403, 404, 422):
             raise RuntimeError(f"Failed to update pending check run for ci-gate (HTTP {code})")
-        return
 
     code, _ = gh_request(
         f"{API_ROOT}/repos/{repo}/check-runs",

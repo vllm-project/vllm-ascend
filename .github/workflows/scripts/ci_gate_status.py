@@ -633,10 +633,10 @@ def write_status(
     """Write ``ci-gate`` as a GitHub Actions Check Run via the Checks API."""
     output = {
         "title": verdict.description[:255],
-        "summary": summary or verdict.description,
+        "summary": (summary or verdict.description)[:65000],
     }
     existing = find_gate_check_runs(repo, sha, token)
-    in_progress = next((cr for cr in existing if cr.get("status") in ("queued", "in_progress")), None)
+    in_progress_runs = [cr for cr in existing if cr.get("status") in ("queued", "in_progress")]
 
     if verdict.state == "pending":
         payload: dict = {
@@ -645,9 +645,18 @@ def write_status(
             "external_id": GATE_CHECK_EXTERNAL_ID,
             "output": output,
         }
-        if in_progress is not None:
-            gh_request(f"{API_ROOT}/repos/{repo}/check-runs/{in_progress['id']}", token, payload, method="PATCH")
-            return
+        if in_progress_runs:
+            try:
+                gh_request(
+                    f"{API_ROOT}/repos/{repo}/check-runs/{in_progress_runs[0]['id']}",
+                    token,
+                    payload,
+                    method="PATCH",
+                )
+                return
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (403, 404, 422):
+                    raise
         gh_request(
             f"{API_ROOT}/repos/{repo}/check-runs",
             token,
@@ -664,14 +673,38 @@ def write_status(
         "external_id": GATE_CHECK_EXTERNAL_ID,
         "output": output,
     }
-    target = in_progress or (existing[0] if existing else None)
-    if target is not None:
+    # Complete ALL in-progress ci-gate check runs (parallel prepare runs for
+    # e2e/a5/main2main can each create one) so none stays spinning forever.
+    if in_progress_runs:
+        patched_any = False
+        for cr in in_progress_runs:
+            try:
+                gh_request(
+                    f"{API_ROOT}/repos/{repo}/check-runs/{cr['id']}",
+                    token,
+                    completed_payload,
+                    method="PATCH",
+                )
+                patched_any = True
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (403, 404, 422):
+                    raise
+        if patched_any:
+            return
+
+    if existing:
         try:
-            gh_request(f"{API_ROOT}/repos/{repo}/check-runs/{target['id']}", token, completed_payload, method="PATCH")
+            gh_request(
+                f"{API_ROOT}/repos/{repo}/check-runs/{existing[0]['id']}",
+                token,
+                completed_payload,
+                method="PATCH",
+            )
             return
         except urllib.error.HTTPError as exc:
-            if exc.code not in (404, 422):
+            if exc.code not in (403, 404, 422):
                 raise
+
     gh_request(
         f"{API_ROOT}/repos/{repo}/check-runs",
         token,

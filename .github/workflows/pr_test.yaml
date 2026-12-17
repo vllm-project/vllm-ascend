@@ -82,7 +82,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
-  checks: write
   contents: read
   pull-requests: read
   security-events: read
@@ -92,6 +91,13 @@ jobs:
     name: Prepare CI context
     runs-on: linux-amd64-cpu-2-hk
     timeout-minutes: 10
+    # Only prepare (which never executes PR code on repository_dispatch) gets
+    # checks: write to reset the ci-gate Check Run to in_progress; all test
+    # jobs that run untrusted PR code inherit read-only top-level permissions.
+    permissions:
+      checks: write
+      contents: read
+      pull-requests: read
     outputs:
       mode: ${{ steps.resolve.outputs.mode }}
       proceed: ${{ steps.resolve.outputs.proceed }}

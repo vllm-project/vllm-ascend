@@ -194,7 +194,7 @@ jobs:
             > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }}
             > ${{ steps.cmd.outputs.effect }} The CODEOWNERS coverage health check is never waived.
             >
-            > Queued `ci-gate` commit status re-evaluation (no CI jobs re-run; code/test failures stay red).
+            > Queued `ci-gate` re-evaluation (no CI jobs re-run; code/test failures stay red).
           reactions: rocket
 
       # ---------- Legacy check-run gate (frozen release branches like 0.34) ----------

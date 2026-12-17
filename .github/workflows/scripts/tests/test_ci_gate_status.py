@@ -638,7 +638,7 @@ class TestWriteStatusCheckRun:
         assert body["conclusion"] == "success"
         assert body["external_id"] == cgs.GATE_CHECK_EXTERNAL_ID
 
-    def test_patches_in_progress_check_run_to_completed(self, monkeypatch):
+    def test_patches_all_in_progress_check_runs_to_completed(self, monkeypatch):
         calls: list[tuple[str, str, dict | None]] = []
 
         def fake_gh(url, token, body=None, method="GET"):
@@ -652,16 +652,39 @@ class TestWriteStatusCheckRun:
                             "app": {"slug": "github-actions"},
                             "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
                             "status": "in_progress",
-                        }
+                        },
+                        {
+                            "id": 502,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "queued",
+                        },
                     ]
                 }
             return {"id": 501}
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         cgs.write_status("o/r", "abc", self._verdict("failure", "bad"), "https://example/run/2", "chk-tok")
-        assert calls[-1][0] == "PATCH"
-        assert calls[-1][1].endswith("/repos/o/r/check-runs/501")
-        assert calls[-1][2]["conclusion"] == "failure"
+        patch_urls = [u for m, u, _ in calls if m == "PATCH"]
+        assert patch_urls == [
+            "https://api.github.com/repos/o/r/check-runs/502",
+            "https://api.github.com/repos/o/r/check-runs/501",
+        ]
+        assert all(b["conclusion"] == "failure" for m, _, b in calls if m == "PATCH")
+
+    def test_pending_verdict_creates_or_patches_in_progress_check_run(self, monkeypatch):
+        methods: list[str] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            methods.append(method)
+            if "/check-runs?" in url:
+                return {"check_runs": []}
+            return {"id": 801}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("pending", "running"), "https://example/run/4", "chk-tok")
+        assert methods == ["GET", "POST"]
 
     def test_falls_back_to_post_when_patch_returns_422(self, monkeypatch):
         methods: list[str] = []

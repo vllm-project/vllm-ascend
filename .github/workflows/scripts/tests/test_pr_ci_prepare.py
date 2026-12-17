@@ -419,6 +419,38 @@ class TestPrCiPrepare(unittest.TestCase):
                 self.assertEqual((rc, out["proceed"]), (0, expected_proceed))
                 self.assertEqual(posted_contexts, expected_posts)
 
+    def test_write_gate_pending_patches_existing_and_falls_back_on_422(self) -> None:
+        existing_run = {
+            "id": 901,
+            "name": "ci-gate",
+            "app": {"slug": "github-actions"},
+            "external_id": prep.GATE_CHECK_EXTERNAL_ID,
+            "status": "in_progress",
+        }
+        # Happy path: PATCHes existing in_progress check run
+        methods: list[str] = []
+        responses = iter([(200, {"check_runs": [existing_run]}), (200, {})])
+
+        def fake_req(url, token, body=None, method=None):
+            methods.append(method or "GET")
+            return next(responses)
+
+        with mock.patch.object(prep, "gh_request", side_effect=fake_req):
+            prep.write_gate_pending("o/r", "abc", "https://example/run/1", "gh-tok")
+        self.assertEqual(methods, ["GET", "PATCH"])
+
+        # Fallback path: PATCH 422 -> POST new check run
+        methods2: list[str] = []
+        responses2 = iter([(200, {"check_runs": [existing_run]}), (422, {}), (201, {})])
+
+        def fake_req2(url, token, body=None, method=None):
+            methods2.append(method or "GET")
+            return next(responses2)
+
+        with mock.patch.object(prep, "gh_request", side_effect=fake_req2):
+            prep.write_gate_pending("o/r", "abc", "https://example/run/1", "gh-tok")
+        self.assertEqual(methods2, ["GET", "PATCH", "POST"])
+
     def test_cmd_context_validates_title_and_falls_back_to_base_repo(self) -> None:
         base_env = {
             "GITHUB_REPOSITORY": "o/r",
