@@ -84,13 +84,13 @@ matching separate addition and normalization. FP fusion is disabled for this
 entry only. The existing Step5 entry and eligibility checks retain their
 original behavior. Empty row batches do not launch a kernel.
 
-The new entry adds a rounded-residual constexpr, four stride constexprs, and
-compile-time width/epsilon matching the previous HY4 kernel. The rounded entry
-retains HY4's 1D reduction order on both contiguous and strided columns; the
-Step5 entry keeps its original singleton-row reduction.
-Existing calls use the original contiguous, unrounded specialization; dtype,
-strides and rounded-mode changes require a new compiled artifact. Runtime and
-graph capture use the same public wrapper.
+The rounded entry uses a single dense layout for HY4's 1D reduction. Each
+non-contiguous input needs a temporary contiguous device copy. Dense inputs
+are reused directly. This keeps the reduction order independent of the input
+strides on A5, including when only one input is strided. Strides no longer
+specialize the kernel. The rounded mode, width and epsilon are compile-time
+parameters. Step5 keeps its singleton-row reduction. Runtime and graph capture
+use the same public wrapper.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_rounded_add_rms_norm.py

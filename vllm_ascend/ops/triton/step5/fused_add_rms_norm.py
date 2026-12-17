@@ -21,10 +21,6 @@ def _fused_add_rms_norm_cast_kernel(
     ZERO_CENTERED: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ROUND_RESIDUAL: tl.constexpr = False,
-    X_ROW_STRIDE: tl.constexpr = 0,
-    X_COL_STRIDE: tl.constexpr = 1,
-    RESIDUAL_ROW_STRIDE: tl.constexpr = 0,
-    RESIDUAL_COL_STRIDE: tl.constexpr = 1,
     ROUNDED_WIDTH: tl.constexpr = 0,
     ROUNDED_EPS: tl.constexpr = 0.0,
 ):
@@ -51,11 +47,9 @@ def _fused_add_rms_norm_cast_kernel(
     for index in tl.range(start_row, end_row):
         row = core_id if ROUND_RESIDUAL else index
         offset = row * hidden_size + cols
-        x_offset = row * X_ROW_STRIDE + cols * X_COL_STRIDE if ROUND_RESIDUAL else offset
-        values = tl.load(x_ptr + x_offset, mask=mask, other=0.0).to(tl.float32)
+        values = tl.load(x_ptr + offset, mask=mask, other=0.0).to(tl.float32)
         if HAS_RESIDUAL:
-            residual_offset = row * RESIDUAL_ROW_STRIDE + cols * RESIDUAL_COL_STRIDE if ROUND_RESIDUAL else offset
-            residual = tl.load(residual_ptr + residual_offset, mask=mask, other=0.0)
+            residual = tl.load(residual_ptr + offset, mask=mask, other=0.0)
             values = values + residual
             if ROUND_RESIDUAL:
                 values = values.to(x_ptr.dtype.element_ty).to(tl.float32)
@@ -143,9 +137,11 @@ def rounded_add_rms_norm(
     rows, hidden_size = x.shape
     if not rows:
         return out, residual_out
+    # A5 can choose different FP32 reduction orders for strided loads.
+    # Use the same dense kernel for both layouts. Dense inputs need no copy.
     _fused_add_rms_norm_cast_kernel[(rows,)](
-        x,
-        residual,
+        x.contiguous(),
+        residual.contiguous(),
         out,
         residual_out,
         weight,
@@ -156,10 +152,6 @@ def rounded_add_rms_norm(
         ZERO_CENTERED=False,
         BLOCK_N=triton.next_power_of_2(hidden_size),
         ROUND_RESIDUAL=True,
-        X_ROW_STRIDE=x.stride(0),
-        X_COL_STRIDE=x.stride(1),
-        RESIDUAL_ROW_STRIDE=residual.stride(0),
-        RESIDUAL_COL_STRIDE=residual.stride(1),
         ROUNDED_WIDTH=hidden_size,
         ROUNDED_EPS=eps,
         enable_fp_fusion=False,
