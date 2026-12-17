@@ -1,0 +1,11 @@
+pr: 26780
+entries:
+  - category: performance
+    text: >-
+      On Ascend A3, eligible static and dynamic W8A8 models now automatically
+      fuse the attention output projection and tensor-parallel AllReduce for
+      unpadded batches of 1 to 8 decode requests with one token each.
+      Fusion requires 2, 4, 8 or 16 local ranks with direct peer access and
+      works in eager mode or with FULL ACL graphs at data parallel size 1.
+      Graph mode reuses the configured decode batch sizes without extra graph captures.
+    hardware: [A3]

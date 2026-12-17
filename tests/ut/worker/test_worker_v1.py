@@ -28,8 +28,10 @@ from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_pla
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.ops.o_proj_allreduce import OProjContext
 from vllm_ascend.utils import get_potential_max_tokens, vllm_version_is
 from vllm_ascend.worker import worker as worker_module
+from vllm_ascend.worker.v2 import o_proj
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -1730,6 +1732,144 @@ class TestNPUWorker(TestBase):
 
 
 class TestNPUWorkerWeightUpdate(TestBase):
+    def test_o_proj_candidate_requires_power_of_two_tp_up_to_16(self):
+        graph = worker_module.CUDAGraphMode
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1, decode_context_parallel_size=1, data_parallel_size=1
+            ),
+            quant_config=SimpleNamespace(get_name=lambda: "ascend"),
+            model_config=SimpleNamespace(dtype=torch.bfloat16, enable_sleep_mode=False),
+            compilation_config=SimpleNamespace(mode=o_proj.CompilationMode.NONE, cudagraph_mode=graph.NONE),
+            speculative_config=None,
+            lora_config=None,
+        )
+        for tp_size in (1, 2, 3, 4, 8, 12, 16, 32):
+            with self.subTest(tp_size=tp_size):
+                config.parallel_config.tensor_parallel_size = tp_size
+                self.assertEqual(o_proj.OProjFusion.eligible(config), tp_size in (2, 4, 8, 16))
+        config.parallel_config.tensor_parallel_size = 2
+        config.compilation_config.mode = o_proj.CompilationMode.VLLM_COMPILE
+        for mode in (graph.NONE, graph.PIECEWISE, graph.FULL_DECODE_ONLY, graph.FULL, graph.FULL_AND_PIECEWISE):
+            with self.subTest(graph_mode=mode):
+                config.compilation_config.cudagraph_mode = mode
+                self.assertEqual(
+                    o_proj.OProjFusion.eligible(config),
+                    mode in (graph.FULL_DECODE_ONLY, graph.FULL, graph.FULL_AND_PIECEWISE),
+                )
+        for option, value in (("data_parallel_size", 2), ("use_ubatching", True), ("enable_fault_tolerance", True)):
+            with self.subTest(option=option), patch.object(config.parallel_config, option, value, create=True):
+                self.assertFalse(o_proj.OProjFusion.eligible(config))
+
+    def test_o_proj_hccl_setup_requires_all_ranks(self):
+        root = object()
+        for failure in ("root", "local_init", "peer_init", "local_connect", "peer_connect", None):
+            with self.subTest(failure=failure), patch.object(o_proj, "torch") as runtime:
+                fusion = object.__new__(o_proj.OProjFusion)
+                fusion.tp = SimpleNamespace(world_size=2, rank_in_group=1, cpu_group=object())
+                fusion.context = OProjContext()
+                ctx = fusion.ctx = MagicMock()
+                if failure == "local_init":
+                    ctx.init_comm.side_effect = RuntimeError("no local buffer")
+                elif failure == "local_connect":
+                    ctx.connect.side_effect = RuntimeError("cannot connect")
+                votes = iter((None if failure == "root" else root, failure != "peer_init", failure != "peer_connect"))
+
+                def gather(peers, value, group, remote=votes):
+                    peers[:] = [next(remote), value]
+
+                runtime.distributed.all_gather_object.side_effect = gather
+                fusion._prepare_workspace()
+                ctx.root_info.assert_not_called()
+                if failure == "root":
+                    ctx.init_comm.assert_not_called()
+                else:
+                    ctx.init_comm.assert_called_once_with(1, 2, root)
+                if failure in ("root", "local_init", "peer_init"):
+                    ctx.connect.assert_not_called()
+                if failure is None:
+                    self.assertIs(fusion.context.workspace, ctx.connect.return_value)
+                else:
+                    self.assertIsNone(fusion.context.workspace)
+                    if failure != "root":
+                        ctx.close.assert_called_once_with()
+
+    def test_o_proj_hccl_stream_handoff_and_shutdown(self):
+        fusion = object.__new__(o_proj.OProjFusion)
+        fusion.context = OProjContext()
+        workspace = fusion.context.workspace = object()
+        fusion.tp = SimpleNamespace(cpu_group=object())
+        fusion.ops = []
+        fusion.ctx = MagicMock()
+        events = []
+        with patch.object(o_proj, "torch") as runtime:
+            runtime.npu.synchronize.side_effect = lambda: events.append("drain")
+            fusion.ctx.reset_stream.side_effect = lambda: events.append("unbind")
+            self.assertTrue(fusion.prepare_graph_capture())
+            self.assertTrue(fusion.prepare_graph_capture())
+            self.assertIs(fusion.context.workspace, workspace)
+            self.assertEqual(events, ["drain", "unbind", "drain", "unbind"])
+            runtime.distributed.monitored_barrier.side_effect = RuntimeError("peer timed out")
+            with self.assertRaisesRegex(RuntimeError, "peer timed out"):
+                fusion.close()
+            fusion.ctx.close.assert_not_called()
+
+    def test_o_proj_reload_failure_disables_fusion_across_tp(self):
+        for failure in ("peer_incompatible", "probe", "local_repack", "peer_repack", None):
+            with self.subTest(failure=failure), patch.object(o_proj, "torch"):
+                fusion = object.__new__(o_proj.OProjFusion)
+                fusion.context = OProjContext()
+                workspace = fusion.context.workspace = object()
+                fusion.tp = SimpleNamespace(rank_in_group=0, cpu_group=object())
+                ctx = fusion.ctx = MagicMock()
+                first, second = MagicMock(), MagicMock()
+                fusion.ops = [first, second]
+                for op in fusion.ops:
+                    op.layer.custom_op = op
+                    op.compatible.return_value = True
+                if failure == "probe":
+                    second.compatible.side_effect = AttributeError("missing weight scale")
+                elif failure == "local_repack":
+                    second.refresh.side_effect = RuntimeError("repack failed")
+                votes = iter((failure != "peer_incompatible", failure != "peer_repack"))
+                with patch.object(fusion, "_gather", side_effect=lambda ready, remote=votes: [ready, next(remote)]):
+                    fusion.refresh()
+                if failure is None:
+                    self.assertIs(fusion.context.workspace, workspace)
+                    fusion.close()
+                elif failure in ("peer_incompatible", "probe"):
+                    first.refresh.assert_not_called()
+                self.assertIsNone(first.layer.custom_op)
+                self.assertIsNone(second.layer.custom_op)
+                self.assertIsNone(fusion.context.workspace)
+                ctx.close.assert_called_once_with()
+
+    def test_o_proj_bind_requires_matching_plans_on_one_node(self):
+        fusion = object.__new__(o_proj.OProjFusion)
+        layer = SimpleNamespace(weight=SimpleNamespace(shape=(64, 256)))
+        layers = [("attn.o_proj", layer, "dynamic")]
+        plan = [("attn.o_proj", (64, 256), "dynamic")]
+        for local, peer, same_node in (
+            ([], [], True),
+            ([], plan, True),
+            (RuntimeError("format lookup failed"), plan, True),
+            (layers, [], True),
+            (layers, [("attn.o_proj", (64, 256), "static")], True),
+            (layers, plan, False),
+        ):
+            local_plan = plan if local is layers else []
+            with (
+                self.subTest(local=local, peer=peer, same_node=same_node),
+                patch.object(o_proj, "get_tp_group"),
+                patch.object(fusion, "_eligible_layers", side_effect=[local]),
+                patch.object(fusion, "_gather", return_value=[local_plan, peer]) as gather,
+                patch.object(o_proj, "in_the_same_node_as", return_value=[True, same_node]),
+                patch.object(fusion, "_prepare_workspace") as prepare,
+            ):
+                self.assertFalse(fusion.bind(None, None, None))
+                gather.assert_called_once_with(local_plan)
+                prepare.assert_not_called()
+
     def _make_worker(self, engine=None):
         from vllm_ascend.worker.worker import NPUWorker
 
