@@ -147,6 +147,7 @@ public:
     ge::graphStatus GetAttr();
     ge::graphStatus GetShapeAttrsInfoInner();
     ge::graphStatus CalcOpTiling();
+    bool UsesMpmd() const;
     void CalcVectorCoreNum();
     ge::graphStatus CalcMKSplitCoreMembasePart2Tiling();
     ge::graphStatus CalcSinkhornTiling();

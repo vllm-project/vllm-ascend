@@ -64,6 +64,8 @@ constexpr int64_t PRE_POST_ROW_WORK_SCALE = 3;
 constexpr int64_t SINKHORN_ROW_WORK_SCALE = 64;
 constexpr int64_t SINKHORN_SETUP_ITER_EQUIVALENT = 4;
 constexpr int64_t SMALL_BS_THRESHOLD = 32;
+constexpr int64_t FUSED_PREMIX_ORIGINAL_MAX_ROWS = 128;
+constexpr uint64_t AIV_PER_AIC = 2;
 constexpr uint64_t MPMD_TILING_KEY = 0;
 constexpr uint64_t ORIGINAL_TILING_KEY = 1;
 }
@@ -81,6 +83,13 @@ ge::graphStatus HcPreTiling::GetPlatformInfo()
         auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
         aivCoreNum_ = ascendcPlatform.GetCoreNumAiv();
         aicCoreNum_ = ascendcPlatform.GetCoreNumAic();
+        if (postPreNorm_) {
+            // The fused kernel launches one Cube and two Vector blocks per group.
+            OPS_ERR_IF(aicCoreNum_ == 0 || aivCoreNum_ < AIV_PER_AIC * aicCoreNum_,
+                OPS_LOG_E(context_->GetNodeName(), "HcPostPreNorm requires two AIVs per AIC"),
+                return ge::GRAPH_FAILED);
+            aivCoreNum_ = AIV_PER_AIC * aicCoreNum_;
+        }
         uint64_t ubSizePlatForm;
         ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSizePlatForm);
         ubSize_ = ubSizePlatForm;
@@ -184,6 +193,11 @@ ge::graphStatus HcPreTiling::GetShapeAttrsInfoInner()
 }
 
 
+bool HcPreTiling::UsesMpmd() const
+{
+    return tilingKey_ == MPMD_TILING_KEY;
+}
+
 void HcPreTiling::CalcVectorCoreNum()
 {
     int64_t totalCoreNum = static_cast<int64_t>(aivCoreNum_);
@@ -193,6 +207,12 @@ void HcPreTiling::CalcVectorCoreNum()
     uint64_t prePostRowWork = static_cast<uint64_t>(PRE_POST_ROW_WORK_SCALE) * d_;
     uint64_t sinkhornRowWork = static_cast<uint64_t>(SINKHORN_ROW_WORK_SCALE) * hcMult_ *
         (effectiveIterTimes + SINKHORN_SETUP_ITER_EQUIVALENT);
+    if (postPreNorm_) {
+        // Post already mixed the activation. Balance the two coefficient vectors
+        // against the residual matrix, as in the arch22 MegaMhc tiler.
+        prePostRowWork = 2 * hcMult_;
+        sinkhornRowWork = hcMult_ * hcMult_;
+    }
     uint64_t bestLatency = 0;
     uint64_t bestImbalance = 0;
     bool hasCandidate = false;
@@ -220,8 +240,8 @@ void HcPreTiling::CalcVectorCoreNum()
 
 ge::graphStatus HcPreTiling::CalcMKSplitCoreMembasePart2Tiling()
 {
-    // The fused caller already computed the premixed activation and only needs coefficients.
-    bool useOriginal = postPreNorm_ || bs_ <= SMALL_BS_THRESHOLD;
+    const int64_t originalMaxRows = postPreNorm_ ? FUSED_PREMIX_ORIGINAL_MAX_ROWS : SMALL_BS_THRESHOLD;
+    const bool useOriginal = bs_ <= originalMaxRows;
     if (useOriginal) {
         tilingKey_ = ORIGINAL_TILING_KEY;
         rowOfFormerBlock_ = CeilDiv(bs_, static_cast<int64_t>(aivCoreNum_));
@@ -252,6 +272,9 @@ ge::graphStatus HcPreTiling::CalcMKSplitCoreMembasePart2Tiling()
     int64_t squareReduceSize = rowOnceLoop * SQUARE_SUM_SIZE * sizeof(float);
     int64_t rsqrtSize = RoundUp(rowOnceLoop, BLOCK_SIZE / sizeof(float)) * sizeof(float);
     auto calcXYBufferSize = [&](int64_t rows, int64_t dFactor) -> int64_t {
+        if (postPreNorm_) {
+            return 0;
+        }
         // Both the BF16 queues and their FP32 cast buffers use the BF16 row stride.
         int64_t rowStride = RoundUp(dFactor, BLOCK_SIZE / sizeof(uint16_t));
         int64_t elements = rows * (hcMult_ + 1) * rowStride;
@@ -287,6 +310,9 @@ ge::graphStatus HcPreTiling::CalcMKSplitCoreMembasePart2Tiling()
                      postSize + base0Size + base1Size +
                      rowBrcb0Size + hcBrcb1Size + maskPatternSize + originalExtraSize;
     rowFactor_ = rowOnceLoop;
+    OPS_ERR_IF(postPreNorm_ && totalSize > static_cast<int64_t>(ubSize_),
+        OPS_LOG_E(context_->GetNodeName(), "HcPostPreNorm coefficient buffers exceed UB capacity"),
+        return ge::GRAPH_FAILED);
     if (totalSize <= ubSize_) {
         // row和d均可以在ub内全载
         dLoop_ = 1;
@@ -315,7 +341,8 @@ ge::graphStatus HcPreTiling::CalcMKSplitCoreMembasePart2Tiling()
     }
 
     // d全载,尝试搬入更多的bs
-    if (dFactor_ == d_) {
+    // Original consumes one row at a time. MPMD sizes the two coefficient batches below.
+    if (!postPreNorm_ && dFactor_ == d_) {
         while (rowFactor_ <= rowOfFormerBlock_) {
             mix0OriginSize = kBlockNum * rowFactor_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
             mix1OriginSize = kBlockNum * rowFactor_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
@@ -563,11 +590,15 @@ ge::graphStatus HcPreTiling::GetWorkspaceSize()
     RoundUp(tilingData_.get_bs(), 16) * 16 * sizeof(float), 512);
 
     uint64_t userSize = workspaceSize1 + workspaceSize2 + squareSumSize;
+    constexpr uint64_t systemReserve = 16 * 1024 * 1024;
     if (postPreNorm_) {
         tilingData_.set_mixedInputOffset(userSize);
-        userSize += static_cast<uint64_t>(bs_) * d_ * sizeof(uint16_t);
+        auto platform = platform_ascendc::PlatformAscendC(context_->GetPlatformInfo());
+        const auto systemBytes = std::max<uint64_t>(systemReserve, platform.GetLibApiWorkSpaceSize());
+        workspaceSize_ = userSize + RoundUp(bs_ * d_ * sizeof(uint16_t), 512) + systemBytes;
+        return ge::GRAPH_SUCCESS;
     }
-    uint64_t requiredSize = userSize + 16 * 1024 * 1024; // 16MB 预留缓冲
+    uint64_t requiredSize = userSize + systemReserve;
 
     constexpr uint64_t minimumWorkspaceSize = 208ULL * 1024 * 1024;
     workspaceSize_ = requiredSize > minimumWorkspaceSize ? requiredSize : minimumWorkspaceSize;
@@ -579,7 +610,7 @@ ge::graphStatus HcPreTiling::PostTiling()
 {
     context_->SetTilingKey(tilingKey_);
     context_->SetBlockDim(aicCoreNum_);
-    if (tilingKey_ == MPMD_TILING_KEY) {
+    if (UsesMpmd()) {
         auto ret = context_->SetScheduleMode(1);
         OPS_ERR_IF(ret != ge::GRAPH_SUCCESS,
             OPS_LOG_E(context_, "Failed to set schedule mode to 1 for HcPre."),

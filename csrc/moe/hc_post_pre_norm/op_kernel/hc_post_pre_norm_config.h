@@ -16,6 +16,8 @@ constexpr std::size_t kFp32OutputIndex = 5;
 constexpr std::size_t kReturnFp32AttrIndex = 5;
 constexpr uint64_t kWithFp32TilingKey = 2;
 constexpr uint64_t kWithoutFp32TilingKey = 3;
+constexpr uint64_t kMpmdWithFp32TilingKey = 4;
+constexpr uint64_t kMpmdWithoutFp32TilingKey = 5;
 }  // namespace HcPostPreNorm
 
 #endif

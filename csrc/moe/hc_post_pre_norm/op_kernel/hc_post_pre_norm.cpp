@@ -23,8 +23,9 @@ using namespace AscendC;
 namespace {
 // Keep the literal keys in TILING_KEY_IS in sync with host tiling.
 static_assert(HcPostPreNorm::kWithFp32TilingKey == 2 && HcPostPreNorm::kWithoutFp32TilingKey == 3);
+static_assert(HcPostPreNorm::kMpmdWithFp32TilingKey == 4 && HcPostPreNorm::kMpmdWithoutFp32TilingKey == 5);
 
-template <bool WriteFp32>
+template <bool WriteFp32, bool UseOriginal>
 __aicore__ inline void ProcessHcPostPreNorm(GM_ADDR residual, GM_ADDR ffn_hc_fn, GM_ADDR ffn_hc_scale,
                                             GM_ADDR ffn_hc_base, GM_ADDR attn_pre, GM_ADDR attn_out,
                                             GM_ADDR attn_post, GM_ADDR attn_comb, GM_ADDR ffn_norm_weight,
@@ -61,7 +62,7 @@ __aicore__ inline void ProcessHcPostPreNorm(GM_ADDR residual, GM_ADDR ffn_hc_fn,
   if ASCEND_IS_AIV {
     {
       TPipe pipe;
-      HcPre::HcPreMembaseKSplitCorePart2<bfloat16_t, true, false> coefficients;
+      HcPre::HcPreMembaseKSplitCorePart2<bfloat16_t, UseOriginal, false> coefficients;
       coefficients.Init(new_residual, ffn_hc_scale, ffn_hc_base, mixedInput, ffn_post, ffn_comb, attn_pre, ffn_pre,
                         userWorkspace, &tilingData, &pipe);
       coefficients.Process();
@@ -98,15 +99,22 @@ extern "C" __global__ __aicore__ void hc_post_pre_norm(GM_ADDR residual, GM_ADDR
     return;
   }
 
+  GET_TILING_DATA_WITH_STRUCT(HcPreTilingData, tilingData, tiling);
   if (TILING_KEY_IS(2)) {
-    GET_TILING_DATA_WITH_STRUCT(HcPreTilingData, tilingData, tiling);
-    ProcessHcPostPreNorm<true>(residual, ffn_hc_fn, ffn_hc_scale, ffn_hc_base, attn_pre, attn_out, attn_post,
-                              attn_comb, ffn_norm_weight, y, ffn_post, ffn_comb, ffn_pre, new_residual,
-                              y_fp32, userWorkspace, tilingData);
+    ProcessHcPostPreNorm<true, true>(
+        residual, ffn_hc_fn, ffn_hc_scale, ffn_hc_base, attn_pre, attn_out, attn_post, attn_comb, ffn_norm_weight,
+        y, ffn_post, ffn_comb, ffn_pre, new_residual, y_fp32, userWorkspace, tilingData);
   } else if (TILING_KEY_IS(3)) {
-    GET_TILING_DATA_WITH_STRUCT(HcPreTilingData, tilingData, tiling);
-    ProcessHcPostPreNorm<false>(residual, ffn_hc_fn, ffn_hc_scale, ffn_hc_base, attn_pre, attn_out, attn_post,
-                               attn_comb, ffn_norm_weight, y, ffn_post, ffn_comb, ffn_pre, new_residual,
-                               y_fp32, userWorkspace, tilingData);
+    ProcessHcPostPreNorm<false, true>(
+        residual, ffn_hc_fn, ffn_hc_scale, ffn_hc_base, attn_pre, attn_out, attn_post, attn_comb, ffn_norm_weight,
+        y, ffn_post, ffn_comb, ffn_pre, new_residual, y_fp32, userWorkspace, tilingData);
+  } else if (TILING_KEY_IS(4)) {
+    ProcessHcPostPreNorm<true, false>(
+        residual, ffn_hc_fn, ffn_hc_scale, ffn_hc_base, attn_pre, attn_out, attn_post, attn_comb, ffn_norm_weight,
+        y, ffn_post, ffn_comb, ffn_pre, new_residual, y_fp32, userWorkspace, tilingData);
+  } else if (TILING_KEY_IS(5)) {
+    ProcessHcPostPreNorm<false, false>(
+        residual, ffn_hc_fn, ffn_hc_scale, ffn_hc_base, attn_pre, attn_out, attn_post, attn_comb, ffn_norm_weight,
+        y, ffn_post, ffn_comb, ffn_pre, new_residual, y_fp32, userWorkspace, tilingData);
   }
 }
