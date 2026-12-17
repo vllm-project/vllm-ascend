@@ -29,6 +29,7 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.ascend_config import init_ascend_config
@@ -52,14 +53,15 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         threshold: int,
         long_max_wait_ms: float,
         immediate_predicate: Callable[[Request], bool] | None = None,
+        tally: QueuedWorkloadTally | None = None,
     ) -> None:
         self.policy = policy
         self.threshold = threshold
         self.long_max_wait_ms = long_max_wait_ms
         self.immediate_predicate = immediate_predicate
-        self._immediate_queue = create_request_queue(policy)
-        self._short_queue = create_request_queue(policy)
-        self._long_queue = create_request_queue(policy)
+        self._immediate_queue = create_request_queue(policy, tally)
+        self._short_queue = create_request_queue(policy, tally)
+        self._long_queue = create_request_queue(policy, tally)
         self._long_enqueue_at: dict[str, float] = {}
         self._prepend_counters = {"immediate": 0, "short": 0, "long": 0}
         self._dispatch_counters = {"immediate": 0, "short": 0, "long": 0}
@@ -357,6 +359,7 @@ def install_short_request_first_waiting_queue(
         threshold=threshold,
         long_max_wait_ms=long_max_wait_ms,
         immediate_predicate=is_recovery_request,
+        tally=scheduler.queued_workload_tally,
     )
     scheduler.waiting = queue
     logger.info(

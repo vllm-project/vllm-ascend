@@ -52,7 +52,6 @@ variants:
       TASK_QUEUE_ENABLE: '1'
       VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
       VLLM_ASCEND_ENABLE_FUSED_MC2: '1'
-      VLLM_ASCEND_BALANCE_SCHEDULING: '1'
     install:
       pip: false
       docker:
