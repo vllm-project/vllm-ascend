@@ -32,27 +32,24 @@ The Gemma 4 run used an older snapshot with the ModelSlim fix applied. The fix h
 
 ## Online serving
 
-The [upstream System One endpoint guide](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#typesafe-system-one-endpoint)
-describes the request format, question types, and limits. The accepted media fields depend on the checkpoint.
+See the [upstream System One guide](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#typesafe-system-one-endpoint) for request examples and question types.
 
-The optional [DiffusionGemma validation](https://github.com/vllm-project/vllm-ascend/pull/22665)
-exposes `POST /v1/systemone` for DiffusionGemma.
+### DiffusionGemma
+
+Use the [optional structured diffusion server](https://github.com/vllm-project/vllm-ascend/pull/22665) for `POST /v1/systemone`.
 
 ### Nemotron 3.5 Decision 8B
-
-The BF16 checkpoint uses bidirectional encoder-only attention for each question.
-The validated mode uses one read per question. Packed reads require a FlashAttention backend and return HTTP 400 on the tested Ascend backend.
-Use an environment that supplies Transformers 5.23.0 and the vLLM revision in the table.
 
 ```bash
 vllm serve nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --max-model-len 32768 --max-num-batched-tokens 32768
 ```
 
-The public JevBench split at `609a664e` returned 211/231 correct (91.34%), matching the aggregate published by NVIDIA for BF16 with separate question reads on RTX PRO 6000. All 231 requests completed.
-A separate comparison against the checkpoint's Transformers BF16 implementation matched the top option on 48/48 questions, with a maximum absolute option-probability difference of 0.01645.
-[NVIDIA model card](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)
+- Requires Transformers 5.23.0 or newer.
+- `/v1/systemone` and `/v1/decisions` accept text and score one question per read. Packed reads are unavailable on the tested Ascend backend.
 
-To serve CLEF-Omni with the validated settings, run the following command and send requests to `POST /v1/systemone`.
+### CLEF-Omni
+
+Send requests to `POST /v1/systemone`.
 
 ```bash
 vllm serve Cloudflare/clef-omni --revision 189097bdeaaaea246bd876310d4ae30f9a50415a --dtype bfloat16 --enforce-eager --max-model-len 4096
