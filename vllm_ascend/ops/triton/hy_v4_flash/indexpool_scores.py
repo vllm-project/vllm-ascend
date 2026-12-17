@@ -86,14 +86,33 @@ def _score_paged_pool(
     QUERIES: tl.constexpr,
     QUERY_TILE: tl.constexpr,
     GROUP_MAJOR: tl.constexpr,
+    TABLE_STRIDE: tl.constexpr = 0,
 ):
-    start = tl.program_id(0) * GROUP_TILE
-    group = start + tl.arange(0, GROUP_TILE)
+    # Each request owns an independent logical table and six score rows.
+    request = tl.program_id(1)
+    query = query + request * QUERIES * HEADS * WIDTH
+    head_weight = head_weight + request * QUERIES * HEADS
+    visible = visible + request * QUERIES
+    scores = scores + request * QUERIES * MAX_GROUPS
+    block_table = block_table + request * TABLE_STRIDE
+    first = tl.program_id(0) * GROUP_TILE
     qid = tl.arange(0, QUERY_TILE)
     end_group = tl.load(visible + qid, qid < QUERIES, -1) // RATIO
     recall = (end_group > BUDGET) & (qid < QUERIES)
     max_visible = tl.max(tl.where(recall, end_group, 0), axis=0)
-    if start < max_visible:
+    # Persistent workers stride over live tiles only. The single-request
+    # caller still needs a full row because it uses a dense torch.topk.
+    stop = tl.minimum(max_visible, MAX_GROUPS).to(tl.int32)
+    if not TABLE_STRIDE:
+        if first >= stop:
+            unused = first + tl.arange(0, GROUP_TILE)
+            tl.store(
+                scores + qid[:, None] * MAX_GROUPS + unused[None, :],
+                float("-inf"),
+                (qid[:, None] < QUERIES) & (unused[None, :] < MAX_GROUPS),
+            )
+    for start in range(first, stop, tl.num_programs(0) * GROUP_TILE):
+        group = start + tl.arange(0, GROUP_TILE)
         lane = tl.arange(0, WIDTH)
         live = (group < max_visible) & (group < MAX_GROUPS)
         address = pool_key_addresses(block_table, group, lane, live, ROW_WIDTH, PAGE_SIZE, RATIO, WIDTH // RATIO)
@@ -132,12 +151,6 @@ def _score_paged_pool(
             BUDGET,
             GROUP_TILE,
             GROUP_MAJOR,
-        )
-    else:
-        tl.store(
-            scores + qid[:, None] * MAX_GROUPS + group[None, :],
-            float("-inf"),
-            (qid[:, None] < QUERIES) & (group[None, :] < MAX_GROUPS),
         )
 
 
@@ -183,7 +196,7 @@ def write_pool_scores(query, weights, cache, table, visible, page_size, max_grou
         and budget == _GROUP_MAJOR_BUDGET
     )
     group_tile = _GROUP_MAJOR_TILE if group_major else _GROUP_TILE
-    _score_paged_pool[(triton.cdiv(max_groups, group_tile),)](
+    _score_paged_pool[(triton.cdiv(max_groups, group_tile), 1)](
         query,
         weights,
         cache,
@@ -220,3 +233,73 @@ def select_pool_candidates(scores, visible, max_groups, ratio, budget):
     dense = torch.arange(sparse.shape[-1], device=visible.device).expand_as(sparse)
     dense = dense.masked_fill(dense > visible[:, None], -1)
     return torch.where((cutoff > budget)[:, None], sparse, dense)
+
+
+@triton.jit
+def _stable_pool_ids(scores, visible, ordered, GROUPS: tl.constexpr, TILE: tl.constexpr):
+    # TopK supplies only the FP32 threshold. Its choice among ties is irrelevant.
+    row = tl.program_id(0)
+    stop = tl.minimum(tl.load(visible + row) // 4, GROUPS).to(tl.int32)
+    if stop > 511:
+        lane = tl.arange(0, 512)
+        # Retain the best 512 values after each merge. Only the 511th
+        # threshold is needed; a second pass resolves ties in logical order.
+        best = tl.full((512,), float("-inf"), tl.float32)
+        for offset in range(0, stop, 1536):
+            col = offset + tl.arange(0, 2048)
+            chunk = tl.load(scores + row * GROUPS + col, (col < stop) & (col < offset + 1536), float("-inf"))
+            merged = tl.extra.cann.extension.insert_slice(chunk, best, [1536], [512], [1])
+            ranked = tl.extra.cann.extension.sort(merged, dim=0, descending=True)
+            best = tl.extra.cann.extension.extract_slice(ranked, [0], [512], [1])
+        threshold = tl.min(tl.where(lane < 511, best, float("inf")), 0)
+        remaining = 511 - tl.sum(((lane < 511) & (best > threshold)).to(tl.int32), 0)
+        written = 0
+        for start in range(0, stop, TILE):
+            group = start + tl.arange(0, TILE)
+            valid = group < stop
+            score = tl.load(scores + row * GROUPS + group, valid, float("-inf"))
+            tied = (valid & (score == threshold)).to(tl.int32)
+            keep = valid & ((score > threshold) | ((tied != 0) & (tl.cumsum(tied, 0) <= remaining)))
+            rank = written + tl.cumsum(keep.to(tl.int32), 0)
+            tl.store(ordered + row * 511 + rank - 1, group, keep & (rank <= 511))
+            remaining -= tl.sum(tied, 0)
+            written += tl.sum(keep.to(tl.int32), 0)
+
+
+def select_batched_pool(query, weights, cache, tables, visible, page_size, max_groups):
+    "Score the authoritative BF16 sidecar without repacking or rounding scores."
+    from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import expand_ordered_c8_candidates
+
+    batch, queries = visible.shape
+    assert queries == 6 and query.shape == (batch * 6, 16, 128) and weights.shape == query.shape[:2]
+    assert tables.shape[0] == batch and tables.stride(1) == 1 and page_size % 4 == 0
+    assert query.is_contiguous() and weights.is_contiguous() and cache.is_contiguous()
+    visible = visible.contiguous()
+    cache = cache.view(torch.bfloat16)
+    scores = torch.empty((batch * queries, max_groups), device=query.device, dtype=torch.float32)
+    _score_paged_pool[(4, batch)](
+        query,
+        weights,
+        cache,
+        tables,
+        visible,
+        scores,
+        max_groups,
+        128,
+        16,
+        cache.shape[-1],
+        page_size,
+        4,
+        511,
+        64,
+        6,
+        8,
+        True,
+        tables.stride(0),
+        num_warps=1,
+        enable_fp_fusion=False,
+        multibuffer=False,
+    )
+    ordered = torch.full((batch * queries, 511), -1, dtype=torch.int32, device=query.device)
+    _stable_pool_ids[(visible.numel(),)](scores, visible, ordered, max_groups, 2048, num_warps=1)
+    return expand_ordered_c8_candidates(ordered, visible, 4, 511)
