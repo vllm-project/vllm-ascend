@@ -213,28 +213,7 @@ def _qsa_gbsa_attention_torch_impl(
             p = torch.softmax(logits, dim=-1)
             ctx = p @ v_sel  # [gq, d]
             out_acc[r, h * qh_per_kv:(h + 1) * qh_per_kv] = ctx
-            if not getattr(_qsa_gbsa_attention_torch_impl, "_probed2", False):
-                _qsa_gbsa_attention_torch_impl._probed2 = True
-                with open("/logs/qsa_probe2.txt", "w") as _pf:
-                    _pf.write(f"r={r} h={h} cnt={cnt} ntok={token_ids.numel()} "
-                              f"vis={vis} qpos={qpos} "
-                              f"ksel mean={k_sel.mean().item():.5f} "
-                              f"vsel mean={v_sel.mean().item():.5f} "
-                              f"logits max={logits.max().item():.4f} "
-                              f"p sum={p.sum().item():.4f} ctx mean={ctx.mean().item():.5f}")
-
     out_f = out_acc.to(output.dtype)
-    if not getattr(_qsa_gbsa_attention_torch_impl, "_probed", False):
-        _qsa_gbsa_attention_torch_impl._probed = True
-        try:
-            with open("/logs/qsa_probe.txt", "w") as _pf:
-                _pf.write(f"rows={rows} out mean={out_f.float().mean().item():.6f} "
-                          f"std={out_f.float().std().item():.6f} nan={torch.isnan(out_f.float()).any().item()} "
-                          f"maxabs={out_f.float().abs().max().item():.4f} "
-                          f"query mean={query.float().mean().item():.6f} "
-                          f"qstd={query.float().std().item():.6f} qnan={torch.isnan(query.float()).any().item()}")
-        except Exception:
-            pass
     output.copy_(out_f)
     return output
 

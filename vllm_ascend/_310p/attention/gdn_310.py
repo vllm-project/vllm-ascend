@@ -285,29 +285,6 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 )
 
                 state_rows = ssm_state.view(ssm_state.shape[0], -1)
-                from vllm_ascend._310p.ops.fla.fused_recurrent_gated_delta_rule import (
-                    fused_recurrent_gated_delta_rule_pytorch as _gdn_ref,
-                )
-                try:
-                    _ref_out, _ = _gdn_ref(
-                        q=query_non_spec, k=key_non_spec, v=value_non_spec, g=g_non_spec,
-                        beta=beta_non_spec, initial_state=initial_state,
-                        cu_seqlens=non_spec_query_start_loc, ssm_state_indices=None,
-                        use_qk_l2norm_in_kernel=True,
-                    )
-                    _d = (core_attn_out_non_spec.float() - _ref_out.float()).abs().max().item()
-                    _c = torch.corrcoef(torch.stack([
-                        core_attn_out_non_spec.float().flatten(),
-                        _ref_out.float().flatten()]))[0, 1].item()
-                    import pickle as _pkl
-                    with open('/logs/gdn_verify.bin', 'ab') as _f:
-                        _pkl.dump({'diff_max': _d, 'corr': _c,
-                                  'absmax': float(core_attn_out_non_spec.float().abs().max()),
-                                  'ref_absmax': float(_ref_out.float().abs().max())}, _f)
-                except Exception as _e:
-                    import pickle as _pkl2
-                    with open('/logs/gdn_verify.bin', 'ab') as _f2:
-                        _pkl2.dump({'error': repr(_e)[:200]}, _f2)
                 state_rows.index_copy_(
                     0,
                     non_spec_state_indices_tensor,
