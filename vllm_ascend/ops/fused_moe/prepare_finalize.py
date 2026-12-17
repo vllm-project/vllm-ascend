@@ -36,6 +36,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
@@ -466,29 +467,18 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         ctx = get_forward_context()
         if ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE or ctx.ubatch_slices or ctx.dp_metadata is None:
             return None
-        # All ranks must make the same decision from the shared CPU metadata.
-        sizes = ctx.dp_metadata.num_tokens_across_dp_cpu
-        if sizes.device.type != "cpu" or sizes.numel() != cfg.dp_size:
+        if not getattr(cfg.dp_group.device_communicator, "supports_uneven_dp", False):
             return None
-        splits = sizes.tolist()
+        # Forced routing caches a device tensor per row count. Keep padded shapes.
+        if get_ascend_config().enable_force_eplb or ctx.dp_metadata.local_sizes is None:
+            return None
+        splits = ctx.dp_metadata.get_chunk_sizes_across_dp_rank()
+        if splits is None or len(splits) != cfg.dp_size:
+            return None
         smallest, largest = min(splits), max(splits)
         if smallest <= 0 or smallest == largest or largest != _EXTRA_CTX.max_tokens_across_dp:
             return None
-        backend = getattr(torch_npu, "distributed", None)
-        if not hasattr(backend, "all_gather_into_tensor_uneven") or not hasattr(
-            backend, "reduce_scatter_tensor_uneven"
-        ):
-            return None
         return splits
-
-    def _gather_uneven(self, x: torch.Tensor, splits: list[int]) -> torch.Tensor:
-        group = self.moe_config.dp_group
-        assert x.shape[0] == splits[group.rank_in_group]
-        out = x.new_empty((sum(splits), *x.shape[1:]))
-        torch_npu.distributed.all_gather_into_tensor_uneven(
-            out, x.contiguous(), output_split_sizes=splits, group=group.device_group
-        )
-        return out
 
     def can_use_flat_ep(self) -> bool:
         return (
@@ -627,14 +617,10 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         self._dp_splits = self._uneven_dp_splits()
         if self._dp_splits is not None:
             self.num_tokens = hidden_states.shape[0]
-            return MoEPrepareOutput(
-                hidden_states=self._gather_uneven(hidden_states, self._dp_splits),
-                router_logits=self._gather_uneven(router_logits, self._dp_splits),
-                mc2_mask=None,
-                padded_hidden_states_shape=None,
-                pertoken_scale=None,
+            hidden_states, router_logits = self.moe_config.dp_group.all_gatherv(
+                [hidden_states, router_logits], dim=0, sizes=self._dp_splits
             )
-        if self.moe_config.dp_size > 1:
+        elif self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
 
             self.num_tokens = hidden_states.shape[0]
@@ -772,14 +758,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             return get_ep_group().reduce_scatter(hidden_states, dim=0)[: self.num_tokens]
 
         if self._dp_splits is not None:
-            out = hidden_states.new_empty((self.num_tokens, *hidden_states.shape[1:]))
-            torch_npu.distributed.reduce_scatter_tensor_uneven(
-                out,
-                hidden_states.contiguous(),
-                input_split_sizes=self._dp_splits,
-                group=self.moe_config.dp_group.device_group,
-            )
-            return out
+            return self.moe_config.dp_group.reduce_scatterv(hidden_states, dim=0, sizes=self._dp_splits)
 
         if self.moe_config.pcp_size > 1:
             hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)
