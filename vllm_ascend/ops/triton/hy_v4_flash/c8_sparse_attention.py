@@ -159,6 +159,7 @@ def _read_c8_rows(
     TABLE_COLUMN_STRIDE: tl.constexpr = 1,
     POSITIONS_PER_REQUEST: tl.constexpr = 1,
     value_output=None,
+    output_slots=None,
 ):
     i = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     in_bounds = i < count
@@ -186,15 +187,76 @@ def _read_c8_rows(
     latent = (value * scale[:, :, None]).reshape((ROWS, LATENT))
     if value_output is not None:
         latent = latent.to(output.dtype.element_ty)
-    dst = i[:, None] * (LATENT + ROPE)
-    tl.store(output + dst + lane[None, :], latent, in_bounds[:, None])
+    output_live = in_bounds
+    dst_row = i
+    if output_slots is not None:
+        dst_row = tl.load(output_slots + i, live, -1)
+        output_live = live & (dst_row >= 0)
+    dst = dst_row[:, None] * (LATENT + ROPE)
+    tl.store(output + dst + lane[None, :], latent, output_live[:, None])
     if value_output is not None:
         tl.store(value_output + i[:, None] * LATENT + lane[None, :], latent, in_bounds[:, None])
     r = tl.arange(0, ROPE)
     rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0)
     if value_output is None:
         rope = rope.to(tl.float32)
-    tl.store(output + dst + LATENT + r[None, :], rope, in_bounds[:, None])
+    tl.store(output + dst + LATENT + r[None, :], rope, output_live[:, None])
+
+
+def copy_c8_rows_to_bf16(cache, block_table, block_size, positions, output_slots, output):
+    """Restore selected C8 rows directly into persistent BF16 ring slots.
+
+    Negative positions/slots leave the destination unchanged. Reuse the common
+    FP32 dequantizer, rounding once at its BF16 store, without a dense scratch KV.
+    """
+    if not (
+        cache.device.type == "npu"
+        and cache.ndim == 2
+        and cache.dtype == torch.uint8
+        and cache.is_contiguous()
+        and cache.shape[-1] >= C8_ROW_BYTES
+        and cache.shape[-1] % 4 == 0
+        and cache.storage_offset() % 4 == 0
+        and block_size in (64, 128)
+        and positions.ndim == 2
+        and positions.is_contiguous()
+        and positions.dtype in (torch.int32, torch.int64)
+        and output_slots.shape == positions.shape
+        and output_slots.is_contiguous()
+        and output_slots.dtype in (torch.int32, torch.int64)
+        and block_table.ndim == 2
+        and block_table.shape[0] == positions.shape[0]
+        and block_table.dtype in (torch.int32, torch.int64)
+        and output.ndim == 2
+        and output.shape[-1] == _LATENT + _ROPE
+        and output.dtype == torch.bfloat16
+        and output.is_contiguous()
+        and all(t.device == cache.device for t in (block_table, positions, output_slots, output))
+    ):
+        raise ValueError("C8 ring copy requires paged NPU C8 rows, batched indices and contiguous BF16 output")
+    if positions.numel():
+        _read_c8_rows[(triton.cdiv(positions.numel(), _ROWS_PER_PROGRAM),)](
+            cache,
+            cache.view(torch.bfloat16),
+            cache.view(torch.float32),
+            block_table,
+            positions,
+            output,
+            positions.numel(),
+            cache.shape[-1],
+            block_size,
+            _LATENT,
+            _ROPE,
+            SFA_QSFA_TILE_SIZE,
+            _ROWS_PER_PROGRAM,
+            block_table.stride(0),
+            block_table.stride(1),
+            positions.shape[1],
+            output_slots=output_slots,
+            num_warps=1,
+            enable_fp_fusion=False,
+            enable_graph_optimize=False,
+        )
 
 
 def gather_c8_rows(cache, block_table, block_size, positions, *, output=None):

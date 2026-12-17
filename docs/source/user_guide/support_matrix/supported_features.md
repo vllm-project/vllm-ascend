@@ -20,7 +20,7 @@ You can check the [support status of vLLM V1 Engine][v1_user_guide]. Below is th
 | Async output                  | 🟢 Functional    | CI needed                                                                |
 | Beam search                   | 🔵 Experimental  | CI needed                                                                |
 | Guided Decoding               | 🟢 Functional    | [vllm-ascend#177][guided_decoding]                                       |
-| Tensor Parallelism               | 🟢 Functional    | Make TP >4 work with graph mode.                                         |
+| Tensor Parallelism               | 🟢 Functional    | Functional, including TP >4 with graph mode; see [Graph Mode][graph_mode]. |
 | Pipeline Parallelism             | 🟢 Functional    | See [Pipeline Parallel][pipeline_parallel]. An end-to-end tutorial is planned. |
 | Expert Parallelism            | 🟢 Functional    | Supports asynchronous EPLB with the Ascend STAIR policy as the default; see [EPLB][eplb]. |
 | Data Parallelism                 | 🟢 Functional    | Data Parallel support for Qwen3 MoE.                                     |

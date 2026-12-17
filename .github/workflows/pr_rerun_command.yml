@@ -73,7 +73,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: rerun command failed: you do not have permission. Only the PR author or users with triage+ permission can trigger /rerun.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci rerun` permission denied
+            > Only the PR author or users with triage+ permission can trigger `/ci rerun`.
           reactions: confused
 
       - name: Fail if unauthorized
@@ -97,7 +100,10 @@ jobs:
             {
               echo "rerun_count=0"
               echo "comment_body<<CMTEOF"
-              echo "[Bot]: rerun completed. No workflow runs found for this commit."
+              echo "***"
+              echo "> [!NOTE]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci rerun\` completed"
+              echo "> No workflow runs found for this commit."
               echo "CMTEOF"
             } >> "$GITHUB_OUTPUT"
             exit 0
@@ -178,28 +184,29 @@ jobs:
           # Build comment body
           {
             echo "comment_body<<CMTEOF"
-            if [ -n "$RERUNNED_FAILED" ] || [ -n "$RERUNNED_FULL" ]; then
-              echo "[Bot]: rerun completed."
-              echo ""
-              if [ -n "$RERUNNED_FAILED" ]; then
-                echo "**Rerun (failed jobs only):**$RERUNNED_FAILED"
-                echo ""
-              fi
-              if [ -n "$RERUNNED_FULL" ]; then
-                echo "**Rerun (full workflow):**$RERUNNED_FULL"
-                echo ""
-              fi
+            echo "***"
+            if [ -n "$FAILED" ]; then
+              echo "> [!CAUTION]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci rerun\` finished with errors"
+            elif [ -n "$RERUNNED_FAILED" ] || [ -n "$RERUNNED_FULL" ]; then
+              echo "> [!TIP]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci rerun\` triggered"
+            else
+              echo "> [!NOTE]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci rerun\` completed"
+              echo "> No failed jobs found for this commit."
+            fi
+            if [ -n "$RERUNNED_FAILED" ]; then
+              echo "> **Rerun (failed jobs only):**"
+              printf '%s\n' "$RERUNNED_FAILED" | sed '/^$/d; s/^/> /'
+            fi
+            if [ -n "$RERUNNED_FULL" ]; then
+              echo "> **Rerun (full workflow):**"
+              printf '%s\n' "$RERUNNED_FULL" | sed '/^$/d; s/^/> /'
             fi
             if [ -n "$FAILED" ]; then
-              if [ -z "$RERUNNED_FAILED" ] && [ -z "$RERUNNED_FULL" ]; then
-                echo "[Bot]: rerun completed."
-                echo ""
-              fi
-              echo "**Failed:**$FAILED"
-              echo ""
-            fi
-            if [ -z "$RERUNNED_FAILED" ] && [ -z "$RERUNNED_FULL" ] && [ -z "$FAILED" ]; then
-              echo "[Bot]: rerun completed. No failed jobs found."
+              echo "> **Failed:**"
+              printf '%s\n' "$FAILED" | sed '/^$/d; s/^/> /'
             fi
             echo "CMTEOF"
           } >> "$GITHUB_OUTPUT"

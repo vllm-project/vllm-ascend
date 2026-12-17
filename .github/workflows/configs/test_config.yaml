@@ -41,6 +41,14 @@
 curated_tests:
   kvpp:
     - tests/e2e/pull_request/two_card/test_kvpp.py
+  # CI pipeline smoke suite: the minimal UT + E2E pair a pipeline-only PR
+  # runs (selection_mode.py mode "smoke") to exercise selection, routing,
+  # runner allocation, execution and gate reporting end to end. Keep it at
+  # one file per lane: the point is machinery health, not coverage. The E2E
+  # file must route to the default pools (one_card -> a2-1), not to A5.
+  smoke:
+    - tests/ut/config/test_ascend_config.py
+    - tests/e2e/pull_request/one_card/test_linear_quantization.py
   # A5 (Ascend 950) curated test suite
   a5:
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
@@ -51,6 +59,7 @@ curated_tests:
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
+    - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
     - tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py
     - tests/e2e/pull_request/one_card/test_flash_attn_precision.py
     - tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py
