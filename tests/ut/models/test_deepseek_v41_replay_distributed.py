@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 import torch
 import torch.distributed as dist
@@ -83,7 +84,7 @@ def _batch(segments, width, prefill, idle=False, cached=0):
     # map to the same request state. Offsets index the packed local batch.
     starts, ends = np.array(segments, dtype=np.int32).T
     lens = ends - starts
-    offsets = np.zeros(len(lens) + 1, dtype=np.int32)
+    offsets: npt.NDArray[np.int32] = np.zeros(len(lens) + 1, dtype=np.int32)
     np.cumsum(lens, out=offsets[1:])
     positions = torch.zeros(width, dtype=torch.long)
     positions[: offsets[-1]] = torch.cat([torch.arange(begin, end) for begin, end in segments]) + cached
