@@ -343,9 +343,7 @@ def test_waiting_scan_memoizes_prompt_key_once_per_request():
     # The selection scan hashes each waiting request once and memoizes the
     # key on the request; later scans and admissions reuse it (SGLang
     # pre-computes the equivalent key once at arrival).
-    with patch(
-        "vllm_ascend.core.history_req_lens_scheduler.prompt_key", side_effect=prompt_key
-    ) as hash_mock:
+    with patch("vllm_ascend.core.history_req_lens_scheduler.prompt_key", side_effect=prompt_key) as hash_mock:
         assert queue.peek_request() is hit  # scan: one hash per waiting request
         assert queue.pop_request() is hit  # pinned pop + admission: no re-hash
         assert queue.pop_request() is miss  # re-scan + admission: no re-hash
@@ -463,10 +461,7 @@ def test_install_is_idempotent():
 
     queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
 
-    assert (
-        install_history_req_lens_waiting_queue(scheduler, max_db_size=128, window_size=3)
-        is queue
-    )
+    assert install_history_req_lens_waiting_queue(scheduler, max_db_size=128, window_size=3) is queue
 
 
 def test_install_rejects_non_fcfs_scheduler():
@@ -506,9 +501,7 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled):
         scheduler.requests = {}
         scheduler.schedule = lambda *args, **kwargs: None
         scheduler._free_request = lambda *args, **kwargs: None
-        scheduler.kv_cache_manager = SimpleNamespace(
-            allocate_slots=lambda *args, **kwargs: None
-        )
+        scheduler.kv_cache_manager = SimpleNamespace(allocate_slots=lambda *args, **kwargs: None)
 
     with (
         patch.object(AsyncScheduler, "__init__", initialize_async_scheduler),

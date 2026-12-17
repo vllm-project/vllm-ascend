@@ -619,8 +619,7 @@ def install_history_req_lens_waiting_queue(
     _install_retraction_rewrap_hook(scheduler, db)
     _install_step_schedule_tracker(scheduler)
     logger.info(
-        "HistoryReqLens waiting queue and retract ordering installed: "
-        "max_db_size=%d, window_size=%d",
+        "HistoryReqLens waiting queue and retract ordering installed: max_db_size=%d, window_size=%d",
         max_db_size,
         window_size,
     )

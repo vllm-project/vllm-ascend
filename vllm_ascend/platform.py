@@ -1527,8 +1527,7 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
             )
         if scheduler_extension_config.batch_job_sched_config.enabled:
             raise ValueError(
-                "HistoryReqLens scheduling cannot be enabled with batch_job_sched_config. "
-                "Please disable one of them."
+                "HistoryReqLens scheduling cannot be enabled with batch_job_sched_config. Please disable one of them."
             )
         if kv_role == "kv_consumer":
             raise ValueError(
