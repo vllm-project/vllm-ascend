@@ -1,0 +1,20 @@
+pr: 26281
+entries:
+  - category: feature
+    text: >-
+      Users can now deploy Kimi K3.1 with disaggregated layerwise HiSparse KV
+      transfer (`MooncakeConnectorV2` with `use_layerwise=true` and
+      `transfer_backend="memfabric"`) stacked with Prefill-side PP/DCP/PCP,
+      layerwise `AscendStoreConnector` KV pooling (`memcache` or `mooncake`),
+      and native CPU `OffloadingConnector` on Model Runner V2.
+    model: kimi-k3.1
+    hardware: [A3, A5]
+  - category: bugfix
+    text: >-
+      Fixed a startup AssertionError in Model Runner V2 KV block zeroing when
+      HiSparse is enabled on models with strided indexer caches, a concurrent
+      multi-request `aclnnIndexPutImpl` SIGSEGV in HiSparse residency updates,
+      and a PP handshake metadata rejection when `OffloadingConnector` is
+      stacked with PP-disaggregated connectors in `MultiConnector`.
+    model: kimi-k3.1
+    hardware: [A3, A5]

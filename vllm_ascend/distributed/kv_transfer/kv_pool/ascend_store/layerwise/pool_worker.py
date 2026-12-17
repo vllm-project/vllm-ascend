@@ -433,20 +433,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 if self.use_block_key_layerwise
                 else self._global_group_alloc_size(group_id)
             )
-            # Byte offsets within each GVA object:
-            #   PP: stages have distinct keys, so no PP byte offset is added.
-            #   DCP (shard-major): ranks sharing head_or_tp_rank (put_step>1)
-            #       hold different context shards of the same logical block
-            #       and share ONE region; shard d's payload starts at d * shard_stride
-            #       within [d * shard_stride, (d+1) * shard_stride), where the stride
-            #       is the group byte total aligned up to the GVA hugepage
-            #       size (unaligned strides yield misaligned GVA addresses).
-            #       With put_step == 1 every rank owns a distinct region key
-            #       and no shard separation is needed.
+            # PP stages and independently keyed DCP shards start at byte zero.
+            # Only shards sharing one GVA need a rank-specific offset.
             layer_byte_offset = 0
             gbl = self.group_block_len.get(group_id) or []
             if not self.use_block_key_layerwise and gbl and group_num_layers > 0:
-                if self.dcp_size > 1 and self.put_step > 1:
+                keys = getattr(self, "layerwise_keys", None)
+                separate = keys is not None and keys.uses_dcp_keys(group_id)
+                if self.dcp_size > 1 and self.put_step > 1 and not separate:
                     # Derive shard origins from the same aligned allocation size.
                     shard_stride = group_page_size // self.dcp_size
                     shard_idx = self.dcp_rank

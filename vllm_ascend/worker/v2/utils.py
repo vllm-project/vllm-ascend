@@ -49,7 +49,17 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 if layer_name in runner_only_attn_layers:
                     continue
                 layer_obj = static_forward_context[layer_name]
-                layer_caches[layer_name] = layer_obj.kv_cache
+                kv_cache = layer_obj.kv_cache
+                # HiSparse indexer layers bind a dense alias covering
+                # (num_blocks - 1) * stride + 1 physical pages over the shared slab.
+                # Slice back to logical block stride before passing to KVBlockZeroer.
+                hisparse_stride = getattr(layer_obj, "hisparse_block_stride", 1)
+                if hisparse_stride > 1:
+                    if isinstance(kv_cache, torch.Tensor):
+                        kv_cache = kv_cache[::hisparse_stride]
+                    elif isinstance(kv_cache, (tuple, list)):
+                        kv_cache = tuple(t[::hisparse_stride] if isinstance(t, torch.Tensor) else t for t in kv_cache)
+                layer_caches[layer_name] = kv_cache
                 excluded_cache_components.update(
                     (layer_name, i) for i in getattr(layer_obj, "static_kv_cache_components", ())
                 )

@@ -7,17 +7,55 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy
+from dataclasses import replace
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
 
 
+def _update_residency(residency, updates, request_ids, request_state_indices):
+    """Scatter page transitions without mixed int64/int32 advanced indexing on NPU."""
+    groups, _, pages_per_row = residency.shape
+    batch_rows = {req_id: i for i, req_id in enumerate(request_ids)}
+    rows, pages = [], []
+    blocks = [[] for _ in range(groups)]
+    for req_id, update in updates.items():
+        rows.extend([batch_rows[req_id]] * len(update.pages))
+        pages.extend(update.pages)
+        for target, source in zip(blocks, update.block_ids, strict=True):
+            if len(source) != len(update.pages):
+                raise ValueError("HiSparse residency needs one block per updated page")
+            target.extend(source)
+    if not pages:
+        return
+    if min(pages) < 0 or max(pages) >= pages_per_row:
+        raise ValueError("HiSparse residency page is outside the request row")
+    # One H2D copy. Keep the request-slot mapping on the device and update
+    # every resident group in-place, including zero IDs for host-only pages.
+    data = async_tensor_h2d([rows, pages, *blocks], device=residency.device, dtype=torch.int32)
+    states = request_state_indices.index_select(0, data[0].long())
+    columns = states.long() * pages_per_row + data[1]
+    residency.view(groups, -1).scatter_(1, columns.expand(groups, -1).contiguous(), data[2:])
+
+
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     async_restore = False
     _restore_executor = None
+
+    def start_step(self, metadata, request_state_indices, request_ids=None, num_tokens=0):
+        updates = metadata.residency_updates
+        if updates:
+            # Core still owns DMA, fences and request registration. Only
+            # replace its final index_put_ on the residency table.
+            metadata = replace(metadata, residency_updates={})
+        super().start_step(metadata, request_state_indices, request_ids, num_tokens)
+        if updates:
+            assert self.residency is not None and request_state_indices is not None and request_ids is not None
+            _update_residency(self.residency, updates, request_ids, request_state_indices)
 
     def initialize(
         self,

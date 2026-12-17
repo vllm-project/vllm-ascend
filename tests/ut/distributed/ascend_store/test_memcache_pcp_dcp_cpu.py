@@ -165,8 +165,10 @@ class TestMemcachePCPDCP(unittest.TestCase):
             specs.append(SimpleNamespace(layer_names=["state"], kv_cache_spec=_MambaSpec()))
         return specs
 
-    def bind(self, *, pcp=8, dcp=8, tp=1, pp=4, mamba=True, **kwargs):
+    def bind(self, *, pcp=8, dcp=8, tp=1, pp=4, mamba=True, kimi=False, **kwargs):
         config = self.config(pcp=pcp, dcp=dcp, tp=tp, pp=pp, **kwargs)
+        if kimi:
+            config.model_config.hf_config = Mock(model_type="kimi_k31")
         specs = self.groups(mamba=mamba)
         return self.production["MemcacheBackend"].bind_layerwise_keys(
             vllm_config=config,
@@ -175,6 +177,16 @@ class TestMemcachePCPDCP(unittest.TestCase):
             use_hybrid=mamba,
             grouped_block_size=self.production["infer_group_block_sizes"](16, specs, dcp_size=dcp),
         )
+
+    def test_kimi_dcp_publication_is_per_token_shard(self):
+        for pcp in (1, 2):
+            with self.subTest(pcp=pcp):
+                keys = self.bind(kimi=True, tp=2, pcp=pcp, dcp=2, pp=2)
+                writers = {keys.make_full_key(0, "hash", 0, pp, rank % pcp, rank) for pp in (0, 1) for rank in (0, 1)}
+                self.assertEqual(len(writers), 4)
+                self.assertCountEqual(keys.make_hit_check_keys(0, "hash", 1), writers)
+                self.assertEqual(len(keys.make_hit_check_keys(1, "hash", 2)), 4 * pcp)
+                self.assertNotIn("@dcp_rank:", keys.make_full_key(1, "hash", 0, 0))
 
     def test_all_eight_shards_survive_real_byte_round_trip(self):
         keys = self.bind(mamba=False)
@@ -355,7 +367,9 @@ class TestMemcachePCPDCP(unittest.TestCase):
         ]
         sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)
         namespace = self.production["_cp_layout_namespace"]
+        config.model_config._ascend_kimi_pool_model_hash = _config_hash(config.model_config)
         expected = namespace(config, SimpleNamespace(kv_cache_groups=groups), sizes)
+        config.model_config.worker_local = True
         config.cache_config.block_size = 1024
         self.assertEqual(namespace(config, SimpleNamespace(kv_cache_groups=worker_groups), sizes), expected)
         self.assertEqual(config.cache_config.block_size, 1024)
@@ -366,6 +380,20 @@ class TestMemcachePCPDCP(unittest.TestCase):
         builder = self.bind(tp=8, pcp=1, dcp=8)
         self.assertTrue(builder.namespace.startswith("memcache-cp-v2:"))
         self.assertNotIn("@dcp_rank:", builder.make_full_key(1, "hash", 0, 0))
+
+    def test_scheduler_and_worker_use_resolved_recurrent_page_span(self):
+        config = self.config(pcp=1, dcp=2, tp=2)
+        groups = self.groups()
+        groups[1].kv_cache_spec.block_size = 2944
+        layout = SimpleNamespace(kv_cache_groups=groups)
+        namespace = self.production["_cp_layout_namespace"]
+        config.cache_config.mamba_block_size = 128
+        scheduler_key = namespace(config, layout, [32, 2944])
+        self.assertEqual(config.cache_config.mamba_block_size, 128)
+        config.cache_config.mamba_block_size = 2944
+        self.assertEqual(scheduler_key, namespace(config, layout, [32, 2944]))
+        groups[1].kv_cache_spec.block_size = 1536
+        self.assertNotEqual(scheduler_key, namespace(config, layout, [32, 1536]))
 
     def test_bulk_state_objects_also_get_a_fresh_namespace(self):
         namespace = self.production["build_pool_key_namespace"]

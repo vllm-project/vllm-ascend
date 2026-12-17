@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Exercise inherited worker synchronization without replacing Core methods."""
 
+from dataclasses import dataclass
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -172,13 +173,50 @@ def test_worker_extends_core_dma_setup(monkeypatch):
     assert calls == ["core", "ascend"]
 
 
-def test_worker_inherits_core_step_dma_and_finish():
+def test_worker_inherits_core_dma_and_finish():
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
-    for name in ("start_step", "_submit_dma_descriptors", "finish_forward"):
+    for name in ("_submit_dma_descriptors", "finish_forward"):
         assert getattr(AscendHiSparseConnectorWorker, name) is getattr(HiSparseConnectorWorker, name)
+
+
+@pytest.mark.parametrize("page_count", [0, 1, 2, 25])
+def test_worker_delegates_step_then_scatters_residency(monkeypatch, page_count):
+    from vllm_ascend.hisparse import worker
+
+    @dataclass
+    class Metadata:
+        residency_updates: dict
+
+    updates = {}
+    if page_count:
+        updates["b"] = NS(pages=list(range(page_count)), block_ids=([0] * page_count, list(range(page_count))))
+        updates["a"] = NS(pages=[2], block_ids=([7], [8]))
+    metadata = Metadata(updates)
+    state = worker.AscendHiSparseConnectorWorker.__new__(worker.AscendHiSparseConnectorWorker)
+    state.residency = torch.full((2, 4, 128), -1, dtype=torch.int32)
+    expected = state.residency.clone()
+    indices = torch.tensor([3, 1], dtype=torch.int64)
+    calls = []
+
+    def start_step(self, meta, slots, ids, num_tokens):
+        assert not meta.residency_updates
+        assert slots is indices and ids == ["a", "b"] and num_tokens == 2
+        assert torch.equal(self.residency, expected)
+        calls.append("core")
+
+    monkeypatch.setattr(worker._core.HiSparseConnectorWorker, "start_step", start_step)
+    monkeypatch.setattr(worker, "async_tensor_h2d", torch.tensor)
+    state.start_step(metadata, indices, ["a", "b"], 2)
+    if page_count:
+        expected[0, 1, :page_count] = 0
+        expected[1, 1, :page_count] = torch.arange(page_count)
+        expected[:, 3, 2] = torch.tensor([7, 8])
+    assert torch.equal(state.residency, expected)
+    assert calls == ["core"]
+    assert metadata.residency_updates is updates
 
 
 def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch):

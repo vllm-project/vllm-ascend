@@ -7,6 +7,7 @@ import ctypes
 import numpy as np
 import pytest
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import ChunkedTokenDatabase
 
@@ -81,6 +82,14 @@ def test_unsharded_object_contains_group_payload_without_global_padding(layer_en
             copied_bytes += int(size)
             assert copied_bytes <= allocated
     assert copied_bytes == allocated
+
+
+def test_independent_dcp_key_contains_one_aligned_shard():
+    worker = _worker([[32, 8]], dcp_size=2, dcp_rank=1)
+    worker.layerwise_keys = LayerwiseKeyBuilder(make_base_key=lambda *_: "key", pp_size=2, dcp_size=2)
+    builder = worker._build_group_layer_builders()[0]
+    assert builder.page_size_bytes == worker._global_group_alloc_size(0) == 2 * 1024 * 1024
+    assert builder.layer_byte_offset == 0
 
 
 @pytest.mark.parametrize("offset", [0, 23])

@@ -11,6 +11,7 @@ from dataclasses import replace
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     derive_canonical_mappings,
 )
@@ -96,6 +97,50 @@ def _make_int8_block_view(
     )
 
 
+def _try_coalesce_adjacent_parts(
+    parts: tuple[torch.Tensor, ...],
+    part_block_bytes: tuple[int, ...],
+    num_blocks: int,
+    factor: int,
+    bytes_per_physical_block: int,
+) -> torch.Tensor | None:
+    """Merge adjacent same-storage component views into one contiguous physical-block view."""
+    if len(parts) <= 1:
+        return None
+    required_blocks = num_blocks * factor
+    storage_ptr = parts[0].untyped_storage().data_ptr()
+    stride_bytes: int | None = None
+    for part in parts:
+        if part.ndim < 1 or part.shape[0] < required_blocks or part.untyped_storage().data_ptr() != storage_ptr:
+            return None
+        expected_stride = 1
+        for size, stride in zip(reversed(part.shape[1:]), reversed(part.stride()[1:])):
+            if size > 1 and stride != expected_stride:
+                return None
+            expected_stride *= size
+        part_stride_bytes = part.stride(0) * part.element_size()
+        if stride_bytes is None:
+            stride_bytes = part_stride_bytes
+        elif part_stride_bytes != stride_bytes:
+            return None
+    assert stride_bytes is not None
+    if stride_bytes < bytes_per_physical_block or (factor > 1 and stride_bytes != bytes_per_physical_block):
+        return None
+    ordered = sorted(zip(parts, part_block_bytes), key=lambda item: item[0].data_ptr())
+    for (prev_part, prev_bytes), (next_part, _) in zip(ordered, ordered[1:]):
+        if prev_part.data_ptr() + prev_bytes != next_part.data_ptr():
+            return None
+    first_part = ordered[0][0]
+    byte_offset = first_part.storage_offset() * first_part.element_size()
+    raw = torch.empty(0, dtype=torch.int8, device=first_part.device).set_(first_part.untyped_storage())
+    return torch.as_strided(
+        raw,
+        (num_blocks, bytes_per_physical_block * factor),
+        (stride_bytes * factor, 1),
+        byte_offset,
+    )
+
+
 def _canonicalize_split_cache(
     cache_parts: Sequence[torch.Tensor],
     num_blocks: int,
@@ -139,6 +184,10 @@ def _canonicalize_split_cache(
                 f"component_bytes={part_block_bytes}, "
                 f"page_size_bytes={unpadded_page_size_bytes}"
             )
+        factor = unpadded_page_size_bytes // bytes_per_physical_block
+        merged = _try_coalesce_adjacent_parts(parts, part_block_bytes, num_blocks, factor, bytes_per_physical_block)
+        if merged is not None:
+            return ((merged, unpadded_page_size_bytes),)
         selected = tuple(zip(parts, part_block_bytes))
 
     bytes_per_physical_block = sum(size for _, size in selected)
@@ -185,7 +234,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                 layer_spec = per_layer_specs.get(layer_name, group_spec)
                 layer_cache = kv_caches[layer_name]
                 if (isinstance(layer_spec, AttentionSpec) and not isinstance(layer_cache, torch.Tensor)) or (
-                    isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, tuple)
+                    isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, (list, tuple))
                 ):
                     requires_layout_adaptation = True
                     break
@@ -300,8 +349,8 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                     else:
                         raise TypeError(f"Unsupported KV cache type for {layer_name}: {type(layer_cache).__name__}")
                 elif isinstance(layer_spec, MambaSpec):
-                    if not isinstance(layer_cache, tuple) or not layer_cache:
-                        raise TypeError(f"Mamba KV cache for {layer_name} must be a non-empty tuple")
+                    if not isinstance(layer_cache, (list, tuple)) or not layer_cache:
+                        raise TypeError(f"Mamba KV cache for {layer_name} must be a non-empty list or tuple")
                     unpadded_page_size_bytes = sum(
                         math.prod(state.shape[1:]) * state.element_size() for state in layer_cache
                     )
@@ -342,6 +391,12 @@ class AscendOffloadingConnector(OffloadingConnector):
     """vLLM OffloadingConnector with an Ascend layout adapter."""
 
     connector_worker: OffloadingConnectorWorker | None
+
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        """MultiConnector broadcasts the PD peer map. CPU offload is local to each PP worker."""
+        pass
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
