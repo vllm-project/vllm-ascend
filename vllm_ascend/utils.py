@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import functools
+import importlib.util
 import json
 import math
 import os
@@ -547,6 +548,29 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
         vendor_lib_path = os.path.join(vendor_path, "op_api", "lib")
         if os.path.exists(vendor_lib_path):
             _prepend_env_path("LD_LIBRARY_PATH", vendor_lib_path)
+
+
+def bootstrap_flashinfer_op_env() -> None:
+    """Import flashinfer before CANN snapshots ``ASCEND_CUSTOM_OPP_PATH``.
+
+    The INT8-GQA paged attention operators ship in the flashinfer wheel,
+    which registers its vendor directories into ``ASCEND_CUSTOM_OPP_PATH``
+    at import time. CANN reads that variable once, at the first NPU call in
+    the process, but the attention path only imports the package lazily at
+    its first forward -- long after weight loading and KV cache profiling
+    have initialized CANN. Importing here lands the registration before
+    the snapshot. No-op when the wheel is not installed.
+    """
+    if importlib.util.find_spec("flashinfer") is None:
+        return
+    try:
+        import flashinfer  # noqa: F401
+    except Exception:
+        logger.warning(
+            "flashinfer package found but failed to import; "
+            "the INT8 KV cache (C8) path will not be available. "
+            "Fix or uninstall the flashinfer package if this is unexpected."
+        )
 
 
 def _custom_pad(x, pad_dims):
