@@ -76,8 +76,10 @@ run of one platform cannot erase a failure on another. The `ci-gate` check reads
 the label live and fails with a message telling the author to fix the failure
 and retry with the failed test names (see the notes below; a bare `/ci nightly`
 dispatches nothing). Whenever the verdict is block or clear, the bot
-re-runs only the `ci-gate` job - never the NPU jobs and never the whole run - so
-unrelated code or test failures stay red and their results are not reset.
+dispatches `ci-gate-evaluate` so `ci-gate` is re-derived in place (on frozen
+release branches it re-runs only the legacy `ci-gate` job) - never the NPU
+jobs and never the whole run - so unrelated code or test failures stay red and
+their results are not reset.
 
 Notes:
 
@@ -112,9 +114,10 @@ Notes:
   alone starts no E2E run, so the new head has no `ci-gate` check until one is
   requested.
 - Removing the label by hand does not by itself re-evaluate an existing
-  `ci-gate` check (the workflow does not trigger on `unlabeled`). Re-run the
-  failed `ci-gate` job from the Actions page, or comment `/ci rerun`. The next
-  non-presmoke nightly completion re-applies the label if the failure persists.
+  `ci-gate` check run (no workflow triggers on `unlabeled`). Comment `/ci run`
+  (or submit a review / trigger another gate evaluation) to refresh `ci-gate`.
+  The next non-presmoke nightly completion re-applies the label if the failure
+  persists.
 
 ## Trigger tests from your PR
 
