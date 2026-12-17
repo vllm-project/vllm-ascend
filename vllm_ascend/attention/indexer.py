@@ -472,7 +472,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_indexer.k_cache = self.k_cache
 
         model_type = get_current_vllm_config().model_config.hf_config.model_type
-        self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
+        self.is_rope_neox_style = getattr(type(vllm_indexer), "is_rope_neox_style", model_type != "glm_moe_dsa")
+        self.rope_dim_at_end = getattr(type(vllm_indexer), "rope_dim_at_end", False)
         self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
 
         # Cache-write gathers for parallel layouts: PCP all-gathers every
@@ -782,6 +783,38 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 cache_scatter_indices,
             )
 
+    def _apply_rope(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Apply the indexer's checkpoint layout to both Q and K."""
+        dim = self.qk_rope_head_dim
+        if not dim:
+            return x
+
+        # HY4 stores [NoPE, RoPE]. The Triton kernel starts at column zero,
+        # so pass just the rotary tail and retain the full-row path for other models.
+        at_end = getattr(self, "rope_dim_at_end", False)
+        if HAS_TRITON:
+            rotated = rope_forward_triton_siso(
+                x[..., -dim:].contiguous() if at_end else x,
+                cos.view(-1, dim),
+                sin.view(-1, dim),
+                rope_dim=dim,
+                is_neox_style=self.is_rope_neox_style,
+            )
+            if not at_end:
+                return rotated
+        else:
+            pe = x[..., -dim:] if at_end else x[..., :dim]
+            cos = cos.view(-1, 1, 1, dim)
+            sin = sin.view(-1, 1, 1, dim)
+            if at_end and not self.is_rope_neox_style:
+                rotated = torch_npu.npu_interleave_rope(pe.contiguous().unsqueeze(2), cos, sin).squeeze(2)
+            else:
+                rotated = torch_npu.npu_rotary_mul(pe.unsqueeze(2), cos, sin).squeeze(2)
+            if not at_end:
+                return torch.cat((rotated, x[..., dim:]), dim=-1)
+
+        return torch.cat((x[..., :-dim], rotated), dim=-1)
+
     def _project_k(
         self,
         hidden_states: torch.Tensor,
@@ -802,27 +835,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         k_li = self.k_norm(k_li).unsqueeze(1)
         k_li = k_li.view(-1, 1, self.head_dim)
 
-        if self.qk_rope_head_dim and HAS_TRITON:
-            cos = cos.view(-1, self.qk_rope_head_dim)
-            sin = sin.view(-1, self.qk_rope_head_dim)
-            k_li = rope_forward_triton_siso(
-                k_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-            )
-        elif self.qk_rope_head_dim:
-            k_li_pe, k_li_nope = torch.split(
-                k_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-            )
-
-            cos = cos.view(-1, 1, 1, self.qk_rope_head_dim)
-            sin = sin.view(-1, 1, 1, self.qk_rope_head_dim)
-
-            k_li_pe = k_li_pe.unsqueeze(2)
-            k_li_pe = torch_npu.npu_rotary_mul(k_li_pe, cos, sin)
-            k_li_pe = k_li_pe.squeeze(2)
-
-            k_li = torch.cat([k_li_pe, k_li_nope], dim=-1)  # [b*s,128]
-
-        return k_li, indexer_weights
+        return self._apply_rope(k_li, cos, sin), indexer_weights
 
     def forward_k(
         self,
@@ -1038,21 +1051,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         else:
             q_li, _ = self.wq_b(q_c)
         q_li = q_li.view(-1, self.n_head, self.head_dim)
-        if self.qk_rope_head_dim and HAS_TRITON:
-            q_li = rope_forward_triton_siso(
-                q_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-            )
-        elif self.qk_rope_head_dim:
-            q_li_pe, q_li_nope = torch.split(
-                q_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-            )
-
-            q_li_pe = q_li_pe.unsqueeze(2)
-            q_li_pe = torch_npu.npu_rotary_mul(q_li_pe, cos, sin)
-            q_li_pe = q_li_pe.squeeze(2)
-            q_li = torch.cat([q_li_pe, q_li_nope], dim=-1)
-
-        return q_li
+        return self._apply_rope(q_li, cos, sin)
 
     def _forward_q(
         self,

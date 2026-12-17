@@ -10,6 +10,7 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.ut.base import TestBase
 from vllm_ascend.attention.indexer import (
+    AscendHiSparseIndexerBackend,
     AscendSFAIndexerBackend,
     AscendSFAIndexerMetadata,
 )
@@ -24,8 +25,9 @@ class TestAscendSFAIndexerBackend(TestBase):
         sharded.start()
         self.addCleanup(sharded.stop)
 
-    def _make_vllm_indexer(self):
-        mock_indexer = MagicMock()
+    def _make_vllm_indexer(self, mock_indexer=None):
+        if mock_indexer is None:
+            mock_indexer = MagicMock()
         mock_indexer.config = SimpleNamespace()
         mock_indexer.n_head = 64
         mock_indexer.head_dim = 128
@@ -90,6 +92,62 @@ class TestAscendSFAIndexerBackend(TestBase):
 
         self.assertFalse(indexer.is_rope_neox_style)
         self.assertTrue(indexer.use_torch_npu_lightning_indexer)
+
+    @patch("vllm_ascend.attention.indexer.get_current_vllm_config")
+    @patch("vllm_ascend.attention.indexer.get_ascend_config")
+    def test_hy4_indexer_rotates_interleaved_tail(self, mock_ascend, mock_vllm):
+        from vllm_ascend.models.hy_v4.attention import Indexer
+
+        mock_ascend.return_value.is_sparse_li_c8_layer.return_value = False
+        mock_ascend.return_value.is_sparse_li_c4_layer.return_value = False
+        config = mock_vllm.return_value
+        config.model_config.hf_config.model_type = "hy_v4_vl"
+        config.model_config.dtype = torch.bfloat16
+        config.parallel_config.prefill_context_parallel_size = 1
+        config.parallel_config.decode_context_parallel_size = 1
+        config.cache_config.cache_dtype = "auto"
+
+        # A quarter turn maps each adjacent pair (a, b) to (-b, a).
+        def quarter_turn(x, cos, sin):
+            real, imag = x.unflatten(-1, (-1, 2)).unbind(-1)
+            return torch.stack((-imag, real), dim=-1).flatten(-2)
+
+        def triton_rope(x, cos, sin, *, rope_dim, is_neox_style):
+            self.assertFalse(is_neox_style)
+            self.assertTrue(x.is_contiguous())
+            self.assertEqual(x.shape[-1], rope_dim)
+            return quarter_turn(x, cos, sin)
+
+        def expected(x):
+            result = x.clone()
+            result[..., 64::2] = -x[..., 65::2]
+            result[..., 65::2] = x[..., 64::2]
+            return result
+
+        for backend in (AscendSFAIndexerBackend, AscendHiSparseIndexerBackend):
+            model = Indexer.__new__(Indexer)
+            nn.Module.__init__(model)
+            self._make_vllm_indexer(model)
+            model.k_norm = nn.Identity()
+            model.n_head = 2
+            indexer = backend(model, qk_rope_head_dim=64)
+            for use_triton, tokens in ((True, 1), (True, 3), (False, 1), (False, 3)):
+                with self.subTest(backend=backend.__name__, triton=use_triton, tokens=tokens):
+                    q = torch.arange(tokens * 2 * 128, dtype=torch.float32).view(tokens, 2, 128)
+                    kw = torch.arange(tokens * 130, dtype=torch.float32).view(tokens, 130)
+                    cos = torch.zeros(tokens, 1, 1, 64)
+                    sin = torch.ones_like(cos)
+                    with (
+                        patch("vllm_ascend.attention.indexer.HAS_TRITON", use_triton),
+                        patch("vllm_ascend.attention.indexer.rope_forward_triton_siso", triton_rope),
+                        patch("torch_npu.npu_interleave_rope", quarter_turn, create=True),
+                        patch.object(indexer.wq_b, "forward", return_value=(q.clone(), None)),
+                    ):
+                        query = indexer._project_q(q, q, cos, sin)
+                        key, weights = indexer._project_k(q, cos, sin, projected_kw=kw.clone())
+                    torch.testing.assert_close(query, expected(q))
+                    torch.testing.assert_close(key, expected(kw[:, None, :128]))
+                    torch.testing.assert_close(weights, kw[:, 128:])
 
     @patch("vllm_ascend.attention.indexer.get_current_vllm_config")
     @patch("vllm_ascend.attention.indexer.get_ascend_config")
