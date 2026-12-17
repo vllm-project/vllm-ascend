@@ -21,7 +21,7 @@
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| kv, scores | Input | [tokens,width] projections | FP32 | contiguous |
+| kv, scores | Input | [tokens,width] projections | FP32 | dense feature axis, row stride >= width |
 | state_cache | Input/Output | [blocks,32,2*width] ring values/scores | FP32 | contiguous |
 | metadata | Input | starts, lengths, output bases, input bases, block IDs | INT32 | contiguous [5,requests] |
 | out | Output | caller-owned token-aligned output | BF16 | contiguous [tokens,width] |
@@ -47,7 +47,7 @@
   Inputs do not alias out/state. State mutation follows the ordering above.
 - Both the BF16 pooling boundary before RMSNorm and the BF16 norm boundary
   before bias addition must be preserved.
-- HEAD_DIM and algorithm/branch flags remain constexpr. The fused C2
+- HEAD_DIM, KV_STRIDE, SCORE_STRIDE and algorithm/branch flags remain constexpr. The fused C2
   `rms_eps` and cache block bounds are runtime values; scheduler scalars
   suppress value specialization. `rms_eps` is passed as a float and does not
   need integer specialization controls. The legacy non-token-aligned path
@@ -63,15 +63,17 @@
 - Warmup covers the model width, both `HAS_PREV_ROWS` branches and both
   `FUSE_TOKEN_NORM` branches. Fused normalization covers BF16/FP32 weights;
   bias may be absent, BF16 or FP32. The non-fused dummy norm pointer is BF16
-  and has no bias. There are 14 logical keys per model width, not a measured
-  backend compilation count. Predecessor pointers are `None`
+  and has no bias. The two production projection layouts (compact rows and
+  split views with row stride 2*width) produce 28 logical keys per model width,
+  not a measured backend compilation count. Predecessor pointers are `None`
   for the non-PCP signature. All tensor metadata represents aligned production
   buffers. Request/group counts and cache bounds remain dynamic, so they
   do not expand the compile-key domain. Grid size is supplied to both paths.
 - This registration covers token-aligned ratio-2 pooling only. The legacy
   projection/pooling entry points and separate `_cache_update_kernel` keep
-  their existing launch policies. Unaligned input views can still compile
-  lazily.
+  their existing launch policies. Other row strides and unaligned input views
+  can still compile lazily. Model callers using normalize=False omit norm_w and
+  norm_b to preserve the upstream unnormalized-output contract.
 
 ## Origin and Differences
 

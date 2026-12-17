@@ -8,9 +8,13 @@
 - **Formula**: `n = bf16(x * rsqrt(mean(x*x) + eps) * weight)`; when bias is
   loaded, materialize `n = bf16(fp32(n) + bias)`; apply interleaved
   partial RoPE to the final R columns and round its result to BF16; let
-  `scale = max(abs(key)) / 127`; quantize with FP32 scale and nearest-even
-  rounding into [-127,127], then store scale in FP16. A zero post-RoPE row
-  produces zero key and zero scale.
+  `abs_max = max(abs(key))`, `scale = abs_max * (1.0 / 127)`; set
+  `safe_max = abs_max` for a nonzero row and 1 otherwise.
+  `denom = maximum(abs(key), safe_max)` requests a vector division without
+  changing the per-token quantization factor. Round `fp32(key) * (127 / denom)`
+  to nearest-even, convert to INT32, clamp into [-127,127], narrow to INT8
+  and store the contiguous key row. Store scale in FP16. A zero post-RoPE
+  row produces zero key and zero scale.
 - **Algorithm flow**: one program per token; validate physical slot on device;
   normalize, rotate, quantize and scatter to that unique slot. Invalid slots
   perform no writes. No intermediate global buffers are allocated.
@@ -74,8 +78,9 @@
 - **Differences**: fuses these operations; retains BF16 boundaries and the FP32
   quantization scale, including the separate BF16 boundary before bias addition.
   No model projection GEMM is fused. Packed/folded caches retain the baseline.
-- **Accuracy reference**: native NPU RMSNorm, interleaved RoPE and dynamic
-  quantization on identical inputs, with in-place bias addition after native
+- **Accuracy reference**: native NPU RMSNorm, production
+  `DeviceOperator.apply_partial_rotary_inplace` with FP32 angles and native
+  dynamic quantization on identical inputs, with in-place bias addition after native
   RMSNorm when loaded. INT8 outputs must match exactly under the
   declared contract. FP16 scales use rtol=2^-9, atol=2^-9, max error<=0.1,
   with at least 99% of elements within combined tolerance. Unwritten cache
@@ -96,8 +101,9 @@ The optional test-only `--dsv41-model-config` reads index_head_dim,
 qk_rope_head_dim, head_dim and rms_norm_eps from the deployed config.json
 (or its text_config). Without it, the dimensions are explicitly labelled
 interface-example. Tests cover loaded zero/nonzero bias, strided bias,
-rounding ties, zero and small scales, and graph replay after changing slots,
-including invalid coordinates and untouched physical padding.
+rounding ties (including half-absmax inputs), zero and small scales,
+and graph replay after changing slots, including invalid coordinates and
+untouched physical padding.
 
 ## Example
 

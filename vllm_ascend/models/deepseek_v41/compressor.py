@@ -17,10 +17,13 @@ from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a
 
 
 class DeepseekV41Compressor(nn.Module):
+    c2_projection_weight: torch.Tensor | None
+
     def __init__(self, config, ratio, vllm_config=None, prefix="compressor"):
         super().__init__()
         self.ratio = ratio
         self.width = config.head_dim
+        self.register_buffer("c2_projection_weight", None, persistent=False)
         dim = config.hidden_size
         self.wkv = nn.Linear(dim, self.width, bias=False, dtype=torch.float32 if ratio == 2 else torch.bfloat16)
         self.norm = RMSNorm(self.width, eps=config.rms_norm_eps, dtype=torch.bfloat16)
@@ -63,7 +66,24 @@ class DeepseekV41Compressor(nn.Module):
 
         self._ring_num_cores = _cube_core_num()
 
-    def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices):
+    def refresh_c2_projection_weight(self):
+        with torch.no_grad():
+            weight = self.c2_projection_weight
+            if weight is None:
+                weight = self.wkv.weight.new_empty((2 * self.width, self.wkv.in_features), dtype=torch.bfloat16)
+                self.c2_projection_weight = weight
+            weight[: self.width].copy_(self.wgate.weight)
+            weight[self.width :].copy_(self.wkv.weight)
+
+    def project_c2(self, hidden_states):
+        from vllm_ascend.models.deepseek_v41.input_projections import c2_project
+
+        weight = self.c2_projection_weight
+        assert weight is not None
+        score, kv = c2_project(hidden_states, weight).split(self.width, dim=-1)
+        return kv, score
+
+    def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices, normalize=True):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected
 
         ring_state = cast(torch.Tensor, self.state_cache.kv_cache)
@@ -77,10 +97,11 @@ class DeepseekV41Compressor(nn.Module):
             num_cores=self._ring_num_cores,
             prev_rows=prev_rows,
             prev_row_indices=prev_row_indices,
-            norm_w=self.norm.weight,
-            norm_b=self.norm.bias if getattr(self.norm, "bias_loaded", False) else None,
-            rms_eps=self.norm.variance_epsilon,
+            norm_w=self.norm.weight if normalize else None,
+            norm_b=self.norm.bias if normalize and getattr(self.norm, "bias_loaded", False) else None,
+            rms_eps=self.norm.variance_epsilon if normalize else 1e-20,
         )
+        # Normalization, when requested, is already performed by the pool kernel.
         return pooled
 
     def forward(self, x):

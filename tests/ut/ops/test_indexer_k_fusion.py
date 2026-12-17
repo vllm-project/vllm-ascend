@@ -329,6 +329,7 @@ class TestCompressorModelNormDispatch(unittest.TestCase):
             "vllm.v1.kv_cache_interface",
             "vllm_ascend.attention.dsa_v41",
             "vllm_ascend.core.kv_cache_interface",
+            "vllm_ascend.core.kv_cache_compat",
             "vllm_ascend.models.deepseek_v41.cache_config",
         )
         with patch.dict("sys.modules", {name: MagicMock() for name in names}):

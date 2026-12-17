@@ -77,20 +77,27 @@ def _assert_float_accuracy(actual, expected, dtype):
 
 
 def _native_reference(k_pre, weight, eps, cos, sin, bias=None):
-    # Match the production baseline, not a translation of the Triton algorithm.
+    # Import after Triton ops to avoid a circular import; register on the
+    # selected device before using the actual model baseline.
+    from vllm_ascend.device.device_op import DeviceOperator
+    from vllm_ascend.utils import enable_custom_op
+
+    assert enable_custom_op(), "Native indexer reference requires Ascend custom ops"
+    assert hasattr(torch.ops._C_ascend, "inplace_partial_rotary_mul"), "Native partial RoPE is unavailable"
     normalized, _ = torch_npu.npu_rms_norm(k_pre.contiguous(), weight.contiguous(), eps)
     if bias is not None:
         normalized.add_(bias)
+    width = normalized.shape[-1]
     rotary_dim = cos.shape[-1]
-    key = normalized.clone()
-    rotated = torch_npu.npu_rotary_mul(
-        normalized[:, None, None, -rotary_dim:].contiguous(),
+    key = normalized.clone().view(-1, 1, width)
+    DeviceOperator.apply_partial_rotary_inplace(
+        key,
         cos.reshape(-1, 1, 1, rotary_dim).contiguous(),
         sin.reshape(-1, 1, 1, rotary_dim).contiguous(),
-        rotary_mode="interleave",
+        start=width - rotary_dim,
+        end=width,
     )
-    key[:, -rotary_dim:] = rotated.reshape(-1, rotary_dim)
-    quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
+    quantized, scale = torch_npu.npu_dynamic_quant(key.squeeze(1), dst_type=torch.int8)
     return quantized, scale.reshape(-1).half()
 
 
@@ -202,22 +209,23 @@ def test_indexer_matches_native_chain(tokens, layout, slot_dtype, weight_dtype, 
 
 
 @ORDINARY_CACHE_ONLY
-@pytest.mark.parametrize("magnitude", [1.0, 2**-20, 2**10])
+@pytest.mark.parametrize(
+    "magnitude,half_range_peak",
+    [(1.0, None), (2**-20, None), (2**10, None), (1.0, 4.21875), (1.0, 4.09375), (1.0, 4.90625)],
+)
 @torch.no_grad()
-def test_indexer_quantization_ties_and_scale_ranges(magnitude, dsv41_dimensions):
+def test_indexer_quantization_ties_and_scale_ranges(magnitude, half_range_peak, dsv41_dimensions):
     width, rotary_dim, _, eps = dsv41_dimensions
     if width < 8:
         pytest.skip("Tie vector requires at least eight columns")
     projection = torch.ones(1, width, dtype=torch.bfloat16, device="npu")
     weight = torch.zeros(width, dtype=torch.bfloat16, device="npu")
-    weight[:8] = (
-        torch.tensor(
-            [127, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, -127],
-            dtype=torch.bfloat16,
-            device="npu",
-        )
-        * magnitude
-    )
+    if half_range_peak is None:
+        tie_values = [127, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, -127]
+    else:
+        peak = half_range_peak
+        tie_values = [peak, peak / 2, -peak / 2, -peak, peak / 4, -peak / 4, 0, 0]
+    weight[:8] = torch.tensor(tie_values, dtype=torch.bfloat16, device="npu") * magnitude
     cos = torch.ones(1, rotary_dim, device="npu")
     sin = torch.zeros_like(cos)
     slots = torch.tensor([[0, 0]], dtype=torch.int32, device="npu")

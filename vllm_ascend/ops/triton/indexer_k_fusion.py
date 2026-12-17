@@ -22,14 +22,6 @@ from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 INT8_QUANT_MAX = 127.0  # Symmetric INT8 dynamic quantization uses [-127, 127].
 
 
-@triton.jit
-def _round_even(value):
-    lower = tl.floor(value)
-    fraction = value - lower
-    lower_is_odd = (lower.to(tl.int32) & 1) != 0
-    return lower + ((fraction > 0.5) | ((fraction == 0.5) & lower_is_odd)).to(tl.float32)
-
-
 # Specialize on vector dimensions, weight/RoPE column strides and the fixed
 # quantization algorithm. Row/slot addressing and cache bounds stay dynamic so
 # changing row layouts or cache allocations does not add scalar-value variants.
@@ -118,16 +110,22 @@ def _indexer_k_norm_rope_int8_store_kernel(
         ).to(tl.float32)
         rotated_even = (even_values * cos_values - odd_values * sin_values).to(tl.bfloat16).to(tl.float32)
         rotated_odd = (odd_values * cos_values + even_values * sin_values).to(tl.bfloat16).to(tl.float32)
-        abs_max = tl.maximum(tl.max(tl.abs(rotated_even), 0), tl.max(tl.abs(rotated_odd), 0))
-        scale = abs_max / QUANT_MAX
-        # Quantize with FP32 scale; only the published scale is converted to FP16.
-        # Zero-row semantics must be checked against the deployed native operator.
-        divisor = tl.where(abs_max > 0.0, scale, 1.0)
-        quant_even = tl.minimum(tl.maximum(_round_even(rotated_even / divisor), -QUANT_MAX), QUANT_MAX)
-        quant_odd = tl.minimum(tl.maximum(_round_even(rotated_odd / divisor), -QUANT_MAX), QUANT_MAX)
+        # Keep one token per program and reconstruct its contiguous key row.
+        values = tl.reshape(tl.join(rotated_even, rotated_odd), (HEAD_DIM,))
+        abs_values = tl.abs(values)
+        abs_max = tl.max(abs_values, 0)
+        # Calculate the dequantization scale and quantization multiplier
+        # independently. The vector denominator is identical in every lane.
+        scale = abs_max * (1.0 / QUANT_MAX)
+        safe_max = tl.where(abs_max > 0.0, abs_max, 1.0)
+        denom = tl.maximum(abs_values, safe_max)
+        inv_scale = QUANT_MAX / denom
+        rounded = tl.extra.cann.libdevice.nearbyint(values * inv_scale)
+        q_int32 = rounded.to(tl.int32)
+        q_int32 = tl.minimum(tl.maximum(q_int32, -127), 127)
+        quant = q_int32.to(tl.int8)
         key_base = key_cache_ptr + block * key_block_stride + slot * key_row_stride
-        tl.store(key_base + even_offsets, quant_even.to(tl.int8))
-        tl.store(key_base + odd_offsets, quant_odd.to(tl.int8))
+        tl.store(key_base + tl.arange(0, HEAD_DIM), quant)
         tl.store(
             scale_cache_ptr + block * scale_block_stride + slot * scale_row_stride,
             scale.to(tl.float16),

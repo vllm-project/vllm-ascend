@@ -25,8 +25,9 @@ class TestC2PoolWarmup(TestCase):
 
     def test_keys_cover_pcp_norm_and_weight_signatures(self):
         keys = self.owner.get_warmup_keys(head_dim=512)
-        self.assertEqual(len(keys), 14)
-        self.assertEqual(len(set(keys)), 14)
+        self.assertEqual(len(keys), 28)
+        self.assertEqual(len(set(keys)), 28)
+        self.assertEqual({(key.kv_stride, key.score_stride) for key in keys}, {(512, 512), (1024, 1024)})
         self.assertEqual(
             {(key.has_prev_rows, key.fuse_token_norm) for key in keys},
             {(pcp, norm) for pcp in (False, True) for norm in (False, True)},
@@ -35,6 +36,8 @@ class TestC2PoolWarmup(TestCase):
             inputs = self.owner.warmup_inputs(key)
             self.assertEqual(inputs["prev_rows"] is not None, key.has_prev_rows)
             self.assertEqual(inputs["prev_row_indices"] is not None, key.has_prev_rows)
+            self.assertEqual(inputs["kv"].stride(0), key.kv_stride)
+            self.assertEqual(inputs["score"].stride(0), key.score_stride)
             self.assertEqual(inputs["norm_w"].dtype, key.norm_dtype)
             self.assertEqual(inputs["norm_b"] is None, key.bias_dtype is None)
             if key.bias_dtype is not None:
@@ -56,6 +59,8 @@ class TestC2PoolWarmup(TestCase):
                 self.assertEqual(kwargs.pop("grid"), (1,))
                 bound = inspect.signature(raw_kernel).bind(**kwargs).arguments
                 self.assertEqual(bound["HEAD_DIM"], 512)
+                self.assertEqual(bound["KV_STRIDE"], key.kv_stride)
+                self.assertEqual(bound["SCORE_STRIDE"], key.score_stride)
                 self.assertEqual(bound["HAS_PREV_ROWS"], key.has_prev_rows)
                 self.assertEqual(bound["FUSE_TOKEN_NORM"], key.fuse_token_norm)
                 self.assertEqual(bound["norm_w_ptr"].dtype, key.norm_dtype)
@@ -85,7 +90,7 @@ class TestC2PoolWarmup(TestCase):
             patch("vllm.distributed.is_global_first_rank", return_value=False),
         ):
             registry.warmup()
-        self.assertEqual(compile_key.call_count, 14)
+        self.assertEqual(compile_key.call_count, 28)
 
     def test_runtime_uses_actual_grid_and_dynamic_request_bounds(self):
         key = self.owner.get_warmup_keys(head_dim=512)[-1]
@@ -100,6 +105,8 @@ class TestC2PoolWarmup(TestCase):
         self.assertEqual(kwargs["group_slots_per_batch"], 3)
         self.assertEqual(kwargs["num_batch"], 17)
         self.assertEqual(kwargs["num_cache_blocks"], 65537)
+        self.assertEqual(kwargs["KV_STRIDE"], key.kv_stride)
+        self.assertEqual(kwargs["SCORE_STRIDE"], key.score_stride)
         kernel.warmup.assert_not_called()
 
     def test_fused_expression_uses_runtime_epsilon_not_legacy_constant(self):
@@ -124,8 +131,14 @@ class TestC2PoolWarmup(TestCase):
     def test_public_entry_preserves_pool_before_ring_write_and_pcp_ownership(self):
         device = SimpleNamespace(type="npu")
 
-        def tensor(shape, dtype):
-            return MagicMock(shape=shape, ndim=len(shape), dtype=dtype, device=device)
+        def tensor(shape, dtype, row_stride=None):
+            strides = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
+            if row_stride is not None:
+                strides = (row_stride, *strides[1:])
+            result = MagicMock(shape=shape, ndim=len(shape), dtype=dtype, device=device)
+            result.stride.side_effect = lambda axis=None: strides if axis is None else strides[axis]
+            result.is_contiguous.return_value = row_stride is None or row_stride == shape[-1]
+            return result
 
         for key in self.owner.get_warmup_keys(head_dim=512):
             with self.subTest(key=key):
@@ -145,8 +158,8 @@ class TestC2PoolWarmup(TestCase):
                 owner = self.module._C2_POOL_KERNEL
                 with patch.object(owner, "kernel", pool), patch.object(self.module, "_cache_update_kernel", write):
                     result = self.module.compressor_from_projected(
-                        tensor((17, 512), torch.float32),
-                        tensor((17, 512), torch.float32),
+                        tensor((17, 512), torch.float32, key.kv_stride),
+                        tensor((17, 512), torch.float32, key.score_stride),
                         tensor((8, 32, 1024), torch.float32),
                         metadata,
                         out,
@@ -172,3 +185,9 @@ class TestC2PoolWarmup(TestCase):
                 self.assertEqual(kwargs["FUSE_TOKEN_NORM"], key.fuse_token_norm)
                 self.assertEqual(kwargs["EPS"], 0.0)
                 self.assertEqual(kwargs["rms_eps"], 1e-6)
+                self.assertEqual(kwargs["KV_STRIDE"], key.kv_stride)
+                self.assertEqual(kwargs["SCORE_STRIDE"], key.score_stride)
+                if not key.has_prev_rows:
+                    write_kwargs = write.__getitem__.return_value.call_args.kwargs
+                    self.assertEqual(write_kwargs["KV_STRIDE"], key.kv_stride)
+                    self.assertEqual(write_kwargs["SCORE_STRIDE"], key.score_stride)
