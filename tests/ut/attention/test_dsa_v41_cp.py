@@ -679,6 +679,14 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
+    def test_compact_replay_skips_c2_metadata(self, builders):
+        batch = _batch(2, 0, "prefill")
+        common = batch.local.replace(pcp_context=replace(batch.context, segments_by_rank=None))
+        swa = builders(specialized=True)["swa"]
+        metadata = swa.build(0, common, build_compressor_metadata=False)
+        assert metadata.c2_metadata is None
+        assert metadata.global_metadata.num_actual_tokens == len(batch.positions)
+
     @pytest.mark.parametrize("rank", [0, 1])
     def test_sharded_decode_graph_reuses_c2_buffers_and_masks_padding(self, builders, rank):
         owners = builders(2, rank, specialized=True, decode_sharded=True)

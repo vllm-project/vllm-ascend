@@ -231,7 +231,7 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
     local_num_tokens_after_padding: int
     # Maps scheduler token order to the rank-major gathered layout.
     hidden_restore_idx: torch.Tensor
-    c2_metadata: V41PCPC2Metadata
+    c2_metadata: V41PCPC2Metadata | None
 
     @classmethod
     def from_local_metadata(
@@ -240,7 +240,7 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
         global_metadata: AscendDSAV41Metadata,
         local_num_tokens_after_padding: int,
         hidden_restore_idx: torch.Tensor,
-        c2_metadata: V41PCPC2Metadata,
+        c2_metadata: V41PCPC2Metadata | None,
     ) -> "AscendDSAV41PCPMetadata":
         values = {field.name: getattr(local, field.name) for field in fields(AscendDSAV41Metadata)}
         values["global_metadata"] = global_metadata
@@ -559,7 +559,6 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 num_actual_reqs=pcp_context.global_batch.num_reqs,
                 build_query=False,
                 update_cache=True,
-                build_compressor_metadata=True,
             )
             global_rope = self._build_pcp_rope_views(
                 global_common, global_cache=True, shared_rope=shared.setdefault("global_rope", {})
@@ -580,7 +579,6 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 # C2 needs each local chunk's start, length and ring page;
                 # token cache writes still use the global metadata.
                 update_cache=not needs_global_metadata or self._cache_kind == "compressor_state",
-                build_compressor_metadata=True,
             )
             for name in ("common_v41_metadata", "common_v41_batch_metadata"):
                 cache = kwargs.get(name)
@@ -611,7 +609,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 shared[key] = indices
             local_metadata.dcp_read_layout = layout.for_query_rows(indices, local_metadata.num_reqs)
         c2_metadata = shared.get("c2_metadata")
-        if c2_metadata is None:
+        if c2_metadata is None and kwargs.get("build_compressor_metadata", True):
             c2_metadata = build_v41_pcp_c2_metadata(
                 pcp_context.global_batch,
                 self._pcp_world_size,
@@ -760,6 +758,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         from vllm_ascend.ops.triton.compressor.compressor_triton import write_pcp_ring_rows
 
         c2_metadata = local_metadata.swa.c2_metadata
+        assert c2_metadata is not None
         compressor = attn.compressor
         hidden_states_fp32 = hidden_states.float()
         kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)
