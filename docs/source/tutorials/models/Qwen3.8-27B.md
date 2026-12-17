@@ -14,8 +14,6 @@ Qwen3.8-27B delivers substantial gains over Qwen3.5/Qwen3.6 across coding, profe
 
 This document focuses on text serving on Ascend NPUs. It describes the main validation steps for the model, including supported features, prerequisites, installation, online service deployment, Prefill-Decode (PD) disaggregation, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-This document is validated and written based on **vLLM-Ascend 0.23.0**. The current model (Qwen3.8-27B) is first supported in this version.
-
 ## 2 Supported Features
 
 Refer to [supported features](../../user_guide/support_matrix/supported_features.md) to get the model's supported feature matrix.
@@ -31,8 +29,8 @@ The following model weights are available:
 |  Weight Version                              | Hardware Requirements | Download Links |
 |----------------------------------------------|-----------------------|----------------|
 | `Qwen3.8-27B` (BF16 version)                 | 1 950DT Products (96GB × 8) node or 1 950PR Products (128GB × 8) node or 1 Atlas 800I A3 (64GB × 16) node <br>or 1 Atlas 800I A2 (64GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B) |
-| `Qwen3.8-27B-w8a8` (Quantized version)       | 1 Atlas 800I A3 (64GB × 16) node or 1 Atlas 800I A2 (64GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) |
-| `Qwen3.8-27B-w8a8-mxfp8` (Quantized version) | 1 950DT Products (96GB × 8) node or 1 950PR Products (128GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8) |
+| `Qwen3.8-27B-w8a8` (Quantized version)       | 1 950PR Products (128GB × 8) node or 1 Atlas 800I A3 (64GB × 16) node or 1 Atlas 800I A2 (64GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) |
+| `Qwen3.8-27B-w8a8-mxfp8-mtp` (Quantized version) | 1 950DT Products (96GB × 8) node or 1 950PR Products (128GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8-mtp) |
 | `Qwen3.8-27B-w8a8c8-mxfp8` (Quantized version) | 1 950DT Products (96GB × 8) node or 1 950PR Products (128GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) |
 | `Qwen3.8-27B-w8a8-310p` (Quantized version)  | 1 Atlas 300I Duo  | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-310p) |
 
@@ -184,24 +182,21 @@ Before starting the service:
         --port 8000 \
         --data-parallel-size 1 \
         --tensor-parallel-size 1 \
-        --quantization ascend \
         --kv-cache-dtype mxfp8 \
         --served-model-name qwen3.8 \
         --max-num-seqs 32 \
         --max-model-len 262144 \
         --max-num-batched-tokens 16384 \
         --trust-remote-code \
-        --allowed-local-media-path / \
         --mm-processor-cache-gb 0 \
         --mm-encoder-tp-mode data \
         --mm-processor-cache-type shm \
-        --enable-prefix-caching \
         --enable-auto-tool-choice \
         --tool-call-parser qwen3_coder \
         --reasoning-parser qwen3 \
-        --gpu-memory-utilization 0.85 \
-        --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
-        --compilation-config '{"cudagraph_capture_sizes": [1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+        --gpu-memory-utilization 0.9 \
+        --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+        --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
     ```
 
@@ -214,13 +209,13 @@ Before starting the service:
         - (1) If the input length of a request is greater than `--max-num-batched-tokens`, it will be divided into multiple rounds of computation according to `--max-num-batched-tokens`.
         - (2) Decode requests are prioritized for scheduling, and prefill requests are scheduled only if there is available capacity.
         - Generally, if `--max-num-batched-tokens` is set to a larger value, the overall latency will be lower, but the pressure on HBM memory (activation value usage) will be greater.
-    - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv cache size. During the warm-up phase (referred to as profile run in vLLM), vLLM records the peak HBM memory usage during an inference process with an input size of `--max-num-batched-tokens`. The available kv_cache size is then calculated as: `--gpu-memory-utilization` * HBM size - peak HBM memory usage. Therefore, the larger the value of `--gpu-memory-utilization`, the more kv_cache can be used. However, since the HBM memory usage during the warm-up phase may differ from that during actual inference (e.g., due to uneven EP load), setting `--gpu-memory-utilization` too high may lead to OOM (Out of Memory) issues during actual inference. The default value is `0.9`.
-    - `--quantization ascend` indicates that quantization is used. To disable quantization, remove this option.
+    - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv cache size. During the warm-up phase (referred to as profile run in vLLM), vLLM records the peak HBM memory usage during an inference process with an input size of `--max-num-batched-tokens`. The available kv cache size is then calculated as: `--gpu-memory-utilization` * HBM size - peak HBM memory usage. Therefore, the larger the value of `--gpu-memory-utilization`, the more kv cache can be used. However, since the HBM memory usage during the warm-up phase may differ from that during actual inference (e.g., due to uneven EP load), setting `--gpu-memory-utilization` too high may lead to OOM (Out of Memory) issues during actual inference. The default value is `0.9`.
+    - The ModelSlim quantization of the weight is detected automatically from the checkpoint; explicitly passing `--quantization ascend` is not required.
     - `--kv-cache-dtype mxfp8` enables the C8 (MXFP8 KV cache) and is required by the `Qwen3.8-27B-w8a8c8-mxfp8` weights. It stores the KV cache of the full-attention layers as FP8 (E4M3) with E8M0 scales, and runs the full-attention layers on the dedicated QFA (quant flash attention) kernel. The W8A8C8 weights bring performance gains in long-sequence scenarios. With this option, `--block-size` must be a multiple of `512` (it defaults to `512` if unset).
-    - For short-sequence scenarios (e.g., 16k input length), the W8A8 weights (e.g., `Qwen3.8-27B-w8a8-mxfp8`) are recommended instead. When serving a W8A8 weight, remove `--kv-cache-dtype mxfp8` from the startup command. Note that C8 quantization is only supported on 950PR&950DT Products.
-    - `--enable-prefix-caching` enables prefix caching, which is the default behavior. To disable it, use `--no-enable-prefix-caching`. For workloads with long shared prefixes, finer-grained hybrid prefix matching can be enabled with `--enable-prefix-caching --prefix-match-unit 16`. The match unit must divide every KV cache group's block size. A smaller unit can reuse more of a partial physical page, at the cost of additional hash metadata, copy-on-write operations, and an extra prefill split at the final matching boundary.
+    - For short-sequence scenarios (e.g., 16k input length), the W8A8 weights (e.g., `Qwen3.8-27B-w8a8-mxfp8-mtp`) are recommended instead. When serving a W8A8 weight, remove `--kv-cache-dtype mxfp8` from the startup command. Note that C8 quantization is only supported on 950PR&950DT Products.
+    - Prefix caching is enabled by default; disable it with `--no-enable-prefix-caching`. For workloads with long shared prefixes, finer-grained hybrid prefix matching can be enabled with `--prefix-match-unit 16`. The match unit must divide every KV cache group's block size. A smaller unit can reuse more of a partial physical page, at the cost of additional hash metadata, copy-on-write operations, and an extra prefill split at the final matching boundary.
     - `--enable-auto-tool-choice` allows the model to select a tool, `--tool-call-parser qwen3_coder` parses tool calls, and `--reasoning-parser qwen3` separates reasoning from the final answer.
-    - `--speculative-config` uses `qwen3_5_mtp` for `Qwen3.8-27B` because it shares the same MTP head design as `Qwen3.5-27B`.
+    - `--speculative-config` enables the MTP head shipped with `Qwen3.8-27B` via the `mtp` method; earlier releases spelled this method `qwen3_5_mtp`.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
         - `"cudagraph_mode"`: represents the specific graph mode. Currently, `"PIECEWISE"` and `"FULL_DECODE_ONLY"` are supported. The graph mode is mainly used to reduce the cost of operator dispatch. Currently, `"FULL_DECODE_ONLY"` is recommended.
         - `"cudagraph_capture_sizes"`: specifies the batch size tiers at which graphs are captured. The default value is `[1, 2, 4, 8, 16, 24, 32, 40,..., --max-num-seqs]`. In the graph mode, the batch size of each captured graph is fixed, and an actual batch size between two adjacent capture sizes is automatically padded up to the next capture size. Currently, the default setting is recommended. Only in some scenarios is it necessary to set this separately to achieve optimal performance.
@@ -234,7 +229,7 @@ Before starting the service:
 
 === "950PR Products"
 
-    The following example is for 950PR Products. Quantized versions need `--quantization ascend`. On 950PR Products, `Qwen3.8-27B-w8a8` is the current recommended weight; switch to `Qwen3.8-27B-w8a8-mxfp8` later after further optimization.
+    The following example is for 950PR Products. On 950PR Products, `Qwen3.8-27B-w8a8` is the current recommended weight; switch to `Qwen3.8-27B-w8a8-mxfp8-mtp` later after further optimization.
 
     ```bash
     #!/bin/sh
@@ -252,20 +247,18 @@ Before starting the service:
         --port 8000 \
         --data-parallel-size 1 \
         --tensor-parallel-size 1 \
-        --quantization ascend \
         --served-model-name qwen3.8 \
         --max-num-seqs 32 \
         --max-model-len 262144 \
         --max-num-batched-tokens 16384 \
         --trust-remote-code \
-        --allowed-local-media-path / \
         --mm-processor-cache-gb 0 \
         --mm-encoder-tp-mode data \
         --mm-processor-cache-type shm \
-        --enable-prefix-caching \
         --gpu-memory-utilization 0.9 \
-        --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
-        --compilation-config '{"cudagraph_capture_sizes": [1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+        --reasoning-parser qwen3 \
+        --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+        --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
     ```
 
@@ -278,14 +271,14 @@ Before starting the service:
         - (1) If the input length of a request is greater than `--max-num-batched-tokens`, it will be divided into multiple rounds of computation according to `--max-num-batched-tokens`.
         - (2) Decode requests are prioritized for scheduling, and prefill requests are scheduled only if there is available capacity.
         - Generally, if `--max-num-batched-tokens` is set to a larger value, the overall latency will be lower, but the pressure on HBM memory (activation value usage) will be greater.
-    - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv_cache size. During the warm-up phase (referred to as profile run in vLLM), vLLM records the peak HBM memory usage during an inference process with an input size of `--max-num-batched-tokens`. The available kv_cache size is then calculated as: `--gpu-memory-utilization` * HBM size - peak HBM memory usage. Therefore, the larger the value of `--gpu-memory-utilization`, the more kv_cache can be used. However, since the HBM memory usage during the warm-up phase may differ from that during actual inference (e.g., due to uneven EP load), setting `--gpu-memory-utilization` too high may lead to OOM (Out of Memory) issues during actual inference. The default value is `0.9`.
-    - `--quantization ascend` indicates that quantization is used. To disable quantization, remove this option.
-    - `--enable-prefix-caching` enables prefix caching, which is the default behavior. To disable it, use `--no-enable-prefix-caching`. For workloads with long shared prefixes, finer-grained hybrid prefix matching can be enabled with `--enable-prefix-caching --prefix-match-unit 16`. The match unit must divide every KV cache group's block size. A smaller unit can reuse more of a partial physical page, at the cost of additional hash metadata, copy-on-write operations, and an extra prefill split at the final matching boundary.
-    - `--speculative-config` uses `qwen3_5_mtp` for `Qwen3.8-27B` because it shares the same MTP head design as `Qwen3.5-27B`.
+    - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv cache size. During the warm-up phase (referred to as profile run in vLLM), vLLM records the peak HBM memory usage during an inference process with an input size of `--max-num-batched-tokens`. The available kv cache size is then calculated as: `--gpu-memory-utilization` * HBM size - peak HBM memory usage. Therefore, the larger the value of `--gpu-memory-utilization`, the more kv cache can be used. However, since the HBM memory usage during the warm-up phase may differ from that during actual inference (e.g., due to uneven EP load), setting `--gpu-memory-utilization` too high may lead to OOM (Out of Memory) issues during actual inference. The default value is `0.9`.
+    - The ModelSlim quantization of the weight is detected automatically from the checkpoint; explicitly passing `--quantization ascend` is not required.
+    - Prefix caching is enabled by default; disable it with `--no-enable-prefix-caching`. For workloads with long shared prefixes, finer-grained hybrid prefix matching can be enabled with `--prefix-match-unit 16`. The match unit must divide every KV cache group's block size. A smaller unit can reuse more of a partial physical page, at the cost of additional hash metadata, copy-on-write operations, and an extra prefill split at the final matching boundary.
+    - `--speculative-config` enables the MTP head shipped with `Qwen3.8-27B` via the `mtp` method; earlier releases spelled this method `qwen3_5_mtp`.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
         - `"cudagraph_mode"`: represents the specific graph mode. Currently, `"PIECEWISE"` and `"FULL_DECODE_ONLY"` are supported. The graph mode is mainly used to reduce the cost of operator dispatch. Currently, `"FULL_DECODE_ONLY"` is recommended.
         - `"cudagraph_capture_sizes"`: specifies the batch size tiers at which graphs are captured. The default value is `[1, 2, 4, 8, 16, 24, 32, 40,..., --max-num-seqs]`. In the graph mode, the batch size of each captured graph is fixed, and an actual batch size between two adjacent capture sizes is automatically padded up to the next capture size. Currently, the default setting is recommended. Only in some scenarios is it necessary to set this separately to achieve optimal performance.
-    - `--allowed-local-media-path` allows the API server to read local images or videos from the specified directory when processing multimodal inputs. In this example, `/` whitelists the entire file system. This is security-sensitive and should only be enabled in trusted environments.
+    - `--allowed-local-media-path` allows the API server to read local images or videos from the specified directory when processing multimodal inputs. In this example, `/` allowlists the entire file system. This is security-sensitive and should only be enabled in trusted environments.
     - `--mm-processor-cache-gb` sets the size (in GiB) of the multimodal processor cache, which is used to avoid re-processing past multimodal inputs. The cache is duplicated in each API server process and engine core process, so the total host memory usage is the cache size multiplied by the number of these processes. A value of `0` disables this cache completely.
     - `--mm-encoder-tp-mode` indicates how to optimize multimodal encoder inference using tensor parallelism (TP). `data` splits the batched encoder input data across TP ranks while each rank hosts the full encoder weights, and is recommended when multimodal inputs are used. The default mode `weights` splits the encoder weights across TP ranks instead.
     - `--mm-processor-cache-type` sets the cache type used by the multimodal preprocessor and mapper. `shm` uses a shared-memory FIFO cache, while the default `lru` uses a mirrored LRU cache.
@@ -299,12 +292,16 @@ Before starting the service:
 
     ```bash
     #!/bin/sh
-    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
-    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
+    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8c8) or a local directory path
+    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8c8
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=512
     export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    # Use the flashinfer pre-compiled AOT kernels (required for INT8 KV cache)
+    export FLASHINFER_NPU_JIT_DISABLE=1
+    # Register the flashinfer QFA operator vendors; see the note below for the path
+    export ASCEND_CUSTOM_OPP_PATH=<FLASHINFER_VENDOR_PATH>
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
@@ -314,22 +311,20 @@ Before starting the service:
         --port 8000 \
         --data-parallel-size 1 \
         --tensor-parallel-size 2 \
-        --quantization ascend \
+        --kv-cache-dtype int8 \
         --served-model-name qwen3.8 \
         --max-num-seqs 32 \
         --max-model-len 262144 \
         --max-num-batched-tokens 16384 \
         --trust-remote-code \
-        --allowed-local-media-path / \
         --dtype bfloat16 \
         --reasoning-parser qwen3 \
         --mm-processor-cache-gb 0 \
         --mm-encoder-tp-mode data \
         --mm-processor-cache-type shm \
-        --enable-prefix-caching \
-        --gpu-memory-utilization 0.85 \
-        --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
-        --compilation-config '{"cudagraph_capture_sizes": [1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+        --gpu-memory-utilization 0.9 \
+        --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+        --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_cpu_binding":true}'
     ```
 
@@ -342,14 +337,14 @@ Before starting the service:
         - (1) If the input length of a request is greater than `--max-num-batched-tokens`, it will be divided into multiple rounds of computation according to `--max-num-batched-tokens`.
         - (2) Decode requests are prioritized for scheduling, and prefill requests are scheduled only if there is available capacity.
         - Generally, if `--max-num-batched-tokens` is set to a larger value, the overall latency will be lower, but the pressure on HBM memory (activation value usage) will be greater.
-    - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv_cache size. During the warm-up phase (referred to as profile run in vLLM), vLLM records the peak HBM memory usage during an inference process with an input size of `--max-num-batched-tokens`. The available kv_cache size is then calculated as: `--gpu-memory-utilization` * HBM size - peak HBM memory usage. Therefore, the larger the value of `--gpu-memory-utilization`, the more kv_cache can be used. However, since the HBM memory usage during the warm-up phase may differ from that during actual inference (e.g., due to uneven EP load), setting `--gpu-memory-utilization` too high may lead to OOM (Out of Memory) issues during actual inference. The default value is `0.9`.
-    - `--quantization ascend` indicates that quantization is used. To disable quantization, remove this option.
-    - `--enable-prefix-caching` enables prefix caching, which is the default behavior. To disable it, use `--no-enable-prefix-caching`. For workloads with long shared prefixes, finer-grained hybrid prefix matching can be enabled with `--enable-prefix-caching --prefix-match-unit 16`. The match unit must divide every KV cache group's block size. A smaller unit can reuse more of a partial physical page, at the cost of additional hash metadata, copy-on-write operations, and an extra prefill split at the final matching boundary.
-    - `--speculative-config` uses `qwen3_5_mtp` for `Qwen3.8-27B` because it shares the same MTP head design as `Qwen3.5-27B`.
+    - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv cache size. During the warm-up phase (referred to as profile run in vLLM), vLLM records the peak HBM memory usage during an inference process with an input size of `--max-num-batched-tokens`. The available kv cache size is then calculated as: `--gpu-memory-utilization` * HBM size - peak HBM memory usage. Therefore, the larger the value of `--gpu-memory-utilization`, the more kv cache can be used. However, since the HBM memory usage during the warm-up phase may differ from that during actual inference (e.g., due to uneven EP load), setting `--gpu-memory-utilization` too high may lead to OOM (Out of Memory) issues during actual inference. The default value is `0.9`.
+    - The ModelSlim quantization of the weight is detected automatically from the checkpoint; explicitly passing `--quantization ascend` is not required.
+    - Prefix caching is enabled by default; disable it with `--no-enable-prefix-caching`. For workloads with long shared prefixes, finer-grained hybrid prefix matching can be enabled with `--prefix-match-unit 16`. The match unit must divide every KV cache group's block size. A smaller unit can reuse more of a partial physical page, at the cost of additional hash metadata, copy-on-write operations, and an extra prefill split at the final matching boundary.
+    - `--speculative-config` enables the MTP head shipped with `Qwen3.8-27B` via the `mtp` method; earlier releases spelled this method `qwen3_5_mtp`.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
         - `"cudagraph_mode"`: represents the specific graph mode. Currently, `"PIECEWISE"` and `"FULL_DECODE_ONLY"` are supported. The graph mode is mainly used to reduce the cost of operator dispatch. Currently, `"FULL_DECODE_ONLY"` is recommended.
         - `"cudagraph_capture_sizes"`: specifies the batch size tiers at which graphs are captured. The default value is `[1, 2, 4, 8, 16, 24, 32, 40,..., --max-num-seqs]`. In the graph mode, the batch size of each captured graph is fixed, and an actual batch size between two adjacent capture sizes is automatically padded up to the next capture size. Currently, the default setting is recommended. Only in some scenarios is it necessary to set this separately to achieve optimal performance.
-    - `--allowed-local-media-path` allows the API server to read local images or videos from the specified directory when processing multimodal inputs. In this example, `/` whitelists the entire file system. This is security-sensitive and should only be enabled in trusted environments.
+    - `--allowed-local-media-path` allows the API server to read local images or videos from the specified directory when processing multimodal inputs. In this example, `/` allowlists the entire file system. This is security-sensitive and should only be enabled in trusted environments.
     - `--dtype bfloat16` sets the data type for model weights and activations. `bfloat16` is used on Atlas 800I A3 / Atlas 800I A2; `float16` is required on Atlas 300I Duo instead.
     - `--reasoning-parser qwen3` enables the reasoning output parser for the OpenAI-compatible API. It splits the model's thinking content from the final answer and returns it in the `reasoning_content` field of `chat.completions` responses.
     - `--mm-processor-cache-gb` sets the size (in GiB) of the multimodal processor cache, which is used to avoid re-processing past multimodal inputs. The cache is duplicated in each API server process and engine core process, so the total host memory usage is the cache size multiplied by the number of these processes. A value of `0` disables this cache completely.
@@ -358,12 +353,58 @@ Before starting the service:
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
     - `HCCL_OP_EXPANSION_MODE="AIV"` accelerates decode-side small-message collectives; unset it for long-input prefill-heavy workloads, where AIV slows down prefill.
+    - `--kv-cache-dtype int8` enables the C8 INT8 KV cache on Atlas 800I A3 / Atlas 800I A2. It stores the full-attention layers' KV cache as INT8 instead of BF16, roughly doubling the KV cache capacity and halving decode attention read bandwidth. This option requires the `Qwen3.8-27B-w8a8c8` weight. Using it with a weight that does not declare the `QK_INT8_DYNAMIC_V_INT8` quant type raises a `ValueError` at startup naming the expected values. The benefit grows with context length, prefix reuse, and decode concurrency; for short-sequence workloads the difference is marginal, and the plain `Qwen3.8-27B-w8a8` weight avoids the flashinfer environment setup. After startup, verify the C8 path is active by checking the log for `A3 QFA INT8 KV cache attention enabled`.
+    - `FLASHINFER_NPU_JIT_DISABLE` and `ASCEND_CUSTOM_OPP_PATH` configure the `flashinfer` operator package used by the INT8 KV cache path for its attention kernels. `FLASHINFER_NPU_JIT_DISABLE=1` selects the pre-compiled AOT kernels (the JIT path currently fails to register the main operator's tiling function); `ASCEND_CUSTOM_OPP_PATH` registers the QFA operator vendor directories. Both must be set **before** the service starts — CANN reads `ASCEND_CUSTOM_OPP_PATH` only once, at the first NPU call in the process. The vendor path contains a build hash that changes with every flashinfer wheel release; see the note below for a script that resolves it automatically. If these variables are missing or stale, the service fails with error 561002 or 107000/161001 — see the [FAQ](#flashinfer-env-faq).
+
+    ???+ note "Flashinfer operator vendor path setup"
+
+        **What the path is**: The flashinfer wheel stores each operator's compiled binaries inside the installed Python package, under `data/op_packages/`. CANN loads custom operators only from directories registered in `ASCEND_CUSTOM_OPP_PATH` — for the INT8 KV cache, you need the vendor directories of two operators: `quant_flash_attn` (the INT8 attention kernel) and `quant_flash_attn_metadata` (the per-step plan generator). Each vendor directory sits inside its operator package at `packages/vendors/<operator_name>`.
+
+        **How to locate it manually**: Find the flashinfer installation directory (typically under `site-packages/flashinfer/`), then look inside `data/op_packages/` — each subdirectory there is one operator package, named by a build hash. Each package's `manifest.json` declares its `kernel_id`, which ends with the target SoC (e.g., `Ascend910C` on A3, `Ascend910B` on A2). Match the two operator names below (the SoC suffix varies by hardware) and note their vendor paths:
+
+        - `ascendc/attention/quant_flash_attn/native/<soc>` → the INT8 attention kernel
+        - `ascendc/attention/quant_flash_attn_metadata/native/<soc>` → the per-step plan generator
+
+        Join the two vendor paths with a colon and export the result:
+
+        ```bash
+        export ASCEND_CUSTOM_OPP_PATH=/path/to/vendor_a:/path/to/vendor_b
+        ```
+
+        **Why the path is not a fixed value**: The build hash in the package directory name changes with every flashinfer wheel release. A hard-coded path breaks after any `pip install --upgrade flashinfer*` — the old directory is removed and CANN cannot find the operators (error 561002 or 107000).
+
+        **Reference script** (optional): The following command automates the discovery above for a standard pip installation and exports the result. It is a convenience example, not a guaranteed interface — if your flashinfer package is installed in a non-standard location or uses a different internal layout, the script may fail. The script aborts with an error unless it finds exactly one vendor path per operator, and the error names the affected operator: no match means a missing or non-standard installation, and multiple matches mean flashinfer wheels for several SoCs are installed — uninstall the wheel that does not match this machine. The trailing `echo` shows what was exported — it must print two colon-joined vendor paths; otherwise, fall back to the manual steps described above.
+
+        ```bash
+        export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
+        import json
+        from flashinfer._resources import data_root
+        prefixes=('ascendc/attention/quant_flash_attn/native/',
+                  'ascendc/attention/quant_flash_attn_metadata/native/')
+        matched={p: [] for p in prefixes}
+        for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
+            kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
+            for p in prefixes:
+                if kid.startswith(p):
+                    pkg=json.loads((m.parent/'op-package.json').read_text())
+                    matched[p].append(str(m.parent/pkg['vendor_path']))
+        for p, vs in matched.items():
+            if len(vs) != 1:
+                if not vs:
+                    reason='the operator package is missing (non-standard flashinfer wheel?)'
+                else:
+                    reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
+                raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
+                                 % (p, len(vs), ', '.join(vs) or 'none', reason))
+        print(':'.join(v[0] for v in matched.values()))")
+        echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
+        ```
 
 === "Atlas 300I Duo"
 
-    Currently only the **TP** scenario is supported. Choose **TP=2** or **TP=4** according to the available devices. Replace `MODEL_PATH` with a ModelScope model id or a local directory path. The quantized version needs to start with the `--quantization ascend` parameter.
+    Currently only the **TP** scenario is supported. Choose **TP=2** or **TP=4** according to the available devices. Replace `MODEL_PATH` with a ModelScope model id or a local directory path.
 
-    === "Qwen3.8-27B-w8a8"
+    === "Qwen3.8-27B-w8a8-310p"
 
         Startup Command:
 
@@ -377,7 +418,6 @@ Before starting the service:
             --host 0.0.0.0 \
             --port 8000 \
             --tensor-parallel-size 4 \
-            --quantization ascend \
             --served-model-name qwen3.8 \
             --max-num-seqs 128 \
             --max-model-len 16384 \
@@ -385,7 +425,8 @@ Before starting the service:
             --gpu-memory-utilization 0.90 \
             --mamba-ssm-cache-dtype float16 \
             --dtype float16 \
-            --speculative-config '{"method": "qwen3_5_mtp","num_speculative_tokens":1}' \
+        --reasoning-parser qwen3 \
+            --speculative-config '{"method": "mtp","num_speculative_tokens":1}' \
             --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [2,16]}' \
             --additional-config '{"ascend_compilation_config": {"enable_npugraph_ex": false}}'
         ```
@@ -393,12 +434,12 @@ Before starting the service:
     Key Parameter Descriptions:
 
     - `--tensor-parallel-size` sets the tensor parallel size. Choose **TP=2** or **TP=4** according to the available devices.
-    - `--max-model-len` represents the context length, which is the maximum value of the input plus output for a single request. Configure it based on the actual workload and available memory; `Qwen3.8-27B` supports up to 262144.
+    - `--max-model-len` represents the context length, which is the maximum value of the input plus output for a single request. Configure it based on the actual workload and available memory; `Qwen3.8-27B` supports up to 262144 tokens.
     - `--max-num-seqs` indicates the maximum number of concurrent requests.
     - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Configure this value according to the actual device memory; setting it too high may cause OOM. The default value is `0.9`.
     - `--mamba-ssm-cache-dtype` sets the data type of the Mamba SSM cache. On Atlas 300I Duo, only `float16` is supported.
     - `--dtype float16` must be set on Atlas 300I Duo. These devices only support the FP16 data type.
-    - `--speculative-config` uses `qwen3_5_mtp` for `Qwen3.8-27B` because it shares the same MTP head design as `Qwen3.5-27B`. On Atlas 300I Duo, it is recommended to set `num_speculative_tokens` to `1`.
+    - `--speculative-config` enables the MTP head shipped with `Qwen3.8-27B` via the `mtp` method; earlier releases spelled this method `qwen3_5_mtp`. On Atlas 300I Duo, it is recommended to set `num_speculative_tokens` to `1`.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
         - `"cudagraph_mode"`: represents the specific graph mode. Currently, `"PIECEWISE"` and `"FULL_DECODE_ONLY"` are supported. The graph mode is mainly used to reduce the cost of operator dispatch. Currently, `"FULL_DECODE_ONLY"` is recommended.
         - `"cudagraph_capture_sizes"`: specifies the batch size tiers at which graphs are captured. When tensor parallelism (TP) is enabled, hardware event-id constraints allow at most two capture sizes (for example, `[1, 8]`).
@@ -484,11 +525,10 @@ vllm serve "${MODEL_PATH}" \
     --max-num-seqs 8 \
     --gpu-memory-utilization 0.85 \
     --dtype bfloat16 \
-    --quantization ascend \
     --enforce-eager \
     --no-enable-prefix-caching \
     --trust-remote-code \
-    --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
     --additional-config '{"enable_cpu_binding": true}' \
     --kv-transfer-config '{
         "kv_connector": "MooncakeConnectorV1",
@@ -553,11 +593,10 @@ vllm serve "${MODEL_PATH}" \
     --max-num-seqs 32 \
     --gpu-memory-utilization 0.90 \
     --dtype bfloat16 \
-    --quantization ascend \
     --compilation-config '{"cudagraph_capture_sizes": [4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128], "cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --no-enable-prefix-caching \
     --trust-remote-code \
-    --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
     --additional-config '{"enable_cpu_binding": true, "scheduler_config": {"recompute_scheduler_enable": true}}' \
     --kv-transfer-config '{
         "kv_connector": "MooncakeConnectorV1",
@@ -604,7 +643,7 @@ The P:D group ratio and the parameter values in the two scripts should be adapte
 - On Prefill, `--max-num-batched-tokens` should be no smaller than the effective uncached input length (within the HBM activation budget), so a prompt is prefilled in a single chunk instead of being split into multiple rounds. The example uses `66000` for a 64K-token 0%-cache-hit input budget; scale it down when prefix caching absorbs most of the input, because a cold request of the full length can transiently exceed the activation budget and cause OOM.
 - `--max-num-seqs` on Prefill bounds concurrent prefill batches per group. Keep it small for long-input workloads so each chunk gets the full HBM activation budget; larger values are reasonable for short inputs.
 - Qwen3.8-27B is a hybrid-attention model: only 16 of 64 layers use full attention, and the other 48 Gated DeltaNet layers carry a recurrent state. To enable prefix caching in PD mode, replace `--no-enable-prefix-caching` with `--enable-prefix-caching` on P and D, and keep the choice identical on both roles; the recurrent-state cache is aligned with the KV blocks automatically, no extra flag is needed.
-- The FLA Ascend C prefill kernel for the linear-attention layers is enabled automatically on hardware profiles that support it, so no extra configuration is needed for prefill throughput.
+- The FLA AscendC prefill kernel for the linear-attention layers is enabled automatically on hardware profiles that support it, so no extra configuration is needed for prefill throughput.
 - `HCCL_OP_EXPANSION_MODE="AIV"` is set only on Decode. Do not export it (directly or through a shared terminal) when launching Prefill; long-input prefill slows down with AIV.
 - Keep `--served-model-name`, the checkpoint, and the MTP `method`/`num_speculative_tokens` identical on P and D; change them only together.
 - On Decode, the `cudagraph_capture_sizes` are coupled to MTP: with `num_speculative_tokens = N`, each capture size must be a multiple of `N + 1` (the example uses `4`-multiples for `num_speculative_tokens = 3`). If you change `num_speculative_tokens` or disable MTP, regenerate the list accordingly (e.g., `N = 4` → `5, 10, 15, ...`); otherwise the actual decode batch size cannot hit a captured graph, aclgraph silently falls back to eager, and TPOT degrades.
@@ -613,12 +652,20 @@ The P:D group ratio and the parameter values in the two scripts should be adapte
 
 ### 5.3 Prefill-Decode Disaggregation (950PR&950DT Products) {: #53-prefill-decode-disaggregation-950pr950dt-products }
 
-This example deploys **4P1D on one 950-series host** with the `Qwen3.8-27B-w8a8c8-mxfp8` checkpoint and C8 (`--kv-cache-dtype mxfp8`). Each group is single-NPU TP1, following the DP-first principle for this model size. P1-P4 use the same script with different `ASCEND_RT_VISIBLE_DEVICES` (0/1/2/3), HTTP port (9090/9092/9094/9096), Mooncake `kv_port` (58010/58020/58030/58040), and `engine_id` (3/4/5/6). The values below are for P1.
+This example deploys **4P1D on one 950-series host** with the `Qwen3.8-27B-w8a8c8-mxfp8` checkpoint and C8 (`--kv-cache-dtype mxfp8`). Each group is single-NPU TP1, following the DP-first principle for this model size. P1-P4 use the same script with different `ASCEND_RT_VISIBLE_DEVICES` `(0/1/2/3)`, HTTP port (9090/9092/9094/9096), Mooncake `kv_port` (58010/58020/58030/58040), and `engine_id` (3/4/5/6). The values below are for P1.
 
 | Service group | NPUs | TP | DP | HTTP port | Mooncake KV port | `engine_id` |
 | ------------- | ---- | -- | -- | --------- | ---------------- | ----------- |
-| Prefill P1-P4 | 0-3 | 1 | 1 | 9090/9092/9094/9096 | 58010/58020/58030/58040 | 3/4/5/6 |
+| Prefill P1-P4 | 0-3 | 1 | 1 | 9090/9092/9094/9096 | 58010/58020/58030/58040 | `3/4/5/6` |
 | Decode D | 4 | 1 | 1 | 10000 | 58080 | 2 |
+
+**Key Parameter Descriptions:**
+
+- `--async-scheduling` enables asynchronous scheduling to overlap CPU scheduling work with model execution.
+- `--distributed-executor-backend mp` uses multiprocessing on each node for the local workers.
+- `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled, which manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
+- `ASCEND_LOCAL_COMM_RES` selects the local communication resource layout of the 950-series fabric; both roles pin version `1.3` in the validated image — keep the version exactly as shown when changing images.
+- `HCCL_OP_EXPANSION_MODE="AI_CPU"` routes small HCCL collectives to the AI CPU cores; the A2/A3 examples in section 5.1 use AIV for the same purpose instead.
 
 #### 5.3.1 Prefill Node
 
@@ -649,6 +696,7 @@ export ASCEND_BUFFER_POOL="0:0"
 # e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
 # or Mooncake transfer setup fails)
 export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
+export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
 vllm serve "${MODEL_PATH}" \
     --served-model-name "qwen3.8" \
@@ -661,12 +709,10 @@ vllm serve "${MODEL_PATH}" \
     --max-num-batched-tokens 16384 \
     --max-num-seqs 32 \
     --gpu-memory-utilization 0.90 \
-    --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
     --trust-remote-code \
     --async-scheduling \
-    --quantization ascend \
     --enforce-eager \
-    --allowed-local-media-path / \
     --mm-processor-cache-gb 3 \
     --mm-encoder-tp-mode data \
     --mm-processor-cache-type shm \
@@ -714,6 +760,7 @@ export ASCEND_BUFFER_POOL="0:0"
 # e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
 # or Mooncake transfer setup fails)
 export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
+export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
 vllm serve "${MODEL_PATH}" \
     --served-model-name "qwen3.8" \
@@ -726,11 +773,9 @@ vllm serve "${MODEL_PATH}" \
     --max-num-batched-tokens 16384 \
     --max-num-seqs 64 \
     --gpu-memory-utilization 0.90 \
-    --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
     --trust-remote-code \
     --async-scheduling \
-    --quantization ascend \
-    --allowed-local-media-path / \
     --mm-processor-cache-gb 3 \
     --mm-encoder-tp-mode data \
     --mm-processor-cache-type shm \
@@ -883,7 +928,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vLLM Benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Performance Tuning
 
@@ -893,7 +938,7 @@ Refer to [vLLM Benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 >
 > **Atlas 300I Duo**: Currently only the TP scenario is supported. Choose **TP=2** or **TP=4** according to the available devices. With **TP=4**, `--max-model-len` can support **128k** and **256k** long-sequence scenarios.
 >
-> **950PR&950DT Products**: The `Qwen3.8-27B-w8a8c8-mxfp8` model weight easily fits in a single NPU (96 GB HBM per NPU on 950DT Products, 128 GB on 950PR Products). Following the **DP-first** principle, **TP=1 is the recommended default** for most scenarios, and the remaining NPUs should be allocated to DP for parallel request batches. The C8 weights are recommended for long-sequence scenarios and are served with `--kv-cache-dtype mxfp8`; for short-sequence scenarios (e.g., 16k input), use `Qwen3.8-27B-w8a8-mxfp8` without `--kv-cache-dtype mxfp8`. `--max-model-len` can support up to **262144** in the same TP=1 + DP=8 layout.
+> **950PR&950DT Products**: The `Qwen3.8-27B-w8a8c8-mxfp8` model weight easily fits in a single NPU (96 GB HBM per NPU on 950DT Products, 128 GB on 950PR Products). Following the **DP-first** principle, **TP=1 is the recommended default** for most scenarios, and the remaining NPUs should be allocated to DP for parallel request batches. The C8 weights are recommended for long-sequence scenarios and are served with `--kv-cache-dtype mxfp8`; for short-sequence scenarios (e.g., 16k input), use `Qwen3.8-27B-w8a8-mxfp8-mtp` without `--kv-cache-dtype mxfp8`. `--max-model-len` can support up to **262144 tokens** in the same TP=1 + DP=8 layout.
 
 ### 9.2 Tuning Guidelines {: #92-tuning-guidelines }
 
@@ -921,15 +966,15 @@ The following optimizations are enabled by default and require no additional con
 | Optimization Technique | Technical Principle | Performance Benefit |
 | --- | --- | --- |
 | Chunked Prefill | The vLLM V1 scheduler splits long prefill inputs into chunks, with each step processing at most `--max-num-batched-tokens` tokens. | Reduces per-step memory peaks, enabling larger batch sizes and higher throughput. |
-| Full Decode ACL Graph | Captures and replays the entire decode graph at once using `--compilation-config '"cudagraph_mode":"FULL_DECODE_ONLY"'`. | Reduces per-step operator dispatch overhead, stabilizing decode latency. |
-| CPU Binding | Binds worker threads to dedicated CPU cores via `--additional-config '"enable_cpu_binding":true'`. | Reduces CPU scheduling jitter and stabilizes decode latency. |
+| Full Decode ACL Graph | Captures and replays the entire decode graph at once using `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`. | Reduces per-step operator dispatch overhead, stabilizing decode latency. |
+| CPU Binding | Binds worker threads to dedicated CPU cores via `--additional-config '{"enable_cpu_binding":true}'`. | Reduces CPU scheduling jitter and stabilizes decode latency. |
 | Prefix Cache | Reuses cached KV state for repeated prefixes (e.g., shared system prompts, few-shot examples), avoiding redundant prefill computation. | Avoids redundant prefill for repeated prefixes; the benefit depends on the prefix cache hit rate. |
 
 ##### Optimizations That Require Explicit Enabling
 
 | Optimization Technique | Applicable Scenarios | Enablement Method | Technical Principle | Precautions |
 | --- | --- | --- | --- | --- |
-| Qwen3.5 MTP Speculative Decoding | Decode-heavy workloads with acceptable acceptance rate | `--speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'` | Uses the built-in MTP draft head to speculate multiple tokens per step and verifies them in a single forward pass. | Tune the speculative token count for the target workload; benefit depends on the acceptance rate. |
+| MTP Speculative Decoding | Decode-heavy workloads with acceptable acceptance rate | `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'` | Uses the built-in MTP draft head to speculate multiple tokens per step and verifies them in a single forward pass. | Tune the speculative token count for the target workload; benefit depends on the acceptance rate. |
 
 ## 10 FAQ
 
@@ -938,3 +983,23 @@ For common environment, installation, and general parameter issues, refer to the
 ### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### Why Do I Need to Set `FLASHINFER_NPU_JIT_DISABLE` and `ASCEND_CUSTOM_OPP_PATH` for the INT8 KV Cache? {: #flashinfer-env-faq }
+
+The INT8 KV cache path (QFA, quant_mode=12) uses the `flashinfer` operator package for its attention kernels. This package ships as a pip wheel with pre-compiled AOT (ahead-of-time) operator binaries, but CANN only loads custom operators from directories registered in `ASCEND_CUSTOM_OPP_PATH`, and it reads this variable exactly once — at the first NPU call in the process. Setting the variables after the service has started has no effect.
+
+Two constraints follow:
+
+1. The vendor directories inside the wheel are addressed by a **content-addressed path** (a build hash that changes with every wheel release). The discovery script in the [deployment section](#5-online-service-deployment) finds the correct path dynamically. After upgrading the flashinfer wheel, re-run the discovery — the old path points to a directory that no longer exists.
+
+2. The JIT compilation path (used when `FLASHINFER_NPU_JIT_DISABLE` is unset) currently fails to register the main operator's tiling function, so the pre-compiled AOT path is required until this is fixed upstream.
+
+**Common failure symptoms** when these variables are missing:
+
+| Error code | Meaning |
+|---|---|
+| 561002 (tiling function does not exist) | `ASCEND_CUSTOM_OPP_PATH` not set, or points to a stale vendor path from a previous wheel version |
+| 107000 (kernel function query failed) | `ASCEND_CUSTOM_OPP_PATH` not set, or set to a path from a different wheel build |
+| 161001 (SoC verification failed / operator package not installed) | Same as 107000 |
+
+**Future resolution**: this is a deployment-only requirement. The flashinfer package team is working on automatic vendor registration at import time, which would remove both environment variables. Once that lands, the INT8 KV cache will work with zero additional configuration — the same as the MXFP8 path on 950 series. Until then, the two variables and the discovery script above are the complete setup procedure.
