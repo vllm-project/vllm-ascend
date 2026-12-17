@@ -1,0 +1,24 @@
+--- a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py
+@@ -804,6 +804,21 @@
+ 
+         req_start_time = time.perf_counter()
+         src_list, dst_list, length_list = [], [], []
++        # Log all groups before the first mismatch aborts the transfer.
++        if getattr(self, "_c8_diag_count", 0) < 12:
++            self._c8_diag_count = getattr(self, "_c8_diag_count", 0) + 1
++            for gid, (spec, remote, local) in enumerate(
++                zip(self.kv_cache_specs, remote_block_ids, local_block_ids)
++            ):
++                is_state = isinstance(spec, MambaSpec)
++                effective = len(remote) if is_state else min(len(remote), len(local))
++                logger.warning(
++                    "C8_MAP req=%s rank=%s gid=%d type=%s state=%s P=%d D=%d P_after=%d "
++                    "P_nonzero=%d D_nonzero=%d P_tail=%s D_tail=%s",
++                    remote_request_id, self.tp_rank, gid, type(spec).__name__, is_state,
++                    len(remote), len(local), effective, sum(bool(x) for x in remote),
++                    sum(bool(x) for x in local), list(remote[-5:]), list(local[-5:]),
++                )
+         for i in range(self.hma_group_size):
+             if not remote_block_ids[i] or not local_block_ids[i]:
+                 continue

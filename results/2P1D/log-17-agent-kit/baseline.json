@@ -1,0 +1,242 @@
+{
+  "c4_decode-new-48.log": {
+    "transfer_errors": 522,
+    "unique_error_ids": 261,
+    "transfer_timing_lines": 0,
+    "http200": 261,
+    "pool_peak": [
+      0.2441,
+      0.9982
+    ],
+    "denied_first_last": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        2688.0
+      ]
+    ],
+    "running_peak": 47,
+    "waiting_peak": 2,
+    "full_load_sample_median": 1303.15,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_decode-new-64.log": {
+    "transfer_errors": 522,
+    "unique_error_ids": 261,
+    "transfer_timing_lines": 0,
+    "http200": 261,
+    "pool_peak": [
+      0.2453,
+      0.9982
+    ],
+    "denied_first_last": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        3008.0
+      ]
+    ],
+    "running_peak": 47,
+    "waiting_peak": 18,
+    "full_load_sample_median": 1197.25,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_decode-old-48.log": {
+    "transfer_errors": 522,
+    "unique_error_ids": 261,
+    "transfer_timing_lines": 0,
+    "http200": 261,
+    "pool_peak": null,
+    "denied_first_last": null,
+    "running_peak": 48,
+    "waiting_peak": 2,
+    "full_load_sample_median": 1401.5,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_decode-old-64.log": {
+    "transfer_errors": 522,
+    "unique_error_ids": 261,
+    "transfer_timing_lines": 0,
+    "http200": 261,
+    "pool_peak": null,
+    "denied_first_last": null,
+    "running_peak": 64,
+    "waiting_peak": 2,
+    "full_load_sample_median": 1433.15,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_prefill-new-48.log": {
+    "transfer_errors": 0,
+    "unique_error_ids": 0,
+    "transfer_timing_lines": 0,
+    "http200": 132,
+    "pool_peak": [
+      0.0749,
+      0.1304
+    ],
+    "denied_first_last": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0
+      ]
+    ],
+    "running_peak": 1,
+    "waiting_peak": 0,
+    "full_load_sample_median": null,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_prefill-new-64.log": {
+    "transfer_errors": 0,
+    "unique_error_ids": 0,
+    "transfer_timing_lines": 0,
+    "http200": 136,
+    "pool_peak": [
+      0.0749,
+      0.3261
+    ],
+    "denied_first_last": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0
+      ]
+    ],
+    "running_peak": 1,
+    "waiting_peak": 0,
+    "full_load_sample_median": null,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_prefill-old-48.log": {
+    "transfer_errors": 0,
+    "unique_error_ids": 0,
+    "transfer_timing_lines": 0,
+    "http200": 131,
+    "pool_peak": null,
+    "denied_first_last": null,
+    "running_peak": 1,
+    "waiting_peak": 0,
+    "full_load_sample_median": null,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_prefill-old-64.log": {
+    "transfer_errors": 0,
+    "unique_error_ids": 0,
+    "transfer_timing_lines": 0,
+    "http200": 131,
+    "pool_peak": null,
+    "denied_first_last": null,
+    "running_peak": 1,
+    "waiting_peak": 0,
+    "full_load_sample_median": null,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_prefill-p1-new-48.log": {
+    "transfer_errors": 0,
+    "unique_error_ids": 0,
+    "transfer_timing_lines": 0,
+    "http200": 132,
+    "pool_peak": [
+      0.0749,
+      0.087
+    ],
+    "denied_first_last": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0
+      ]
+    ],
+    "running_peak": 1,
+    "waiting_peak": 0,
+    "full_load_sample_median": null,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_prefill-p1-new-64.log": {
+    "transfer_errors": 0,
+    "unique_error_ids": 0,
+    "transfer_timing_lines": 0,
+    "http200": 130,
+    "pool_peak": [
+      0.0749,
+      0.3478
+    ],
+    "denied_first_last": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0
+      ]
+    ],
+    "running_peak": 1,
+    "waiting_peak": 0,
+    "full_load_sample_median": null,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_prefill-p1-old-48.log": {
+    "transfer_errors": 0,
+    "unique_error_ids": 0,
+    "transfer_timing_lines": 0,
+    "http200": 133,
+    "pool_peak": null,
+    "denied_first_last": null,
+    "running_peak": 13,
+    "waiting_peak": 0,
+    "full_load_sample_median": null,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  },
+  "c4_prefill-p1-old-64.log": {
+    "transfer_errors": 0,
+    "unique_error_ids": 0,
+    "transfer_timing_lines": 0,
+    "http200": 134,
+    "pool_peak": null,
+    "denied_first_last": null,
+    "running_peak": 6,
+    "waiting_peak": 0,
+    "full_load_sample_median": null,
+    "diagnostic_rows": 0,
+    "unequal_length_rows": 0,
+    "first_examples": []
+  }
+}
