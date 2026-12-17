@@ -257,8 +257,9 @@ def test_dcp_flags_follow_layer_names_across_peers(worker):
 
 
 @pytest.mark.parametrize("p_sharded,d_sharded", [(False, False), (False, True), (True, False), (True, True)])
-def test_full_attention_with_dcp_requires_unsharded_layout(worker, monkeypatch, p_sharded, d_sharded):
-    remote = configure(worker, monkeypatch, dcp=4, tp=4)
+def test_full_attention_with_tp_axis_dcp_requires_unsharded_layout(worker, monkeypatch, p_sharded, d_sharded):
+    # PCP is 1 on both peers, so any DCP sharding here spans TP ranks.
+    remote = configure(worker, monkeypatch, dcp=4, tp=4, pcp=1)
     worker.tp_size = 4
     worker.dcp_size = 2
     worker.kv_cache_specs = [
@@ -270,7 +271,7 @@ def test_full_attention_with_dcp_requires_unsharded_layout(worker, monkeypatch, 
     worker.transfer_metadata.block_shapes[:] = [[(2, 4, 1)]]
     pp.block_shapes[:] = [[(2, 4, 1)]]
     if p_sharded or d_sharded:
-        with pytest.raises(ValueError, match="Push DCP does not support"):
+        with pytest.raises(ValueError, match="DCP to span exactly the PCP axis"):
             worker._get_transfer_partitions(remote, (0, 0, 0))
     else:
         for p_rank in range(4):
