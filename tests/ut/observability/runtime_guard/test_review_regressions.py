@@ -169,7 +169,7 @@ def test_v13_jsonc_comments_and_trailing_commas(tmp_path: Path):
         """{
   // enable repeat detection
   "detector": {
-    "token_repeat": { "enabled": true, "window": 8, }, /* trailing comma above */
+    "token_repeat": { "enabled": true, "think_end": 8, }, /* trailing comma above */
   },
 }""",
         encoding="utf-8",
@@ -177,7 +177,7 @@ def test_v13_jsonc_comments_and_trailing_commas(tmp_path: Path):
     os.utime(cfg_path, (time.time() + 10, time.time() + 10))
     assert cfg.reload(force=True) is True
     assert cfg.detector_get("token_repeat", "enabled") is True
-    assert cfg.detector_get("token_repeat", "window") == 8
+    assert cfg.detector_get("token_repeat", "think_end") == 8
 
 
 # ---------------------------------------------------------------- V5 (P0-3)
@@ -2051,7 +2051,9 @@ def test_v21_bootstrap_overwrites_existing_file_with_defaults(tmp_path: Path, mo
     assert rc.persist_bootstrap_config() is True
     on_disk = json.loads(cfg_file.read_text(encoding="utf-8"))
     assert on_disk["detector"]["token_repeat"]["enabled"] is False
-    assert rc.detector_get("token_repeat", "window", 0) == int(cfg._DEFAULTS["detector"]["token_repeat"]["window"])
+    assert rc.detector_get("token_repeat", "think_end", -1) == int(
+        cfg._DEFAULTS["detector"]["token_repeat"]["think_end"]
+    )
     assert "output_substring" not in on_disk.get("detector", {})
 
 
@@ -2818,7 +2820,6 @@ def test_v30c_partial_disable_clears_detector_private_state_not_store():
     """Turning off one detector calls on_disabled; shared Store IO stays."""
     from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
         TokenRepeatDetector,
-        TokenRepeatState,
     )
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
 
@@ -2833,15 +2834,11 @@ def test_v30c_partial_disable_clears_detector_private_state_not_store():
         cfg.config_version = 1.0
         cfg.detector_section.return_value = {
             "enabled": False,
-            "window": 8,
-            "repeat_sum_threshold": 4,
-            "min_tokens": 0,
-            "consecutive_hits": 1,
-            "ignore_token_ids": [],
+            "think_end": -1,
         }
         det = TokenRepeatDetector(runtime_config=cfg, runner=None)
         det._enabled = True
-        det._states["r1"] = TokenRepeatState()
+        det._states["r1"] = object()
         det._consumed_len["r1"] = 2
         det._alerted.add("r1")
 
@@ -2871,11 +2868,7 @@ def test_v30d_refresh_skips_unchanged_config_version():
     cfg.config_version = 1.0
     cfg.detector_section.return_value = {
         "enabled": True,
-        "window": 8,
-        "repeat_sum_threshold": 4,
-        "min_tokens": 0,
-        "consecutive_hits": 1,
-        "ignore_token_ids": [],
+        "think_end": -1,
     }
     det = TokenRepeatDetector(runtime_config=cfg, runner=None)
     assert det._applied_config_version == 1.0
@@ -2888,11 +2881,7 @@ def test_v30d_refresh_skips_unchanged_config_version():
     cfg.config_version = 2.0
     cfg.detector_section.return_value = {
         "enabled": False,
-        "window": 8,
-        "repeat_sum_threshold": 4,
-        "min_tokens": 0,
-        "consecutive_hits": 1,
-        "ignore_token_ids": [],
+        "think_end": -1,
     }
     det.refresh_from_config()
     assert det.enabled is False
