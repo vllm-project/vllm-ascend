@@ -10,7 +10,7 @@ from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, i
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
 
-from vllm_ascend.utils import dual_chunk_rank_order
+from vllm_ascend.utils import dual_chunk_order
 
 
 def create_head_parallel_group() -> GroupCoordinator:
@@ -29,9 +29,14 @@ def create_head_parallel_group() -> GroupCoordinator:
     )
 
 
-def create_gdn_input_group(head_group: GroupCoordinator) -> GroupCoordinator:
-    """Gather one balanced TP2 prefill in request order on each PP stage."""
-    order = dual_chunk_rank_order(len(head_group.ranks) // 2)
+def create_gdn_input_group(head_group: GroupCoordinator, tp_size: int) -> GroupCoordinator:
+    """Gather a balanced prefill in request order, preserving TP order within each chunk."""
+    if tp_size % 2:
+        raise ValueError("Ordered GDN gather requires an even TP size")
+    # Reverse the tail chunks, never the TP shards within a tail.
+    chunks = dual_chunk_order(len(head_group.ranks) // tp_size)
+    shards = tp_size // 2
+    order = [chunk * shards + i for chunk in chunks for i in range(shards)]
     groups = [[ranks[i] for i in order] for ranks in head_group.group_ranks]
     expected = [head_group.ranks[i] for i in order]
     world = get_world_group()

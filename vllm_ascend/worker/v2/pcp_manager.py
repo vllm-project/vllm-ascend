@@ -34,7 +34,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import dual_chunk_rank_order, get_max_replicated_pcp_prefill
+from vllm_ascend.utils import dual_chunk_order, get_max_replicated_pcp_prefill
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
@@ -64,7 +64,7 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
-    # Set only when whole TP2 shards reproduce every row of hidden_restore_idx.
+    # Verified width of each head/tail chunk, before TP sharding and padding.
     dual_chunk_size: int | None = None
 
     # Shared across steps, with storage isolated from the local Group mapping.
@@ -327,7 +327,7 @@ class AscendPCPManager(PCPManager):
     ) -> tuple[list[list["RankSegment"]], list[int]]:
         segments, counts = super()._build_batch_layout(num_scheduled_tokens, *args, **kwargs)
         self._dual_chunk_size = None
-        if self.dcp_world_size == 1 and len(num_scheduled_tokens) == 1:
+        if len(num_scheduled_tokens) == 1:
             width, remainder = divmod(int(num_scheduled_tokens[0]), 2 * self.pcp_world_size)
             if width and not remainder and self._matches_dual_chunk_order(segments, width):
                 self._dual_chunk_size = width
@@ -339,7 +339,7 @@ class AscendPCPManager(PCPManager):
         # Check every rank before choosing a collective, without a device read.
         if any(len(pair) != 2 for pair in segments):
             return False
-        for logical, physical in enumerate(dual_chunk_rank_order(len(segments))):
+        for logical, physical in enumerate(dual_chunk_order(len(segments))):
             rank, slot = divmod(physical, 2)
             segment = segments[rank][slot]
             if segment.global_batch_slice != slice(logical * width, (logical + 1) * width):

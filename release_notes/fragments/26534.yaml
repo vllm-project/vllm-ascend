@@ -3,8 +3,9 @@ entries:
   - category: performance
     text: >-
       Qwen4Exp can now gather prefill inputs in one collective instead of two
-      on A3 with TP2, prefill context parallelism, DCP1, eager mode and
-      sequence-parallel MoE. This applies to single requests with evenly
-      split chunks and no padding. No configuration changes are required.
+      on A3 with an even tensor parallel size, prefill context parallelism
+      and sequence-parallel MoE. This applies when compilation and graph
+      replay are disabled and a single prefill splits evenly across all
+      ranks without padding. No configuration changes are required.
     model: Qwen4Exp
     hardware: [A3]

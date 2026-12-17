@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from typing_extensions import Self
-from vllm.config import VllmConfig
+from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
@@ -141,16 +141,15 @@ def filter_skipped_qsa_scales(
 
 
 def _can_gather_gdn_shards_in_order(vllm_config: VllmConfig) -> bool:
-    # TP2 assigns one half of each PCP pair to each TP rank. Without MoE SP
-    # the decoder also needs its HC collectives around the MLP.
+    # Each PCP half must span whole TP shards. Without MoE SP the decoder
+    # also needs its HC collectives around the MLP.
     parallel = vllm_config.parallel_config
+    compilation = vllm_config.compilation_config
     return (
-        parallel.tensor_parallel_size == 2
-        and parallel.decode_context_parallel_size == 1
+        parallel.tensor_parallel_size % 2 == 0
         and parallel.use_sequence_parallel_moe
-        and not parallel.use_ubatching
-        and vllm_config.model_config.enforce_eager
-        and vllm_config.lora_config is None
+        and compilation.mode == CompilationMode.NONE
+        and compilation.cudagraph_mode == CUDAGraphMode.NONE
     )
 
 
@@ -183,7 +182,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             ):
                 head_parallel_group = create_head_parallel_group()
                 if _can_gather_gdn_shards_in_order(vllm_config):
-                    input_group = create_gdn_input_group(head_parallel_group)
+                    input_group = create_gdn_input_group(head_parallel_group, parallel.tensor_parallel_size)
         # PCP has separate cache and graph paths. Keep its scratch buffers private.
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):

@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import CompilationMode, CUDAGraphMode
 
 from vllm_ascend.attention import gdn
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -39,9 +40,8 @@ def test_head_parallel_group_uses_global_model_config(
             use_sequence_parallel_moe=moe_sp,
             use_ubatching=False,
         ),
-        lora_config=None,
+        compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE, cudagraph_mode=CUDAGraphMode.PIECEWISE),
         model_config=SimpleNamespace(
-            enforce_eager=False,
             hf_text_config=SimpleNamespace(
                 layer_types=["linear_attention" if has_gdn else "full_attention", "full_attention"],
                 linear_num_key_heads=16,
@@ -137,50 +137,61 @@ def test_ple_construction_and_registration(monkeypatch, dp, pcp, expected):
     assert backbone.layers[1].ple is None
 
 
-def _gdn_config(pcp):
+def _gdn_config(tp, pcp, dcp):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=2,
+            tensor_parallel_size=tp,
             prefill_context_parallel_size=pcp,
-            decode_context_parallel_size=1,
+            decode_context_parallel_size=dcp,
             enable_hc_sp=True,
             use_sequence_parallel_moe=True,
             use_ubatching=False,
         ),
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE),
         model_config=SimpleNamespace(
-            enforce_eager=True,
             hf_text_config=SimpleNamespace(
                 layer_types=["linear_attention", "indexed_attention"],
                 linear_num_key_heads=16,
                 linear_num_value_heads=32,
             ),
         ),
-        lora_config=None,
     )
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
+    ("tp", "moe_sp", "mode", "graph"),
     [
-        ("tensor_parallel_size", 4),
-        ("decode_context_parallel_size", 2),
-        ("use_sequence_parallel_moe", False),
-        ("use_ubatching", True),
+        (3, True, CompilationMode.NONE, CUDAGraphMode.NONE),
+        (2, False, CompilationMode.NONE, CUDAGraphMode.NONE),
+        (2, True, CompilationMode.VLLM_COMPILE, CUDAGraphMode.NONE),
+        (2, True, CompilationMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY),
     ],
 )
-def test_gdn_preserves_decoder_sp_for_unsupported_config(field, value):
-    config = _gdn_config(2)
-    setattr(config.parallel_config, field, value)
+def test_gdn_preserves_decoder_sp_for_unsupported_config(tp, moe_sp, mode, graph):
+    config = _gdn_config(tp, 2, 1)
+    config.parallel_config.use_sequence_parallel_moe = moe_sp
+    config.compilation_config.mode = mode
+    config.compilation_config.cudagraph_mode = graph
     assert not model._can_gather_gdn_shards_in_order(config)
 
 
 @pytest.mark.parametrize("local_gdn", [False, True])
-@pytest.mark.parametrize("pcp", [2, 4, 8])
-def test_gdn_ordered_gather_owns_sp_only_for_gdn(monkeypatch, local_gdn, pcp):
-    config = _gdn_config(pcp)
-    size = 2 * pcp
+@pytest.mark.parametrize(
+    ("tp", "pcp", "dcp", "order"),
+    [
+        (2, 2, 1, [0, 2, 3, 1]),
+        (2, 4, 4, [0, 2, 4, 6, 7, 5, 3, 1]),
+        (2, 8, 1, [0, 2, 4, 6, 8, 10, 12, 14, 15, 13, 11, 9, 7, 5, 3, 1]),
+        (4, 2, 1, [0, 1, 4, 5, 6, 7, 2, 3]),
+        (4, 4, 4, [0, 1, 4, 5, 8, 9, 12, 13, 14, 15, 10, 11, 6, 7, 2, 3]),
+        (8, 2, 2, [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 7]),
+    ],
+)
+def test_gdn_ordered_gather_owns_sp_only_for_gdn(monkeypatch, local_gdn, tp, pcp, dcp, order):
+    config = _gdn_config(tp, pcp, dcp)
+    size = tp * pcp
     physical = [list(range(size)), list(range(size, 2 * size))]
-    expected = [ranks[::2] + ranks[1::2][::-1] for ranks in physical]
+    expected = [[ranks[i] for i in order] for ranks in physical]
     head = SimpleNamespace(group_ranks=physical, ranks=physical[1])
     ordered = SimpleNamespace(device_group=object(), ranks=expected[1])
     qsa = SimpleNamespace(use_hc_sequence_parallel=True)
@@ -217,7 +228,7 @@ def test_gdn_input_rejects_sorted_group(monkeypatch, coordinator_sorted):
     monkeypatch.setattr(head_parallel, "init_model_parallel_group", Mock(return_value=ordered))
     monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda pg: list(range(4)))
     with pytest.raises(RuntimeError, match="PCP chunk order"):
-        head_parallel.create_gdn_input_group(head)
+        head_parallel.create_gdn_input_group(head, tp_size=2)
 
 
 @pytest.mark.parametrize(("ordered", "local_rows"), [(True, 4), (False, 4), (False, 3)])

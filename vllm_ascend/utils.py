@@ -99,8 +99,8 @@ _CUSTOM_OP_BASE_DIR = (
 _IS_ROT_WEIGHT_USED = None
 
 
-def dual_chunk_rank_order(pcp_size: int) -> tuple[int, ...]:
-    """Physical TP2 shard positions in logical DualChunkSwap order."""
+def dual_chunk_order(pcp_size: int) -> tuple[int, ...]:
+    """Physical head/tail chunk positions in logical DualChunkSwap order."""
     # PCP rank r owns the r-th head and the r-th tail counted from the end.
     num_chunks = 2 * pcp_size
     return (*range(0, num_chunks, 2), *range(num_chunks - 1, 0, -2))

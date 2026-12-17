@@ -46,7 +46,6 @@ from vllm_ascend.attention.gdn_attn_builder import AscendGDNPCPMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
-from vllm_ascend.utils import dual_chunk_rank_order
 from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -173,19 +172,30 @@ def _cpu_block_tables(slot_dtype=torch.int64, capacity=64):
     return block_tables
 
 
-@pytest.mark.parametrize("pcp_size", [2, 4, 8])
-def test_gdn_order_matches_every_restore_and_scatter_row(pcp_size):
+@pytest.mark.parametrize(("tp_size", "pcp_size"), [(2, 2), (2, 4), (2, 8), (4, 2), (4, 4), (8, 2)])
+@pytest.mark.parametrize("use_dcp", [False, True])
+def test_gdn_order_matches_every_restore_and_scatter_row(tp_size, pcp_size, use_dcp):
     config = _make_pcp_config(CUDAGraphMode.NONE)
-    config.parallel_config = ParallelConfig(tensor_parallel_size=2, prefill_context_parallel_size=pcp_size)
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=tp_size,
+        prefill_context_parallel_size=pcp_size,
+        decode_context_parallel_size=pcp_size if use_dcp else 1,
+    )
     manager = _make_factory_pcp_manager(config, 0, block_tables=_cpu_block_tables())
     builder = object.__new__(AscendGDNPCPMetadataBuilder)
-    builder.pcp_size, builder.head_parallel_size, builder.pcp_rank = pcp_size, 2 * pcp_size, 0
+    builder.pcp_size, builder.head_parallel_size, builder.pcp_rank = pcp_size, tp_size * pcp_size, 0
     builder._pcp_logical_idx = torch.arange(64)
     for name in ("restore", "local", "scatter"):
         setattr(builder, f"_pcp_{name}_idx", torch.empty(64, dtype=torch.long))
         setattr(builder, f"_pcp_{name}_mask", torch.empty(64, dtype=torch.bool))
     # Reuse the manager to verify that a rejected step cannot inherit a previous match.
-    for counts, expected_width in (([32], 16 // pcp_size), ([31], None), ([16, 16], None), ([48], 24 // pcp_size)):
+    for counts, expected_width in (
+        ([32], 16 // pcp_size),
+        ([31], None),
+        ([16, 16], None),
+        ([2 * pcp_size], 1),
+        ([48], 24 // pcp_size),
+    ):
         batch = _make_policy_batch(counts, [True] * len(counts))
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             _partition_batch(manager, batch)
@@ -195,10 +205,13 @@ def test_gdn_order_matches_every_restore_and_scatter_row(pcp_size):
             num_actual_tokens=sum(counts), num_prefills=len(counts), num_decodes=0, num_spec_decodes=0
         )
         md = builder._attach_pcp(metadata, context)
-        assert md.pcp_ordered_gather is (expected_width is not None)
-        if expected_width is not None:
-            order = torch.tensor(dual_chunk_rank_order(pcp_size))
-            rows = torch.arange(sum(counts)).view(-1, expected_width)
+        # An equal head/tail pair may still need padding across TP ranks.
+        eligible = expected_width is not None and sum(counts) % builder.head_parallel_size == 0
+        assert md.pcp_ordered_gather is eligible
+        if eligible:
+            ranks = torch.arange(builder.head_parallel_size).view(pcp_size, 2, tp_size // 2)
+            order = torch.cat((ranks[:, 0], ranks[:, 1].flip(0))).flatten()
+            rows = torch.arange(sum(counts)).view(builder.head_parallel_size, -1)
             assert md.pcp_restore_mask.all() and md.pcp_scatter_mask.all()
             torch.testing.assert_close(md.pcp_restore_idx, rows[order].flatten())
             torch.testing.assert_close(md.pcp_scatter_idx, rows[order.argsort()].flatten())
