@@ -86,7 +86,139 @@ hardware_notes:
       For a predownloaded checkpoint, follow the Docker setup in the tutorial
       to mount it read-only at `/models/Hy4-Flash-FP8` and use that path in the
       serving command. The recipe sets the serving context limit to 131,072
-      tokens. The tutorial also provides the separate PD deployment steps.
+      tokens. The Guide includes a separate P4D4 configuration with W4A4
+      Prefill, W4A8 Decode, and a 1,048,576-token context limit.
     link:
       label: Hy4 Flash Ascend deployment tutorial
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html
+
+guide_sections:
+  ascend: |-
+    ## Single-host P4D4 on Ascend 950DT
+
+    Run four Prefill ranks with the W4A4 checkpoint on NPUs 0–3 and four Decode
+    ranks with the W4A8 checkpoint on NPUs 4–7. Each role uses DP4 with one
+    local rank per process, TP1, PCP1, PP1, expert parallelism, and external
+    data-parallel load balancing. Both roles use FP8 attention and indexer KV
+    caches, 128-token KV blocks, and a text-only serving limit of 1,048,576
+    tokens including the generated output. Check cache capacity on both roles
+    with your checkpoints and runtime before sending requests at this limit.
+
+    ### Prerequisites
+
+    Prepare the matching W4A4 Prefill and W4A8 Decode checkpoints, including
+    their Engram tables and the Decode DFly weights. Set `HY4_PREFILL_MODEL_PATH`
+    and `HY4_DECODE_MODEL_PATH` to their local directories. Set `HY4_P4D4_RUNTIME`
+    to the prepared runtime prefix that contains `bin/vllm` and supports both
+    checkpoints. Set `HY4_UB_ENDPOINTS_PATH` to the local UB endpoint directory
+    and `HY4_PD_ID` to a unique deployment identifier shared by both roles. See
+    the [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html)
+    for the platform prerequisites and PD proxy setup.
+
+    ### Launch the Prefill and Decode ranks
+
+    Save the following as `serve-pd-rank.sh`. Run it once per rank through
+    your PD launcher. Pass the role followed by the device ID within that
+    role's visible devices, HTTP port, DP size, DP rank, DP address, DP RPC
+    port, TP size, PCP size, and PP size. The `--device-ids` values for each
+    role are relative to its visible devices. Give each rank its own HTTP
+    port and use a separate DP RPC port per role. Configure the PD proxy with
+    all four Prefill and all four Decode HTTP endpoints. For profiling, set
+    `HY4_PROFILER_DIR` to a writable per-process trace directory before launch.
+
+    ```bash
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${HY4_P4D4_RUNTIME:?Set the prepared HY4 P4D4 runtime prefix}"
+    : "${HY4_UB_ENDPOINTS_PATH:?Set the UB endpoint directory}"
+    : "${HY4_PD_ID:?Set a deployment identifier shared by both roles}"
+
+    if [[ $# -ne 10 ]]; then
+        echo "Usage: $0 ROLE DEVICE HTTP_PORT DP RANK DP_ADDR RPC_PORT TP PCP PP" >&2
+        exit 2
+    fi
+    role=$1
+    shift
+    rank=$4
+    case "$role" in
+        prefill)
+            model=${HY4_PREFILL_MODEL_PATH:?Set the W4A4 Prefill checkpoint path}
+            export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+            export HCCL_IF_BASE_PORT=$((48600 + rank * 100))
+            kv_role=kv_producer
+            kv_port=30000
+            compilation='{"mode":0,"cudagraph_mode":"NONE"}'
+            additional='{"enable_mlapo":false,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":false},"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
+            role_args=(--enforce-eager)
+            ;;
+        decode)
+            model=${HY4_DECODE_MODEL_PATH:?Set the W4A8 Decode checkpoint path}
+            export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
+            export HCCL_IF_BASE_PORT=$((47600 + rank * 100))
+            export VLLM_USE_FASTOKENS=1 PYTHONHASHSEED=0
+            kv_role=kv_consumer
+            kv_port=30100
+            compilation='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,3,4,5,6,7,8,16,32,64,128],"max_decode_cudagraph_capture_tokens":512}'
+            additional='{"enable_mlapo":false,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"enable_flashcomm1":false,"ascend_compilation_config":{"enable_npugraph_ex":false},"scheduler_config":{"recompute_scheduler_enable":true}}'
+            role_args=(--speculative-config '{"method":"dfly","num_speculative_tokens":5}' --cudagraph-metrics)
+            ;;
+        *) echo "Unknown role: $role" >&2; exit 2 ;;
+    esac
+
+    kv_transfer=$(python3 - "$kv_role" "$kv_port" "$HY4_PD_ID-$role" "$HY4_UB_ENDPOINTS_PATH" <<'PY'
+    import json
+    import sys
+
+    role, port, engine_id, endpoints = sys.argv[1:]
+    print(json.dumps({
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": role,
+        "kv_port": int(port),
+        "engine_id": engine_id,
+        "kv_connector_extra_config": {
+            "ascend_local_comm_res_path": endpoints,
+            "prefill": {"tp_size": 1, "dp_size": 4, "pp_size": 1},
+            "decode": {"tp_size": 1, "dp_size": 4},
+            "extra_config": {"hixl_engine": {"options": {"GlobalResourceConfig": {
+                "comm_resource_config.link_priority": "PEER2PEER",
+            }}}},
+        },
+    }))
+    PY
+    )
+
+    if [[ -n ${HY4_PROFILER_DIR:-} ]]; then
+        profiler=$(python3 -c 'import json, sys; print(json.dumps({"profiler": "torch", "torch_profiler_dir": sys.argv[1], "torch_profiler_with_stack": False}))' "$HY4_PROFILER_DIR")
+        role_args+=(--profiler-config "$profiler")
+    fi
+
+    exec python3 "$HY4_P4D4_RUNTIME/bin/vllm" serve "$model" \
+      --host 127.0.0.1 --port "$2" \
+      --tensor-parallel-size "$7" --prefill-context-parallel-size "$8" --pipeline-parallel-size "$9" \
+      --data-parallel-size "$3" --data-parallel-size-local 1 \
+      --data-parallel-external-lb --data-parallel-rank "$rank" \
+      --data-parallel-address "$5" --data-parallel-rpc-port "$6" \
+      --api-server-count 1 --device-ids "$1" --enable-expert-parallel \
+      --served-model-name hy4-flash --tool-call-parser hy_v4 \
+      --reasoning-parser hy_v4 --enable-auto-tool-choice --trust-remote-code \
+      --quantization ascend --limit-mm-per-prompt '{"image":0,"video":0}' \
+      --enable-hybrid-kv-cache-manager --enable-prefix-caching \
+      --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+      --kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8 \
+      --max-model-len 1048576 --block-size 128 \
+      --max-num-seqs 128 --max-num-batched-tokens 4096 --gpu-memory-utilization 0.85 \
+      --seed 1024 --compilation-config "$compilation" \
+      --kv-transfer-config "$kv_transfer" --additional-config "$additional" \
+      "${role_args[@]}"
+    ```
+
+    For example, start ranks 0–3 for each role on one host with the ports below.
+    Use a supervisor for restarts and log collection in a persistent deployment.
+
+    ```bash
+    for rank in 0 1 2 3; do
+        bash serve-pd-rank.sh prefill "$rank" "$((8100 + rank))" 4 "$rank" 127.0.0.1 29500 1 1 1 &
+        bash serve-pd-rank.sh decode "$rank" "$((8200 + rank))" 4 "$rank" 127.0.0.1 29501 1 1 1 &
+    done
+    wait
+    ```
