@@ -2384,24 +2384,29 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         keys, addrs, sizes = worker.m_store.get.call_args.args
         self.assertEqual((len(keys), addrs, sizes), (1, [[1000]], [[160]]))
 
-    def test_sync_consumer_get_uses_actual_prefill_pp_ownership(self):
+    @patch.object(KVCacheStoreRecvingThread, "start", autospec=True)
+    def test_consumer_get_uses_actual_prefill_pp_ownership(self, start_thread):
+        start_thread.side_effect = lambda thread: thread.ready_event.set()
         plans = (
             ([48], [[0, 1, 2, 3, 4, 5, 6]]),
+            ([24, 24], [[0, 1, 2], [3, 4, 5, 6]]),
             ([12, 12, 12, 12], [[0], [1, 2], [3], [4, 5, 6]]),
             ([12, 13, 13, 10], [[0], [1, 2, 3], [4, 5], [6]]),
         )
         lengths = [16, 32, 48, 64, 80, 96, 112]
         bases = [1000 + 100 * index for index in range(len(lengths))]
         expected_addresses = [base + 2 * size for base, size in zip(bases, lengths)]
-        for (partitions, stage_entries), tp_rank, failed in product(plans, (0, 1), (False, True)):
-            with self.subTest(partitions=partitions, tp_rank=tp_rank, failed=failed):
+        for (partitions, stage_entries), tp_rank, failed, load_async in product(
+            plans, (0, 1), (False, True), (False, True)
+        ):
+            with self.subTest(partitions=partitions, tp_rank=tp_rank, failed=failed, load_async=load_async):
                 worker = make_worker(
                     self,
                     kv_role="kv_consumer",
                     tp_rank=tp_rank,
                     tp_size=2,
                     num_kv_heads=2,
-                    extra_config={"backend": "memcache", "load_async": False},
+                    extra_config={"backend": "memcache", "load_async": load_async},
                 )
                 worker.token_database.partitions = partitions
                 worker.token_database.set_group_buffers(
@@ -2415,7 +2420,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                     result[-1] = 1
                 worker.m_store.get = MagicMock(return_value=result)
                 request = ReqMeta(
-                    req_id="sync-pp-get",
+                    req_id="pp-get",
                     token_len_chunk=16,
                     block_ids=[2],
                     block_hashes=["h0"],
@@ -2424,7 +2429,13 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 metadata = AscendConnectorMetadata(set())
                 metadata.add_request(request)
 
+                if load_async:
+                    worker._start_kv_transfer_threads()
+                    self.assertIsNone(worker.kv_recv_thread.worker)
                 worker.start_load_kv(metadata)
+                if load_async:
+                    receiver = worker.kv_recv_thread
+                    receiver._handle_request(receiver.request_queue.get_nowait())
 
                 keys, addresses, sizes = worker.m_store.get.call_args.args
                 self.assertEqual(len(keys), len(partitions))
