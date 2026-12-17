@@ -740,9 +740,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.impl.forward_fused_infer_attention.assert_called_once()
         self.assertIs(result, output)
 
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
     @patch("torch_npu.npu_fused_infer_attention_score")
-    def test_decode_fia_skips_attn_mask_and_uses_sparse_mode_zero(self, mock_fia, mock_get_forward_context):
+    def test_decode_fia_skips_attn_mask_and_uses_sparse_mode_zero(self, mock_fia, mock_extra_ctx):
         query = torch.randn(2, 8, 64)
         key = torch.randn(2, 8, 64)
         value = torch.randn(2, 8, 64)
@@ -756,7 +756,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.num_prefills = 0
         metadata.seq_lens_list = [10, 20]
         metadata.max_query_len = 1
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_extra_ctx.capturing = False
         mock_fia.return_value = (torch.empty_like(query), None)
 
         self.impl.key_cache = torch.empty(4, 128, 8, 64)
@@ -766,11 +766,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertIsNone(mock_fia.call_args.kwargs["atten_mask"])
         self.assertEqual(mock_fia.call_args.kwargs["sparse_mode"], 0)
 
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
     @patch("torch_npu.npu_fused_infer_attention_score")
-    def test_multi_token_batch_labeled_decode_keeps_attn_mask_and_sparse_mode_three(
-        self, mock_fia, mock_get_forward_context
-    ):
+    def test_multi_token_batch_labeled_decode_keeps_attn_mask_and_sparse_mode_three(self, mock_fia, mock_extra_ctx):
         # Multi-token batches labeled DecodeOnly (spec-decode draft/verify)
         # still need the causal mask.
         query = torch.randn(2, 8, 64)
@@ -786,7 +784,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.num_prefills = 0
         metadata.seq_lens_list = [10, 20]
         metadata.max_query_len = 2
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_extra_ctx.capturing = False
         mock_fia.return_value = (torch.empty_like(query), None)
 
         self.impl.key_cache = torch.empty(4, 128, 8, 64)
@@ -796,9 +794,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertIs(mock_fia.call_args.kwargs["atten_mask"], metadata.attn_mask)
         self.assertEqual(mock_fia.call_args.kwargs["sparse_mode"], 3)
 
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
     @patch("torch_npu.npu_fused_infer_attention_score")
-    def test_prefill_fia_keeps_attn_mask_and_sparse_mode_three(self, mock_fia, mock_get_forward_context):
+    def test_prefill_fia_keeps_attn_mask_and_sparse_mode_three(self, mock_fia, mock_extra_ctx):
         query = torch.randn(2, 8, 64)
         key = torch.randn(2, 8, 64)
         value = torch.randn(2, 8, 64)
@@ -811,7 +809,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.num_decodes = 0
         metadata.num_prefills = 1
         metadata.seq_lens_list = [10]
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_extra_ctx.capturing = False
         mock_fia.return_value = (torch.empty_like(query), None)
 
         self.impl.key_cache = torch.empty(4, 128, 8, 64)
@@ -823,9 +821,9 @@ class TestAscendAttentionBackendImpl(TestBase):
 
     @patch("vllm_ascend.attention.attention_v1.register_task")
     @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
     def test_full_graph_fia_decode_capture_keeps_attn_mask_and_sparse_mode_three(
-        self, mock_get_forward_context, mock_get_capture_resource, mock_register_task
+        self, mock_extra_ctx, mock_get_capture_resource, mock_register_task
     ):
         # FULL-graph capture dummies are always DecodeOnly with one query
         # token per request (AscendInputBatch.make_dummy), but the captured
@@ -848,7 +846,8 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.num_actual_tokens = 2
         metadata.seq_lens_list = [10, 20]
         metadata.max_query_len = 1
-        mock_get_forward_context.return_value = MagicMock(capturing=True)
+        mock_extra_ctx.capturing = True
+        mock_extra_ctx.is_draft_model = False
 
         self.impl.key_cache = torch.empty(4, 128, 8, 64)
         self.impl.value_cache = torch.empty_like(self.impl.key_cache)
@@ -860,9 +859,9 @@ class TestAscendAttentionBackendImpl(TestBase):
 
     @patch("vllm_ascend.attention.attention_v1.register_task")
     @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
     def test_full_graph_fia_spec_verify_capture_keeps_attn_mask_and_sparse_mode_three(
-        self, mock_get_forward_context, mock_get_capture_resource, mock_register_task
+        self, mock_extra_ctx, mock_get_capture_resource, mock_register_task
     ):
         # Spec-decode verify batches replay the same FULL graphs captured
         # with single-token decode dummies; the multi-token queries need the
@@ -880,7 +879,8 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.num_actual_tokens = 4
         metadata.seq_lens_list = [10]
         metadata.max_query_len = 4
-        mock_get_forward_context.return_value = MagicMock(capturing=True)
+        mock_extra_ctx.capturing = True
+        mock_extra_ctx.is_draft_model = False
 
         self.impl.key_cache = torch.empty(4, 128, 8, 64)
         self.impl.value_cache = torch.empty_like(self.impl.key_cache)
@@ -892,9 +892,9 @@ class TestAscendAttentionBackendImpl(TestBase):
 
     @patch("vllm_ascend.attention.attention_v1.register_task")
     @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
     def test_full_graph_fia_prefill_capture_keeps_attn_mask_and_sparse_mode_three(
-        self, mock_get_forward_context, mock_get_capture_resource, mock_register_task
+        self, mock_extra_ctx, mock_get_capture_resource, mock_register_task
     ):
         query = torch.randn(2, 8, 64)
         key = torch.randn(2, 8, 64)
@@ -907,7 +907,8 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.actual_seq_lengths_q = [2]
         metadata.num_actual_tokens = 2
         metadata.seq_lens_list = [10]
-        mock_get_forward_context.return_value = MagicMock(capturing=True)
+        mock_extra_ctx.capturing = True
+        mock_extra_ctx.is_draft_model = False
 
         self.impl.key_cache = torch.empty(4, 128, 8, 64)
         self.impl.value_cache = torch.empty_like(self.impl.key_cache)
@@ -919,9 +920,9 @@ class TestAscendAttentionBackendImpl(TestBase):
 
     @patch("vllm_ascend.attention.attention_v1.register_task")
     @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
     def test_full_graph_fia_swa_decode_capture_keeps_attn_mask_and_sparse_mode_four(
-        self, mock_get_forward_context, mock_get_capture_resource, mock_register_task
+        self, mock_extra_ctx, mock_get_capture_resource, mock_register_task
     ):
         query = torch.randn(2, 8, 64)
         key = torch.randn(2, 8, 64)
@@ -934,7 +935,8 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.actual_seq_lengths_q = [1, 2]
         metadata.num_actual_tokens = 2
         metadata.seq_lens_list = [10, 20]
-        mock_get_forward_context.return_value = MagicMock(capturing=True)
+        mock_extra_ctx.capturing = True
+        mock_extra_ctx.is_draft_model = False
 
         self.impl_swa.key_cache = torch.empty(4, 128, 8, 64)
         self.impl_swa.value_cache = torch.empty_like(self.impl_swa.key_cache)
