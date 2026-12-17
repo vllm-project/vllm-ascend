@@ -93,7 +93,13 @@ else:
 _CUSTOM_OP_REGISTERED = False
 # TODO: Temporary Ascend allowlist overriding the upstream breakable-graph
 # Remove once all models finish breakable-graph migration.
-_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset({"Glm5NextForConditionalGeneration"})
+_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset(
+    {
+        "Glm5NextForConditionalGeneration",
+        "DeepseekV4ForCausalLM",
+        "DeepseekV41ForCausalLM",
+    }
+)
 _MINIMAX_M3_ARCHITECTURES = frozenset(
     {
         "MiniMaxM3SparseForCausalLM",
