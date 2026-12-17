@@ -230,3 +230,11 @@ msgstr "这些软件包需要 glibc 2.34 或更高版本，以及提供 `GLIBCXX
 
 msgid "FLA NPU is not required for these devices."
 msgstr "这些设备不需要 FLA NPU。"
+
+msgid ""
+"The `releases/v0.30.0` branch pins both `memfabric-hybrid` and `memcache-"
+"hybrid` to `1.3.2.dev20261216`. The Ascend nightly index provides these "
+"wheels."
+msgstr ""
+"`releases/v0.30.0` 分支将 `memfabric-hybrid` 和 `memcache-hybrid` 均固定为 "
+"`1.3.2.dev20261216`。昇腾 nightly 索引提供了这些 wheel 包。"
