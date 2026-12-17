@@ -835,6 +835,12 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    # Opt-in: on pure KV-producer Prefill nodes in disaggregated PD serving,
+    # run target-dependent AR speculators (e.g., Qwen4Exp MTP) in cache-only
+    # mode (num_speculative_tokens=0) so drafter KV is populated for transfer
+    # without wasting Prefill TTFT on unused draft sampling/AR decode steps.
+    # Inspired by https://github.com/xiaonaiping114/qwen4-1p1d-ttft (Apache-2.0).
+    enable_prefill_mtp_cache_only: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False

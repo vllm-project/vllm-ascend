@@ -322,6 +322,11 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             sync_state = replace(sync_state, uniform_token_count=None)
         if attn_metadata is not None:
             attn_metadata = self._get_draft_prefill_metadata(attn_metadata)
+        num_speculative_tokens = self._resolve_prefill_cache_only_tokens(
+            num_speculative_tokens=num_speculative_tokens,
+            dummy_run=dummy_run,
+            is_profile=is_profile,
+        )
         # wrap build_attn_metadata to use Ascend attention metadata building.
         # so we can call super().propose() directly.
         with (
@@ -351,6 +356,35 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
+
+    def _resolve_prefill_cache_only_tokens(
+        self,
+        *,
+        num_speculative_tokens: int | None,
+        dummy_run: bool,
+        is_profile: Any,
+    ) -> int | None:
+        """Prune draft sampling/AR steps on pure KV-producer Prefill nodes when opted in.
+
+        Prior art: adapted from the Prefill MTP cache-only mechanism in
+        https://github.com/xiaonaiping114/qwen4-1p1d-ttft (Apache-2.0).
+        """
+        if num_speculative_tokens is not None or dummy_run or is_profile:
+            return num_speculative_tokens
+        try:
+            enabled = bool(getattr(get_ascend_config(), "enable_prefill_mtp_cache_only", False))
+        except (AssertionError, RuntimeError):
+            enabled = False
+        if not enabled:
+            return num_speculative_tokens
+        kv_cfg = getattr(getattr(self, "vllm_config", None), "kv_transfer_config", None)
+        if (
+            kv_cfg is not None
+            and getattr(kv_cfg, "is_kv_producer", False)
+            and not getattr(kv_cfg, "is_kv_consumer", False)
+        ):
+            return 0
+        return num_speculative_tokens
 
     @staticmethod
     def _get_draft_prefill_metadata(attn_metadata: dict[str, Any]) -> dict[str, Any]:
