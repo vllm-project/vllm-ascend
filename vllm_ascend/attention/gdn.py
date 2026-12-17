@@ -1457,10 +1457,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             packed_token_indices is not None
             and core_attn_out_non_spec is not None
+            and z is None
             and core_attn_out.is_contiguous()
             and core_attn_out.dtype == core_attn_out_non_spec.dtype == core_attn_out_spec.dtype
         ):
             merged_view = core_attn_out[:num_actual_tokens]
+            recurrent_out = merged_view
             if token_order:
                 spec, prefill = core_attn_out_spec.squeeze(0), core_attn_out_non_spec.squeeze(0)
                 torch.cat((spec, prefill) if token_order > 0 else (prefill, spec), dim=0, out=merged_view)
