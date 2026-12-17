@@ -285,9 +285,11 @@ Enable the optional placement policy with:
 ```
 
 Set this key in `--additional-config`. The default is `round_robin`.
-Load balancing applies to supported MRV2 models with sharded PCP decode
-(PCP greater than one and DCP equal to one). Models using replicated decode,
-including KPool models, retain their existing placement.
+Load balancing applies to MRV2 models with sharded PCP decode
+(PCP greater than one and DCP equal to one), including KPool models when
+sharded PCP decode is enabled. When DCP is greater than one, decode queries
+are replicated on every participating rank and are excluded from load-balance
+planning.
 
 The planner estimates each decode request's attention work as its scheduled
 query token count times its computed-token count. It places the highest-cost
@@ -301,8 +303,9 @@ The planner uses round-robin unless the candidate lowers the peak estimated
 work and keeps it at or below
 `(1 + pcp_decode_balance_flatten_guard_tau) * mean_per_rank_work`.
 
-Fixed-query speculative verification supports this policy. Steps with active
-adaptive verification skip load-balance planning.
+Fixed-query speculative verification supports this policy. Adaptive verification
+is not supported with context parallelism on Ascend and is rejected during
+configuration validation.
 
 <span id="runtime_guard"></span>**runtime_guard**
 
