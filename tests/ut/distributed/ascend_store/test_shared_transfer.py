@@ -1081,6 +1081,10 @@ def test_pcp_plain_attention_retains_component_guards(family, role):
     config, cache = producer_pcp_config(spec)
     config.kv_transfer_config.kv_role = role
     assert config.parallel_config.pcp_shard_decode_requests
+    if role == "kv_consumer":
+        with pytest.raises(ValueError, match="decode requires PCP=1"):
+            validate_shared_pool(config, cache)
+        return
     validate_shared_pool(config, cache)
     assert replace(config.parallel_config).pcp_shard_decode_requests
     non_causal_field = "non_causal" if family == "gqa" else "non_causal_multi_token_decode"

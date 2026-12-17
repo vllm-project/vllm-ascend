@@ -1,7 +1,6 @@
 # mypy: ignore-errors
 
 import math
-from copy import copy
 
 import vllm.model_executor.models.config
 from vllm.logger import logger
@@ -56,27 +55,6 @@ def _using_kv_store(vllm_config) -> bool:
         if connectors := kv_connector_extra_config.get("connectors"):
             return any(connector.get("kv_connector") == "AscendStoreConnector" for connector in connectors)
     return False
-
-
-def _pool_pd_alignment_state_size(vllm_config, model_cls, dtypes, local_size):
-    """Use a PCP-independent state capacity when sizing shared PD blocks."""
-    parallel = vllm_config.parallel_config
-    if (
-        getattr(vllm_config.kv_transfer_config, "kv_connector", None) != "LayerwisePoolConnector"
-        or getattr(parallel, "prefill_context_parallel_size", 1) == 1
-        or getattr(parallel, "pipeline_parallel_size", 1) != 1
-        or getattr(parallel, "decode_context_parallel_size", 1) != 1
-    ):
-        return local_size
-    # Query the model's real shape calculator at the same TP and PCP=1.
-    # These shallow copies are only for sizing; do not rerun config validators
-    # or change the live topology, state shapes, or distributed process groups.
-    reference = copy(vllm_config)
-    reference.parallel_config = copy(parallel)
-    reference.parallel_config.prefill_context_parallel_size = 1
-    shapes = model_cls.get_mamba_state_shape_from_config(reference)
-    reference_size = sum(math.prod(shape) * get_dtype_size(dtype) for shape, dtype in zip(shapes, dtypes, strict=True))
-    return max(local_size, reference_size)
 
 
 @classmethod
@@ -144,21 +122,10 @@ def verify_and_update_config(cls, vllm_config) -> None:
         # whose block size must be a multiple of 16. Keep the scheduler block
         # C128-aligned while making block_size / index_kpool C16-aligned too.
         alignment_tokens = math.lcm(kernel_block_size, index_kpool * 16)
-        # A common PCP=1 capacity makes equal-TP P/D choose the same block
-        # geometry before allocation, even when neither specifies --block-size.
-        # Keep the actual local state size for payloads and padding accounting.
-        alignment_state_size = _pool_pd_alignment_state_size(vllm_config, model_cls, mamba_dtypes, mamba_raw_page_size)
-        min_block_size = cdiv(alignment_state_size, attn_token_page_size)
+        min_block_size = cdiv(mamba_raw_page_size, attn_token_page_size)
         requested_block_size = cache_config.block_size or kernel_block_size
         attn_block_size = alignment_tokens * cdiv(max(requested_block_size, min_block_size), alignment_tokens)
-        # Shared PD keys include the block/hash geometry. Different PCP
-        # sizes change the minimum KDA page, so preserve an explicit common
-        # block size instead of independently shrinking it on each side.
-        # The max/alignment calculation still covers every local state page.
-        pool_pd_explicit_block = getattr(
-            vllm_config.kv_transfer_config, "kv_connector", None
-        ) == "LayerwisePoolConnector" and getattr(cache_config, "user_specified_block_size", False)
-        if sfa_c8_packed and not pool_pd_explicit_block:
+        if sfa_c8_packed:
             # The packed C8 page must cover the mamba state page, otherwise
             # the page-strided KV view gains a per-block hole and the CANN
             # operator's AutoContiguous copies the whole KV pool once per

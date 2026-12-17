@@ -53,7 +53,6 @@ class PoolPDScheduler:
         if self.parallel_config.pcp_size > 1 and (self.parallel_config.dcp_size != 1 or not self.pcp_compatible):
             raise ValueError("Pool PD producer PCP requires a registered compatible component schema")
         self.producer_parallel: dict[str, PoolPDParallelConfig | None] = {}
-        self.pending_pcp_handoffs: dict[str, PoolPDRequest] = {}
         self.store_tp = local_tp if store_tp is None else store_tp
         self._handoff_schemas = {self.store_tp: handoff_schema}
         self.handoff_ids = {}
@@ -83,7 +82,7 @@ class PoolPDScheduler:
             )
 
     def _uses_pcp(self, source):
-        return source is not None and (source.pcp_size > 1 or self.parallel_config.pcp_size > 1)
+        return source is not None and source.pcp_size > 1
 
     def _validate_source(self, params):
         source = self.parallel_config.validate_receive(params, allow_producer_pcp=self.pcp_compatible)
@@ -163,8 +162,6 @@ class PoolPDScheduler:
         if num_external_tokens:
             receive.unhashed_block_ids = blocks.get_unhashed_block_ids_all_groups()
             self.receives[request.request_id] = receive
-            if self.parallel_config.pcp_size > 1:
-                self.pending_pcp_handoffs[request.request_id] = receive
         else:
             self.releases[request.request_id] = receive
         # The validated handoff covers P's computed prompt, including locally
@@ -178,9 +175,6 @@ class PoolPDScheduler:
         return prompt_tokens - 1 if self.need_truncate and prompt_tokens > 1 else prompt_tokens
 
     def update_connector_output(self, output):
-        for req_id in output.finished_recving or ():
-            if request := self.pending_pcp_handoffs.pop(req_id, None):
-                self.releases[req_id] = request
         for req_id in output.failed_recving or ():
             self.published_prompt_ends.pop(req_id, None)
         self.pool.update_connector_output(output)

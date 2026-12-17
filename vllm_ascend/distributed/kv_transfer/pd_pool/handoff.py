@@ -12,10 +12,7 @@ def handoff_reference_count(store_tp, object_shards, *, consumer_tp=None):
 
     Its unique producer reserves Store-TP/object-shards shares. Every consumer
     TP rank drops its fraction, including local hits and TP replicas. Producer
-    PCP replicas do not increase this budget. A multi-PCP consumer delays all
-    releases until Core reports the whole TP x PCP receive complete. Only its
-    PCP0 ranks then release this same TP-only budget (the union of their PCP
-    state slices). Per-rank receive completion must never release these pins.
+    PCP replicas do not increase this budget.
 
     ``store_tp`` is this component's reference budget: configured physical
     Store TP for attention/rings, and source TP x PCP Store shards for KDA.

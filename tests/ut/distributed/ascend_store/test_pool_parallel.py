@@ -127,7 +127,7 @@ class TestPoolPDParallelConfig(unittest.TestCase):
                     {"pool_pd_store_tp": store_tp, "pool_pd_parallel": PoolPDParallelConfig().to_wire()}
                 )
 
-    def test_plain_replica_capability_allows_independent_pcp(self):
+    def test_only_producer_can_use_pcp(self):
         local = PoolPDParallelConfig(2)
         for size in (2, 3, 4):
             source = PoolPDParallelConfig(4, size, interleave_size=128)
@@ -137,9 +137,8 @@ class TestPoolPDParallelConfig(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     local.validate_receive(params)
                 for destination in (PoolPDParallelConfig(2, 2), PoolPDParallelConfig(2, 3)):
-                    self.assertEqual(destination.validate_receive(params, allow_producer_pcp=True), source)
-                    with self.assertRaises(ValueError):
-                        destination.validate_receive(params)
+                    with self.assertRaisesRegex(ValueError, "decode requires PCP=1"):
+                        destination.validate_receive(params, allow_producer_pcp=True)
                 with self.assertRaises(ValueError):
                     PoolPDParallelConfig(2, dcp_size=2).validate_receive(params, allow_producer_pcp=True)
         source = PoolPDParallelConfig(4, 2, 2)
@@ -214,38 +213,6 @@ class TestPoolPDParallelHandoff(unittest.TestCase):
         self.assertNotIn("bad", scheduler.matches)
         self.assertNotIn("bad", scheduler.producer_parallel)
         scheduler.pool.update_state_after_alloc.assert_not_called()
-
-    def test_consumer_pcp_defers_release_until_aggregated_completion(self):
-        for failed in (False, True):
-            with self.subTest(failed=failed):
-                scheduler = self.scheduler_type(
-                    MagicMock(),
-                    local_tp=4,
-                    parallel_config=PoolPDParallelConfig(4, 2),
-                    pcp_compatible=True,
-                    pcp_handoff_schema="logical",
-                    handoff_schema="destination-physical",
-                )
-                req = self.request("d", PoolPDParallelConfig(4))
-                req.kv_transfer_params.update(
-                    pool_pd_store_tp=4, pool_pd_pcp_schema="logical", pool_pd_schema="source-physical"
-                )
-                self.assertEqual(scheduler.get_num_new_matched_tokens(req, 0), (2, True))
-                blocks = SimpleNamespace(get_block_ids=lambda: [[1]], get_unhashed_block_ids_all_groups=lambda: [[1]])
-                scheduler.update_state_after_alloc(req, blocks, 2)
-                received = scheduler.receives.pop("d")
-                self.assertIsNone(received.load_error)
-                self.assertFalse(scheduler.releases)
-                scheduler.update_connector_output(SimpleNamespace(finished_recving=set(), failed_recving=set()))
-                self.assertFalse(scheduler.releases)
-                scheduler.update_connector_output(
-                    SimpleNamespace(finished_recving={"d"}, failed_recving={"d"} if failed else set())
-                )
-                self.assertIs(scheduler.releases["d"], received)
-                self.assertFalse(scheduler.pending_pcp_handoffs)
-                scheduler.releases.clear()
-                scheduler.update_connector_output(SimpleNamespace(finished_recving={"d"}, failed_recving=set()))
-                self.assertFalse(scheduler.releases)
 
     def test_local_pcp_requires_worker_verified_schema(self):
         for capability in (False, True):

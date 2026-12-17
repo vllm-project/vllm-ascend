@@ -50,7 +50,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemcacheStoreLayoutIO,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import (
-    PCPStateReadLayout,
     RequestStateLayout,
     SharedPoolLayout,
 )
@@ -188,12 +187,10 @@ def _validate_shared_parallel(config):
     if p.prefill_context_parallel_size == 1:
         return False
     transfer = config.kv_transfer_config
-    if getattr(transfer, "kv_connector", None) != "LayerwisePoolConnector" or getattr(
-        transfer, "kv_role", None
-    ) not in ("kv_producer", "kv_consumer"):
-        raise ValueError("Shared pool PCP requires the Pool PD connector")
-    # Keep upstream's decode request sharding policy. Pool PD receives use
-    # connector metadata on every worker, independently of its local batch.
+    if getattr(transfer, "kv_role", None) == "kv_consumer":
+        raise ValueError("Pool PD decode requires PCP=1")
+    if getattr(transfer, "kv_connector", None) != "LayerwisePoolConnector" or transfer.kv_role != "kv_producer":
+        raise ValueError("Shared pool PCP requires the Pool PD producer")
     if (
         not config.model_config.enforce_eager
         or (config.speculative_config is not None and getattr(config.speculative_config, "method", None) != "mtp")
@@ -638,10 +635,8 @@ class SharedPoolTransfer:
         identity = (id(layout), store_tp)
         with self._source_state_lock:
             if identity not in self._source_state_layouts:
-                if store_tp < layout.local_tp or store_tp % layout.local_tp:
-                    bound = PCPStateReadLayout(layout, store_tp)
-                    self._source_state_layouts[identity] = bound
-                    return bound
+                if store_tp % layout.local_tp:
+                    raise ValueError("Producer state shards must be divisible by decode TP")
                 bound = SharedPoolLayout(
                     layout.metadata,
                     layout.specs,

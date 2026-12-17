@@ -145,7 +145,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         return self._get_worker().pool.build_connector_worker_meta()
 
     def has_pending_push_work(self):
-        return bool(self.scheduler and (self.scheduler.releases or self.scheduler.pool.has_pending_push_work()))
+        return bool(self.scheduler and self.scheduler.pool.has_pending_push_work())
 
     def register_kv_caches(self, caches):
         self._get_worker().pool.register_kv_caches(caches)
@@ -157,8 +157,6 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         self._get_worker().prepare(connector_metadata)
 
     def start_load_kv(self, forward_context, **kwargs):
-        # PCP may shard the decode batch or leave a worker without model work.
-        # Its receive obligations still come from the full connector metadata.
         self._get_worker().start_load(self._connector_metadata)
 
     def wait_for_layer_load(self, layer_name):

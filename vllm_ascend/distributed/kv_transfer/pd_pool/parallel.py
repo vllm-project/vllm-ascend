@@ -75,8 +75,8 @@ class PoolPDParallelConfig:
             raise ValueError("Pool PD Store TP must be a positive multiple of producer and consumer TP")
         if source.dcp_size != 1 or self.dcp_size != 1:
             raise ValueError("Pool PD PCP/DCP object mapping is not implemented yet")
-        if self.pcp_size > 1 and not allow_producer_pcp:
-            raise ValueError("Pool PD consumer PCP requires a registered compatible cache format")
+        if self.pcp_size != 1:
+            raise ValueError("Pool PD decode requires PCP=1")
         if source.pcp_size > 1:
             if not allow_producer_pcp:
                 raise ValueError("Pool PD PCP/DCP object mapping is not implemented for this cache format")

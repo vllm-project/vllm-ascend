@@ -87,20 +87,6 @@ def test_invalid_handoff_reference_budget_is_rejected(sizes):
         handoff_reference_count(store_tp, shards, consumer_tp=consumer_tp)
 
 
-def test_consumer_pcp_does_not_release_before_global_completion(monkeypatch):
-    common = SimpleNamespace(worker=SimpleNamespace(pcp_size=2), io=SimpleNamespace(backend=MemoryBackend()))
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
-    backend = common.io.backend
-    backend.readable.add("state")
-    pin(backend, ["state"], 90000)
-    monkeypatch.setattr(worker, "_plans", lambda *a, **kw: ("state",))
-    worker._release_handoff(request())
-    assert backend.soft_pins == {"state": 1}
-    worker._release_handoff(request(), completed=True)
-    worker._release_handoff(request(), completed=True)
-    assert not backend.soft_pins
-
-
 @pytest.mark.parametrize("producer_pcp", [2, 3])
 @pytest.mark.parametrize("layerwise", [False, True])
 @pytest.mark.parametrize("family", ["gqa", "mla"])
