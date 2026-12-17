@@ -634,8 +634,12 @@ jobs:
           [ -n "$DOWNLOAD_PATH" ] || [ "${DEFAULT_DOWNLOAD_PATHS:-[]}" != "[]" ] || exit 0
           [ -n "${LWS_NAME:-}" ] || exit 0
 
-          # Archive once after the test finishes, before deleting running pods.
-          # The exit trap covers pods that exit earlier.
+          # Archive once after normal/failed test completion, before deleting
+          # still-running pods. Cancelled/timed-out runs intentionally skip this
+          # step (!cancelled()) so Post process releases LWS/NPU resources
+          # immediately within GitHub Actions' 5-minute cancellation window.
+          # Pods that exit on their own earlier are covered by run.sh's EXIT trap
+          # (pods terminated by SIGTERM during LWS deletion are not).
           pids=()
           while IFS=$'\t' read -r node requested_path; do
             index="${node#node}"
