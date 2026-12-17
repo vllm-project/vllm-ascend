@@ -1312,7 +1312,7 @@ By default, prefix caching matches whole blocks only, so a shared prefix aligned
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### 10.1 Why does the service report OOM during startup or soon after accepting requests?
 
@@ -1330,6 +1330,6 @@ For common environment, installation, and general parameter issues, refer to [Pu
 
 **Solution:** Enable prefix caching for repeated-prefix workloads. For random benchmark datasets or memory-constrained long-context workloads, compare with `--no-enable-prefix-caching`.
 
-### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

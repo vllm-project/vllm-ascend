@@ -38,7 +38,7 @@ from vllm_ascend.utils import vllm_version_is
 
 
 def _make_config(extra_config: dict[str, object]) -> OffloadingConfig:
-    parallel_kwargs = {} if vllm_version_is("0.34.0") else {"local_world_size": 2}
+    parallel_kwargs = {"local_world_size": 2}
     return OffloadingConfig(
         groups=(
             OffloadingGroupConfig(
@@ -97,6 +97,21 @@ def test_npu_offloading_spec_loads_through_vllm_factory() -> None:
     )
 
     assert spec_cls is NPUOffloadingSpec
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main validates offloading options before spec construction")
+def test_npu_tiering_validates_shared_mmap_option() -> None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import validate_extra_config
+
+    options = {
+        "spec_name": "NPUTieringOffloadingSpec",
+        "spec_module_path": "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu",
+        "pin_shared_mmap": True,
+        "secondary_tiers": [],
+    }
+    validate_extra_config(_make_config(options))
+    with pytest.raises(ValueError, match="pin_shared_typo"):
+        validate_extra_config(_make_config({**options, "pin_shared_typo": True}))
 
 
 def test_npu_worker_reuses_upstream_worker_protocol() -> None:
@@ -308,7 +323,7 @@ def test_ascend_connector_worker_accepts_aligned_mamba_states(
     raw = torch.empty(1 + 4 * 2 + 4 * 3, dtype=torch.int8)
     first_state = raw[1:9].view(4, 2)
     second_state = raw[9:21].view(4, 3)
-    worker.register_kv_caches({layer_name: [first_state, second_state]})
+    worker.register_kv_caches({layer_name: (first_state, second_state)})
 
     assert len(captured) == 1
     canonical = captured[0]
@@ -356,3 +371,10 @@ def test_offloading_connector_is_registered_with_ascend_adapter(
         "CPUOffloadingSpec",
         "TieringOffloadingSpec",
     }
+
+
+def test_ascend_offloading_connector_layout_requirement() -> None:
+    standard_cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    hisparse_cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object()))
+    assert AscendOffloadingConnector.get_required_kvcache_layout(standard_cfg) is None  # type: ignore[arg-type]
+    assert AscendOffloadingConnector.get_required_kvcache_layout(hisparse_cfg) == "BLHNC"  # type: ignore[arg-type]

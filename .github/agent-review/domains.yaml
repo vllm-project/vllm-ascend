@@ -72,6 +72,16 @@ domains:
       - "tests/ut/spec_decode/**"
       - "tests/ut/_310p/spec_decode/**"
       - "tests/e2e/**/spec_decode/**"
+  - name: replay-ssm
+    description: ReplaySSM and RecoverSSM verification, state commit, and operator dispatch
+    paths:
+      - "vllm_ascend/*recoverssm*.py"
+      - "vllm_ascend/*replayssm*.py"
+      - "vllm_ascend/ops/*recoverssm*.md"
+      - "vllm_ascend/ops/triton/mamba/compact_conv_state.py"
+      - "vllm_ascend/ops/triton/mamba/prepare_commit_plan.py"
+      - "tests/*recoverssm*.py"
+      - "tests/*replayssm*.py"
   - name: triton
     description: Triton operator contracts, kernel indexing, numerics and specialization
     paths:
@@ -87,3 +97,24 @@ domains:
       - "tests/ut/model_executor/warmup/*tilelang*.py"
       - "tests/e2e/pull_request/one_card/test_tilelang_integration.py"
       - "tests/e2e/nightly/single_node/ops/tilelang/**"
+  # Keep these paths in sync with the speculative-decoding and replay-ssm domains.
+  - name: speculative-decoding-common
+    description: shared implementation and test checks for speculative decoding and ReplaySSM
+    paths:
+      - "vllm_ascend/worker/v2/spec_decode/**"
+      - "vllm_ascend/_310p/worker/v2/sample/rejection_greedy.py"
+      - "vllm_ascend/worker/spec_decode_utils.py"
+      - "vllm_ascend/worker/dspark_utils.py"
+      - "vllm_ascend/_310p/worker/v2/spec_decode/**"
+      - "vllm_ascend/_310p/worker/v2/rejection_sampler.py"
+      - "vllm_ascend/ops/triton/spec_decode/**"
+      - "tests/ut/spec_decode/**"
+      - "tests/ut/_310p/spec_decode/**"
+      - "tests/e2e/**/spec_decode/**"
+      - "vllm_ascend/*recoverssm*.py"
+      - "vllm_ascend/*replayssm*.py"
+      - "vllm_ascend/ops/*recoverssm*.md"
+      - "vllm_ascend/ops/triton/mamba/compact_conv_state.py"
+      - "vllm_ascend/ops/triton/mamba/prepare_commit_plan.py"
+      - "tests/*recoverssm*.py"
+      - "tests/*replayssm*.py"

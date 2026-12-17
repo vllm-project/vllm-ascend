@@ -49,6 +49,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor
     ple_query_start_loc: torch.Tensor
+    recoverssm: Any
 
     def __init__(
         self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
@@ -124,6 +125,12 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.recoverssm is not None:
+            from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm
+
+            # The V2 runner keeps the registry active across the entire upstream
+            # initialization. Mamba cache views now have their final strides.
+            prepare_gdn_recoverssm(self.vllm_config, kv_cache_config)
 
     def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         from .qsa import qsa_metadata_build_scope

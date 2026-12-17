@@ -16,8 +16,99 @@
 #
 
 name: E2E
+#
+# ============ Reader's guide: labels and job graph ============
+#
+# This workflow is the PR gate. It contains the lint job, the test-selection
+# logic, and the E2E execution. Its behavior is driven by exactly one axis:
+# which run-enabling label the PR carries at the moment of the event that
+# started this run. The truth table:
+#
+#  Label at event time            | recommendation    | selection scope      | CPU UT    | NPU E2E      |
+#  -------------------------------+-------------------+----------------------+-----------+--------------+
+#  none                           | runs              | recommended (1)      | runs      | skipped      |
+#  ready-precise                  | runs              | recommended (1)      | runs      | runs         |
+#  ci-run (/run comment)          | runs              | recommended (1)      | runs      | skipped      |
+#  main2main                      | skipped           | all, 2 vLLM refs     | runs      | runs (x2)    |
+#  ready-a5 + ready-precise       | runs              | recommended + A5     | runs      | + A5 suite   |
+#  ready-a5 alone                 | skipped           | nothing              | skipped   | skipped      |
+#  skip_ci, verified waiver       | skipped           | skipped              | skipped   | skipped      |
+#  skip_ci, any other PR          | runs              | recommended (1)      | runs      | skipped      |
+#
+#  (1) the coverage recommendation, or 'none' if it recommends nothing;
+#      a pipeline-only PR selects the smoke pair instead (see rules).
+#
+# Rules that hold for every row:
+# - A PR that changes the test-selection or execution pipeline itself
+#   (ci_pipeline_logic paths) without touching source paths runs the smoke
+#   suite (curated_tests.smoke: one UT + one E2E file) - enough to prove
+#   selection, routing, runner allocation, execution and gate end to end
+#   without burning the full suite. E2E still waits for a run-enabling
+#   label. A pipeline PR that also touches source paths (requirements.txt,
+#   pyproject.toml sit in both filters) follows the normal rows above.
+# - Unlabeled PRs run selection and CPU UT (the cheap tier) so the
+#   recommendation is already validated when a label or /run arrives; only
+#   the NPU runner pool is held back until a run-enabling label or a /run
+#   comment.
+# - Any other label (not in the run-enabling list) creates only skipped
+#   jobs, under the "ci-ignored" check name, and can never replace a real
+#   ci-gate verdict.
+# - skip_ci waives CI only for a [Revert] PR whose base commit verifies the
+#   waiver (check-revert-waiver + gate). On any other PR the label is inert
+#   and the run behaves like the unlabeled row.
+#
+# Job dependency graph (needs:, top to bottom; run-* wait for cpu-ut when
+# the selection included UT; cpu-ut, prepare-csrc-cache and run-* also wait
+# for codeql):
+#
+#   check-revert-waiver   lint-image
+#          ├────────────────────────────────> codeql-detect ──> codeql
+#          └──────────────────┴─────────────> pre-commit
+#          └─────────────────────────────────> precision-test-plug
+#                                                 │
+#                                                 ▼
+#                                          select-tests
+#                            (recommend pipeline, coverage validation,
+#                             decide mode, scope selection, cache targets)
+#                                          ┌────────┴────────┐
+#                                          ▼                 ▼
+#                                       cpu-ut         prepare-csrc-cache
+#                                          └────────┬────────┘
+#                                                   ▼
+#                        run-selected-tests (+ upstream, a5: cpu-ut only)
+#                                                   │
+#                                                   ▼
+#                                            gate (ci-gate)
+#   (gate additionally reads check-revert-waiver, lint-image and codeql results)
+#
+# - pre-commit also runs dorny/paths-filter, whose outputs (src,
+#   non_ut_src, ci_pipeline_logic, ut_relevant) feed
+#   select-tests and the gate's non_ut_src label axis, and defines the PR
+#   label facts (has_main2main, has_ready_precise, has_ready_a5) that every
+#   downstream label check reads.
+# - select-tests is the single producer of test_groups / base_sha /
+#   has_tests consumed by every execution job; the coverage recommendation
+#   pipeline (OBS package + test_selector + the precision-test plug) runs
+#   as its first steps. Its mode decision and the
+#   gate verdict live in tested scripts: selection_mode.py and ci_gate.py
+#   under .github/workflows/scripts/ (pinned by tests/test_*.py next to
+#   them), so the CI contract is unit-testable outside GitHub.
+# - gate is the only producer of the required "ci-gate" check and always
+#   runs (!cancelled()), so failures surface as a failed required check
+#   rather than a skipped one.
+#
+# Per-job ifs, selection modes, and the ignored-label handling are commented
+# at each job below; read this block first, then the job that interests you.
+#
+# ============ end reader's guide ============
 # Keep the ignored-label prefix in sync with run selectors and workflow_run
 # followers, which must distinguish these skipped runs from actual CI.
+# The run-enabling label list below appears inline exactly four times:
+# run-name, concurrency, check-revert-waiver.if, pre-commit.if. `run-name`
+# and `concurrency` cannot read job outputs or the env context, and the two
+# job ifs sit above the job that defines the label facts
+# (pre-commit.outputs.has_*), so no single definition is possible - when
+# adding a label, grep for 'ready-precise","main2main' and update all four.
 run-name: >-
   ${{ (github.event.action != 'labeled' ||
       contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name))
@@ -39,7 +130,6 @@ on:
       - labeled
     branches:
       - 'main'
-      - '*-dev'
       - 'releases/v*'
   # NOTE: this workflow must NOT also trigger on `pull_request_review`. A
   # review-event run would create a skipped `ci-gate` check-run under the
@@ -57,6 +147,7 @@ defaults:
 
 concurrency:
   # Only opening/reopening the PR or requesting CI may replace its current run.
+  # Keep the label list in sync with run-name (see the note above it).
   group: >-
     ${{ github.workflow }}-${{ (github.event.action != 'labeled' ||
         contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name))
@@ -65,7 +156,7 @@ concurrency:
 
 permissions:
   contents: read
-  # PR title lookups (pre-commit), the PR diff fetch in recommend-tests
+  # PR title lookups (pre-commit), the PR diff fetch in select-tests
   # (test_selector.py), and dorny/paths-filter inside _selected_tests.yaml
   # all read PR data via the API. This scope also forms the permission
   # ceiling GitHub applies to the reusable workflows called below: a callee
@@ -74,7 +165,17 @@ permissions:
   pull-requests: read
 
 jobs:
+  lint-image:
+    # Main and development branches use lint-main without allocating a resolver runner.
+    if: >-
+      startsWith(github.base_ref, 'releases/') && github.event.pull_request.state == 'open' &&
+      (github.event.action != 'labeled' ||
+       contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name))
+    uses: ./.github/workflows/_resolve_lint_image.yaml
+
   check-revert-waiver:
+    # Keep the label list in sync with run-name (see the note above it):
+    # this job sits above pre-commit, so the label facts do not exist yet.
     if: >-
       (github.event.action != 'labeled' ||
        contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
@@ -118,21 +219,38 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    needs: check-revert-waiver
+    needs: [check-revert-waiver, lint-image]
     # Every test entry point requires this job to succeed. Unrelated labels
     # skip CI; an ineligible or failed waiver falls back to regular CI.
+    # Keep the label list in sync with run-name (see the note above it):
+    # this job defines the label facts, so it cannot read them itself.
     if: >-
       ${{ !cancelled() && github.event.pull_request.state == 'open' &&
           (github.event.action != 'labeled' ||
            contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
+          (!startsWith(github.base_ref, 'releases/') ||
+           (needs.lint-image.result == 'success' && needs.lint-image.outputs.image != '')) &&
           (needs.check-revert-waiver.result != 'success' ||
            needs.check-revert-waiver.outputs.verified_label_event == '') }}
     runs-on: linux-amd64-cpu-8-hk
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: ${{ needs.lint-image.outputs.image || 'swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lint-main' }}
     outputs:
-      # Primary vLLM ref for this branch: main / *-dev use the verified vLLM
-      # main commit, releases/v* use the pinned release tag.
+      # Single definition of the PR label facts. Pure expressions from the
+      # PR's label set, so they hold whichever event started the run.
+      # Downstream job ifs and step envs read these instead of repeating
+      # contains() over the labels; the event-label check (the four inline
+      # copies, see run-name) stays separate because it reads the event,
+      # not the PR.
+      has_main2main: ${{ contains(github.event.pull_request.labels.*.name, 'main2main') }}
+      has_ready_precise: ${{ contains(github.event.pull_request.labels.*.name, 'ready-precise') }}
+      has_ready_a5: ${{ contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
+      # Derived: none of the three run-enabling NPU labels is present. Lets
+      # select-tests and selection_mode.py read one fact
+      # instead of each repeating the negated triple.
+      has_no_run_label: ${{ !contains(github.event.pull_request.labels.*.name, 'main2main') && !contains(github.event.pull_request.labels.*.name, 'ready-precise') && !contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
+      # Primary vLLM ref for this branch: main uses the verified vLLM main
+      # commit, releases/v* use the pinned release tag.
       vllm_ref: ${{ steps.vllm.outputs.vllm_ref }}
       # Which rule produced vllm_ref: "main" or "release".
       target: ${{ steps.vllm.outputs.target }}
@@ -149,7 +267,6 @@ jobs:
       # unlabeled path once pre-commit, the recommendation, and cpu-ut pass.
       non_ut_src: ${{ steps.filter.outputs.non_ut_src }}
       ci_pipeline_logic: ${{ steps.filter.outputs.ci_pipeline_logic }}
-      ci_pipeline_config: ${{ steps.filter.outputs.ci_pipeline_config }}
       # Paths the coverage recommender does not map onto CPU UT, plus csrc/.
       # A hit appends the cpu-ut alias to the recommendation, and selection
       # runs that suite the same way it runs any recommended UT target.
@@ -191,7 +308,7 @@ jobs:
       - name: Prepare CI metadata
         id: vllm
         env:
-          # pull_request target branch. main / *-dev track upstream main;
+          # pull_request target branch. main tracks upstream main;
           # releases/v* are frozen and must only be tested against the
           # matched vLLM release tag.
           BASE_REF: ${{ github.base_ref }}
@@ -199,52 +316,11 @@ jobs:
           # both the verified vLLM main commit and the matched release tag.
           HAS_MAIN2MAIN: ${{ contains(github.event.pull_request.labels.*.name, 'main2main') }}
         run: |
-          release_tag="$(tr -d '[:space:]' < .github/vllm-release-tag.commit)"
-          [[ "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$ ]] || {
-            echo "::error file=.github/vllm-release-tag.commit::invalid vLLM release tag: ${release_tag}"
-            exit 1
-          }
-          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
-
-          # pre-commit (mypy) checks out this commit on every branch: mypy
-          # resolves imports statically and cannot evaluate vllm_version_is,
-          # so its source tree must contain every module the branch references.
-          main_commit="$(tr -d '[:space:]' < .github/vllm-main-verified.commit)"
-          [[ "${main_commit}" =~ ^[0-9a-f]{7,40}$ ]] || {
-            echo "::error file=.github/vllm-main-verified.commit::invalid vLLM main commit: ${main_commit}"
-            exit 1
-          }
-
-          if [[ "${BASE_REF}" == releases/* ]]; then
-            # Release branches are frozen: upstream vLLM main may already be
-            # incompatible with this branch, so tests only use the release tag.
-            # The verified main commit is still read above for pre-commit.
-            target="release"
-            primary_ref="${release_tag}"
-            cpu_ut_versions="[\"${release_tag}\"]"
-            vllm_versions="[\"${release_tag}\"]"
-            if [ "${HAS_MAIN2MAIN}" = "true" ]; then
-              echo "::notice::'main2main' is ignored on ${BASE_REF}; release branches test ${release_tag} only."
-            fi
-          else
-            target="main"
-            primary_ref="${main_commit}"
-            cpu_ut_versions="[\"${main_commit}\",\"${release_tag}\"]"
-            if [ "${HAS_MAIN2MAIN}" = "true" ]; then
-              vllm_versions="[\"${main_commit}\",\"${release_tag}\"]"
-            else
-              vllm_versions="[\"${main_commit}\"]"
-            fi
-          fi
-
-          {
-            echo "target=${target}"
-            echo "vllm_ref=${primary_ref}"
-            echo "lint_vllm_ref=${main_commit}"
-            echo "vllm_versions=${vllm_versions}"
-            echo "cpu_ut_versions=${cpu_ut_versions}"
-          } >> "$GITHUB_OUTPUT"
-          echo "vLLM target: ${target} (base_ref=${BASE_REF}, test ref=${primary_ref}, lint ref=${main_commit})"
+          # The ref policy (main tracks the verified commit, releases/v* are
+          # pinned to the tag, main2main widening) and its validation live in
+          # a tested script; the contract is pinned by
+          # .github/workflows/scripts/tests/test_resolve_vllm_refs.py.
+          python3 .github/workflows/scripts/resolve_vllm_refs.py
 
           # =========== Copy problem matchers =====================
           echo "::group::Copy problem matchers"
@@ -339,9 +415,11 @@ jobs:
               - '!vllm_ascend/patch/__init__.py'
               - '!tools/collect_contributors.py'
               - '.github/workflows/scripts/test_selector.py'
-            # Two tiers: logic forces MODE=all; config avoids it.
-            # Pure data files in config are also in WAIVABLE_GITHUB_PATHS
-            # (revert_waiver.py) so config-only revert PRs keep skip_ci.
+            # A PR touching logic selects the smoke pair when it touches no
+            # source paths (and the full suite under main2main). Pure data
+            # files are not tracked here: their waiver eligibility is the
+            # WAIVABLE_GITHUB_PATHS list in revert_waiver.py, which is what
+            # keeps config-only revert PRs on skip_ci.
             ci_pipeline_logic:
               - '.github/workflows/pr_test.yaml'
               - '.github/workflows/_selected_tests.yaml'
@@ -349,8 +427,15 @@ jobs:
               - '.github/workflows/scripts/select_tests.py'
               - '.github/workflows/scripts/run_selected_tests.sh'
               - '.github/workflows/scripts/coverage.py'
+              # The extracted decision cores of this workflow: the gate
+              # verdict, the CodeQL alert diff, the selection mode, and the
+              # vLLM ref policy.
+              - '.github/workflows/scripts/ci_gate.py'
+              - '.github/workflows/scripts/codeql_gate.py'
+              - '.github/workflows/scripts/selection_mode.py'
+              - '.github/workflows/scripts/resolve_vllm_refs.py'
               # Routing metadata — controls which tests run and on which runner.
-              - '.github/workflows/scripts/test_config.yaml'
+              - '.github/workflows/configs/test_config.yaml'
               # Executable Python — writes GITHUB_OUTPUT for the cache workflow.
               - '.github/workflows/scripts/resolve_csrc_cache_targets.py'
               # Reusable workflow YAMLs — may contain run: blocks.
@@ -360,10 +445,6 @@ jobs:
               - 'requirements.txt'
               - 'requirements-dev.txt'
               - 'pyproject.toml'
-            ci_pipeline_config:
-              # Pure data files — also in WAIVABLE_GITHUB_PATHS.
-              - '.github/workflows/scripts/runner_label.json'
-              - '.github/workflows/scripts/csrc_cache_targets.json'
             # Paths the recommender does not map onto CPU UT, plus csrc/.
             # tests/** covers helpers the suite imports, including
             # tests/deepseek_v41_utils.py and tests/e2e/common/**. Selectable
@@ -463,69 +544,36 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 .github/workflows/scripts/run_mypy_parallel.py
 
-  cpu-ut:
-    # Run after test selection when that selection includes UT. A ut_relevant
-    # diff is already in the recommendation as the cpu-ut alias, so this job
-    # only looks at has_ut. It does not need prepare-csrc-cache, and
-    # prepare-csrc-cache does not need this job: the two start together once
-    # selection finishes. On main this still covers both vLLM refs. Release
-    # branches only run the release tag. E2E waits for this job when it runs.
-    name: cpu-ut (vllm@${{ matrix.vllm }})
+  precision-test-plug:
+    # The precision-test plug validates plugin calls and gray-scale
+    # recommendation. It runs in its OWN job because the third-party action
+    # registers ::add-mask:: entries that make the runner drop any job
+    # output containing 'coverage' for the rest of that job - inside
+    # select-tests it silently emptied ut_test_groups (the whole CPU UT
+    # selection) and killed the cpu-ut matrix. Isolated here, its masks die
+    # with this job; the step is continue-on-error and nothing consumes its
+    # outputs.
     needs:
       - pre-commit
-      - select-tests
-    # !cancelled() keeps this job from inheriting a skip. The revert waiver
-    # is skipped for ordinary PRs; without this, that skip would hide the
-    # has_ut check. A ut_relevant diff is already in the recommendation, so
-    # this job only runs when selection included UT.
     if: >-
       ${{
         !cancelled() &&
         needs.pre-commit.result == 'success' &&
-        needs.select-tests.result == 'success' &&
-        needs.select-tests.outputs.has_ut == 'true'
-      }}
-    strategy:
-      fail-fast: false
-      matrix:
-        vllm: ${{ fromJSON(needs.pre-commit.outputs.cpu_ut_versions) }}
-    uses: ./.github/workflows/_selected_tests.yaml
-    with:
-      vllm: ${{ matrix.vllm }}
-      ref: ${{ github.event.pull_request.head.sha }}
-      base_ref: ${{ github.base_ref }}
-      base_sha: ${{ needs.select-tests.outputs.base_sha }}
-      test_groups: ${{ needs.select-tests.outputs.ut_test_groups }}
-      enable-coverage: false
-
-  recommend-tests:
-    name: Recommend tests
-    needs: [pre-commit]
-    # Runs for ready-precise and for a PR with no run-enabling label. main2main
-    # alone skips it and selects the full suite. An unlabeled run uses the
-    # recommendation for CPU UT only; E2E still requires a label. Test
-    # selection finishes before CPU UT.
-    if: >-
-      ${{
-        !cancelled() &&
-        needs.pre-commit.result == 'success' &&
+        needs.pre-commit.outputs.has_main2main != 'true' &&
+        !(needs.pre-commit.outputs.ci_pipeline_logic == 'true' &&
+          needs.pre-commit.outputs.src != 'true') &&
         (
-          contains(github.event.pull_request.labels.*.name, 'ready-precise') ||
-          (
-            !contains(github.event.pull_request.labels.*.name, 'main2main') &&
-            !contains(github.event.pull_request.labels.*.name, 'ready-precise') &&
-            !contains(github.event.pull_request.labels.*.name, 'ready-a5')
-          )
+          needs.pre-commit.outputs.has_ready_precise == 'true' ||
+          needs.pre-commit.outputs.has_no_run_label == 'true'
         )
       }}
-    # test_selector.py fetches the PR diff via the GitHub API, which needs
-    # pull-requests: read.
+    continue-on-error: true
     permissions:
       contents: read
       pull-requests: read
-    runs-on: linux-amd64-cpu-4-hk
-    outputs:
-      coverage_paths: ${{ steps.export-paths.outputs.coverage_paths }}
+    runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -538,6 +586,361 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Download test case map and coverage package
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          OBS="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test"
+          suffix=""
+          pointer_code=$(curl -sSL --retry 3 --retry-delay 5 \
+            -o coverage_release_branch.txt -w "%{http_code}" \
+            "${OBS}/coverage_release_branch.txt" || echo "000")
+          if [ "${pointer_code}" = "200" ] && [ -s coverage_release_branch.txt ]; then
+            release_branch=$(tr -d '[:space:]' < coverage_release_branch.txt)
+            if [ "${BASE_REF}" = "${release_branch}" ] \
+              && [[ "${release_branch}" =~ ^releases/(v[0-9][0-9A-Za-z._-]*)$ ]]; then
+              suffix="${BASH_REMATCH[1]}"
+            fi
+          fi
+          if [ -n "${suffix}" ]; then
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/test_case_map-${suffix}.json" -o test_case_map.json
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/coverage-${suffix}.tar" -o coverage.tar
+          else
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/test_case_map.json" -o test_case_map.json
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${OBS}/coverage.tar" -o coverage.tar
+          fi
+          tar xf coverage.tar vllm-ascend/covstub
+          test -d vllm-ascend/covstub
+
+      - name: Recommend tests for current PR with plug
+        uses: lb-actions/precision-test@v1.1.4
+        with:
+          operator-repo-root: ${{ github.workspace }}
+          repo: vllm_ascend
+          github-pr: ${{ github.repository }}#${{ github.event.pull_request.number }}
+          source-dir: ./vllm-ascend/covstub
+          map-file: test_case_map.json
+
+  codeql-detect:
+    # Select the CodeQL languages touched by this PR before expanding the
+    # codeql matrix. Filtering inside the matrix would still allocate one
+    # runner per language even when its steps are skipped.
+    name: codeql-detect
+    permissions:
+      # dorny/paths-filter lists the PR's changed files through the REST API.
+      pull-requests: read
+    needs: check-revert-waiver
+    # Mirrors the codeql/pre-commit job condition: unrelated labels skip CI;
+    # an ineligible or failed waiver falls back to regular CI.
+    if: >-
+      ${{ !cancelled() && github.event.pull_request.state == 'open' &&
+          (github.event.action != 'labeled' ||
+           contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
+          (needs.check-revert-waiver.result != 'success' ||
+           needs.check-revert-waiver.outputs.verified_label_event == '') }}
+    runs-on: linux-amd64-cpu-1-hk
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      # On pull_request events dorny/paths-filter reads the changed files via
+      # the API, so it needs no checkout. The filters key on the file types
+      # each analyzed language covers, not on a directory list, so python
+      # anywhere (benchmarks, docs, .agents, collect_env.py, ...), C/C++
+      # anywhere and actions workflows/composite actions all trigger their
+      # own language.
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            python:
+              - '**/*.py'
+            actions:
+              - '.github/workflows/**'
+              - '.github/actions/**'
+              - '**/action.yml'
+              - '**/action.yaml'
+            javascript_typescript:
+              - '**/*.js'
+              - '**/*.mjs'
+              - '**/*.cjs'
+              - '**/*.ts'
+              - '**/*.tsx'
+              - '**/*.jsx'
+            cpp:
+              - '**/*.c'
+              - '**/*.cc'
+              - '**/*.cpp'
+              - '**/*.h'
+              - '**/*.hpp'
+
+      - name: Select CodeQL languages
+        id: select
+        env:
+          CHANGED_PYTHON: ${{ steps.filter.outputs.python }}
+          CHANGED_ACTIONS: ${{ steps.filter.outputs.actions }}
+          CHANGED_JS_TS: ${{ steps.filter.outputs.javascript_typescript }}
+          CHANGED_CPP: ${{ steps.filter.outputs.cpp }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          entries = []
+          if os.environ["CHANGED_PYTHON"] == "true":
+              entries.append({"language": "python"})
+          if os.environ["CHANGED_ACTIONS"] == "true":
+              entries.append({"language": "actions"})
+          if os.environ["CHANGED_JS_TS"] == "true":
+              entries.append({"language": "javascript-typescript"})
+          if os.environ["CHANGED_CPP"] == "true":
+              entries.append({"language": "cpp", "build-mode": "none"})
+          # Keep one green matrix leg when no analyzed language changed (for
+          # example docs-only PRs) so needs.codeql.result stays 'success'.
+          if not entries:
+              entries.append({"language": "none"})
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"matrix={json.dumps(entries)}\n")
+          PY
+
+  codeql:
+    # Shift-left CodeQL so code scanning alerts show up on the PR instead of
+    # on main after merge. Runs in parallel with pre-commit: the only
+    # dependency is check-revert-waiver, and the label/state and waiver
+    # conditions below mirror pre-commit's exactly. CodeQL always analyzes
+    # the full tree (diff-only analysis is not supported); "introduced by
+    # this PR" is decided at the alert level by codeql_gate.py, which diffs
+    # the SARIF saved via the analyze `output:` input against the alerts
+    # already open on the base branch. The matrix only contains languages
+    # with changed files, selected by codeql-detect; docs-only PRs still get
+    # a single skipped 'none' leg so the job result is green for the gate.
+    # The language filters are deliberately CodeQL-specific rather than the
+    # pre-commit src filter: src excludes examples/**, which CodeQL does
+    # analyze - one of the alerts fixed in #22965 lived in examples/rfork/.
+    #
+    # The analyze step runs with `upload: never`: the repository's CodeQL
+    # default setup stays enabled for main push/scheduled scans (the
+    # Security tab), and GitHub rejects SARIF uploads from an advanced
+    # configuration while default setup is enabled ("CodeQL analyses from
+    # advanced configurations cannot be processed when the default setup is
+    # enabled"), failing the analyze step before the gate script runs. The
+    # PR gate only needs the local SARIF from `output:`, so not uploading
+    # avoids the conflict and lets both scan paths coexist.
+    name: codeql (${{ matrix.language }})
+    permissions:
+      contents: read
+      # Reading the base-ref alert list for the new-alert diff; nothing is
+      # uploaded, so read is enough.
+      security-events: read
+    # Disable codeql-action's diff-informed analysis for PRs so this job runs
+    # the same full-tree analysis with the default query suite as the default
+    # setup's main push/scheduled scans; otherwise queries adapted to the
+    # restrictAlertsTo predicate omit alerts outside the PR's changed lines.
+    # The gate does its own new-vs-base diff on the full result set.
+    env:
+      CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
+    needs: [check-revert-waiver, codeql-detect]
+    # Mirrors the pre-commit job's condition: unrelated labels skip CI; an
+    # ineligible or failed waiver falls back to regular CI.
+    if: >-
+      ${{ !cancelled() && github.event.pull_request.state == 'open' &&
+          (github.event.action != 'labeled' ||
+           contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
+          (needs.check-revert-waiver.result != 'success' ||
+           needs.check-revert-waiver.outputs.verified_label_event == '') }}
+    runs-on: linux-amd64-cpu-2-hk
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Mirror the languages analyzed by the default setup's main scans,
+        # limited to the languages changed by this PR.
+        include: ${{ fromJSON(needs.codeql-detect.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        if: matrix.language != 'none'
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        if: matrix.language != 'none'
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          # Use the CodeQL bundle linked to the action (2.27.7 today) instead
+          # of searching toolcache paths on the self-hosted runner, so the
+          # PR gate runs the same tool and default query suite as the
+          # default setup scans. (The tools input accepts only a tarball
+          # path/URL, "linked" or "nightly" - not a bare version number.)
+          tools: linked
+
+      - name: Perform CodeQL analysis
+        if: matrix.language != 'none'
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
+          output: sarif-results
+          # Never upload: default setup is enabled and would reject the
+          # SARIF, failing this step. The gate works off the local output
+          # instead; default setup keeps covering main on push/schedule.
+          upload: never
+
+      # Run the gate script from the base commit, like revert_waiver.py and
+      # codeowner_gate.py in this workflow: the script deciding whether the PR
+      # is blocked must not be the PR's own (tamperable) copy. Checked out
+      # AFTER the analysis so the base tree copy never enters CodeQL's source
+      # root (duplicate findings would be keyed as base-scripts/... and never
+      # match the base alerts). Non-cone mode limits the checkout to the
+      # scripts directory.
+      - name: Checkout gate script from the base commit
+        if: matrix.language != 'none'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: |
+            .github/workflows/scripts
+          sparse-checkout-cone-mode: false
+          path: base-scripts
+          persist-credentials: false
+
+      - name: Fail on alerts introduced by this PR
+        if: matrix.language != 'none'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          gate=base-scripts/.github/workflows/scripts/codeql_gate.py
+          if [ -f "$gate" ]; then
+            python3 "$gate" sarif-results
+          else
+            # The base commit doesn't have the gate yet (this PR introduces it).
+            echo "::notice::No codeql_gate.py on the base commit; running the PR copy for this run."
+            python3 .github/workflows/scripts/codeql_gate.py sarif-results
+          fi
+
+      - name: Upload CodeQL SARIF results
+        # always() so the raw SARIF is still published when the gate step
+        # above fails; docs-only PRs never run analyze, so skip there.
+        if: ${{ always() && matrix.language != 'none' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: codeql-sarif-${{ matrix.language }}
+          path: sarif-results
+          if-no-files-found: warn
+
+  select-tests:
+    needs:
+      - pre-commit
+    # select-tests is the single producer of test_groups / base_sha / has_tests.
+    # It runs for ready-precise, main2main, and a PR with no run-enabling
+    # label. The unlabeled path selects the recommendation so CPU UT can run;
+    # a pipeline-only PR selects the smoke pair instead. ci-gate still
+    # requires a label before E2E when non_ut_src or ci_pipeline_logic paths
+    # changed. ready-a5 alone does not select the NPU suite.
+    # The explicit pre-commit success check preserves the first gate: a lint
+    # failure stops selection, selection_mode.py distinguishes that skip from
+    # the legitimate main2main/pipeline-only skips of the recommend steps.
+    # Selection finishes before CPU UT. ut_relevant appends the cpu-ut alias to
+    # the recommendation, so UT runs when that selection includes UT. Each NPU
+    # entry point then waits for that UT to succeed. cpu-ut and
+    # prepare-csrc-cache do not wait for each other.
+    # The src/ci_pipeline path categories are computed by the paths-filter step
+    # in pre-commit. Modes (decided by selection_mode.py):
+    #   recommended - ready-precise, or no run-enabling label, with coverage
+    #                 paths. A ut_relevant diff adds the cpu-ut alias to those
+    #                 paths first.
+    #   smoke       - a pipeline-only PR (ci_pipeline_logic without src):
+    #                 the curated pair from curated_tests.smoke, one UT and
+    #                 one E2E file. E2E still waits for the label gate.
+    #   all         - main2main
+    #   none        - ready-precise or unlabeled, the diff recommends no tests,
+    #                 and ut_relevant is not set
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.pre-commit.result == 'success' &&
+        (
+          needs.pre-commit.outputs.has_main2main == 'true' ||
+          needs.pre-commit.outputs.has_ready_precise == 'true' ||
+          needs.pre-commit.outputs.has_no_run_label == 'true'
+        )
+      }}
+    # test_selector.py and the precision-test plug fetch the PR diff via the
+    # GitHub API, which needs pull-requests: read.
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: linux-amd64-cpu-4-hk
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+    outputs:
+      has_tests: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.scope-smoke.outputs.has_tests || steps.noop.outputs.has_tests }}
+      test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.scope-smoke.outputs.test_groups || steps.noop.outputs.test_groups }}
+      has_ut: ${{ steps.scope-rec.outputs.has_ut || steps.scope-all.outputs.has_ut || steps.scope-smoke.outputs.has_ut || steps.noop.outputs.has_ut }}
+      ut_test_groups: ${{ steps.scope-rec.outputs.ut_test_groups || steps.scope-all.outputs.ut_test_groups || steps.scope-smoke.outputs.ut_test_groups || steps.noop.outputs.ut_test_groups }}
+      matched_modules: ${{ steps.scope-rec.outputs.matched_modules || steps.scope-all.outputs.matched_modules || steps.scope-smoke.outputs.matched_modules || steps.noop.outputs.matched_modules }}
+      csrc_cache_target_ids: ${{ steps.cache-targets.outputs.target_ids }}
+      base_sha: ${{ steps.source-snapshot.outputs.base_sha }}
+      # source reports which path produced the tests: "recommended", "all",
+      # "smoke", or "none".
+      source: ${{ steps.decide.outputs.mode }}
+      has_tests_a5: ${{ steps.scope-a5.outputs.has_tests || steps.noop-a5.outputs.has_tests }}
+      test_groups_a5: ${{ steps.scope-a5.outputs.test_groups || steps.noop-a5.outputs.test_groups }}
+      # Failing coverage-config items, one per line with the fix. Lets ci-gate
+      # put them in its failure reason instead of a pointer to the job log.
+      coverage_config_errors: ${{ steps.coverage-config.outputs.coverage_config_errors || '' }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout vllm-project/vllm-ascend repo
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Resolve source snapshot
+        id: source-snapshot
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Resolve the moving base branch once so test selection, cache
+          # production, and cache consumption all receive one immutable SHA.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git config user.name "vllm-ascend-ci"
+          git config user.email "vllm-ascend-ci@users.noreply.github.com"
+          git fetch origin "$BASE_REF"
+          BASE_SHA=$(git rev-parse FETCH_HEAD)
+
+          # The workflow graph was loaded when the event was created. If its
+          # cache control files changed on the base branch since then, pairing
+          # the old graph with the new helpers could produce incompatible keys.
+          # A rerun reloads the workflow and helpers from a consistent revision.
+          if ! git diff --quiet "$EVENT_BASE_SHA" "$BASE_SHA" -- \
+            .github/workflows/_ensure_csrc_cache.yaml \
+            .github/workflows/_build_csrc_cache.yaml \
+            .github/workflows/configs/csrc_cache_targets.json \
+            .github/workflows/scripts/resolve_csrc_cache_targets.py; then
+            echo "::error::CSRC build workflows changed on $BASE_REF, please rebase the code."
+            echo "::error::Trigger a new PR workflow run."
+            exit 1
+          fi
+
+          git rebase "$BASE_SHA"
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Download test case map and coverage package
+        # Only the recommendation branch consults these artifacts; main2main
+        # and pipeline-only runs skip the download entirely.
+        if: ${{ needs.pre-commit.outputs.has_main2main != 'true' && !(needs.pre-commit.outputs.ci_pipeline_logic == 'true' && needs.pre-commit.outputs.src != 'true') && (needs.pre-commit.outputs.has_no_run_label == 'true' || needs.pre-commit.outputs.has_ready_precise == 'true') }}
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
@@ -585,26 +988,12 @@ jobs:
           echo "Extracted vllm-ascend/covstub"
           find vllm-ascend/covstub -maxdepth 2 -type d | head -20 || true
 
-      - name: Recommend tests for current PR with plug
-        continue-on-error: true
-        uses: lb-actions/precision-test@v1.1.4
-        with:
-          operator-repo-root: ${{ github.workspace }}
-          repo: vllm_ascend
-          github-pr: ${{ github.repository }}#${{ github.event.pull_request.number }}
-          source-dir: ./vllm-ascend/covstub
-          map-file: test_case_map.json
 
       - name: Recommend tests for current PR
+        id: recommend
+        if: ${{ needs.pre-commit.outputs.has_main2main != 'true' && !(needs.pre-commit.outputs.ci_pipeline_logic == 'true' && needs.pre-commit.outputs.src != 'true') && (needs.pre-commit.outputs.has_no_run_label == 'true' || needs.pre-commit.outputs.has_ready_precise == 'true') }}
         run: |
           set -euo pipefail
-          if ! python3 -c "import regex" >/dev/null 2>&1; then
-            echo "regex not found for $(python3 -V); bootstrapping pip and installing regex"
-            curl -fsSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
-            python3 get-pip.py --break-system-packages
-            python3 -m pip install --break-system-packages regex
-          fi
-          python3 -c "import regex; print('regex ok:', regex.__file__)"
           PR_SPEC="${{ github.repository }}#${{ github.event.pull_request.number }}"
           echo "Selecting tests for PR: ${PR_SPEC}"
           python3 .github/workflows/scripts/test_selector.py \
@@ -615,21 +1004,15 @@ jobs:
       # Extra OBS tests are merged only for main and for the release branch
       # named in coverage_release_branch.txt. Other targets skip the list.
       # Also skip when the PR has no src paths. Do not skip this job:
-      # ready-precise requires recommend-tests to succeed.
+      # ready-precise runs depend on the recommendation succeeding.
       - name: Merge extra tests from YAML
-        if: ${{ needs.pre-commit.outputs.src == 'true' }}
+        if: ${{ needs.pre-commit.outputs.src == 'true' && (needs.pre-commit.outputs.has_no_run_label == 'true' || needs.pre-commit.outputs.has_ready_precise == 'true') }}
         run: |
           set -euo pipefail
           EXTRA_OBJECT="${COVERAGE_EXTRA_OBJECT:-}"
           if [ -z "${EXTRA_OBJECT}" ]; then
             echo "PR target is not main or the supported release coverage branch; skip extra tests"
             exit 0
-          fi
-          if ! python3 -c "import yaml" >/dev/null 2>&1; then
-            echo "yaml not found for $(python3 -V); bootstrapping pip and installing pyyaml"
-            curl -fsSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
-            python3 get-pip.py --break-system-packages
-            python3 -m pip install --break-system-packages pyyaml
           fi
           OBS_EXTRA_URL="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test/${EXTRA_OBJECT}"
           http_code=$(curl -sSL --retry 3 --retry-delay 5 -o extra_recommended_tests.obs.yaml -w "%{http_code}" "${OBS_EXTRA_URL}" || echo "000")
@@ -643,124 +1026,12 @@ jobs:
             rm -f extra_recommended_tests.obs.yaml
           fi
 
-      - name: Export coverage paths output
-        id: export-paths
-        if: ${{ !cancelled() }}
-        run: |
-          FILE="recommended_pytest_paths.txt"
-          if [ -f "$FILE" ]; then
-            {
-              echo "coverage_paths<<EOF"
-              cat "$FILE"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-            echo "Exported $(wc -l < "$FILE") recommended paths"
-          else
-            echo "coverage_paths=" >> "$GITHUB_OUTPUT"
-            echo "::notice::recommended_pytest_paths.txt not found"
-          fi
-
-  select-tests:
-    needs:
-      - pre-commit
-      - recommend-tests
-    # select-tests is the single producer of test_groups / base_sha / has_tests.
-    # It runs for ready-precise, main2main, and a PR with no run-enabling
-    # label. The unlabeled path selects the recommendation so CPU UT can run,
-    # unless the PR changes the CI pipeline, which selects the full suite.
-    # ci-gate still requires a label before E2E when src or ci_pipeline
-    # paths changed. ready-a5 alone does not select the NPU suite.
-    # !cancelled() allows skipped recommendations (main2main) while the
-    # explicit pre-commit success check preserves the first gate.
-    # Selection finishes before CPU UT. ut_relevant appends the cpu-ut alias to
-    # the recommendation, so UT runs when that selection includes UT. Each NPU
-    # entry point then waits for that UT to succeed. cpu-ut and
-    # prepare-csrc-cache do not wait for each other.
-    # The src/ci_pipeline path categories are computed by the paths-filter step
-    # in pre-commit. Modes:
-    #   recommended - ready-precise, or no run-enabling label, with coverage
-    #                 paths. A ut_relevant diff adds the cpu-ut alias to those
-    #                 paths first. The PR does not change the CI pipeline files
-    #   all         - main2main, or any PR that changes the CI pipeline itself
-    #   none        - ready-precise or unlabeled, the diff recommends no tests,
-    #                 and ut_relevant is not set
-    if: >-
-      ${{
-        !cancelled() &&
-        needs.pre-commit.result == 'success' &&
-        (
-          contains(github.event.pull_request.labels.*.name, 'main2main') ||
-          contains(github.event.pull_request.labels.*.name, 'ready-precise') ||
-          (
-            !contains(github.event.pull_request.labels.*.name, 'main2main') &&
-            !contains(github.event.pull_request.labels.*.name, 'ready-precise') &&
-            !contains(github.event.pull_request.labels.*.name, 'ready-a5')
-          )
-        )
-      }}
-    runs-on: linux-amd64-cpu-2-hk
-    container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
-    outputs:
-      has_tests: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.noop.outputs.has_tests }}
-      test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.noop.outputs.test_groups }}
-      has_ut: ${{ steps.scope-rec.outputs.has_ut || steps.scope-all.outputs.has_ut || steps.noop.outputs.has_ut }}
-      ut_test_groups: ${{ steps.scope-rec.outputs.ut_test_groups || steps.scope-all.outputs.ut_test_groups || steps.noop.outputs.ut_test_groups }}
-      matched_modules: ${{ steps.scope-rec.outputs.matched_modules || steps.scope-all.outputs.matched_modules || steps.noop.outputs.matched_modules }}
-      csrc_cache_target_ids: ${{ steps.cache-targets.outputs.target_ids }}
-      base_sha: ${{ steps.source-snapshot.outputs.base_sha }}
-      # source reports which path produced the tests: "recommended", "all", or "none".
-      source: ${{ steps.decide.outputs.mode }}
-      has_tests_a5: ${{ steps.scope-a5.outputs.has_tests || steps.noop-a5.outputs.has_tests }}
-      test_groups_a5: ${{ steps.scope-a5.outputs.test_groups || steps.noop-a5.outputs.test_groups }}
-      # Failing coverage-config items, one per line with the fix. Lets ci-gate
-      # put them in its failure reason instead of a pointer to the job log.
-      coverage_config_errors: ${{ steps.coverage-config.outputs.coverage_config_errors || '' }}
-    steps:
-      - name: Checkout vllm-project/vllm-ascend repo
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-
-      - name: Resolve source snapshot
-        id: source-snapshot
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          # Resolve the moving base branch once so test selection, cache
-          # production, and cache consumption all receive one immutable SHA.
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          cd "$GITHUB_WORKSPACE"
-          git config user.name "vllm-ascend-ci"
-          git config user.email "vllm-ascend-ci@users.noreply.github.com"
-          git fetch origin "$BASE_REF"
-          BASE_SHA=$(git rev-parse FETCH_HEAD)
-
-          # The workflow graph was loaded when the event was created. If its
-          # cache control files changed on the base branch since then, pairing
-          # the old graph with the new helpers could produce incompatible keys.
-          # A rerun reloads the workflow and helpers from a consistent revision.
-          if ! git diff --quiet "$EVENT_BASE_SHA" "$BASE_SHA" -- \
-            .github/workflows/_ensure_csrc_cache.yaml \
-            .github/workflows/_build_csrc_cache.yaml \
-            .github/workflows/scripts/csrc_cache_targets.json \
-            .github/workflows/scripts/resolve_csrc_cache_targets.py; then
-            echo "::error::CSRC build workflows changed on $BASE_REF, please rebase the code."
-            echo "::error::Trigger a new PR workflow run."
-            exit 1
-          fi
-
-          git rebase "$BASE_SHA"
-          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
 
       # Split in two so the failing items reach ci-gate through a job output:
       # a step's outputs are only reliable when the step itself succeeds.
       - name: Validate test coverage config
         id: coverage-config
         run: |
-          pip install pyyaml
           errors_file="${RUNNER_TEMP}/coverage_config_errors.txt"
           # A PR that moves many test files can fail on hundreds of items.
           # The gate copies them into one PR comment, so cap what is passed
@@ -790,80 +1061,36 @@ jobs:
 
       - name: Decide test selection mode
         id: decide
+        # The branch semantics (all / smoke / recommended / none, the cpu-ut
+        # alias, the no-fallback error paths) live in a tested script; the
+        # contract is pinned by
+        # .github/workflows/scripts/tests/test_selection_mode.py.
         env:
-          HAS_MAIN2MAIN: ${{ contains(github.event.pull_request.labels.*.name, 'main2main') }}
-          HAS_READY_PRECISE: ${{ contains(github.event.pull_request.labels.*.name, 'ready-precise') }}
-          # No main2main / ready-precise / ready-a5. Other labels (module, ci-run)
-          # do not count. This path selects the recommendation for CPU UT and
-          # does not run E2E.
-          HAS_NO_RUN_LABEL: ${{ !contains(github.event.pull_request.labels.*.name, 'main2main') && !contains(github.event.pull_request.labels.*.name, 'ready-precise') && !contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
+          HAS_MAIN2MAIN: ${{ needs.pre-commit.outputs.has_main2main }}
+          HAS_READY_PRECISE: ${{ needs.pre-commit.outputs.has_ready_precise }}
+          HAS_NO_RUN_LABEL: ${{ needs.pre-commit.outputs.has_no_run_label }}
           # Reported by the paths-filter step in the pre-commit job; this job
-          # does not run its own filter. src only decides what ci-gate allows.
-          # ci_pipeline selects the full suite whether or not a label is set.
+          # does not run its own filter. With ci_pipeline_logic set, src
+          # splits a pipeline-only PR (smoke pair) from one that also touches
+          # source paths (the normal recommendation path).
           SRC: ${{ needs.pre-commit.outputs.src }}
           CI_PIPELINE_LOGIC: ${{ needs.pre-commit.outputs.ci_pipeline_logic }}
-          RECOMMEND_RESULT: ${{ needs.recommend-tests.result }}
-          COVERAGE_PATHS: ${{ needs.recommend-tests.outputs.coverage_paths }}
-          # Paths the recommender cannot map. A hit is appended below as the
-          # same cpu-ut alias the recommender emits for the CPU UT suite.
+          RECOMMEND_RESULT: ${{ steps.recommend.outcome }}
+          COVERAGE_PATHS_FILE: recommended_pytest_paths.txt
+          COVERAGE_PATHS_OUT_FILE: ${{ runner.temp }}/final_selected_paths.txt
+          # Paths the recommender cannot map. A hit is appended by the script
+          # as the same cpu-ut alias the recommender emits for the CPU UT suite.
           UT_RELEVANT: ${{ needs.pre-commit.outputs.ut_relevant }}
-        run: |
-          set -euo pipefail
-          if [ "${HAS_MAIN2MAIN}" = "true" ]; then
-            # The main2main label requests the full suite on both the verified
-            # vLLM main commit and the release tag, so the coverage-based
-            # recommendation cannot be used: select the whole suite instead.
-            MODE="all"
-          elif [ "${CI_PIPELINE_LOGIC}" = "true" ]; then
-            # The PR changes the test selection/execution pipeline logic
-            # itself, so the precise recommendation can no longer be trusted.
-            # Select the full suite without requiring a label. E2E still waits
-            # for ready-precise or main2main; this path runs the selected
-            # CPU UT. Config-only pipeline files (ci_pipeline_config, e.g.
-            # runner_label.json) keep the precise selection path.
-            MODE="all"
-          elif [ "${HAS_READY_PRECISE}" = "true" ] || [ "${HAS_NO_RUN_LABEL}" = "true" ]; then
-            if [ "${RECOMMEND_RESULT}" != "success" ]; then
-              echo "::error::Coverage test recommendation did not succeed (result: ${RECOMMEND_RESULT}); not falling back to all tests"
-              exit 1
-            fi
-            if [ "${UT_RELEVANT}" = "true" ]; then
-              if [ -n "${COVERAGE_PATHS// /}" ]; then
-                COVERAGE_PATHS="${COVERAGE_PATHS}"$'\n'"cpu-ut"
-              else
-                COVERAGE_PATHS="cpu-ut"
-              fi
-            fi
-            if [ -n "${COVERAGE_PATHS// /}" ]; then
-              MODE="recommended"
-            else
-              MODE="none"
-            fi
-            {
-              echo "coverage_paths<<EOF"
-              if [ -n "${COVERAGE_PATHS}" ]; then
-                printf '%s\n' "${COVERAGE_PATHS}"
-              fi
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::select-tests ran without a run-enabling label; this is a workflow bug"
-            exit 1
-          fi
-          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
-          echo "Selection mode: ${MODE} (src=${SRC:-unknown} ci_pipeline_logic=${CI_PIPELINE_LOGIC:-unknown} ut_relevant=${UT_RELEVANT:-unknown})"
+        run: python3 .github/workflows/scripts/selection_mode.py
 
       - name: Select tests from coverage recommendations
         id: scope-rec
         if: steps.decide.outputs.mode == 'recommended'
         env:
-          COVERAGE_PATHS: ${{ steps.decide.outputs.coverage_paths }}
+          LIST_FILE: ${{ runner.temp }}/final_selected_paths.txt
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          pip install regex pyyaml -q
-          LIST_FILE="$RUNNER_TEMP/recommended_from_coverage.txt"
-          printf '%s\n' "${COVERAGE_PATHS}" > "$LIST_FILE"
-          echo "Recommended paths from coverage:"
+          echo "Selected paths:"
           cat "$LIST_FILE"
           python3 .github/workflows/scripts/select_tests.py \
             --test-list-file "$LIST_FILE" \
@@ -875,11 +1102,22 @@ jobs:
         if: steps.decide.outputs.mode == 'all'
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          pip install regex
           python3 .github/workflows/scripts/select_tests.py \
             --all-tests \
             --separate-cpu-ut \
             --skip-a5
+
+      - name: Select the CI pipeline smoke suite
+        id: scope-smoke
+        # Pipeline-only PR: one UT and one E2E file from curated_tests.smoke
+        # (configs/test_config.yaml) to prove the machinery end to end. The
+        # E2E part still waits for run-selected-tests' label gate.
+        if: steps.decide.outputs.mode == 'smoke'
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 .github/workflows/scripts/select_tests.py \
+            --curated smoke \
+            --separate-cpu-ut
 
       - name: Set no-tests output when no tests selected
         id: noop
@@ -899,17 +1137,16 @@ jobs:
         # Temporarily keep A5 allocation opt-in while runner capacity is limited.
         # CI-pipeline-only PRs (e.g. runner-pool migrations) also need the A5
         # suite to validate the routing they change.
-        if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && (needs.pre-commit.outputs.src == 'true' || needs.pre-commit.outputs.ci_pipeline_logic == 'true')
+        if: needs.pre-commit.outputs.has_ready_a5 == 'true' && (needs.pre-commit.outputs.src == 'true' || needs.pre-commit.outputs.ci_pipeline_logic == 'true')
         run: |
-          git config --global --add safe.directory /__w/vllm-ascend/vllm-ascend
-          pip install regex
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 .github/workflows/scripts/select_tests.py \
             --curated a5 \
             --runner-label-override linux-aarch64-a5-fed-4
 
       - name: Set no-tests output for A5 when not requested or relevant paths unchanged
         id: noop-a5
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-a5') || (needs.pre-commit.outputs.src != 'true' && needs.pre-commit.outputs.ci_pipeline_logic != 'true') }}
+        if: ${{ needs.pre-commit.outputs.has_ready_a5 != 'true' || (needs.pre-commit.outputs.src != 'true' && needs.pre-commit.outputs.ci_pipeline_logic != 'true') }}
         run: |
           {
             echo "has_tests=false"
@@ -919,7 +1156,7 @@ jobs:
       - name: Add upstream test cache target
         id: cache-targets
         env:
-          SELECTED_TARGET_IDS: ${{ steps.scope-rec.outputs.csrc_cache_target_ids || steps.scope-all.outputs.csrc_cache_target_ids || steps.noop.outputs.csrc_cache_target_ids }}
+          SELECTED_TARGET_IDS: ${{ steps.scope-rec.outputs.csrc_cache_target_ids || steps.scope-all.outputs.csrc_cache_target_ids || steps.scope-smoke.outputs.csrc_cache_target_ids || steps.noop.outputs.csrc_cache_target_ids }}
         run: |
           python3 - <<'PY'
           import json
@@ -931,22 +1168,79 @@ jobs:
               print("target_ids=" + json.dumps(target_ids, separators=(",", ":")), file=output)
           PY
 
+
+  cpu-ut:
+    # Run after test selection when that selection includes UT. A ut_relevant
+    # diff is already in the recommendation as the cpu-ut alias, so this job
+    # only looks at has_ut. It does not need prepare-csrc-cache, and
+    # prepare-csrc-cache does not need this job: the two start together once
+    # selection finishes. On main this still covers both vLLM refs. Release
+    # branches only run the release tag. E2E waits for this job when it runs.
+    name: cpu-ut (vllm@${{ matrix.vllm }})
+    needs:
+      - pre-commit
+      - select-tests
+      - codeql
+    # !cancelled() keeps this job from inheriting a skip. The revert waiver
+    # is skipped for ordinary PRs; without this, that skip would hide the
+    # has_ut check. A ut_relevant diff is already in the recommendation, so
+    # this job only runs when selection included UT. A failed security scan
+    # skips the UT run on purpose: the PR cannot merge anyway, and codeql
+    # finishes in parallel with pre-commit (~4 min), so this adds no
+    # measurable latency; ci-gate reports only the codeql reason then.
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.pre-commit.result == 'success' &&
+        needs.select-tests.result == 'success' &&
+        needs.codeql.result == 'success' &&
+        needs.select-tests.outputs.has_ut == 'true'
+      }}
+    strategy:
+      fail-fast: false
+      matrix:
+        vllm: ${{ fromJSON(needs.pre-commit.outputs.cpu_ut_versions) }}
+    uses: ./.github/workflows/_selected_tests.yaml
+    with:
+      vllm: ${{ matrix.vllm }}
+      ref: ${{ github.event.pull_request.head.sha }}
+      base_ref: ${{ github.base_ref }}
+      base_sha: ${{ needs.select-tests.outputs.base_sha }}
+      test_groups: ${{ needs.select-tests.outputs.ut_test_groups }}
+      enable-coverage: false
+
   prepare-csrc-cache:
     needs:
+      # pre-commit is listed for its label-fact outputs; the timing is
+      # unchanged because select-tests already waited for it.
+      - pre-commit
       - select-tests
+      - codeql
     # Sibling of cpu-ut: both start after select-tests and neither waits for
-    # the other. !cancelled() is required because select-tests depends on
-    # recommend-tests, which is skipped under main2main. Without a status
-    # check function, the skipped need propagates transitively and skips this
-    # job even when select-tests succeeded.
+    # the other. !cancelled() keeps the explicit select-tests success check
+    # authoritative over GitHub's skip propagation. Also waits for codeql:
+    # the cache only feeds E2E, which is skipped when the security scan
+    # fails.
+    # Gated on the selection outputs, not the labels: prepare is needed
+    # exactly when run-selected-tests or run-selected-tests-a5 will run.
+    # The label-based form also fired for label combinations whose selection
+    # produced no E2E groups (e.g. ready-precise on a docs-only PR), burning
+    # cache production for nothing.
     if: >-
       ${{
         !cancelled() &&
         needs.select-tests.result == 'success' &&
+        needs.codeql.result == 'success' &&
         (
-          contains(github.event.pull_request.labels.*.name, 'main2main') ||
-          contains(github.event.pull_request.labels.*.name, 'ready-precise') ||
-          contains(github.event.pull_request.labels.*.name, 'ready-a5')
+          (
+            needs.select-tests.outputs.has_tests == 'true' &&
+            (needs.pre-commit.outputs.has_main2main == 'true' ||
+             needs.pre-commit.outputs.has_ready_precise == 'true')
+          ) ||
+          (
+            needs.select-tests.outputs.has_tests_a5 == 'true' &&
+            needs.pre-commit.outputs.has_ready_a5 == 'true'
+          )
         )
       }}
     uses: ./.github/workflows/_ensure_csrc_cache.yaml
@@ -962,25 +1256,29 @@ jobs:
       - cpu-ut
       - select-tests
       - prepare-csrc-cache
+      - codeql
     # When the selection includes UT, require every CPU UT version to succeed
     # before allocating NPU runners. A selection with no UT skips cpu-ut and
-    # still runs E2E. !cancelled() overrides transitive skip-propagation from
-    # recommend-tests (skipped under main2main) through select-tests, and from
-    # a skipped cpu-ut job, without running after workflow cancel. An unlabeled
-    # PR selects tests and may run CPU UT, but this job still requires a label.
+    # still runs E2E. !cancelled() keeps this job's own gating authoritative
+    # over GitHub's skip propagation - e.g. a skipped cpu-ut job (the
+    # selection had no UT) must not short-circuit the E2E decision - without
+    # running after workflow cancel. An unlabeled PR selects tests and may
+    # run CPU UT, but this job still requires a label. A failed security scan
+    # skips E2E entirely.
     if: >-
       ${{
         !cancelled() &&
         needs.pre-commit.result == 'success' &&
         needs.select-tests.result == 'success' &&
+        needs.codeql.result == 'success' &&
         needs.prepare-csrc-cache.result == 'success' &&
         (
           needs.select-tests.outputs.has_ut != 'true' ||
           needs.cpu-ut.result == 'success'
         ) &&
         (
-          contains(github.event.pull_request.labels.*.name, 'main2main') ||
-          contains(github.event.pull_request.labels.*.name, 'ready-precise')
+          needs.pre-commit.outputs.has_main2main == 'true' ||
+          needs.pre-commit.outputs.has_ready_precise == 'true'
         ) &&
         needs.select-tests.outputs.has_tests == 'true'
       }}
@@ -990,7 +1288,7 @@ jobs:
       matrix:
         # vllm_version keeps the full ref (it becomes the checkout ref in
         # _selected_tests.yaml). The pre-commit job emits the primary ref alone
-        # by default (main commit on main/dev, release tag on releases/v*) and
+        # by default (main commit on main, release tag on releases/v*) and
         # appends the release tag under the main2main label.
         vllm_version: ${{ fromJSON(needs.pre-commit.outputs.vllm_versions) }}
     uses: ./.github/workflows/_selected_tests.yaml
@@ -1007,23 +1305,26 @@ jobs:
       - cpu-ut
       - select-tests
       - prepare-csrc-cache
+      - codeql
     # When the selection includes UT, require every CPU UT version to succeed
     # before allocating NPU runners. A selection with no UT skips cpu-ut and
-    # still runs these tests. !cancelled() overrides transitive skip-propagation
-    # from recommend-tests (skipped under main2main) through select-tests, and
-    # from a skipped cpu-ut job, without running after workflow cancel.
-    # Unlabeled PRs do not run this job.
+    # still runs these tests. !cancelled() keeps this job's own gating
+    # authoritative over GitHub's skip propagation - e.g. a skipped cpu-ut
+    # job (the selection had no UT) must not short-circuit the decision -
+    # without running after workflow cancel.
+    # Unlabeled PRs do not run this job. A failed security scan skips it.
     if: >-
       ${{
         !cancelled() &&
         needs.pre-commit.result == 'success' &&
         needs.select-tests.result == 'success' &&
+        needs.codeql.result == 'success' &&
         needs.prepare-csrc-cache.result == 'success' &&
         (
           needs.select-tests.outputs.has_ut != 'true' ||
           needs.cpu-ut.result == 'success'
         ) &&
-        contains(github.event.pull_request.labels.*.name, 'ready-precise') &&
+        needs.pre-commit.outputs.has_ready_precise == 'true' &&
         needs.select-tests.outputs.has_tests == 'true'
       }}
     name: run-selected-tests-upstream (vllm@${{ matrix.vllm_version }})
@@ -1042,23 +1343,29 @@ jobs:
       csrc_cache_key: ${{ fromJSON(needs.prepare-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
 
   run-selected-tests-a5:
-    needs: [pre-commit, cpu-ut, select-tests]
+    needs:
+      - pre-commit
+      - cpu-ut
+      - select-tests
+      - codeql
     # When the selection includes UT, require every CPU UT version to succeed
     # before allocating NPU runners. A selection with no UT skips cpu-ut and
-    # still runs A5. !cancelled() overrides transitive skip-propagation from
-    # recommend-tests (skipped under main2main) through select-tests, and from
-    # a skipped cpu-ut job, without running after workflow cancel.
+    # still runs A5. !cancelled() keeps this job's own gating authoritative
+    # over GitHub's skip propagation - e.g. a skipped cpu-ut job (the
+    # selection had no UT) must not short-circuit the decision - without
+    # running after workflow cancel. A failed security scan skips A5 entirely.
     if: >-
       ${{
         !cancelled() &&
         needs.pre-commit.result == 'success' &&
         needs.select-tests.result == 'success' &&
+        needs.codeql.result == 'success' &&
         (
           needs.select-tests.outputs.has_ut != 'true' ||
           needs.cpu-ut.result == 'success'
         ) &&
         needs.select-tests.outputs.has_tests_a5 == 'true' &&
-        contains(github.event.pull_request.labels.*.name, 'ready-a5')
+        needs.pre-commit.outputs.has_ready_a5 == 'true'
       }}
     name: run-selected-tests-a5 (vllm@${{ matrix.vllm_version }})
     strategy:
@@ -1072,33 +1379,6 @@ jobs:
       base_ref: ${{ github.base_ref }}
       test_groups: ${{ needs.select-tests.outputs.test_groups_a5 }}
 
-  upload-pr-context:
-    # Post-coverage-comment context bridge. The workflow_run-triggered
-    # post_fork_coverage_comment.yaml sees an empty pull_requests[] payload
-    # for fork PRs, so the PR number must travel through this run's
-    # artifacts instead. Runs regardless of test outcomes because the
-    # comment workflow fires on any completed run.
-    if: ${{ !cancelled() && needs.pre-commit.outputs.src == 'true' }}
-    needs: pre-commit
-    runs-on: linux-amd64-cpu-1-hk
-    steps:
-      - name: Write PR context
-        run: |
-          mkdir -p ./pr-context
-          printf '{"pr_number": %s, "head_sha": "%s"}\n' \
-            "${{ github.event.number }}" \
-            "${{ github.event.pull_request.head.sha }}" \
-            > ./pr-context/pr_context.json
-          cat ./pr-context/pr_context.json
-
-      - name: Upload PR context
-        uses: actions/upload-artifact@v7
-        with:
-          name: pr-context
-          path: ./pr-context/pr_context.json
-          if-no-files-found: error
-          retention-days: 14
-
   # Summary gate job — use this single, stable name as the required status check
   # in GitHub branch protection rules instead of tracking individual matrix job names.
   gate:
@@ -1106,9 +1386,9 @@ jobs:
     # a different check name so they cannot replace the actual gate verdict.
     # Keep the job ID distinct too: skipped job names may remain unexpanded.
     name: >-
-      ${{ needs.pre-commit.result == 'skipped' &&
+      ${{ needs.pre-commit.result == 'skipped' && needs.lint-image.result == 'skipped' &&
           needs.check-revert-waiver.outputs.verified_label_event == '' && 'ci-ignored' || 'ci-gate' }}
-    needs: [check-revert-waiver, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5]
+    needs: [check-revert-waiver, lint-image, pre-commit, cpu-ut, codeql, select-tests, run-selected-tests, run-selected-tests-a5]
     # The only producer of the required `ci-gate` check. Review events
     # re-evaluate the gate by re-running this job inside the original
     # pull_request run (see pr_refresh_ci_gate.yaml), so the required check
@@ -1127,11 +1407,11 @@ jobs:
     # A verified waiver skips pre-commit but still needs the required gate to
     # confirm its authorization and report the result for this commit.
     if: >-
-      ${{ !cancelled() && (needs.pre-commit.result != 'skipped' ||
+      ${{ !cancelled() && (needs.pre-commit.result != 'skipped' || needs.lint-image.result != 'skipped' ||
           (needs.check-revert-waiver.result == 'success' &&
            needs.check-revert-waiver.outputs.verified_label_event != '')) }}
     runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 360
+    timeout-minutes: 30
     permissions:
       # Post/delete the gate-failure PR comment (issue comments), and read
       # the PR's reviews and changed files for the CODEOWNERS gate.
@@ -1199,6 +1479,21 @@ jobs:
           needs.check-revert-waiver.outputs.verified_label_event != ''
         run: echo 'This run is evaluating a revert CI waiver.'
 
+      - name: Verify the base-branch gate script
+        # The verdict script must come from the trusted base checkout: the
+        # gate checkout above always runs, so the base-branch copy is what
+        # this step executes. On the PR that introduces ci_gate.py the base
+        # branch does not carry the file yet - the gate fails with an
+        # explicit reason and the introducing PR merges with that failure
+        # acknowledged (the verdict must never come from the merge ref).
+        if: ${{ !cancelled() }}
+        run: |
+          SCRIPT=.github/workflows/scripts/ci_gate.py
+          if [ ! -s "$SCRIPT" ]; then
+            echo "::error::ci_gate.py is not available on the base branch. The gate cannot compute its verdict; if this PR introduces the script, merge requires maintainer acknowledgment of this failure."
+            exit 1
+          fi
+
       - name: Check all required jobs
         # always()-style execution is essential now that the CODEOWNERS gate
         # steps live in this job: a failing approval check must not short-
@@ -1206,10 +1501,36 @@ jobs:
         # (empty reason -> the comment bot posts its generic fallback).
         if: ${{ !cancelled() }}
         id: check
+        # The verdict logic (per-problem aggregation, waiver re-verification,
+        # the exact reason wording) lives in a tested script. The contract -
+        # every result-combination -> verdict/reasons mapping - is pinned by
+        # .github/workflows/scripts/tests/test_ci_gate.py; a non-zero exit
+        # fails this step and surfaces as the required ci-gate check.
         env:
-          HAS_MAIN2MAIN_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'main2main') }}
-          HAS_READY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ready-precise') }}
-          HAS_READY_A5_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
+          # Label facts from the single definition on pre-commit outputs.
+          HAS_MAIN2MAIN: ${{ needs.pre-commit.outputs.has_main2main }}
+          HAS_READY_PRECISE: ${{ needs.pre-commit.outputs.has_ready_precise }}
+          HAS_READY_A5: ${{ needs.pre-commit.outputs.has_ready_a5 }}
+          # Job results and raw selection outputs the verdict reads.
+          PRE_COMMIT_RESULT: ${{ needs.pre-commit.result }}
+          CPU_UT_RESULT: ${{ needs.cpu-ut.result }}
+          CODEQL_RESULT: ${{ needs.codeql.result }}
+          SELECT_TESTS_RESULT: ${{ needs.select-tests.result }}
+          RUN_SELECTED_TESTS_RESULT: ${{ needs.run-selected-tests.result }}
+          RUN_SELECTED_TESTS_A5_RESULT: ${{ needs.run-selected-tests-a5.result }}
+          HAS_TESTS: ${{ needs.select-tests.outputs.has_tests }}
+          HAS_UT: ${{ needs.select-tests.outputs.has_ut }}
+          HAS_TESTS_A5: ${{ needs.select-tests.outputs.has_tests_a5 }}
+          # Path categories from the pre-commit paths-filter. non_ut_src
+          # (src without tests/ut/**) is the label-required axis: a PR whose
+          # only source paths are unit tests cannot affect NPU behavior and
+          # merges without a run-enabling label.
+          SRC_FILTER: ${{ needs.pre-commit.outputs.src }}
+          NON_UT_SRC_FILTER: ${{ needs.pre-commit.outputs.non_ut_src }}
+          CI_PIPELINE_LOGIC_FILTER: ${{ needs.pre-commit.outputs.ci_pipeline_logic }}
+          UT_RELEVANT: ${{ needs.pre-commit.outputs.ut_relevant }}
+          VLLM_TARGET: ${{ needs.pre-commit.outputs.target }}
+          VLLM_REF: ${{ needs.pre-commit.outputs.vllm_ref }}
           SELECTION_SOURCE: ${{ needs.select-tests.outputs.source }}
           MATCHED_MODULES: ${{ needs.select-tests.outputs.matched_modules }}
           COVERAGE_CONFIG_ERRORS: ${{ needs.select-tests.outputs.coverage_config_errors }}
@@ -1223,6 +1544,7 @@ jobs:
                 needs.check-revert-waiver.outputs.verified_label_event || '' }}
           BASE_CHECKOUT_OUTCOME: ${{ steps.base-checkout.outcome }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          # revert_waiver.py --confirm reads PR data through the API.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # The live-label check below passes its verdict through this file so
           # python's stdout stays free for ::warning:: annotations.
@@ -1231,291 +1553,8 @@ jobs:
           # so the result artifact can carry the bypass to the comment bot.
           NIGHTLY_LABEL_BYPASS_FILE: ${{ runner.temp }}/nightly-failure-label-bypass.txt
         run: |
-          set -euo pipefail
-
-          # Aggregate EVERY gate problem before deciding: ci-gate is the merge
-          # gate's last checkpoint, so one push should surface all its issues
-          # at once (lint + UT + missing owner approval + ...) instead of
-          # revealing them one rerun at a time. Each check appends a reason;
-          # the verdict is made once, at the end. Checks whose inputs are
-          # meaningless because an upstream job never ran (e.g. cpu-ut
-          # skipped because lint failed) are guarded so they only report
-          # real failures, not cascade noise.
-          FAILURE_FILE="${RUNNER_TEMP}/ci_gate_failure_reason.txt"
-          rm -f "${FAILURE_FILE}"
-          REASONS=()
-          # shellcheck disable=SC2317  # add() is only invoked conditionally
-          add() {
-            REASONS+=("$1")
-            echo "::error::${1}"
-          }
-
-          # The nightly-failure label is applied/removed AFTER this job first
-          # ran (by the nightly-result bot), and this job is often re-run in
-          # place (refresh_ci_gate.py, /ignore-owner, the nightly-result bot)
-          # with the original event payload. The payload's label snapshot is
-          # therefore stale, so the live labels are queried instead. The read
-          # runs BEFORE the skip_ci waiver exit below - a verified revert
-          # waiver must not bypass a failed /nightly - and everything between
-          # it and the verdict is local string comparison (the API-bound
-          # CODEOWNERS checks are earlier steps of this job; the waiver
-          # branch's revert_waiver.py --confirm is the one API call in
-          # between, and its residual window is reconciled like any other),
-          # so the stale-red window stays the moments between this API call
-          # and the job's completion. That residual window is reconciled by
-          # the comment bot once the run finishes (it re-runs this job when
-          # the nightly block is the only failure left and the label is
-          # gone). Fail open on API errors: a transient outage must not
-          # block every PR, and the next gate run re-reads the label. The
-          # verdict travels through NIGHTLY_LABEL_FILE so python's stdout
-          # stays free for ::warning:: annotations - a bypassed label check
-          # must at least be visible.
-          python3 - <<'PY'
-          import json
-          import os
-          import time
-          import urllib.error
-          import urllib.request
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          pr = os.environ["PR_NUMBER"]
-          out = os.environ["NIGHTLY_LABEL_FILE"]
-
-          request = urllib.request.Request(
-              f"https://api.github.com/repos/{repo}/issues/{pr}/labels?per_page=100",
-              headers={
-                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-                  "Accept": "application/vnd.github+json",
-              },
-          )
-          verdict = "false"
-          bypassed = False
-          for attempt in (1, 2):
-              try:
-                  with urllib.request.urlopen(request, timeout=30) as response:
-                      names = {label["name"] for label in json.load(response)}
-                  verdict = "true" if "nightly-failure" in names else "false"
-                  break
-              except urllib.error.HTTPError as error:
-                  # GitHub reports throttling as 403 or 429. A primary limit
-                  # carries x-ratelimit-remaining: 0 and most secondary
-                  # limits carry Retry-After, but neither header is
-                  # guaranteed on a secondary-limit 403, so every 403/429 is
-                  # retried once: a genuine scope or permission error is
-                  # permanent and fails open after that single extra attempt.
-                  # 5xx are transient. Failing open on a throttle would let a
-                  # set label pass the gate.
-                  if (500 <= error.code < 600 or error.code in (403, 429)) and attempt == 1:
-                      delay = 2
-                      if error.code in (403, 429):
-                          retry_after = (error.headers.get("Retry-After") or "").strip()
-                          # Honor Retry-After when present; a headerless
-                          # 403/429 may be a secondary rate limit, which
-                          # GitHub asks to retry only after at least a
-                          # minute - a 2s poke would burn the one retry.
-                          delay = min(int(retry_after), 60) if retry_after.isdigit() else 60
-                      time.sleep(delay)
-                      continue
-                  print(f"::warning::reading PR labels failed with HTTP {error.code}; assuming no nightly-failure label.")
-                  bypassed = True
-                  break
-              except Exception as error:  # noqa: BLE001 - fail open, keep the gate running
-                  # Timeouts and connection resets are also transient.
-                  if attempt == 1:
-                      time.sleep(2)
-                      continue
-                  print(f"::warning::could not read PR labels ({error}); assuming no nightly-failure label.")
-                  bypassed = True
-                  break
-          with open(out, "w") as handle:
-              handle.write(verdict)
-          # Record the bypass so the comment bot can warn on the PR: the gate
-          # failed open, and only the run log would show it otherwise.
-          with open(os.environ["NIGHTLY_LABEL_BYPASS_FILE"], "w") as handle:
-              handle.write("true" if bypassed else "")
-          PY
-          HAS_NIGHTLY_FAILURE_LABEL="$(cat "${NIGHTLY_LABEL_FILE}")"
-
-          # A triggered /nightly run is a pre-merge validation: once one has
-          # been requested on this PR, a failed (or cancelled / timed out)
-          # non-presmoke run blocks merge until a later one passes. The
-          # nightly-result bot owns the label lifecycle and re-runs this job;
-          # this check only enforces the label that is present right now.
-          # Unconditional: it must fail the gate even when lint or UT already
-          # failed, so the reader sees the nightly block too - and it runs
-          # before the waiver exit, so a skip_ci revert cannot bypass it.
-          if [ "${HAS_NIGHTLY_FAILURE_LABEL}" = "true" ]; then
-            add "The 'nightly-failure' label is set: a /nightly run triggered on this PR failed (or was cancelled / timed out / failed to start). Fix the failure, then retry with '/nightly <test names>' or '/nightly all' ('/nightly all --a3-560t' for A3-560T; a bare '/nightly' never dispatches). If you pushed a new commit, also comment '/run' (or ask a maintainer to add a CI label): pushing alone does not start E2E, so no ci-gate check exists for the new head. The label is removed automatically, and this gate re-evaluated, once the latest non-presmoke nightly runs succeed; /nightly --presmoke runs neither set nor clear it."
-          fi
-
-          if [ -n "$REVERT_VERIFIED_LABEL_EVENT" ]; then
-            # A manual re-run uses the original event. Confirm that the
-            # waiver still applies before marking this commit as passing.
-            if [ "$BASE_CHECKOUT_OUTCOME" = success ] &&
-               python3 .github/workflows/scripts/revert_waiver.py --confirm; then
-              # The nightly-failure check above ran before this exit: the
-              # label records a failed /nightly run on this PR, which the
-              # skip_ci waiver does not erase.
-              if [ "${HAS_NIGHTLY_FAILURE_LABEL}" = "true" ]; then
-                printf '%s\n' "${REASONS[@]}" > "$FAILURE_FILE"
-                echo "=== CI Gate: FAILED (${#REASONS[@]} problem(s)) ==="
-                exit 1
-              fi
-              echo "::notice::Skipping repository CI for a revert PR with skip_ci."
-              exit 0
-            fi
-            add "Could not verify skip_ci on this revert PR. Start a fresh CI run."
-            printf '%s\n' "${REASONS[@]}" > "$FAILURE_FILE"
-            exit 1
-          fi
-
-          PRE_COMMIT_RESULT="${{ needs.pre-commit.result }}"
-          CPU_UT_RESULT="${{ needs.cpu-ut.result }}"
-          SELECT_TESTS_RESULT="${{ needs.select-tests.result }}"
-          HAS_TESTS="${{ needs.select-tests.outputs.has_tests == 'true' }}"
-          HAS_TESTS_A5="${{ needs.select-tests.outputs.has_tests_a5 == 'true' }}"
-          # Path categories from the pre-commit paths-filter, read once so the
-          # cpu-ut check and the select-tests skip branch below share them.
-          NON_UT_SRC_FILTER="${{ needs.pre-commit.outputs.non_ut_src }}"
-          CI_PIPELINE_LOGIC_FILTER="${{ needs.pre-commit.outputs.ci_pipeline_logic }}"
-          UT_RELEVANT="${{ needs.pre-commit.outputs.ut_relevant }}"
-          HAS_UT="${{ needs.select-tests.outputs.has_ut }}"
-
-          echo "=== CI Gate Summary ==="
-          echo "pre-commit: ${PRE_COMMIT_RESULT}"
-          echo "cpu-ut: ${CPU_UT_RESULT}"
-          echo "has_ut: ${HAS_UT}"
-          echo "ut_relevant: ${UT_RELEVANT}"
-          echo "src filter: ${{ needs.pre-commit.outputs.src }}"
-          echo "non_ut_src filter: ${{ needs.pre-commit.outputs.non_ut_src }}"
-          echo "ci_pipeline_logic filter: ${{ needs.pre-commit.outputs.ci_pipeline_logic }}"
-          echo "ci_pipeline_config filter: ${{ needs.pre-commit.outputs.ci_pipeline_config }}"
-          echo "vllm target: ${{ needs.pre-commit.outputs.target }} (ref: ${{ needs.pre-commit.outputs.vllm_ref }})"
-          echo "select-tests: ${SELECT_TESTS_RESULT} (source: ${SELECTION_SOURCE:-unknown})"
-          echo "has_tests: ${HAS_TESTS}"
-          echo "has_tests_a5: ${HAS_TESTS_A5}"
-          echo "labels: main2main=${HAS_MAIN2MAIN_LABEL} ready-precise=${HAS_READY_LABEL} ready-a5=${HAS_READY_A5_LABEL}"
-          echo "nightly-failure label: ${HAS_NIGHTLY_FAILURE_LABEL}"
-          if [ "${SELECT_TESTS_RESULT}" = "success" ] && [ -n "${MATCHED_MODULES// /}" ]; then
-            echo "matched_modules: ${MATCHED_MODULES}"
-          fi
-
-          if [ "${PRE_COMMIT_RESULT}" != "success" ]; then
-            add "pre-commit failed (lint / markdownlint / mypy / gitleaks). Open the failed 'pre-commit' job above, fix the reported issues in your PR, and push again. No test label is needed for this failure."
-          fi
-
-          # Downstream jobs are skipped when lint failed; their results are
-          # meaningless then and are not reported. A skipped cpu-ut is success
-          # for the gate when the selection did not include UT. ut_relevant is
-          # already part of that selection: it is appended to the recommendation.
-          if [ "${PRE_COMMIT_RESULT}" = "success" ]; then
-            if [ "${HAS_UT}" = "true" ] && [ "${CPU_UT_RESULT}" != "success" ]; then
-              add "cpu-ut failed. Open the failed 'cpu-ut' job above, fix the failing test(s) and push again."
-            elif [ "${CPU_UT_RESULT}" = "failure" ]; then
-              add "cpu-ut failed. Open the failed 'cpu-ut' job above, fix the failing test(s) and push again."
-            fi
-          fi
-
-          # The CODEOWNERS gate runs unconditionally (including /run-triggered
-          # runs): ci-gate is the merge gate's last checkpoint, so a missing
-          # owner approval must surface here no matter how the run was
-          # requested - a green gate without owner sign-off would let the PR
-          # merge through the required check. Reported after pre-commit/cpu-ut
-          # so a lint or UT failure does not drown it in the same rerun
-          # cycle (PR #22133).
-          if [ "${PRE_COMMIT_RESULT}" = "success" ]; then
-            if [ "${CODEOWNERS_COVERAGE_OUTCOME}" != "success" ] || [ "${CODEOWNERS_APPROVALS_OUTCOME}" != "success" ]; then
-              add "CODEOWNERS approval gate failed: at least one changed file has no approval from its owner(s). Open the 'CODEOWNERS' steps above to see which files are missing approvals and who can approve."
-            fi
-          fi
-
-          if [ "${PRE_COMMIT_RESULT}" = "success" ]; then
-            if [ "${SELECT_TESTS_RESULT}" = "skipped" ]; then
-              # select-tests runs for ready-precise, main2main, and unlabeled
-              # PRs. A skip here is ready-a5 alone. Docs-only and UT-only PRs
-              # pass; non-UT source changes still need a run-enabling label.
-              if [ "${NON_UT_SRC_FILTER}" != "true" ] && [ "${CI_PIPELINE_LOGIC_FILTER}" != "true" ]; then
-                echo "::notice::No non-UT source paths changed; precision tests are not required for this PR."
-              else
-                add "This PR touches source code (non_ut_src=${NON_UT_SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
-              fi
-            elif [ "${SELECT_TESTS_RESULT}" != "success" ]; then
-              # Passed through an environment variable, not interpolated into
-              # the script: the lines contain file names from the PR diff.
-              while IFS= read -r coverage_error; do
-                if [ -n "${coverage_error}" ]; then
-                  add "${coverage_error}"
-                fi
-              done <<< "${COVERAGE_CONFIG_ERRORS}"
-              add "select-tests failed. Open the failed 'select-tests' job above to see which step failed (checkout/rebase, coverage config validation, or test selection)."
-            fi
-
-            if [ "${SELECT_TESTS_RESULT}" = "success" ]; then
-              # Even after successful test selection, only explicit true/false
-              # values are valid. A missing output must not mean no tests.
-              if [ "${HAS_TESTS}" != "true" ] && [ "${HAS_TESTS}" != "false" ]; then
-                add "Invalid or missing has_tests output: '${HAS_TESTS}'"
-              fi
-              HAS_UT="${{ needs.select-tests.outputs.has_ut }}"
-              if [ "${HAS_UT}" != "true" ] && [ "${HAS_UT}" != "false" ]; then
-                add "Invalid or missing has_ut output: '${HAS_UT}'"
-              fi
-              if [ "${HAS_TESTS_A5}" != "true" ] && [ "${HAS_TESTS_A5}" != "false" ]; then
-                add "Invalid or missing has_tests_a5 output: '${HAS_TESTS_A5}'"
-              fi
-
-              # Unlabeled runs already executed the recommendation and CPU UT.
-              # E2E is skipped on purpose. Do not exit here: the reasons above
-              # still aggregate. Non-UT source and CI-pipeline changes still
-              # cannot merge until a label actually runs E2E. UT-only PRs pass
-              # here: they cannot change NPU behavior, so the changed UT files
-              # running in cpu-ut is enough.
-              if [ "${HAS_MAIN2MAIN_LABEL}" != "true" ] && [ "${HAS_READY_LABEL}" != "true" ]; then
-                if [ "${NON_UT_SRC_FILTER}" = "true" ] || [ "${CI_PIPELINE_LOGIC_FILTER}" = "true" ]; then
-                  add "This PR touches source code (non_ut_src=${NON_UT_SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Recommended tests and CPU UT already ran; E2E did not. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
-                else
-                  echo "::notice::No run-enabling label; recommended tests and CPU UT ran, E2E was not executed."
-                fi
-              else
-                if [ "${HAS_TESTS}" = "true" ]; then
-                  TESTS_RESULT="${{ needs.run-selected-tests.result }}"
-                  echo "run-selected-tests: ${TESTS_RESULT}"
-                  # A job that exceeds timeout-minutes is reported by GitHub as
-                  # 'cancelled', not 'failure' (the selected-tests job timeout
-                  # defaults to 120 minutes in _selected_tests.yaml), so only
-                  # checking for 'failure' would let a timed-out E2E run pass
-                  # the gate. Anything short of success blocks merge.
-                  if [ "${TESTS_RESULT}" != "success" ]; then
-                    if [ "${HAS_MAIN2MAIN_LABEL}" = "true" ]; then
-                      add "The 'main2main' dual-version E2E suite ended as '${TESTS_RESULT}', expected 'success' ('cancelled' means a job timed out or was cancelled). Open the failed job(s) inside the run-selected-tests matrix above (one per vLLM version) and fix the failing test(s) or the code change that broke them."
-                    else
-                      add "The 'ready-precise' selected tests ended as '${TESTS_RESULT}', expected 'success' ('cancelled' means a job timed out or was cancelled). Open the failed job(s) inside the run-selected-tests matrix above and fix the failing test(s) or the code change that broke them."
-                    fi
-                  fi
-                fi
-
-                if [ "${HAS_TESTS_A5}" = "true" ]; then
-                  TESTS_A5_RESULT="${{ needs.run-selected-tests-a5.result }}"
-                  echo "run-selected-tests-a5: ${TESTS_A5_RESULT}"
-                  if [ "${TESTS_A5_RESULT}" = "skipped" ] && [ "${HAS_READY_A5_LABEL}" != "true" ]; then
-                    echo "::notice::run-selected-tests-a5 was skipped because ready-a5 is not set"
-                  elif [ "${TESTS_A5_RESULT}" != "success" ]; then
-                    add "The A5 test suite ended as '${TESTS_A5_RESULT}', expected 'success' ('cancelled' means a job timed out or was cancelled). Open the run-selected-tests-a5 job above for details."
-                  fi
-                fi
-              fi
-            fi
-          fi
-
-          if [ "${#REASONS[@]}" -gt 0 ]; then
-            # One comment lists every problem; the step below posts (or
-            # updates) it on the PR.
-            printf '%s\n' "${REASONS[@]}" > "${FAILURE_FILE}"
-            echo "=== CI Gate: FAILED (${#REASONS[@]} problem(s)) ==="
-            exit 1
-          fi
-
-          echo "=== CI Gate: PASSED ==="
+          python3 .github/workflows/scripts/ci_gate.py \
+            --failure-file "${RUNNER_TEMP}/ci_gate_failure_reason.txt"
 
       - name: Upload gate details for the comment bot
         # Per-PR details for the failure comment: which files lack an owner
@@ -1537,6 +1576,29 @@ jobs:
             ${{ runner.temp }}/approval_failures.txt
             ${{ runner.temp }}/ignored_files.txt
             ${{ runner.temp }}/coverage_errors.txt
+
+      - name: Write PR context for the coverage-comment bot
+        # The workflow_run-triggered post_fork_coverage_comment.yaml sees an
+        # empty pull_requests[] payload for fork PRs, so the PR number travels
+        # through this run's artifacts instead. Uploaded under always() like
+        # the gate result: the comment workflow fires on any completed run.
+        if: ${{ !cancelled() && needs.pre-commit.outputs.src == 'true' }}
+        run: |
+          mkdir -p ./pr-context
+          printf '{"pr_number": %s, "head_sha": "%s"}\n' \
+            "${{ github.event.number }}" \
+            "${{ github.event.pull_request.head.sha }}" \
+            > ./pr-context/pr_context.json
+          cat ./pr-context/pr_context.json
+
+      - name: Upload PR context for the coverage-comment bot
+        if: ${{ !cancelled() && needs.pre-commit.outputs.src == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-context
+          path: ./pr-context/pr_context.json
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Package gate result
         if: ${{ always() }}
@@ -1589,5 +1651,3 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           path: ${{ runner.temp }}/ci-gate-result/ci-gate-result.json
-
-

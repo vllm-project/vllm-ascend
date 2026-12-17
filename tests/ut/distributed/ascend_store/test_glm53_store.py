@@ -19,7 +19,6 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
-from tests.ut.distributed.ascend_store.lookup_helpers import complete_memcache_lookup
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
 from tests.ut.models.test_glm5next_cache_config import make_config, make_specs
@@ -440,19 +439,11 @@ class TestGLM53Store(unittest.TestCase):
             True,
             make_resolved_cache_config(workers[0][0].vllm_config, workers[0][0].kv_cache_config),
         )
-        if backend == "memcache":
-            self.addCleanup(scheduler.shutdown_async_lookup)
-
-        def lookup(request):
-            if backend == "memcache":
-                return complete_memcache_lookup(scheduler, request, 0)
-            return scheduler.get_num_new_matched_tokens(request, 0)
-
         scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [key in readable for key in keys]
         hit_request = SimpleNamespace(
             request_id="hit", prompt_token_ids=[1] * 513, num_tokens=513, block_hashes=[block_hash]
         )
-        self.assertEqual(lookup(hit_request), (512, False))
+        self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (512, False))
         self.assertEqual(len(scheduler._make_layerwise_hit_check_keys(2, block_hash.hex())), pp_size * state_shards)
 
         for worker, caches in workers:
@@ -464,7 +455,7 @@ class TestGLM53Store(unittest.TestCase):
         for key in scheduler._make_layerwise_hit_check_keys(4, block_hash.hex()):
             readable.remove(key)
             hit_request.request_id = "missing"
-            self.assertEqual(lookup(hit_request), (0, False))
+            self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (0, False))
             readable.add(key)
         self.doCleanups()
 

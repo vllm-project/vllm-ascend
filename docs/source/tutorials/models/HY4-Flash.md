@@ -525,7 +525,7 @@ vllm bench serve \
     --dataset-name random \
     --random-input-len 4096 \
     --random-output-len 200 \
-    --random-range-ratio 1.0 \
+    --random-range-ratio 0.0 \
     --num-prompts 32 \
     --max-concurrency 8 \
     --request-rate inf \

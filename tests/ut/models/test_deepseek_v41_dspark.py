@@ -14,8 +14,10 @@ pytest.importorskip(
 )
 
 import torch
+from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
+from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
 from vllm_ascend.core.kv_cache_compat import KVCacheSpecRegistry
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec, register_ascend_kv_cache_specs
 from vllm_ascend.models.common.ops import sequence_parallel as sp
@@ -516,10 +518,11 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     quant_config = object()
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False,
             draft_model_config=SimpleNamespace(
                 hf_text_config=config,
                 hf_config=SimpleNamespace(quantization_config={"quant_method": "fp8"}),
-            )
+            ),
         ),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         model_config=SimpleNamespace(dtype=torch.float16),
@@ -531,7 +534,7 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     def layer(*args, **kwargs):
         result = torch.nn.Module()
         result.mlp = SimpleNamespace(gate=SimpleNamespace(tid2eid=None, bias_vl=None))
-        impl = MagicMock(spec=module.AscendDSAImpl)
+        impl = MagicMock(spec=AscendDSAImpl)
         draft_impls.append(impl)
         result.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=impl)))
         return result
@@ -564,9 +567,7 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     assert len(draft_impls) == 3
     for impl in draft_impls:
         assert impl._oproj_buffer_pool is model._oproj_buffer_pool
-        impl.reserve_oproj_buffers.assert_called_once_with(
-            torch.device(module.current_platform.device_type), torch.float16
-        )
+        impl.reserve_oproj_buffers.assert_called_once_with(torch.device(current_platform.device_type), torch.float16)
 
 
 @pytest.mark.parametrize(
@@ -590,10 +591,11 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
     quant_config = SimpleNamespace(get_name=lambda: runtime_quant_method)
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False,
             draft_model_config=SimpleNamespace(
                 hf_text_config=config,
                 hf_config=SimpleNamespace(quantization_config=quantization_config),
-            )
+            ),
         ),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         model_config=SimpleNamespace(dtype=torch.float16),
@@ -604,7 +606,7 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
     def layer(*args, **kwargs):
         result = torch.nn.Module()
         result.mlp = SimpleNamespace(gate=SimpleNamespace(tid2eid=None, bias_vl=None))
-        impl = MagicMock(spec=module.AscendDSAImpl)
+        impl = MagicMock(spec=AscendDSAImpl)
         result.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=impl)))
         return result
 
