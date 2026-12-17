@@ -237,7 +237,39 @@ def test_hisparse_store_requires_single_node(role, configured_nodes, actual_node
     assert count_nodes.call_count == int(role == KVConnectorRole.WORKER)
 
 
-@pytest.mark.parametrize("failure", [None, "pull", "store", "lookup", "shared", "push"])
+@pytest.mark.parametrize("with_hisparse", [False, True])
+def test_decode_store_class_is_scoped_to_hisparse_pull(with_hisparse):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
+        AscendStoreConnector,
+        _HiSparseDecodeStoreConnector,
+    )
+
+    config = _hisparse_store_multi_config(with_hisparse=with_hisparse)
+    config.parallel_config.pipeline_parallel_size = 1
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.parallel_config.decode_context_parallel_size = 1
+    transfer = config.kv_transfer_config
+    transfer.kv_role = "kv_consumer"
+    specs = transfer.kv_connector_extra_config["connectors"]
+    specs.insert(
+        -1, {"kv_connector": "MooncakeConnectorV2", "kv_connector_extra_config": {"transfer_backend": "memfabric"}}
+    )
+    for spec in specs:
+        spec["kv_role"] = "kv_consumer"
+    specs[-1]["kv_connector_extra_config"] = {"backend": "mooncake_memfabric", "save_decode_cache": True}
+    resolved = [(object, config) for _ in specs[:-1]] + [(AscendStoreConnector, config)]
+    with (
+        patch.object(MooncakeSFACompatibleConnector, "_uses_sparse_offload"),
+        patch.object(MultiConnector, "_get_connector_classes_and_configs", return_value=resolved),
+    ):
+        selected = AscendMultiConnector._get_connector_classes_and_configs(config)
+    assert selected[-1][0] is (_HiSparseDecodeStoreConnector if with_hisparse else AscendStoreConnector)
+
+
+@pytest.mark.parametrize(
+    "failure", [None, "pull", "store", "lookup", "shared", "push", "layerwise", "no_save", "wrong_order"]
+)
 def test_hisparse_decode_writeback(failure):
     config = _hisparse_store_multi_config()
     config.parallel_config.pipeline_parallel_size = 1
@@ -252,10 +284,13 @@ def test_hisparse_decode_writeback(failure):
     children[1]["kv_connector_extra_config"] = {"transfer_backend": "memfabric", "use_layerwise": failure == "push"}
     children[2]["kv_connector_extra_config"] = {
         "backend": "mooncake_memfabric",
-        "save_decode_cache": True,
+        "save_decode_cache": failure != "no_save",
+        "use_layerwise": failure == "layerwise",
         "enable_lookup": failure == "lookup",
         "load_async": True,
     }
+    if failure == "wrong_order":
+        children.reverse()
     cache = SimpleNamespace(hisparse_shared_host_pool=failure == "shared")
     closed = []
 
@@ -270,7 +305,7 @@ def test_hisparse_decode_writeback(failure):
         ]
 
     with patch.object(MultiConnector, "__init__", initialize):
-        if failure in ("lookup", "shared", "push"):
+        if failure in ("lookup", "shared", "push", "layerwise", "no_save", "wrong_order"):
             with pytest.raises(ValueError, match="PD disaggregation|private Host"):
                 AscendMultiConnector(config, KVConnectorRole.SCHEDULER, cache)
             return
@@ -278,7 +313,7 @@ def test_hisparse_decode_writeback(failure):
         if failure:
             with pytest.raises(RuntimeError, match=failure):
                 connector.shutdown()
-            assert closed == (["pull"] if failure == "pull" else ["pull", "store"])
+            assert closed == ["pull", "store"]
         else:
             connector.shutdown()
             assert closed == ["pull", "store", "source"]
