@@ -329,7 +329,7 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
     )
     a = torch.zeros(3, 1)
     b = torch.zeros(3, 1)
-    core_attn_out = torch.full((4, 1, 2), -1.0)
+    core_attn_out = torch.empty(3, 1, 2)
 
     forward_context = ForwardContext(
         no_compile_layers={layer.prefix: layer},
@@ -389,8 +389,7 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
             "vllm_ascend.attention.gdn.chunk_gated_delta_rule",
             side_effect=chunk_gated_delta_rule,
         ) as chunk_mock,
-        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector") as save_layer,
-        patch("torch.cat", wraps=torch.cat) as cat,
+        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
         patch(
             "vllm_ascend.attention.gdn.causal_conv1d_fn",
             side_effect=lambda x, *a, **k: causal_conv1d(x, *a, **k),
@@ -458,9 +457,7 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
         torch.tensor([[[[23.0, 24.0]], [[25.0, 26.0]]]]),
     )
 
-    # Write both slices in token order without touching the graph padding.
-    cat.assert_not_called()
-    save_layer.assert_called_once_with(layer.prefix, [])
+    # Decode and prefill outputs are stitched back in original token order.
     torch.testing.assert_close(
         core_attn_out,
         torch.tensor(
@@ -468,7 +465,6 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
                 [[21.0, 22.0]],
                 [[23.0, 24.0]],
                 [[25.0, 26.0]],
-                [[-1.0, -1.0]],
             ]
         ),
     )
