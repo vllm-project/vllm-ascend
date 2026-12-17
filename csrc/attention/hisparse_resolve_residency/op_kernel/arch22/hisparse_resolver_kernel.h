@@ -223,9 +223,19 @@ public:
         Sync<HardEvent::MTE2_S>();
         bool hasCold = false;
         bool sameMapping = true;
+        const bool signedResident = !allowMixed && d.geometry[25] != 0;
+        const int64_t absentPage = d.geometry[15];
         auto coldPages = tags[kMaxResidentColumns].ReinterpretCast<float>();
         for (int32_t col = 0; col < cols; ++col) {
             int32_t hostPage = keys.GetValue(col), devicePage = values.GetValue(col);
+            // Signed resident plans emit -1 directly, so their host page
+            // bases are never gathered. Handle each absent pair independently:
+            // a valid page can still follow a gap.
+            if (signedResident && hostPage <= 0 && (devicePage < 0 || devicePage == absentPage)) {
+                values.SetValue(col, -128);
+                tags.SetValue(col, -128);
+                continue;
+            }
             int64_t host = int64_t(hostPage) * 128;
             if (hostPage <= 0 || host >= int64_t(d.geometry[3])) host = -128;
             else if (host + 127 >= int64_t(d.geometry[3])) return false;
@@ -241,7 +251,7 @@ public:
                 if (mapped >= int64_t(d.geometry[23])) mapped = -128;
                 else if (mapped + 127 >= int64_t(d.geometry[23])) return false;
             }
-            keys.SetValue(col, int32_t(host));
+            if (!signedResident) keys.SetValue(col, int32_t(host));
             values.SetValue(col, int32_t(device));
             sameMapping &= mapped == device;
             tags.SetValue(col, int32_t(mapped));
@@ -989,7 +999,13 @@ public:
         const bool inlineAssign = checkRepeated || reuse;
         bool tagsStored = false;
         if (inlineAssign) {
-            if (checkRepeated && misses > 0 && end - first > 1) {
+            // Single-query signed plans also stage hash indices in BuildUnion.
+            // Only use vector publication for complete, sparse-miss bitmap rows.
+            const bool sparseSingle = reuse && end - first == 1 && d.geometry[25] == 2 &&
+                topk == 2048 && references == topk && misses > 0 && misses <= topk / 2 &&
+                hot - hits >= 10 * kTile && hot % 128 == 0 && hot / 128 <= kTile &&
+                d.geometry[16] == 128 && d.geometry[19] == 128 && !d.pointers[15];
+            if (sparseSingle || (checkRepeated && misses > 0 && end - first > 1)) {
                 tagsStored = PublishMixed(hits);
             } else if (checkRepeated && !misses && coldOnly && hot >= 7 * kTile && d.geometry[25] && d.geometry[16] == 128 &&
                        int64_t(references) != int64_t(end - first) * topk) {
