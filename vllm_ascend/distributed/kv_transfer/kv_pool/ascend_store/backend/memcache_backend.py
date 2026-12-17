@@ -304,11 +304,6 @@ def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
 
-    @property
-    def uses_local_sdma(self) -> bool:
-        """Whether bulk transfers use the local device-SDMA protocol."""
-        return _get_memcache_protocol() == "device_sdma"
-
     @classmethod
     def bind_layerwise_keys(
         cls,
