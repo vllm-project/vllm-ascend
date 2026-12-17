@@ -91,6 +91,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
+        HardwareCapability.SHORT_HISTORY_BINCOUNT,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
     },
