@@ -221,11 +221,6 @@ msgstr ""
 "npu-a3`。对于 Ascend 950DT系列产品（A5），请改用 `flash-linear-attention-"
 "npu-a5`。请保持版本一致；pip 会自动为您的宿主机架构选择对应的 wheel。"
 
-msgid ""
-"These packages require glibc 2.34 or later and a libstdc++ runtime providing"
-" `GLIBCXX_3.4.29`."
-msgstr "这些包需要 glibc 2.34 或更高版本，以及提供 `GLIBCXX_3.4.29` 的 libstdc++ 运行时。"
-
 msgid "FLA NPU is not required for these devices."
 msgstr "这些设备不需要 FLA NPU。"
 
@@ -259,3 +254,8 @@ msgstr ""
 "FAQ](https://github.com/Ascend/triton-"
 "ascend/blob/main/docs/en/FAQ.md#1-installation-and-environment-"
 "configuration)。"
+
+msgid ""
+"These packages require Glibc 2.34 or later and a libstdc++ runtime providing"
+" `GLIBCXX_3.4.29`."
+msgstr "这些软件包需要 Glibc 2.34 或更高版本，以及提供 `GLIBCXX_3.4.29` 的 libstdc++ 运行时。"

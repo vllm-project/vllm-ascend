@@ -49,9 +49,6 @@ msgid ""
 "`.github/workflows/schedule_nightly_test_a3.yaml`."
 msgstr "目前，多节点测试工作流定义在`.github/workflows/schedule_nightly_test_a3.yaml`中。"
 
-msgid "## Run Multi-Node tests locally"
-msgstr "## 本地运行多节点测试"
-
 msgid ""
 "This section assumes that you already have a "
 "[Kubernetes](https://kubernetes.io/docs/setup/) NPU cluster environment "
@@ -402,7 +399,11 @@ msgstr ""
 msgid "### 1. Use Kubernetes"
 msgstr "### 1. 使用 Kubernetes"
 
+msgid "## Run multi-node tests locally"
+msgstr "## 在本地运行多节点测试"
+
 msgid ""
-"See <https://lws.sigs.k8s.io/docs/installation/>, which can be used as a "
+"See the [LWS installation "
+"guide](https://lws.sigs.k8s.io/docs/installation/), which can be used as a "
 "reference."
-msgstr "参见 <https://lws.sigs.k8s.io/docs/installation/>，可作为参考。"
+msgstr "请参阅 [LWS 安装指南](https://lws.sigs.k8s.io/docs/installation/)，可将其作为参考。"

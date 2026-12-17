@@ -106,14 +106,6 @@ msgstr "保持配置和handler与vLLM Ascend实现一致。缺失的symbol只会
 msgid "## Metric Level"
 msgstr "## 指标级别"
 
-msgid ""
-"Ascend-owned handlers record a `MetricSpec` only when its `level` is less "
-"than or equal to the active level. Hooks stay installed for the life of the "
-"process. The next sample in that process uses the new level."
-msgstr ""
-"昇腾自有的处理器仅在其 `level` 小于或等于当前生效级别时才会记录 "
-"`MetricSpec`。钩子在进程的整个生命周期内保持安装状态。该进程中的下一次采样将使用新的级别。"
-
 msgid "| Value | Name | Recorded metrics |"
 msgstr "| 值 | 名称 | 记录的指标 |"
 
@@ -193,8 +185,8 @@ msgid ""
 "until the process exits."
 msgstr ""
 "此级别适用于通过 `vllm_ascend.observability.ms_metrics.handlers.common` 记录的处理器。由 "
-"`ms_service_metric.provider_handlers` 发出的指标（调度器、模型运行器阶段以及内存）遵循 `ms-"
-"service-metric` 的开关。降低级别会停止新的采样。已在 Prometheus 注册表中创建的序列会保留到进程退出。"
+"`ms_service_metric.provider_handlers` 发出的指标（调度器、模型运行器阶段以及内存）遵循 `ms-service-"
+"metric` 的开关。降低级别会停止新的采样。已在 Prometheus 注册表中创建的序列会保留到进程退出。"
 
 msgid "Declare `level` on a new expensive metric. The default is `basic`:"
 msgstr "在新的高开销指标上声明 `level`。默认为 `basic`："
@@ -226,3 +218,12 @@ msgstr "自定义处理器条目示例："
 
 msgid "Example of a provider built-in entry, which keeps its `metrics` block:"
 msgstr "提供方内置条目示例，该条目保留其 `metrics` 块："
+
+msgid ""
+"Ascend-owned handlers record a `MetricSpec` only when its `level` is less "
+"than or equal to the active level. Hooks stay installed for the life of the "
+"process, so when the level changes, the next sample in that process uses the"
+" new level."
+msgstr ""
+"昇腾侧的处理程序仅在其 `level` 小于或等于当前生效级别时记录 "
+"`MetricSpec`。钩子在进程的整个生命周期内始终保持安装状态，因此当级别发生变化时，该进程中的下一次采样将使用新的级别。"
