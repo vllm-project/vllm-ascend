@@ -429,11 +429,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.pcp_size = self.pcp_group.world_size
         self.pcp_rank = self.pcp_group.rank_in_group
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
-        self.use_pcp_head_sharding = self.pcp_size > 1
         column_linear = ColumnParallelLinear
         merged_linear = _Glm5NextMergedColumnParallelLinear
         row_linear = RowParallelLinear
-        if self.use_pcp_head_sharding:
+        if self.pcp_size > 1:
             self.tp_size = get_kda_parallel_size(vllm_config.parallel_config)
             self.tp_rank = _get_kda_parallel_rank(get_tp_group(), self.pcp_group)
             column_linear = PCPColumnParallelLinear

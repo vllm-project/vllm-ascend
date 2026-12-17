@@ -5,6 +5,9 @@ on:
 
 permissions:
   contents: read
+  issues: write # guide/board comments, PATCH command receipts, label add/remove
+  pull-requests: write # review thread comments, GraphQL draft review
+  statuses: write # ai-review commit status
 
 jobs:
   authorize:
@@ -24,7 +27,7 @@ jobs:
       - name: Authorize the event before it can affect a running review
         id: authorize
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: python3 .github/workflows/scripts/ai_review.py authorize
 
@@ -51,7 +54,7 @@ jobs:
         shell: bash
         timeout-minutes: 60
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           AI_REVIEW_REQUEST: ${{ needs.authorize.outputs.request }}
           AI_REVIEW_KEY: ${{ secrets.AI_REVIEW_KEY }}

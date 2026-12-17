@@ -207,6 +207,8 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
 
 
 def test_v41_draft_routes_to_v41():
+    from vllm.compilation.backends import set_model_tag
+
     from vllm_ascend.models.deepseek_v41.model import DeepseekV41SWAAttention
 
     draft_backend = SimpleNamespace()
@@ -219,12 +221,14 @@ def test_v41_draft_routes_to_v41():
 
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
 
-    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
+    )
     with (
         patch.object(DeepseekV41SWAAttention, "__init__", initialize_base),
-        # The draft is built under a PCP=1 config; is_pcp_enabled() reads the
-        # global vLLM config, which is not set on fresh xdist workers.
-        patch("vllm_ascend.attention.context_parallel.dsa_v41_cp.is_pcp_enabled", return_value=False),
+        set_model_tag("dspark_head"),
+        patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=config),
         # AscendDSAV41Impl.__init__ reads the global AscendConfig, which is not
         # initialized on fresh xdist workers.
         patch(
