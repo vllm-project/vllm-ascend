@@ -11,6 +11,7 @@ from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
+from vllm import envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
@@ -115,7 +116,10 @@ class AscendTextGatedResidual(GatedResidual):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        # Regrouping prefill requests can change TextGR rounding. Use upstream
+        # mix and combine together in BI mode because they exchange injection
+        # logits, while both TextGR paths exchange final weights.
+        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True)) and not envs.VLLM_BATCH_INVARIANT
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
