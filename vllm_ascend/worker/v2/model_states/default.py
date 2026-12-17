@@ -592,12 +592,12 @@ class AscendModelState(DefaultModelState):
         if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups):
             pcp_context = self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
 
-        # TODO: Remove the PIECEWISE dummy condition once the common metadata
+        # TODO: Remove the PIECEWISE/NONE dummy condition once the common metadata
         # path handles padded attention inputs separately from logical queries.
         if (
             cudagraph_mode == CUDAGraphMode.FULL
             or pcp_context is not None
-            or (cudagraph_mode == CUDAGraphMode.PIECEWISE and input_batch.is_dummy)
+            or (cudagraph_mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE) and input_batch.is_dummy)
         ):
             # Token-shaped metadata must match the padded model inputs.
             num_input_tokens = input_batch.num_tokens_after_padding
