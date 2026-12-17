@@ -208,9 +208,23 @@ class LayerTransferRequest:
     remote_block_ids: np.ndarray
     start_token: int
     end_token: int
+    # Progress is global even when DCP filters out either boundary block.
+    _owns_first_block: bool = True
+    _owns_last_block: bool = True
     byte_range_cache: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+
+    def get_push_page_bounds(self, kernel_block_size: int) -> tuple[int, int]:
+        """Return the first mapped page's start row and the last mapped page's exclusive stop row.
+
+        Clip each edge only if this P/D pair owns the corresponding global boundary block.
+        """
+        first_page_start_row = self.start_token % kernel_block_size if self._owns_first_block else 0
+        last_page_stop_row = (
+            (self.end_token - 1) % kernel_block_size + 1 if self._owns_last_block else kernel_block_size
+        )
+        return first_page_start_row, last_page_stop_row
 
     def get_byte_ranges(
         self, local_stride: int, remote_stride: int, length: int
@@ -669,11 +683,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         remote_scale: int,
         local_dcp: tuple[int, int, int],
         remote_dcp: tuple[int, int, int],
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Map a kernel-block interval; DCP interleaves are in kernel blocks.
+    ) -> tuple[np.ndarray, np.ndarray, bool, bool]:
+        """Map a kernel-block interval and report ownership of its two edges.
 
-        The caller aligns the tables, checks kernel-block/interleave alignment,
-        and rounds the ready token range.
+        DCP interleaves are in kernel blocks. Only the pair owning a boundary
+        block should clip that block to the request's valid token range.
         """
         if local_dcp[0] == remote_dcp[0] == local_scale == remote_scale == 1:
             # Slice before converting: a short tail must not copy a long prefix.
@@ -682,6 +696,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             local = np.asarray(local_blocks[first:last], dtype=np.uint64)
             remote = np.asarray(remote_blocks[first:last], dtype=np.uint64)
             local_inner = remote_inner = 0
+            owns_first = owns_last = first < last
         else:
             index: npt.NDArray[np.int64] = np.arange(first, last, dtype=np.int64)
             indices = []
@@ -693,6 +708,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     stripe, offset = np.divmod(index, interleave)
                     owned &= stripe % size == rank
                     indices.append(stripe // size * interleave + offset)
+            owns_first = bool(owned.size and owned[0])
+            owns_last = bool(owned.size and owned[-1])
             selected = []
             for kernel_index, blocks, scale in zip(
                 indices,
@@ -717,7 +734,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if remote_scale != 1:
             remote = remote * np.uint64(remote_scale) + remote_inner
         local.flags.writeable = remote.flags.writeable = False
-        return local, remote
+        return local, remote, owns_first, owns_last
 
     def _build_layer_transfer_request(
         self,
@@ -756,6 +773,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         local_blocks = meta.local_block_ids[local_group]
         remote_blocks = params["block_ids"][remote_group]
         cache_key = None
+        owns_first = owns_last = True
         local_ids: npt.NDArray[np.uint64]
         remote_ids: npt.NDArray[np.uint64]
         if isinstance(spec, MambaSpec):
@@ -848,7 +866,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             first, last = start // block_size, (end + block_size - 1) // block_size
             local_dcp = (local_dcp_size, local_dcp_rank, local_interleave // block_size)
             remote_dcp = (remote_dcp_size, remote_dcp_rank, remote_interleave // block_size)
-            local_ids, remote_ids = self.map_push_blocks(
+            local_ids, remote_ids, owns_first, owns_last = self.map_push_blocks(
                 local_blocks,
                 remote_blocks,
                 first,
@@ -861,7 +879,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         # An empty DCP stripe still advances this destination's processed range.
         # Keep its event/future so completion follows the same WRITE ordering.
         local_ids.flags.writeable = remote_ids.flags.writeable = False
-        request = LayerTransferRequest(request_id, local_ids, remote_ids, start, end)
+        request = LayerTransferRequest(request_id, local_ids, remote_ids, start, end, owns_first, owns_last)
         if cache_key is not None:
             # Replace, never mutate: in-flight batches retain the old snapshot.
             destination.block_mapping_cache[cache_key] = request

@@ -321,11 +321,10 @@ class MemcacheBackend(Backend):
         dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
 
-        # With TP1 and PCP=DCP, distinct KV owners all have head rank zero.
-        # Their GVA payloads start at offset zero: use separate objects instead
-        # of the shared-region layout used by standalone TP+DCP. Recurrent
-        # states already have separate PCP head-shard keys, not DCP token shards.
-        separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
+        # With PCP + DCP, each context shard commits independently. Give each
+        # shard its own object so an early commit cannot hide a missing shard.
+        # Sharded recurrent states already have separate PCP head-shard keys.
+        separate_dcp_shards = pcp_size > 1 and dcp_size > 1
         groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         raw_block_sizes = infer_group_block_sizes(1, groups)
         corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [

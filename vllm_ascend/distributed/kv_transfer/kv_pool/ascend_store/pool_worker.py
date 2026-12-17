@@ -676,15 +676,15 @@ class BaseKVPoolWorker(ABC):
         if n_local <= 0:
             return sum(gbl)
         shard_bytes = sum(gbl)
-        # DCP shard-major layout: ranks sharing head_or_tp_rank (put_step>1,
+        # Standalone DCP shard-major layout: ranks sharing head_or_tp_rank (put_step>1,
         # e.g. MLA) hold different context shards of the same logical block
         # and share ONE region, so the region must cover all shards. The
         # per-shard stride covers the stage-local group payload, aligned
         # up to the GVA hugepage size. Hybrid DSA groups have non-uniform
         # per-layer bytes, and an unaligned stride yields GVA addresses that
-        # SDMA rejects. With put_step == 1 every rank owns a distinct region
-        # key and no shard separation is needed.
-        if self.put_step > 1 and self.dcp_size > 1:
+        # SDMA rejects. With put_step == 1 or stacked PCP + DCP each shard
+        # already has its own key.
+        if self.put_step > 1 and self.dcp_size > 1 and self.pcp_size == 1:
             gva_align = 2 * 1024 * 1024
             shard_stride = (shard_bytes + gva_align - 1) // gva_align * gva_align
             return shard_stride * self.dcp_size
