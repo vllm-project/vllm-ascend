@@ -257,6 +257,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         )
 
     def get_fused_mc2_weights(self, layer: torch.nn.Module) -> MoEWeights:
+        if self.use_expert_weight_list and getattr(layer, "_expert_rotation_enabled", False) is True:
+            return MoEWeights(
+                w1=layer.cann_mega_moe_w13_weight_list,
+                w2=layer.cann_mega_moe_w2_weight_list,
+                w1_scale=layer.cann_mega_moe_w13_weight_scale_list,
+                w2_scale=layer.cann_mega_moe_w2_weight_scale_list,
+            )
         if self.use_expert_weight_list:
             if _EXTRA_CTX.use_mega_moe:
                 # SiTU keeps semantic FP4 on w13; MegaMoe needs packed bytes.
@@ -362,7 +369,17 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             k += 1
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g, n, k // 2, 2)
 
-        if self.use_expert_weight_list:
+        if self.use_expert_weight_list and getattr(layer, "_expert_rotation_enabled", False) is True:
+            # Preserve the expert-major storage on both the resident layer and
+            # its staging twin. The A5 slot covers all local experts in one NZ
+            # tensor per role, including the two untransposed E8M0 scales.
+            layer.cann_mega_moe_w13_weight_list = [fp4_packed_nz().cast(layer.w13_weight.data)]
+            layer.cann_mega_moe_w2_weight_list = [fp4_packed_nz().cast(layer.w2_weight.data)]
+            layer.cann_mega_moe_w13_weight_scale_list = [layer.w13_weight_scale.data.clone().view(torch.float8_e8m0fnu)]
+            layer.cann_mega_moe_w2_weight_scale_list = [layer.w2_weight_scale.data.clone().view(torch.float8_e8m0fnu)]
+            for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+                dispose_tensor(getattr(layer, name))
+        elif self.use_expert_weight_list:
             is_situ = self._is_situ(layer)
             # One definition behind both the cast and what get_eplb_weight_views
             # reports, so the two cannot drift apart.

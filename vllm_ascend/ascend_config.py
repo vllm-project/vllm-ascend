@@ -27,7 +27,7 @@ from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
-from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, Field, StrictInt, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -36,6 +36,7 @@ from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
+from vllm_ascend.expert_rotation.config import ExpertRotationConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -647,7 +648,7 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
 
 @config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
-    """Single-worker expert offload with optional lossy DSpark routing."""
+    """Expert storage per EP rank, with either fixed placement or a dynamic cache."""
 
     enabled: bool = False
     num_device_experts: int | None = Field(default=None, gt=0)
@@ -655,11 +656,50 @@ class ExpertOffloadConfig:
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
     suffix_experts: int | None = None
+    # Speculatively refill the two buffers at the end of a prefill forward.
+    wrap_prefetch: bool = False
+    residency_policy: Literal["dynamic", "static"] = "dynamic"
+    host_allocator: Literal["torch", "va0", "memfabric", "linux_hugetlb_2m"] = "torch"
+    host_numa_nodes: tuple[StrictInt, ...] | None = None
+    transfer_backend: Literal["acl", "memfabric"] = "acl"
+    memfabric_pool_size_gb: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    num_layer_buffers: Literal[2, 4] = 2
+    prefetch_enabled: bool = True
+    verify_split: bool = False
+    merged_gmm: bool = True
+    list_layout: bool = False
 
     @model_validator(mode="after")
     def _validate_capacity(self):
         if self.enabled and self.num_device_experts is None:
             raise ValueError("expert_offload_config.num_device_experts is required when enabled")
+        if self.host_allocator == "linux_hugetlb_2m":
+            if not self.host_numa_nodes or any(node < 0 or node >= 64 for node in self.host_numa_nodes):
+                raise ValueError("linux_hugetlb_2m requires host_numa_nodes with node IDs in [0, 63]")
+        elif self.host_numa_nodes is not None:
+            raise ValueError("host_numa_nodes requires host_allocator=linux_hugetlb_2m")
+        if self.transfer_backend == "memfabric" and self.host_allocator != "memfabric":
+            raise ValueError("memfabric transfers require host_allocator=memfabric")
+        if self.host_allocator == "memfabric":
+            size = self.memfabric_pool_size_gb
+            if size is None or not (size * 512).is_integer():
+                raise ValueError("memfabric_pool_size_gb must be specified and aligned to 2 MiB")
+        elif self.memfabric_pool_size_gb is not None:
+            raise ValueError("memfabric_pool_size_gb requires host_allocator=memfabric")
+        if self.residency_policy == "dynamic":
+            if not self.merged_gmm or self.list_layout:
+                raise ValueError("merged_gmm and list_layout overrides require static residency")
+            if (
+                self.host_allocator != "torch"
+                or self.num_layer_buffers != 2
+                or not self.prefetch_enabled
+                or self.verify_split
+            ):
+                raise ValueError("dynamic offload requires torch pinned memory and two prefetched layer buffers")
+        elif self.protected_positions is not None or self.suffix_experts is not None:
+            raise ValueError("DSpark expert-pool routing requires dynamic residency")
+        if self.wrap_prefetch and (not self.prefetch_enabled or self.num_layer_buffers != 2):
+            raise ValueError("wrap_prefetch requires two prefetched layer buffers")
         return self
 
 
@@ -910,6 +950,7 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
+    expert_rotation_config: ExpertRotationConfig = dataclasses.field(default_factory=ExpertRotationConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
@@ -935,6 +976,8 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.expert_rotation_config.enabled and self.expert_offload_config.enabled:
+            raise ValueError("expert_rotation_config and expert_offload_config cannot both be enabled")
         if self.force_eplb_peak_to_mean > 1.0 and not self.enable_force_eplb:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
@@ -1278,6 +1321,12 @@ class AscendConfig:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
+        if self.expert_rotation_config.enabled or (
+            self.expert_offload_config.enabled and self.expert_offload_config.residency_policy == "static"
+        ):
+            ExpertRotationConfig.validate_static_execution(
+                vc, fused_mc2=self.enable_fused_mc2, megamoe_supported=self._megamoe_supported
+            )
         if is_breakable_cudagraph_enabled(vc.compilation_config):
             # Breakable skips model compilation. The worker only compiles static kernels
             # during graph warmup when enable_npugraph_ex is False.

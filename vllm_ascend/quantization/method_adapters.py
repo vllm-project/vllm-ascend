@@ -304,6 +304,14 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
     ) -> None:
         self.quant_method.validate_weight_shapes(layer, intermediate_size_per_partition)
 
+        # Only resize the original routed parameters. The host staging twin
+        # gets its own explicit count and keeps the same native quant scheme.
+        if getattr(layer, "_expert_rotation_enabled", False) is True:
+            policy = getattr(layer, "_initial_expert_policy", None)
+            if policy is not None:
+                num_experts = policy.initial_device_rows(num_experts)
+                layer._allocated_expert_rows = num_experts
+
         weight_param = self.quant_method.get_weight(
             num_experts, intermediate_size_per_partition, hidden_size, params_dtype
         )

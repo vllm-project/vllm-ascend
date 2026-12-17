@@ -185,7 +185,20 @@ class MoECommMethod(ABC):
             token_dispatch_output=token_dispatch_output,
             moe_config=self.moe_config,
         )
-        if quant_method is None:
+        if getattr(mlp_compute_input.layer, "_expert_rotation_enabled", False) is True:
+            from vllm_ascend.distributed.expert_transfer.split_apply import rotation_split_apply
+
+            rotation_ctx = _EXTRA_CTX.rotation_ctx
+            if rotation_ctx is None:
+                raise RuntimeError("expert rotation requires a bound slot before the MLP")
+
+            def apply_with_weights(inputs):
+                if quant_method is None:
+                    return self._apply_mlp(inputs)
+                return apply_moe_mlp(inputs, quant_method)
+
+            mlp_output, before_gmm2_evt = rotation_split_apply(mlp_compute_input, rotation_ctx, apply_with_weights)
+        elif quant_method is None:
             # Legacy path (310P): the comm method overrides ``_apply_mlp`` with
             # its own MLP implementation.
             mlp_output, before_gmm2_evt = self._apply_mlp(mlp_compute_input)
@@ -736,9 +749,18 @@ class FusedMC2CommImpl(MC2CommImpl):
         expert_tokens = None
         if self.enable_fused_mc2 == 1:
             if _EXTRA_CTX.use_mega_moe:
+                rotation = getattr(fused_experts_input.layer, "_expert_rotation_enabled", False) is True
+                ctx = _EXTRA_CTX.rotation_ctx if rotation else None
+                if rotation:
+                    if ctx is None:
+                        raise RuntimeError("static MegaMoE layer has no expert slot context")
+                    ctx.manager.wait_slot_ready(ctx)
+                    weights = ctx.manager.build_mega_weights(weights, ctx.slot_idx, ctx.moe_instance_id)
                 out, expert_tokens = self._apply_cann_mega_moe(
                     fused_experts_input, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
                 )
+                if ctx is not None:
+                    ctx.manager.mark_slot_consumed(ctx)
             else:
                 assert not (weights.w1_scale_bias is None or weights.w2_scale_bias is None), (
                     "w1_scale_bias and w2_scale_bias cannot be None when enable_fused_mc2=1."
