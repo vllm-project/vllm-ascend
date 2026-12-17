@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""INT8 AllGather Matmul for sequence-parallel column projections."""
+"""INT8 and BF16 AllGather Matmul for sequence-parallel column projections."""
 
 import torch
 import torch_npu
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -44,7 +45,7 @@ def is_agmm_supported(layer) -> bool:
     # AIV tiling accepts 2, 4 or 8 ranks. The kernel has eight peer address slots.
     # The activation key alone does not guarantee INT8 projection weights.
     scheme = getattr(layer.quant_method, "quant_method", None)
-    return (
+    if not (
         get_ascend_device_type() == AscendDeviceType.A3
         and callable(getattr(torch_npu, "npu_all_gather_base_mm", None))
         and layer.tp_size in (2, 4, 8)
@@ -52,6 +53,12 @@ def is_agmm_supported(layer) -> bool:
         and 256 <= layer.input_size_per_partition < 65535
         and layer.bias is None
         and not layer.gather_output
+    ):
+        return False
+    if isinstance(layer.quant_method, UnquantizedLinearMethod):
+        return layer.weight.dtype == torch.bfloat16
+    return (
+        callable(getattr(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None))
         and type(scheme) is AscendW8A8DynamicLinearMethod
         and get_ascend_input_quant_key(layer) == kInt8DynamicTokenSym
     )
