@@ -1067,3 +1067,73 @@ def test_arch22_compaction_with_holes(miss, with_resident):
         torch.testing.assert_close(plan[row, :topk].cpu(), expected_plan)
         expected_mask = torch.tensor([groups & 0xFFFFFFFF, groups >> 32] + [0] * 6).int()
         torch.testing.assert_close(plan[row, topk:].cpu(), expected_mask)
+
+
+@pytest.mark.skipif(not IS_A3, reason="Arch22 dense Q1 bitmap publication")
+@pytest.mark.parametrize("misses", [1024, 1025, 2047, 2048])
+def test_arch22_dense_q1_bitmap(misses):
+    topk, hot = 2048, 10240
+    kw = {"device": "npu:0", "dtype": torch.int32}
+    logical = torch.arange(topk, **kw).view(1, -1)
+    table = torch.arange(hot // 128, **kw).view(1, -1)
+    source = torch.arange(1, 2049, **kw).view(1, -1)
+    resident = torch.zeros_like(source)
+    requests = torch.zeros(1, **kw)
+    states = torch.zeros(1, **kw)
+    valid = torch.ones(1, **kw)
+    tags = torch.full((1, hot), -1, **kw)
+    # The missing prefix must consume the same slots in ascending LRU order.
+    tags[:, misses:topk] = logical[:, misses:] + 128
+    lru = torch.arange(hot, dtype=torch.int16).view(1, -1)
+    expected_lru = lru.roll(-topk, dims=1)
+    lru = lru.to("npu:0")
+    physical = torch.empty_like(logical)
+    attention = torch.empty_like(logical)
+    plan = torch.zeros((1, topk + 8), **kw)
+    errors = torch.zeros((1, 8), **kw)
+    counts = torch.zeros(1, **kw)
+    resolve(
+        logical,
+        table,
+        requests,
+        states,
+        source,
+        resident,
+        valid,
+        tags,
+        lru,
+        physical,
+        plan,
+        errors,
+        attention,
+        counts,
+        None,
+        None,
+        None,
+        None,
+        None,
+        2049 * 128,
+        128,
+        128,
+        128,
+        0,
+        128,
+        topk,
+        hot,
+        emit_overlap_plan=True,
+    )
+    assert errors[0, 0].item() == 0
+    assert errors[0, 2].item() == misses
+    assert counts.item() == topk
+    torch.testing.assert_close(physical, logical)
+    torch.testing.assert_close(attention, logical)
+    torch.testing.assert_close(lru.cpu(), expected_lru)
+    torch.testing.assert_close(tags[:, :topk], logical + 128)
+    assert (tags[:, topk:] == -1).all()
+    expected = torch.full((1, topk + 8), -1, dtype=torch.int32)
+    expected[:, :misses] = torch.arange(128, 128 + misses)
+    expected[:, topk:] = 0
+    # One bit per 32-token group, including the partially filled final group.
+    expected[0, topk] = -1
+    expected[0, topk + 1] = {1024: 0, 1025: 1, 2047: -1, 2048: -1}[misses]
+    torch.testing.assert_close(plan.cpu(), expected)
