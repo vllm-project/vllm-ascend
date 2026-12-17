@@ -25,7 +25,7 @@ from vllm_ascend.core.kv_cache_compat import EncoderOnlyAttentionSpec, FullAtten
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
-from vllm_ascend.utils import AscendDeviceType
+from vllm_ascend.utils import AscendDeviceType, vllm_version_is
 
 LARGE_HEAD_PREFILL_PATH = "vllm_ascend.device.utils.npu_large_head_prefill_attention"
 
@@ -253,6 +253,11 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         self.assertIs(unpadded_metadata.pcp_context, common_attn_metadata.pcp_context)
         self.assertEqual(unpadded_metadata.pcp_cache_group_idx, 3)
         self.assertTrue(unpadded_metadata.pcp_partitioned)
+        if not vllm_version_is("0.35.0"):
+            draft = common_attn_metadata.replace(pcp_context=None)
+            self.assertFalse(draft.pcp_partitioned)
+            dummy = draft.replace(pcp_partitioned=True)
+            self.assertTrue(dummy.unpadded(num_actual_tokens=5, num_actual_reqs=2).pcp_partitioned)
 
     @patch.object(AscendAttentionMetadataBuilder, "metadata_cls")
     def test_build(self, mock_ascend_metadata):
