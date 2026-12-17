@@ -117,12 +117,9 @@ vllm serve Cloudflare/clef-omni --revision 189097bdeaaaea246bd876310d4ae30f9a504
 
 ### Kanana-2-v-decide 3B
 
-Kanana scores candidate answers by comparing their embeddings to the question embedding. It serves text and top-level `images` on `/v1/systemone`. At the tested vLLM revision, `/v1/decisions` returns HTTP 501 for this model.
-
 ```bash
 vllm serve kakaocorp/kanana-2-v-decide-3b-2611 --trust-remote-code --max-model-len 8192
 ```
 
-The same-checkpoint Kakao Transformers BF16 SDPA reference agreed on 160/160 top options across 64 text and image requests. Maximum absolute option-probability differences were 0.00546 on AG News, 0.02596 on Typed Decisions, and 0.01612 on rendered SST-2.
-Kakao reports public Decision Index 0.4.1 scores of 61.34 for text and 61.12 for vision. Those scores use different benchmarks from the System One Bench results below.
-[Kakao model card](https://huggingface.co/kakaocorp/kanana-2-v-decide-3b-2611)
+- Send text and optional top-level `images` to `/v1/systemone`.
+- `/v1/decisions` returns HTTP 501 at the tested revision.
