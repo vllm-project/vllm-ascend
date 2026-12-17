@@ -1,5 +1,5 @@
 test_name: "Qwen3.8-27B-w8a8-A3-PD"
-model: "Eco-Tech/Qwen3.8-27B-w8a8c8"
+model: "Eco-Tech/Qwen3.8-27B-w8a8"
 num_nodes: 2
 npu_per_node: 16
 dp_load_balancing: external
