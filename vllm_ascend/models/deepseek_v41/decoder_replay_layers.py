@@ -41,6 +41,30 @@ class AscendDecoderReplayLayers:
         self.smla_plan_ratios: tuple[int, ...] | None = None
         self.first_swa_plan_ratios: tuple[int, ...] | None = None
 
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        pre_mix: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        *,
+        num_late_aux: int,
+        image_token_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ...]:
+        states = (hidden_states, pre_mix, positions, input_ids)
+        if self.skip_decoder:
+            replay_outputs = self(*states, num_late_aux=num_late_aux)
+        elif image_token_mask is None:
+            replay_outputs = self(*states)
+        else:
+            # Compact the image mask with the same rows as the routing IDs.
+            replay_outputs = self(*states, image_token_mask)
+        if len(replay_outputs) - 2 != num_late_aux:
+            raise RuntimeError(
+                f"Decoder replay returned {len(replay_outputs) - 2} auxiliary outputs, expected {num_late_aux}"
+            )
+        return replay_outputs
+
     def __call__(self, *states: torch.Tensor | None, num_late_aux: int = 0) -> tuple[torch.Tensor, ...]:
         if self.skip_decoder:
             if self.write_batch_kv is not None:
