@@ -122,7 +122,6 @@ variants:
         extra_args:
           - '--served-model-name'
           - dsv41
-          - Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
         extra_env:
           HCCL_CONNECT_TIMEOUT: '1200'
           HCCL_INTRA_ROCE_ENABLE: '1'
@@ -143,8 +142,6 @@ variants:
         extra_args:
           - '--served-model-name'
           - dsv41
-          - Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
-          - Eco-Tech/DeepSeek-V4.1-Flash-1017-W4A8
         extra_env:
           VLLM_ENGINE_READY_TIMEOUT_S: '36000'
   ascend_w4a8_1214:
@@ -199,7 +196,6 @@ variants:
         extra_args:
           - '--served-model-name'
           - dsv41
-          - Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8
         extra_env:
           HCCL_CONNECT_TIMEOUT: '1200'
           HCCL_INTRA_ROCE_ENABLE: '1'
@@ -220,8 +216,6 @@ variants:
         extra_args:
           - '--served-model-name'
           - dsv41
-          - Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8
-          - Eco-Tech/DeepSeek-V4.1-Flash-1214-W4A8
         extra_env:
           VLLM_ENGINE_READY_TIMEOUT_S: '36000'
   # The core 1017, 1214 and 0909 checkpoints share a hardware_overrides map.
