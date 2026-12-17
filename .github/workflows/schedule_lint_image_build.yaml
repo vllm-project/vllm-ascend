@@ -112,6 +112,7 @@ jobs:
           provenance: false
           build-args: |
             VLLM_COMMIT=${{ steps.vllm.outputs.commit }}
+            RUN_LINT_CHECK=${{ github.event_name == 'pull_request' }}
           labels: |
             org.opencontainers.image.revision=${{ steps.checkout.outputs.commit }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

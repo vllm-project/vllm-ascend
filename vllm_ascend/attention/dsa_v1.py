@@ -302,8 +302,7 @@ class AscendDSABackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        use_pcp = is_pcp_enabled()
-        if use_pcp:
+        if is_pcp_enabled():
             from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadataBuilder
 
             return AscendDSAPCPMetadataBuilder
@@ -349,8 +348,7 @@ class AscendDSABackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type[AttentionImplBase[Any]]:
-        use_pcp = is_pcp_enabled()
-        if use_pcp:
+        if is_pcp_enabled():
             from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPImpl
 
             return AscendDSAPCPImpl

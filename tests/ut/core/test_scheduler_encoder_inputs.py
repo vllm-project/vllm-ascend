@@ -14,6 +14,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, 
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager, EncoderDecoderCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
@@ -48,12 +49,12 @@ SCHEDULER_CLASSES = [
 ]
 
 
-def _make_scheduler(scheduler_cls: type[Scheduler]) -> Scheduler:
+def _make_scheduler(scheduler_cls: type[Scheduler], *, num_blocks: int = 10000) -> Scheduler:
     config = make_dyntra_test_config(max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS, block_size=BLOCK_SIZE)
     config.kv_transfer_config = None
     config.cache_config.enable_prefix_caching = False
     config.scheduler_config.async_scheduling = issubclass(scheduler_cls, AsyncScheduler)
-    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls)
+    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls, num_blocks=num_blocks)
     # Supply the encoder budget directly: these CPU tests exercise the real
     # scheduler without loading a multimodal model or running its processor.
     scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=ENCODER_BUDGET)
@@ -90,6 +91,40 @@ def _image_request(
         pooling_params=None,
         mm_features=features,
     )
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM #73393 changed encoder budget refunds on main")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+def test_same_step_preemption_refunds_encoder_compute_budget(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls, num_blocks=9)
+    scheduler.scheduler_config.long_prefill_token_threshold = BLOCK_SIZE
+    scheduler.policy = SchedulingPolicy.PRIORITY
+    scheduler.max_num_encoder_input_tokens = 2
+
+    def image_at(request_id, offset):
+        request = _image_request([(request_id, 1)], request_id, prompt_tokens=36)
+        request.mm_features[0].mm_position = PlaceholderRange(offset=offset, length=1)
+        return request
+
+    victim = image_at("victim", 32)
+    victim.priority = 10
+    scheduler.add_request(_image_request([], "anchor", prompt_tokens=36))
+    scheduler.add_request(victim)
+    scheduler.schedule()
+    scheduler.add_request(image_at("urgent", 16))
+    scheduler.add_request(image_at("later", 16))
+    scheduler.schedule()
+
+    if isinstance(scheduler, RecomputeScheduler):
+        # Successful offload keeps preemption local on the decode worker.
+        scheduler.connector = MagicMock()
+        scheduler.connector.has_pending_block_frees.return_value = False
+        scheduler.connector.update_state_before_preempt.return_value = True
+
+    # All three images are due. Making KV space for urgent refunds victim's encode.
+    output = scheduler.schedule()
+    assert victim.status == RequestStatus.PREEMPTED
+    assert output.scheduled_encoder_inputs == {"urgent": [0], "later": [0]}
 
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM #70242 changed waiting request cleanup on main")

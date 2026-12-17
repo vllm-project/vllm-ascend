@@ -255,7 +255,6 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
     num_query = 6
     layer_names = ["draft.layers.0", "draft.layers.1"]
     builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
-    builder.use_pcp = False
     builder.model_config = SimpleNamespace(runner_type="generate")
     builder.attn_mask_builder = SimpleNamespace(get_splitfuse_attn_mask=lambda: None)
     kv_spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
@@ -371,6 +370,7 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
 
     from vllm_ascend.models import register_model
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+    from vllm_ascend.platform import _validate_speculative_watermarking
 
     monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
@@ -407,12 +407,22 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         architectures=["DFlash2DraftModel"],
     )
     assert type(speculative.speculator_config) is DFlash2SpeculatorConfig
-    assert speculative.speculator_config.supports_watermarking is False
+    if vllm_version_is("0.35.0"):
+        assert speculative.speculator_config.supports_watermarking is False
+    else:
+        assert speculative.speculator_config.supports_watermarking is True
     assert speculative.speculator_config.speculator_class == (
         "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator"
     )
 
-    cfg = SimpleNamespace(speculative_config=speculative)
+    speculative.draft_sample_method = "probabilistic"
+    speculative.prefill_context_kv_only = False
+    cfg = SimpleNamespace(speculative_config=speculative, watermark_config=object())
+    with pytest.raises(ValueError, match="Watermarking with probabilistic speculative decoding"):
+        _validate_speculative_watermarking(cfg)
+
+    cfg.watermark_config = None
+    _validate_speculative_watermarking(cfg)
     with (
         patch("vllm_ascend.worker.v2.spec_decode.dflash2.speculator.AscendDFlash2Speculator") as d2,
         patch("vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator") as d1,
