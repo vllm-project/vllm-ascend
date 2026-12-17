@@ -93,7 +93,7 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
     method = AscendW8A8MXFP8DynamicLinearMethod if mxfp8 else AscendW8A8DynamicLinearMethod
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = True
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.c8_cache_dtype = cache_dtype
     impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=method.__new__(method)))
     impl.is_kv_consumer, impl.has_indexer = False, False
@@ -1000,9 +1000,8 @@ def test_metadata_builder_registers_representative_warmup(monkeypatch):
     config.compilation_config.max_cudagraph_capture_size = 0
     registry = make_registry(config)
     # Isolate parent setup while exercising HiSparse's real constructor and registration.
-    monkeypatch.setattr(
-        AscendSFAMetadataBuilder, "__init__", lambda self, *args, **kwargs: setattr(self, "use_pcp", False)
-    )
+    config.parallel_config.prefill_context_parallel_size = 1
+    monkeypatch.setattr(AscendSFAMetadataBuilder, "__init__", lambda self, *args, **kwargs: None)
     with registry.activate():
         AscendHiSparseMetadataBuilder(NS(block_size=128), ["layer"], config, torch.device("cpu"))
     launcher = sfa_hisparse._TRITON_SCATTER_MIN_REPRESENTATIVES
@@ -1025,6 +1024,7 @@ def prefill_mask_builder(monkeypatch):
         metadata = NS(
             num_input_tokens=rows,
             num_actual_tokens=boundaries[-1],
+            pcp_partitioned=False,
             query_start_loc=query,
             num_decodes=num_decodes,
             num_decode_tokens=num_decodes,

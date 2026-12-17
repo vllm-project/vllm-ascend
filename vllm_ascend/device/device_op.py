@@ -1259,10 +1259,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         decode_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if weight is not None and decode_only and use_rope and qk_nope_head_dim == qk_rope_head_dim == 64:
-            from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
+            from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
 
             assert log_positions is not None and bias is not None
-            fused = try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
+            fused = ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
             if fused is not None:
                 return fused
 
@@ -1300,9 +1300,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ) -> torch.Tensor:
         qk_rope_head_dim = kv.shape[-1] - kv_lora_rank
         if kv_lora_rank == 512 and qk_rope_head_dim == 64 and cache_dtype == torch.float8_e4m3fn and full_decode:
-            from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
+            from vllm_ascend.ops.triton.mistral.mla_k_rope import slice_k_rope
 
-            fused = try_slice_k_rope(kv, cos, sin)
+            fused = slice_k_rope(kv, cos, sin)
             if fused is not None:
                 return fused
         rope_in = kv[..., kv_lora_rank:]
@@ -1325,9 +1325,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if scale_weight is not None:
             assert log_positions is not None and scale_bias is not None
             if allow_fusion and weights is not None:
-                from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
+                from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
 
-                fused = try_fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
+                fused = fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
                 if fused is not None:
                     return fused
 

@@ -13,7 +13,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.mistral_fusion_test
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
+from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Production fusion requires A5")
 
@@ -52,7 +52,7 @@ def test_mla_query_matches_upstream_ssmax(tokens):
     cos = angles.cos().repeat(1, 1, 1, 2).bfloat16()
     sin = angles.sin().repeat(1, 1, 1, 2).bfloat16()
 
-    actual_query = try_ssmax_split_rope(query, log_positions, scaling.s, scaling.b, cos, sin)
+    actual_query = ssmax_split_rope(query, log_positions, scaling.s, scaling.b, cos, sin)
     if tokens > 16:
         assert actual_query is None
         return
@@ -69,7 +69,7 @@ def test_mla_query_matches_upstream_ssmax(tokens):
 def test_mla_query_layouts_and_input_immutability(tokens, heads, scalar_dtype, padded):
     args = mla_inputs(tokens, heads, scalar_dtype, padded)
     snapshots = tuple(x.clone() for x in args)
-    actual = try_ssmax_split_rope(*args)
+    actual = ssmax_split_rope(*args)
     assert actual is not None
     for value, expected in zip(actual, mla_reference(*args)):
         assert_bf16_accuracy(value, expected)
@@ -107,7 +107,7 @@ def test_mla_query_fallback_preserves_inputs(kind):
         sine = torch.cat((sine, sine), dim=-1)[..., ::2]
     args = (query, logs, slope, bias, cosine, sine)
     snapshots = [x.clone() for x in args]
-    assert try_ssmax_split_rope(*args) is None
+    assert ssmax_split_rope(*args) is None
     for value, snapshot in zip(args, snapshots):
         torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
 
@@ -117,11 +117,11 @@ def test_mla_query_graph_replay_reads_updated_inputs(tokens):
     args = mla_inputs(tokens, 8, torch.float32, False)
     query, logs, *_ = args
     for _ in range(2):
-        try_ssmax_split_rope(*args)
+        ssmax_split_rope(*args)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        actual = try_ssmax_split_rope(*args)
+        actual = ssmax_split_rope(*args)
     assert actual is not None
     for delta in (0.25, -0.5):
         query.add_(delta)

@@ -75,6 +75,7 @@ use_component_major_mla_pd_layout = ast_symbols(
     {"use_component_major_mla_pd_layout"},
     {
         "VllmConfig": object,
+        "Any": object,
         "AscendDeviceType": SimpleNamespace(A3="a3"),
         "get_ascend_device_type": lambda: "a3",
         "supports_component_major_mla_pd": supports_component_major_mla_pd,
@@ -114,6 +115,8 @@ def test_multi_connector_rejects_unsupported_a3_deployment(outside_scope):
         config.parallel_config.pipeline_parallel_size = 2
     assert supports_component_major_mla_pd(config)  # deployment changes do not change the connector ABI
     assert not use_component_major_mla_pd_layout(config)
+    draft = SimpleNamespace(use_pcp=False)
+    assert use_component_major_mla_pd_layout(config, impl=draft) is (outside_scope == "pcp")
 
 
 def common(lengths=(15, 7), prefixes=(0, 2, 3), capacity=8):

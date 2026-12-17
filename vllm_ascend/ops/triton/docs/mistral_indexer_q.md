@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Function**: `try_fused_indexer_query` prepares the BF16 query for Mistral
+- **Function**: `fused_indexer_query` prepares the BF16 query for Mistral
   Large 4's FP8 Indexer and packs scoring weights when needed. Quantization,
   key-cache writes and top-k selection remain outside this operator.
 - **Formula**: `scale=R(R(R(log_position)*R(slope))+R(bias))`;
@@ -77,9 +77,9 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_
 ## Example
 
 ```python
-from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
+from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
 
-prepared = try_fused_indexer_query(query, weights, log_positions, slope, bias, cos, sin)
+prepared = fused_indexer_query(query, weights, log_positions, slope, bias, cos, sin)
 if prepared is not None:
     query, weights = prepared
 ```

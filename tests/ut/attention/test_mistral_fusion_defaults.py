@@ -71,7 +71,7 @@ def test_key_fusion_dispatch(monkeypatch, overrides, eligible):
     quant = Mock(return_value=(torch.zeros(1, 1, latent_dim, dtype=cache_dtype), torch.ones(1, 1, 4)))
     monkeypatch.setattr(sfa_v1, "get_forward_context", lambda: context)
     monkeypatch.setattr(sfa_v1, "DeviceOperator", device_op.A5DeviceAdaptor)
-    monkeypatch.setattr(mla_k_rope, "try_slice_k_rope", fused)
+    monkeypatch.setattr(mla_k_rope, "slice_k_rope", fused)
     monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", native, raising=False)
     monkeypatch.setattr(device_op.torch_npu, "npu_rms_norm", lambda x, *a, **kw: (x, None), raising=False)
     monkeypatch.setattr(device_op.torch_npu, "npu_dynamic_block_quant", quant, raising=False)
@@ -167,7 +167,7 @@ def test_indexer_preserves_native_order_and_weights(monkeypatch, allow_fusion):
     scale_weight = torch.ones(32)
     scale_bias = torch.full((32,), 2.0)
     kernel = Mock(return_value=None)
-    monkeypatch.setattr(indexer_q, "try_fused_indexer_query", kernel)
+    monkeypatch.setattr(indexer_q, "fused_indexer_query", kernel)
     monkeypatch.setattr(rotary_embedding, "HAS_TRITON", True)
     monkeypatch.setattr(rotary_embedding, "rope_forward_triton_siso", lambda q, *a, **kw: q + 1, raising=False)
     cos = torch.ones(3, 1, 1, 64)
@@ -226,16 +226,16 @@ def test_decode_token_limit_uses_native_rope(monkeypatch, tokens):
         (
             "mistral_mla_query",
             "mla_q",
-            "try_ssmax_split_rope",
+            "ssmax_split_rope",
             dict(qk_nope_head_dim=64, qk_rope_head_dim=64, use_rope=True, decode_only=True),
         ),
         (
             "mistral_mla_key_rope",
             "mla_k_rope",
-            "try_slice_k_rope",
+            "slice_k_rope",
             dict(kv_lora_rank=512, cache_dtype=torch.float8_e4m3fn, full_decode=True),
         ),
-        ("mistral_indexer_query", "indexer_q", "try_fused_indexer_query", dict(rope_dim=64, allow_fusion=True)),
+        ("mistral_indexer_query", "indexer_q", "fused_indexer_query", dict(rope_dim=64, allow_fusion=True)),
     ],
 )
 def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, kwargs):

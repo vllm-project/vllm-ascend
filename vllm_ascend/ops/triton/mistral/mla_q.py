@@ -63,7 +63,7 @@ def _ssmax_split_rope(
     tl.store(pe + row * ROPE_DIM + rope_half_dim + pair, _round_bf16(rotated_odd * scale))
 
 
-def try_ssmax_split_rope(
+def ssmax_split_rope(
     query: torch.Tensor,
     log_positions: torch.Tensor,
     weight: torch.Tensor,

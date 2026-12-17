@@ -773,7 +773,7 @@ def test_target_query_trims_padding_before_decode_fusion(monkeypatch):
     fused = (torch.full((2, 1, 64), 2.0), torch.full((2, 1, 64), 3.0))
     kernel = Mock(return_value=fused)
     monkeypatch.setattr(ml4, "DeviceOperator", device_op.A5DeviceAdaptor)
-    monkeypatch.setattr(mla_q, "try_ssmax_split_rope", kernel)
+    monkeypatch.setattr(mla_q, "ssmax_split_rope", kernel)
     prepare = ml4.AscendMistralMLAAttention._prepare_sfa_query
     cos = torch.ones(2, 1, 1, 64)
     sin = torch.zeros_like(cos)
