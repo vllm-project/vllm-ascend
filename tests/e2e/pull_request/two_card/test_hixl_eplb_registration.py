@@ -22,6 +22,7 @@ from torch.multiprocessing.spawn import ProcessExitedException
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.executor.multiproc_executor import WorkerProc
+
 from vllm_ascend.distributed.eplb import eplb_communicator
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.utils import vllm_version_is

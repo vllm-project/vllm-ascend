@@ -15,14 +15,14 @@ from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.platforms import current_platform
 from vllm.v1.executor.multiproc_executor import WorkerProc
+
+from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
-
-from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
 
 
 class _FakeNpuPlatform:
@@ -1168,6 +1168,7 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.model_loader import base_loader, default_loader
     from vllm.model_executor.model_loader import utils as loader_utils
+
     from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 
     patch_eplb._patch_initial_expert_layout()
