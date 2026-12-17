@@ -297,6 +297,13 @@ presets:
     default: true
     select: { frontend: python }
     env: { ASCEND_RT_VISIBLE_DEVICES: '0,1' }
+  ascend_a3_w4a8c8_tp1:
+    label: A3 W4A8C8 TP1
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [ascend_w4a8c8_a3]
+    default: true
+    select: { frontend: python }
   ascend_950dt_mxfp8_tp1:
     label: 950DT MXFP8 TP1
     hardware: ascend_950dt
