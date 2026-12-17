@@ -12,7 +12,7 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
-from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
+from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, shared_host_pd_backend
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
@@ -34,7 +34,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     ):
         pool = cache_handles[0].runtime.host_pool
         manager = None
-        if shared_host_region is not None or uses_memfabric_pd(pool.vllm_config.kv_transfer_config):
+        if shared_host_region is not None or shared_host_pd_backend(pool.vllm_config.kv_transfer_config) is not None:
             manager = AscendHiSparseOffloadManager.from_host_pool(pool)
             is_host_writer = manager.is_host_writer
         host_leader_kwargs = {"host_leader_rank": host_leader_rank}
