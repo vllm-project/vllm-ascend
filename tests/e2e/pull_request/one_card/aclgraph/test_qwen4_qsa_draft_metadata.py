@@ -66,13 +66,17 @@ def test_qsa_draft_indexer_metadata_graph_replay(compressed: bool, monkeypatch: 
     with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
         builder.update_draft_decode_metadata(captured)
 
-    for live, seq_lens, slots in ((2, [128, 132, 0], [255, 515, -1]), (3, [132, 128, 136], [259, 511, 775])):
+    for live, seq_lens, slots in ((2, [128, 132, 1], [255, 515, -1]), (3, [132, 128, 136], [259, 511, 775])):
         metadata.query_start_loc_cpu.copy_(starts.clamp_max(live))
         metadata.query_start_loc.copy_(metadata.query_start_loc_cpu)
         metadata.seq_lens.copy_(torch.tensor(seq_lens, dtype=torch.int32, device=device))
         metadata.slot_mapping.copy_(torch.tensor(slots, dtype=torch.int64, device=device))
         graph.replay()
         torch.npu.synchronize()
+        expected_lengths = torch.tensor(
+            seq_lens[:live] + [0] * (len(seq_lens) - live), dtype=torch.int32, device=device
+        )
+        torch.testing.assert_close(captured.seq_lens, expected_lengths, rtol=0, atol=0)
         rebuilt = reference.build(0, metadata)
         for field in ("token_to_req", "logical_positions", "visible_blocks", "slot_mapping", "k_work_metadata"):
             torch.testing.assert_close(getattr(captured, field).cpu(), getattr(rebuilt, field).cpu(), rtol=0, atol=0)

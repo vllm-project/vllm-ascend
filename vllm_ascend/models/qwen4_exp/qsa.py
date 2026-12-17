@@ -1891,6 +1891,10 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
         live_tokens = metadata.query_start_loc[-1]
         row_indices = self._draft_row_indices
         assert row_indices is not None
+        # FULL replay advances every captured row, including padding. Keep those
+        # lengths at zero so prepared QSA schedules cannot treat padding as KV.
+        request_rows = row_indices[: metadata.seq_lens.numel()]
+        metadata.seq_lens.masked_fill_(request_rows >= live_tokens, 0)
         rows = row_indices[:num_tokens]
         live = rows < live_tokens
         metadata.token_to_req.copy_(torch.where(live, rows, 0))
