@@ -1,0 +1,7 @@
+pr: 26633
+entries:
+  - category: performance
+    text: >-
+      On Ascend A3, eligible Qwen4Exp BF16 layers now combine local routed
+      and shared expert outputs before a single tensor-parallel all-gather.
+      The gate and product retain their BF16 rounding.
