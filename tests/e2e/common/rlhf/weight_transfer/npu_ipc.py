@@ -33,10 +33,12 @@ from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
     assert_weight_update_matches_reference,
     generation_signature,
+    reference_signature,
     weight_transfer_servers,
 )
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     FixedRandomWeightSource,
+    MXFPWeightSource,
     make_weight_source,
     packed_buffer_size_for,
 )
@@ -56,7 +58,14 @@ GPU_MEMORY_UTILIZATION = float(os.environ.get("VLLM_RL_TEST_GPU_MEM_UTIL", "0.45
 INFERENCE_DEVICE_INDEX = int(os.environ.get("VLLM_RL_TEST_DEVICE_INDEX", "0"))
 
 
-def _ipc_trainer_peer(local_rank: int, case: WeightUpdateModelCase, packed: bool, server_url: str, rendezvous: str):
+def _ipc_trainer_peer(
+    local_rank: int,
+    case: WeightUpdateModelCase,
+    packed: bool,
+    server_url: str,
+    rendezvous: str,
+    seeds: tuple[int | None, ...],
+):
     from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
     from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
 
@@ -85,7 +94,9 @@ def _ipc_trainer_peer(local_rank: int, case: WeightUpdateModelCase, packed: bool
             source=source,
         )
         try:
-            for _ in range(UPDATE_ROUNDS):
+            for seed in seeds:
+                if seed is not None:
+                    source.seed = seed
                 # Rank 0 releases this barrier after both rollout workers wake.
                 dist.barrier()
                 engine.send_weights()
@@ -119,6 +130,27 @@ def run_npu_ipc_weight_transfer_transaction(
     if reload_mode is not None:
         env_dict.update(VLLM_RELOAD_MODE=reload_mode, VLLM_USE_V2_MODEL_RUNNER="1")
 
+    # Each TP rank generates its own payload. Drive both producers with
+    # the same A -> B -> A sequence to catch stale graph-captured weights.
+    seeds: tuple[int | None, ...] = (None,) * UPDATE_ROUNDS
+    reference_b = None
+    if reload_mode == "direct" and isinstance(source, MXFPWeightSource):
+        seed_a = source.seed
+        seed_b = seed_a + 1
+        seeds = (seed_a, seed_b, seed_a)
+        source.seed = seed_b
+        reference_b = reference_signature(
+            source,
+            case,
+            payload_seed=seed_b,
+            port=get_open_port(),
+            tensor_parallel_size=INFERENCE_WORLD_SIZE,
+            device_index=INFERENCE_DEVICE_INDEX,
+            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+            env_dict=env_dict,
+        )
+        source.seed = seed_a
+
     with weight_transfer_servers(
         source,
         case,
@@ -138,7 +170,7 @@ def run_npu_ipc_weight_transfer_transaction(
         rendezvous = f"tcp://127.0.0.1:{get_open_port()}"
         peer = mp.spawn(
             _ipc_trainer_peer,
-            args=(case, packed, server.url_root, rendezvous),
+            args=(case, packed, server.url_root, rendezvous, seeds),
             nprocs=TRAINER_WORLD_SIZE - 1,
             join=False,
         )
@@ -163,7 +195,10 @@ def run_npu_ipc_weight_transfer_transaction(
             )
 
             signatures = []
-            for _ in range(UPDATE_ROUNDS):
+            for seed in seeds:
+                if seed is not None:
+                    source.seed = seed
+                    print(f"[trainer] {case.id}: direct update round={len(signatures) + 1} seed={seed}", flush=True)
                 post_control(server, "pause")
                 # Same-chip RL: hand the engine's HBM to the co-located trainer
                 # before generating the payload. Level 2 discards the weights and the
@@ -195,7 +230,7 @@ def run_npu_ipc_weight_transfer_transaction(
                     generation_signature(client, case.model, prompts=case.prompts, image_prompt=case.image_prompt)
                 )
             if not peer.join(timeout=CONTROL_TIMEOUT):
-                raise TimeoutError("IPC trainer peer did not exit after the two updates")
+                raise TimeoutError("IPC trainer peer did not exit after the updates")
         finally:
             if engine is not None:
                 engine.shutdown()
@@ -205,6 +240,12 @@ def run_npu_ipc_weight_transfer_transaction(
                 process.join(timeout=CONTROL_TIMEOUT)
             if dist.is_initialized():
                 dist.destroy_process_group()
+
+    if reference_b is not None:
+        assert reference != reference_b, f"{case.id}: cold A and B produced identical signatures"
+        for index, expected in enumerate((reference, reference_b, reference)):
+            assert signatures[index] == expected, f"{case.id}: direct round {index + 1} differs from cold load"
+        return
 
     assert_weight_update_matches_reference(
         dummy_signature,
