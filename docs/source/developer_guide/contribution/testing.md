@@ -180,7 +180,7 @@ For block extraction, plan preview, and selection rules, see the usage notes and
 
 ## Check documentation links
 
-The **Docs link check** workflow checks changed Markdown files under `docs/source/` on pull requests. Changes to the checker, its dependencies, the workflow or `.github/lychee.toml` trigger a full scan, as do scheduled and manual runs. Changes limited to `mkdocs.yml`, the checker tests or their fixture do not trigger the workflow.
+The **Docs link check** workflow checks changed Markdown files under `docs/source/` on pull requests. Changes to the checker, its dependencies, the workflow or `.github/lychee.toml` trigger a full scan, as do scheduled and manual runs. Changes limited to `mkdocs.yml` or the checker tests do not trigger the workflow.
 
 To run the checker tests locally and list links without making network requests, use a Python 3.11+ virtual environment from the repository root.
 

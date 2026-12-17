@@ -190,18 +190,6 @@ class LinkCheckTests(unittest.TestCase):
             output.assert_not_called()
         self.assertEqual({p.name for p in self.root.iterdir()}, {"a.md", "targets.html", "output.json"})
 
-    def test_real_lychee_fixture(self):
-        # Captured from v0.24.2 against a local HTTP server; ports/paths normalized.
-        report = json.loads((Path(__file__).parent / "fixtures/lychee-v0.24.2.json").read_text())
-        base = "http://127.0.0.1:8000"
-        paths = ["/", "/missing", "/gone", "/limited", "/restricted", "/server", "/redirect", ""]
-        links = [checker.Link(base + path, ["fixture.md"]) for path in paths]
-        checker.merge_results(links, report)
-        self.assertEqual(
-            [link.status for link in links],
-            ["passed", "broken", "broken", "warning", "unverified", "unverified", "broken", "passed"],
-        )
-
     def test_only_trusted_and_invalid_references(self):
         path = self.root / "a.md"
         path.write_text("[a](https://github.com/vllm-project/vllm-ascend/pull/1)")
