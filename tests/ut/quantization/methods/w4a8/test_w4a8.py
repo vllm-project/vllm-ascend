@@ -345,9 +345,38 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         ):
             self.quant_method.apply_gmm2(mlp_gmm2, hidden_gmm2, torch.zeros(37))
 
-        # 64 routed tokens over 8 experts -> 8 per expert; 37 -> ceil(37 / 8) = 5.
+        # 64 routed tokens over 8 experts -> 8 per expert; 37 -> ceil(37 / 8) = 5,
+        # rounded up to the next power of two (8) for a stable tiling bucket.
+        # With only 8 local experts GMM2 keeps its default tiling.
         self.assertEqual(captured["gmm1"], [8, self.experts])
-        self.assertEqual(captured["gmm2"], [5])
+        self.assertIsNone(captured["gmm2"])
+
+    def test_gmm_tuning_config_power_of_two_buckets(self):
+        from vllm_ascend.quantization.methods.w4a8.gmm_tuning import (
+            expected_tokens_per_expert,
+            gmm1_tuning_config,
+            gmm2_tuning_config,
+        )
+
+        cases = [
+            (0, 8, 1),
+            (1, 8, 1),
+            (10, 8, 2),
+            (37, 8, 8),
+            (64, 8, 8),
+            (8192, 8, 1024),
+            (8192, 256, 32),
+            (8256, 64, 256),
+            (10240, 16, 1024),
+        ]
+        for num_tokens, num_experts, expected in cases:
+            with self.subTest(num_tokens=num_tokens, num_experts=num_experts):
+                self.assertEqual(expected_tokens_per_expert(num_tokens, num_experts), expected)
+                self.assertEqual(gmm1_tuning_config(num_tokens, num_experts), [expected, num_experts])
+                if num_experts < 16:
+                    self.assertIsNone(gmm2_tuning_config(num_tokens, num_experts))
+                else:
+                    self.assertEqual(gmm2_tuning_config(num_tokens, num_experts), [expected])
 
 
 class TestAscendW4A8DynamicLinearMethod(unittest.TestCase):
