@@ -29,20 +29,25 @@ static constexpr uint32_t INVALID_TOKEN_ID = 0xFFFFFFFFu;
 
 __aicore__ inline float neg_inf_exact() {
     uint32_t u = 0xFF800000u;  // IEEE-754 -infinity
-    return *reinterpret_cast<float*>(&u);
+    float f = 0.0f;
+    __builtin_memcpy(&f, &u, sizeof(float));
+    return f;
 }
 __aicore__ inline uint32_t align_up_u32(uint32_t x, uint32_t a) {
     return ((x + a - 1u) / a) * a;
 }
 
 __aicore__ inline uint32_t fp32_to_ord(float x) {
-    uint32_t u = *reinterpret_cast<uint32_t*>(&x);
+    uint32_t u = 0u;
+    __builtin_memcpy(&u, &x, sizeof(uint32_t));
     return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
 }
 
 __aicore__ inline float ord_to_fp32(uint32_t o) {
     uint32_t u = (o & 0x80000000u) ? (o ^ 0x80000000u) : (~o);
-    return *reinterpret_cast<float*>(&u);
+    float f = 0.0f;
+    __builtin_memcpy(&f, &u, sizeof(float));
+    return f;
 }
 
 __aicore__ inline uint32_t choose_coprime_stride(uint32_t n) {
@@ -271,6 +276,7 @@ __aicore__ inline void CompactLinearFp32(
                     sync_s_to_v();
                     vec_tie_done = true;
                 } else if (n_eq <= need) {
+                    threshold_idx = static_cast<uint32_t>(static_cast<int32_t>(max_id_f));
                     if ((n_gt & 7u) == 0u) {
                         sync_s_to_v();
                         Duplicate(tmpVal[n_gt], exact_thr, eq_al8);
@@ -451,6 +457,7 @@ __aicore__ inline void SampleFromTopKInUB(
     // 1. Sort top-k descending in UB (k <= 512 -> pad_k <= 512 -> 4 KB sort buffer)
     uint32_t pad_k = align_up_u32(k, 32);
     if (k < pad_k) {
+        sync_v_to_s();
         for (uint32_t i = k; i < pad_k; ++i) {
             candVal.SetValue(i, neg_inf_exact());
             candIdx.SetValue(i, INVALID_TOKEN_ID);
@@ -466,7 +473,7 @@ __aicore__ inline void SampleFromTopKInUB(
     Sort<float, true>(sortDst, concatBuf, candIdx, sortTmp, rep);
     PipeBarrier<PIPE_V>();
     Extract(candVal, candIdx, sortDst, rep);
-    PipeBarrier<PIPE_V>();
+    sync_v_to_s();
 
     // 2. Vectorized Safe Softmax with Temperature in UB:
     // Canonicalize equal-value ties by ascending token_id for strict batch/split determinism.
@@ -654,9 +661,6 @@ __aicore__ inline void SampleFromTopKInUB(
     out_prob = tmpVal.GetValue(picked) / mass;
 }
 
-// ============================================================================
-// ============================================================================
-template <bool INPUT_IS_BF16 = false>
 // ============================================================================
 // In-Kernel Deterministic Philox4x32-10 PRNG (vLLM-compatible per-request RNG)
 // Produces exact uniform float in [0, 1) from (seed, position, draw_index, stream_id, is_drafting).
@@ -1337,8 +1341,7 @@ public:
                     aligned_cand = align_up_u32(candCnt, 8);
                 }
                 if (candCnt < aligned_cand) {
-                    SetFlag<HardEvent::V_S>(EVENT_ID0);
-                    WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                    sync_v_to_s();
                     for (uint32_t g = candCnt; g < aligned_cand; ++g) {
                         candVal.SetValue(g, pad_val);
                         candIdx.SetValue(g, INVALID_TOKEN_ID);
@@ -1371,8 +1374,7 @@ public:
                     aligned_cand = align_up_u32(candCnt, 8);
                 }
                 if (candCnt < aligned_cand) {
-                    SetFlag<HardEvent::V_S>(EVENT_ID0);
-                    WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                    sync_v_to_s();
                     for (uint32_t g = candCnt; g < aligned_cand; ++g) {
                         candVal.SetValue(g, pad_val);
                         candIdx.SetValue(g, INVALID_TOKEN_ID);
