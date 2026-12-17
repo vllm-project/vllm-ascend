@@ -324,7 +324,7 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 
 For other deployments, use their configured API port. The Atlas 300I Duo example listens on `127.0.0.1:8080`, so run its check on the serving node or container. A healthy service returns HTTP `200`. If the check fails, inspect the startup log for errors and wait for initialization to finish. After the health check passes, use [Section 6](#6-functional-verification) to verify that the model generates a response.
 
-### 5.2 Prefill-Decode Disaggregation (950DT Products)
+### 5.2 Prefill-Decode Disaggregation (950DT Products) {: #52-prefill-decode-disaggregation-950dt-products }
 
 This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a single 950DT host. Each service uses one NPU with TP=1 and DP=1: physical device 0 runs P and device 1 runs D. P processes the prompt and produces the KV cache; D retrieves it through `MooncakeConnectorV2` and generates the output. Clients send requests through the standard Pull proxy.
 
@@ -527,7 +527,7 @@ INFO:     Application startup complete.
 
 If D does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30050`, Mooncake port `56460`, and the `/etc/hixlep` resources.
 
-#### 5.2.3 Proxy and Functional Verification
+#### 5.2.3 Proxy and Functional Verification {: #523-proxy-and-functional-verification }
 
 After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in a third terminal in the container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. With the bind mount above, enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
 
@@ -567,7 +567,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 - P sets `--max-num-batched-tokens 65535` and D sets `300`. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
 - Both use Model Runner V2 and MTP. P uses `PIECEWISE` with `npugraph_ex` disabled; D uses `FULL_DECODE_ONLY` with `npugraph_ex` enabled.
 
-### 5.3 Prefill-Decode Disaggregation
+### 5.3 Prefill-Decode Disaggregation {: #53-prefill-decode-disaggregation }
 
 === "A3 Series"
 
@@ -713,7 +713,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
       --kv-transfer-config "$(kv_config kv_consumer 56460 d0)"
     ```
 
-    #### 5.3.3 Proxy and Functional Verification
+    #### 5.3.3 Proxy and Functional Verification {: #533-proxy-and-functional-verification }
 
     In a third terminal, set the same service IP. Wait for the Prefill and
     Decode HTTP endpoints to respond before starting the Pull proxy.
@@ -751,7 +751,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     `--profiler-config` to the worker you want to profile. Use a separate,
     writable `torch_profiler_dir` for each service you profile.
 
-### 5.4 Pooled Prefill-Decode Disaggregation
+### 5.4 Pooled Prefill-Decode Disaggregation {: #54-pooled-prefill-decode-disaggregation }
 
 !!! warning "Validation only"
 
@@ -759,7 +759,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
 Add a shared MemCache DRAM KV cache pool to the ordinary PD deployment for your hardware. Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV from P through `MooncakeConnectorV2`.
 
-#### 5.4.1 Prepare MemCache
+#### 5.4.1 Prepare MemCache {: #541-prepare-memcache }
 
 Both examples run P, D, and one MetaService in a single container on one host. Prepare the container from [Section 5.3](#53-prefill-decode-disaggregation) for A3 or [Section 5.2](#52-prefill-decode-disaggregation-950dt-products) for 950DT, and check the hardware requirements in the corresponding tab below. Use the same checkpoint revision and tokenizer for P and D. Check that the selected vLLM Ascend image has compatible MemCache and MemFabric packages, each at least version 1.3.0.
 
