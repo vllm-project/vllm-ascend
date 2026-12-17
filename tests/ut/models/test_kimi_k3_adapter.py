@@ -611,9 +611,7 @@ def test_kimi_dense_mlp_gathers_and_scatters_sequence_shards(monkeypatch):
     torch.testing.assert_close(output, torch.tensor([[2.0], [3.0]]))
 
 
-@pytest.mark.parametrize("fused_o_proj", [False, True])
-@pytest.mark.parametrize("block_boundary", [False, True])
-def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch, fused_o_proj, block_boundary):
+def _make_attn_residual_layer(layer_idx, *, sp=False, fused_o_proj=False, block_boundary=True):
     class IdentityAttention(nn.Module):
         def forward(self, *, hidden_states, positions):
             del positions
@@ -621,11 +619,12 @@ def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch, fused_o_pro
 
     layer = kimi_k3.AscendKimiDecoderLayer.__new__(kimi_k3.AscendKimiDecoderLayer)
     nn.Module.__init__(layer)
-    layer.use_sequence_parallel = True
+    layer.use_attn_residuals = True
+    layer.use_sequence_parallel = sp
     layer.fuse_o_proj_mm_reduce_scatter = fused_o_proj
-    layer.prev_valid_blocks = 0
+    layer.prev_valid_blocks = layer_idx
     layer.is_block_write_layer = block_boundary
-    layer.block_write_idx = 0
+    layer.block_write_idx = layer_idx
     # The main-contract fused path reads the norm/proj weights directly, so use
     # weight-bearing stand-ins rather than opaque sentinels.
     layer.input_layernorm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-5)
@@ -636,7 +635,13 @@ def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch, fused_o_pro
     layer.mlp_res_proj = SimpleNamespace(weight=torch.ones(1, 2))
     layer.mlp_res_norm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-5)
     layer.self_attn = IdentityAttention()
+    return layer
 
+
+@pytest.mark.parametrize("fused_o_proj", [False, True])
+@pytest.mark.parametrize("block_boundary", [False, True])
+def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch, fused_o_proj, block_boundary):
+    layer = _make_attn_residual_layer(0, sp=True, fused_o_proj=fused_o_proj, block_boundary=block_boundary)
     collective_shapes = []
 
     def fake_all_gather(hidden_states):
@@ -742,31 +747,29 @@ def test_kimi_model_allocates_attention_residual_after_sp_shard(monkeypatch):
     assert output.shape == torch.Size([3, 2])
 
 
-def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
-    class RecordingLayer(nn.Module):  # type: ignore[no-redef]
-        def __init__(self, layer_idx: int) -> None:
-            super().__init__()
-            self.layer_idx = layer_idx
-            self.prev_valid_blocks = layer_idx
-            self.self_attention_res_proj = SimpleNamespace(weight=torch.ones(1, 1))
-            self.self_attention_res_norm = SimpleNamespace(weight=torch.ones(1), variance_epsilon=1e-5)
+@pytest.mark.parametrize("materialized", [False, True])
+def test_kimi_model_captures_aux_without_recomputing_attn_res(monkeypatch, materialized):
+    calls = []
 
-        def forward(self, *, positions, hidden_states, residual, prefix_delta=None, **kwargs):
-            del positions
-            return hidden_states + 10, residual, torch.full_like(hidden_states, 5)
-
-    expected_materialized = torch.tensor([[1016.0]])
-    expected_raw = torch.tensor([[16.0]])
-
-    monkeypatch.setattr(kimi_k3, "_use_attn_res_prefill_cache", lambda: False)
-
-    def fake_fused(prefix, addend, *_args, **kwargs):
+    def fake_fused(
+        prefix,
+        addend,
+        bank,
+        proj,
+        norm,
+        eps,
+        valid,
+        output_norm=None,
+        output_eps=1e-5,
+        block_write_idx=-1,
+        return_materialized=False,
+        **kwargs,
+    ):
         raw = prefix if addend is None else prefix + addend
-        if kwargs.get("return_materialized"):
-            # A distinct marker keeps the materialized tap distinguishable from
-            # the raw prefix tap selected by the other mode.
-            return raw, raw, raw + 1000
-        return raw, raw, raw
+        calls.append((block_write_idx, return_materialized))
+        # Distinguish the pre-norm mixture from both the normalized input and raw prefix.
+        output = raw * 2 if output_norm is not None else raw
+        return output, raw, raw + 1000 if return_materialized else output
 
     monkeypatch.setattr(torch.ops._C_ascend, "attn_res_fwd", fake_fused, raising=False)
     monkeypatch.setattr(
@@ -781,29 +784,20 @@ def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
     model._can_defer_shared_add = False
     model.start_layer = 0
     model.end_layer = 2
-    model.layers = nn.ModuleList([RecordingLayer(0), RecordingLayer(1)])
+    model.layers = nn.ModuleList([_make_attn_residual_layer(0), _make_attn_residual_layer(1)])
     model.use_sequence_parallel = False
-    model.output_attn_res_proj = SimpleNamespace(weight=torch.ones(1, 1))
-    model.output_attn_res_norm = SimpleNamespace(weight=torch.ones(1), variance_epsilon=1e-5)
+    model.output_attn_res_proj = SimpleNamespace(weight=torch.ones(1, 2))
+    model.output_attn_res_norm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-5)
     model._set_aux_hidden_state_layers((1,))
+    model.dspark_aux_capture_materialized = materialized
 
-    model.dspark_aux_capture_materialized = True
-    _, materialized_aux = model(
-        input_ids=None,
-        positions=torch.tensor([0]),
-        intermediate_tensors=None,
-        inputs_embeds=torch.tensor([[1.0]]),
-    )
-    torch.testing.assert_close(materialized_aux[0], expected_materialized)
-
-    model.dspark_aux_capture_materialized = False
-    _, raw_aux = model(
-        input_ids=None,
-        positions=torch.tensor([0]),
-        intermediate_tensors=None,
-        inputs_embeds=torch.tensor([[1.0]]),
-    )
-    torch.testing.assert_close(raw_aux[0], expected_raw)
+    inputs = torch.tensor([[1.0, 2.0]])
+    output, aux = model(None, torch.tensor([0]), None, inputs_embeds=inputs)
+    # Each layer produces a prefix of 2x and a deferred MLP delta of 4x.
+    torch.testing.assert_close(output, inputs * 36)
+    torch.testing.assert_close(aux, [inputs * 6 + (1000 if materialized else 0)])
+    # One attention and one MLP mix per layer, plus the final mixture.
+    assert calls == [(0, False), (-1, False), (1, materialized), (-1, False), (-1, False)]
 
 
 def test_projector_applies_optional_modelslim_rotation():

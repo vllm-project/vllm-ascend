@@ -27,6 +27,7 @@ from vllm.model_executor.models.qwen3_dflash2 import (
     dflash2_grouped_conv,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
@@ -34,20 +35,36 @@ from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla_draft_context_kv
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
+from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear, AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.triton.spec_decode.dflash_grouped_conv import dflash_two_tap_conv
 from vllm_ascend.ops.vocab_parallel_embedding import (
     VocabParallelMode,
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
-from vllm_ascend.utils import get_rotation_path
+from vllm_ascend.utils import get_rotation_path, is_internal_npu_format
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
+    use_a3_two_tap = False
+
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+        base = self.base_kernel[side]
+        if (
+            self.use_a3_two_tap
+            and not torch.compiler.is_compiling()
+            and hidden_states.device.type == "npu"
+            and hidden_states.dtype == delta.dtype == base.dtype == torch.bfloat16
+            and hidden_states.shape[0] in (8, 16)
+            and hidden_states.is_contiguous()
+            and base.is_contiguous()
+            and delta.stride()[1:] == (self.num_groups, 1)
+        ):
+            return dflash_two_tap_conv(hidden_states, delta, base, self.block_size)
+        return dflash2_grouped_conv(hidden_states, delta, base, self.block_size, self.group_size)
 
 
 def _resolve_dflash_query_width(speculative_config: Any) -> int:
@@ -251,7 +268,8 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return super().embed_input_ids(input_ids) * self.input_embedding_scale
+        embeddings = super().embed_input_ids(input_ids)
+        return embeddings if self.input_embedding_scale == 1.0 else embeddings * self.input_embedding_scale
 
 
 def _maybe_gather_lm_head_hidden_states(
@@ -270,6 +288,8 @@ def _gather_lm_head_candidates(
     ids: torch.Tensor,
     lm_head: nn.Module,
     num_rows: int,
+    *,
+    stack_rows: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Collect vocabulary-shard candidates and return each owner's global TopK."""
     top_k = values.shape[-1]
@@ -278,7 +298,7 @@ def _gather_lm_head_candidates(
         parallel_mode is VocabParallelMode.STANDARD and get_tensor_model_parallel_world_size() == 1
     ):
         return values, ids
-    # Interleave scores and IDs for one exchange when FP32 preserves both.
+    # Pack scores and IDs for one exchange when FP32 preserves both.
     # Larger IDs and FP64 scores retain their own dtype in separate exchanges.
     packed = (
         values.dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -286,6 +306,15 @@ def _gather_lm_head_candidates(
     )
     # Packed scores and IDs complete this TP column's candidates in one exchange.
     output_gather_group = getattr(lm_head, "output_gather_group", None)
+    if packed and stack_rows and parallel_mode is VocabParallelMode.STANDARD:
+        # Standard TP shares token rows. Stack [scores; IDs] on the row axis
+        # to get two dense views after gathering, without strided unpacking.
+        rows = torch.cat((values.float(), ids.float()), dim=0)
+        rows = gather_lm_head_outputs(rows, parallel_mode, output_gather_group)
+        scores, token_ids = rows.chunk(2, dim=0)
+        # Keep the original ranking dtype and cast only the winning IDs.
+        values, selected = torch.topk(scores.to(values.dtype), top_k, dim=-1)
+        return values, token_ids.gather(-1, selected).to(torch.int64)
     if packed:
         score_dtype = values.dtype
         pairs = torch.stack((values.float(), ids.float()), dim=-1)
@@ -364,12 +393,50 @@ class DFlash2Qwen3MLADecoderLayer(DFlash2Qwen3DecoderLayer):
             eps=config.rms_norm_eps,
         )
         self._init_convs(vllm_config, config, quant_config, prefix)
+        conv = self.attention_conv
+        if (
+            uniform_causal
+            and getattr(self.self_attn.impl, "use_a3_mla_sink", False)
+            and config.hidden_size >= 4096
+            and config.hidden_size % 1024 == 0
+            and conv.taps == 2
+            and conv.group_size == 16
+            and conv.block_size == 8
+        ):
+            self.attention_conv.use_a3_two_tap = self.mlp_conv.use_a3_two_tap = True
+
+
+def _can_project_context_kv_only(attn: AscendKimiMLAAttention) -> bool:
+    """Check the loaded, unsharded [Q, KV] layout before graph capture."""
+    if attn.q_lora_rank is None or attn.use_output_gate:
+        return False
+    proj = attn.fused_qkv_a_proj
+    sizes = [attn.q_lora_rank, attn.kv_lora_rank + attn.qk_rope_head_dim]
+    return (
+        type(proj) is AscendMergedColumnParallelLinear
+        and type(proj.quant_method) is AscendUnquantizedLinearMethod
+        and proj.custom_op is None
+        and proj.tp_size == 1
+        and not proj.gather_output
+        and proj.bias is None
+        and proj.output_sizes == sizes
+        and proj.weight.shape == (sum(sizes), attn.hidden_size)
+        and proj.weight.dtype == torch.bfloat16
+        and proj.weight.is_contiguous()
+        and not is_internal_npu_format(proj.weight)
+        and not proj._forward_hooks
+        and not proj._forward_pre_hooks
+        and "forward" not in vars(proj)
+        and "apply" not in vars(proj.quant_method)
+        and proj._compiled_call_impl is None
+    )
 
 
 class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
     """DFlash2 draft model whose decoder layers use MLA draft attention."""
 
     decoder_layer_cls = DFlash2Qwen3MLADecoderLayer
+    _project_kv_only = False
 
     hf_to_vllm_mapper = replace(
         DFlashQwen3Model.hf_to_vllm_mapper,
@@ -406,7 +473,14 @@ class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
         if context_states.numel() == 0:
             return
         cos, sin = get_cos_and_sin_mla(context_positions)
-        store_mla_draft_context_kv(self.layers, self.hidden_norm(context_states), cos, sin, context_slot_mapping)
+        store_mla_draft_context_kv(
+            self.layers,
+            self.hidden_norm(context_states),
+            cos,
+            sin,
+            context_slot_mapping,
+            project_kv_only=self._project_kv_only,
+        )
 
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
@@ -444,11 +518,28 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return names
 
     def post_process(self, vllm_config: VllmConfig) -> None:
-        if get_rotation_path(vllm_config) is None:
-            return
-        if not hasattr(self.model, "fc"):
-            raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
-        align_draft_weights(self, self.model.fc, vllm_config)
+        if get_rotation_path(vllm_config) is not None:
+            if not hasattr(self.model, "fc"):
+                raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
+            align_draft_weights(self, self.model.fc, vllm_config)
+        if isinstance(self.model, DFlash2Qwen3MLAModel):
+            is_kimi = vllm_config.model_config.hf_config.model_type == "kimi_k31"
+            self.model._project_kv_only = (
+                is_kimi
+                and self.model.quant_config is None
+                and vllm_config.lora_config is None
+                and isinstance(get_offloader(), NoopOffloader)
+                and not nn.modules.module._global_forward_hooks
+                and not nn.modules.module._global_forward_pre_hooks
+                and all(_can_project_context_kv_only(layer.self_attn) for layer in self.model.layers)
+            )
+            # Both the dense RoPE writer and direct PROLOG_V3 take int64
+            # indices. Keep int32 for paths that may scatter from a workspace.
+            direct_writes = is_kimi and all(
+                attn.impl.use_mla_rope and not attn.impl.use_flashmla and not attn.impl._uses_strided_kv_adapter()
+                for attn in (layer.self_attn for layer in self.model.layers)
+            )
+            self.context_slot_dtype = torch.int64 if direct_writes else torch.int32
 
     def compute_candidates(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if not isinstance(self.lm_head.quant_method, UnquantizedEmbeddingMethod):
@@ -466,9 +557,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         values, ids = torch.topk(logits, selector.top_k, dim=-1)
         ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
 
-        values, ids = _gather_lm_head_candidates(values, ids, self.lm_head, num_rows)
+        values, ids = _gather_lm_head_candidates(
+            values, ids, self.lm_head, num_rows, stack_rows=isinstance(self.model, DFlash2Qwen3MLAModel)
+        )
 
-        values = values.float() * self.output_multiplier
+        values = values.float()
+        if self.output_multiplier != 1.0:
+            values = values * self.output_multiplier
         if self.final_logit_softcapping is not None:
             cap = self.final_logit_softcapping
             values = torch.tanh(values / cap) * cap
