@@ -564,7 +564,7 @@ presets:
         default: true
       dp16:
         label: DP16/PCP1 Prefill
-        description: Benchmark long prompts with sixteen Prefill endpoints as in §9.2.2.
+        description: Benchmark long prompts with sixteen Prefill endpoints as in §9.2.3.
         roles:
           prefill: {dp: 16, pcp: 1, args: [--prefill-context-parallel-size, '1']}
     roles:
@@ -644,7 +644,7 @@ presets:
     runbook: >-
       Use two dedicated sixteen-device nodes with `fastokens>=0.3.5` in both containers. The native DP supervisor starts
       four Prefill endpoints on ports 7100–7103 with PCP4 or sixteen on
-      ports 7100–7115 with [DP16](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16).
+      ports 7100–7115 with [DP16](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16).
       Decode uses ports 7100–7115 in both cases. The runtime must include PCP-aware DP supervisor device
       sharding. Check all worker health endpoints before starting the Ascend
       proxy. Add `--workers 4` to the generated proxy command.
@@ -1020,7 +1020,7 @@ presets:
       `memcache_get_hits_dram_total` increases. Restore `--enable-prefix-caching` after the check.
       [Verification commands (§5.3.1.4)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5314-start-the-proxy-and-verify-pooling).
   ascend_950dt_memcache_pool_1214:
-    label: Memcache 1P1D(DP8/TP1 + DP8/TP1)
+    label: Memcache 1P1D(DP8/TP1 + DP8/TP1) (1214)
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [fp8_1214]
@@ -1671,8 +1671,8 @@ presets:
     label: Memcache 1P1D(DP16/PCP1 + DP16/TP1)
     description: Benchmark long prompts with sixteen TP1 ranks on each of two A3 hosts and two standalone providers.
     source:
-      label: DeepSeek-V4.1-Flash §9.2.2 · A3 Prefill DP16
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16
+      label: DeepSeek-V4.1-Flash §9.2.3 · A3 Prefill DP16
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16
       revision: *dsv41_pool_revision
     roles:
       prefill:
@@ -1933,7 +1933,7 @@ guide_sections:
     Container, Pool Config and Pool Service before launching the workers.
     For [950DT extensions](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L853-L941),
     select the dedicated PCP8 Prefill or two-host DP16 Decode Memcache preset.
-    A3 offers [DP16 Prefill](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16)
+    A3 offers [DP16 Prefill](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16)
     for both direct and pooled deployments. Both A3 Prefill topologies enable
     EPLB with 16 redundant experts across the EP group. The examples use
     `window_size: 100` and `step_interval: 200` for short benchmarks. For
