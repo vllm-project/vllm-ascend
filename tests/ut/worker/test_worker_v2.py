@@ -20,6 +20,46 @@ from vllm_ascend.utils import vllm_version_is
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
 
+@pytest.mark.parametrize(
+    "enabled,tokens,expected",
+    [
+        (False, 4, ["wait", "forward", "send"]),
+        (True, 4, ["forward", "wait", "send"]),
+        (True, 0, ["wait", "forward"]),
+    ],
+)
+def test_pp_send_fence(monkeypatch, enabled, tokens, expected):
+    from vllm_ascend.worker import worker as module
+
+    events = []
+    worker = object.__new__(module.NPUWorker)
+    worker.vllm_config = MagicMock()
+    worker.profiler = None
+    worker.log_memory_stats = MagicMock()
+    pp = MagicMock(is_first_rank=True, is_last_rank=False)
+    monkeypatch.setattr(module, "get_pp_group", lambda: pp)
+    monkeypatch.setattr(module, "enable_sp", lambda config: True)
+    monkeypatch.setattr(module, "get_ascend_config", lambda: SimpleNamespace(msmonitor_use_daemon=False))
+    worker._pp_send_work = [SimpleNamespace(wait=lambda: events.append("wait"))]
+    worker._pp_overlap = MagicMock() if enabled else None
+    sender = worker._pp_overlap.send if enabled else pp.isend_tensor_dict
+    pending = [MagicMock()]
+
+    def send(*args, **kwargs):
+        events.append("send")
+        return pending
+
+    def forward(*args):
+        events.append("forward")
+        return IntermediateTensors({"hidden_states": torch.ones(4)}) if tokens else None
+
+    sender.side_effect = send
+    worker.model_runner = SimpleNamespace(is_pooling_model=False, execute_model=forward)
+    worker.execute_model(SimpleNamespace(total_num_scheduled_tokens=tokens))
+    assert events == expected
+    assert worker._pp_send_work == (pending if tokens else [])
+
+
 @pytest.mark.parametrize("enforce_eager", [False, True])
 def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     from vllm_ascend.worker.worker import NPUWorker

@@ -386,7 +386,7 @@ class TestNPUWorker(TestBase):
                 # configure_ascend_file_logging() creates directories under
                 # str(ascend_log_path); a fresh mock keeps that path unique
                 # across cases instead of colliding with the previous one.
-                mock_init_ascend_config.return_value = MagicMock()
+                mock_init_ascend_config.return_value = MagicMock(pp_comm_overlap=False)
                 self.model_config_mock.enable_sleep_mode = enable_sleep_mode
                 mock_ops.register_dummy_fusion_op.return_value = None
                 mock_ascend_config = MagicMock()
