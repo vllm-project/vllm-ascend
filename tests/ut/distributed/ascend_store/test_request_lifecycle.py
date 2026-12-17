@@ -727,7 +727,7 @@ def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, b
     # Use an ephemeral publisher endpoint: the pre_ci main and release lanes
     # run concurrently, and the default tcp://*:5557 collides between them.
     with socket.socket() as probe:
-        probe.bind(("", 0))
+        probe.bind(("127.0.0.1", 0))
         events_port = probe.getsockname()[1]
     config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True, endpoint=f"tcp://*:{events_port}")
     block_size = config.cache_config.block_size
@@ -907,6 +907,7 @@ def test_raw_sequence_lifecycle(
                 seen_load = True
                 assert req_meta.load_spec.kvpool_cached_tokens == expected_hit
                 assert req_meta.load_spec.vllm_cached_tokens == expected_local
+                assert block_ids is not None
                 for gid, name, plane, tensor in cache_entries(plan, caches):
                     for index, bid in enumerate(block_ids[gid]):
                         if not is_prefix_cacheable(plan.kv_cache_groups[gid].kv_cache_spec):
@@ -915,6 +916,7 @@ def test_raw_sequence_lifecycle(
                             assert torch.all(tensor[bid] == payload_value(tokens, (index + 1) * 128, name, plane))
             scheduled = output.num_scheduled_tokens.get(req_id, 0)
             if scheduled:
+                assert block_ids is not None
                 end = request.num_computed_tokens
                 start = end - scheduled
                 compute_starts.append(start)
