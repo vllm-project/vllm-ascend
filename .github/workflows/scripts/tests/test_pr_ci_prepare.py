@@ -296,7 +296,7 @@ class TestPrCiPrepare(unittest.TestCase):
             rc, out = self._run_cmd(prep.cmd_resolve, base_env)
         self.assertEqual((rc, out["proceed"], out["guard"]), (0, "false", "busy"))
 
-        # Idle e2e run writes pending ci-basic AND resets ci-gate to pending
+        # Idle e2e run writes pending ci-basic AND resets ci-gate check run to in_progress
         posted_contexts: list[str] = []
         responses = iter(
             [
@@ -304,6 +304,7 @@ class TestPrCiPrepare(unittest.TestCase):
                 (200, {"state": "pending", "statuses": []}),
                 (200, {"workflow_runs": []}),
                 (201, {}),
+                (200, {"check_runs": []}),
                 (201, {}),
             ]
         )
@@ -311,17 +312,20 @@ class TestPrCiPrepare(unittest.TestCase):
         def fake_req(url, token, body=None, method=None):
             if method == "POST" and isinstance(body, dict) and "context" in body:
                 posted_contexts.append(f"{body['context']}:{body['state']}")
+            elif method == "POST" and isinstance(body, dict) and body.get("name") == "ci-gate":
+                posted_contexts.append(f"ci-gate:{body['status']}:{token}")
             return next(responses)
 
         with mock.patch.object(prep, "gh_request", side_effect=fake_req):
-            rc, out = self._run_cmd(prep.cmd_resolve, base_env)
+            rc, out = self._run_cmd(prep.cmd_resolve, {**base_env, "CHECK_TOKEN": "gh-tok"})
         self.assertEqual((rc, out["proceed"], out["accepted"]), (0, "true", "true"))
-        self.assertEqual(posted_contexts, ["ci-basic:pending", "ci-gate:pending"])
+        self.assertEqual(posted_contexts, ["ci-basic:pending", "ci-gate:in_progress:gh-tok"])
 
     def test_cmd_resolve_accepts_legacy_write_permission_fallback(self) -> None:
         base_env = {
             "GITHUB_REPOSITORY": "o/r",
             "GITHUB_TOKEN": "tok",
+            "CHECK_TOKEN": "gh-tok",
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_RUN_ID": "10",
             "EVENT_NAME": "repository_dispatch",
@@ -337,6 +341,7 @@ class TestPrCiPrepare(unittest.TestCase):
                 (200, {"state": "success", "statuses": [{"context": "ci-basic", "state": "success"}]}),
                 (200, {"workflow_runs": []}),
                 (201, {}),
+                (200, {"check_runs": []}),
                 (201, {}),
             ]
         )
@@ -374,9 +379,9 @@ class TestPrCiPrepare(unittest.TestCase):
                 "pr-ci-a5",
                 ["ready-a5"],
                 [{"context": "ci-basic", "state": "success"}],
-                [(201, {}), (201, {})],
+                [(201, {}), (200, {"check_runs": []}), (201, {})],
                 "true",
-                ["ci-e2e-a5:pending", "ci-gate:pending"],
+                ["ci-e2e-a5:pending", "ci-gate:in_progress"],
             ),
         ]
         for action, labels, statuses, extra_responses, expected_proceed, expected_posts in cases:
@@ -384,6 +389,7 @@ class TestPrCiPrepare(unittest.TestCase):
                 env = {
                     "GITHUB_REPOSITORY": "o/r",
                     "GITHUB_TOKEN": "tok",
+                    "CHECK_TOKEN": "gh-tok",
                     "GITHUB_SERVER_URL": "https://github.com",
                     "GITHUB_RUN_ID": "10",
                     "EVENT_NAME": "repository_dispatch",
@@ -404,6 +410,8 @@ class TestPrCiPrepare(unittest.TestCase):
                 def fake_req(url, token, body=None, method=None, _responses=responses, _posted=posted_contexts):
                     if method == "POST" and isinstance(body, dict) and "context" in body:
                         _posted.append(f"{body['context']}:{body['state']}")
+                    elif method == "POST" and isinstance(body, dict) and body.get("name") == "ci-gate":
+                        _posted.append(f"ci-gate:{body['status']}")
                     return next(_responses)
 
                 with mock.patch.object(prep, "gh_request", side_effect=fake_req):

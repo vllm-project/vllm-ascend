@@ -502,7 +502,7 @@ class TestSuiteResultsAttachment:
         monkeypatch.setattr(cgs, "read_nightly_label", lambda r, n, t: (False, False))
         monkeypatch.setattr(cgs, "verify_waiver", lambda p, u, t: (False, "the skip_ci label is not on the PR."))
         monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, []))
-        monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t: written.append(v))
+        monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t, summary="": written.append(v))
         monkeypatch.setattr(cgs, "post_or_update_report", lambda r, n, b, t: None)
 
         rc = cgs.gather_and_evaluate("o/r", 42, "abc", "https://example/run/1", "tok")
@@ -599,3 +599,120 @@ class TestCodeownerNoticeReaders:
         ok, reasons = cgs.run_codeowners_checks(42)
         assert ok is False
         assert any("vllm_ascend/x.py (@owner1)" in r for r in reasons)
+
+
+class TestWriteStatusCheckRun:
+    """Pin GitHub Actions Check Run publishing and external_id isolation."""
+
+    def _verdict(self, state: str = "success", desc: str = "all green") -> cgs.GateVerdict:
+        return cgs.GateVerdict(state=state, description=desc, reasons=[], required=["ci-basic"], suite_states={})
+
+    def test_creates_new_check_run_when_none_exists_and_ignores_legacy_job(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {
+                    "check_runs": [
+                        {
+                            "id": 99,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": "legacy-job-uuid",
+                            "status": "completed",
+                        }
+                    ]
+                }
+            return {"id": 100}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("success"), "https://example/run/1", "chk-tok", summary="ok")
+        assert calls[-1][0] == "POST"
+        assert calls[-1][1].endswith("/repos/o/r/check-runs")
+        body = calls[-1][2]
+        assert body is not None
+        assert body["name"] == "ci-gate"
+        assert body["head_sha"] == "abc"
+        assert body["status"] == "completed"
+        assert body["conclusion"] == "success"
+        assert body["external_id"] == cgs.GATE_CHECK_EXTERNAL_ID
+
+    def test_patches_in_progress_check_run_to_completed(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {
+                    "check_runs": [
+                        {
+                            "id": 501,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "in_progress",
+                        }
+                    ]
+                }
+            return {"id": 501}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("failure", "bad"), "https://example/run/2", "chk-tok")
+        assert calls[-1][0] == "PATCH"
+        assert calls[-1][1].endswith("/repos/o/r/check-runs/501")
+        assert calls[-1][2]["conclusion"] == "failure"
+
+    def test_falls_back_to_post_when_patch_returns_422(self, monkeypatch):
+        methods: list[str] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            methods.append(method)
+            if "/check-runs?" in url:
+                return {
+                    "check_runs": [
+                        {
+                            "id": 601,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                        }
+                    ]
+                }
+            if method == "PATCH":
+                raise cgs.urllib.error.HTTPError(url, 422, "Unprocessable", {}, None)  # type: ignore[arg-type]
+            return {"id": 602}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("success"), "https://example/run/3", "chk-tok")
+        assert methods == ["GET", "PATCH", "POST"]
+
+    def test_skip_revoke_detects_existing_check_run_ownership(self, monkeypatch):
+        written: list[tuple[cgs.GateVerdict, str]] = []
+        monkeypatch.setattr(
+            cgs,
+            "current_pull",
+            lambda r, t, n: {"number": n, "state": "open", "head": {"sha": "abc"}, "labels": [], "title": "[Revert] x"},
+        )
+        monkeypatch.setattr(cgs, "get_commit_statuses", lambda r, s, t: ({}, False))
+        monkeypatch.setattr(cgs, "find_gate_check_runs", lambda r, s, t: [{"id": 701}])
+        monkeypatch.setattr(cgs, "find_suite_runs", lambda r, s, t, suites=None: [])
+        monkeypatch.setattr(cgs, "attach_suite_results", lambda r, su, ids, t: None)
+        monkeypatch.setattr(
+            cgs,
+            "read_pr_path_facts",
+            lambda r, n, t: {"non_ut_src": "true", "ci_pipeline_logic": "false"},
+        )
+        monkeypatch.setattr(cgs, "read_nightly_label", lambda r, n, t: (False, False))
+        monkeypatch.setattr(cgs, "verify_waiver", lambda p, u, t: (False, "no skip_ci"))
+        monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, []))
+        monkeypatch.setattr(cgs, "read_codeowner_notices", lambda: ([], []))
+        monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t, summary="": written.append((v, t)))
+        monkeypatch.setattr(cgs, "post_or_update_report", lambda r, n, b, t: None)
+
+        rc = cgs.gather_and_evaluate("o/r", 42, "abc", "https://example/run/1", "pat-tok", check_token="gh-tok")
+        assert rc == 1
+        assert len(written) == 1
+        assert written[0][0].state == "failure"
+        assert written[0][1] == "gh-tok"

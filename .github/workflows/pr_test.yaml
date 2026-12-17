@@ -82,6 +82,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
+  checks: write
   contents: read
   pull-requests: read
   security-events: read
@@ -130,6 +131,7 @@ jobs:
         id: resolve
         env:
           GITHUB_TOKEN: ${{ github.event_name != 'pull_request' && secrets.PAT_TOKEN || '' }}
+          CHECK_TOKEN: ${{ github.event_name != 'pull_request' && secrets.GITHUB_TOKEN || '' }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
           PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}

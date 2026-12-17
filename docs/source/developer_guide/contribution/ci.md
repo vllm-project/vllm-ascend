@@ -4,7 +4,7 @@ This page explains what runs on a pull request, how to read the results, and wha
 
 ## What runs on a pull request
 
-One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml) (`PR CI`), serves four modes; the trigger picks the mode and every mode writes its OWN commit status on the PR head SHA. The required `ci-gate` status is then computed by aggregating them.
+One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml) (`PR CI`), serves four modes; the trigger picks the mode and every mode writes its own per-suite commit status on the PR head SHA. The required `ci-gate` GitHub Actions check run is then computed by aggregating them.
 
 | Mode | When it runs | What it does | Status |
 | --- | --- | --- | --- |
@@ -13,7 +13,7 @@ One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/
 | `a5` | `/ci run` with `ready-a5` | The curated A5 tests, independently of the precise suite. | `ci-e2e-a5` |
 | `main2main` | `/ci run` with `main2main` | The full suite on both the verified vLLM main commit and the matched release tag. | `ci-e2e-main2main` |
 | `publish-suite-status` job (last step of `PR CI`) | After each PR CI mode's jobs finish | Packages the suite's verdict artifact; for dispatched modes (`e2e`, `a5`, `main2main`), writes the mode's own suite status and dispatches `ci-gate-evaluate` to `bot_ci_gate_status.yaml`. | `ci-e2e` / `ci-e2e-a5` / `ci-e2e-main2main` |
-| gate bot | After a `basic` run, a `ci-gate-evaluate` dispatch, or a review | `.github/workflows/bot_ci_gate_status.yaml` is the single writer of `ci-gate`: it publishes `ci-basic` for `basic` runs (fork PR runs have no secrets to write it themselves), and runs `ci_gate_status.py` for `basic` runs, review signals, and `ci-gate-evaluate` dispatches (from `publish-suite-status`, `/ci skip`, `/ci ignore-owner`, and the nightly-result bot). | `ci-basic` / `ci-gate` |
+| gate bot | After a `basic` run, a `ci-gate-evaluate` dispatch, or a review | `.github/workflows/bot_ci_gate_status.yaml` is the single writer of the required `ci-gate` GitHub Actions check run (via `GITHUB_TOKEN` `checks: write`): it publishes `ci-basic` for `basic` runs (fork PR runs have no secrets to write it themselves), and runs `ci_gate_status.py` for `basic` runs, review signals, and `ci-gate-evaluate` dispatches (from `publish-suite-status`, `/ci skip`, `/ci ignore-owner`, and the nightly-result bot). | `ci-basic` / `ci-gate` |
 
 Modes run in isolated concurrency groups, so an A5 dispatch never cancels a precise run in flight; the per-suite statuses are what prevents one suite's result from being overwritten by another's.
 
