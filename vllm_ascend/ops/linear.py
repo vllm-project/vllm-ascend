@@ -94,6 +94,8 @@ def unquantized_gemm_pretrans(
 ) -> torch.Tensor:
     if bias is None:
         return torch.matmul(x, weight_t)
+    if x.ndim == 2:
+        return torch.addmm(bias, x, weight_t)
     x_2d = x.reshape(-1, x.shape[-1])
     out = torch.addmm(bias, x_2d, weight_t)
     return out.reshape(*x.shape[:-1], weight_t.shape[1])
@@ -123,7 +125,7 @@ def _should_pretrans_bf16_linear(layer: torch.nn.Module, weight: torch.Tensor) -
 
         if not get_ascend_config().enable_bf16_pretrans_linear:
             return False
-    except Exception:
+    except (AssertionError, RuntimeError):
         return False
     if (
         weight.ndim != 2
