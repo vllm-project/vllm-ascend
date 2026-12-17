@@ -28,12 +28,12 @@ from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
     _int64_address_table,
+    build_tree_visit_order,
     get_tree_snapshot_state,
     tree_recoverssm_commit,
     tree_recoverssm_verify,
     verify_block_v,
 )
-from vllm_ascend.ops.triton.spec_decode.tree.visit_order import build_tree_visit_order
 from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
 
 _DRAFT_DEPTH = 15

@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePageBatch
+    from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import GDNTreePageBatch
 
 # Keep the existing graph layouts: direct verification for small trees and
 # fixed-width indexed verification for wider trees.
@@ -677,7 +677,7 @@ class SharedGDNTreeMetadata:
                 for t in (parents, num_nodes, depths, num_accepted_tokens, prev_path_node_ids, prev_num_sampled)
             )
         ):
-            from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_topology import build_gdn_tree_state_and_conv_indices
+            from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import build_gdn_tree_state_and_conv_indices
 
             init_state_columns, conv_window_rows, conv_prefix_source_rows = build_gdn_tree_state_and_conv_indices(
                 parents, num_nodes, depths, num_accepted_tokens, prev_path_node_ids, prev_num_sampled, conv_width
