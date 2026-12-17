@@ -35,11 +35,11 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, TypeVar
+from unittest.mock import patch
 
 import huggingface_hub
 import numpy as np
@@ -430,36 +430,40 @@ class MooncakeLauncher:
             pass
 
 
-_spec_decode_env: ContextVar[Callable[[], dict[str, str]] | None] = ContextVar("spec_decode_env", default=None)
+_SPEC_DECODE_DEFAULTS: dict[str, str] = {}
 
 
-@contextmanager
-def use_spec_decode_env(init_env: Callable[[], dict[str, str]]) -> Iterator[None]:
-    """Register a speculative engine environment for the current test."""
-    token = _spec_decode_env.set(init_env)
-    try:
+@pytest.fixture(scope="module", autouse=True)
+def _pr_spec_decode_defaults(request: pytest.FixtureRequest) -> Iterator[None]:
+    if not request.node.path.is_relative_to(Path(__file__).with_name("pull_request")):
         yield
-    finally:
-        _spec_decode_env.reset(token)
+        return
+
+    from tests.e2e.pull_request.utils import init_spec_decode_env
+
+    with patch.dict(_SPEC_DECODE_DEFAULTS, init_spec_decode_env()):
+        yield
 
 
 @contextmanager
 def _spec_decode_llm_env(speculative_config: Any) -> Iterator[None]:
-    init_env = _spec_decode_env.get()
-    if init_env is None or not speculative_config:
+    """Apply PR defaults only while speculative workers inherit the environment."""
+    if not speculative_config or not _SPEC_DECODE_DEFAULTS:
         yield
         return
+
     with pytest.MonkeyPatch.context() as env:
-        for key, value in init_env().items():
-            env.setenv(key, value)
+        for key, value in _SPEC_DECODE_DEFAULTS.items():
+            if key not in os.environ:
+                env.setenv(key, value)
         yield
 
 
 def _spec_decode_server_env(server_cmd: list[str], env: dict[str, str]) -> dict[str, str]:
-    init_env = _spec_decode_env.get()
-    if init_env is None:
+    if not _SPEC_DECODE_DEFAULTS:
         return env
-    args: list[str] = []
+    # Normalize --speculative-config=JSON for the shared command parser.
+    args = []
     for arg in server_cmd:
         flag, separator, value = arg.partition("=")
         if separator and flag in SPECULATIVE_CONFIG_FLAGS:
@@ -468,7 +472,7 @@ def _spec_decode_server_env(server_cmd: list[str], env: dict[str, str]) -> dict[
             args.append(arg)
     if not get_speculative_config(args):
         return env
-    return {**init_env(), **env}
+    return {**_SPEC_DECODE_DEFAULTS, **env}
 
 
 class RemoteOpenAIServer:

@@ -18,17 +18,9 @@ ACCEPTANCE_LENGTH_RTOL = 0.08
 
 
 def init_spec_decode_env(
-    *,
-    hccl_exec_timeout: int | float | str | None = None,
-    hccl_buffsize: int | str | None = None,
+    *, hccl_exec_timeout: int | float | str = 300, hccl_buffsize: int | str | None = None
 ) -> dict[str, str]:
-    """Build the HCCL environment for a PR speculative decoding test.
-
-    The timeout defaults to 300 seconds when the environment has no override.
-    Callers can supply a buffer size in MB for their test.
-    """
-    if hccl_exec_timeout is None:
-        hccl_exec_timeout = os.environ.get("HCCL_EXEC_TIMEOUT", "300")
+    """Return PR speculative decoding defaults in seconds and MB."""
     env = {"HCCL_EXEC_TIMEOUT": str(hccl_exec_timeout)}
     if hccl_buffsize is not None:
         env["HCCL_BUFFSIZE"] = str(hccl_buffsize)
