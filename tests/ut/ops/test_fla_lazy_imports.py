@@ -133,7 +133,6 @@ class TestFLALazyImports(unittest.TestCase):
         runner_module.__dict__.update(NPUModelRunner=lambda *args: events.append("model_runner"))
         namespace = {
             "register_ascend_fla_customop": lambda: events.append("register"),
-            "init_workspace_manager": Mock(),
             "get_ascend_config": lambda: SimpleNamespace(
                 ascend_compilation_config=SimpleNamespace(
                     enable_static_kernel=False, enable_super_kernel=False, enable_npugraph_ex=False
@@ -142,11 +141,10 @@ class TestFLALazyImports(unittest.TestCase):
             "logger": Mock(),
         }
         init_device = _load_function("vllm_ascend/worker/worker.py", "init_device", namespace)
-        init_wam = _load_function("vllm_ascend/worker/worker.py", "_init_workspace_and_model_runner", namespace)
         make_model_runner = _load_function("vllm_ascend/worker/worker.py", "_make_model_runner", namespace)
         worker: SimpleNamespace = SimpleNamespace(
             _init_device=select_device,
-            _init_workspace_and_model_runner=lambda: init_wam(worker),
+            _init_workspace_and_model_runner=lambda: setattr(worker, "model_runner", worker._make_model_runner()),
             _make_model_runner=lambda: make_model_runner(worker),
             vllm_config=SimpleNamespace(is_mm_encoder_only=False),
             rank=1,
