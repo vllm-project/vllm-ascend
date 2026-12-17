@@ -265,6 +265,8 @@ class AscendMetadata:
     slot_mapping: torch.Tensor = None
     causal: bool = True
     diffusion_causal: torch.Tensor | None = None
+    # Per-request inclusive token ranges for uncached block-bidirectional prefill.
+    bidirectional_blocks: dict[int, list[tuple[int, int]]] | None = None
     # runner_type in model_config.
     model_runner_type: str = ""
     # prefill reshape_and_cache event
@@ -1406,6 +1408,37 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
         return query, cache_key, cache_value, output
 
+    def _forward_bidirectional_blocks(self, query, key, value, metadata, output):
+        offsets = [0, *metadata.actual_seq_lengths_q]
+        for request, blocks in metadata.bidirectional_blocks.items():
+            start, stop = offsets[request : request + 2]
+            length = stop - start
+            if length != metadata.seq_lens_list[request] or not blocks:
+                raise RuntimeError("Block-bidirectional attention requires complete uncached prefill")
+            next_token = 0
+            for first, last in blocks:
+                if first != next_token or not first <= last < length:
+                    raise RuntimeError("Invalid block-bidirectional attention range")
+                begin, end = start + first, start + last + 1
+                result, _ = torch_npu.npu_fused_infer_attention_score(
+                    query[begin:end].contiguous(),
+                    key[start:end].contiguous(),
+                    value[start:end].contiguous(),
+                    input_layout="TND",
+                    actual_seq_lengths=[end - begin],
+                    actual_seq_lengths_kv=[end - start],
+                    num_heads=self.num_heads,
+                    num_key_value_heads=self.num_kv_heads,
+                    scale=self.scale,
+                    sparse_mode=0,
+                )
+                block_output = output[begin:end]
+                block_output.copy_(result.view_as(block_output))
+                next_token = last + 1
+            if next_token != length:
+                raise RuntimeError("Block-bidirectional ranges must cover the uncached prompt")
+        return output
+
     def forward_impl(
         self,
         query: torch.Tensor,
@@ -1436,6 +1469,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
             num_tokens = query.shape[0]
 
+            blocks = attn_metadata.bidirectional_blocks
+            if blocks and len(blocks) == len(attn_metadata.actual_seq_lengths_q):
+                return self._forward_bidirectional_blocks(query, key, value, attn_metadata, output)
+
             if (
                 attn_metadata.attn_state == AscendAttentionState.DecodeOnly
                 and self.sliding_window is None
@@ -1445,6 +1482,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
             else:
                 output = self.forward_fused_infer_attention(query, key, value, attn_metadata, output, kv_cache)
 
+            if blocks:
+                # Mixed steps keep the standard result for ordinary requests.
+                self._forward_bidirectional_blocks(query, key, value, attn_metadata, output)
             return output
 
     def forward(

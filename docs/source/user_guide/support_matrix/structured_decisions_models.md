@@ -11,6 +11,7 @@ The revision columns identify the software used for each run. The Doc column lin
 | Model | Support | Supported Hardware | Verified vLLM revision | Verified vLLM Ascend revision | Validation scope | Doc |
 | --- | --- | --- | --- | --- | --- | --- |
 | `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` | Verified | One Ascend 950DT | [`c5e0ae8`](https://github.com/vllm-project/vllm/commit/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51) | [`957536a`](https://github.com/vllm-project/vllm-ascend/commit/957536a33495f1dfaced371a2a512f91324e8bf9) | BF16 eager, TP=1, per-question text decisions via `/v1/systemone` and `/v1/decisions`, with Transformers 5.23.0 | [Nemotron validation](https://github.com/vllm-project/vllm-ascend/pull/26710) |
+| `baselabs/elephant-1` and `baselabs/mammoth-1` | Verified | One Ascend 950DT per model | [`c5e0ae8`](https://github.com/vllm-project/vllm/commit/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51) | [`957536a`](https://github.com/vllm-project/vllm-ascend/commit/957536a33495f1dfaced371a2a512f91324e8bf9) with Ascend PrefixLM support | BF16 text decisions through `/v1/systemone` and `/v1/decisions`, TP=1, 4,096-token context, default graph mode | [PrefixLM validation](https://github.com/vllm-project/vllm-ascend/pull/26800#950dt-validation-results) |
 | `Cloudflare/clef` | Verified | One Ascend 950DT | [`24420b7`](https://github.com/vllm-project/vllm/commit/24420b7a341af37a9bc3186e6fc6062512e0aa58) | Revision not recorded | BF16 text and image decisions | [CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
 | `Cloudflare/clef-flash` | Verified | One Ascend 950DT | [`24420b7`](https://github.com/vllm-project/vllm/commit/24420b7a341af37a9bc3186e6fc6062512e0aa58) | [`ae8900c`](https://github.com/vllm-project/vllm-ascend/commit/ae8900c0dd9add859daa8dec638b6cc3847b8485) | BF16 text and image decisions with PIECEWISE graph replay | [CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
 | `Cloudflare/clef-omni` | Verified | One Ascend 950DT | [`62d4bc3c7e`](https://github.com/vllm-project/vllm/commit/62d4bc3c7e) | [`50d1866ba7`](https://github.com/vllm-project/vllm-ascend/commit/50d1866ba7) (r207 nightly) | BF16 eager, TP=1, with text, PNG image, WAV audio, and MP4 video | [CLEF-Omni validation](https://github.com/vllm-project/vllm-ascend/pull/24136) |
@@ -21,14 +22,11 @@ The revision columns identify the software used for each run. The Doc column lin
 ### Experimental validation
 
 **Experimental** means the decision inputs passed on the listed patched or prototype build only. These results do not establish support on a stock vLLM Ascend release.
-Elephant-1 and Mammoth-1 require the local PrefixLM prototype used for these tests. The prototype is unavailable in released artifacts, and both models returned HTTP 500 on their first `/v1/systemone` request on the unpatched revision.
 The Gemma 4 run used an older snapshot with the ModelSlim fix applied. The fix has since merged into `main`, and the full configuration has yet to be verified on a stock release.
 
 | Model | Status | Test hardware | Tested vLLM revision | Tested vLLM Ascend build | Validation scope | Doc |
 | --- | --- | --- | --- | --- | --- | --- |
 | `Eco-Tech/gemma-4-31B-it-w4a4-mxfp4` | Experimental | Four Ascend 950DTs | [`62d4bc3c7e`](https://github.com/vllm-project/vllm/commit/62d4bc3c7e) | [`43fd43d181`](https://github.com/vllm-project/vllm-ascend/commit/43fd43d18185e4b503c0081f83a33b02e80874af) with the ModelSlim fix from [#24164](https://github.com/vllm-project/vllm-ascend/pull/24164), since merged into `main` | MXFP4 eager, TP=4, text and image decisions through `/v1/systemone` using `Gemma4ForConditionalGeneration` and `NextTokenStrategy` | [Validation results](https://github.com/vllm-project/vllm-ascend/pull/24247#gemma-4-31b-mxfp4-validation) |
-| `baselabs/elephant-1` | Experimental | One Ascend 950DT | [`65ada0c4`](https://github.com/vllm-project/vllm/commit/65ada0c40e18d1100deee9c3deb351326a309e82) | [`10b4de08`](https://github.com/vllm-project/vllm-ascend/commit/10b4de08cd394e1ed64045c828c9c23b610055a6) with an unreleased local PrefixLM prototype | BF16 eager, TP=1, text decisions through `/v1/systemone`, prefix cache disabled | [Validation results](https://github.com/vllm-project/vllm-ascend/pull/24247) |
-| `baselabs/mammoth-1` | Experimental | One Ascend 950DT | [`65ada0c4`](https://github.com/vllm-project/vllm/commit/65ada0c40e18d1100deee9c3deb351326a309e82) | [`10b4de08`](https://github.com/vllm-project/vllm-ascend/commit/10b4de08cd394e1ed64045c828c9c23b610055a6) with an unreleased local PrefixLM prototype | BF16 eager, TP=1, text decisions through `/v1/systemone`, prefix cache disabled | [Validation results](https://github.com/vllm-project/vllm-ascend/pull/24247) |
 
 ## Online serving
 
@@ -73,7 +71,13 @@ Send text or image decisions to `http://127.0.0.1:8011/v1/systemone`. The two ca
 
 ### Elephant-1 and Mammoth-1
 
-Text serving requires the local PrefixLM prototype described in the [validation report](https://github.com/vllm-project/vllm-ascend/pull/24247). The tested prototype used eager mode with prefix caching disabled.
+```bash
+vllm serve baselabs/elephant-1 --max-model-len 4096
+vllm serve baselabs/mammoth-1 --max-model-len 4096 --max-num-seqs 16
+```
+
+Both models serve text decisions through
+`/v1/systemone` and `/v1/decisions`. vLLM disables prefix caching automatically on Ascend.
 
 ### Gemma 4 31B MXFP4
 
