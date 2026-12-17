@@ -33,6 +33,8 @@ inline void validate_resolver_scratch(int64_t hot, int64_t union_rows, bool with
     TORCH_CHECK(platform != nullptr, "HiSparse failed to query the target UB capacity");
     platform->GetCoreMemSize(platform_ascendc::CoreMemType::UB, platform_ub_bytes);
     const bool arch22 = is_arch22_soc();
+    TORCH_CHECK(!with_age || resolver_supports_coop_hot(arch22, hot),
+                "HiSparse RPLRU requires A2/A3 and a Hot capacity divisible by 512 and below 32768");
     const uint64_t budget = arch22 ? resolver_arch22_ub_budget(platform_ub_bytes)
                                    : resolver_simt_ub_budget(platform_ub_bytes);
     TORCH_CHECK(budget != 0, "HiSparse platform UB does not cover the resolver reserve.");
@@ -71,20 +73,20 @@ inline void resolve_residency(
     const std::optional<at::Tensor> &pending_age)
 {
     const int64_t topk = logical.size(1);
-    TORCH_CHECK(probation_age >= 0 && probation_age <= INT16_MAX, "invalid HiSparse probation age");
-    TORCH_CHECK(ages.has_value() == pending_age.has_value(), "HiSparse RPLRU needs ages and pending counters");
+    const bool arch22 = is_arch22_soc();
+    const bool coop_hot = dgi.dim() == 2 && resolver_supports_coop_hot(arch22, dgi.size(1));
+    TORCH_CHECK(valid_age_options(ages.has_value(), pending_age.has_value(), probation_age),
+                "Invalid HiSparse eviction options (ages=", ages.has_value(),
+                ", pending_age=", pending_age.has_value(), ", probation_age=", probation_age, ")");
     if (ages.has_value()) {
-        TORCH_CHECK(probation_age <= kMaxBoundaryAge, "Compact boundaries require probation_age <= 11");
-        TORCH_CHECK(is_arch22_soc() && ages->device() == dgi.device() && ages->scalar_type() == at::kShort &&
-                    ages->is_contiguous() && ages->dim() == 2 && dgi.dim() == 2 && ages->size(0) == dgi.size(0) &&
-                    ages->size(1) == kBoundaryStride && dgi.size(1) % kAgeAlignment == 0,
-                    "HiSparse ages require A2/A3 and int16 [states, 16] for compact boundaries");
-    }
-    if (pending_age.has_value()) {
-        TORCH_CHECK(ages.has_value() && pending_age->device() == dgi.device() &&
-                    pending_age->scalar_type() == at::kInt && pending_age->is_contiguous() &&
-                    pending_age->dim() == 2 && pending_age->size(0) == dgi.size(0) &&
-                    pending_age->size(1) == kPendingAgeStride, "invalid HiSparse pending-age state");
+        TORCH_CHECK(coop_hot && ages->dim() == 2 && pending_age->dim() == 2 &&
+                    valid_age_shapes(dgi.size(0), ages->size(0), ages->size(1),
+                                     pending_age->size(0), pending_age->size(1)),
+                    "HiSparse RPLRU requires cooperative Hot geometry and valid age and pending counter shapes");
+        TORCH_CHECK(ages->device() == dgi.device() && ages->scalar_type() == at::kShort && ages->is_contiguous() &&
+                    pending_age->device() == dgi.device() && pending_age->scalar_type() == at::kInt &&
+                    pending_age->is_contiguous(),
+                    "HiSparse requires contiguous int16 ages and int32 pending counters on the Hot tags device");
     }
     const at::Tensor ages_t = ages.value_or(at::Tensor());
     const at::Tensor pending_t = pending_age.value_or(at::Tensor());
@@ -109,11 +111,9 @@ inline void resolve_residency(
     const int64_t attention_stride = attention ? attention->stride(0) : topk;
     const int64_t counts_stride = counts ? counts->stride(0) : 1;
     const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
-    const bool arch22 = is_arch22_soc();
     const bool may_alloc_coop_workspace =
         hot_block_size == 128 && source_block_size == 128 && resident_block_size == 128 &&
-        topk >= 512 && (topk % 512 == 0) &&
-        dgi.size(1) >= 512 && (dgi.size(1) % 512 == 0) &&
+        topk >= 512 && (topk % 512 == 0) && coop_hot &&
         source.has_value() && resident.has_value() &&
         attention.has_value() && swap_host.has_value() && !miss_mask.has_value() &&
         resident_null_block >= 0 && resident_null_block < 16777216;

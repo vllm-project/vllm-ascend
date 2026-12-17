@@ -10,7 +10,23 @@ inline constexpr int32_t kBoundaryStride = 16;  // int16 suffix lengths in one D
 
 // A per-request int32 pending counter occupies one DMA block.
 inline constexpr int32_t kPendingAgeStride = 8;
-inline constexpr int32_t kAgeAlignment = 16;  // int16 slots per 32-byte block
+
+// Only the cooperative arch22 resolver maintains age boundaries.
+constexpr bool resolver_supports_coop_hot(bool arch22, int64_t hot) {
+    return arch22 && hot >= 512 && hot % 512 == 0 && hot <= 32766;
+}
+
+constexpr bool valid_age_options(bool with_age, bool with_pending, int64_t probation_age) {
+    return with_age == with_pending && probation_age >= 0 &&
+           probation_age <= (with_age ? kMaxBoundaryAge : INT16_MAX);
+}
+
+constexpr bool valid_age_shapes(int64_t states, int64_t age_rows, int64_t age_width,
+                                int64_t pending_rows, int64_t pending_width) {
+    return age_rows == states && age_width == kBoundaryStride &&
+           pending_rows == states && pending_width == kPendingAgeStride;
+}
+
 // SIMT kernels must reserve DCache space out of the UB capacity reported by
 // GetCoreMemSize before declaring local memory via SetLocalMemorySize (the
 // same pattern as scatter_nd_update_sk on this target).

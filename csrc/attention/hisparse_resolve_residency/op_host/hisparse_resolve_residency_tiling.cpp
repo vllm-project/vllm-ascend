@@ -119,18 +119,15 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const auto* pending = context->GetOutputShape(kPendingAgeOutput);
     const bool withAge = age != nullptr && age->GetOriginShape().GetDimNum() != 0;
     const bool withPending = pending != nullptr && pending->GetOriginShape().GetDimNum() != 0;
-    OP_CHECK_IF(*probationAge < 0 || *probationAge > (withAge ? kMaxBoundaryAge : INT16_MAX),
-                OP_LOGE(context->GetNodeName(), "invalid HiSparse probation age."),
-                return ge::GRAPH_FAILED);
-    OP_CHECK_IF(withAge != withPending,
-                OP_LOGE(context->GetNodeName(), "HiSparse ages and pending counters must be provided together."),
+    OP_CHECK_IF(!valid_age_options(withAge, withPending, *probationAge),
+                OP_LOGE(context->GetNodeName(), "HiSparse requires paired age state and a valid probation age."),
                 return ge::GRAPH_FAILED);
     if (withAge) {
-        const auto matchesState = [&tagShape](const auto& shape, int64_t width) {
-            return shape.GetDimNum() == 2 && shape.GetDim(0) == tagShape.GetDim(0) && shape.GetDim(1) == width;
-        };
-        OP_CHECK_IF(!matchesState(age->GetOriginShape(), kBoundaryStride) ||
-                        !matchesState(pending->GetOriginShape(), kPendingAgeStride),
+        const auto& ageShape = age->GetOriginShape();
+        const auto& pendingShape = pending->GetOriginShape();
+        OP_CHECK_IF(ageShape.GetDimNum() != 2 || pendingShape.GetDimNum() != 2 ||
+                        !valid_age_shapes(tagShape.GetDim(0), ageShape.GetDim(0), ageShape.GetDim(1),
+                                          pendingShape.GetDim(0), pendingShape.GetDim(1)),
                     OP_LOGE(context->GetNodeName(), "invalid HiSparse age or pending counter shape."),
                     return ge::GRAPH_FAILED);
     }
@@ -284,10 +281,10 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const uint64_t minCoopExW = std::max<uint64_t>(
         4224ULL, std::min<uint64_t>(static_cast<uint64_t>(hot), hashSize) / 2ULL);
     const bool compactMode = (*attentionCapacity != 0);
-    const bool coopEligible = arch22 && (!withAge || static_cast<uint64_t>(hot) <= hashSize) && aivNum >= 2 &&
+    const bool coopEligible = resolver_supports_coop_hot(arch22, hot) &&
+                              (!withAge || static_cast<uint64_t>(hot) <= hashSize) && aivNum >= 2 &&
                               rows <= 2 * static_cast<int64_t>(kResolverArch22Tile) &&
                               topk >= 512 && (topk % 512 == 0) &&
-                              hot >= 512 && (hot % 512 == 0) && hot <= 32766 &&
                               *hostRows <= (1LL << 24) &&
                               hashSize >= 8192 && hashSize <= 32768 &&
                               source != nullptr && resident != nullptr &&

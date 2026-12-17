@@ -794,6 +794,15 @@ def test_hisparse_resolve_residency_int64_stats_carry(capture, request_count, in
 
 
 @_arch22_only
+def test_rplru_scratch_requires_cooperative_hot_size():
+    validate = torch.ops._C_ascend.hisparse_resolver_validate_scratch
+    # DMA-aligned but not a whole number of cooperative 512-slot tiles.
+    validate(10256, 8192, False)
+    with pytest.raises(RuntimeError, match="divisible by 512"):
+        validate(10256, 8192, True)
+
+
+@_arch22_only
 def test_rplru_grouped_refill_and_deferred_age():
     hot, block, topk, rows = 10240, 128, 2048, 4
 
