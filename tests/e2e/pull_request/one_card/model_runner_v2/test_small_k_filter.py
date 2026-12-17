@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib
+
 import pytest
 import torch
 
@@ -14,7 +16,7 @@ def moon():
     if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
         pytest.skip("Moon extension requires A2 or A3")
     bootstrap_custom_op_env()
-    import vllm_ascend.vllm_ascend_C  # noqa: F401
+    importlib.import_module("vllm_ascend.vllm_ascend_C")
 
     return torch.ops._C_ascend._try_moon
 
