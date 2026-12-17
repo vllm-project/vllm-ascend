@@ -9,6 +9,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.v2 import utils as v2_utils
 from vllm_ascend.worker.v2.attn_utils import _reshape_combined_mla_kv_cache
 
@@ -62,14 +64,29 @@ def test_all_empty_components_are_noop(zeroer_factory, container):
 
 def test_mixed_cache_zeroing_skips_only_static_v_scales(zeroer_factory):
     cls, parent = zeroer_factory
-    context = {name: SimpleNamespace(kv_cache=tuple(torch.ones(4) for _ in range(4))) for name in ("target", "other")}
-    context["target"].static_kv_cache_components = (3,)
+    target, alias = make_mxfp_layer(), make_mxfp_layer()
+    alias.kv_sharing_target_layer_name = "target"
+    caches = (torch.ones(4), torch.ones(4), torch.ones(4), torch.empty(4, 2, 4, 1, 16, 2, dtype=torch.uint8))
+    other = SimpleNamespace(kv_cache=tuple(torch.ones(4) for _ in range(4)))
+    context = {"target": target, "alias": alias, "other": other}
+    bind_kv_cache_to_layers({"target": caches, "alias": caches}, context)
     excluded = {("other", 1)}
     cls(torch.device("cpu"), [_group(list(context))], [1], context, 4, excluded_cache_components=excluded)
     assert excluded == {("other", 1)}
     components = [call.kwargs["static_forward_context"] for call in parent.call_args_list]
-    assert [set(component) for component in components] == [set(context), {"target"}, set(context), {"other"}]
+    assert [set(component) for component in components] == [set(context), {"target", "alias"}, set(context), {"other"}]
     assert components[3]["other"].kv_cache is context["other"].kv_cache[3]
+
+
+def test_static_components_keep_original_indices_alongside_offload_exclusions(zeroer_factory):
+    cls, parent = zeroer_factory
+    caches = tuple(torch.ones(4) for _ in range(4))
+    layer = SimpleNamespace(kv_cache=caches, static_kv_cache_components=(1,))
+    excluded = {("layer", 2)}
+    cls(torch.device("cpu"), [_group(["layer"])], [1], {"layer": layer}, 4, excluded_cache_components=excluded)
+    kept = [call.kwargs["static_forward_context"]["layer"].kv_cache for call in parent.call_args_list]
+    assert len(kept) == 2 and kept[0] is caches[0] and kept[1] is caches[3]
+    assert excluded == {("layer", 2)}
 
 
 def test_nonempty_components_and_exclusions_are_preserved(zeroer_factory):

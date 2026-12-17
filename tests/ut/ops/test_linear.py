@@ -13,6 +13,7 @@ from tests.ut.base import TestBase
 from vllm_ascend import ascend_config
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops import linear, linear_op
+from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 from vllm_ascend.ops.head_parallel import HeadParallelMergedColumnLinear
 from vllm_ascend.ops.linear import (
     AscendDCPGroupColumnParallelLinear,
@@ -787,6 +788,33 @@ class TestPrequantizedInput(unittest.TestCase):
         layer = SimpleNamespace(custom_op=None, input_is_parallel=False, tp_size=2)
         with self.assertRaisesRegex(ValueError, "sharded"):
             linear.AscendRowParallelLinear.forward(layer, self.activation)
+
+    def test_shared_stages_use_registered_linear_forward(self):
+        expert = AscendSharedExperts.__new__(AscendSharedExperts)
+        gate_up = linear.AscendMergedColumnParallelLinear.__new__(linear.AscendMergedColumnParallelLinear)
+        down = linear.AscendRowParallelLinear.__new__(linear.AscendRowParallelLinear)
+        for layer in (gate_up, down):
+            torch.nn.Module.__init__(layer)
+            layer.custom_op = None
+            layer.bias = None
+            layer.skip_bias_add = False
+            layer.return_bias = True
+            layer.tp_size = 1
+            layer.tp_rank = 0
+            layer.quant_method = mock.Mock()
+        gate_up.gather_output = False
+        down.input_is_parallel = True
+        down.reduce_results = False
+        gate_up.quant_method.apply.return_value = torch.full((2, 4), 2.0)
+        down.quant_method.apply.return_value = torch.full((2, 4), 3.0)
+        expert.layer = SimpleNamespace(gate_up_proj=gate_up, down_proj=down)
+        expert._apply_output_gate = lambda hidden, output: output
+        for packet in (self.activation, linear.PreparedLinearInput(*self.activation, torch.bfloat16)):
+            with self.subTest(packet=type(packet).__name__):
+                torch.testing.assert_close(expert.part1(packet), torch.full((2, 4), 2.0))
+                torch.testing.assert_close(expert.part2(torch.ones(2, 4), packet), torch.full((2, 4), 3.0))
+                for layer in (gate_up, down):
+                    self.assertIs(layer.quant_method.apply.call_args.args[1], packet)
 
     def test_tensor_uses_upstream_flatten(self):
         from vllm.model_executor.layers import linear as upstream_linear

@@ -452,7 +452,7 @@ def test_capacity_for_batch_keeps_default_and_expands_per_layer(rdma):
 
 
 def test_lookup_plan_accepts_larger_capacity_and_rejects_overflow(rdma):
-    tables = {"1": np.empty((1, 264), dtype=np.uint8)}
+    tables: dict[str, np.ndarray] = {"1": np.empty((1, 264), dtype=np.uint8)}
     plan, count = rdma._lookup_plan({"op": "lookup", "layer": "1", "count": 72000}, tables, 72000)
     assert count == 72000 and plan[0][1] == 72000
     with pytest.raises(ValueError, match="lookup shape"):
@@ -842,6 +842,8 @@ def test_batch_plan_rejects_invalid_layout_before_ids(rdma, lookups):
 
 
 def test_worker_continues_cleanup_when_reader_close_fails(rdma):
+    from vllm_ascend.utils import vllm_version_is
+
     worker_file = Path(rdma.__file__).resolve().parents[3] / "worker" / "worker.py"
     module = ast.parse(worker_file.read_text())
     worker_class = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "NPUWorker")
@@ -853,6 +855,7 @@ def test_worker_continues_cleanup_when_reader_close_fails(rdma):
         raise RuntimeError("reader close failed")
 
     namespace: dict[str, Any] = {
+        "vllm_version_is": vllm_version_is,
         "AscendEplbState": type("AscendEplbState", (), {}),
         "ensure_kv_transfer_shutdown": lambda: events.append("kv"),
         "ensure_ec_transfer_shutdown": lambda: events.append("ec"),

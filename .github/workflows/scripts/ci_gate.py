@@ -29,7 +29,8 @@ branch here means updating that file in the same commit.
 Environment variables (all optional; "" means unset):
 
 Job results and selection outputs:
-  PRE_COMMIT_RESULT (also reports the lint-image skip), CPU_UT_RESULT, SELECT_TESTS_RESULT,
+  PRE_COMMIT_RESULT (also reports the lint-image skip), CPU_UT_RESULT, CODEQL_RESULT,
+  SELECT_TESTS_RESULT,
   RUN_SELECTED_TESTS_RESULT, RUN_SELECTED_TESTS_A5_RESULT,
   HAS_TESTS, HAS_UT, HAS_TESTS_A5            (raw select-tests outputs)
   SRC_FILTER, NON_UT_SRC_FILTER, CI_PIPELINE_LOGIC_FILTER, UT_RELEVANT,
@@ -62,14 +63,14 @@ from pathlib import Path
 RUN_SELECTED_TESTS_TIMEOUT_NOTE = "'cancelled' means a job timed out or was cancelled"
 
 NIGHTLY_FAILURE_REASON = (
-    "The 'nightly-failure' label is set: a /nightly run triggered on this PR failed"
+    "The 'nightly-failure' label is set: a /ci nightly run triggered on this PR failed"
     " (or was cancelled / timed out / failed to start). Fix the failure, then retry"
-    " with '/nightly <test names>' or '/nightly all' ('/nightly all --a3-560t' for"
-    " A3-560T; a bare '/nightly' never dispatches). If you pushed a new commit, also"
-    " comment '/run' (or ask a maintainer to add a CI label): pushing alone does not"
-    " start E2E, so no ci-gate check exists for the new head. The label is removed"
-    " automatically, and this gate re-evaluated, once the latest non-presmoke nightly"
-    " runs succeed; /nightly --presmoke runs neither set nor clear it."
+    " with '/ci nightly <test names>' or '/ci nightly all' ('/ci nightly all --a3-560t' for"
+    " A3-560T; a bare '/ci nightly' never dispatches). If you pushed a new commit, also"
+    " comment '/ci run': pushing alone does not start E2E, so no ci-gate check exists"
+    " for the new head. The label is removed automatically, and this gate re-evaluated,"
+    " once the latest non-presmoke nightly runs succeed; /ci nightly --presmoke runs"
+    " neither set nor clear it."
 )
 
 
@@ -203,6 +204,7 @@ def print_summary(env: Mapping[str, str], has_nightly_failure: str) -> None:
     print("=== CI Gate Summary ===")
     print(f"pre-commit: {env.get('PRE_COMMIT_RESULT', '')}")
     print(f"cpu-ut: {env.get('CPU_UT_RESULT', '')}")
+    print(f"codeql: {env.get('CODEQL_RESULT', '')}")
     print(f"has_ut: {env.get('HAS_UT', '')}")
     print(f"ut_relevant: {env.get('UT_RELEVANT', '')}")
     print(f"src filter: {env.get('SRC_FILTER', '')}")
@@ -251,9 +253,18 @@ def report_cpu_ut(env: Mapping[str, str], reasons: list[str]) -> None:
     """cpu-ut result is only meaningful when pre-commit succeeded.
 
     A skipped cpu-ut is success for the gate when the selection did not
-    include UT; ut_relevant is already part of that selection.
+    include UT; ut_relevant is already part of that selection. cpu-ut also
+    waits for codeql and is skipped when the security scan fails; that
+    intentional skip is not reported as a cpu-ut failure.
     """
     if env.get("PRE_COMMIT_RESULT") != "success":
+        return
+    # An unset CODEQL_RESULT means the workflow predates the codeql job
+    # (this script runs from the base-branch checkout while the workflow
+    # comes from the PR head); treat absence as neutral so cpu-ut failures
+    # on such runs are still reported.
+    codeql_result = env.get("CODEQL_RESULT", "")
+    if codeql_result and codeql_result != "success":
         return
     cpu_ut_result = env.get("CPU_UT_RESULT", "")
     has_ut = env.get("HAS_UT", "")
@@ -261,6 +272,30 @@ def report_cpu_ut(env: Mapping[str, str], reasons: list[str]) -> None:
         add_reason(
             reasons,
             "cpu-ut failed. Open the failed 'cpu-ut' job above, fix the failing test(s) and push again.",
+        )
+
+
+def report_codeql(env: Mapping[str, str], reasons: list[str]) -> None:
+    """Zero tolerance on CodeQL: report a failed or cancelled scan.
+
+    A codeql leg fails when codeql_gate.py finds any alert that is new
+    relative to the base ref. The job can also end as failure on an earlier
+    step (paths-filter/init/analyze) or as cancelled on timeout/supersession,
+    so the message reports the actual result instead of asserting new alerts.
+    codeql runs in parallel with pre-commit, so its result is meaningful even
+    when lint failed - report it here instead of hiding it behind a lint
+    rerun. Docs-only PRs pass the job in seconds via the language detection
+    matrix.
+    """
+    codeql_result = env.get("CODEQL_RESULT", "")
+    if codeql_result in ("failure", "cancelled"):
+        add_reason(
+            reasons,
+            f"CodeQL security scan ended as '{codeql_result}'. If the 'Fail on alerts introduced by this PR'"
+            " step failed, this PR introduces new code scanning alert(s): open the failed"
+            " 'codeql (<language>)' job above and fix the flagged code. A 'cancelled' result means a"
+            " timeout or a superseded run, and a failure in an earlier step (paths-filter/init/analyze) is"
+            " an infrastructure error. Alerts already open on the base branch are not counted.",
         )
 
 
@@ -409,6 +444,7 @@ def collect_reasons(env: Mapping[str, str]) -> list[str]:
 
     report_pre_commit(env, reasons)
     report_cpu_ut(env, reasons)
+    report_codeql(env, reasons)
     report_codeowners(env, reasons)
 
     if pre_commit_result == "success":
@@ -435,7 +471,14 @@ def collect_reasons(env: Mapping[str, str]) -> list[str]:
             if not has_main2main and not has_ready_precise:
                 report_unlabeled(env, reasons)
             else:
-                report_npu_e2e(env, reasons)
+                # The E2E jobs are skipped on purpose when the codeql
+                # security scan failed; do not report their skipped results
+                # as failures (the codeql reason is already reported above).
+                # An unset CODEQL_RESULT (workflow predates the codeql job)
+                # leaves the E2E checks untouched.
+                codeql_result = env.get("CODEQL_RESULT", "")
+                if not codeql_result or codeql_result == "success":
+                    report_npu_e2e(env, reasons)
     return reasons
 
 

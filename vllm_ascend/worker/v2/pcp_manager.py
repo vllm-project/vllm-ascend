@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -193,6 +194,11 @@ class AscendPCPManager(PCPManager):
             # the scheduled tokens that upstream assigns to rank segments.
             # _pad_hidden_restore_idx writes both scheduled and padding rows.
             self._hidden_restore_idx_buffer = torch.empty(max_num_tokens, dtype=torch.int64, device=device)
+
+    def should_partition_profile(self, is_profile: bool) -> bool:
+        # NPUModelRunner.profile_run already computes a rank-local budget
+        # including replicated requests and graph padding. Do not shard it twice.
+        return False
 
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
         super().set_block_tables(block_tables)
@@ -418,7 +424,7 @@ class AscendPCPManager(PCPManager):
                     prefill_runs_as_decode,
                 )
             }
-            local_flags = np.zeros(local_batch.num_reqs_after_padding, dtype=np.bool_)
+            local_flags: npt.NDArray[np.bool_] = np.zeros(local_batch.num_reqs_after_padding, dtype=np.bool_)
             local_flags[: local_batch.num_reqs] = np.fromiter(
                 (global_flags[int(req_state)] for req_state in local_batch.idx_mapping_np[: local_batch.num_reqs]),
                 dtype=np.bool_,
