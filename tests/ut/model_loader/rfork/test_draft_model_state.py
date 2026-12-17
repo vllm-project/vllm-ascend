@@ -112,6 +112,7 @@ def deepseek_dspark(request, monkeypatch, eagle_utils):
             self.model.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(backend=None))
             self.model.num_dspark_layers = layers
             self.model.get_expert_mapping = lambda **kwargs: []
+            self.model.confidence_head = None
             self.model.embed_tokens = torch.nn.Embedding(2, 2)
             self.lm_head = torch.nn.Linear(2, 2, bias=False)
 

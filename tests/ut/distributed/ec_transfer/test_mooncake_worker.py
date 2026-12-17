@@ -1,9 +1,9 @@
 import ctypes
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import replace
 from functools import partial
 from threading import Event, RLock
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
@@ -18,7 +18,10 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeConnectorMetadata,
     AsyncStoreGetExecutor,
 )
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import AscendProducerMemoryPool
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
+    AscendProducerMemoryPool,
+    AscendStagedSources,
+)
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import (
     AscendDeferredStoreBackend,
     PreparedStorePut,
@@ -108,7 +111,7 @@ def test_p2p_sends_whole_tensors_once_per_session():
 
     worker._run_fanout = MagicMock(side_effect=run_fanout)
 
-    worker._write_staged_sources([first, second], ready, staged, [], [])
+    worker._write_staged_sources([first, second], ready, cast(AscendStagedSources, staged), [], [])
 
     assert worker._transfer.write.call_args_list == [
         call("session-a", [100, 200], [1000, 2000], [10, 7]),
@@ -128,6 +131,7 @@ def _make_vllm_config(producer=False):
     parallel_config.pipeline_parallel_size = 1
     parallel_config.data_parallel_size = 1
     parallel_config.data_parallel_index = 0
+    parallel_config.prefill_context_parallel_size = 1
 
     ec_config = vllm_config.ec_transfer_config
     ec_config.is_ec_producer = producer
@@ -161,7 +165,7 @@ def test_consumed_async_hit_binds_an_earlier_push_without_repeating_spec():
         "current-hit",
         "miss",
     }
-    worker._bind_push_source = MagicMock()
+    worker._bind_push_source = MagicMock()  # type: ignore[method-assign]
     store = MagicMock(namespace="namespace")
     encoder_cache = {
         "deferred-hit": MagicMock(),
@@ -196,7 +200,7 @@ def test_async_step_without_sync_reads_progresses_while_get_lock_is_held(candida
     worker = _make_lifecycle_worker()
     worker._async_store_get = MagicMock(enabled=True)
     worker._async_store_get.consume.return_value = {"image"} if candidate_state == "consumed" else set()
-    worker._bind_deferred_store_hits = MagicMock()
+    worker._bind_deferred_store_hits = MagicMock()  # type: ignore[method-assign]
     store = MagicMock(namespace="namespace")
     worker._output_store = store
     client = store.store_client
@@ -222,7 +226,12 @@ def test_async_step_without_sync_reads_progresses_while_get_lock_is_held(candida
         finally:
             client._get_io_lock.release()
 
-    upstream.assert_called_once_with(replace(metadata, store_candidates={}), cache)
+    expected_metadata = AscendECMooncakeConnectorMetadata(
+        pushes=metadata.pushes,
+        store_get_requests=metadata.store_get_requests,
+        store_candidates={},
+    )
+    upstream.assert_called_once_with(expected_metadata, cache)
     worker._bind_deferred_store_hits.assert_called_once()
     client.get_payload_callback.assert_not_called()
     store.resolve_inputs.assert_not_called()
@@ -235,7 +244,7 @@ def test_async_lookup_suppression_keeps_backend_visible_to_prepared_writer():
     worker = _make_lifecycle_worker()
     worker._async_store_get = MagicMock(enabled=True)
     worker._async_store_get.consume.return_value = set()
-    worker._bind_deferred_store_hits = MagicMock()
+    worker._bind_deferred_store_hits = MagicMock()  # type: ignore[method-assign]
     worker._run_fanout = MagicMock()
     store = MagicMock(namespace="namespace")
     worker._output_store = store
@@ -256,8 +265,9 @@ def test_async_lookup_suppression_keeps_backend_visible_to_prepared_writer():
         step = model.submit(worker._start_save_caches_with_async_store_get, store, metadata, {})
         try:
             assert entered.wait(timeout=3)
-            puts = [MagicMock()]
-            assert worker._write_staged_sources([], [], SimpleNamespace(tensors=[]), puts, [])
+            puts = [cast(PreparedStorePut, MagicMock())]
+            staged = cast(AscendStagedSources, SimpleNamespace(tensors=[]))
+            assert worker._write_staged_sources([], [], staged, puts, [])
             store.submit_prepared_batch.assert_called_once_with(puts)
         finally:
             written.set()
@@ -270,9 +280,9 @@ def test_async_step_sync_bypass_keeps_scoped_payload_callback():
     worker = _make_lifecycle_worker()
     worker._async_store_get = MagicMock(enabled=True)
     worker._async_store_get.consume.return_value = set()
-    worker._bind_deferred_store_hits = MagicMock()
-    worker._bind_push_source = MagicMock()
-    worker._send_loaded_payloads = MagicMock(return_value=[])
+    worker._bind_deferred_store_hits = MagicMock()  # type: ignore[method-assign]
+    worker._bind_push_source = MagicMock()  # type: ignore[method-assign]
+    worker._send_loaded_payloads = MagicMock(return_value=[])  # type: ignore[method-assign]
     store = MagicMock(namespace="namespace")
     worker._output_store = store
     client = store.store_client
@@ -821,7 +831,7 @@ def test_all_store_topologies_bind_fixed_pool_before_services(topology):
     backend = MagicMock()
     sequence = MagicMock()
     sequence.attach_mock(worker._transfer.ensure_initialized, "initialize")
-    sequence.attach_mock(worker._producer_memory.ensure_prepared, "prepare")
+    sequence.attach_mock(cast(MagicMock, worker._producer_memory).ensure_prepared, "prepare")
     sequence.attach_mock(client.bind_staging_buffer, "bind")
     retained = len(worker_module._PROCESS_LIFETIME_EC_OWNERS)
     with (
@@ -884,12 +894,13 @@ def test_store_shutdown_joins_memory_reclamation_callbacks_before_close():
 
     client.put_prepared_tensors.side_effect = lambda items: (put(), [0] * len(items))[1]
     client.batch_exists.return_value = [False]
-    worker._producer_memory.release = MagicMock(side_effect=reclaim)
+    worker._producer_memory.release = MagicMock(side_effect=reclaim)  # type: ignore[method-assign]
     tensor = MagicMock()
     tensor.untyped_storage.return_value.nbytes.return_value = 128
     backend._step_candidates = {"first"}
     backend.save_output("first", tensor)
     ticket = backend.prepare_saves(["first"]).get("first")
+    assert ticket is not None
     store_put = PreparedStorePut(ticket, [500], [10], [tensor])
     future = backend.submit_prepared_batch([store_put])
     retained = worker_module._PROCESS_LIFETIME_EC_OWNERS
@@ -997,8 +1008,8 @@ def test_direct_get_batch_writes_multiple_payloads_in_one_native_call():
         [1000, 1100],
         [payload.nbytes for payload in payloads.values()],
     )
-    worker._producer_memory.stage_wait.assert_not_called()
-    worker._producer_memory.stage_with_headers.assert_not_called()
+    cast(MagicMock, worker._producer_memory).stage_wait.assert_not_called()
+    cast(MagicMock, worker._producer_memory).stage_with_headers.assert_not_called()
     worker._notify_completions.assert_called_once()
     assert all(record.source_tensor is None for record in records)
     manager.poll()
@@ -1008,7 +1019,7 @@ def test_direct_get_batch_writes_multiple_payloads_in_one_native_call():
 def test_shutdown_drains_direct_get_tasks_before_returning():
     worker = _make_lifecycle_worker()
     worker._output_store = None
-    worker._retain_native_owners = MagicMock()
+    worker._retain_native_owners = MagicMock()  # type: ignore[method-assign]
     started, release, draining = Event(), Event(), Event()
 
     def send():
@@ -1086,7 +1097,7 @@ def test_async_get_scopes_payload_callback_and_restores_it(outcome):
 @pytest.mark.parametrize("fatal_get", [False, True])
 def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles(fatal_get):
     worker = _make_lifecycle_worker()
-    worker._retain_native_owners = MagicMock()
+    worker._retain_native_owners = MagicMock()  # type: ignore[method-assign]
     worker._async_store_get = MagicMock()
     worker._get_executor = MagicMock()
     order = []
@@ -1094,7 +1105,7 @@ def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles(f
     def finish_get():
         order.append("get")
         worker._control_executor.shutdown.assert_not_called()
-        worker._get_executor.shutdown.assert_not_called()
+        cast(MagicMock, worker._get_executor).shutdown.assert_not_called()
         worker._control_client.close.assert_not_called()
         if fatal_get:
             raise RuntimeError("fatal GET")

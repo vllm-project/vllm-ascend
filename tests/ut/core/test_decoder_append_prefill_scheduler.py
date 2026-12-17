@@ -72,7 +72,7 @@ def scheduler_dependencies(monkeypatch):
     monkeypatch.setattr(
         sched_base_mod,
         "KVCacheManager",
-        lambda **kwargs: Mock(coordinator=Mock(single_type_managers=[])),
+        lambda **kwargs: Mock(coordinator=Mock(single_type_managers=[]), group_block_sizes=(16,)),
     )
     monkeypatch.setattr(sched_base_mod, "EventPublisherFactory", SimpleNamespace(create=lambda *args: Mock()))
     monkeypatch.setattr(
@@ -186,6 +186,7 @@ def make_scheduler(cls):
                     prefix_replay_tokens=0,
                     kv_cache_spec=SimpleNamespace(prefix_replay_tokens=0),
                     manager_config=SimpleNamespace(params=None),
+                    manager_cls=FullAttentionManager,
                 )
             ],
             has_mamba_layers=False,
@@ -206,6 +207,7 @@ def make_scheduler(cls):
     manager.defers_hit.return_value = False
     manager.allocate_slots.return_value = empty_blocks
     manager.coordinator.get_num_blocks_to_allocate.return_value = 0
+    manager.get_request_remaining_blocks.return_value = 0
     manager.get_num_common_prefix_blocks.return_value = [0]
     manager.take_boundary_state_offloads.return_value = {}
     manager.take_kv_cache_block_copies.return_value = ([], [])
@@ -716,9 +718,13 @@ def test_recompute_builds_auxiliary_metadata_for_local_hit(combined):
     req.block_hashes = [b"a", b"b", b"c", b"d"]
     manager = combined.kv_cache_manager
     manager.block_pool.hash_block_size = 8
+    manager.hash_block_size = 8
     manager.block_pool.get_cached_block.side_effect = [[object()], None]
+    manager.has_cached_block.side_effect = [[object()], None]
     manager.coordinator.full_attention_group_id = 0
     manager.coordinator.single_type_managers = [SimpleNamespace(block_size=16, block_pool=manager.block_pool)]
+    manager.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(manager_cls=FullAttentionManager)])
+    manager.group_block_sizes = (16,)
     connector_cls = getattr(
         aux_connector, "InlineAuxOutputSchedulerConnector", aux_connector.AuxOutputSchedulerConnector
     )
