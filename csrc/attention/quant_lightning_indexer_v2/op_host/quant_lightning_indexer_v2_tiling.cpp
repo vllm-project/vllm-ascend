@@ -458,12 +458,22 @@ ge::graphStatus QLIV2InfoParser::CheckAttrParaInfo()
                 OP_LOGE(opName_, "Local candidates require candidate_mode=3 (off)."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF((candidateMode != CANDIDATE_MODE_SOURCE) && (candidateMode != CANDIDATE_MODE_CONSUMER) &&
-                    (candidateMode != CANDIDATE_MODE_OFF),
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "candidate_mode",
-                                                      std::to_string(candidateMode),
-                                                      "Candidate_mode only supports 1(source), 2(consumer) or 3(off)"),
+                    (candidateMode != CANDIDATE_MODE_OFF) && (candidateMode != CANDIDATE_MODE_ORDERED),
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "candidate_mode", std::to_string(candidateMode),
+                                                      "Expected 1(source), 2(consumer), 3(off) or 4(ordered)"),
                 return ge::GRAPH_FAILED);
-    if (candidateMode != CANDIDATE_MODE_OFF) {
+    if (candidateMode == CANDIDATE_MODE_ORDERED) {
+        OP_CHECK_IF(npuArch_ != NpuArch::DAV_3510 || *opParamInfo_.sparseCount != SPARSE_LIMIT ||
+                        *opParamInfo_.quantMode != QUANT_MODE_FP8 || *opParamInfo_.returnValue != 0 ||
+                        *opParamInfo_.sparseMode != SPARSE_MODE_LOWER || *opParamInfo_.cmpRatio != 1 ||
+                        layout_query != "TND" || layout_key != "PA_BBND" ||
+                        opParamInfo_.cuSeqLensQ.tensor == nullptr || opParamInfo_.sequsedK.tensor == nullptr ||
+                        opParamInfo_.blockTable.tensor == nullptr || opParamInfo_.metadata.tensor == nullptr ||
+                        opParamInfo_.candidateTopkIndex.tensor != nullptr || opParamInfo_.candidateBlockLength.tensor != nullptr ||
+                        opParamInfo_.outputIdxOffset.tensor != nullptr,
+                    OP_LOGE(opName_, "Ordered QLI requires Ascend950 causal TND/PA_BBND FP8 with K=2048 and V2 metadata."),
+                    return ge::GRAPH_FAILED);
+    } else if (candidateMode != CANDIDATE_MODE_OFF) {
         // candidate 功能当前仅在 arch22 (910b/910_93) 实现
         OP_CHECK_IF(npuArch_ == NpuArch::DAV_3510,
                     OP_LOGE(opName_, "candidate_mode only supported on ascend910b/ascend910_93."),
@@ -718,10 +728,13 @@ ge::graphStatus QLIV2InfoParser::GetAndCheckInOutDataType()
                             "When the dtype of query is int8, the dtype of w must be float16"),
                         return ge::GRAPH_FAILED);
         } else {
-            OP_CHECK_IF(weightsType_ != ge::DT_FLOAT,
+            const bool orderedBf16 = opParamInfo_.candidateMode != nullptr &&
+                                     *opParamInfo_.candidateMode == CANDIDATE_MODE_ORDERED &&
+                                     weightsType_ == ge::DT_BF16;
+            OP_CHECK_IF(weightsType_ != ge::DT_FLOAT && !orderedBf16,
                         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                             opName_, "w", QLIV2DataTypeToSerialString(weightsType_).c_str(),
-                            "When the dtype of query is not int8, the dtype of w must be float"),
+                            "Expected float weights or bfloat16 weights in ordered FP8 mode"),
                         return ge::GRAPH_FAILED);
         }
     }
@@ -1240,6 +1253,10 @@ ge::graphStatus QLIV2InfoParser::GetS2SizeForPageAttention()
         return ge::GRAPH_FAILED);
 
     maxBlockNumPerBatch_ = opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(1);
+    // Mode 4 reserves bit 30 for the final cutoff ties. Never alias a real token ID.
+    OP_CHECK_IF(opParamInfo_.candidateMode && *opParamInfo_.candidateMode == CANDIDATE_MODE_ORDERED &&
+                    static_cast<uint64_t>(maxBlockNumPerBatch_) * blockSize_ > (1ULL << 30),
+                OP_LOGE(opName_, "Ordered QLI needs paged logical IDs below 2^30."), return ge::GRAPH_FAILED);
     s2Size_ = maxBlockNumPerBatch_ * blockSize_;
     OP_LOGI(context_->GetNodeName(), "maxBlockNumPerBatch_ is %d, blockSize_ is %d, s2Size_ is %d",
             maxBlockNumPerBatch_, blockSize_, s2Size_);
@@ -1421,14 +1438,17 @@ ge::graphStatus QLIV2InfoParser::ValidateInputShapesMatch()
         outN2Dim = DIM_IDX_TWO;
     }
     // -----------------------check N1-------------------
-    OP_CHECK_IF((opParamInfo_.weights.shape->GetStorageShape().GetDim(queryWeightsN1Dim) != n1Size_),
+    // Ordered FP8 can read the BF16 weights directly from the tail of the fused [K | W] projection.
+    const auto weightWidth = opParamInfo_.weights.shape->GetStorageShape().GetDim(queryWeightsN1Dim);
+    const bool fusedProjection = weightsType_ == ge::DT_BF16 && weightWidth == headDim_ + n1Size_;
+    OP_CHECK_IF(weightWidth != n1Size_ && !fusedProjection,
                 OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                     opName_, "q and w",
                     ShapeToStringForLog(opParamInfo_.query.shape->GetStorageShape()) + " and " +
                         ShapeToStringForLog(opParamInfo_.weights.shape->GetStorageShape()),
-                    "BSND case the head num of q, w are " + std::to_string(n1Size_) + ", " +
-                        std::to_string(opParamInfo_.weights.shape->GetStorageShape().GetDim(queryWeightsN1Dim)) +
-                        " respectively, they must be same"),
+                    "Expected w width " + std::to_string(n1Size_) +
+                        (weightsType_ == ge::DT_BF16 ? " or " + std::to_string(headDim_ + n1Size_) : "") +
+                        ", got " + std::to_string(weightWidth)),
                 return ge::GRAPH_FAILED);
     // -----------------------check D-------------------
     OP_CHECK_IF(
@@ -2021,6 +2041,9 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
     tilingData_.set_cpWorld(tilingInfo->cpWorld);
     tilingData_.set_cpRank(tilingInfo->cpRank);
     tilingData_.set_cpInterleaveSize(tilingInfo->cpInterleaveSize);
+    const auto &weights = tilingInfo->opParamInfo.weights;
+    tilingData_.set_bf16WeightStride(weights.desc->GetDataType() == ge::DT_BF16 ?
+        static_cast<uint32_t>(weights.shape->GetStorageShape().GetDim(1)) : 0U);
     tilingData_.SaveToBuffer(context_->GetRawTilingData()->GetData(), context_->GetRawTilingData()->GetCapacity());
     context_->GetRawTilingData()->SetDataSize(tilingData_.GetDataSize());
 

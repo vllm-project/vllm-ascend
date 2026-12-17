@@ -1,0 +1,164 @@
+--- a/op_host/checkers/base_checker.cpp
++++ b/op_host/checkers/base_checker.cpp
+@@ -19,4 +19,6 @@
+ #include "graph/utils/type_utils.h"
+ #include "log/log.h"
++
++#include "../lightning_indexer_bf_ordered_s2_log.h"
+
+ namespace optiling {
+--- a/op_host/checkers/liv2_checker.cpp
++++ b/op_host/checkers/liv2_checker.cpp
+@@ -19,4 +19,6 @@
+ #include "graph/utils/type_utils.h"
+ #include "log/log.h"
++
++#include "../lightning_indexer_bf_ordered_s2_log.h"
+
+ namespace optiling {
+--- a/op_host/lightning_indexer_bf_ordered_s2_tiling.cpp
++++ b/op_host/lightning_indexer_bf_ordered_s2_tiling.cpp
+@@ -22,4 +22,6 @@
+ using std::map;
+ using std::string;
++#include "lightning_indexer_bf_ordered_s2_log.h"
++
+ namespace optiling {
+ constexpr uint32_t BATCH_MODE_SCHEDULE = 1;
+--- a/op_kernel/arch35/common/lightning_indexer_bf_ordered_s2_base_arch35.h
++++ b/op_kernel/arch35/common/lightning_indexer_bf_ordered_s2_base_arch35.h
+@@ -44,4 +44,5 @@
+     uint32_t workspaceIdx = 0U; // 当前AIV核上规约任务的索引
+     uint32_t workspaceNum = 0U; // 当前AIV核上规约任务的S2切分数量
++    int64_t visibleFirst = 0;
+     uint32_t mStart = 0U;
+     uint32_t mNum = 0U;
+--- a/op_kernel/arch35/lightning_indexer_bf_ordered_s2_kernel_arch35.h
++++ b/op_kernel/arch35/lightning_indexer_bf_ordered_s2_kernel_arch35.h
+@@ -391,4 +391,8 @@
+         liV2LoadInfo.workspaceNum = metadataGm.GetValue(ldWorkspaceNumIndex);
+         liV2LoadInfo.mStart = metadataGm.GetValue(ldMstartIndex);
++        uint32_t qLen, kLen, rawLen;
++        GetS1S2ActualSeqLen(liV2LoadInfo.bIdx, qLen, kLen, rawLen);
++        liV2LoadInfo.visibleFirst = static_cast<int64_t>(kLen) - qLen + 1 +
++                                    liV2LoadInfo.mIdx * liV2KernelConstInfo.s1BaseSize;
+         liV2LoadInfo.mNum = metadataGm.GetValue(ldMNumIndex);
+         uint64_t actualSeqQPrefixSum = 0;
+--- a/op_kernel/arch35/lightning_indexer_bf_ordered_s2_service_vector_arch35.h
++++ b/op_kernel/arch35/lightning_indexer_bf_ordered_s2_service_vector_arch35.h
+@@ -905,4 +905,20 @@
+     for (uint32_t j = 0; j < liv2LdInfo_.mNum; j++) {
+         WaitFlag<HardEvent::MTE3_V>(TOPK_MTE3_V_EVENT);
++        const int64_t visible = liv2LdInfo_.visibleFirst + liv2LdInfo_.mStart + j;
++        if (visible < static_cast<int64_t>(liv2TopkCount_)) {
++            const uint32_t count = visible > 0 ? static_cast<uint32_t>(visible) : 0;
++            Duplicate(liv2IndicesOutLocal_.ReinterpretCast<int32_t>(), -1, liv2TopkCount_);
++            PipeBarrier<PIPE_V>();
++            if (count > 0) {
++                AscendC::CreateVecIndex(liv2IndicesOutLocal_.ReinterpretCast<int32_t>(), 0, count);
++            }
++            SetFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
++            WaitFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
++            const uint64_t offset = liv2LdInfo_.indiceOutCoreOffset +
++                (liv2LdInfo_.mStart + j) * liv2ConstInfo_.kHeadNum * liv2TopkCount_;
++            AscendC::DataCopyPad(liv2IndiceOutGm[offset], liv2IndicesOutLocal_.ReinterpretCast<int32_t>(), copyOutParams);
++            SetFlag<HardEvent::MTE3_V>(TOPK_MTE3_V_EVENT);
++            continue;
++        }
+         for (uint32_t i = 0; i < ldProcessNum; i++) {
+             // 读取数据段过长
+@@ -958,5 +974,5 @@
+
+             liv2TopkOp_.LdTopK(liv2MrgValueLocal_, liv2LdIndexLocal_, liv2IndicesOutLocal_, liv2ScoreOutLocal_,
+-                               s2LenAlign, j, ldProcessNum);
++                               s2LenAlign, i, ldProcessNum);
+             if (liv2TopkCountAlign256_ != liv2TopkCount_) {
+                 uint64_t mask[1];
+--- a/op_kernel/arch35/vf/lightning_indexer_bf_ordered_s2_topk.h
++++ b/op_kernel/arch35/vf/lightning_indexer_bf_ordered_s2_topk.h
+@@ -22,4 +22,23 @@
+
+ namespace liV2Topk {
++// The final cutoff must be tested on the native uint32 score before BF16 rounding.
++__simd_vf__ inline void MarkCutoffTokens(__ubuf__ uint32_t *indices, __ubuf__ uint32_t *scores,
++                                       __ubuf__ uint32_t *cutoff, uint16_t loops)
++{
++    namespace R = AscendC::Reg;
++    R::MaskReg all = R::CreateMask<uint32_t, R::MaskPattern::ALL>();
++    R::RegTensor<uint32_t> threshold, score, token, tagged, chosen;
++    R::MaskReg equal;
++    R::LoadAlign<uint32_t, R::LoadDist::DIST_BRC_B32>(threshold, cutoff);
++    for (uint16_t n = 0; n < loops; ++n) {
++        R::LoadAlign(token, indices + n * 64);
++        R::LoadAlign(score, scores + n * 64);
++        R::Compare<uint32_t, AscendC::CMPMODE::EQ>(equal, score, threshold, all);
++        R::Adds(tagged, token, static_cast<uint32_t>(1U << 30), all);
++        R::Select(chosen, tagged, token, equal);
++        R::StoreAlign(indices + n * 64, chosen, all);
++    }
++}
++
+ template <typename T>
+ class LIV2Topk {
+@@ -70,5 +89,5 @@
+                                                     s2SeqLen);
+             } else {
+-                liV2Topkb32gather::LiV2TopKVF<false>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal,
++                liV2Topkb32gather::LiV2TopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal,
+                                                      idx0Local, idx1Local, idx2Local, idx3Local, nkValueLocal, liV2TopK,
+                                                      s2SeqLen);
+@@ -109,4 +128,11 @@
+             }
+         }
++        if (!isNeedLD && loopIdx + 1 == s2LoopNum) {
++            PipeBarrier<PIPE_V>();
++            MarkCutoffTokens((__ubuf__ uint32_t *)liV2IndicesOut.GetPhyAddr(),
++                             (__ubuf__ uint32_t *)hisValueLocal.GetPhyAddr(),
++                             (__ubuf__ uint32_t *)nkValueLocal.GetPhyAddr(), liV2TopK / 64);
++            PipeBarrier<PIPE_V>();
++        }
+         // indices加偏移
+         if (outputIdxOffset != 0) {
+@@ -123,4 +149,11 @@
+         PipeBarrier<PIPE_V>();
+         liV2Topkb32gather::LiV2TopKLDGatherVF(liV2IndicesOut, tmpIndexLocal, indexLocal, liV2TopK);
++        if (loopIdx + 1 == s2LoopNum) {
++            PipeBarrier<PIPE_V>();
++            MarkCutoffTokens((__ubuf__ uint32_t *)liV2IndicesOut.GetPhyAddr(),
++                             (__ubuf__ uint32_t *)hisValueLocal.GetPhyAddr(),
++                             (__ubuf__ uint32_t *)nkValueLocal.GetPhyAddr(), liV2TopK / 64);
++            PipeBarrier<PIPE_V>();
++        }
+     }
+
+--- a/op_kernel/arch35/vf/vf_topk_gather_v2.h
++++ b/op_kernel/arch35/vf/vf_topk_gather_v2.h
+@@ -19,4 +19,6 @@
+ #include "../common/vf/vf_topk_base_v2.h"
+
++#include "quant_lightning_indexer_v2_ordered_topk.h"
++
+ namespace liV2Topkb32gather {
+ using liV2TopkCommon::IndicesAddOffset;
+@@ -308,4 +310,9 @@
+     Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_BRC_B32>(liV2Idx3, idx3Buf);
+
++    Reg::RegTensor<uint32_t> tieQuota;
++    Reg::Gather(tieQuota, histogramsBuf, liV2Idx3, liV2PregB32);
++    Reg::Sub(tieQuota, tieQuota, liV2BtmK3, liV2PregB32);
++    Reg::Adds(tieQuota, tieQuota, static_cast<uint32_t>(1), liV2PregB32);
++    Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM>(idx0Buf + 64, tieQuota, liV2PregB32);
+     Reg::ShiftLefts(liV2Idx0, liV2Idx0, (int16_t)24, liV2PregB32);
+     Reg::ShiftLefts(liV2Idx1, liV2Idx1, (int16_t)16, liV2PregB32);
+@@ -510,9 +517,6 @@
+     int32_t count = LIV2Common::Align(topK, (uint32_t)64) - topK / 64 * 64;
+     AscendC::Duplicate(tmpIdxLocal[topK / 64 * 64], (uint32_t)(0), count);
+-    // 输出大于k-value的值idx
+-    FindIdxGTOutputVFImpl(liV2TmpIdxBuf, liV2InputValueBuf, (uint32_t)(0), liV2NkValueBuf, liV2InputLoopNum);
+-    // 输出等于k-value的值idx
+-    FindIdxEQOutputVFImpl(liV2TmpIdxBuf, liV2InputValueBuf, (uint32_t)(0), liV2NkValueBuf, liV2InputLoopNum);
+-
++    qliV2OrderedTopk::SelectOrderedIndicesVFImpl<uint32_t>(
++        liV2TmpIdxBuf, liV2InputValueBuf, liV2NkValueBuf, liV2Idx0Buf + 64, liV2InputLoopNum);
+     if constexpr (ISOUTVALUE) {
+         FindValueOutputVFImpl(liV2OutputValueBuf, liV2InputValueBuf, liV2TmpIdxBuf, liV2TopkLoopNum);

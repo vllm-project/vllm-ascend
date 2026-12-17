@@ -36,6 +36,19 @@ set(ARCH_DIRECTORY                ""                           CACHE   STRING   
 set(VENDOR_NAME                   "custom"                     CACHE   STRING   "vendor name")
 set(ASCEND_ALL_COMPUTE_UNIT       "ascend310p;ascend910b;ascend910_93;ascend950;kirinx90" CACHE STRING "all soc list")
 
+# Materialize the BF16 operator before the op_host discovery and source hashing passes.
+if("lightning_indexer_bf_ordered_s2" IN_LIST ASCEND_OP_NAME OR
+   ("ascend950" IN_LIST ASCEND_COMPUTE_UNIT AND "${ASCEND_OP_NAME}" MATCHES "^(all|ALL)?$"))
+    set(bf16_src "${CMAKE_CURRENT_SOURCE_DIR}/attention/lightning_indexer_bf_ordered_s2/ordered")
+    file(GLOB bf16_inputs CONFIGURE_DEPENDS "${bf16_src}/*.py" "${bf16_src}/*.patch" "${bf16_src}/*.h")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${bf16_inputs})
+    execute_process(COMMAND python3 "${bf16_src}/prepare.py" "${CANN_3RD_LIB_PATH}"
+                    RESULT_VARIABLE bf16_status)
+    if(NOT bf16_status EQUAL 0)
+        message(FATAL_ERROR "Failed to prepare ordered BF16 LightningIndexer sources")
+    endif()
+endif()
+
 set(SOC_VERSION_LIST ascend310p ascend910b ascend910_93 ascend950 kirinx90)
 set(ARCH_DIRECTORY_LIST arch22 arch32 arch32 arch35 arch32)
 

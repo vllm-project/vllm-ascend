@@ -174,6 +174,7 @@ __simd_vf__ void HistogramsLowVFImpl(__ubuf__ uint32_t *histogramsBuf, __ubuf__ 
     Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_INTLV_B32>(histogramsBuf + 128, cout1U32Even, cout1U32Odd, pregB32);
 }
 
+template <bool ORDERED>
 __simd_vf__ void FindKthVFImpl(__ubuf__ uint32_t *kValue, __ubuf__ uint32_t *histogramsBuf,
                                __ubuf__ uint32_t *idxHighBuf, __ubuf__ uint32_t *idxLowBuf)
 {
@@ -184,6 +185,7 @@ __simd_vf__ void FindKthVFImpl(__ubuf__ uint32_t *kValue, __ubuf__ uint32_t *his
 
     Reg::ClearSpr<AscendC::SpecialPurposeReg::AR>();
 
+    __ubuf__ uint32_t *lowBase = idxLowBuf;
     Reg::UnalignRegForStore alignIdxLow;
 
     Reg::RegTensor<uint32_t> btmK;
@@ -210,7 +212,21 @@ __simd_vf__ void FindKthVFImpl(__ubuf__ uint32_t *kValue, __ubuf__ uint32_t *his
     Reg::RegTensor<uint32_t> idxHigh;
     Reg::RegTensor<uint32_t> idxLow;
     Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_BRC_B8>(idxHigh, idxHighBuf);
-    Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_BRC_B16>(idxLow, idxLowBuf);
+    if constexpr (ORDERED) {
+        Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_BRC_B16>(idxLow, lowBase);
+        // The low-byte CDF is already in UB. A single gather gives the
+        // zero-based rank of the last tie, without reducing 256 bins again.
+        Reg::RegTensor<uint32_t> bin;
+        Reg::RegTensor<uint32_t> cdf;
+        Reg::RegTensor<uint32_t> tieIndex;
+        Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_BRC_B32>(bin, lowBase);
+        Reg::Gather(cdf, histogramsBuf, bin, pregB32);
+        Reg::Sub(tieIndex, cdf, btmK, pregB32);
+        // The high byte is already live in idxHigh. Reuse a disjoint register line.
+        Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM>(idxHighBuf + 64, tieIndex, pregB32);
+    } else {
+        Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_BRC_B16>(idxLow, idxLowBuf);
+    }
 
     Reg::RegTensor<uint16_t> idxTmp;
     Reg::Duplicate(idxTmp, 0xff00);
@@ -221,6 +237,128 @@ __simd_vf__ void FindKthVFImpl(__ubuf__ uint32_t *kValue, __ubuf__ uint32_t *his
     Reg::Add(idxK, idxHigh, idxLow, pregB16);
 
     Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM_B16>(kValue, idxK, pregB32);
+}
+
+// Adapted from quant_lightning_indexer_ordered_topk.h, SelectOrderedIndicesVFImpl.
+// Copyright (c) 2026 Huawei Technologies Co., Ltd. CANN Open Software License Agreement Version 2.0.
+// outputIdxBuf has candidate capacity: first use it for EQ indices, then for Top-K.
+// vfLoop covers the aligned candidate buffer, including its original padding.
+template <bool TAG_CUTOFF>
+__simd_vf__ inline void SelectOrderedIndicesVFImpl(__ubuf__ uint16_t *outputIdxBuf, __ubuf__ uint16_t *inputValueBuf,
+                                                  __ubuf__ uint32_t *kValue, __ubuf__ uint32_t *tieIndexBuf,
+                                                  uint16_t vfLoop)
+{
+    using T = uint16_t;
+    using IndexType = int16_t;
+    constexpr uint16_t repeatSize = 256 / sizeof(T);
+    constexpr Reg::LoadDist broadcast = Reg::LoadDist::DIST_BRC_B16;
+    Reg::MaskReg mask = Reg::CreateMask<T, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<uint32_t> kthValue;
+    Reg::RegTensor<uint32_t> tieIndex;
+    Reg::LoadAlign<uint32_t, broadcast>(kthValue, kValue);
+    Reg::LoadAlign<uint32_t, broadcast>(tieIndex, tieIndexBuf);
+    __ubuf__ T *scratchBase = outputIdxBuf;
+    Reg::ClearSpr<AscendC::SpecialPurposeReg::AR>();
+    Reg::UnalignRegForStore equalStore;
+    Reg::RegTensor<T> values;
+    Reg::RegTensor<IndexType> indices;
+    Reg::RegTensor<T> packed;
+    Reg::MaskReg equal;
+    for (uint16_t i = 0; i < vfLoop; ++i) {
+        Reg::Arange(indices, i * repeatSize);
+        Reg::LoadAlign<T, Reg::LoadDist::DIST_NORM>(values, inputValueBuf + i * repeatSize);
+        Reg::Compare<T, AscendC::CMPMODE::EQ>(equal, values, (Reg::RegTensor<T> &)kthValue, mask);
+        Reg::Squeeze<T, Reg::GatherMaskMode::STORE_REG>(packed, (Reg::RegTensor<T> &)indices, equal);
+        Reg::StoreUnAlign<T, Reg::PostLiteral::POST_MODE_UPDATE>(outputIdxBuf, packed, equalStore);
+    }
+    Reg::StoreUnAlignPost(outputIdxBuf, equalStore);
+    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+
+    // The last selected tie is EQ[CDF(kth) - residualRank].
+    Reg::RegTensor<T> cutoff;
+    Reg::Gather(cutoff, scratchBase, (Reg::RegTensor<T> &)tieIndex, mask);
+    // Capture the cutoff before overwriting the same UB storage with final indices.
+    Reg::LocalMemBar<Reg::MemType::VEC_LOAD, Reg::MemType::VEC_STORE>();
+    outputIdxBuf = scratchBase;
+    Reg::ClearSpr<AscendC::SpecialPurposeReg::AR>();
+    Reg::UnalignRegForStore store;
+    Reg::MaskReg greater;
+    Reg::MaskReg beforeTieEnd;
+    Reg::MaskReg selected;
+    Reg::RegTensor<T> tieBit;
+    if constexpr (TAG_CUTOFF) {
+        Reg::Duplicate(tieBit, static_cast<T>(0x8000));
+    }
+    for (uint16_t i = 0; i < vfLoop; ++i) {
+        Reg::Arange(indices, i * repeatSize);
+        Reg::LoadAlign<T, Reg::LoadDist::DIST_NORM>(values, inputValueBuf + i * repeatSize);
+        Reg::Compare<T, AscendC::CMPMODE::GT>(greater, values, (Reg::RegTensor<T> &)kthValue, mask);
+        Reg::Compare<T, AscendC::CMPMODE::EQ>(equal, values, (Reg::RegTensor<T> &)kthValue, mask);
+        Reg::Compare<T, AscendC::CMPMODE::LE>(beforeTieEnd, (Reg::RegTensor<T> &)indices, cutoff, mask);
+        Reg::And(equal, equal, beforeTieEnd, mask);
+        Reg::Or(selected, greater, equal, mask);
+        if constexpr (TAG_CUTOFF) {
+            Reg::RegTensor<T> withBit;
+            Reg::RegTensor<T> tagged;
+            Reg::Add(withBit, (Reg::RegTensor<T> &)indices, tieBit, mask);
+            Reg::Select(tagged, withBit, (Reg::RegTensor<T> &)indices, equal);
+            Reg::Squeeze<T, Reg::GatherMaskMode::STORE_REG>(packed, tagged, selected);
+        } else {
+            Reg::Squeeze<T, Reg::GatherMaskMode::STORE_REG>(packed, (Reg::RegTensor<T> &)indices, selected);
+        }
+        Reg::StoreUnAlign<T, Reg::PostLiteral::POST_MODE_UPDATE>(outputIdxBuf, packed, store);
+    }
+    Reg::StoreUnAlignPost(outputIdxBuf, store);
+}
+
+// At most 32768 candidates are visible to a single pass. Only the final
+// pass uses bit 15 of its temporary positions. Resolve the actual logical
+// ID first, then move the tag to bit 30. Earlier stages always store raw IDs.
+enum class IndexSource { DIRECT, HISTORY, LD };
+
+template <IndexSource SOURCE>
+__simd_vf__ inline void PublishTaggedIndicesVF(__ubuf__ uint32_t *out, __ubuf__ uint16_t *positions,
+                                               __ubuf__ uint32_t *history, uint32_t newBase, uint16_t loops)
+{
+    Reg::MaskReg all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<uint32_t> mask;
+    Reg::Duplicate(mask, static_cast<uint32_t>(0x7fff));
+    Reg::RegTensor<uint16_t> raw;
+    Reg::RegTensor<uint32_t> pos;
+    Reg::RegTensor<uint32_t> tag;
+    Reg::RegTensor<uint32_t> mapped;
+    Reg::RegTensor<uint32_t> tagged;
+    for (uint16_t i = 0; i < loops; ++i) {
+        Reg::LoadAlign<uint16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw, positions + i * 64);
+        Reg::And(pos, (Reg::RegTensor<uint32_t> &)raw, mask, all);
+        Reg::ShiftRights(tag, (Reg::RegTensor<uint32_t> &)raw, static_cast<int16_t>(15), all);
+        Reg::ShiftLefts(tag, tag, static_cast<int16_t>(30), all);
+        if constexpr (SOURCE == IndexSource::DIRECT) {
+            Reg::Add(tagged, pos, tag, all);
+        } else if constexpr (SOURCE == IndexSource::LD) {
+            Reg::Gather(mapped, history, pos, all);
+            Reg::Add(tagged, mapped, tag, all);
+        } else {
+            Reg::MaskReg newer;
+            Reg::MaskReg older;
+            Reg::RegTensor<uint32_t> fresh;
+            Reg::Compares<uint32_t, CMPMODE::GT>(newer, pos, static_cast<uint32_t>(2047), all);
+            Reg::Xor(older, newer, all, all);
+            Reg::Gather(mapped, history, pos, older);
+            Reg::Adds(fresh, pos, newBase, newer);
+            Reg::Add(mapped, mapped, fresh, all);
+            Reg::Add(tagged, mapped, tag, all);
+        }
+        Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM>(out + i * 64, tagged, all);
+    }
+}
+
+template <IndexSource SOURCE>
+__aicore__ inline void PublishTaggedIndices(const LocalTensor<uint32_t> &out, const LocalTensor<uint16_t> &positions,
+                                            const LocalTensor<uint32_t> &history, uint32_t newBase, uint32_t topK)
+{
+    PublishTaggedIndicesVF<SOURCE>((__ubuf__ uint32_t *)out.GetPhyAddr(), (__ubuf__ uint16_t *)positions.GetPhyAddr(),
+                                   (__ubuf__ uint32_t *)history.GetPhyAddr(), newBase, static_cast<uint16_t>(topK / 64));
 }
 
 /**
@@ -373,12 +511,12 @@ __aicore__ inline void IndicesAddOffset(const LocalTensor<uint32_t> &indicesOutL
  * @param topK topK元素
  * @param validLen 有效元素个数:QLIV2Common::Align(topkCountAlign256_ + validTrunkLen, (uint32_t)256)
  */
-template <bool ISOUTVALUE> // 是否输出VALUE
+template <bool ISOUTVALUE, bool TAG_CUTOFF = false>
 __aicore__ inline void LiTopKVF(const LocalTensor<uint16_t> &tmpIdxLocal, const LocalTensor<uint16_t> &outputValueLocal,
                                 const LocalTensor<uint16_t> &inputValueLocal,
                                 const LocalTensor<uint32_t> &histogramsLocal, const LocalTensor<uint32_t> &idxHighLocal,
                                 const LocalTensor<uint32_t> &idxLowLocal, const LocalTensor<uint32_t> &nkValueLocal,
-                                uint32_t topK, uint32_t validLen)
+                                uint32_t topK, uint32_t validLen, bool ordered)
 {
     __ubuf__ uint16_t *tmpIdxBuf = (__ubuf__ uint16_t *)tmpIdxLocal.GetPhyAddr();
     __ubuf__ uint16_t *outputValueBuf = (__ubuf__ uint16_t *)outputValueLocal.GetPhyAddr();
@@ -406,14 +544,17 @@ __aicore__ inline void LiTopKVF(const LocalTensor<uint16_t> &tmpIdxLocal, const 
     FindHighTargetBinVFImpl(idxHighBuf, nkValueBuf, histogramsBuf, bottomK);
 
     HistogramsLowVFImpl<uint16_t>(histogramsBuf, inputValueBuf, idxHighBuf, histogramsLoopNum, flag);
-    FindKthVFImpl(nkValueBuf, histogramsBuf, idxHighBuf, idxLowBuf);
-
-    // filter
-    AscendC::Duplicate(tmpIdxLocal, (uint16_t)(0), QLIV2Common::Align(topK, (uint32_t)128));
-    // 输出大于k-value的值idx
-    FindIdxGTOutputVFImpl(tmpIdxBuf, inputValueBuf, (uint32_t)(0), nkValueBuf, inputLoopNum);
-    // 输出等于k-value的值idx
-    FindIdxEQOutputVFImpl(tmpIdxBuf, inputValueBuf, (uint32_t)(0), nkValueBuf, inputLoopNum);
+    if (ordered) {
+        FindKthVFImpl<true>(nkValueBuf, histogramsBuf, idxHighBuf, idxLowBuf);
+        // K=2048 is vector-aligned. Selection writes all K entries.
+        static_assert(!(ISOUTVALUE && TAG_CUTOFF), "Tagged positions must not address the score buffer");
+        SelectOrderedIndicesVFImpl<TAG_CUTOFF>(tmpIdxBuf, inputValueBuf, nkValueBuf, idxHighBuf + 64, inputLoopNum);
+    } else {
+        FindKthVFImpl<false>(nkValueBuf, histogramsBuf, idxHighBuf, idxLowBuf);
+        AscendC::Duplicate(tmpIdxLocal, (uint16_t)(0), QLIV2Common::Align(topK, (uint32_t)128));
+        FindIdxGTOutputVFImpl(tmpIdxBuf, inputValueBuf, (uint32_t)(0), nkValueBuf, inputLoopNum);
+        FindIdxEQOutputVFImpl(tmpIdxBuf, inputValueBuf, (uint32_t)(0), nkValueBuf, inputLoopNum);
+    }
 
     // 是否输出Value
     if constexpr (ISOUTVALUE) {

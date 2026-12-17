@@ -566,8 +566,32 @@ __aicore__ inline void MulWeightAndReduceSum(const LocalTensor<uint16_t> &out_, 
     MulWeightAndReduceSumB16VF(out, qk, weight, kScale, qScale, (uint16_t)gSize);
 }
 
+// FP8 ordered decode. W and qScale are invariant across the entire K shard.
+template <uint16_t ROWS>
+__simd_vf__ void PrepareBf16WeightsVF(__ubuf__ float *dst, __ubuf__ bfloat16_t *src, __ubuf__ float *qScale)
+{
+    constexpr uint16_t STRIDE = UB_BANK_DEPTH_STRIDE / sizeof(float);
+    constexpr static Reg::CastTrait widen = {Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                             Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+    Reg::MaskReg mask16 = Reg::CreateMask<bfloat16_t, Reg::MaskPattern::ALL>();
+    Reg::MaskReg mask32 = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    for (uint16_t i = 0; i < ROWS; ++i) {
+        Reg::RegTensor<bfloat16_t> raw;
+        Reg::RegTensor<float> weight;
+        Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw, src + i * STRIDE * 2);
+        Reg::Cast<float, bfloat16_t, widen>(weight, raw, mask16);
+        if constexpr (ROWS == 2) {
+            Reg::RegTensor<float> scale;
+            Reg::LoadAlign<float>(scale, qScale + i * STRIDE);
+            Reg::Mul(weight, weight, scale, mask32);
+        }
+        Reg::StoreAlign<float, Reg::StoreDist::DIST_NORM>(dst + i * STRIDE, weight, mask32);
+    }
+}
+
 // 计算S1=2
 // float in uint16 out
+template <bool PRESCALED>
 __simd_vf__ void MulWeightAndReduceSum2F32VF(__ubuf__ uint16_t *out0, __ubuf__ uint16_t *out1, __ubuf__ float *qk0,
                                              __ubuf__ float *qk1, uint32_t qkVLStride, __ubuf__ float *weight0,
                                              __ubuf__ float *weight1, __ubuf__ float *weightTemp,
@@ -595,14 +619,16 @@ __simd_vf__ void MulWeightAndReduceSum2F32VF(__ubuf__ uint16_t *out0, __ubuf__ u
                                                              Reg::MaskMergeMode::ZEROING, RoundMode::CAST_ROUND};
 
     Reg::LoadAlign<float>(regW[0], weight0);
-    Reg::LoadAlign<float>(regW[1], weight1);
-    Reg::LoadAlign<float>(regQScale[0], qScale0);
-    Reg::LoadAlign<float>(regQScale[1], qScale1);
-    Reg::Mul(regW[0], regW[0], regQScale[0], maskAllB32);
-    Reg::Mul(regW[1], regW[1], regQScale[1], maskAllB32);
-    // regW[0]与weight1混合使用
-    Reg::StoreAlign<float, Reg::StoreDist::DIST_NORM>(weightTemp, regW[1], maskAllB32);
-    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+    if constexpr (!PRESCALED) {
+        Reg::LoadAlign<float>(regW[1], weight1);
+        Reg::LoadAlign<float>(regQScale[0], qScale0);
+        Reg::LoadAlign<float>(regQScale[1], qScale1);
+        Reg::Mul(regW[0], regW[0], regQScale[0], maskAllB32);
+        Reg::Mul(regW[1], regW[1], regQScale[1], maskAllB32);
+        // regW[0]与weight1混合使用
+        Reg::StoreAlign<float, Reg::StoreDist::DIST_NORM>(weightTemp, regW[1], maskAllB32);
+        Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+    }
     liV2Vector1::DuplicateZero(regSum0, maskAllB32);
     liV2Vector1::DuplicateZero(regSum1, maskAllB32);
 
@@ -766,6 +792,7 @@ __simd_vf__ void MulWeightAndReduceSum2Int32VF(__ubuf__ uint16_t *out0, __ubuf__
     Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out1, regOut[1], maskAllB16);
 }
 
+template <bool PRESCALED = false>
 __aicore__ inline void MulWeightAndReduceSum2(const LocalTensor<uint16_t> &out_, // out    [2, S2Base]     [128   ]
                                               uint32_t outStride,
                                               const LocalTensor<float> &qk_, // q*k^t  [2, G, S2Base]  [64 128]
@@ -791,8 +818,9 @@ __aicore__ inline void MulWeightAndReduceSum2(const LocalTensor<uint16_t> &out_,
     // kScaleStride is zero
     __ubuf__ uint16_t *out1 = out0 + outStride;
 
-    MulWeightAndReduceSum2F32VF(out0, out1, qk0, qk1, qkVLStride, weight0, weight1, weightTemp, qScale0, qScale1,
-                                kScale0, (uint16_t)gSize);
+    MulWeightAndReduceSum2F32VF<PRESCALED>(out0, out1, qk0, qk1, qkVLStride, weight0, weight1,
+                                           PRESCALED ? weight1 : weightTemp, qScale0, qScale1, kScale0,
+                                           (uint16_t)gSize);
 }
 
 __aicore__ inline void MulWeightAndReduceSum2(const LocalTensor<uint16_t> &out_, // out    [2, S2Base]     [128   ]
