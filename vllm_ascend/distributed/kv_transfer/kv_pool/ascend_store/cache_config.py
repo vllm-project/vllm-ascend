@@ -210,6 +210,9 @@ def infer_layerwise_attention_hooks(model_config: Any, kv_cache_config: Any | No
         spec = get_group_layout(group)
         if spec is None:
             return None
+        # Exact type on purpose: FullAttentionSpec subclasses (MLA, window
+        # variants) belong to hooked or undecided families, and isinstance
+        # would misclassify them as plain attention.
         if type(spec) is not FullAttentionSpec:
             return True
     # Reject only on a positive identification of a real plain-attention
