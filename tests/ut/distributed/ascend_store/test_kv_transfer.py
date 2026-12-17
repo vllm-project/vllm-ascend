@@ -1618,6 +1618,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
 
     def test_yuanrong_exists_exception_skips_put_and_completes_save(self):
         backend = YuanrongBackend.__new__(YuanrongBackend)
+        backend._ds_set_param = object()
         backend.store = MagicMock()
         backend.store.batch_is_exist.side_effect = RuntimeError("rpc fail")
         t = KVCacheStoreSendingThread(backend, FakeTokenDatabase(), 16, tp_rank=0, enable_kv_event=True)
