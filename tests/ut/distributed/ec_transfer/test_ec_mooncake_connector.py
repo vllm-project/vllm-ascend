@@ -11,7 +11,9 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import 
 
 @pytest.mark.parametrize("registered", [False, True])
 def test_register_connector_replaces_only_existing_mooncake_entry(registered):
+    # Isolate replacement of the upstream entry from the independent Store registration.
     registry = {"ECMooncakeConnector": object} if registered else {}
+    registry["EMoonCakeStoreConnector"] = object
     with (
         patch.object(ec_transfer_module, "_replace_cpu_connector", return_value=True),
         patch("importlib.import_module") as import_module_mock,
