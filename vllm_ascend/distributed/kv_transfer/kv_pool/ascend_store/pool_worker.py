@@ -2085,15 +2085,10 @@ class KVPoolWorker(BaseKVPoolWorker):
             return False
         physical_keys_per_logical_key = len(keys) // logical_key_count
         physical_keys_per_block = self.num_sub_keys * physical_keys_per_logical_key
-        exists_states = send_thread.lookup(keys)
-        if len(exists_states) != len(keys):
-            logger.error(
-                "Invalid TP-mismatch lookup result count for request %s: expected=%d actual=%d",
-                req_id,
-                len(keys),
-                len(exists_states),
-            )
+        exists_results = send_thread.check_keys_exist(keys, req_id=req_id)
+        if exists_results is None:
             return False
+        exists_states = [value == 1 for value in exists_results]
         missing_indices = [i for i, exists in enumerate(exists_states) if not exists]
         if not missing_indices:
             return True

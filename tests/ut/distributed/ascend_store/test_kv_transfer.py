@@ -41,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    BoundaryPut,
     ChunkedTokenDatabase,
     KeyMetadata,
     LoadSpec,
@@ -1571,14 +1572,62 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         self.assertFalse(t.is_stored_request("r1"))
         self.assertEqual(t.request_queue.unfinished_tasks, 0)
 
+    def test_failed_existence_check_skips_put_and_completes_save(self):
+        for mode in ("regular", "boundary", "prefill_pp"):
+            for outcome in ([-900, -900], [0, -900], [0], RuntimeError("rpc fail")):
+                with self.subTest(mode=mode, outcome=outcome):
+                    is_pp, is_boundary = mode == "prefill_pp", mode == "boundary"
+                    t, store = self._make_thread(
+                        kv_role="kv_consumer" if is_pp else "kv_producer", enable_kv_event=True
+                    )
+                    if is_pp:
+                        t.token_database.partitions = [1, 1]
+                        t._decode_adaptor_prefill_pp = MagicMock(
+                            return_value=(["k0/p0", "k0/p1"], [[1], [2]], [[16], [16]])
+                        )
+                    store.exists = (
+                        MagicMock(side_effect=outcome)
+                        if isinstance(outcome, Exception)
+                        else MagicMock(return_value=outcome)
+                    )
+                    event, event_id = MagicMock(), uuid4().int
+                    n_blocks = 1 if is_pp else 2
+                    req = ReqMeta(
+                        req_id="r-fail",
+                        token_len_chunk=0 if is_boundary else 16 * n_blocks,
+                        block_ids=list(range(1, n_blocks + 1)),
+                        block_hashes=[b"h0", b"h1"][:n_blocks],  # type: ignore[arg-type]
+                        boundary_puts=[BoundaryPut(0, 1, 16), BoundaryPut(0, 2, 32)] if is_boundary else None,
+                        token_ids=None if is_boundary else list(range(16 * n_blocks)),
+                        original_block_size=16,
+                        current_event=event,
+                        event_id=event_id,
+                    )
+                    t.add_stored_request(req)
+                    t.request_queue.put(req)
+                    with self.assertLogs("vllm", level="WARNING"):
+                        t._handle_request(req)
+                    self.assertEqual(store.put_calls, [])
+                    event.synchronize.assert_not_called()
+                    self.assertEqual(t.get_saved_offset("r-fail"), 0)
+                    self.assertEqual(t.get_completed_events(), {event_id: 1})
+                    self.assertEqual(t.get_and_clear_finished_requests(), {"r-fail"})
+                    self.assertEqual(t.get_kv_events(), [])
+                    self.assertEqual(t.request_queue.unfinished_tasks, 0)
+
     def test_invalid_pp_lookup_logs_without_claiming_a_hit(self):
-        t, _ = self._make_thread()
+        t, store = self._make_thread()
         t.kv_role = "kv_consumer"
         t.token_database.partitions = [1, 1]
-        for expanded, exists in (([], []), (["a", "b", "c"], []), (["a", "b", "c", "d"], [True])):
+        for expanded, exists in (
+            ([], []),
+            (["a", "b", "c"], []),
+            (["a", "b", "c", "d"], [1]),
+            (["a", "b", "c", "d"], [1, 0, -900, 1]),
+        ):
             with self.subTest(expanded=expanded, exists=exists):
                 t._decode_adaptor_prefill_pp = MagicMock(return_value=(expanded, [], []))
-                t.lookup = MagicMock(return_value=exists)
+                store.exists = MagicMock(return_value=exists)
                 with self.assertLogs("vllm", level="ERROR"):
                     self.assertIsNone(t.lookup_store_keys(["x", "y"]))
 
