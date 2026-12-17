@@ -10,16 +10,25 @@ from vllm.logger import logger
 from .huginn_config import HuginnConfig
 
 _LIBRARY = Path(__file__).resolve().parents[1] / "libhuginn_c220.so"
-# The four cache-bypassing images encode this alias for reads of the weight tensor.
+# Cache-bypassing kernels encode this alias for reads of the weight tensor.
 _L2_OFFSET = 1 << 44
+_NCHW = 0
 _ND = 2
+LOOPMAX_VOCAB_SIZE = 65536
+LOOPMAX_VOCAB_TILE = 256
 
 # (output tile width, input stage length) in the order expected by the cube kernels.
 _TILES = {
     "qkv_nz": (80, 1056),
     "gate_up_nz": (256, 480),
+    "loopmax_gate_up": (896, 96),
+    "loopmax_qkv": (880, 96),
+    "loopmax_attn_out": (96, 1056),
     "mlp_down_nz": (48, 1792),
+    "loopmax_mlp_down": (96, 1120),
     "adapter_half_fp32": (48, 1760),
+    "loopmax_adapter": (96, 1056),
+    "loopmax_vocab": (LOOPMAX_VOCAB_TILE, 480),
 }
 
 
@@ -48,7 +57,7 @@ def _cache_offset(index: int) -> int | None:
     return offset.value if query(index, ctypes.byref(offset)) == 0 else None
 
 
-def load_kernels(config: HuginnConfig, anchor: torch.Tensor):
+def load_kernels(config: HuginnConfig, anchor: torch.Tensor, *, proposal_rms: bool = False):
     if anchor.device.type != "npu" or not _LIBRARY.is_file():
         return None
     try:
@@ -66,18 +75,22 @@ def load_kernels(config: HuginnConfig, anchor: torch.Tensor):
     except (AttributeError, OSError, RuntimeError) as exc:
         logger.warning("Huginn C220 initialization failed, using standard operators: %s", exc)
         return None
-    logger.info("Enabled Huginn C220 on Ascend910B3 with packed BF16 decode and verified L2 offset.")
+    if proposal_rms:
+        logger.info("Enabled Huginn C220 RMSNorm for LoopMax proposals on Ascend910B3.")
+    else:
+        logger.info("Enabled Huginn C220 on Ascend910B3 with packed BF16 decode and verified L2 offset.")
     return ops
 
 
-def dense_bf16(*tensors: torch.Tensor) -> bool:
+def dense_bf16(*tensors: torch.Tensor, allow_nchw: bool = False) -> bool:
     import torch_npu
 
+    formats = (_ND, _NCHW) if allow_nchw else (_ND,)
     return all(
         t.device.type == "npu"
         and t.dtype == torch.bfloat16
         and t.is_contiguous()
-        and torch_npu.get_npu_format(t) == _ND
+        and torch_npu.get_npu_format(t) in formats
         for t in tensors
     )
 
@@ -107,15 +120,40 @@ def pack_weight(model: torch.nn.Module, name: str, tensor: torch.Tensor) -> None
         return
 
     layer = model.get_submodule(name.removesuffix(".weight"))
+    _pack_linear_weight(layer, tensor, kind)
+
+
+def pack_loopmax_weight(layer: torch.nn.Module, kind: str) -> None:
+    # Pack on the CPU so the stage-major bytes are independent of NPU view formats.
+    _pack_linear_weight(layer, layer.weight.detach().cpu(), f"loopmax_{kind}", buffer="packed_loopmax")
+
+
+def _pack_linear_weight(layer: torch.nn.Module, tensor: torch.Tensor, kind: str, *, buffer: str = "packed") -> None:
     packed = pack_tiles(tensor.to(dtype=torch.bfloat16).contiguous(), *_TILES[kind]).to(layer.weight.device)
     # Refresh existing storage in place so graph replays see reloaded weights.
-    if hasattr(layer, "packed"):
-        layer.packed.copy_(packed)
+    previous = getattr(layer, buffer, None)
+    if previous is None:
+        layer.register_buffer(buffer, packed, persistent=False)
     else:
-        layer.register_buffer("packed", packed, persistent=False)
+        previous.copy_(packed)
 
 
-def project(ops, layer: torch.nn.Linear, x: torch.Tensor, kind: str) -> torch.Tensor:
+def loopmax_vocab_token_ids(records: torch.Tensor) -> torch.Tensor:
+    # Groups cover ascending token ranges, so argmax keeps the earliest tie.
+    best_group = records[:, :, 0].argmax(dim=0, keepdim=True)
+    best_id = records[:, :, 1].gather(0, best_group).squeeze(0)
+    # PyTorch argmax selects the first NaN before considering numeric scores.
+    first_nan_id = records[:, :, 2].amin(dim=0)
+    return torch.where(first_nan_id < LOOPMAX_VOCAB_SIZE, first_nan_id, best_id).long()
+
+
+def project(ops, layer: torch.nn.Linear, x: torch.Tensor, kind: str, *, loopmax_ops=None) -> torch.Tensor:
+    if loopmax_ops is not None and x.ndim == 2 and x.size(0) in (16, 32):
+        packed = getattr(layer, "packed_loopmax", None)
+        # The proposal's BSND attention result keeps a base NCHW tag when
+        # reshaped to a contiguous matrix. Its rows already have the ND byte order.
+        if packed is not None and dense_bf16(x, allow_nchw=kind == "attn_out") and dense_bf16(packed):
+            return getattr(loopmax_ops, f"loopmax_{kind}")(x, packed)
     if ops is not None and x.shape == (1, layer.in_features):
         packed = getattr(layer, "packed", None)
         if packed is not None and dense_bf16(x, packed):

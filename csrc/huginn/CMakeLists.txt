@@ -2,15 +2,17 @@
 # Embed the CCE objects so editable installs and wheels need only one shared library.
 set(huginn_images)
 file(GLOB huginn_headers CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.h")
-foreach(kernel vector gate_up qkv qkv_nz gate_up_nz adapter_half_fp32 mlp_down_nz attn_out)
-  set(core cube)
+foreach(kernel vector gate_up qkv qkv_nz loopmax_qkv gate_up_nz loopmax_gate_up adapter_half_fp32 mlp_down_nz loopmax_mlp_down attn_out loopmax_attn_out loopmax_adapter loopmax_vocab)
+  set(arch dav-c220-cube)
   if(kernel STREQUAL "vector")
-    set(core vec)
+    set(arch dav-c220-vec)
+  elseif(kernel STREQUAL "loopmax_vocab")
+    set(arch dav-c220)
   endif()
   set(obj "${CMAKE_CURRENT_BINARY_DIR}/${kernel}.o")
   add_custom_command(OUTPUT "${obj}.inc"
     COMMAND "${ASCEND_HOME_PATH}/bin/bisheng" -O3 -std=c++17 -x cce
-            --cce-aicore-arch=dav-c220-${core} --cce-aicore-only
+            --cce-aicore-arch=${arch} --cce-aicore-only
             -c "${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.cpp" -o "${obj}"
     COMMAND "${CMAKE_COMMAND}" "-DOBJECT=${obj}" "-DNAME=${kernel}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake"

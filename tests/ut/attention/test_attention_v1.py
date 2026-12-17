@@ -189,6 +189,28 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         self.assertTrue(pcp_builder.use_pcp)
         self.assertIs(pcp_builder.metadata_cls, AscendMetadata)
 
+    def test_loopmax_verification_window_uses_chunked_prefill(self):
+        from vllm_ascend.models.huginn_attention import HuginnLoopMaxAttentionBuilder
+
+        self.mock_vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=31)
+        builder = HuginnLoopMaxAttentionBuilder(None, None, self.mock_vllm_config, self.mock_device)
+        self.assertEqual(builder.reorder_batch_threshold, 1)
+
+        metadata = SimpleNamespace(
+            num_reqs=1,
+            num_actual_tokens=32,
+            max_query_len=32,
+            query_start_loc_cpu=torch.tensor([0, 32]),
+            is_prefilling=torch.tensor([False]),
+        )
+        self.assertEqual(builder._split_decodes_and_prefills(metadata), (0, 1, 0, 32))
+
+        for width, expected in ((32, AscendAttentionState.ChunkedPrefill), (1, AscendAttentionState.DecodeOnly)):
+            metadata.max_query_len = width
+            with patch.object(builder, "build", return_value=AscendMetadata()):
+                capture = builder.build_for_graph_capture(metadata)
+            self.assertEqual(capture.attn_state, expected)
+
     def test_unpadded_preserves_internal_seq_lens_cpu(self):
         internal_seq_lens_cpu = torch.tensor([4, 5, 6], dtype=torch.int32)
         common_attn_metadata = AscendCommonAttentionMetadata(
