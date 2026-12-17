@@ -1,0 +1,4 @@
+pr: 25580
+entries:
+  - category: performance
+    text: GLM-5.3-Flash on Ascend 950 automatically uses TileLang quantized sparse flash attention for eligible packed FP8 KV batches when Ascend TileLang is installed. This covers eager PCP prefill on dedicated producers and pure decode with PCP disabled, including ACL Graph replay.
