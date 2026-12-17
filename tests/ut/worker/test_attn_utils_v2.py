@@ -12,7 +12,7 @@ from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
@@ -3288,6 +3288,38 @@ def test_get_kv_cache_spec_budgets_qfa_int8_descale(monkeypatch, block_size):
     assert spec.page_size_bytes == original.num_kv_heads * block_size * spec.state_content_bytes
 
 
+def test_qfa_int8_only_packs_plain_full_attention(monkeypatch):
+    config = _c8_mxfp_vllm_config("int8")
+    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
+    spec = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
+    # Both managers initially expose the same AttentionSpec to the backend.
+    layer_configs = {
+        "full": FullAttentionManager.layer_config(spec),
+        "sliding": SlidingWindowManager.layer_config(spec, sliding_window=2048),
+        "hidden": FullAttentionManager.layer_config(
+            HiddenStateCacheSpec(block_size=512, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+        ),
+    }
+    layers = {
+        name: SimpleNamespace(
+            is_draft_layer=False,
+            get_attn_backend=lambda: AscendAttentionBackend,
+            get_kv_cache_config=lambda _, cfg=cfg: cfg,
+        )
+        for name, cfg in layer_configs.items()
+    }
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    with set_current_vllm_config(config):
+        assert AscendAttentionBackend.customize_spec(spec) == spec
+    planned = attn_utils.get_kv_cache_layer_configs(config)
+    assert planned["full"].spec.state_content_bytes == 2 * spec.head_size + 4
+    assert isinstance(planned["sliding"].spec, SlidingWindowSpec)
+    assert planned["sliding"].spec.state_content_bytes is None
+    assert planned["sliding"].spec.page_size_bytes == spec.page_size_bytes
+    assert planned["hidden"].spec.dtype == torch.bfloat16
+    assert planned["hidden"].spec.state_content_bytes is None
+
+
 def test_qfa_int8_runtime_views_without_current_config(monkeypatch):
     config = _c8_mxfp_vllm_config("int8")
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
@@ -3307,14 +3339,12 @@ def test_qfa_int8_runtime_views_without_current_config(monkeypatch):
 def test_qfa_int8_rejects_incompatible_packet_geometry(monkeypatch):
     config = _c8_mxfp_vllm_config("int8")
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
-    monkeypatch.setattr(attention_v1, "get_current_vllm_config_or_none", lambda: config)
-    backend = AscendAttentionBackend
+    original = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
+    spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
     with pytest.raises(ValueError, match="equal K and V head sizes"):
-        backend.customize_spec(_plain_full_attention_spec(head_size_v=128))
-
-    spec = backend.customize_spec(_plain_full_attention_spec())
+        AscendAttentionBackend.get_runtime_shapes_and_dtypes(replace(spec, head_size_v=128), 2)
     with pytest.raises(ValueError, match="must divide"):
-        backend.get_runtime_shapes_and_dtypes(spec, 2, kernel_block_size=192)
+        AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 2, kernel_block_size=192)
 
 
 @pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8", "int8"])
@@ -3354,17 +3384,15 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
     if cache_dtype == "int8":
         config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     num_blocks, manager_size = 2, 1024
-    with set_current_vllm_config(config):
-        gqa_spec = backend.customize_spec(
-            AttentionSpec(
-                block_size=manager_size,
-                num_kv_heads=2,
-                head_size=256,
-                head_size_v=v_dim,
-                dtype=torch.int8 if cache_dtype == "int8" else torch.bfloat16,
-                kv_quant_mode=KVQuantMode.CUSTOM if cache_dtype != "auto" else KVQuantMode.NONE,
-            )
-        )
+    original = AttentionSpec(
+        block_size=manager_size,
+        num_kv_heads=2,
+        head_size=256,
+        head_size_v=v_dim,
+        dtype=torch.int8 if cache_dtype == "int8" else torch.bfloat16,
+        kv_quant_mode=KVQuantMode.CUSTOM if cache_dtype != "auto" else KVQuantMode.NONE,
+    )
+    gqa_spec = _run_get_kv_cache_spec(monkeypatch, config, original, backend)["attn"]
     page_bytes = gqa_spec.page_size_bytes + 256
     gqa_spec = replace(gqa_spec, page_size_padded=page_bytes)
     gdn_spec = MambaSpec(

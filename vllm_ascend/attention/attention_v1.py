@@ -88,17 +88,6 @@ def _uses_hnd_kv_cache(vllm_config: VllmConfig | None) -> bool:
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
 
-    @classmethod
-    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        if not is_qfa_int8_kv_quant(get_current_vllm_config_or_none()):
-            return super().customize_spec(spec)
-
-        from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec
-
-        if spec.head_size_v != spec.head_size:
-            raise ValueError("QFA INT8 requires equal K and V head sizes.")
-        return qfa_int8_cache_spec(spec)
-
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so GQA (and its
     # fa_v1.AscendFlashAttentionBackend subclass) stays compatible with
     # heterogeneous DCP/DSpark drafts, Kimi K3.1 BLHNC caches, and Qwen4 QSA /
@@ -122,11 +111,12 @@ class AscendAttentionBackend(AttentionBackend):
         if (
             spec.dtype == torch.int8
             and spec.kv_quant_mode == KVQuantMode.CUSTOM
-            and spec.head_size == spec.head_size_v
             and spec.state_content_bytes == 2 * spec.head_size + 4  # INT8 K/V plus FP32 K descale
         ):
             from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes
 
+            if spec.head_size_v != spec.head_size:
+                raise ValueError("QFA INT8 requires equal K and V head sizes.")
             # PA_NZ fixes the axes of K, K_descale and V for both pool layouts.
             shapes = qfa_int8_packet_shapes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
             return shapes, (torch.int8, torch.float32, torch.int8)

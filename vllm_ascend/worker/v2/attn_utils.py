@@ -35,7 +35,6 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
-    set_current_vllm_config,
 )
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_rank
 from vllm.logger import logger
@@ -62,7 +61,7 @@ from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
-from vllm_ascend.attention.attention_int8_gqa import qfa_int8_paged_cache_views
+from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -123,7 +122,7 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_builders
 
@@ -168,14 +167,11 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
 
 def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     """Build Ascend-specific KV cache specs for v2 worker patching."""
-    # Worker RPCs can collect specs outside the model initialization context.
-    with set_current_vllm_config(vllm_config):
-        return _collect_cache_layouts(vllm_config)[0]
+    return _collect_cache_layouts(vllm_config)[0]
 
 
 def get_kv_cache_layer_configs(vllm_config: VllmConfig) -> dict[str, KVCacheLayerConfig]:
-    with set_current_vllm_config(vllm_config):
-        layouts, configs = _collect_cache_layouts(vllm_config)
+    layouts, configs = _collect_cache_layouts(vllm_config)
     return {name: replace(configs[name], spec=spec) for name, spec in layouts.items()}
 
 
@@ -230,6 +226,10 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
             configs[layer_name] = config
             spec = config.spec
+        # Full and sliding-window managers can both expose a plain AttentionSpec.
+        full_attention = type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
+        if full_attention and is_qfa_int8_kv_quant(vllm_config):
+            spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
         is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
