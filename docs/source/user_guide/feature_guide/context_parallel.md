@@ -52,7 +52,7 @@ DCP supports eager and graph execution, prefix caching, chunked prefill, specula
 | 950PR&950DT Products | MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
 | 950PR&950DT Products | GQA | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported |
 | 950PR&950DT Products | SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
-| 950PR&950DT Products | KDA + SFA/KPool (GLM-5.3-Flash) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | 🟠 Partial compatibility (950DT, Mooncake V2, Decode DCP1) | ❌ Not supported | 🟠 Partial compatibility (950DT, Prefill only) |
+| 950PR&950DT Products | KDA + SFA/KPool (GLM-5.3-Flash) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (MTP) | ✅ Full compatibility |
 | 950PR&950DT Products | DSA V4.1 producer | ✅ Full compatibility | 🟠 Partial compatibility | ❌ Not supported | 🟠 Partial compatibility (P-side DCP) | 🟠 Partial compatibility (fixed-length DSpark) | ✅ Full compatibility |
 | 950PR&950DT Products | KDA + MLA (Kimi-K3) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | Unverified |
 | 950PR&950DT Products | KDA + SFA (Kimi-K3.1-Pro) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility |
@@ -187,22 +187,6 @@ DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add rank
 #### KV-cache Transfer { #kv-cache-transfer }
 
 These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disaggregation.
-
-For GLM-5.3-Flash on 950DT, use DCP on Prefill and keep Decode at DCP1.
-With `MooncakeConnectorV2` Pull (`use_layerwise=false`),
-both endpoints must use the sharded KPool indexer layout. Prefill and Decode
-may have different DCP sizes. Their handshake describes the per-layer page
-layout so that Decode can locate the producer's KPool shards.
-
-With Mooncake Push (`use_layerwise=true`), Prefill uses the same layout
-metadata to send each KPool shard to its owner on Decode.
-
-For layerwise MemCache on Prefill, combine Mooncake Push and
-`AscendStoreConnector` in a `MultiConnector`. Set the Store backend to
-`memcache` and enable its `use_layerwise` option. MemCache keeps sharded and
-replicated KPool pages in separate namespaces. All pipeline stages use the
-same cache layout when computing keys, including stages that own no layers
-in a cache group.
 
 - **Automatic.** Omit `--cp-kv-cache-interleave-size` and the legacy `--dcp-kv-cache-interleave-size`. vLLM Ascend uses the final KV cache block size.
 
