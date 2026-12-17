@@ -58,6 +58,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     DSV41_INT8_CACHE_DTYPE,
     LONG_KV_INT8_QUANT_GROUP_SIZE,
     STATE_RING_ROWS,
+    SUPPORTED_KV_CACHE_LAYOUTS,
     uses_a5_packed_cache,
 )
 from vllm_ascend.ops.rope_dsv4 import (
@@ -2257,7 +2258,7 @@ class DeepseekV41CacheBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return AscendDSABackend.supported_kv_cache_layouts()
+        return SUPPORTED_KV_CACHE_LAYOUTS
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(

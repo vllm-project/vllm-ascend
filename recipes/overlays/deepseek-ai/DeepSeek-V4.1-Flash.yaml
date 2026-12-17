@@ -1,6 +1,6 @@
 # Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md
 meta:
-  date_updated: 2026-12-14
+  date_updated: 2026-12-16
   default_variant:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8
@@ -51,9 +51,9 @@ hardware_notes:
     body: >-
       Download the W4A8 checkpoint from ModelScope and mount it at the same
       absolute path on every node. Replace the model ID in the serving commands
-      with that path. Add the HCCN tool and `/etc/hccn.conf` mounts from the
-      tutorial. Launch without HTTP proxies for the cluster network, and
-      include `/usr/local/lib/` in the container's `LD_LIBRARY_PATH`.
+      with that path. The driver mount includes the HCCN tool.
+      Add `--device /dev/loop0` and mount `/etc/hccn.conf` for non-pooled runs.
+      Unset HTTP proxies and include `/usr/local/lib/` in `LD_LIBRARY_PATH`.
     link:
       label: vLLM Ascend v0.34 RC Docker setup
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L104-L124
@@ -160,8 +160,8 @@ variants:
           docker:
             vllm_version: '0.34.0'
             note: >-
-              For non-pooled runs, add `-v /etc/hccn.conf:/etc/hccn.conf:ro` before
-              the image name. The driver mount includes the HCCN tool.
+              For non-pooled runs, add `--device /dev/loop0` and
+              `-v /etc/hccn.conf:/etc/hccn.conf:ro` before the image name.
               For local weights, mount the same absolute checkpoint path on every host.
         extra_args:
           - '--served-model-name'
@@ -559,7 +559,7 @@ presets:
         label: DP16/PCP1 Prefill
         description: Benchmark long prompts with sixteen Prefill endpoints as in §9.2.3.
         roles:
-          prefill: {pcp: 1, args: [--prefill-context-parallel-size, '1']}
+          prefill: {dp: 16, pcp: 1, args: [--prefill-context-parallel-size, '1']}
     roles:
       prefill:
         nodes: 1
@@ -568,6 +568,7 @@ presets:
         tp: 1
         pp: 1
         pcp: 4
+        dp: 4
         args:
           - '--max-num-batched-tokens'
           - '8192'
@@ -576,6 +577,7 @@ presets:
           - '--gpu-memory-utilization'
           - '0.9'
           - '--enforce-eager'
+          - '--enable-eplb'
           - '--swa-bounded-replay'
           - '--enable-prefix-caching'
         env:
@@ -583,6 +585,10 @@ presets:
           HCCL_BUFFSIZE: '1024'
           HCCL_OP_EXPANSION_MODE: AIV
         json_args:
+          '--eplb-config':
+            window_size: 100
+            step_interval: 200
+            num_redundant_experts: 16
           '--additional-config':
             enable_cpu_binding: true
             weight_nz_mode: 2
@@ -629,7 +635,7 @@ presets:
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L944-L1306
       revision: a201a3291b3fb925d58f099c480f2f969a763f9a
     runbook: >-
-      Use two dedicated sixteen-device nodes. The native DP supervisor starts
+      Use two dedicated sixteen-device nodes with `fastokens>=0.3.5` in both containers. The native DP supervisor starts
       four Prefill endpoints on ports 7100–7103 with PCP4 or sixteen on
       ports 7100–7115 with [DP16](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16).
       Decode uses ports 7100–7115 in both cases. The runtime must include PCP-aware DP supervisor device
@@ -1188,6 +1194,7 @@ presets:
         - {start: [proxy]}
       container:
         ipc: host
+        devices: [/dev/loop0]
         note: >-
           Set the local W4A8 checkpoint path and writable configuration directory on both hosts.
           Install memfabric-hybrid and memcache-hybrid from the linked backend guide and fastokens>=0.3.5 in each container.
@@ -1201,7 +1208,6 @@ presets:
         volumes:
           - ${MODEL_PATH}:${MODEL_PATH}:ro
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
-          - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
           - /etc/hccn.conf:/etc/hccn.conf:ro
         passthrough_env: [MEMCACHE_CONFIG_DIR, MODEL_PATH]
       pool_config:
@@ -1243,7 +1249,7 @@ presets:
             ock.mmc.log_level = error
             ock.mmc.local_service.world_size = 256
             ock.mmc.local_service.protocol = device_sdma
-            ock.mmc.local_service.dram.size = 200GB
+            ock.mmc.local_service.dram.size = 80GB
             ock.mmc.local_service.max.dram.size = 1024GB
             ock.mmc.local_service.storage.enabled = false
       pool_service:
@@ -1289,7 +1295,7 @@ presets:
         label: DRAM + SSD
         pd_launch:
           container:
-            devices: ['${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
+            devices: [/dev/loop0, '${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
             passthrough_env: [MEMCACHE_CONFIG_DIR, MODEL_PATH, SSD_DEVICE_PATH]
             host_prep: |
               test -d "${MODEL_PATH}" || { echo "Missing mounted model directory" >&2; exit 1; }
@@ -1310,7 +1316,7 @@ presets:
                 ock.mmc.log_level = error
                 ock.mmc.local_service.world_size = 256
                 ock.mmc.local_service.protocol = device_sdma
-                ock.mmc.local_service.dram.size = 200GB
+                ock.mmc.local_service.dram.size = 80GB
                 ock.mmc.local_service.max.dram.size = 1024GB
                 ock.mmc.local_service.storage.enabled = true
                 ubsio.disk.path = ${SSD_DEVICE_PATH}
@@ -1362,6 +1368,9 @@ presets:
           - --gpu-memory-utilization
           - '0.9'
           - --enforce-eager
+          - --enable-eplb
+          - --eplb-config
+          - '{"window_size":100,"step_interval":200,"num_redundant_experts":16}'
           - --swa-bounded-replay
           - --enable-prefix-caching
           - --additional-config
@@ -1405,7 +1414,7 @@ presets:
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_port":"30100","engine_id":"1","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"30100"},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
     runbook: >-
-      Reserve capacity for vLLM and the OS when sizing the two 200GB providers. Use the same W4A8 checkpoint on both hosts.
+      Reserve capacity for vLLM and the OS when sizing the two 80GB providers. Use the same W4A8 checkpoint on both hosts.
       Set MEMCACHE_INSTALL_PATH to the Location reported by pip show memcache_hybrid on that host.
       Wait for both standalone providers to print “Successfully initialized Memcache” before starting any vLLM process.
       Run one native multi-port DP launch on each host. The Ascend supervisor in the selected v0.34.0rc1 image
@@ -1683,7 +1692,10 @@ guide_sections:
     For [950DT extensions](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L853-L941),
     select the dedicated PCP8 Prefill or two-host DP16 Decode Memcache preset.
     A3 offers [DP16 Prefill](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16)
-    for both direct and pooled deployments.
+    for both direct and pooled deployments. Both A3 Prefill topologies enable
+    EPLB with 16 redundant experts across the EP group. The examples use
+    `window_size: 100` and `step_interval: 200` for short benchmarks. For
+    production, use `window_size: 1000` and `step_interval: 3000`.
 
     Memcache defaults to an existing DRAM pool. For a new pool, select
     **Prepare new pool** and use a fresh configuration directory on every host.
