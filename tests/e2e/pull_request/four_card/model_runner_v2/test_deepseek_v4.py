@@ -24,9 +24,8 @@ from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
+from tests.e2e.pull_request.utils import SPEC_DECODE_HCCL_ENV
 
-os.environ["HCCL_BUFFSIZE"] = "2048"
-os.environ["HCCL_EXEC_TIMEOUT"] = "300"
 DSPARK_MAIN_MODEL = ["UploadWeight/DeepSeek-V4-Flash-DSpark-w4a8-test"]
 
 MODEL = "gdydems/DeepSeek-V4-Flash-w4a8-mtp"
@@ -45,6 +44,7 @@ MODEL = "gdydems/DeepSeek-V4-Flash-w4a8-mtp"
 @patch.dict(
     os.environ,
     {
+        **SPEC_DECODE_HCCL_ENV,
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     },
@@ -118,6 +118,7 @@ def test_deepseek_v4_mtp_full_decode_only():
         ),
     ],
 )
+@patch.dict(os.environ, SPEC_DECODE_HCCL_ENV)
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dspark_spec_decoding(
     model: str,
