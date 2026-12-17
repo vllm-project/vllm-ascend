@@ -852,9 +852,11 @@ def test_execute_model_skips_dump_when_no_tokens_scheduled(stub_dp_skip_gate):
     debugger.step.assert_not_called()
 
 
-def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
+@pytest.mark.parametrize("started", [False, True])
+def test_execute_model_skips_eager_dump_for_dummy_run(started, stub_dp_skip_gate):
     debugger = Mock(spec=["start", "stop", "step"])
     runner = _make_dump_runner(debugger)
+    runner._debugger_started = started
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={"_dummy_req_0": 4},
@@ -864,13 +866,16 @@ def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
         runner.execute_model(scheduler_output, dummy_run=True)
 
     debugger.start.assert_not_called()
+    debugger.stop.assert_not_called()
     debugger.step.assert_not_called()
+    assert runner._debugger_started is started
 
 
 def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     # Graph dumping starts in load_model() before capture/profile dummy runs.
+    runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
     runner._debugger_started = True
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=4,
@@ -1168,9 +1173,11 @@ def test_pool_closes_dump_cycle_for_pooling_models():
 @pytest.mark.parametrize("is_profile", [False, True])
 @pytest.mark.parametrize("lmhead_tp", [False, True])
 @pytest.mark.parametrize("capturing", [False, True])
-def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, capturing):
-    debugger = Mock(spec=["start", "step"])
+@pytest.mark.parametrize("graph_dump", [False, True])
+def test_dummy_run_dump_finalization(is_profile, lmhead_tp, capturing, graph_dump):
+    debugger = Mock(spec=["start", "step"] if graph_dump else ["start", "stop", "step"])
     runner = _make_dump_runner(debugger)
+    runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL if graph_dump else CUDAGraphMode.NONE
     runner._debugger_started = True
     runner.max_num_tokens = runner.max_num_reqs = 8
     runner.speculator = None
@@ -1198,8 +1205,14 @@ def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, ca
         skip_eplb=True,
         is_profile=is_profile,
     )
-    # Capture/profiling forwards must not leak into the first real step.
-    debugger.step.assert_called_once_with(dump=False)
+    if graph_dump:
+        # Capture/profiling forwards must not leak into the first real step.
+        debugger.step.assert_called_once_with(dump=False)
+    else:
+        # The outer eager caller owns the active capture window.
+        debugger.stop.assert_not_called()
+        debugger.step.assert_not_called()
+    assert runner._debugger_started
     # The lmhead TP join happens inside execute_model; do not repeat it here.
     runner.model.compute_logits.assert_not_called()
 

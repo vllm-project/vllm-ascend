@@ -908,7 +908,8 @@ class NPUModelRunner(GPUModelRunner):
 
         if dump_forward:
             if dummy_run:
-                self._finalize_dump_data(dump=False)
+                if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+                    self._finalize_dump_data(dump=False)
             elif isinstance(output, IntermediateTensors) and self.is_pooling_model:
                 # Non-last pooling ranks do not reach pool(). Decoding ranks
                 # finalize after sample_tokens(), including non-last PP ranks.
@@ -1500,11 +1501,10 @@ class NPUModelRunner(GPUModelRunner):
                 is_profile=is_profile,
                 **kwargs,
             )
-        # Flush the dump window opened across dummy forwards without writing
-        # data, so capture/profiling forwards do not leak into the first real
-        # step (v1 parity: v1 finalizes with dump=False at the end of
-        # _dummy_run).
-        self._finalize_dump_data(dump=False)
+        # Flush graph dummy forwards without writing a step. Eager dump
+        # windows are finalized by their outer caller (e.g. profile_run).
+        if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+            self._finalize_dump_data(dump=False)
         if not is_profile and not torch.npu.is_current_stream_capturing():
             self._zero_null_block()
         return output
@@ -1805,19 +1805,14 @@ class NPUModelRunner(GPUModelRunner):
         self.debugger.start(self.model, **kwargs)
         self._debugger_started = True
 
-    def _finalize_dump_data(self, *, dump: bool = True) -> None:
+    def _finalize_dump_data(self, **kwargs) -> None:
         if self.debugger is None or not self._debugger_started:
             return
         if hasattr(self.debugger, "stop"):
-            # An eager profile owns its dump window across dummy forwards.
-            if not dump:
-                return
             self.debugger.stop()
             self._debugger_started = False
-        elif not dump:
-            self.debugger.step(dump=False)
-            return
-        self.debugger.step()
+
+        self.debugger.step(**kwargs)
 
     @staticmethod
     def _log_adaptive_verification_costs(manager: Any, slots: np.ndarray) -> None:
