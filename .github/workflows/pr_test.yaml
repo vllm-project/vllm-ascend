@@ -37,9 +37,9 @@ name: PR CI
 #            title check, API path filters, CodeQL langs, lint image, vLLM refs,
 #            immediate a5/m2m fan-out)
 #     ├─> pre-commit             (basic, or e2e when ci-basic is not green)
-#     ├─> codeql                 (basic, or e2e when ci-basic is not green; skipped on docs-only)
 #     ├─> select-tests           (all modes; includes precision-test@v1.1.5 canary in basic)
 #     │     ├─> unit-test
+#     │     │     └─> codeql     (after UT green; skipped on docs-only and UT-less runs)
 #     │     └─> prepare-csrc-cache ─> end-to-end-test (+ end-to-end-test-upstream)
 #     └─> publish-suite-status   (bare CPU, no container: suite verdict, status
 #                                 publish, delayed a5/m2m fan-out, and
@@ -368,22 +368,27 @@ jobs:
           python3 .github/workflows/scripts/run_mypy_parallel.py
 
   codeql:
-    # Shift-left CodeQL scanning in parallel with pre-commit (PR #26298).
-    # Language detection runs inside prepare (0 extra codeql-detect job);
-    # docs-only PRs skip this job entirely.
+    # Runs after unit-test is green: the scan costs several CPU-2 minutes per
+    # language, and a red UT would have wasted it. Green PRs pay no extra wall
+    # time - the tiers were already serial (UT used to wait for codeql, so the
+    # chain total is the same, just scanned last instead of first). Language
+    # detection runs inside prepare (0 extra codeql-detect job); docs-only
+    # PRs and runs without a UT tier skip this job entirely.
     name: codeql (${{ matrix.language }})
     permissions:
       contents: read
       security-events: read
     env:
       CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
-    needs: [prepare]
+    needs: [prepare, select-tests, unit-test]
     if: >-
       ${{
         !cancelled() &&
         needs.prepare.result == 'success' &&
         needs.prepare.outputs.proceed == 'true' &&
+        needs.select-tests.result == 'success' &&
         needs.prepare.outputs.has_codeql == 'true' &&
+        (needs.unit-test.result == 'success' || needs.select-tests.outputs.has_ut != 'true') &&
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
@@ -412,6 +417,11 @@ jobs:
           category: "/language:${{ matrix.language }}"
           output: sarif-results
           upload: never
+          # The action auto-sizes from the host (24 cores / ~90GB), but this
+          # runner is a 2-CPU container: the oversized run-queries pass was
+          # OOM-killed (exit 137) in 7 of 30 recent runs before finishing.
+          threads: 2
+          ram: 6000
 
       - name: Checkout gate script from the base commit
         uses: actions/checkout@v7
@@ -718,7 +728,7 @@ jobs:
 
   unit-test:
     name: unit-test (vllm@${{ matrix.vllm }})
-    needs: [prepare, select-tests, codeql]
+    needs: [prepare, select-tests]
     if: >-
       ${{
         !cancelled() &&
@@ -726,10 +736,6 @@ jobs:
         needs.prepare.outputs.proceed == 'true' &&
         needs.select-tests.result == 'success' &&
         needs.select-tests.outputs.has_ut == 'true' &&
-        (needs.prepare.outputs.has_codeql != 'true' ||
-         needs.prepare.outputs.mode == 'main2main' ||
-         (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'false') ||
-         needs.codeql.result == 'success') &&
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true') ||
          needs.prepare.outputs.mode == 'main2main')
@@ -748,7 +754,7 @@ jobs:
       enable-coverage: false
 
   prepare-csrc-cache:
-    needs: [prepare, select-tests, codeql]
+    needs: [prepare, select-tests]
     if: >-
       ${{
         !cancelled() &&
@@ -757,10 +763,6 @@ jobs:
         needs.select-tests.result == 'success' &&
         needs.select-tests.outputs.has_tests == 'true' &&
         needs.prepare.outputs.precise_skip != 'true' &&
-        (needs.prepare.outputs.has_codeql != 'true' ||
-         needs.prepare.outputs.mode == 'main2main' ||
-         (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'false') ||
-         needs.codeql.result == 'success') &&
         (needs.prepare.outputs.mode == 'main2main' ||
          (needs.prepare.outputs.mode == 'e2e' &&
           needs.prepare.outputs.has_main2main != 'true' &&
@@ -906,11 +908,13 @@ jobs:
               ):
                   if result != "success":
                       problems.append(f"{name} ended as '{result}'")
-              if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") != "success":
+              # codeql runs last and is skipped whenever the UT tier did not
+              # reach it, so a 'skipped' result is never its own problem (the
+              # UT/select line already reports the cause); only a scan that
+              # actually failed or was cancelled is reported here.
+              if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") in ("failure", "cancelled"):
                   problems.append(f"codeql ended as '{env('CODEQL_RESULT')}'")
-              if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
-                  env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
-              ):
+              if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success":
                   problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
               if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
                   problems.append("The CI pipeline smoke selection produced no unit tests.")
@@ -929,16 +933,17 @@ jobs:
                       if result != "success":
                           tier_ok = False
                           problems.append(f"{name} ended as '{result}'")
-                  if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") != "success":
+                  # Same contract as the basic tier: a skipped codeql is a
+                  # consequence of an earlier red tier, not a problem of its
+                  # own; only failure/cancelled are reported.
+                  if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") in ("failure", "cancelled"):
                       tier_ok = False
                       problems.append(f"codeql ended as '{env('CODEQL_RESULT')}'")
                   if env("HAS_MAIN2MAIN") != "true":
                       if env("SELECT_RESULT") != "success":
                           tier_ok = False
                           problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
-                      if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
-                          env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
-                      ):
+                      if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success":
                           tier_ok = False
                           problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
                       if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
