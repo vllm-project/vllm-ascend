@@ -146,6 +146,7 @@ def _leg(use_pool: bool, case_name: str):
         yield stack.enter_context(VllmRunner(MODEL, **kwargs))
 
 
+@pytest.mark.spec_decode(hccl_buffsize=2560)
 @pytest.mark.e2e_model(MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
@@ -161,7 +162,6 @@ def _leg(use_pool: bool, case_name: str):
     {
         "VLLM_BATCH_INVARIANT": "1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "2560",
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",
         "CLOSE_MATMUL_K_SHIFT": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",

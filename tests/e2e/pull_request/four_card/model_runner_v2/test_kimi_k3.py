@@ -123,24 +123,28 @@ def k3_runtime_v2(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HCCL_BUFFSIZE", "512")
 
 
+@pytest.mark.spec_decode
 def test_k3_mla_block5_tp4(k3_models: dict[str, str]) -> None:
     """Reuse MLA Block5, prefix-cache, and D-Spark coverage with MRV2."""
 
     run_k3_mla_block5_tp4(k3_models)
 
 
+@pytest.mark.spec_decode
 def test_k3_gqa_w4a8_dp2_tp2(k3_models: dict[str, str]) -> None:
     """Reuse quantized GQA and local DP coverage with MRV2."""
 
     run_k3_gqa_w4a8_dp2_tp2(k3_models)
 
 
+@pytest.mark.spec_decode
 def test_k3_mtp_image_tp4(k3_models: dict[str, str]) -> None:
     """Reuse MTP and multimodal image coverage with MRV2."""
 
     run_k3_mtp_image_tp4(k3_models)
 
 
+@pytest.mark.spec_decode
 def test_k3_mla_pd_tp2(k3_models: dict[str, str]) -> None:
     """Reuse same-host P/D and Mooncake KV-transfer coverage with MRV2."""
 
@@ -167,6 +171,7 @@ def test_k3_mrv2_basic_generate_tp4(k3_models: dict[str, str]) -> None:
         )
 
 
+@pytest.mark.spec_decode
 @pytest.mark.parametrize("family", ["k31"])
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
 @pytest.mark.parametrize("prefix_caching", [False, True], ids=["no_prefix", "prefix"])

@@ -84,6 +84,7 @@ def test_gemma4_26b_a4b_moe_full_decode_graph() -> None:
     _run_full_decode_graph_smoke("google/gemma-4-26B-A4B-it", enable_expert_parallel=True)
 
 
+@pytest.mark.spec_decode
 @pytest.mark.e2e_model(_MTP_MODEL)
 @pytest.mark.e2e_coverage(
     arch="dense",

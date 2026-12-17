@@ -19,6 +19,7 @@ NUM_SPECULATIVE_TOKENS = 15
 MAX_TOKENS = 64
 
 
+@pytest.mark.spec_decode
 @pytest.mark.e2e_model(TARGET_MODEL, DRAFT_MODEL)
 @pytest.mark.e2e_coverage(
     arch="dense",

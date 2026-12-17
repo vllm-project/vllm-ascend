@@ -17,6 +17,7 @@ pytestmark = pytest.mark.skip(
 )
 
 
+@pytest.mark.spec_decode
 @pytest.mark.parametrize(
     "packed",
     [False, pytest.param(True, marks=pytest.mark.skip(reason=PACKED_LANE_SKIP_REASON))],

@@ -436,6 +436,7 @@ def test_dsv3_2_sfa_pcp_dp_model_runner_v2_graph() -> None:
     _run_inference_case(DSV3_2_SFA_PCP_DP_CASE)
 
 
+@pytest.mark.spec_decode(hccl_buffsize=768)
 @pytest.mark.e2e_model(DSV3_2_MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
@@ -450,7 +451,6 @@ def test_dsv3_2_sfa_pcp_dp_model_runner_v2_graph() -> None:
     os.environ,
     {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "768",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     },
 )
@@ -460,6 +460,7 @@ def test_dsv3_2_sfa_pcp_pp_mtp_model_runner_v2_graph() -> None:
     _run_inference_case(DSV3_2_SFA_PCP_PP_MTP_CASE)
 
 
+@pytest.mark.spec_decode(hccl_buffsize=768)
 @pytest.mark.e2e_model(DSV3_2_MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
@@ -475,7 +476,6 @@ def test_dsv3_2_sfa_pcp_pp_mtp_model_runner_v2_graph() -> None:
     {
         "VLLM_BATCH_INVARIANT": "1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "768",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     },
 )
@@ -553,6 +553,7 @@ EAGLE3_PCP_CASE = AccuracyCase(
 )
 
 
+@pytest.mark.spec_decode(hccl_buffsize=1024)
 @pytest.mark.e2e_model(MTP_PCP_MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
@@ -567,7 +568,6 @@ EAGLE3_PCP_CASE = AccuracyCase(
     os.environ,
     {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "1024",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
@@ -576,6 +576,7 @@ def test_mtp_mla_spec_decode_with_pcp() -> None:
     _run_accuracy_case(MTP_PCP_CASE)
 
 
+@pytest.mark.spec_decode(hccl_buffsize=1024)
 @pytest.mark.e2e_model(EAGLE3_PCP_TARGET_MODEL, EAGLE3_PCP_DRAFT_MODEL)
 @pytest.mark.e2e_coverage(
     arch="dense",
@@ -590,7 +591,6 @@ def test_mtp_mla_spec_decode_with_pcp() -> None:
     os.environ,
     {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "1024",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)

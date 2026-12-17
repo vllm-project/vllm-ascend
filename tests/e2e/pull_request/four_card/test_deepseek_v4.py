@@ -112,6 +112,7 @@ def _leg(use_pool: bool, case_name: str):
         yield stack.enter_context(VllmRunner(POOL_MODEL, **kwargs))
 
 
+@pytest.mark.spec_decode
 @pytest.mark.e2e_model("gdydems/DeepSeek-V4-Flash-w4a8-mtp")
 @pytest.mark.e2e_coverage(
     arch="moe",

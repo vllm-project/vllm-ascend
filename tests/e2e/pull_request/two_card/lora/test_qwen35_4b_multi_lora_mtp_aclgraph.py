@@ -118,6 +118,7 @@ def _chat(server: RemoteOpenAIServer, model_name: str) -> str:
     return content.strip()
 
 
+@pytest.mark.spec_decode
 @pytest.mark.e2e_model("Qwen/Qwen3.5-4B")
 @pytest.mark.e2e_coverage(
     arch="dense",

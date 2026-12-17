@@ -16,17 +16,6 @@ from vllm_ascend.device.device_config import is_950
 
 ACCEPTANCE_LENGTH_RTOL = 0.08
 
-
-def init_spec_decode_env(
-    *, hccl_exec_timeout: int | float | str = 300, hccl_buffsize: int | str | None = None
-) -> dict[str, str]:
-    """Return PR speculative decoding defaults in seconds and MB."""
-    env = {"HCCL_EXEC_TIMEOUT": str(hccl_exec_timeout)}
-    if hccl_buffsize is not None:
-        env["HCCL_BUFFSIZE"] = str(hccl_buffsize)
-    return env
-
-
 PROMPTS_SHORT = [
     "Hello, my name is",
     "The president of the United States is",

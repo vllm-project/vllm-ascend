@@ -28,6 +28,7 @@ Run "pytest tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8b_dspark
 import os
 from unittest.mock import patch
 
+import pytest
 from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
@@ -44,6 +45,7 @@ PROMPTS = [
 ]
 
 
+@pytest.mark.spec_decode
 @patch.dict(
     os.environ,
     {

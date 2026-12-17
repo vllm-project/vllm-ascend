@@ -35,6 +35,8 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_hit_sequence,
 )
 
+pytestmark = pytest.mark.spec_decode(hccl_buffsize=400)
+
 NUM_LAYERS = 9
 NUM_MTP_LAYERS = 1
 NUM_SPECULATIVE_TOKENS = 3
@@ -191,7 +193,6 @@ def test_glm53flash_tp4(tmp_path, monkeypatch, enforce_eager, use_replayssm, pre
     for name, value in {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_OP_EXPANSION_MODE": "AIV",
-        "HCCL_BUFFSIZE": "400",
     }.items():
         monkeypatch.setenv(name, value)
     model = tmp_path / "model"
@@ -321,7 +322,6 @@ def test_glm53flash_tp4_pool(tmp_path, monkeypatch):
     for name, value in {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_OP_EXPANSION_MODE": "AIV",
-        "HCCL_BUFFSIZE": "400",
     }.items():
         monkeypatch.setenv(name, value)
     model = tmp_path / "model"

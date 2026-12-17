@@ -26,6 +26,8 @@ from vllm.v1.metrics.reader import Counter
 
 from tests.e2e.conftest import RemoteOpenAIServer, RemotePDServer, VllmRunner
 
+pytestmark = pytest.mark.spec_decode(hccl_buffsize=512)
+
 NUM_LAYERS = 2
 NUM_EXPERTS = 16
 NUM_EXPERTS_PER_TOKEN = 4
@@ -322,7 +324,6 @@ def k3_models(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
 def k3_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AIV")
-    monkeypatch.setenv("HCCL_BUFFSIZE", "512")
 
 
 def _engine_args(models: dict[str, str], variant: str, tp: int = 4) -> dict:

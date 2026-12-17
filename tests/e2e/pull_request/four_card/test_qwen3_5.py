@@ -18,6 +18,8 @@
 #
 import os
 
+import pytest
+
 from tests.e2e.conftest import DPVllmRunner, VllmRunner
 
 QWEN35_DENSE_MODEL = os.environ.get("QWEN35_DENSE_MODEL", "Qwen/Qwen3.5-27B")
@@ -43,6 +45,7 @@ def test_qwen3_5_27b_distributed_mp_tp4():
         del vllm_model
 
 
+@pytest.mark.spec_decode
 def test_qwen3_5_35b_dp2_tp2_ep_sp_full_decode_only_mtp3():
     example_prompts = [
         "2 + 2 =",

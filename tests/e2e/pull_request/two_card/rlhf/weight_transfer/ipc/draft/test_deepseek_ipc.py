@@ -14,6 +14,7 @@ pytestmark = pytest.mark.skip(
 )
 
 
+@pytest.mark.spec_decode
 @pytest.mark.parametrize(
     "speculative_case",
     [

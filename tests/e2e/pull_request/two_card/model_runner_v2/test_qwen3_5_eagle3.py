@@ -38,6 +38,7 @@ MAX_NUM_BATCHED_TOKENS = 16384
 GPU_MEMORY_UTILIZATION = 0.95
 
 
+@pytest.mark.spec_decode(hccl_buffsize=1024)
 @pytest.mark.parametrize("model_name", MODELS)
 @pytest.mark.parametrize(
     ("expected_acceptance_length", "num_speculative_tokens", "additional_config"),
@@ -55,7 +56,6 @@ GPU_MEMORY_UTILIZATION = 0.95
     {
         "OMP_NUM_THREADS": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
-        "HCCL_BUFFSIZE": "1024",
         "TASK_QUEUE_ENABLE": "1",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "LCCL_DETERMINISTIC": "1",

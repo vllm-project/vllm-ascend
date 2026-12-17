@@ -72,6 +72,7 @@ BASELINES_SP = {
 }
 
 
+@pytest.mark.spec_decode
 def test_qwen3_vwn_eagle3_tp2():
     """
     Test Qwen3-30B-A3B with VWN-Eagle3 speculative decoding acceptance rate.
@@ -159,6 +160,7 @@ def test_qwen3_vwn_eagle3_tp2():
     assert match, f"acceptance_per_pos {acceptance_per_pos} does not match golden {golden}"
 
 
+@pytest.mark.spec_decode
 def test_hang(monkeypatch):
     """Exercise DP/EP MTP at the context boundary with a hybrid target.
 
@@ -251,6 +253,7 @@ def test_hang(monkeypatch):
         print(f"Output tokens: {output_tokens}")
 
 
+@pytest.mark.spec_decode(hccl_buffsize=1024)
 @pytest.mark.parametrize("model", [REDUCED_VOCAB_DSPARK_MODELS["qwen36_35b_dspark"]["main"]])
 @pytest.mark.parametrize("draft_model", [REDUCED_VOCAB_DSPARK_MODELS["qwen36_35b_dspark"]["spec"]])
 @pytest.mark.parametrize("max_tokens", [1024])
@@ -268,7 +271,6 @@ def test_hang(monkeypatch):
 @patch.dict(
     os.environ,
     {
-        "HCCL_BUFFSIZE": "1024",
         "LCCL_DETERMINISTIC": "1",
         "HCCL_DETERMINISTIC": "true",
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",

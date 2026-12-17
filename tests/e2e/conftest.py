@@ -35,11 +35,8 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TypeVar
-from unittest.mock import patch
 
 import huggingface_hub
 import numpy as np
@@ -63,7 +60,6 @@ from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.multi_node.internal_dp.multi_node_config import DisaggregatedPrefillCfg, NodeInfo
-from tests.e2e.common.spec_decode import SPECULATIVE_CONFIG_FLAGS, get_speculative_config
 from tests.e2e.coverage_taxonomy import (
     validate_coverage_marker,
 )
@@ -430,51 +426,6 @@ class MooncakeLauncher:
             pass
 
 
-_SPEC_DECODE_DEFAULTS: dict[str, str] = {}
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _pr_spec_decode_defaults(request: pytest.FixtureRequest) -> Iterator[None]:
-    if not request.node.path.is_relative_to(Path(__file__).with_name("pull_request")):
-        yield
-        return
-
-    from tests.e2e.pull_request.utils import init_spec_decode_env
-
-    with patch.dict(_SPEC_DECODE_DEFAULTS, init_spec_decode_env()):
-        yield
-
-
-@contextmanager
-def _spec_decode_llm_env(speculative_config: Any) -> Iterator[None]:
-    """Apply PR defaults only while speculative workers inherit the environment."""
-    if not speculative_config or not _SPEC_DECODE_DEFAULTS:
-        yield
-        return
-
-    with pytest.MonkeyPatch.context() as env:
-        for key, value in _SPEC_DECODE_DEFAULTS.items():
-            if key not in os.environ:
-                env.setenv(key, value)
-        yield
-
-
-def _spec_decode_server_env(server_cmd: list[str], env: dict[str, str]) -> dict[str, str]:
-    if not _SPEC_DECODE_DEFAULTS:
-        return env
-    # Normalize --speculative-config=JSON for the shared command parser.
-    args = []
-    for arg in server_cmd:
-        flag, separator, value = arg.partition("=")
-        if separator and flag in SPECULATIVE_CONFIG_FLAGS:
-            args.extend((flag, value))
-        else:
-            args.append(arg)
-    if not get_speculative_config(args):
-        return env
-    return {**_SPEC_DECODE_DEFAULTS, **env}
-
-
 class RemoteOpenAIServer:
     DUMMY_API_KEY = "token-abc123"  # vLLM's OpenAI server does not need API key
 
@@ -489,7 +440,7 @@ class RemoteOpenAIServer:
         logger.info("Starting server with command: %s", " ".join(server_cmd))
         self.proc: subprocess.Popen = subprocess.Popen(
             server_cmd,
-            env=_spec_decode_server_env(server_cmd, env),
+            env=env,
             stdout=sys.stdout,
             stderr=sys.stderr,
         )
@@ -834,7 +785,6 @@ class RemotePDServer(RemoteOpenAIServer):
         env = os.environ.copy()
         if env_dict is not None:
             env.update(env_dict)
-        env = _spec_decode_server_env(server_cmd, env)
         proc = subprocess.Popen(
             server_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, bufsize=1
         )
@@ -991,7 +941,6 @@ class RemoteEPDServer(RemoteOpenAIServer):
         env = os.environ.copy()
         if env_dict is not None:
             env.update(env_dict)
-        env = _spec_decode_server_env(server_cmd, env)
         proc = subprocess.Popen(
             server_cmd,
             env=env,
@@ -1282,24 +1231,23 @@ class VllmRunner:
         if data_parallel_size > 1:
             raise ValueError("VllmRunner does not support `data_parallel_size > 1`; use `DPVllmRunner` instead.")
 
-        with _spec_decode_llm_env(kwargs.get("speculative_config")):
-            self.model = LLM(
-                model=model_name,
-                runner=runner,
-                convert=convert,
-                tokenizer=tokenizer_name,
-                tokenizer_mode=tokenizer_mode,
-                trust_remote_code=True,
-                dtype=dtype,
-                enforce_eager=enforce_eager,
-                disable_log_stats=disable_log_stats,
-                tensor_parallel_size=tensor_parallel_size,
-                max_model_len=max_model_len,
-                block_size=block_size,
-                enable_chunked_prefill=enable_chunked_prefill,
-                quantization=quantization,
-                **kwargs,
-            )
+        self.model = LLM(
+            model=model_name,
+            runner=runner,
+            convert=convert,
+            tokenizer=tokenizer_name,
+            tokenizer_mode=tokenizer_mode,
+            trust_remote_code=True,
+            dtype=dtype,
+            enforce_eager=enforce_eager,
+            disable_log_stats=disable_log_stats,
+            tensor_parallel_size=tensor_parallel_size,
+            max_model_len=max_model_len,
+            block_size=block_size,
+            enable_chunked_prefill=enable_chunked_prefill,
+            quantization=quantization,
+            **kwargs,
+        )
 
     @staticmethod
     def _finalize_generate_outputs(req_outputs: list[RequestOutput]) -> list[tuple[list[list[int]], list[str]]]:
@@ -1655,6 +1603,22 @@ class ModelCache:
 model_cache = ModelCache()
 
 
+SPEC_DECODE_HCCL_TIMEOUT_S = "300"
+
+
+@pytest.fixture(autouse=True)
+def _spec_decode_hccl_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = request.node.get_closest_marker("spec_decode")
+    if marker is None:
+        return
+
+    # Bound collective waits after a peer fails, while respecting explicit CI settings.
+    if "HCCL_EXEC_TIMEOUT" not in os.environ:
+        monkeypatch.setenv("HCCL_EXEC_TIMEOUT", SPEC_DECODE_HCCL_TIMEOUT_S)
+    if (buffsize := marker.kwargs.get("hccl_buffsize")) is not None:
+        monkeypatch.setenv("HCCL_BUFFSIZE", str(buffsize))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def cleanup_model_cache():
     """Clearing the Model Cache After the Test Session Ends"""
@@ -1824,8 +1788,7 @@ class DPVllmRunner(VllmRunner):
                     target=_run_vllm_runner_dp_worker,
                     args=(child_conn, llm_kwargs, dp_rank, self._dp_size, master_port, str(log_file)),
                 )
-                with _spec_decode_llm_env(llm_kwargs.get("speculative_config")):
-                    proc.start()
+                proc.start()
                 child_conn.close()
                 self._dp_parent_conns.append(parent_conn)
                 self._dp_processes.append(proc)

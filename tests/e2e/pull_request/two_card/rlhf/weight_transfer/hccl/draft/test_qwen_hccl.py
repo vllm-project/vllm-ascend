@@ -13,6 +13,7 @@ from tests.e2e.common.rlhf.weight_transfer.case import (
 from tests.e2e.common.rlhf.weight_transfer.hccl import run_draft_hccl_weight_transfer
 
 
+@pytest.mark.spec_decode
 @pytest.mark.parametrize(
     "packed",
     [False, pytest.param(True, marks=pytest.mark.skip(reason=PACKED_LANE_SKIP_REASON))],

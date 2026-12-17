@@ -78,6 +78,7 @@ def greedy_reference(mrv2_environment):
     return [output.outputs[0] for output in outputs]
 
 
+@pytest.mark.spec_decode
 @pytest.mark.e2e_model("Qwen/Qwen3.8-27B")
 @pytest.mark.e2e_coverage(
     arch="dense",
