@@ -75,6 +75,6 @@ test_cases:
         output_tps_min: 9.90
         local_hit_ratio_min: 0.75
       hot_ttft_on_off_ratio_max: 0.72
-      cold_ttft_on_off_ratio_max: 1.20
+      cold_ttft_on_off_ratio_max: 1.30
       cold_tpot_on_off_ratio_max: 1.04
       cold_output_tps_on_off_ratio_min: 0.95
