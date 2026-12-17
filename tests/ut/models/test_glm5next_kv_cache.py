@@ -23,6 +23,7 @@ from vllm_ascend.attention.indexer_kpool import (
 )
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, KVCacheSpecRegistry, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
@@ -297,7 +298,9 @@ def test_indexer_metadata_addresses_complete_storage_pages(storage_block_size, s
 @pytest.mark.parametrize("lookahead", [0, 5])
 def test_model_cache_layers_publish_source_compatible_specs(dtype, lookahead):
     current_config = SimpleNamespace(
-        parallel_config=ParallelConfig(pipeline_parallel_size=2),
+        parallel_config=ParallelConfig(
+            pipeline_parallel_size=2, tensor_parallel_size=2, decode_context_parallel_size=2
+        ),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     cache_config = SimpleNamespace(block_size=256)
@@ -322,9 +325,11 @@ def test_model_cache_layers_publish_source_compatible_specs(dtype, lookahead):
         )
 
     indexer_spec = indexer.get_kv_cache_spec(None)
+    assert indexer_spec.dcp_sharded
+    assert indexer.get_kv_cache_spec(current_config) == indexer_spec
     state_spec = state.get_kv_cache_spec(None)
     assert len(indexer.kv_cache) == len(state.kv_cache) == 2
-    assert isinstance(indexer_spec, AscendMLAAttentionSpec)
+    assert isinstance(indexer_spec, AscendIndexerKPoolSpec)
     assert indexer_spec.block_size == 256
     assert indexer_spec.num_states == 16
     assert get_kv_cache_compression_ratio(indexer_spec) == 16
@@ -413,16 +418,22 @@ def test_indexer_metadata_preserves_raw_request_boundaries(keypool_kernels):
 
 
 @pytest.mark.parametrize("capture", [False, True])
-@pytest.mark.parametrize("invalid", [None, "group", "layout", "capacity"])
-def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, invalid):
+@pytest.mark.parametrize(
+    ("dcp_size", "invalid"),
+    [(1, None), (1, "group"), (1, "layout"), (1, "capacity"), (2, None), (2, "group"), (4, None)],
+)
+def test_pcp_kpool_metadata_writes_global_token_order(monkeypatch, keypool_kernels, capture, invalid, dcp_size):
     """Keep one global CANN write request for two PCP-local query chunks."""
+    monkeypatch.setattr("vllm_ascend.attention.indexer_kpool.get_dcp_group", lambda: SimpleNamespace(rank_in_group=0))
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=128),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2),
         model_config=SimpleNamespace(max_model_len=512),
         parallel_config=ParallelConfig(
-            decode_context_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
             prefill_context_parallel_size=2,
+            tensor_parallel_size=2 if dcp_size == 4 else 1,
+            cp_kv_cache_interleave_size=128,
         ),
     )
     builder = AscendIndexerKPoolMetadataBuilder(
@@ -467,6 +478,7 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
             has_prefill=True,
         ),
         global_block_tables=(torch.tensor([[5, 6]], dtype=torch.int32),),
+        global_block_table_num_blocks=(torch.tensor([1 if dcp_size == 4 else 2], dtype=torch.int32),),
         global_slot_mappings=global_slots.unsqueeze(0),
         hidden_restore_idx=restore,
         padded_gather_idx=torch.arange(8),
@@ -487,16 +499,23 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
         return builder.build(0, local_common)
 
     if invalid is not None:
-        match = {"group": "cache-group index", "layout": "padded local token count", "capacity": "buffer capacity"}
+        group_error = "global cache-group block counts" if dcp_size > 1 and not capture else "cache-group index"
+        match = {"group": group_error, "layout": "padded local token count", "capacity": "buffer capacity"}
         with pytest.raises(RuntimeError, match=match[invalid]):
             build()
         return
 
     metadata = build()
 
-    assert metadata.block_table.tolist() == [[5, 6], [5, 6]]
+    assert (metadata.dcp_selection is not None) == (dcp_size > 1 and capture)
+    write_table = [5] if dcp_size == 4 else [5, 6]
+    expected_table = write_table
+    if dcp_size > 1 and not capture:
+        expected_table = [0, 2, 1, 3] if dcp_size == 2 else [0, 1, 2, 3]
+    assert metadata.block_table.tolist() == [expected_table, expected_table]
     write = metadata.write_metadata
-    assert write.block_table.tolist() == [[5, 6]]
+    assert write.dcp_selection is None
+    assert write.block_table.tolist() == [write_table]
     assert write.keypool_state_table.shape == (1, 3)
     assert metadata.keypool_state_table.shape == (2, 2)
     assert write.positions.data_ptr() != metadata.positions.data_ptr()
@@ -615,6 +634,7 @@ def test_pcp_decode_kpool_and_tail_route_global_write_metadata(
     )
     builder = AscendIndexerKPoolMetadataBuilder.__new__(AscendIndexerKPoolMetadataBuilder)
     builder.pcp_size = 2
+    builder.dcp_size = 1
     builder.is_pcp_decode_sharded = True
     local_metadata, write_metadata = SimpleNamespace(), SimpleNamespace()
     builder._build_metadata = MagicMock(side_effect=[local_metadata, write_metadata])

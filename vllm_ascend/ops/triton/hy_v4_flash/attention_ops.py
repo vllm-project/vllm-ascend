@@ -140,7 +140,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
     return torch.cat((nope, rotated.to(dtype)), -1)
 
 
-def prepare_indexpool_selection(visible, query_rows, pool_rows):
+def prepare_indexpool_selection(visible, query_rows, pool_rows, *, paged=False):
     """Prepare layer-independent selection metadata once per request/forward."""
     import cann_ops_transformer  # noqa: F401 - registers the CANN 9.3 operators
 
@@ -157,22 +157,44 @@ def prepare_indexpool_selection(visible, query_rows, pool_rows):
         max_seqlen_q=query_rows,
         max_seqlen_k=pool_rows,
         layout_q="BSND",
-        layout_k="BSND",
+        layout_k="PA_BBND" if paged else "BSND",
         mask_mode=3,
         cmp_ratio=ratio,
     )
     return used, residual, metadata, cutoff, offsets
 
 
-def native_indexpool_select(query, weights, pool, visible, selection_state=None, *, fuse_postprocess=False):
+def native_indexpool_select(
+    query, weights, pool, visible, selection_state=None, *, fuse_postprocess=False, block_table=None, max_groups=None
+):
     """Score layer-specific keys using the shared selection geometry."""
     ratio, budget = 4, 511
+    paged = block_table is not None
+    if paged and (
+        pool.dtype != torch.bfloat16
+        or pool.ndim != 4
+        or pool.shape[-2:] != (1, 128)
+        or not pool.is_contiguous()
+        or query.shape != (6, 16, 128)
+        or block_table.ndim not in (1, 2)
+        or (block_table.ndim == 2 and block_table.shape[0] != 1)
+        or block_table.dtype not in (torch.int32, torch.int64)
+        or max_groups is None
+        or max_groups <= 0
+    ):
+        raise ValueError("Paged BF16 IndexPool requires dense BF16 pages, six 16-head queries and one logical table")
     if selection_state is None:
-        selection_state = prepare_indexpool_selection(visible, query.shape[0], pool.shape[0])
+        selection_state = prepare_indexpool_selection(
+            visible, query.shape[0], max_groups if paged else pool.shape[0], paged=paged
+        )
     used, residual, metadata, cutoff, offsets = selection_state
+    # Keep B1 length/residual preparation, arithmetic and candidate expansion
+    # identical; paged keys remove only the full-history materialization.
+    key = pool if paged else pool.to(torch.bfloat16).view(1, -1, 1, 128)
+    page_options = {"block_table": block_table.reshape(1, -1).contiguous()} if paged else {}
     groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
         query.to(torch.bfloat16).unsqueeze(0),
-        pool.to(torch.bfloat16).view(1, -1, 1, 128),
+        key,
         weights.unsqueeze(0),
         budget,
         seqused_k=used,
@@ -180,10 +202,11 @@ def native_indexpool_select(query, weights, pool, visible, selection_state=None,
         metadata=metadata,
         max_seqlen_q=query.shape[0],
         layout_q="BSND",
-        layout_k="BSND",
+        layout_k="PA_BBND" if paged else "BSND",
         mask_mode=3,
         cmp_ratio=ratio,
         return_value=0,
+        **page_options,
     )
     groups = groups.reshape(query.shape[0], budget)
     if fuse_postprocess:

@@ -31,6 +31,7 @@ deployment:
         --allowed-local-media-path /
         --trust-remote-code
         --tokenizer-mode kimi_k3
+        --renderer-num-workers 1
         --tensor-parallel-size 16
         --data-parallel-size 4
         --data-parallel-size-local 1
@@ -64,6 +65,7 @@ deployment:
         --allowed-local-media-path /
         --trust-remote-code
         --tokenizer-mode kimi_k3
+        --renderer-num-workers 1
         --tensor-parallel-size 16
         --data-parallel-size 4
         --data-parallel-size-local 1
@@ -97,6 +99,7 @@ deployment:
         --allowed-local-media-path /
         --trust-remote-code
         --tokenizer-mode kimi_k3
+        --renderer-num-workers 1
         --tensor-parallel-size 16
         --data-parallel-size 4
         --data-parallel-size-local 1
@@ -130,6 +133,7 @@ deployment:
         --allowed-local-media-path /
         --trust-remote-code
         --tokenizer-mode kimi_k3
+        --renderer-num-workers 1
         --tensor-parallel-size 16
         --data-parallel-size 4
         --data-parallel-size-local 1

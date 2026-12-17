@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+
+from vllm_ascend.utils import vllm_version_is
 
 pytest.importorskip(
     "vllm.transformers_utils.configs.deepseek_v41",
@@ -16,8 +19,14 @@ pytest.importorskip(
 
 import torch
 import torch_npu
-from vllm.config import set_current_vllm_config
+from vllm import envs as vllm_envs
+from vllm.config import CacheConfig, set_current_vllm_config
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+from vllm.v1.attention.backends.utils import (
+    get_supported_kv_cache_layouts,
+    record_kv_cache_layout,
+    resolve_kv_cache_layout,
+)
 
 # vLLM #61183 moved the KV-cache planning helpers to `kv_cache_planning` on main.
 from vllm.v1.core import kv_cache_planning, kv_cache_utils
@@ -63,6 +72,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     make_mla_cache_spec,
     make_swa_cache_spec,
+    validate_producer_dcp_cache_layout,
 )
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
@@ -407,6 +417,86 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     torch.testing.assert_close(backing, expected)
 
 
+def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(runtime, monkeypatch):
+    from vllm_ascend.worker.v2 import attn_utils
+
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
+    runtime.cache_config = CacheConfig(block_size=128)
+    runtime.parallel_config.prefill_context_parallel_size = 2
+    runtime.parallel_config.decode_context_parallel_size = 2
+    runtime.attention_config.backend = None
+    runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
+
+    specs = collect_specs(runtime)
+    for name, spec in specs.items():
+        if isinstance(spec, AscendSlidingWindowMLASpec):
+            specs[name] = make_swa_cache_spec(
+                block_size=spec.block_size,
+                window_size=128,
+                head_size=512,
+                dtype=torch.bfloat16,
+                cache_dtype="auto",
+            )
+        elif isinstance(spec, AscendMLAAttentionSpec):
+            ratio = spec.tokens_per_state
+            specs[name] = (
+                make_index_cache_spec(block_size=spec.block_size, head_size=128, compress_ratio=ratio)
+                if spec.scale_dim
+                else make_mla_cache_spec(block_size=spec.block_size, head_size=512, compress_ratio=ratio)
+            )
+    folded = "model.layers.20.self_attn.indexer.k_cache_folded"
+    index = folded.removesuffix("_folded")
+    long_kv = folded.removesuffix(".indexer.k_cache_folded") + ".long_kv_cache"
+    swa = "model.layers.0.self_attn.swa_cache"
+    specs[folded] = make_folded_index_cache_spec(block_size=runtime.cache_config.block_size)
+
+    layers = {name: DeepseekV41CacheLayer(runtime, name, spec) for name, spec in specs.items()}
+    assert layers[long_kv].spec.dcp_sharded is True
+    assert layers[index].spec.dcp_sharded is True
+    assert layers[folded].spec.dcp_sharded is True
+    assert layers[swa].spec.dcp_sharded is False
+    layer_configs = [layer.get_kv_cache_config(runtime) for layer in layers.values()]
+    backends = [layer.get_attn_backend() for layer in layers.values()]
+    supported_layouts = [[layout.name for layout in get_supported_kv_cache_layouts(backends)]]
+    assert supported_layouts == [["LBNHC", "LBHNC"]]
+
+    # Without pinning the layer-major layout, upstream misclassifies mixed
+    # dcp_sharded specs (sharded long KV/index + replicated SWA) as needing a
+    # block-outermost layout that DeepseekV41CacheBackend rejects.
+    with pytest.raises(ValueError, match="block-outer KV cache layout"):
+        resolve_kv_cache_layout(runtime, supported_layouts, layer_configs)
+
+    validate_producer_dcp_cache_layout(runtime)
+    layout = resolve_kv_cache_layout(runtime, supported_layouts, layer_configs)
+    assert layout is KVCacheLayout.LBNHC
+    # Worker set_kv_cache_layout RPC records the same resolved layout idempotently.
+    record_kv_cache_layout(runtime.cache_config, layout.name)
+
+    dcp_specs = {name: layer.spec for name, layer in layers.items()}
+    groups = make_cache_groups(group_cache_specs(dcp_specs))
+    planned = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
+    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", Mock(side_effect=AssertionError("legacy reshape")))
+
+    caches = attn_utils.allocate_kv_cache_main(
+        planned, torch.device("cpu"), layout, [g.kv_cache_spec.block_size for g in groups]
+    )
+    placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
+    backing_ptrs = {cache[0].untyped_storage().data_ptr() for cache in caches.values()}
+    assert len(backing_ptrs) == 1
+    backing_ptr = next(iter(backing_ptrs))
+    for name, cache in caches.items():
+        layers[name].bind_kv_cache(cache)
+        assert cache[0].data_ptr() - backing_ptr == placements[name].offset
+    assert layers[folded].kv_cache.stride(0) * layers[folded].kv_cache.element_size() == placements[folded].block_stride
+    layers[folded].kv_cache[1].fill_(7)
+    assert torch.count_nonzero(layers[long_kv].kv_cache) == 0
+    assert all(torch.count_nonzero(part) == 0 for part in layers[index].kv_cache)
+
+
 def test_production_layout_matches_design(config, runtime):
     runtime.cache_config.block_size = 128
     specs = build_v41_cache_specs(SimpleNamespace(**(vars(config) | {"head_dim": 512, "index_head_dim": 128})), runtime)
@@ -517,7 +607,10 @@ def test_upstream_entrypoint_and_admission_use_slot_reservation(runtime):
     assert _pool_bytes_per_block(runtime, groups) == page
     assert _max_memory_usage_bytes_from_groups(runtime, groups) == demand * page
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, config) == 100 / demand
-    scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    if vllm_version_is("0.35.0"):
+        scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    else:
+        scheduler_config = replace(config, kv_cache_tensors=[])
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, scheduler_config) == 100 / demand
 
 

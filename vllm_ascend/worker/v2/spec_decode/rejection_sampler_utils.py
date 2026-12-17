@@ -37,6 +37,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
+    _compute_entropy_threshold,
     _entropy_partials_kernel,
     _entropy_verify,
 )
@@ -203,7 +204,21 @@ def _probabilistic_rejection_kernel(
                         h = tl.where(denom > 0.0, residual_mass / denom, 1.0)
                     else:
                         h = prefix_joint_ratio
-                    rejected_step = tl.where(u <= h, i + 1, rejected_step)
+                    if USE_ENTROPY_VERIFY:
+                        threshold = _compute_entropy_threshold(
+                            entropy_partials_ptr,
+                            target_local_sumexp_stride,
+                            logit_idx,
+                            vocab_num_blocks,
+                            PADDED_VOCAB_NUM_BLOCKS,
+                            POSTERIOR_THRESHOLD,
+                            POSTERIOR_ALPHA,
+                        )
+                        # A zero-mass prefix stays ineligible even if threshold * u underflows.
+                        accept_prefix = (h > 0.0) & (threshold * u <= h)
+                    else:
+                        accept_prefix = u <= h
+                    rejected_step = tl.where(accept_prefix, i + 1, rejected_step)
                     tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_sampled)
             else:
                 # -1 is used for placeholder draft token ids that should be
@@ -406,8 +421,6 @@ def rejection_sample(
         use_entropy_verify = config.enable_entropy_verify
         posterior_threshold = config.posterior_threshold
         posterior_alpha = config.posterior_alpha
-    if use_entropy_verify and use_block_verification:
-        raise ValueError("Upstream block verification cannot be combined with entropy verify.")
     use_entropy_verify = use_entropy_verify and synthetic_conditional_rates is None
     if use_entropy_verify and (not (0 < posterior_threshold <= 1) or not (posterior_alpha >= 0)):
         raise ValueError("posterior_threshold must be in (0, 1] and posterior_alpha must be >= 0.")

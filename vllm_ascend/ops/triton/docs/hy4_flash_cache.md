@@ -74,6 +74,74 @@ execution. Backends without the declaration keep their existing paths.
 
 ## Origin and differences
 
+### Public FlashMLA for window Decode
+
+The model-owned [FlashMLA adapter](../../../models/hy_v4_flash/flashmla.py)
+reuses the public [FlashMLA implementation](../../../attention/flashmla.py)
+and `AttentionMaskBuilder`, without changing the public adapter. A model-owned
+operator callable supplies HY4's learned sink while the public adapter retains
+input validation, metadata generation and attention dispatch.
+Its eligibility is A5 PD consumer, FP8 KV,
+64 local SWA heads, window512, 64/128-token pages and the hybrid cache manager.
+Uniform Q1..Q6 graph Decode uses this path when both packaged FlashMLA operators
+are available. Other modes retain the packed C8 attention path.
+
+FlashMLA consumes dense BF16/FP16 token rows; it cannot read HY4's packed C8
+encoding or the token strides introduced by IndexPool/position sidecars.
+HY4 retains the transferable C8 cache and materializes only each active
+request's recent **quantized and dequantized values** in a BF16 ring per SWA
+layer. These rings are independent even when the original C8 pools overlay.
+The BF16 rings use the public adapter's128-token pages, independently of
+the original C8 pool's64/128-token pages. Each request reserves6 pages
+(768 rows). The extra page protects the first Q6 query's window
+when current tokens wrap around. Page zero is reserved for inactive padding.
+
+Allocation is bounded by `max_num_seqs`, independent of primary KV pool size
+and prefix length. It happens in the attention post-load hook, inside the
+model-loading memory profile, so the fixed reserve is subtracted before KV
+capacity is planned. Weight reloads retain captured ring addresses. Thirty
+SWA layers with16 request slots use about0.40 GiB;128 slots
+reserve about3.17 GiB, including zero pages but excluding masks, graph metadata
+and workspaces. This reserve still reduces available KV capacity.
+
+The model binds a stable GPU vector of request-state slots from
+`input_batch.idx_mapping` on every step. It survives batch reorder; padding
+is set to-1. A stable GPU flag marks new and preempted/resumed requests. Decode
+admission flags reuse the existing IndexPool preparation and storage, with no
+second request tracker or host-to-device flag copy. Decode
+graphs restore their prior512 C8 rows directly into BF16 ring slots through the
+common C8 dequantizer, before the current Q1..Q6 writer. Warm requests skip these
+stores. This preserves the first query's history and avoids forcing the whole
+batch into eager execution on admission. It adds no dense BF16 scratch pool.
+Naturally eager batches seed new requests' last512 rows and refresh only
+scheduled rows for already seeded Decode requests. One shared batch plan feeds
+the existing batched compact C8 reader and ring writer for all SWA layers;
+there is no per-request gather loop. Removal discards admission
+state, so a reused slot cannot inherit another request's history. An admission
+batch refreshes exact CPU sequence lengths once for the existing eager attention
+path; async CPU upper bounds must not enter that path. Graph admission needs no
+device-to-host synchronization. Service comparisons include new admissions.
+Steady
+Decode writes only current token slots using the original C8 quantizer outputs.
+It never expands six separate512-token windows.
+
+FlashMLA receives the full **bounded ring pool**, a small rebased ring page
+table, and the layer's learned sink and scale. `mask_mode=4`, `win_left=511`
+and `win_right=0` trim the window internally. The public mask builder retains
+one INT8 `[2048,2048]` mask. Ring geometry and one device-generated schedule
+are shared across matching SWA layers within a forward/stream; captured ops
+refresh request mappings, lengths, tables and metadata on every replay.
+Clipped Q6 prefixes keep their original logical positions. Padding outputs
+are explicitly zero. The FlashMLA branch precedes the legacy window geometry.
+
+CPU contracts are in `tests/ut/models/test_hy_v4_flash_flashmla.py`, including
+request reorder/reuse, cold admission, preemption, exact C8-derived values,
+independent layer state and two complete ring wraps. The FlashMLA cases in
+`test_hy4_native_model.py` compare against original compact C8 attention on A5
+with changed-input ACLGraph replay, long positions, reorder, reused slots,
+clipping and inactive ranks. CPU results do not establish A5 or real-weight
+accuracy; those gates and service performance must be qualified separately.
+
 The source is #25730 at `3ee7a064`. The cleanup merges duplicated host-side
 dispatch and launches, moves model-owned launches behind public wrappers and
 deletes two unreferenced kernels. Core dimensions, C8 formats, FP8 rounding
@@ -87,6 +155,14 @@ clamps to position zero. The dequantizing reader in `c8_sparse_attention.py` ins
 zeros negative positions; it also emits separate BF16 K/V for contiguous banded
 attention. Its K/V rounding and store order match the original banded reader.
 These entries add no data-preparation launch or intermediate slot-ID tensor.
+`copy_c8_rows_to_bf16` uses the same reader with destination row indices to
+restore request rings in place. It accepts contiguous NPU C8 `[rows,1000]`,
+batched INT32/INT64 page tables and logical/destination indices, 64/128-token
+pages, and contiguous BF16 `[ring_rows,576]` output. Negative logical or output
+indices preserve the destination. FP32 dequantization rounds once at the BF16
+store, and no temporary dense KV is allocated. Its constexpr layout keys match
+the existing reader, adding only the optional indexed destination; changing
+request flags, sequence lengths or table contents on replay does not compile.
 
 ### C8 sparse attention composition
 

@@ -46,7 +46,8 @@ name: Post Coverage Comment
 on:
   workflow_run:
     workflows:
-      - E2E
+      - E2E # pr_test.yaml on frozen release branches, the old flow
+      - PR CI # pr_test.yaml on main, the merged flow (all modes)
     types:
       - completed
 
