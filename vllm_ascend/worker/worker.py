@@ -1342,19 +1342,18 @@ class NPUWorker(GPUWorker):
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
         # pre-specified) so that peak_activation_memory etc. are available.
-        # non_kv_memory already includes NPU graph memory, so the suggestion
-        # accounts for all measured memory categories. A 150 MiB buffer is kept
+        # Add graph memory once to the pre-capture total. Keep a 150 MiB buffer
         # because memory_profiling may slightly underestimate non-torch
         # allocations (ACL context, HCCL buffers, driver layer, etc.).
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(self, "peak_activation_memory"):
             redundancy_buffer = 150 * (1 << 20)  # 150 MiB safety margin
-            non_kv_memory = getattr(self, "_profiled_non_kv_memory", None)
-            if non_kv_memory is None:
+            non_kv_before_capture = getattr(self, "_profiled_non_kv_memory", None)
+            if non_kv_before_capture is None:
                 # Workers that override profiling may only expose the category totals.
-                non_kv_memory = (
+                non_kv_before_capture = (
                     self.model_runner.model_memory_usage + self.peak_activation_memory + self.non_torch_memory
                 )
-            non_kv_memory += npugraph_memory_bytes
+            non_kv_memory = non_kv_before_capture + npugraph_memory_bytes
             self.npugraph_memory_bytes = npugraph_memory_bytes
             suggested_to_requested = int(self.requested_memory) - non_kv_memory - redundancy_buffer
             suggested_to_gpu_limit = int(self.init_snapshot.free_memory) - non_kv_memory - redundancy_buffer
@@ -1369,6 +1368,8 @@ class NPUWorker(GPUWorker):
                 f"for weights, {format_gib(self.peak_activation_memory)} GiB for peak "
                 f"activation, {format_gib(self.non_torch_memory)} GiB for non-torch "
                 f"memory, {format_gib(npugraph_memory_bytes)} GiB for NPU graph memory. "
+                f"Non-KV memory used for sizing: {format_gib(non_kv_before_capture)} GiB before graph capture, "
+                f"{format_gib(non_kv_memory)} GiB including NPU graph memory. "
                 f"Replace gpu_memory_utilization with "
                 f"`--kv-cache-memory={suggested_to_requested}` "
                 f"({format_gib(suggested_to_requested)} GiB) to fit into requested "
