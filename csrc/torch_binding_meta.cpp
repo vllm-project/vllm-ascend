@@ -1605,6 +1605,21 @@ void npu_fused_quant_lightning_indexer_manage_meta(
     return;
 }
 
+at::Tensor ordered_indexer_bf16_meta(
+    const at::Tensor& query, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t)
+{
+    return at::empty_symint(c10::SymDimVector{query.sym_size(0), 1, 2048}, query.options().dtype(at::kInt));
+}
+
+void hisparse_ordered_resolve_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t,
+    const at::Tensor&, int64_t) {}
+
 // hisparse_resolve_residency: fully in-place (all outputs are caller-owned
 // buffers annotated (a!) in the schema and the op returns nothing), so there
 // are no shapes or dtypes to infer and the meta kernel is a no-op.
@@ -1788,6 +1803,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);
     // chunk_fwd_o_vllm
     ops.impl("chunk_fwd_o_vllm", &vllm_ascend::meta::chunk_fwd_o_vllm_meta);
+    ops.impl("npu_lightning_indexer_bf_ordered_s2", &vllm_ascend::meta::ordered_indexer_bf16_meta);
+    ops.impl("hisparse_ordered_resolve", &vllm_ascend::meta::hisparse_ordered_resolve_meta);
     // hisparse_resolve_residency mutates caller-owned buffers and returns no
     // values, so the meta registration is a no-op.
     ops.impl("hisparse_resolve_residency", &vllm_ascend::meta::hisparse_resolve_residency_meta);
