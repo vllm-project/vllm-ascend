@@ -474,12 +474,14 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
     from vllm_ascend.models.deepseek_v41 import cache_config
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None)
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="DeepseekV41ForCausalLM",
             hf_config=SimpleNamespace(model_type="deepseek_v41"),
             enforce_eager=eager,
         ),
+        cache_config=CacheConfig(),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             prefill_context_parallel_size=2,
@@ -500,6 +502,7 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
         _validate_target_dcp_config(config)
         _validate_adaptive_verification_config(config)
         _validate_draft_decode_context_parallel_config(config)
+        assert config.cache_config.kv_cache_layout == "LBNHC"
     else:
         with pytest.raises(ValueError, match="V4.1 producer DCP requires PP=1"):
             _validate_target_dcp_config(config)
@@ -563,6 +566,7 @@ def test_v41_dcp_interleave_checked_after_block_size_refresh(monkeypatch, interl
     from vllm_ascend.utils import refresh_block_size
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None)
     config = _dcp_kv_transfer_config("MooncakeConnectorV2", interleave=interleave)
     config.kv_transfer_config = _layerwise_pd_transfer_config()
     config.parallel_config.prefill_context_parallel_size = 2
@@ -596,6 +600,39 @@ def test_v41_producer_dcp_rejects_explicit_flashmla(monkeypatch):
     config.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
     with pytest.raises(ValueError, match="incompatible with the FlashMLA backend"):
         cache_config.validate_producer_dcp_cache_layout(config)
+
+
+@pytest.mark.parametrize(
+    "preset,env_layout,expected,error_match",
+    [
+        (None, None, "LBNHC", None),
+        (None, "NHD", "LBNHC", None),
+        (None, "HND", "LBHNC", None),
+        (None, "LBHNC", "LBHNC", None),
+        ("LBHNC", "BLNHC", "LBHNC", None),
+        (None, "BLNHC", None, "not supported for DeepSeek V4.1 producer DCP"),
+        (None, "BLHNC", None, "not supported for DeepSeek V4.1 producer DCP"),
+        ("BLNHC", None, "BLNHC", "not supported for DeepSeek V4.1 producer DCP"),
+        (None, "INVALID", None, "Unknown KV cache layout"),
+    ],
+)
+def test_v41_producer_dcp_resolves_and_validates_kv_cache_layout(
+    monkeypatch, preset, env_layout, expected, error_match
+):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", env_layout)
+    config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=128, interleave=128)
+    config.attention_config.backend = None
+    config.cache_config.kv_cache_layout = preset
+    if error_match is not None:
+        with pytest.raises(ValueError, match=error_match):
+            cache_config.validate_producer_dcp_cache_layout(config)
+        assert config.cache_config.kv_cache_layout == preset
+    else:
+        cache_config.validate_producer_dcp_cache_layout(config)
+        assert config.cache_config.kv_cache_layout == expected
 
 
 @pytest.mark.parametrize("pcp_size", [1, 2])

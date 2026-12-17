@@ -88,6 +88,10 @@ DOMAIN_ROUTES: dict[str, dict[str, RouteSpec]] = {
         "presmoke": RouteSpec("ci", "presmoke", "presmoke-command", "pull-request"),
         "download": RouteSpec("ci", "download", "download-command", "pull-request"),
         "ignore-owner": RouteSpec("ci", "ignore-owner", "ignore-owner-command", "pull-request"),
+        # /ci skip grants the revert CI waiver and requires the skip_ci
+        # label; /ci skip revoke (parsed separately below) must work with or
+        # without the label, so it gets its own spec without a prerequisite.
+        "skip": RouteSpec("ci", "skip", "skip-ci-command", "pull-request", required_any_label=("skip_ci",)),
     },
     "image": {
         "build": RouteSpec(
@@ -123,6 +127,7 @@ DOMAIN_ROUTES: dict[str, dict[str, RouteSpec]] = {
 }
 
 IGNORE_OWNER_CLEAR_SPEC = RouteSpec("ci", "ignore-owner clear", "ignore-owner-clear-command", "pull-request")
+SKIP_REVOKE_SPEC = RouteSpec("ci", "skip revoke", "skip-ci-revoke-command", "pull-request")
 
 # Temporary compatibility aliases for flat commands while contributors migrate.
 LEGACY_ALIASES: dict[str, RouteSpec] = {
@@ -196,6 +201,13 @@ def parse_command(body: str) -> RouteMatch | RouteError | None:
                 spec=IGNORE_OWNER_CLEAR_SPEC,
                 args="",
                 raw_command="/ci ignore-owner clear",
+                legacy_alias=False,
+            )
+        if head == "ci" and action == "skip" and args.lower() == "revoke":
+            return RouteMatch(
+                spec=SKIP_REVOKE_SPEC,
+                args="",
+                raw_command="/ci skip revoke",
                 legacy_alias=False,
             )
         return RouteMatch(
@@ -340,6 +352,39 @@ def append_comment(repo: str, comment_id: int, body: str, token: str) -> None:
     github_request("PATCH", url, token, {"body": updated_body})
 
 
+ALLOWED_RUN_ROLES = frozenset({"triage", "write", "maintain", "admin"})
+
+
+def is_ci_run_authorized(repo: str, actor: str, pr_author: str, token: str) -> bool:
+    """Return True if actor is the PR author or has triage+ repo permission."""
+    if actor and actor == pr_author:
+        return True
+    if not actor:
+        return False
+    url = f"https://api.github.com/repos/{repo}/collaborators/{actor}/permission"
+    try:
+        data = github_request("GET", url, token) or {}
+    except urllib.error.URLError:
+        return False
+    role = data.get("role_name") or ""
+    legacy = data.get("permission") or ""
+    return role in ALLOWED_RUN_ROLES or legacy in ("write", "admin")
+
+
+def uses_commit_status_gate(repo: str, base_ref: str, token: str) -> bool:
+    """Return True if base_ref carries the RFC #26486 commit-status gate workflow."""
+    if not base_ref:
+        return False
+    url = f"https://api.github.com/repos/{repo}/contents/.github/workflows/bot_ci_gate_status.yaml?ref={base_ref}"
+    try:
+        github_request("GET", url, token)
+        return True
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return False
+        raise
+
+
 def handle_event(
     event: dict[str, Any],
     repo: str,
@@ -431,16 +476,37 @@ def handle_event(
             token,
         )
 
+    event_type = parsed.spec.event_type
+    if event_type == "run-command" and pr_data is not None:
+        base_ref = (pr_data.get("base") or {}).get("ref", "")
+        if uses_commit_status_gate(repo, base_ref, token):
+            actor = (comment.get("user") or {}).get("login", "")
+            pr_author = (pr_data.get("user") or {}).get("login", "")
+            if not is_ci_run_authorized(repo, actor, pr_author, token):
+                add_reaction(repo, comment_id, "confused", reaction_token)
+                append_comment(
+                    repo,
+                    comment_id,
+                    format_bot_alert(
+                        "CAUTION",
+                        "`/ci run` permission denied",
+                        "Only the PR author or users with triage+ permission can trigger `/ci run`.",
+                    ),
+                    token,
+                )
+                return 0
+            event_type = "pr-ci-run"
+
     client_payload = build_client_payload(event, parsed, pr_data)
     dispatch_url = f"https://api.github.com/repos/{repo}/dispatches"
     github_request(
         "POST",
         dispatch_url,
         token,
-        {"event_type": parsed.spec.event_type, "client_payload": client_payload},
+        {"event_type": event_type, "client_payload": client_payload},
     )
     add_reaction(repo, comment_id, "+1", reaction_token)
-    print(f"Dispatched '{parsed.spec.event_type}' for {parsed.spec.canonical} (legacy_alias={parsed.legacy_alias}).")
+    print(f"Dispatched '{event_type}' for {parsed.spec.canonical} (legacy_alias={parsed.legacy_alias}).")
     return 0
 
 
