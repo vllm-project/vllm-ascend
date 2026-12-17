@@ -404,6 +404,8 @@ class GvaDataPlane(LayerwiseDataPlane):
         missing_keys: set[str] = set()
         worker_lookup_keys = [key for key in public_keys if key not in public_gvas]
         if worker_lookup_keys:
+            if getattr(self._worker, "kv_role", None) == "kv_producer":
+                logger.info("FRC_LEASE_GATE fallback public=%d keys=%d", len(public_keys), len(worker_lookup_keys))
             worker_gvas = self._lease_load_gvas(worker_lookup_keys, missing_keys=missing_keys)
             if worker_gvas is not None:
                 public_gvas.update((key, gva) for key, gva in zip(worker_lookup_keys, worker_gvas, strict=True) if gva)

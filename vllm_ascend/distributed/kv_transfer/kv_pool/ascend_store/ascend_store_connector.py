@@ -307,7 +307,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     if client is not None:
                         client.close()
                 finally:
-                    self.connector_scheduler.store_scheduler.close()
+                    try:
+                        probe = getattr(self.connector_scheduler, "_ssd_probe_client", None)
+                        if probe is not None:
+                            probe.close()
+                    finally:
+                        self.connector_scheduler.store_scheduler.close()
         finally:
             if hasattr(self, "lookup_server"):
                 self.lookup_server.close()
