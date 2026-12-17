@@ -1,4 +1,4 @@
-pr: 26471
+pr: 26704
 entries:
   - category: breaking
     text: Mooncake block-key layerwise KV pooling without buffer reuse now defaults `layerwise_prefetch_layers` to `1` (previously `2`). Explicitly configured values keep working unchanged; set `"layerwise_prefetch_layers": 2` to restore the previous prefetch depth.
