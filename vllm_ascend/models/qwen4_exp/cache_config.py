@@ -378,9 +378,20 @@ def _real_page_size_bytes(spec: KVCacheSpec) -> int:
     return int(getattr(spec, "real_page_size_bytes", spec.page_size_bytes))
 
 
+def _resolve_qsa_slot_alignment() -> int:
+    try:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        return int(get_ascend_config().qsa_kv_slot_alignment)
+    except Exception:
+        return 128
+
+
 def build_qwen4_kv_cache_layout(
     kv_cache_groups: list[KVCacheGroupSpec],
     num_blocks: int,
+    *,
+    slot_alignment: int | None = None,
 ) -> Qwen4KVCacheLayout | None:
     """Build shared QSA/GDN slots; PLE and hidden states have private storage."""
 
@@ -614,10 +625,13 @@ def build_qwen4_kv_cache_layout(
             regions.append(SlabRegion(name, cursor, scale_page_bytes, num_blocks))
             cursor += scale_page_bytes * num_blocks
     # BF16 Union GBSA reads K/V directly from r0. A 64-byte skew on
-    # alternate slots slows A5 loads. Align the slot tail once, keeping
-    # the page pitches and intra-slot offsets used by KV transfer intact.
-    slot_alignment = alignment if mx_specs else math.lcm(alignment, 128)
-    slot_backing_size = round_up(cursor, slot_alignment)
+    # alternate slots slows A5 loads, and 128-byte slot alignment still
+    # leaves cross-4KB-page skew on Ascend Atlas A3 (910C). Align the slot
+    # tail once (default 128B; opt-in up to 4096B via qsa_kv_slot_alignment),
+    # keeping page pitches and intra-slot offsets used by KV transfer intact.
+    target_slot_align = _resolve_qsa_slot_alignment() if slot_alignment is None else slot_alignment
+    effective_slot_alignment = alignment if mx_specs else math.lcm(alignment, target_slot_align)
+    slot_backing_size = round_up(cursor, effective_slot_alignment)
     backing_size = slot_count * slot_backing_size
     private_qsa_regions: dict[str, SlabRegion] = {}
     for name, page_bytes in private_qsa_page_bytes.items():

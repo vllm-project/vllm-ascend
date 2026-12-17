@@ -182,6 +182,29 @@ def test_bf16_qsa_slot_alignment(bf16_alignment_groups: list[KVCacheGroupSpec], 
     assert layout.backing_size == layout.slot_count * layout.slot_backing_size
 
 
+@pytest.mark.parametrize("num_blocks", [4035, 4036])
+def test_bf16_qsa_slot_alignment_4kb_opt_in(
+    bf16_alignment_groups: list[KVCacheGroupSpec], num_blocks: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    groups = bf16_alignment_groups
+    layout_explicit = build_qwen4_kv_cache_layout(groups, num_blocks=num_blocks, slot_alignment=4096)
+    assert layout_explicit is not None
+    end = layout_explicit.region("r5").end
+    assert layout_explicit.slot_backing_size == end + (-end % 4096)
+    for name in groups[0].layer_names:
+        base, region = layout_explicit.owner_region(layout_explicit.owner(name))
+        assert (base + region.offset) % 4096 == 0
+        assert region.block_stride == 65536
+    assert layout_explicit.backing_size == layout_explicit.slot_count * layout_explicit.slot_backing_size
+
+    monkeypatch.setattr(
+        "vllm_ascend.models.qwen4_exp.cache_config._resolve_qsa_slot_alignment",
+        lambda: 4096,
+    )
+    layout_cfg = build_qwen4_kv_cache_layout(groups, num_blocks=num_blocks)
+    assert layout_cfg == layout_explicit
+
+
 def test_block_packed_states_have_disjoint_components_and_aligned_kv_pages() -> None:
     layout = build_qwen4_kv_cache_layout(_groups(), num_blocks=3)
     assert layout is not None

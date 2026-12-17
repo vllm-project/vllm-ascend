@@ -638,6 +638,22 @@ class TestAscendConfig(TestBase):
         self.assertTrue(ascend_fusion_config.fusion_ops_gmmswigluquant)
         self.assertFalse(ascend_config.rl_config.enabled)
         self.assertEqual(ascend_config.fp8_mode, "mxfp8")
+        self.assertEqual(ascend_config.qsa_kv_slot_alignment, 128)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_qsa_kv_slot_alignment(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {"qsa_kv_slot_alignment": 4096}
+        ascend_config = init_ascend_config(test_vllm_config)
+        self.assertEqual(ascend_config.qsa_kv_slot_alignment, 4096)
+
+        for bad_val in (64, 300, 8192):
+            clear_ascend_config()
+            bad_cfg = VllmConfig()
+            bad_cfg.additional_config = {"qsa_kv_slot_alignment": bad_val}
+            with self.assertRaisesRegex(ValueError, "qsa_kv_slot_alignment"):
+                init_ascend_config(bad_cfg)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
