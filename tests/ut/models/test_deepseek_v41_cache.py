@@ -320,7 +320,8 @@ def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):
 @pytest.mark.parametrize("block_size", [32, 64, 128])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("kv_transfer", [False, True])
-def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_size, packed, kv_transfer):
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
+def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_size, packed, kv_transfer, layout):
     from vllm_ascend.worker.v2 import attn_utils
 
     runtime.cache_config.block_size = block_size
@@ -371,7 +372,7 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         Mock(side_effect=AssertionError("legacy backend shapes")),
     )
     caches = attn_utils.allocate_kv_cache_main(
-        planned, torch.device("cpu"), KVCacheLayout.LBNHC, [g.kv_cache_spec.block_size for g in groups]
+        planned, torch.device("cpu"), layout, [g.kv_cache_spec.block_size for g in groups]
     )
     assert len(allocations) == 1
     backing = allocations[0]

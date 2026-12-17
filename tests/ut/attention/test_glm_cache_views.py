@@ -769,8 +769,9 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     ):
         assert backend.supported_kv_cache_layouts() is None
 
-    for backend in (AscendDSABackend, DeepseekV41CacheBackend):
-        assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+    layouts = (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+    assert AscendDSABackend.supported_kv_cache_layouts() == layouts
+    assert DeepseekV41CacheBackend.supported_kv_cache_layouts() == (*layouts, KVCacheLayout.BLNHC)
 
     main_spec = AscendMLAAttentionSpec(
         block_size=4,

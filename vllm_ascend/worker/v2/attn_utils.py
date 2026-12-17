@@ -1687,7 +1687,9 @@ def _can_use_unified_kv_cache(
         return can_use_unified_kv_cache(vllm_config, kv_cache_config.kv_cache_groups)
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
-    if not layout.is_block_compact or layout.is_block_outermost:
+    # V4.1 already records the block stride for each cache slot in its allocation plan.
+    v41_blnhc = layout is KVCacheLayout.BLNHC and model_type in ("deepseek_v41", "deepseek_v41_text")
+    if not layout.is_block_compact or (layout.is_block_outermost and not v41_blnhc):
         return False
     if any(getattr(spec, "store_on_host", False) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()):
         return False
