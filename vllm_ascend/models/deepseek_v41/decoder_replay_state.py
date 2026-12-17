@@ -423,6 +423,18 @@ class DecoderReplayState:
             self._prepare_floor_replay(inputs, plan)
             return
         if not any_replica_compacts:
+            if not breaks_out or self.graphs is None:
+                return
+            # The graph breaks out at its captured width even when nothing is
+            # trimmed. Run the whole batch through the captured replay graph
+            # instead of falling back to an eager tail.
+            bucket = replay_bucket(self.graphs.sizes, self.num_tokens)
+            if bucket is None:
+                return
+            self.num_tokens = bucket
+            self.layers.num_padded_rows = bucket
+            self.layers.run_graph = self.graphs.run
+            self._prepare_compact_replay(inputs, plan)
             return
 
         # A peer compacted its batch; only update the cross-DP token counts locally.

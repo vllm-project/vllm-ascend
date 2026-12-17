@@ -140,61 +140,6 @@ def test_gather_rejects_more_rows_than_the_bucket():
         buffers.gather(torch.arange(5), hidden, pre_mix, torch.zeros(5, dtype=torch.int64), None)
 
 
-def test_runner_gathers_into_the_bucket_before_playing():
-    import torch
-
-    from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import (
-        ReplayGraphRunner,
-        ReplayInputBuffers,
-    )
-
-    buckets = [4, 8]
-    device = torch.device("cpu")
-    buffers = {
-        b: ReplayInputBuffers(b, hc=2, hidden=3, dtype=torch.float32, ids_dtype=torch.int32, device=device)
-        for b in buckets
-    }
-    played = []
-
-    def play(bucket, views):
-        played.append((bucket, [v.shape[0] for v in views]))
-        return (views[0].clone(),)
-
-    runner = ReplayGraphRunner(buckets, buffers, play)
-
-    hidden = torch.arange(6 * 2 * 3, dtype=torch.float32).reshape(6, 2, 3)
-    pre_mix = torch.arange(6 * 2, dtype=torch.float32).reshape(6, 2)
-    positions = torch.arange(6, dtype=torch.int64)
-    input_ids = torch.arange(100, 106, dtype=torch.int32)
-    rows = torch.tensor([4, 5, 0])
-
-    result = runner.run(rows, hidden, pre_mix, positions, input_ids)
-
-    # Three rows land in the smallest bucket that holds them.
-    assert played == [(4, [3, 3, 3, 3])]
-    torch.testing.assert_close(result[0], hidden[rows])
-    # The graph reads the whole bucket, so the row past this step's is cleared.
-    assert not buffers[4].hidden_states[3:].count_nonzero()
-
-
-def test_runner_falls_back_when_no_bucket_holds_the_rows():
-    import torch
-
-    from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import ReplayGraphRunner
-
-    runner = ReplayGraphRunner([4], {}, lambda bucket, views: ())
-
-    result = runner.run(
-        torch.arange(5),
-        torch.zeros(5, 1, 1),
-        torch.zeros(5, 1),
-        torch.zeros(5, dtype=torch.int64),
-        None,
-    )
-
-    assert result is None
-
-
 def _manager_config(dtype=None):
     from types import SimpleNamespace
 
@@ -333,3 +278,25 @@ def test_configured_buckets_must_be_tp_aligned():
         _sizes(configured=[4, 8], tp_pad=8)
 
     assert _sizes(configured=[8, 16], tp_pad=8) == [8, 16]
+
+
+def test_slices_share_the_largest_buffers_storage():
+    import torch
+
+    from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import ReplayInputBuffers
+
+    large = _buffers(bucket=8)
+    small = ReplayInputBuffers.slices_of(large, 4)
+
+    assert small.bucket == 4
+    assert small.hidden_states.shape[0] == 4
+    assert small.hidden_states.data_ptr() == large.hidden_states.data_ptr()
+    assert small.positions.data_ptr() == large.positions.data_ptr()
+
+    hidden = torch.ones(4, 2, 4)
+    views = small.gather(torch.arange(4), hidden, torch.ones(4, 2), torch.arange(4, dtype=torch.int64), None)
+    assert views[0].shape[0] == 4
+    torch.testing.assert_close(large.hidden_states[:4], hidden)
+
+    with pytest.raises(ValueError, match="exceeds the shared"):
+        ReplayInputBuffers.slices_of(large, 16)

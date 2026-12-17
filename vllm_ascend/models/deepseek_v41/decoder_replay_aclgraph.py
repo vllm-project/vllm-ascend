@@ -133,52 +133,23 @@ class ReplayInputBuffers:
         self.positions[num_rows:].zero_()
         self.input_ids[num_rows:].zero_()
 
+    @classmethod
+    def slices_of(cls, largest: "ReplayInputBuffers", bucket: int) -> "ReplayInputBuffers":
+        """Views of `largest`'s buffers for `bucket` rows, sharing its storage.
 
-class ReplayGraphRunner:
-    """Runs a replay batch through the graph bucket that holds it.
-
-    `play` is the captured-graph executor: it takes a bucket and that bucket's
-    gathered inputs and returns the layers' outputs. Capture is not wired yet,
-    so the real caller passes a breakable ACL graph wrapper and the tests pass a
-    fake.
-    """
-
-    def __init__(
-        self,
-        sizes: list[int],
-        buffers: dict[int, ReplayInputBuffers],
-        play: "Callable[[int, list[torch.Tensor | None]], tuple[torch.Tensor, ...]]",
-    ) -> None:
-        self.sizes = sizes
-        self.buffers = buffers
-        self.play = play
-
-    def dispatch(self, num_rows: int) -> int | None:
-        """Smallest bucket that holds `num_rows`, if one was captured."""
-        bucket = replay_bucket(self.sizes, num_rows)
-        if bucket is None or bucket not in self.buffers:
-            return None
-        return bucket
-
-    def run(
-        self,
-        rows: torch.Tensor,
-        hidden_states: torch.Tensor,
-        pre_mix: torch.Tensor,
-        positions: torch.Tensor,
-        input_ids: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, ...] | None:
-        """Gather the rows into a bucket and replay its graph, or None to fall back."""
-        num_rows = rows.shape[0]
-        bucket = self.dispatch(num_rows)
-        if bucket is None:
-            return None
-        buffers = self.buffers[bucket]
-        views = buffers.gather(rows, hidden_states, pre_mix, positions, input_ids)
-        # A previous step may have left more rows than this one holds; the graph
-        # reads the whole bucket, so its padding tail has to be clean.
-        buffers.clear_padding(num_rows)
-        return self.play(bucket, views)
+        Every slice starts at row 0, so the captured graphs of all buckets read
+        the same allocation at different widths; a step's gather and padding
+        clear refill the whole width its graph reads.
+        """
+        if bucket > largest.bucket:
+            raise ValueError(f"bucket {bucket} exceeds the shared {largest.bucket}-row buffer")
+        instance = cls.__new__(cls)
+        instance.bucket = bucket
+        instance.hidden_states = largest.hidden_states[:bucket]
+        instance.pre_mix = largest.pre_mix[:bucket]
+        instance.positions = largest.positions[:bucket]
+        instance.input_ids = largest.input_ids[:bucket]
+        return instance
 
 
 class DecoderReplayAclGraphManager:
@@ -204,17 +175,18 @@ class DecoderReplayAclGraphManager:
         self.sizes = sizes
         hf = vllm_config.model_config.hf_config
         dtype = vllm_config.model_config.dtype
-        self.buffers = {
-            size: ReplayInputBuffers(
-                size,
-                hc=hf.hc_mult,
-                hidden=hf.hidden_size,
-                dtype=dtype,
-                ids_dtype=ids_dtype,
-                device=device,
-            )
-            for size in sizes
-        }
+        # One allocation at the largest bucket: every smaller bucket reads a
+        # slice of it, so the graphs share storage instead of each allocating
+        # its own static inputs.
+        self.largest_buffer = ReplayInputBuffers(
+            max(sizes) if sizes else 0,
+            hc=hf.hc_mult,
+            hidden=hf.hidden_size,
+            dtype=dtype,
+            ids_dtype=ids_dtype,
+            device=device,
+        )
+        self.buffers = {size: ReplayInputBuffers.slices_of(self.largest_buffer, size) for size in sizes}
         from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 
         self.breakable = BreakableACLGraphWrapper(layers.run_layers, vllm_config)

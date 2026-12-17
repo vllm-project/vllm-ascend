@@ -759,3 +759,29 @@ def test_graph_bucket_covers_the_tp_padded_width(state, monkeypatch):
     assert state.num_tokens == 8
     assert state.layers.num_padded_rows == 8
     assert state.layers.run_graph is state.graphs.run
+
+
+def test_break_without_trim_runs_the_whole_batch_through_the_replay_graph(state):
+    state.layers.trim_threshold = 8
+    state.graphs = SimpleNamespace(sizes=[16, 32], run=Mock())
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=16,
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([2], dtype=np.int32),
+        is_dummy=False,
+    )
+    replay_inputs = replay_mod.DecoderReplayInputs(batch, (), torch.empty(1, 2), [], torch.zeros(1, dtype=torch.int32))
+
+    state.prepare(replay_inputs, CUDAGraphMode.PIECEWISE)
+
+    # Nothing is trimmed (a query no wider than the window), but the graph
+    # still breaks out at its captured width, so the whole batch goes through
+    # the replay graph instead of an eager tail.
+    assert state.layers.run_graph is state.graphs.run
+    assert state.layers.num_padded_rows == 16
+    assert state.layers.rows is not None
+    assert state.layers.rows.shape[0] == 2
+    state._gather.assert_called_once()
