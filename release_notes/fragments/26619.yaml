@@ -1,0 +1,4 @@
+pr: 26619
+entries:
+  - category: bugfix
+    text: Fixed a tensor format error that could interrupt DeepSeek-V4.1 Flash W8A8 MXFP8 weight updates on Ascend 950.
