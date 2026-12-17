@@ -794,21 +794,6 @@ vLLM Ascend revision.
     contain `dsv41`. Reuse `SERVICE_URL` for the text request in
     [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
 
-    ##### 950DT Replay Configuration Notes
-
-    - On Prefill, enable local prefix caching and `--swa-bounded-replay`.
-      After a prefix hit, the engine reuses cached non-SWA blocks and
-      recomputes the trailing SWA window.
-    - On Decode, enable local prefix caching and set
-      `scheduler_config.recompute_scheduler_enable` to `true`. The recompute
-      scheduler cannot perform bounded replay, so use `--no-swa-bounded-replay`.
-    - Set `--max-num-batched-tokens` to `8192` on Prefill and `1024` on Decode.
-    - On Decode, set both `--max-num-seqs` and `max_decode_cudagraph_capture_requests`
-      to `86` so that graph capture covers the maximum number of concurrent requests.
-    - Each launcher child starts one local DP engine. The templates therefore
-      pass `--data-parallel-size-local 1`, while the launcher starts eight
-      children with `--dp-size-local 8`.
-
     Verify generation and an actual Prefill prefix-cache hit on the selected
     build. See the [Public FAQs](../../faqs.md) for startup and environment
     troubleshooting.
