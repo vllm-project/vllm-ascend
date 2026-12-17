@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch_npu  # noqa: F401
-
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
 from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
 bootstrap_custom_op_env(include_vendor_lib=True)
@@ -15,12 +15,18 @@ import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: E402,F
 
 enable_custom_op()
 
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, quantize_qsa_rows  # noqa: E402
+from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
+    QSAInt8C8Spec,
+    qsa_int8_c8_indexer_cache_views,
+    quantize_qsa_rows,
+)
 from vllm_ascend.models.qwen4_exp.cache_config import make_qsa_int8_c8_kernel_page_cache  # noqa: E402
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
+
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
@@ -61,7 +67,9 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     # 1. Query quantization and QLI preparation operators
     query = torch.randn(rows, 16, dim, dtype=torch.bfloat16, device="npu")
     q_codes, q_scales = quantize_qsa_query(query)
-    exp_qc, exp_qs = quantize_qsa_rows(query)
+    _, exp_qs = quantize_qsa_rows(query)
+    # The NPU quotient itself can miss a tie. Check codes using CPU FP32 division.
+    exp_qc = (query.cpu().float() / q_scales.cpu().unsqueeze(-1)).round().to(torch.int8)
     torch.testing.assert_close(q_codes.cpu(), exp_qc.cpu(), rtol=0, atol=0)
     torch.testing.assert_close(q_scales.cpu(), exp_qs.cpu(), rtol=0, atol=0)
 
@@ -192,3 +200,64 @@ def test_c8_key_rounding_at_half_steps(layout: str) -> None:
     if layout == "BLHNC":
         actual = actual.transpose(0, 1)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("path", ["main_query", "indexer_query", "indexer_key"])
+@torch.inference_mode()
+def test_c8_query_and_indexer_half_steps(path: str) -> None:
+    init_device_properties_triton()
+    heads, dim = {"main_query": (16, 256), "indexer_query": (4, 128), "indexer_key": (1, 128)}[path]
+    # Exercise both signs near 63.5 without relying on random input.
+    peak = torch.arange(128, 256, dtype=torch.float32, device="cpu") / 128
+    rows = torch.zeros(len(peak), heads, dim, dtype=torch.bfloat16, device="cpu")
+    rows[:, :, 0] = peak[:, None]
+    rows[:, :, 1] = peak[:, None] / 2
+    rows[:, :, 2] = -peak[:, None] / 2
+    if path == "main_query":
+        codes, scale = quantize_qsa_query(rows.npu())
+        expected = (rows.float() / scale.cpu().unsqueeze(-1)).round().to(torch.int8)
+    else:
+        # Indexer scales are packed as FP16 only after encoding.
+        if path == "indexer_query":
+            # Reproduce vector scale generation before the indexer packs it to FP16.
+            _, scale = quantize_qsa_rows(rows.npu())
+            expected = (rows.float() / scale.cpu().unsqueeze(-1)).round().to(torch.int8)
+            codes, _, _ = prepare_qli_query(rows.npu())
+        else:
+            expected, _ = quantize_qsa_rows(rows)
+            cache = torch.zeros((4, 32, 1, 132), dtype=torch.int8, device="npu")
+            store_qsa_c8_rows(cache, torch.arange(len(peak), device="npu"), rows.npu())
+            codes, _ = qsa_int8_c8_indexer_cache_views(cache)
+    torch.testing.assert_close(codes.cpu().reshape_as(expected), expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_c8_fused_indexer_matches_standalone_store() -> None:
+    init_device_properties_triton()
+    generator = torch.Generator(device="cpu").manual_seed(817)
+    groups, ratio = 1024, 4
+    tokens = groups * ratio
+    raw = torch.randn(tokens, 1, 128, generator=generator, device="cpu").bfloat16().npu()
+    pos = torch.arange(tokens, dtype=torch.int32, device="npu")
+    angles = torch.randn(tokens, 32, generator=generator, device="cpu")
+    rotary = torch.cat([angles.cos(), angles.sin()], dim=1).bfloat16().npu()
+    bf16 = torch.zeros(groups // 32, 32, 1, 128, dtype=torch.bfloat16, device="npu")
+    fused = torch.zeros(groups // 32, 32, 1, 132, dtype=torch.int8, device="npu")
+    for cache in (bf16, fused):
+        qsa_compress_groups_with_ratio(
+            raw,
+            pos[:, None, None].expand(-1, 1, 3).contiguous(),
+            raw[:ratio].view(1, ratio, 1, 128),
+            torch.zeros(1, 1, dtype=torch.int32, device="npu"),
+            torch.zeros_like(pos),
+            torch.tensor([0, tokens], dtype=torch.int32, device="npu"),
+            pos,
+            torch.where(pos % ratio == ratio - 1, pos // ratio, -1),
+            ratio,
+            norm_weight=torch.ones(128, dtype=torch.bfloat16, device="npu"),
+            rotary_cache=rotary,
+            compressed_cache=cache,
+        )
+    standalone = torch.zeros_like(fused)
+    store_qsa_c8_rows(standalone, torch.arange(groups, device="npu"), bf16.view(groups, 1, 128))
+    torch.testing.assert_close(fused.cpu(), standalone.cpu(), rtol=0, atol=0)

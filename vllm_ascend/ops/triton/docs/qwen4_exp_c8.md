@@ -58,6 +58,10 @@ and decode writes. See `test_c8_key_rounding_at_half_steps` for both layouts.
 `[P, 32, 1, 132]` indexer pages when not already fused into
 `qsa_compress_groups_with_ratio`.
 
+The main query, indexer query, and both fused and standalone indexer key
+writes use the same symmetric rounding helper. Indexer codes use the FP32
+scale before it is packed as FP16. Static value quantization is unchanged.
+
 ## JIT specialization and compilation counts
 
 Dynamic batch counts, pool capacities, and outer tensor strides in the new C8
