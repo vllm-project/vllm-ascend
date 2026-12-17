@@ -67,13 +67,64 @@ def test_save_pins_only_exact_boundary_sources(token_len_chunk, boundary_puts, e
     assert not tracker.has_pending_work()
 
 
-def test_normal_save_without_boundary_puts_does_not_pin_ordinary_tables():
+def test_fenced_save_without_boundary_puts_does_not_pin_ordinary_tables():
     tracker = InFlightSaveBlockTracker(1)
     pool = _pool()
     meta = ReqMeta("r", token_len_chunk=16, can_save=True, block_ids_by_group=[[0, 1, 2], [3, 4]])
     tracker.retain(meta, pool)
     pool.touch.assert_not_called()
     assert meta.event_id is None
+    assert not meta.can_overlap_save
+    assert not tracker.has_pending_work()
+
+
+def test_dcp_prefill_save_uses_distinct_target_and_draft_spans():
+    tracker = InFlightSaveBlockTracker(2)
+    pool = _pool()
+    # Sharded target pages span 256 tokens and replicated draft pages 128.
+    # The next page in each table is writable and must not be retained.
+    req = ReqMeta(
+        "r",
+        token_len_chunk=512,
+        num_prompt_tokens=640,
+        block_ids_by_group=[[1, 2, 9], [3, 4, 5, 6, 10]],
+        can_save=True,
+    )
+    tracker.retain(req, pool, (256, 128))
+    assert req.can_overlap_save
+    pool.touch.assert_called_once_with([1, 2, 3, 4, 5, 6])
+    tracker.complete({req.event_id: 2}, pool)
+    pool.free_blocks.assert_called_once_with([6, 5, 4, 3, 2, 1])
+    assert not tracker.has_tracked_blocks()
+
+
+@pytest.mark.parametrize("tables", [[[1]], [[1], [2]], [[1], [2, 3], [4]]])
+def test_dcp_prefill_save_fences_incomplete_group_tables(tables):
+    tracker = InFlightSaveBlockTracker(2)
+    pool = _pool()
+    req = ReqMeta("r", token_len_chunk=256, num_prompt_tokens=300, block_ids_by_group=tables, can_save=True)
+    tracker.retain(req, pool, (256, 128))
+    pool.touch.assert_not_called()
+    assert not req.can_overlap_save
+    assert not tracker.has_pending_work()
+
+
+def test_dcp_prefill_save_does_not_bypass_partial_tail_fence():
+    tracker = InFlightSaveBlockTracker(2)
+    pool = _pool()
+    req = ReqMeta(
+        "r",
+        token_len_chunk=256,
+        num_prompt_tokens=385,
+        block_ids_by_group=[[1, 2]],
+        boundary_puts=[BoundaryPut(0, 2, 384)],
+        can_save=True,
+        publish_partial_tail=True,
+    )
+    tracker.retain(req, pool, (256,))
+    pool.touch.assert_called_once_with([2])
+    assert not req.can_overlap_save
+    tracker.complete({req.event_id: 2}, pool)
     assert not tracker.has_pending_work()
 
 

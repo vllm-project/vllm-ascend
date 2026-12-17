@@ -36,6 +36,34 @@ def test_mooncake_connector_aliases_pull_connector() -> None:
     assert MooncakeConnector is MooncakePullConnector
 
 
+@pytest.mark.parametrize("push", [False, True])
+@pytest.mark.parametrize("layerwise_pool", [False, True])
+def test_multi_connector_advertises_lookahead_for_bulk_pool(push, layerwise_pool, monkeypatch) -> None:
+    monkeypatch.setattr(KVConnectorFactory, "_registry", dict(KVConnectorFactory._registry))
+    register_connector()
+    config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {"use_layerwise": push},
+                },
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {"backend": "mooncake", "use_layerwise": layerwise_pool},
+                },
+            ]
+        },
+    )
+
+    connector_class = KVConnectorFactory.get_connector_class(config)
+    assert connector_class.supports_lookahead_block_hashes(config) is not layerwise_pool
+
+
 @pytest.mark.parametrize("connector_cls", [MooncakeBaseConnector, MooncakePullConnector, MooncakePushConnector])
 def test_non_pull_facade_skips_sparse_preparation_hook(connector_cls) -> None:
     connector = connector_cls.__new__(connector_cls)

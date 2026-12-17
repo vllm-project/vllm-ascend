@@ -73,6 +73,12 @@ def _uses_memfabric(transfer: KVTransferConfig) -> bool:
 class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     """Common facade for the Mooncake scheduler and worker implementations."""
 
+    @classmethod
+    def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        # Both transports move request-owned blocks, and the shared scheduler
+        # trims hash lookahead when the producer leaves the final token to Decode.
+        return True
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
