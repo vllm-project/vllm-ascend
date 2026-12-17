@@ -114,6 +114,8 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
 
     Install vLLM first, then install vLLM Ascend:
 
+    The `releases/v0.30.0` branch pins both `memfabric-hybrid` and `memcache-hybrid` to `1.3.2.dev20261216`. The Ascend nightly index provides these wheels.
+
     <!-- doctest: installation-source-install -->
     ```bash
     # Install vLLM.
@@ -129,7 +131,8 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
     # git submodule update --init --recursive
     pip install -e . \
         --extra-index-url https://download.pytorch.org/whl/cpu/ \
-        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
+        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
     cd ..
     ```
 
