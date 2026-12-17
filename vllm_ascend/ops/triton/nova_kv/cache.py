@@ -118,3 +118,85 @@ def read_vector(plane, scales, table, centers, index, start, stop):
         enable_auto_bind_sub_block=False,
     )
     return output
+
+
+@triton.jit
+def _read_history(
+    CODE_ADDR,
+    SCALE_ADDR,
+    TABLE,
+    BOOK,
+    OUT,
+    START,
+    COUNT,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    PAGE: tl.constexpr,
+    CS: tl.constexpr,
+    SS: tl.constexpr,
+    S: tl.constexpr,
+    INDEX: tl.constexpr,
+    BM: tl.constexpr,
+    BG: tl.constexpr,
+):
+    # A program consumes contiguous indices from one physical page.
+    t = tl.program_id(0) * BM
+    head = tl.program_id(1)
+    group = tl.program_id(2) * BG
+    p = START + t
+    page = tl.load(TABLE + p // PAGE).to(tl.int64)
+    codes = (CODE_ADDR + page * CS).to(tl.pointer_type(tl.uint8))
+    scales = (SCALE_ADDR + page * SS).to(tl.pointer_type(tl.bfloat16))
+    m = tl.arange(0, BM)
+    g = tl.arange(0, BG)
+    offset = head * (D // 4) + group
+    ids = tl.load(
+        codes + (offset + g[:, None]) * PAGE + p % PAGE + m[None, :], mask=t + m[None, :] < COUNT, other=0
+    ).to(tl.int32)
+    rms = tl.load(scales + (head * S + INDEX) * PAGE + p % PAGE + m, mask=t + m < COUNT, other=0.0).to(tl.float32)
+    # Gather from the resident FP16 centers instead of issuing scattered device loads.
+    lut = tl.load(BOOK + offset * 1024 + tl.arange(0, BG * 1024))
+    loc = tl.trans(ids + g[:, None] * 256)
+    indices = tl.reshape(loc, (BM * BG, 1)) * 4 + tl.arange(0, 4)[None, :]
+    vals = tl.gather(lut, tl.reshape(indices, (BM * BG * 4,)), 0)
+    res = tl.reshape(vals, (BM, BG * 4)).to(tl.float32) * rms[:, None]
+    tl.store(
+        OUT + ((t + m[:, None]) * H + head) * D + group * 4 + tl.arange(0, BG * 4)[None, :],
+        res,
+        (t + m[:, None]) < COUNT,
+    )
+
+
+def read_history(plane, scales, table, centers, index, start, stop):
+    """Gather a whole page at a time and emit contiguous TND for prefill FIA."""
+    _, heads, groups, page = plane.shape
+    if start % 128 or page % 128 or groups % 16:
+        return read_vector(plane, scales, table, centers, index, start, stop)
+    if table.ndim != 1 or start < 0 or stop <= start or stop > table.numel() * page:
+        raise ValueError("Invalid NOVA-KV history interval")
+    if centers.shape != (heads, groups, 256, 4) or not centers.is_contiguous():
+        raise ValueError("Invalid NOVA-KV history layout")
+    count = stop - start
+    output = torch.empty((count, heads, groups * 4), device=plane.device, dtype=torch.bfloat16)
+    _read_history[(triton.cdiv(count, 128), heads, groups // 16)](
+        plane.data_ptr(),
+        scales.data_ptr(),
+        table.contiguous(),
+        centers,
+        output,
+        start,
+        count,
+        heads,
+        groups * 4,
+        page,
+        plane.stride(0),
+        scales.stride(0) * 2,
+        scales.shape[2],
+        index,
+        128,
+        16,
+        compile_mode="simd",
+        num_stages=1,
+        enable_auto_bind_sub_block=False,
+    )
+    return output

@@ -96,4 +96,13 @@ Prefill may consume the current input chunk directly in BF16. The history is
 read from compressed pages in tiles of up to 8,192 tokens. The implementation
 combines the historical and current contributions by log-sum-exp, including
 the key mean correction. Short chunks can use fused decode for the prefix.
+For single-request eager prefill of at least 512 tokens, the runner can
+overlap compression with attention if the history ends at a 128-token
+boundary and speculative decoding is disabled. It keeps temporary copies
+of the current layer's inputs while writing the compressed pages. The
+runner waits for completion before another layer reuses the staging space
+and before the step returns. Mixed batches, graph replay and speculative
+verification use synchronous writes. All weight formats use the same
+prefill kernels after producing BF16 activations.
+
 Profile peak memory at the intended context length and concurrency.

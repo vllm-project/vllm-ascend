@@ -16,7 +16,8 @@ def test_tiled_history_merges_mean_corrected_scores(monkeypatch):
         calls.append((index, start, stop))
         return torch.ones(stop - start, 1, 256)
 
-    monkeypatch.setattr(gqa, "read_vector", read)
+    monkeypatch.setattr(gqa, "read_history", read)
+    monkeypatch.setattr(gqa, "merge_history", merge_attention_segments)
     monkeypatch.setattr(gqa, "project_query", lambda q, b: (q, torch.full(q.shape[:-1], 2.0)))
     monkeypatch.setattr(gqa, "restore_output", lambda y, b: y)
     monkeypatch.setattr(

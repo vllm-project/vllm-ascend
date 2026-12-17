@@ -118,6 +118,7 @@ from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProces
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.platform import QWEN_FA3_TARGETS
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import is_nova_kv
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -855,7 +856,17 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        pending_writes = nullcontext()
+        if (
+            not dummy_run
+            and not is_profile
+            and is_nova_kv(self.vllm_config)
+            and scheduler_output.total_num_scheduled_tokens >= 512
+        ):
+            from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import prefill_writes
+
+            pending_writes = prefill_writes()
+        with dp_coordination_context, pending_writes:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None

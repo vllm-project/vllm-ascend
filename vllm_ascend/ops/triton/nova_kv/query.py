@@ -42,6 +42,49 @@ def _transform(
     tl.store(Y + row * D + j, y)
 
 
+@triton.jit
+def _transform_batch(
+    X,
+    W,
+    BIAS,
+    Y,
+    MEAN,
+    ROWS,
+    HEADS: tl.constexpr,
+    GROUPS: tl.constexpr,
+    D: tl.constexpr,
+    SUBTRACT: tl.constexpr,
+    CORRECT: tl.constexpr,
+    TRANSPOSE: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    h = tl.program_id(1)
+    head = h // GROUPS
+    row = m * (HEADS * GROUPS) + h
+    j = tl.program_id(2) * BN + tl.arange(0, BN)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for k0 in range(0, D, BK):
+        k = k0 + tl.arange(0, BK)
+        a = tl.load(X + row[:, None] * D + k[None, :], mask=m[:, None] < ROWS, other=0.0).to(tl.float32)
+        if SUBTRACT:
+            a = a - tl.load(BIAS + head * D + k)[None, :]
+        if TRANSPOSE:
+            w = tl.load(W + head * D * D + j[None, :] * D + k[:, None])
+        else:
+            w = tl.load(W + head * D * D + k[:, None] * D + j[None, :])
+        acc = tl.dot(a, w, acc, allow_tf32=False)
+    tl.store(Y + row[:, None] * D + j[None, :], acc, mask=m[:, None] < ROWS)
+    if CORRECT:
+        if tl.program_id(2) == 0:
+            lane = tl.arange(0, D)
+            q = tl.load(X + row[:, None] * D + lane[None, :], mask=m[:, None] < ROWS, other=0.0).to(tl.float32)
+            mu = tl.load(BIAS + head * D + lane)
+            tl.store(MEAN + row, tl.sum(q * mu[None, :], 1), mask=m < ROWS)
+
+
 def transform(x, weight, *, subtract=None, correction=None, transpose=False):
     """Map [tokens, heads, (groups,) dim] without expanding weights across tokens."""
     if x.ndim not in (3, 4):
@@ -52,7 +95,25 @@ def transform(x, weight, *, subtract=None, correction=None, transpose=False):
         raise ValueError("Invalid NOVA-KV transform")
     result = torch.empty(x.shape, dtype=torch.float32, device=x.device)
     mean = torch.empty(x.shape[:-1], dtype=torch.float32, device=x.device) if correction is not None else None
-    if x.numel():
+    if x.shape[0] >= 128 and dim == 256 and weight.dtype == torch.float32:
+        _transform_batch[(triton.cdiv(x.shape[0], 64), heads * groups, dim // 128)](
+            x.contiguous(),
+            weight,
+            subtract if subtract is not None else correction,
+            result,
+            mean,
+            x.shape[0],
+            heads,
+            groups,
+            dim,
+            subtract is not None,
+            correction is not None,
+            transpose,
+            64,
+            128,
+            128,
+        )
+    elif x.numel():
         _transform[(x.numel() // dim, dim // 32)](
             x.contiguous(),
             weight,

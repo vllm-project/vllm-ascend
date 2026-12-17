@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GQA integration for the NOVA-KV dual-vector cache."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from types import SimpleNamespace
 
@@ -13,9 +15,10 @@ from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.compilation.updatable_graph import get_capture_resource
-from vllm_ascend.ops.triton.nova_kv.cache import read_vector, write_vector
+from vllm_ascend.ops.triton.nova_kv.cache import read_history, write_vector
 from vllm_ascend.ops.triton.nova_kv.encode import encode_vector
 from vllm_ascend.ops.triton.nova_kv.metadata import compute_decode_bounds, prepare_verification
+from vllm_ascend.ops.triton.nova_kv.prefill import merge_history
 from vllm_ascend.ops.triton.nova_kv.query import project_query, restore_output
 from vllm_ascend.quantization.methods.kv_cache.nova_kv import DECODE_QUERY_TILE, MAX_DECODE_REQUESTS
 from vllm_ascend.quantization.methods.kv_cache.nova_kv.codebook import GQACodebooks
@@ -25,6 +28,51 @@ _PREFILL_KV_TOKENS = 8192
 _SHORT_PREFILL_TOKENS = 16
 _LONG_CONTEXT_SPLIT_TOKENS = 4096
 _LONG_CONTEXT_MIN_TOKENS = 65536
+
+
+class _PrefillWrites:
+    """Keep only the most recent layer's staging tensors until its write has joined."""
+
+    def __init__(self):
+        self.stream = None
+        self.inputs = None
+
+    def join(self):
+        if self.inputs is not None:
+            torch.npu.current_stream().wait_stream(self.stream)
+            self.inputs = None
+
+    def submit(self, key, value, books, views, slots):
+        self.join()
+        if self.stream is None:
+            self.stream = _prefill_stream(key.device)
+        # The producing stream owns the copies. They cannot be recycled before
+        # the next join, even if the runner reuses the original input buffers.
+        k, v, slot_ids = key.clone(), value.clone(), slots.clone()
+        self.inputs = (k, v, slot_ids)
+        self.stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(self.stream):
+            encode_and_store_kv(k, v, books, views, slot_ids)
+
+
+_PENDING_WRITES: ContextVar[_PrefillWrites | None] = ContextVar("nova_pending_writes", default=None)
+
+
+@contextmanager
+def prefill_writes():
+    """Bound write overlap to one model step. Join on both success and failure."""
+    pending = _PrefillWrites()
+    token = _PENDING_WRITES.set(pending)
+    try:
+        yield
+    finally:
+        _PENDING_WRITES.reset(token)
+        pending.join()
+
+
+@lru_cache(maxsize=8)
+def _prefill_stream(device):
+    return torch.npu.Stream(device=device)
 
 
 def encode_and_store_kv(key, value, books, views, slots):
@@ -63,17 +111,17 @@ def tiled_fia_prefill(query, key, value, history_tokens, views, block_table, boo
     if not history_tokens:
         return current_attention(query, key, value, scale)
     projected, mean = project_query(query, books)
-    history_query = projected.permute(1, 2, 0, 3).reshape(1, heads * groups, count, dim).to(query.dtype).contiguous()
+    history_query = projected.reshape(count, heads * groups, dim).to(query.dtype)
     history = None
     for start in range(0, history_tokens, kv_tile):
         stop = min(start + kv_tile, history_tokens)
-        rotated_key = read_vector(codes, scales, block_table, books.key.centers, 0, start, stop)
-        rotated_value = read_vector(payloads, scales, block_table, books.value.centers, 1, start, stop)
+        rotated_key = read_history(codes, scales, block_table, books.key.centers, 0, start, stop)
+        rotated_value = read_history(payloads, scales, block_table, books.value.centers, 1, start, stop)
         result, lse = torch_npu.npu_fused_infer_attention_score(
             history_query,
-            rotated_key.transpose(0, 1).unsqueeze(0).to(query.dtype).contiguous(),
-            rotated_value.transpose(0, 1).unsqueeze(0).to(query.dtype).contiguous(),
-            input_layout="BNSD",
+            rotated_key,
+            rotated_value,
+            input_layout="TND",
             actual_seq_lengths=[count],
             actual_seq_lengths_kv=[stop - start],
             num_heads=heads * groups,
@@ -85,32 +133,31 @@ def tiled_fia_prefill(query, key, value, history_tokens, views, block_table, boo
             inner_precise=1,
             softmax_lse_flag=True,
         )
-        segment = (
-            result.reshape(heads, groups, count, dim).permute(2, 0, 1, 3).float(),
-            lse.reshape(heads, groups, count).permute(2, 0, 1).float(),
-        )
-        history = segment if history is None else merge_attention_segments(*history, *segment)
+        # FIA, history merges and output projection share token-major storage.
+        if history is None:
+            history = result, lse
+        else:
+            history = merge_history(*history, result, lse)
 
     current, current_lse = current_attention(query, key, value, scale)
     assert history is not None
-    history_output, history_lse = history
-    return merge_attention_segments(
-        restore_output(history_output, books), history_lse + mean * scale, current.float(), current_lse.float()
-    )
+    history_output = history[0].reshape(count, heads, groups, dim).float()
+    history_lse = history[1].reshape(count, heads, groups).float()
+    return merge_history(restore_output(history_output, books), history_lse + mean * scale, current, current_lse)
 
 
 def current_attention(query, new_key, new_value, scale):
     count, heads, groups, dim = query.shape
-    q = query.permute(1, 2, 0, 3).reshape(1, heads * groups, count, dim).contiguous()
-    k = new_key.transpose(0, 1).unsqueeze(0).contiguous()
-    v = new_value.transpose(0, 1).unsqueeze(0).contiguous()
+    q = query.reshape(count, heads * groups, dim).contiguous()
+    k = new_key.contiguous()
+    v = new_value.contiguous()
     mask = get_causal_mask(q.device) if count > 1 else None
     part, part_lse = torch_npu.npu_fused_infer_attention_score(
         q,
         k,
         v,
         atten_mask=mask,
-        input_layout="BNSD",
+        input_layout="TND",
         actual_seq_lengths=[count],
         actual_seq_lengths_kv=[count],
         num_key_value_heads=heads,
@@ -123,8 +170,8 @@ def current_attention(query, new_key, new_value, scale):
         softmax_lse_flag=True,
     )
     return (
-        part.reshape(heads, groups, count, dim).permute(2, 0, 1, 3),
-        part_lse.reshape(heads, groups, count).permute(2, 0, 1),
+        part.reshape(count, heads, groups, dim),
+        part_lse.reshape(count, heads, groups),
     )
 
 
@@ -351,11 +398,34 @@ class NovaKVGQA:
         count = len(metadata.seq_lens_list) if decoding else metadata.num_actual_tokens
         output.zero_()
         slots = metadata.slot_mapping[:count]
-        # Decode reads the current compressed token too. Keep encoding and
-        # attention on the same stream so no partial packet can be observed.
-        encode_and_store_kv(key[:count], value[:count], books, views, slots)
+        # Only the current dense chunk is consumed directly. The page reader
+        # must not access positions written by the auxiliary stream.
+        pending = _PENDING_WRITES.get()
+        if (
+            pending is not None
+            and count >= 512
+            and metadata.attn_state
+            in (
+                AscendAttentionState.PrefillNoCache,
+                AscendAttentionState.PrefillCacheHit,
+                AscendAttentionState.ChunkedPrefill,
+            )
+            and len(metadata.seq_lens_list) == 1
+            and len(metadata.actual_seq_lengths_q) == 1
+            and metadata.actual_seq_lengths_q[0] == count
+            and (metadata.seq_lens_list[0] - count) % 128 == 0
+            and self.vllm_config.speculative_config is None
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            pending.submit(key[:count], value[:count], books, views, slots)
+        else:
+            encode_and_store_kv(key[:count], value[:count], books, views, slots)
         if decoding:
             return self._decode_compressed(query, views, metadata, output, books)
+        return self._run_requests(query, key, value, views, metadata, output, books, count)
+
+    def _run_requests(self, query, key, value, views, metadata, output, books, count):
+        slots = metadata.slot_mapping[:count]
         max_tokens = self.vllm_config.model_config.max_model_len
         prefilling = getattr(metadata, "is_prefilling", None)
         start = 0
