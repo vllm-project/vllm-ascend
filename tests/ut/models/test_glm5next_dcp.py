@@ -9,6 +9,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend.attention.context_parallel.sfa_cp as cp
 import vllm_ascend.attention.indexer_kpool as kpool
@@ -16,8 +18,8 @@ import vllm_ascend.attention.sfa_v1 as sfa
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec
-from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache
 from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer
+from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
 def _config(block_size, dcp_size):
@@ -89,7 +91,26 @@ def test_kpool_dcp_cache_pages_store_only_rank_local_history(dcp_size, block_siz
     num_pages = math.ceil(config.model_config.max_model_len / (block_size * dcp_size))
     assert spec.max_memory_usage_bytes(config) == num_pages * spec.page_size_bytes
     raw = torch.zeros(3 * spec.page_size_bytes, dtype=torch.uint8)
-    (cache,) = view_compressed_indexer_cache("indexer", spec, raw, AscendIndexerKPoolBackend, 128)
+    kv_config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=raw.numel(),
+                layers=["indexer"],
+                offset=0,
+                layer_stride=raw.numel(),
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[],
+    )
+    (cache,) = create_kv_cache_runtime_views(
+        kv_config,
+        raw.view(torch.int8),
+        [AttentionGroup(AscendIndexerKPoolBackend, ["indexer"], spec, 0)],
+        [128],
+        {},
+    )["indexer"]
     assert cache.shape == (3 * (block_size // 128), 128 // pool, 1, 128)
     assert cache.data_ptr() == raw.data_ptr()
     rows_per_page = block_size // pool

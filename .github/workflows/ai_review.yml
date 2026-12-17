@@ -5,6 +5,9 @@ on:
 
 permissions:
   contents: read
+  issues: write # guide/board comments, PATCH command receipts, label add/remove
+  pull-requests: write # review thread comments, GraphQL draft review
+  statuses: write # ai-review commit status
 
 jobs:
   authorize:
@@ -24,7 +27,7 @@ jobs:
       - name: Authorize the event before it can affect a running review
         id: authorize
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: python3 .github/workflows/scripts/ai_review.py authorize
 
@@ -34,7 +37,7 @@ jobs:
     runs-on: linux-amd64-cpu-2-hk
     container:
       image: quay.io/ascend-ci/vllm-ascend:ai-review
-    # Lightweight actions (push, unlabel, quota reset, waive, clean) finish in authorize.
+    # The waive, clean and stop commands finish in authorize.
     # AI review runs execute one at a time per PR.
     # Keep one pending job; a later queued job replaces it without canceling the running job.
     concurrency:
@@ -51,7 +54,7 @@ jobs:
         shell: bash
         timeout-minutes: 60
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           AI_REVIEW_REQUEST: ${{ needs.authorize.outputs.request }}
           AI_REVIEW_KEY: ${{ secrets.AI_REVIEW_KEY }}
