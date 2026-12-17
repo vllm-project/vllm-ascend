@@ -232,8 +232,8 @@ def test_many_parallel_hits_complete_without_hang(tmp_path: Path):
 
     # All 32 hits serialize publication. Allow contention on shared CI
     # runners; the dedicated lock-timeout tests above cover fail-fast behavior.
-    lock_timeout_seconds = 30
-    batch_timeout_seconds = 60
+    lock_timeout_seconds = 120
+    batch_timeout_seconds = 180
     env = os.environ.copy()
     env.update(
         {

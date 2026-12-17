@@ -130,6 +130,7 @@ def is_gate_job(name: str) -> bool:
         name in ("pre-commit", "select-tests")
         or name.startswith("run-selected-tests (vllm@")
         or name.startswith("run-selected-tests-a5 (vllm@")
+        or name.startswith("run-selected-tests-a5-sn (vllm@")
         or (name.startswith("cpu-ut (vllm@") and " / cpu-ut card" in name)
     )
 

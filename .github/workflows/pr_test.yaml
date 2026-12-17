@@ -679,6 +679,8 @@ jobs:
       source: ${{ steps.decide.outputs.mode }}
       has_tests_a5: ${{ steps.scope-a5.outputs.has_tests || steps.noop-a5.outputs.has_tests }}
       test_groups_a5: ${{ steps.scope-a5.outputs.test_groups || steps.noop-a5.outputs.test_groups }}
+      has_tests_a5_sn: ${{ steps.scope-a5-sn.outputs.has_tests || steps.noop-a5-sn.outputs.has_tests }}
+      test_groups_a5_sn: ${{ steps.scope-a5-sn.outputs.test_groups || steps.noop-a5-sn.outputs.test_groups }}
       # Failing coverage-config items, one per line with the fix. Lets ci-gate
       # put them in its failure reason instead of a pointer to the job log.
       coverage_config_errors: ${{ steps.coverage-config.outputs.coverage_config_errors || '' }}
@@ -940,6 +942,26 @@ jobs:
             echo "test_groups=[]"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Select A5 single-node ops tests
+        id: scope-a5-sn
+        # ready-precise runs the precision tier; the nightly single-node operator
+        # suite is added to that tier on the dedicated one-card A5 label.
+        if: needs.pre-commit.outputs.has_ready_precise == 'true' && (needs.pre-commit.outputs.src == 'true' || needs.pre-commit.outputs.ci_pipeline_logic == 'true')
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 .github/workflows/scripts/select_tests.py \
+            --curated single-node-ops \
+            --runner-label-override linux-aarch64-a5-1
+
+      - name: Set no-tests output for A5 single-node ops when not requested or relevant paths unchanged
+        id: noop-a5-sn
+        if: ${{ needs.pre-commit.outputs.has_ready_precise != 'true' || (needs.pre-commit.outputs.src != 'true' && needs.pre-commit.outputs.ci_pipeline_logic != 'true') }}
+        run: |
+          {
+            echo "has_tests=false"
+            echo "test_groups=[]"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Add upstream test cache target
         id: cache-targets
         env:
@@ -1150,6 +1172,38 @@ jobs:
       base_ref: ${{ github.base_ref }}
       test_groups: ${{ needs.select-tests.outputs.test_groups_a5 }}
 
+  run-selected-tests-a5-sn:
+    needs:
+      - pre-commit
+      - cpu-ut
+      - select-tests
+    # Same gating as run-selected-tests-a5: allocate the A5 runner only after
+    # every selected CPU UT version passed, and only for ready-precise runs that
+    # actually selected single-node operator tests.
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.pre-commit.result == 'success' &&
+        needs.select-tests.result == 'success' &&
+        (
+          needs.select-tests.outputs.has_ut != 'true' ||
+          needs.cpu-ut.result == 'success'
+        ) &&
+        needs.select-tests.outputs.has_tests_a5_sn == 'true' &&
+        needs.pre-commit.outputs.has_ready_precise == 'true'
+      }}
+    name: run-selected-tests-a5-sn (vllm@${{ matrix.vllm_version }})
+    strategy:
+      matrix:
+        vllm_version:
+          - ${{ needs.pre-commit.outputs.vllm_ref }}
+    uses: ./.github/workflows/_selected_tests.yaml
+    with:
+      vllm: ${{ matrix.vllm_version }}
+      ref: ${{ github.event.pull_request.head.sha }}
+      base_ref: ${{ github.base_ref }}
+      test_groups: ${{ needs.select-tests.outputs.test_groups_a5_sn }}
+
   # Summary gate job — use this single, stable name as the required status check
   # in GitHub branch protection rules instead of tracking individual matrix job names.
   gate:
@@ -1159,7 +1213,7 @@ jobs:
     name: >-
       ${{ needs.pre-commit.result == 'skipped' && needs.lint-image.result == 'skipped' &&
           needs.check-revert-waiver.outputs.verified_label_event == '' && 'ci-ignored' || 'ci-gate' }}
-    needs: [check-revert-waiver, lint-image, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5]
+    needs: [check-revert-waiver, lint-image, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5, run-selected-tests-a5-sn]
     # The only producer of the required `ci-gate` check. Review events
     # re-evaluate the gate by re-running this job inside the original
     # pull_request run (see pr_refresh_ci_gate.yaml), so the required check
@@ -1288,9 +1342,11 @@ jobs:
           SELECT_TESTS_RESULT: ${{ needs.select-tests.result }}
           RUN_SELECTED_TESTS_RESULT: ${{ needs.run-selected-tests.result }}
           RUN_SELECTED_TESTS_A5_RESULT: ${{ needs.run-selected-tests-a5.result }}
+          RUN_SELECTED_TESTS_A5_SN_RESULT: ${{ needs.run-selected-tests-a5-sn.result }}
           HAS_TESTS: ${{ needs.select-tests.outputs.has_tests }}
           HAS_UT: ${{ needs.select-tests.outputs.has_ut }}
           HAS_TESTS_A5: ${{ needs.select-tests.outputs.has_tests_a5 }}
+          HAS_TESTS_A5_SN: ${{ needs.select-tests.outputs.has_tests_a5_sn }}
           # Path categories from the pre-commit paths-filter. non_ut_src
           # (src without tests/ut/**) is the label-required axis: a PR whose
           # only source paths are unit tests cannot affect NPU behavior and
