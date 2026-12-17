@@ -911,14 +911,11 @@ def _uses_single_raw_mla_cache(
     if getattr(attn_module, "indexer", None) is not None:
         return False
     impl = getattr(attn_module, "impl", None)
-    if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
-        # PCP gathers and sharded-decode writes still use the legacy
-        # preprocessing contract. Keep their allocation compatible with it.
-        return False
     if getattr(impl, "use_flashmla", False):
-        # The external reader retains its fused-cache contract, including
-        # DCP. Native FIA continues to follow the dependency's exclusions.
+        # FlashMLA reads token-fused pages, including after PCP gathers.
         return True
+    if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
+        return False
     if enable_sfa(vllm_config):
         return False
     return supports_strided_mla_cache(vllm_config, attn_module, kv_cache_spec)

@@ -121,6 +121,7 @@ def test_pcp_decode_and_prompt_rows_share_one_history_publication(
 def _make_impl(layer_index=0) -> AscendMLAImpl:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.layer_name = f"model.layers.{layer_index}.self_attn.attn"
+    impl.use_pcp = False
     impl.use_flashmla = False
     impl.use_quant_flashmla = False
     impl._is_k3_dspark_draft = False
@@ -361,6 +362,37 @@ def test_pcp_static_w8a8_prepares_decode_writer_for_target_only(make_pcp_layer, 
     else:
         assert impl._prolog_v3_weights["quant_type"] is AscendW8A8LinearMethod
         assert impl._pcp_decode_workspace is not None
+
+
+def test_pcp_flashmla_gather_preserves_current_decode_kv(make_pcp_layer, monkeypatch):
+    impl = make_pcp_layer(0)
+    impl.use_flashmla = impl.use_dcp = True
+    impl.is_pcp_decode_sharded = False
+    impl.vllm_config.parallel_config.decode_context_parallel_size = 2
+    impl.process_weights_after_loading(torch.bfloat16)
+    assert impl._strided_kv_workspace[2].numel() == 32
+    fused = torch.zeros(1, BLOCK_SIZE, 1, 6, dtype=impl.dtype)
+    cache = fused.split((4, 2), dim=-1)
+
+    def write(kv, weight, cos, sin, indices, rope, nope, **kwargs):
+        nope.flatten(0, 1)[indices] = kv[:, 0, :, :4]
+        rope.flatten(0, 1)[indices] = kv[:, 0, :, 4:]
+
+    monkeypatch.setattr(torch_npu, "npu_kv_rmsnorm_rope_cache", write)
+    monkeypatch.setattr(mla_v1.DeviceOperator, "reshape_and_cache", MagicMock())
+    monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=1))
+    monkeypatch.setattr(
+        mla_v1,
+        "_gather_prefill_cache_inputs",
+        lambda tensors, slots, num_decode_tokens: (tuple(torch.cat([t, t + 1]) for t in tensors), slots),
+    )
+    decode = torch.ones(1, 6, dtype=impl.dtype)
+    _, _, rope, nope = impl.exec_kv_decode(decode, None, None, cache, torch.tensor([0]), return_current_kv=True)
+    metadata = SimpleNamespace(slot_mapping=torch.arange(32), num_decode_tokens=1, num_actual_tokens=16)
+    prompt = torch.full((15, 6), 2.0, dtype=impl.dtype)
+    pe, latent = impl.exec_kv_prefill(prompt, prompt, prompt, cache, None, attn_metadata=metadata)
+    torch.testing.assert_close(torch.cat((nope, rope), -1).squeeze(1), decode)
+    torch.testing.assert_close(torch.cat((latent, pe), -1).squeeze(1), prompt + 1)
 
 
 def test_pcp_layers_share_workspace_by_capacity(make_pcp_layer):

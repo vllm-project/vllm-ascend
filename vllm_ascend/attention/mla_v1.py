@@ -608,7 +608,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             # Mixed eager batches retain the original prefill slot slice.
             if not self.num_prefills:
                 self.slot_mapping = flash.slots
-        return self.metadata_cls(
+        metadata = self.metadata_cls(
             num_actual_tokens=self.num_actual_tokens,
             num_input_tokens=common.num_input_tokens,
             num_decodes=self.num_decodes,
@@ -625,6 +625,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             causal=common.causal,
             external_flashmla=flash,
         )
+        self._finalize_pcp_metadata(metadata, common)
+        return metadata
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -723,9 +725,6 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self._pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
         if self.flashmla_state is not None:
             return self._build_external_flashmla(common_prefix_len, common_attn_metadata)
-        pcp_shard_slot_mapping = (
-            common_attn_metadata.slot_mapping if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp) else None
-        )
         num_reqs = common_attn_metadata.num_reqs
         query_start_loc = common_attn_metadata.query_start_loc
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
@@ -790,35 +789,17 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             seq_lens=self.seq_lens,
             seq_lens_cpu=self.seq_lens,
         )
-        if pcp_shard_slot_mapping is not None:
-            self._finalize_pcp_metadata(metadata, pcp_shard_slot_mapping)
-            if self.is_pcp_decode_sharded:
-                context = common_attn_metadata.pcp_context
-                if context is not None:
-                    batch = context.global_batch
-                    prefilling = apply_prefill_as_decode_mask(
-                        batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
-                    )[: batch.num_reqs]
-                    if not prefilling.all():
-                        # Use the global phase so an idle rank participates in the
-                        # same gather as the owner. Decode graphs include padding.
-                        metadata.pcp_prolog_decode_rows = (
-                            metadata.num_decode_tokens
-                            if prefilling.any() or metadata.num_prefills
-                            else pcp_shard_slot_mapping.numel() // self.pcp_size
-                        )
-                # Decode rows lead the local positions, so a decode-only batch
-                # can refresh the graph-stable RoPE buffer that decode uses.
-                metadata.pcp_cos, metadata.pcp_sin = get_cos_and_sin_mla(
-                    common_attn_metadata.positions.long(), use_cache=self.num_prefills == 0
-                )
+        self._finalize_pcp_metadata(metadata, common_attn_metadata)
         return metadata
 
     def _finalize_pcp_metadata(
         self,
         metadata: AscendMLAMetadata,
-        expanded_slot_mapping: torch.Tensor,
+        common: AscendCommonAttentionMetadata,
     ) -> None:
+        if not uses_pcp_sharded_layout(common, self.use_pcp):
+            return
+        expanded_slot_mapping = common.slot_mapping
         if expanded_slot_mapping.numel() % self.pcp_size != 0:
             raise RuntimeError(
                 "PCP slot mapping size must be divisible by the PCP world size: "
@@ -834,6 +815,23 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         metadata.uses_pcp_sharded_layout = True
         metadata.slot_mapping = expanded_slot_mapping
+        if self.is_pcp_decode_sharded:
+            assert common.pcp_context is not None
+            batch = common.pcp_context.global_batch
+            prefilling = apply_prefill_as_decode_mask(
+                batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+            )[: batch.num_reqs]
+            if not prefilling.all():
+                # Use the global phase so an idle rank participates in the
+                # same gather as the owner. Decode graphs include padding.
+                metadata.pcp_prolog_decode_rows = (
+                    metadata.num_decode_tokens if prefilling.any() or metadata.num_prefills else local_num_input_tokens
+                )
+            # Decode rows lead the local positions, so a decode-only batch
+            # can refresh the graph-stable RoPE buffer that decode uses.
+            metadata.pcp_cos, metadata.pcp_sin = get_cos_and_sin_mla(
+                common.positions.long(), use_cache=self.num_prefills == 0
+            )
         if metadata.num_prefills > 0:
             prefill_metadata = metadata.prefill
             assert prefill_metadata is not None
@@ -1285,14 +1283,13 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self.kv_lora_rank == FLASHMLA_V_DIM
             and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
             and not self.enable_kv_nz
-            and not self.use_pcp
             and use_component_major_mla_pd_layout(self.vllm_config)
         )
 
     def _can_use_quant_flashmla(self) -> bool:
         config = self.vllm_config
         supported_heads = QuantFlashMLAConfig.SUPPORTED_Q_HEADS
-        if not self._is_k3_dspark_draft or not self.support_fp8_attention:
+        if self.use_pcp or not self._is_k3_dspark_draft or not self.support_fp8_attention:
             return False
         if not self._supports_flashmla(supported_heads):
             return False
@@ -1316,7 +1313,13 @@ class AscendMLAImpl(MLAAttentionImpl):
         if self.sliding_window is not None:
             # Only DFlash supplies the valid per-request Q prefix for BAND.
             # DCP's history pass uses a different, non-causal mask.
-            return dflash_draft_window and self.sliding_window > 0 and dcp_size == 1 and get_flashmla_ops() is not None
+            return (
+                dflash_draft_window
+                and self.sliding_window > 0
+                and not self.use_pcp
+                and dcp_size == 1
+                and get_flashmla_ops() is not None
+            )
         # Replicated DSpark queries keep PCP=1 in their config, but reuse the
         # physical PCP group. Its ranks carry the same Q heads, so history
         # gathers only distinct TP heads, as _dcp_all_gather_fragments does.
@@ -1460,7 +1463,11 @@ class AscendMLAImpl(MLAAttentionImpl):
         elif not getattr(self, "use_dcp", False):
             self._prepare_prolog_v3_weights_after_loading()
         self._prepare_strided_kv_workspace()
-        if self.use_flashmla and (self.supports_prolog_v3_writer() or (self.use_quant_flashmla and self.use_mla_rope)):
+        if (
+            self.use_flashmla
+            and not self.use_pcp
+            and (self.supports_prolog_v3_writer() or (self.use_quant_flashmla and self.use_mla_rope))
+        ):
             self._prepare_flashmla_writer_buffers()
             if self.use_quant_flashmla and self._quant_flashmla_prolog_workspace is None:
                 self._prepare_quant_flashmla_prolog_workspace()
@@ -1567,17 +1574,18 @@ class AscendMLAImpl(MLAAttentionImpl):
             and cache_spec.head_size == self.kv_lora_rank + self.qk_rope_head_dim
         ):
             self._prepare_prolog_v3_weights()
-            self._pcp_decode_workspace = self._get_pcp_decode_workspace()
+            self._pcp_decode_workspace = self._get_pcp_workspace()
             return
         if supports_strided_mla_cache(config, attn_module, cache_spec):
             self._prepare_prolog_v3_weights()
 
-    def _get_pcp_decode_workspace(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _get_pcp_workspace(self, num_ranks: int = 1) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         config = self.vllm_config
         capacity = max(
             config.scheduler_config.max_num_batched_tokens,
             max(config.compilation_config.cudagraph_capture_sizes or [0]),
         )
+        capacity *= num_ranks
         page = AscendMLABackend.get_supported_kernel_block_sizes()[0]
         device = self.W_UV.device
         key = ("ascend_mla_pcp_decode", device, self.dtype, capacity, page, self.kv_lora_rank, self.qk_rope_head_dim)
@@ -2188,11 +2196,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         return self._supports_strided_mla_projection() and self._supports_prolog_v3_input_size()
 
     def _uses_strided_kv_adapter(self) -> bool:
-        """A5 drafts with unsupported He retain their strided cache via scatter.
-
-        Keep CP and non-A5 admission unchanged. A5 scatter supports the
-        token-fused views as well as caches with only a padded block stride.
-        """
+        """Scatter dense writer outputs into A5 token-fused or padded pages."""
+        if self.use_flashmla and self.use_pcp:
+            return self.use_mla_rope
         input_size = getattr(getattr(self, "fused_qkv_a_proj", None), "input_size", None)
         return (
             isinstance(input_size, int)
@@ -2215,6 +2221,12 @@ class AscendMLAImpl(MLAAttentionImpl):
         """Allocate during weight loading, before KV sizing, and retain graph addresses."""
         if not self._uses_strided_kv_adapter() or getattr(self, "_strided_kv_workspace", None) is not None:
             return
+        if self.use_pcp:
+            # The writer sees every rank's padded rows after the KV gather.
+            self._strided_kv_workspace = self._get_pcp_workspace(
+                self.vllm_config.parallel_config.prefill_context_parallel_size
+            )
+            return
         assert self.fused_qkv_a_proj is not None
         capacity = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
@@ -2229,34 +2241,35 @@ class AscendMLAImpl(MLAAttentionImpl):
             torch.arange(capacity, dtype=torch.int64, device=device),
         )
 
-    def _exec_strided_kv_writer(self, kv_no_split, cos, sin, kv_cache, slots):
+    def _exec_strided_kv_writer(self, kv_no_split, cos, sin, kv_cache, slots, *, offset=0):
         """Normalize/rotate only current rows, then scatter into the original views."""
         workspace = self._strided_kv_workspace
         if workspace is None:
             raise RuntimeError("Strided MLA KV workspace must be prepared before KV cache sizing.")
         nope, rope, indices = workspace
         num_tokens = kv_no_split.shape[0]
-        if num_tokens > indices.numel():
+        end = offset + num_tokens
+        if end > indices.numel():
             raise RuntimeError("Strided MLA KV input exceeds the profiled workspace capacity.")
         if num_tokens == 0:
             return rope.flatten(0, 1)[:0], nope.flatten(0, 1)[:0]
         self._validate_mla_cache_layout(kv_cache)
         assert self.kv_a_layernorm is not None
-        blocks = cdiv(num_tokens, nope.shape[1])
+        blocks = cdiv(end, nope.shape[1])
         torch_npu.npu_kv_rmsnorm_rope_cache(
             kv_no_split.view(num_tokens, self.num_kv_heads, 1, self.kv_lora_rank + self.qk_rope_head_dim),
             self.kv_a_layernorm.weight,
             cos,
             sin,
-            indices[:num_tokens],
+            indices[offset:end],
             rope[:blocks],
             nope[:blocks],
             epsilon=self.kv_a_layernorm.variance_epsilon,
             cache_mode="PA",
             is_output_kv=False,
         )
-        current_nope = nope.flatten(0, 1)[:num_tokens]
-        current_rope = rope.flatten(0, 1)[:num_tokens]
+        current_nope = nope.flatten(0, 1)[offset:end]
+        current_rope = rope.flatten(0, 1)[offset:end]
         DeviceOperator.reshape_and_cache(
             key=current_nope,
             value=current_rope,
@@ -2998,6 +3011,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         return_bf16_kv: bool = True,
     ):
         pcp_local_range = None
+        num_replicated_tokens = 0
         if self.use_pcp:
             assert attn_metadata is not None
             # Gather before any RoPE-specific writer. use_mla_rope=False used
@@ -3040,7 +3054,10 @@ class AscendMLAImpl(MLAAttentionImpl):
                 kv_no_split, cos, sin, kv_cache, slots, return_bf16_kv=return_bf16_kv
             )
         elif self._uses_strided_kv_adapter() and any(not cache.is_contiguous() for cache in kv_cache):
-            k_pe, k_nope = self._exec_strided_kv_writer(kv_no_split, cos, sin, kv_cache, slots)
+            # DCP still needs the replicated decode prefix for current-chunk attention.
+            k_pe, k_nope = self._exec_strided_kv_writer(
+                kv_no_split, cos, sin, kv_cache, slots, offset=num_replicated_tokens
+            )
         else:
             assert self.kv_a_layernorm is not None
             B = kv_no_split.shape[0]
