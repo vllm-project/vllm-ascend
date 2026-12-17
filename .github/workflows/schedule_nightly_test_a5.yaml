@@ -303,10 +303,11 @@ jobs:
       size: ${{ matrix.test_config.size }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
-      name: ${{ matrix.test_config.name }}
+      run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
+      name: ${{ format('{0}{1}', matrix.test_config.name, matrix.test_config['run-on-recipe'] == true && '-Recipe' || '') }}
       vllm_ascend_ref: ${{ inputs.vllm_ascend_ref || needs.parse-trigger.outputs.ref }}
       vllm_ref: ${{ inputs.vllm_ref || '' }}
-      aop_multi_enabled: ${{ inputs.aop_enabled }}
+      aop_multi_enabled: ${{ inputs.aop_enabled && matrix.test_config['run-on-recipe'] != true }}
       testcase_timeout: 120
       job_timeout: 360
       profile_options_json: ${{ needs.setup-vars.outputs.profile_options }}
@@ -322,10 +323,11 @@ jobs:
       bisect_config_base_path: ${{ matrix.test_config.config_base_path }}
       request_id: ${{ inputs.request_id || '' }}
       download_path: ${{ inputs.download_path }}
+      # Recipe pilots must be selected by name so scheduled runs do not reserve A5 nodes.
       should_run: >-
         ${{
           needs.parse-trigger.outputs.run == 'true' && (
-            needs.parse-trigger.outputs.filter == 'all' ||
+            (needs.parse-trigger.outputs.filter == 'all' && matrix.test_config['run-on-recipe'] != true) ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name))
           )
         }}
@@ -361,6 +363,7 @@ jobs:
       tests: ${{ matrix.test_config.tests }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
+      run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
       name: ${{ matrix.test_config.name }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
       should_run: >-
