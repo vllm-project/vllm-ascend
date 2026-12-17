@@ -446,6 +446,59 @@ def test_trim_threshold_gate_excludes_prefill_context_parallelism(pcp_size, expe
     assert layers.trim_threshold == expected
 
 
+def _gate_state(**overrides):
+    state = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_decoder_replay=True,
+                cudagraph_mode=CUDAGraphMode.PIECEWISE,
+                use_breakable_cudagraph=True,
+                decoder_replay_trim_threshold=768,
+            ),
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1,
+                data_parallel_size=1,
+            ),
+            lora_config=None,
+            model_config=SimpleNamespace(enable_prompt_embeds=False),
+        )
+    )
+    for key, value in overrides.items():
+        setattr(state, key, value)
+    return state
+
+
+@pytest.mark.parametrize(("enable_ep", "expected"), [(False, 768), (True, None)])
+def test_trim_threshold_gate_excludes_expert_parallel(enable_ep, expected):
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = _gate_state()
+    # DP=1 does not mean there is no expert-parallel MoE.
+    state.vllm_config.parallel_config.enable_expert_parallel = enable_ep
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == expected
+
+
+@pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
+def test_trim_threshold_gate_requires_capturable_engram_lookups(capturable, expected):
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = _gate_state(
+        model=SimpleNamespace(
+            has_engram=True,
+            can_capture_engram_producer=lambda: capturable,
+        )
+    )
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == expected
+
+
 @pytest.mark.parametrize(("dp_size", "expected"), [(1, 768), (2, None)])
 def test_trim_threshold_gate_excludes_data_parallelism(dp_size, expected):
     from vllm_ascend.worker.v2.model_states.default import AscendModelState

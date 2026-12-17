@@ -239,16 +239,30 @@ class AscendModelState(DefaultModelState):
         bucket width, while the token counts shared across DP ranks still hold
         the unpadded replay width. Agreeing on a bucket across ranks is not
         implemented, so DP keeps the pre-existing eager replay behavior.
+
+        Expert parallel MoE and Engram lookup paths that cannot be captured are
+        excluded until the remaining parts of the port land: AlltoAllV's dynamic
+        MoE dispatch cannot synchronize inside an ACL graph, the MC2 capacity is
+        not yet sized from the replay batch, and an uncaptured Engram producer
+        would read stale lookups on a PIECEWISE replay. `enable_expert_parallel`
+        is checked on its own because DP=1 does not mean there is no EP MoE.
         """
         from vllm_ascend.models.deepseek_v41.decoder_replay_layers import supports_replay_graph_mode
 
         compilation = self.vllm_config.compilation_config
+        parallel = self.vllm_config.parallel_config
+        model = getattr(self, "model", None)
+        engram_uncapturable = bool(getattr(model, "has_engram", False)) and not getattr(
+            model, "can_capture_engram_producer", lambda: False
+        )()
         if (
             not compilation.cudagraph_decoder_replay
             or not compilation.cudagraph_mode.has_piecewise_cudagraphs()
             or not supports_replay_graph_mode(compilation)
-            or self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-            or self.vllm_config.parallel_config.data_parallel_size > 1
+            or parallel.prefill_context_parallel_size > 1
+            or parallel.data_parallel_size > 1
+            or getattr(parallel, "enable_expert_parallel", False)
+            or engram_uncapturable
             or self.vllm_config.lora_config is not None
             or self.vllm_config.model_config.enable_prompt_embeds
         ):
