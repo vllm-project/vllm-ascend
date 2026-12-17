@@ -371,6 +371,74 @@ def is_ci_run_authorized(repo: str, actor: str, pr_author: str, token: str) -> b
     return role in ALLOWED_RUN_ROLES or legacy in ("write", "admin")
 
 
+def extract_run_id(url: str) -> int | None:
+    """Extract the numeric Actions run ID from a GitHub run URL."""
+    marker = "/actions/runs/"
+    if not url or marker not in url:
+        return None
+    tail = url.split(marker, 1)[1].split("/", 1)[0].split("?", 1)[0]
+    return int(tail) if tail.isdigit() else None
+
+
+def cancel_stale_pr_ci_runs(
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    token: str,
+) -> list[int]:
+    """Cancel in-flight PR CI runs for ``pr_number`` that belong to older commits.
+
+    Leaves runs testing the current ``head_sha`` untouched so a duplicate
+    ``/ci run`` on the same commit never kills an active run (handled by
+    ``prepare``'s busy guard), while a ``/ci run`` after a new push cancels
+    stale-commit runs instead of queuing behind them.
+    """
+    if not head_sha:
+        return []
+    current_run_ids: set[int] = set()
+    try:
+        st = github_request("GET", f"https://api.github.com/repos/{repo}/commits/{head_sha}/status?per_page=100", token)
+        for item in (st or {}).get("statuses") or []:
+            rid = extract_run_id(item.get("target_url") or "")
+            if rid is not None:
+                current_run_ids.add(rid)
+    except urllib.error.URLError as exc:
+        print(f"::warning::Failed to read commit statuses for {head_sha[:12]}: {exc}", file=sys.stderr)
+        return []
+
+    try:
+        data = github_request(
+            "GET",
+            f"https://api.github.com/repos/{repo}/actions/workflows/pr_test.yaml/runs?per_page=100",
+            token,
+        )
+    except urllib.error.URLError as exc:
+        print(f"::warning::Failed to list PR CI runs for stale-run cleanup: {exc}", file=sys.stderr)
+        return []
+
+    suffix = f"· PR #{pr_number}"
+    cancelled: list[int] = []
+    for run in (data or {}).get("workflow_runs") or []:
+        if run.get("status") not in ("queued", "in_progress", "waiting", "requested", "pending"):
+            continue
+        if not (run.get("display_title") or "").endswith(suffix):
+            continue
+        if run.get("event") == "pull_request":
+            if run.get("head_sha") == head_sha:
+                continue
+        else:
+            if int(run.get("id") or 0) in current_run_ids:
+                continue
+        rid = int(run["id"])
+        try:
+            github_request("POST", f"https://api.github.com/repos/{repo}/actions/runs/{rid}/cancel", token)
+            cancelled.append(rid)
+            print(f"Cancelled stale PR CI run {rid} for PR #{pr_number} (new head {head_sha[:12]}).")
+        except urllib.error.URLError as exc:
+            print(f"::warning::Failed to cancel stale PR CI run {rid}: {exc}", file=sys.stderr)
+    return cancelled
+
+
 def uses_commit_status_gate(repo: str, base_ref: str, token: str) -> bool:
     """Return True if base_ref carries the RFC #26486 commit-status gate workflow."""
     if not base_ref:
@@ -495,6 +563,8 @@ def handle_event(
                     token,
                 )
                 return 0
+            head_sha = (pr_data.get("head") or {}).get("sha", "")
+            cancel_stale_pr_ci_runs(repo, issue_number, head_sha, reaction_token)
             event_type = "pr-ci-run"
 
     client_payload = build_client_payload(event, parsed, pr_data)
