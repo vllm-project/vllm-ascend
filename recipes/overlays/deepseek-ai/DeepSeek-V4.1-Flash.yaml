@@ -1259,7 +1259,42 @@ presets:
     <<: *dsv41_950dt_memcache
     label: Memcache 1P1D(DP1/PCP8, experimental + DP8/TP1)
     description: One PCP8 Prefill rank spans eight NPUs. A second eight-NPU host runs DP8 Decode.
-    variants: [default, fp8_1214]
+    variants: [default]
+    source:
+      label: DeepSeek-V4.1-Flash · 950DT PCP Prefill with Memcache
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L855-L904
+      revision: *dsv41_pool_revision
+    roles:
+      prefill:
+        <<: *dsv41_950dt_prefill
+        pcp: 8
+        rank_arg: rank
+        processes:
+          - id: p0
+            host: p
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 1
+            http_port: 7100
+            args: [--data-parallel-size, '1', --max-num-batched-tokens, '16384']
+        json_args:
+          --speculative-config: {enforce_eager: true}
+          --additional-config: {enable_pcp_o_proj_weight_sharding: true}
+      decode: *dsv41_950dt_decode
+    runbook: >-
+      Prepare [Memcache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache)
+      on both hosts. Keep layerwise storage off for both roles. The single Prefill endpoint on 7100
+      uses all eight devices with PCP8 and a 16,384-token batch budget. Wait for Prefill and all
+      eight Decode endpoints on 7100–7107 before starting the proxy on 1999.
+      Check external prefix hits on Prefill port 7100 with repeated long prompts.
+  ascend_950dt_memcache_pcp8_1214:
+    <<: *dsv41_950dt_memcache
+    label: Memcache 1P1D(DP1/PCP8, experimental + DP8/TP1) (1214)
+    description: One PCP8 Prefill rank spans eight NPUs. A second eight-NPU host runs DP8 Decode.
+    pd_launch:
+      <<: *dsv41_950dt_launch
+      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1214
+    variants: [fp8_1214]
     source:
       label: DeepSeek-V4.1-Flash · 950DT PCP Prefill with Memcache
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L855-L904
@@ -1291,7 +1326,7 @@ presets:
     <<: *dsv41_950dt_memcache
     label: Memcache 1P1D(DP8/TP1 + DP16/TP1)
     description: One DP8 Prefill host and two eight-NPU Decode hosts form a three-host Memcache deployment.
-    variants: [default, fp8_1214]
+    variants: [default]
     source:
       label: DeepSeek-V4.1-Flash · 950DT wide EP Decode with Memcache
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L907-L941
@@ -1316,11 +1351,41 @@ presets:
       Set the local IP and interface on each host. Start both Decode servers with ranks 0–7 and 8–15
       before checking readiness. Mooncake uses KV ports 27010–27025 across the Decode ranks.
       Verify ports 7100–7107 on each of the three hosts before starting the proxy on 1999.
+  ascend_950dt_memcache_wide_ep_1214:
+    <<: *dsv41_950dt_memcache
+    label: Memcache 1P1D(DP8/TP1 + DP16/TP1) (1214)
+    description: One DP8 Prefill host and two eight-NPU Decode hosts form a three-host Memcache deployment.
+    variants: [fp8_1214]
+    source:
+      label: DeepSeek-V4.1-Flash · 950DT wide EP Decode with Memcache
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L907-L941
+      revision: *dsv41_pool_revision
+    pd_launch:
+      <<: *dsv41_950dt_launch
+      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1214
+      hosts: [p, d, d1]
+      stages:
+        - {start: [p0, d0, d1], wait: http_ready}
+        - {start: [proxy]}
+    roles:
+      prefill: *dsv41_950dt_prefill
+      decode:
+        <<: *dsv41_950dt_decode
+        nodes: 2
+        processes:
+          - *dsv41_950dt_d0
+          - {<<: *dsv41_950dt_d0, id: d1, host: d1, dp_start: 8}
+    runbook: >-
+      Prepare [Memcache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache)
+      on all three hosts. Use the first Decode host (`HOST_D`) as DP master.
+      Set the local IP and interface on each host. Start both Decode servers with ranks 0–7 and 8–15
+      before checking readiness. Mooncake uses KV ports 27010–27025 across the Decode ranks.
+      Verify ports 7100–7107 on each of the three hosts before starting the proxy on 1999.
   ascend_950dt_mooncake_pool:
     label: Mooncake 1P1D(DP8/TP1 + DP8/TP1)
     hardware: ascend_950dt
     strategy: pd_cluster
-    variants: [default, fp8_1214]
+    variants: [default]
     description: Two eight-NPU hosts with experimental layerwise Prefill reads and writes to a Mooncake DRAM pool.
     image: *dsv41_950dt_image
     select:
@@ -1335,7 +1400,102 @@ presets:
       setup_url: *dsv41_950dt_mooncake_url
       hosts: [p, d]
       proxy: *dsv41_950dt_proxy
-      model_path: *dsv41_950dt_model
+      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1017
+      unset_env: *dsv41_950dt_unset
+      container:
+        name: deepseek-v41-950dt
+        shm_size: 512g
+        volumes:
+          - *dsv41_model_mount
+          - *dsv41_950dt_route
+          - *dsv41_950dt_hccl
+          - *dsv41_950dt_urma
+          - *dsv41_950dt_hccn
+        devices: *dsv41_950dt_ub_devices
+        passthrough_env: [MODEL_ROOT]
+        note: Install the Mooncake NPU client with layerwise session and range APIs on both nodes as described in §5.3.4.
+      pool_config:
+        - id: mooncake
+          label: mooncake.json
+          path: $MOONCAKE_CONFIG_PATH
+          default: $HOME/dsv41-pd/mooncake.json
+          content:
+            metadata_server: P2PHANDSHAKE
+            protocol: ascend
+            device_name: ''
+            master_server_address: ${HOST_P}:50088
+            global_segment_size: 25GB
+      pool_service:
+        - id: master
+          label: Mooncake Master
+          host: p
+          description: The Master grants a five-minute KV lease for layerwise reads.
+          ready_when: Check for default_kv_lease_ttl=300000 in the Master startup log.
+          command: mooncake_master --rpc_port=50088 --metrics_port=19003 --default_kv_lease_ttl=300000
+      stages:
+        - start: [d0]
+          wait: http_ready
+        - start: [p0]
+          wait: http_ready
+        - start: [proxy]
+    args:
+      - --served-model-name
+      - dsv41
+      - --host
+      - $HOST_IP
+      - --data-parallel-rpc-port
+      - '12321'
+      - --renderer-num-workers
+      - '4'
+      - --no-enable-prefix-caching
+    env:
+      <<: *dsv41_950dt_worker_env
+      MOONCAKE_CONFIG_PATH: ${MOONCAKE_CONFIG_PATH}
+    roles:
+      prefill:
+        <<: *dsv41_950dt_prefill
+        env: {HCCL_BUFFSIZE: '1024'}
+        json_args:
+          --speculative-config: {enforce_eager: true}
+          --kv-transfer-config:
+            AscendStoreConnector:
+              kv_connector_extra_config: {backend: mooncake, use_layerwise: true}
+      decode:
+        <<: *dsv41_950dt_decode
+        env: {HCCL_BUFFSIZE: '1600'}
+        json_args:
+          --kv-transfer-config:
+            AscendStoreConnector:
+              kv_connector_extra_config: {backend: mooncake, use_layerwise: false}
+    runbook: |
+      Verify the [Mooncake NPU client requirements](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.html#constraints-and-limitations)
+      and the Master's five-minute lease before starting Decode, then Prefill, then the proxy. Each model host uses one native multi-port DP launch. Check all 16 backend `/health` endpoints.
+
+      On an idle pool, record `master_batch_put_end_items_total` and `master_batch_put_end_failed_items_total` at port 19003.
+      Send a fresh prefix longer than 128 tokens through the proxy on port 1999. Once committed items increase and failures
+      stay unchanged, send the same prefix with a different suffix. Check all eight Prefill rank logs for positive
+      `kvpool hit tokens` and `need to load` counts. Restore `--enable-prefix-caching` on both roles after verification.
+      [Verification commands (§5.3.4)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#deepseek-v41-950dt-mooncake-pool).
+  ascend_950dt_mooncake_pool_1214:
+    label: Mooncake 1P1D(DP8/TP1 + DP8/TP1) (1214)
+    hardware: ascend_950dt
+    strategy: pd_cluster
+    variants: [fp8_1214]
+    description: Two eight-NPU hosts with experimental layerwise Prefill reads and writes to a Mooncake DRAM pool.
+    image: *dsv41_950dt_image
+    select:
+      <<: *dsv41_memcache_selection
+      kv_offload: ascend_store_mooncake
+    source:
+      label: DeepSeek-V4.1-Flash §5.3.4 · 950DT Mooncake
+      href: *dsv41_950dt_mooncake_url
+      revision: *dsv41_pool_revision
+    router_port: 1999
+    pd_launch:
+      setup_url: *dsv41_950dt_mooncake_url
+      hosts: [p, d]
+      proxy: *dsv41_950dt_proxy
+      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1214
       unset_env: *dsv41_950dt_unset
       container:
         name: deepseek-v41-950dt
