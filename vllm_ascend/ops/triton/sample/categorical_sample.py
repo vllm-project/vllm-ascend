@@ -36,6 +36,7 @@ def _get_vectorcore_num() -> int:
         "fine_mass_stride_1",
         "logits_cache_stride_0",
         "logits_cache_stride_1",
+        "logits_cache_source_stride",
         "logits_stride",
         "num_tokens",
         "vocab_size",
@@ -56,6 +57,8 @@ def _categorical_prepare_mass_kernel(
     logits_cache_stride_0,
     logits_cache_stride_1,
     logits_cache_col_ptr,
+    logits_cache_source_ptr,
+    logits_cache_source_stride,
     logits_ptr,
     logits_stride,
     expanded_idx_mapping_ptr,
@@ -102,9 +105,16 @@ def _categorical_prepare_mass_kernel(
                     col = tl.load(logits_cache_col_ptr)
             else:
                 col = 0
+            # Draft watermarking samples scaled scores but verification needs raw logits.
+            if logits_cache_source_ptr is not None:
+                cached_logits = tl.load(
+                    logits_cache_source_ptr + token_idx * logits_cache_source_stride + offsets, mask=mask, other=0.0
+                )
+            else:
+                cached_logits = logits
             tl.store(
                 logits_cache_ptr + req_state_idx * logits_cache_stride_0 + col * logits_cache_stride_1 + offsets,
-                logits,
+                cached_logits,
                 mask=mask & is_valid_req,
             )
 
@@ -328,6 +338,7 @@ def _categorical_sample(
     use_fp64: bool = False,
     *,
     is_drafting: bool = False,
+    logits_cache_source: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample token ids from logits with categorical sampling.
 
@@ -379,6 +390,8 @@ def _categorical_sample(
         logits_cache.stride(0) if logits_cache is not None else 0,
         logits_cache.stride(1) if logits_cache is not None else 0,
         logits_cache_col,
+        logits_cache_source,
+        logits_cache_source.stride(0) if logits_cache_source is not None else 0,
         logits,
         logits.stride(0),
         expanded_idx_mapping,
@@ -450,7 +463,18 @@ def _categorical_sample_main(
     if logits_cache_row_mapping is not None:
         raise NotImplementedError("Batch-sharded draft logits are not supported on NPU.")
     if logits_cache_source is not None:
-        raise NotImplementedError("A separate draft-logits cache source is not supported on NPU.")
+        if logits_cache is None:
+            raise ValueError("logits_cache_source requires logits_cache")
+        if bias is not None:
+            raise ValueError("logits_cache_source cannot be combined with bias")
+        if logits_cache_source.shape != logits.shape:
+            raise ValueError("logits_cache_source must match the logits shape")
+        if logits_cache_source.device != logits.device or logits_cache.device != logits.device:
+            raise ValueError("logits_cache_source, logits_cache and logits must be on the same device")
+        if logits_cache_source.dtype != logits_cache.dtype:
+            raise ValueError("logits_cache_source and logits_cache must have the same dtype")
+        if logits_cache_source.stride(-1) != 1:
+            logits_cache_source = logits_cache_source.contiguous()
     if bias is not None:
         # DSpark main (#64476) may defer its Markov bias to the sampler. Match
         # the upstream logits-dtype rounding before temperature, sampling and
@@ -467,6 +491,7 @@ def _categorical_sample_main(
         logits_cache_col,
         use_fp64,
         is_drafting=is_drafting,
+        logits_cache_source=logits_cache_source,
     )
 
 
