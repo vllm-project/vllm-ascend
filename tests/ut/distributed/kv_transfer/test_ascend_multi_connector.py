@@ -247,6 +247,11 @@ def test_hisparse_store_requires_single_node(role, configured_nodes, actual_node
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
         "tensor_parallel_size",
+        "store_tp_size",
+        "use_layerwise",
+        "draft",
+        "shared_host",
+        "memcache",
     ],
 )
 def test_hisparse_memfabric_cross_node_tp(configured_nodes, invalid):
@@ -257,7 +262,17 @@ def test_hisparse_memfabric_cross_node_tp(configured_nodes, invalid):
     parallel.tensor_parallel_size = 4
     parallel.pipeline_parallel_size = parallel.data_parallel_size = 1
     parallel.prefill_context_parallel_size = parallel.decode_context_parallel_size = 1
-    if invalid:
+    extra = store["kv_connector_extra_config"]
+    cache = None
+    if invalid in ("store_tp_size", "use_layerwise"):
+        extra[invalid] = 2 if invalid == "store_tp_size" else True
+    elif invalid == "draft":
+        config.speculative_config = object()
+    elif invalid == "shared_host":
+        cache = SimpleNamespace(hisparse_shared_host_pool=True)
+    elif invalid == "memcache":
+        extra["backend"] = "memcache"
+    elif invalid:
         setattr(parallel, invalid, 3)
 
     role = KVConnectorRole.WORKER if configured_nodes == 1 else KVConnectorRole.SCHEDULER
@@ -267,9 +282,9 @@ def test_hisparse_memfabric_cross_node_tp(configured_nodes, invalid):
     ):
         if invalid:
             with pytest.raises(ValueError, match="single-node"):
-                AscendMultiConnector(config, role, None)
+                AscendMultiConnector(config, role, cache)
         else:
-            connector = AscendMultiConnector(config, role, None)
+            connector = AscendMultiConnector(config, role, cache)
             assert connector._hisparse_store_shutdown_order == (1, 0)
 
 
