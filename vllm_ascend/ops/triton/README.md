@@ -1,6 +1,7 @@
 # Triton operator layout
 
-Runner operators live in the main package, with their documentation in `docs/`.
+Runner operators live in the main package, with package descriptions in `docs/`.
+See the [functional inventory](../../../docs/source/developer_guide/operator_reference/triton/index.md) for published references and caller links.
 Model-layer kernels and general utilities keep their functional directories. A
 model supported by a runner does not make all of its mathematical kernels runner
 operators.
@@ -47,10 +48,10 @@ examples and links together.
 | [sample/thinking_budget.py](sample/thinking_budget.py) | `triton_kernel_overrides.py` | [thinking_budget.md](docs/thinking_budget.md) |
 | [spec_decode/prepare_dflash_inputs.py](spec_decode/prepare_dflash_inputs.py) | `worker/v2/spec_decode/dflash/speculator.py` | [prepare_dflash_inputs.md](docs/prepare_dflash_inputs.md) |
 | [spec_decode/resample.py](spec_decode/resample.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [resample.md](docs/resample.md) |
-| [spec_decode/suffix_local_scan.py](spec_decode/suffix_local_scan.py) | MRV2 Suffix launch interface | [suffix_local_scan.md](docs/suffix_local_scan.md) |
-| [spec_decode/suffix_corpus.py](spec_decode/suffix_corpus.py) | MRV2 Suffix launch interface | [suffix_corpus.md](docs/suffix_corpus.md) |
-| [spec_decode/suffix_observe.py](spec_decode/suffix_observe.py) | MRV2 Suffix launch interface | [suffix_observe.md](docs/suffix_observe.md) |
-| [spec_decode/suffix_finalize.py](spec_decode/suffix_finalize.py) | MRV2 Suffix launch interface | [suffix_finalize.md](docs/suffix_finalize.md) |
+| [spec_decode/suffix_local_scan.py](spec_decode/suffix_local_scan.py) | MRV2 Suffix launch interface | [`launch_suffix_local_scan`](../../../docs/source/developer_guide/operator_reference/triton/launch_suffix_local_scan.md) |
+| [spec_decode/suffix_corpus.py](spec_decode/suffix_corpus.py) | MRV2 Suffix launch interface | [`launch_suffix_ingest`](../../../docs/source/developer_guide/operator_reference/triton/launch_suffix_ingest.md) |
+| [spec_decode/suffix_observe.py](spec_decode/suffix_observe.py) | MRV2 Suffix launch interface | [`launch_suffix_observe`](../../../docs/source/developer_guide/operator_reference/triton/launch_suffix_observe.md) |
+| [spec_decode/suffix_finalize.py](spec_decode/suffix_finalize.py) | MRV2 Suffix launch interface | [`launch_suffix_finalize`](../../../docs/source/developer_guide/operator_reference/triton/launch_suffix_finalize.md) |
 | [mamba/gdn_prepare.py](mamba/gdn_prepare.py) | `attention/gdn_attn_builder.py` | [gdn_prepare.md](docs/gdn_prepare.md) |
 | [mamba/aligned_indices.py](mamba/aligned_indices.py) | `worker/v2/model_states/mamba_hybrid.py` | [aligned_indices.md](docs/aligned_indices.md) |
 | [mamba/cached_decode.py](mamba/cached_decode.py) | `attention/gdn_attn_builder.py` | [cached_decode.md](docs/cached_decode.md) |

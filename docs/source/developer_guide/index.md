@@ -2,6 +2,10 @@
 
 This section is for developers who want to contribute to vLLM Ascend or understand its internal architecture.
 
+## Operator Reference
+
+- [Triton operators](operator_reference/triton/index.md) — Find a callable, its implementation and its callers.
+
 ## Contribution
 
 - **[Contribute to vLLM Ascend](contribution/index.md)** — Where to start, and what happens to a pull request

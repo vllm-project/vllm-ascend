@@ -359,10 +359,19 @@ nav:
         - developer_guide/contribution/multi_node_test.md
         - developer_guide/contribution/ci_profiling.md
         - developer_guide/contribution/operator_quality_bar.md
+        - developer_guide/contribution/triton_organization.md
         - developer_guide/contribution/triton_operators.md
         - developer_guide/contribution/contributing_tilelang_operators.md
         - developer_guide/contribution/doc_writing.md
         - developer_guide/contribution/dependency_version_management.md
+    - Operator Reference:
+        - Triton:
+            - developer_guide/operator_reference/triton/index.md
+            - Speculative decoding:
+                - developer_guide/operator_reference/triton/launch_suffix_finalize.md
+                - developer_guide/operator_reference/triton/launch_suffix_ingest.md
+                - developer_guide/operator_reference/triton/launch_suffix_local_scan.md
+                - developer_guide/operator_reference/triton/launch_suffix_observe.md
     - Design Documents:
         - developer_guide/Design_Documents/index.md
         - developer_guide/Design_Documents/triton_jit_warmup.md

@@ -7,13 +7,13 @@ The documentation site is built with MkDocs Material from the Markdown files und
 | Documentation | Location | Rendered on the site |
 | --- | --- | --- |
 | User guides, tutorials, developer guides | `docs/source/` | Yes |
-| Triton operator reference | `vllm_ascend/ops/triton/docs/` | No. GitHub only. |
+| Triton operator reference | [Triton operators](../operator_reference/triton/index.md) | Yes. |
 | TileLang operator reference | `vllm_ascend/ops/tilelang/docs/` | No. GitHub only. |
 | Repository readme and contributor rules | `README.md`, `CONTRIBUTING.md`, `AGENTS.md` in the repository root | No |
 | Release notes | `release_notes/` | No. The published notes are generated from it. |
 | CI internals | `.github/TEST_README.md` | No |
 
-The operator directories are outside the directory that MkDocs renders (`docs/source/`), so a document there is read on GitHub. Follow the page for [Triton operators](./triton_operators.md) or [TileLang operators](./contributing_tilelang_operators.md) for the operator documents.
+MkDocs renders reference pages under `docs/source/`. Package-local descriptions for operators awaiting migration remain available on GitHub. Follow the page for [Triton operators](./triton_operators.md) or [TileLang operators](./contributing_tilelang_operators.md) for the operator documents.
 
 ## Start from a template
 
