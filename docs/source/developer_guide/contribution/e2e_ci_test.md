@@ -1,0 +1,100 @@
+# Run E2E tests on a PR
+
+This document explains how to trigger specific E2E tests against your PR code via a
+comment command, without running the PR-selected test suite.
+
+## When to use /e2e
+
+The `E2E` workflow ([`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml)) runs a PR-selected set of tests when a PR has the `ready-precise` or `main2main` label. `main2main` runs the full suite twice, once against the verified vLLM main commit and once against the matched vLLM release tag, which is expensive in CI resources and time. On release branches (`releases/v*`) the workflow tests only the matched vLLM release tag, because those branches are matched to a released upstream version.
+
+That full-suite cost is why the per-test trigger exists: authorized users can
+trigger only the specific test files they care about by posting a `/e2e` comment
+on the PR. Use it while iterating on a fix or when you need one test re-run on
+real hardware; the label-driven gate still covers pre-merge validation (see
+[Submit a pull request](./pull_requests.md)).
+
+## Triggering
+
+### 1. Post a comment
+
+Post a comment on the PR specifying which test paths to run:
+
+```text
+/e2e [test-path-1] [test-path-2] ...
+```
+
+- Each path must be a valid pytest path under `tests/e2e/pull_request/<subdir>/`;
+  paths from other directories (for example `tests/e2e/nightly/`) are rejected.
+- Multiple paths can be listed in a single comment, separated by spaces.
+- A specific test case can be targeted using `::` notation.
+
+| Comment format | Effect |
+|---|---|
+| `/e2e tests/e2e/pull_request/one_card/test_foo.py` | Run one test file on one_card |
+| `/e2e tests/e2e/pull_request/two_card/test_bar.py` | Run one test file on two_card |
+| `/e2e path1 path2 path3` | Run multiple files, routed by path pattern |
+| `/e2e tests/e2e/pull_request/one_card/test_foo.py::test_case` | Run a specific test case |
+
+The comment itself triggers the workflow — no label is required.
+
+### 2. Wait for results
+
+GitHub Actions will trigger the `Handle /e2e Command` workflow. Only the hardware jobs matching
+the provided test paths will run, which saves CI resources.
+
+To re-trigger after fixing an issue: pushing a new commit does not start CI by
+itself. Post `/e2e` again to re-run these paths, or `/run` to run the full PR
+gate on the latest commit.
+
+### Who can trigger
+
+The PR author, or any user with Triage permission or above (`triage`, `write`,
+`maintain`, or `admin`) on the repository, can post the `/e2e` command. Anyone
+else gets a bot error reply and must ask someone authorized to post it.
+
+## Test path layout
+
+The `tests/e2e/pull_request/` directory is organized by hardware category:
+
+```text
+tests/e2e/pull_request/
+├── one_card/          # Single card tests
+├── two_card/          # Two card tests
+├── four_card/         # Four card tests
+└── eight_card/        # No routing rule. Do not add tests here.
+```
+
+310P tests use a subdirectory whose name contains `_310p` under the corresponding card directory:
+
+```text
+tests/e2e/pull_request/one_card/_310p/   # 310P single card
+tests/e2e/pull_request/two_card/_310p/   # 310P two card
+tests/e2e/pull_request/four_card/_310p/  # 310P four card
+```
+
+Which runner a given path runs on is decided by the `runner_mapping` patterns in
+`.github/workflows/scripts/test_config.yaml` combined with the partition-to-label
+mapping. The canonical routing table lives in
+[Which runner a test runs on](./ci.md#which-runner-a-test-runs-on).
+
+## Troubleshooting
+
+**The workflow did not start after I posted the comment.**
+
+- Check that the comment starts exactly with `/e2e` followed by at least one path,
+  with no leading spaces or extra characters before the slash.
+- To re-trigger after fixing an issue, push the fix and post `/e2e` again (or `/run`
+  for the full PR gate on the latest commit).
+
+**Tests ran on the wrong hardware.**
+
+- Check that the path includes the expected directory segment (`one_card`, `two_card`,
+  `four_card`, or `_310p`). A path that matches no routing rule, for example one under
+  `eight_card/`, is skipped with a warning in the job log. If nothing is left, the run
+  fails with `No valid test paths matched`. See the routing table in
+  [Which runner a test runs on](./ci.md#which-runner-a-test-runs-on).
+
+**The `parse-comment` job skipped with a permission error.**
+
+- Only the PR author or users with triage permission or above can use the comment
+  trigger. Ask the PR author or a maintainer to post the `/e2e` comment instead.

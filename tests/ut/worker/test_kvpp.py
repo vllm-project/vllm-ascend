@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: Apache-2.0
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import torch
+from vllm.config import KVTransferConfig
+
+from tests.ut.kvpp_utils import (
+    ManualExecutor,
+    indexer_name,
+    layer_name,
+    make_attention_cache_case,
+    make_cache_config,
+    make_dspark_kvpp_case,
+    make_kvpp_config,
+    make_kvpp_specs,
+)
+from vllm_ascend.core.kv_cache_placement import register_kvpp_draft_layers
+from vllm_ascend.distributed import kvpp as transport_module
+from vllm_ascend.worker import kvpp_cache
+from vllm_ascend.worker.v2 import kvpp
+
+
+class TestKVPPRuntime(TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.events: list[tuple[object, ...]] = []
+        self.compute = object()
+        self.transfer = Mock()
+        self.executor = ManualExecutor()
+
+        def make_event():
+            event = Mock()
+            event.record.side_effect = lambda stream: self.events.append(("ready", event, stream))
+            return event
+
+        stack.enter_context(
+            patch.multiple(
+                torch.npu,
+                current_device=lambda: 3,
+                set_device=lambda device: self.events.append(("device", device)),
+                current_stream=lambda: self.compute,
+                Stream=lambda: self.transfer,
+                Event=make_event,
+                stream=nullcontext,
+            )
+        )
+        stack.enter_context(patch.object(kvpp, "ThreadPoolExecutor", return_value=self.executor))
+        self.group = SimpleNamespace(rank_in_group=1, ranks=[4, 9], device_group=object())
+        for module in (kvpp, kvpp_cache):
+            stack.enter_context(patch.object(module, "get_kvpp_group", return_value=self.group))
+        self.broadcast = stack.enter_context(patch.object(transport_module.dist, "broadcast"))
+
+    def test_broadcast_covers_only_the_contiguous_mla_and_indexer_bundle(self):
+        main, indexer, mtp = layer_name(9), indexer_name(9), layer_name(17)
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                config = make_kvpp_config(2)
+                _, specs, layers = make_attention_cache_case(False)
+                specs = {main: specs[main], indexer: specs[indexer], mtp: make_kvpp_specs()[mtp]}
+                config.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
+                context = config.compilation_config.static_forward_context
+                context[main] = layers[main]
+                context[indexer] = layers[indexer]
+                context[indexer].impl = SimpleNamespace()
+                context[main].impl = SimpleNamespace()
+                runner = SimpleNamespace(speculator=SimpleNamespace(draft_attn_layer_names={mtp}))
+                register_kvpp_draft_layers(config, runner, specs, is_last_pp_rank=True)
+                # Two blocks of BF16 latent/RoPE and INT8 indexer with FP16 scales.
+                backing = torch.full((124,), -1, dtype=torch.int8)
+                components = (
+                    backing[2:66].view(torch.bfloat16),
+                    backing[66:98].view(torch.bfloat16),
+                    backing[98:114],
+                    backing[114:122].view(torch.float16),
+                )
+                caches = {main: components[:2], indexer: components[2:], mtp: (torch.zeros(192, dtype=torch.int8),)}
+                if not explicit:
+                    for name, parts in caches.items():
+                        context[name].kv_cache = parts
+                runtime = kvpp.KVPPRuntime.create_from_kv_cache(
+                    vllm_config=config,
+                    kv_cache_config=make_cache_config(specs, 2),
+                    static_forward_context=context,
+                    kv_caches=caches if explicit else None,
+                )
+                self.assertEqual(runtime.scheduler.attention_layer_names, (main,))
+                self.assertFalse(hasattr(context[indexer].impl, "layerwise_kv_cache_hook"))
+                self.assertFalse(hasattr(context[mtp].impl, "layerwise_kv_cache_hook"))
+                self.broadcast.reset_mock()
+                runtime.prepare_forward(True)
+                self.executor.run_next()
+                context[main].impl.layerwise_kv_cache_hook.wait_for_layer(main)
+                runtime.complete_forward()
+                self.assertEqual(self.broadcast.call_count, 1)
+                payload = self.broadcast.call_args.args[0]
+                self.assertEqual(self.broadcast.call_args.kwargs["src"], 4)
+                self.assertEqual((payload.dtype, payload.shape, payload.storage_offset()), (torch.int8, (120,), 2))
+                payload.copy_(torch.arange(120, dtype=torch.int8))
+                for part, start, end in zip(components, (0, 64, 96, 112), (64, 96, 112, 120), strict=True):
+                    torch.testing.assert_close(part.view(torch.int8), torch.arange(start, end, dtype=torch.int8))
+                self.assertTrue(torch.all(backing[[0, 1, -2, -1]] == -1))
+                self.assertEqual(torch.count_nonzero(caches[mtp][0]), 0)
+
+    def test_inactive_runtime_does_not_install_hooks_or_schedule_work(self):
+        for enabled, draft_only in ((False, False), (True, True)):
+            with self.subTest(enabled=enabled, draft_only=draft_only):
+                config = make_kvpp_config()
+                config.additional_config["enable_kvpp"] = enabled
+                context = config.compilation_config.static_forward_context
+                specs = make_kvpp_specs()
+                if draft_only:
+                    specs = {layer_name(17): specs[layer_name(17)]}
+                runtime = kvpp.KVPPRuntime.create_from_kv_cache(
+                    vllm_config=config,
+                    kv_cache_config=make_cache_config(specs),
+                    static_forward_context=context,
+                    kv_caches={},
+                )
+                runtime.prepare_forward(True)
+                runtime.complete_forward()
+                self.assertIsNone(runtime.scheduler)
+                self.assertFalse(self.executor.submitted)
+                self.assertFalse(any(hasattr(context[name].impl, "layerwise_kv_cache_hook") for name in specs))
+
+    def test_only_layerwise_store_defers_first_prefetch_until_attention(self):
+        store = "AscendStoreConnector"
+        other = "MooncakeConnectorV2"
+
+        def multi(child):
+            return {
+                "connectors": [{"kv_connector": other}, {"kv_connector": store, "kv_connector_extra_config": child}]
+            }
+
+        enabled, disabled = {"use_layerwise": True}, {"use_layerwise": False}
+        for name, extra, expected in (
+            (store, {}, False),
+            (store, disabled, False),
+            (store, enabled, True),
+            (other, enabled, False),
+            ("MultiConnector", multi(None), False),
+            ("MultiConnector", multi(disabled), False),
+            ("MultiConnector", multi(enabled), True),
+        ):
+            with self.subTest(name=name, extra=extra):
+                config = make_kvpp_config(2)
+                config.kv_transfer_config = KVTransferConfig(
+                    kv_connector=name, kv_role="kv_producer", kv_connector_extra_config=extra
+                )
+                main = layer_name(9)
+                runtime = kvpp.KVPPRuntime.create_from_kv_cache(
+                    vllm_config=config,
+                    kv_cache_config=make_cache_config({main: make_kvpp_specs()[main]}),
+                    static_forward_context=config.compilation_config.static_forward_context,
+                    kv_caches={main: (torch.zeros(96, dtype=torch.int8),)},
+                )
+                runtime.prepare_forward(True)
+                self.assertEqual(len(self.executor.pending), int(not expected))
+                if not expected:
+                    self.executor.run_next()
+                    runtime.scheduler.wait_for_layer(main)
+                runtime.complete_forward()
+
+    def test_prefetch_one_layer_ahead_across_forwards(self):
+        names = tuple(layer_name(i) for i in range(3))
+        transport = Mock()
+        transport.prefetch.side_effect = lambda name, ready, stream: self.events.append(
+            ("prefetch", name, ready, stream)
+        )
+        scheduler = kvpp.KVPPScheduler(transport, names)
+        for history in (False, True, False, True):
+            scheduler.schedule_forward(history)
+            for name in names:
+                self.assertEqual(len(self.executor.pending), int(history))
+                if history:
+                    future, args = self.executor.submitted[-1]
+                    self.assertFalse(future.done())
+                    self.assertEqual(self.events[-1], ("ready", args[1], self.compute))
+                    self.executor.run_next()
+                    self.assertTrue(future.done())
+                    self.assertEqual(self.events[-2:], [("device", 3), ("prefetch", name, args[1], self.transfer)])
+                scheduler.wait_for_layer(name)
+            scheduler.complete_forward()
+            self.assertFalse(self.executor.pending)
+        self.assertEqual(transport.prefetch.call_count, 6)
+
+    def test_dspark_prefetch_skips_draft_layers_and_broadcasts_from_each_owner(self):
+        self.group.ranks = [4, 9, 12]
+        for names in (None, ("draft.layers.9.attn", "draft.layers.103.attn", "draft.cache")):
+            with self.subTest(names=names):
+                config, specs, drafts = make_dspark_kvpp_case(draft_names=names)
+                cache = make_cache_config(specs)
+                caches = kvpp_cache.allocate_kvpp_cache(config, cache, torch.device("cpu"))
+                context = config.compilation_config.static_forward_context
+                runtime = kvpp.KVPPRuntime.create_from_kv_cache(
+                    vllm_config=config, kv_cache_config=cache, static_forward_context=context, kv_caches=caches
+                )
+                targets = tuple(layer_name(i) for i in range(9, 17))
+                self.assertEqual(runtime.scheduler.attention_layer_names, targets)
+                self.assertFalse(any(hasattr(context[name].impl, "layerwise_kv_cache_hook") for name in drafts))
+                self.broadcast.reset_mock()
+                runtime.prepare_forward(True)
+                for name in targets:
+                    self.executor.run_next()
+                    context[name].impl.layerwise_kv_cache_hook.wait_for_layer(name)
+                    self.assertEqual(self.broadcast.call_args.args[0].data_ptr(), caches[name][0].data_ptr())
+                runtime.complete_forward()
+                self.assertEqual(
+                    [call.kwargs["src"] for call in self.broadcast.call_args_list], [4, 4, 4, 9, 9, 9, 12, 12]
+                )
+                self.assertFalse(self.executor.pending)
+
+    def test_prefetch_failure_stops_the_pipeline(self):
+        for layerwise in (False, True):
+            with (
+                self.subTest(layerwise=layerwise),
+                patch.object(kvpp, "get_kv_transfer_group") as group,
+                ThreadPoolExecutor(max_workers=1) as executor,
+                patch.object(kvpp, "ThreadPoolExecutor", return_value=executor),
+            ):
+                error = RuntimeError("load failed" if layerwise else "broadcast failed")
+                transport = Mock()
+                scheduler = kvpp.KVPPScheduler(transport, ("first", "second"), layerwise=layerwise)
+                if layerwise:
+                    group.return_value.wait_for_layer_load_ready.side_effect = error
+                else:
+                    transport.prefetch.side_effect = error
+                scheduler.schedule_forward(True)
+                with self.assertRaises(RuntimeError) as raised:
+                    scheduler.wait_for_layer("first")
+                self.assertIs(raised.exception, error)
+            self.assertEqual(transport.prefetch.call_count, int(not layerwise))
+            self.assertEqual(group.return_value.wait_for_layer_load_ready.call_count, int(layerwise))
+
+    def test_layerwise_broadcast_waits_for_each_load(self):
+        entered, ready = threading.Event(), threading.Event()
+        order = []
+
+        def wait_for_load(name):
+            entered.set()
+            self.assertTrue(ready.wait(timeout=5))
+            order.append(("load", name))
+
+        connector = SimpleNamespace(wait_for_layer_load_ready=wait_for_load)
+        transport = Mock()
+        transport.prefetch.side_effect = lambda name, *_: order.append(("broadcast", name))
+        names = tuple(layer_name(i) for i in range(3))
+        with (
+            patch.object(kvpp, "get_kv_transfer_group", return_value=connector),
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.object(kvpp, "ThreadPoolExecutor", return_value=executor),
+            ThreadPoolExecutor(max_workers=1) as attention,
+        ):
+            scheduler = kvpp.KVPPScheduler(transport, names, layerwise=True)
+            for history in (True, False, True):
+                entered.clear()
+                ready.clear()
+                order.clear()
+                scheduler.schedule_forward(history)
+                first = attention.submit(scheduler.wait_for_layer, names[0])
+                try:
+                    if history:
+                        self.assertTrue(entered.wait(timeout=5))
+                        self.assertFalse(first.done())
+                        self.assertFalse(order)
+                finally:
+                    ready.set()
+                first.result(timeout=5)
+                for name in names[1:]:
+                    scheduler.wait_for_layer(name)
+                scheduler.complete_forward()
+                self.assertEqual(
+                    order, [(op, name) for name in names for op in ("load", "broadcast")] if history else []
+                )

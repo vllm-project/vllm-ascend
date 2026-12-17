@@ -1,0 +1,236 @@
+# CI Workflow Guide
+
+This document describes the CI workflows for `vllm-ascend`, how to add tests, and how the selective testing system works.
+
+## Workflow Overview
+
+| Workflow | Trigger | What it runs |
+|----------|---------|---------------|
+| `pr_test.yaml` | PR opened/reopened, a label is added, or a `/run` comment | Lint + selective tests (UT + E2E) |
+| `_selected_tests.yaml` | Called by `pr_test.yaml` | Runs tests selected by `select_tests.py` |
+| `pr_e2e_command.yml` | PR comment `/e2e` | Runs specific E2E tests |
+| `schedule_nightly_test_a2.yaml` | External scheduler (`workflow_dispatch`) | Nightly E2E on A2 runners |
+| `schedule_nightly_test_a3.yaml` | External scheduler (`workflow_dispatch`) | Nightly E2E on A3 runners |
+| `schedule_weekly_test_a3.yaml` | External scheduler (`workflow_dispatch`) | Weekly E2E on A3 runners |
+
+## Repository-local Actions in Container Jobs
+
+On our container runners, calling `uses: ./.github/actions/<name>` directly can
+fail with:
+
+```text
+Can't find 'action.yml', 'action.yaml' or 'Dockerfile' under '.../.github/actions/<name>'.
+```
+
+The runner workspace (`/home/runner/_work/<repo>/<repo>`) and container workspace
+(`/__w/<repo>/<repo>`) are not synchronized when the runner loads the action.
+Copy `.github` to the shared temporary directory before calling it:
+
+```text
+/__w/
+├── <repo>/
+│   └── <repo>/                 # workspace; local uses paths start here
+│       └── .github/
+└── _temp/                     # $RUNNER_TEMP
+    └── ci-workflow/
+        └── .github/actions/...
+```
+
+With this layout, `./../../_temp` resolves to `$RUNNER_TEMP`. A layout change can
+break the action path; the staging script checks this layout before copying.
+Update the static `uses` path if needed.
+
+```yaml
+- name: Check layout and stage actions
+  shell: bash
+  run: bash .github/workflows/scripts/stage_ci_actions.sh
+
+- name: Restore incremental cache
+  uses: ./../../_temp/ci-workflow/.github/actions/csrc-l1-restore
+  with:
+    cache-dir: csrc/build_cache
+    architecture: ${{ runner.arch }}
+    soc-version: a2
+    source-root: .
+```
+
+Run staging after checkout and use the same `if` condition as the action call.
+For a subdirectory checkout, set staging `working-directory` to that directory
+and pass `.` to the script; adjust the action's `source-root` accordingly.
+
+## Selective Testing System
+
+When a PR changes source files, the precision-testing pipeline
+(`test_selector.py`) recommends tests from historical coverage data and the
+PR diff, then `select_tests.py` routes the recommended tests to runners and
+emits a GitHub Actions matrix.
+
+```text
+PR changed files
+    │
+    ▼
+test_selector.py (coverage + AST) ──► recommended pytest targets
+                                         │
+                              select_tests.py --test-list-file
+                                         │
+                            runner_mapping regex routing
+                                         │
+                              default partition
+                                         │
+                            pinned_routes (optional)
+                                         │
+                            partition runner_label
+                                         │
+                              runner_label.json
+                                         │
+                                  test_groups JSON
+```
+
+## Key Files
+
+| File | Role |
+|------|------|
+| `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
+| `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
+| `.github/workflows/scripts/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
+| `.github/workflows/scripts/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
+| `.github/workflows/scripts/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
+
+`runner_mapping` maps test paths to default logical partitions such as
+`a3-2` or `a3-4`. After selection, skip filtering, and containment-aware
+deduplication, `pinned_routes` can move selected files into dedicated logical
+partitions without changing their technical directory structure. A file-level
+pin also applies when only one of its `::nodeid` targets is selected. If both a
+bare file and one of its nodeids are selected, the bare file wins to prevent
+duplicate execution. Each entry in `partition` selects an exact key from
+`runner_label.json` and sets the load-balanced group count.
+Logical partition names are display aliases such as `a3-2` and `a3-4`; each
+maps to an exact `runner_label.json` key (now `linux-aarch64-a3-800i-N`).
+GitHub jobs render them as `a3-2 card-(part 1-3)` while the numeric
+`partition` value remains available for artifacts and load balancing.
+
+Workflows that temporarily reroute selected tests can use
+`--runner-label-override` with an exact label from `runner_label.json`. This
+override is applied after pinned routes, has the highest priority, and creates
+a transient single-shard partition for that invocation.
+
+## `select_tests.py` Modes
+
+| Mode | Flag | Used by |
+|------|------|---------|
+| Recommended | `--test-list-file <file>` | PR precision testing (coverage/AST recommendation) |
+| Explicit | `--explicit-e2e-tests <path>...` | `/e2e` PR comment command |
+| Full suite | `--all-tests` | `main2main` PRs, scheduled full scans |
+| Curated | `--curated <name>` | Curated suites (e.g. A5) |
+
+The `main2main` PR label reuses the full-suite selection and executes it twice,
+against both the verified vLLM main commit and the matched vLLM release tag.
+Release branches (`releases/v*`) are frozen, so their PRs run tests against the
+matched vLLM release tag only. The `pre-commit` job still checks out the
+branch's pinned `.github/vllm-main-verified.commit` for the static checks
+(mypy), because mypy must resolve every `import vllm...` target at once.
+
+`test_config.yaml` holds the routing metadata consumed by all modes:
+
+| Field | Description |
+|-------|-------------|
+| `curated_tests` | Named test lists selected via `--curated <name>` |
+| `skip_tests` | Test files removed from any selection after scanning |
+| `runner_mapping` | Regex patterns mapping test paths to logical partitions |
+| `pinned_routes` | Files moved to dedicated partitions after selection |
+| `partition` | Logical partition → runner label + load-balanced group count |
+
+`estimated_times.yaml` holds per-test estimated seconds for load-balanced
+partitioning. It is a separate file so timing-only PRs do not trigger the
+full suite; changes to `test_config.yaml` still do.
+
+## Runner Routing
+
+### UT Routing
+
+No decorator is needed. Every file under `tests/ut/` runs on the CPU runner: `tests/ut/conftest.py` installs mocks for `torch_npu` and `triton.runtime` when no NPU is present, so 310P-specific tests under `tests/ut/_310p/` also run on CPU.
+
+### E2E Routing
+
+All E2E tests run on NPU. E2E routing is determined by the `runner_mapping` patterns in `test_config.yaml`, longest pattern first:
+
+| Pattern | Runner |
+|---------|--------|
+| `tests/e2e/pull_request/one_card/` | A2 NPU x1 |
+| `tests/e2e/pull_request/two_card/` | A3 NPU x2 |
+| `tests/e2e/pull_request/four_card/` | A3 NPU x4 |
+| `tests/e2e/pull_request/one_card/_310p/` | 310P NPU x1 |
+| `tests/e2e/pull_request/two_card/_310p/` | 310P NPU x2 |
+| `tests/e2e/pull_request/four_card/_310p/` | 310P NPU x4 |
+
+Individual files pinned by their own pattern (for example A5-only tests routed to `a5-4`) take precedence over the directory rows. `tests/e2e/pull_request/eight_card/` has no routing rule and holds no test files. The rendered documentation keeps the user-facing copy of these rules in `docs/source/developer_guide/contribution/ci.md`.
+
+## Adding a New UT Test
+
+1. Put the test under `tests/ut/<module>/test_foo.py`, mirroring the path of the source file it covers. It runs on CPU.
+
+No configuration change is needed: the precision-testing recommendation and `--all-tests` mode pick the file up automatically from the test tree.
+
+## Adding a New E2E Test
+
+1. Put the test under the correct card directory:
+
+   - 1-card: `tests/e2e/pull_request/one_card/test_new_feature.py`
+   - 2-card: `tests/e2e/pull_request/two_card/test_new_feature.py`
+   - 4-card: `tests/e2e/pull_request/four_card/test_new_feature.py`
+
+2. Add one line for the file under `estimated_times:` in `estimated_times.yaml`. A rough estimate in seconds is enough. `coverage.py` fails the `select-tests` job when a PR E2E test file has no entry.
+
+3. For a test that runs only on A5, add a `runner_mapping` rule with `default: a5-4` and append the file to `curated_tests.a5` in `test_config.yaml`.
+
+The directory decides the default runner. The routing metadata needs no other change.
+
+## Adding a Curated Suite
+
+Add a named list to `curated_tests` in `.github/workflows/scripts/test_config.yaml`:
+
+```yaml
+curated_tests:
+  a5:
+    - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
+```
+
+Then run it with `select_tests.py --curated a5` (optionally combined with
+`--runner-label-override`).
+
+## Running Selective Tests Locally
+
+```bash
+# Route based on a recommended test list (mirrors the PR precision flow)
+printf 'tests/ut/config/test_envs.py\ntests/e2e/pull_request/one_card/test_foo.py\n' > /tmp/recommended.txt
+python3 .github/workflows/scripts/select_tests.py --test-list-file /tmp/recommended.txt
+
+# Run a specific subset of e2e tests (mirrors the /e2e slash command)
+python3 .github/workflows/scripts/select_tests.py \
+  --explicit-e2e-tests tests/e2e/pull_request/one_card/test_foo.py \
+                        tests/e2e/pull_request/two_card/test_bar.py
+
+# Run a single test method (supports the same ::nodeid syntax as pytest)
+python3 .github/workflows/scripts/select_tests.py \
+  --explicit-e2e-tests \
+    tests/e2e/pull_request/one_card/test_foo.py::TestClass::test_method
+
+# Run the full suite (mirrors main2main PRs and scheduled scans)
+python3 .github/workflows/scripts/select_tests.py --all-tests
+
+# Run a curated suite
+python3 .github/workflows/scripts/select_tests.py --curated a5
+```
+
+## Testing Changes to the CI Workflow Scripts
+
+The pytest suites for the scripts under `.github/workflows/scripts/` live in
+`.github/workflows/scripts/tests/`. They are outside `tests/`, so neither the
+`cpu-ut` partition nor any other CI lane runs them; run them manually. For
+example:
+
+```bash
+PYTHONPATH=.github/workflows/scripts pytest -sv .github/workflows/scripts/tests/test_codeowner_gate.py
+ruff check .github/workflows/scripts/codeowner_gate.py .github/workflows/scripts/tests/test_codeowner_gate.py
+bash format.sh ci
+```

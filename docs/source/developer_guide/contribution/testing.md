@@ -1,0 +1,216 @@
+# Write and run tests
+
+Where a test lives decides when CI runs it and on which hardware. Put a new test in the directory that matches the kind of test it is.
+
+| Kind | Directory | Runs on | Runs when |
+| --- | --- | --- | --- |
+| Unit test | `tests/ut/` | CPU | On every pull request. The recommended tests, or the whole suite when build inputs change. |
+| PR E2E test | `tests/e2e/pull_request/<cards>/` | NPU runners: A2, A3, A5, 310P | When the pull request has a test label, or when you comment `/e2e`. |
+| Nightly test | `tests/e2e/nightly/` and `tests/SIT/` | NPU machines and multi-node clusters | Nightly and weekly schedules, or when you comment `/nightly`. |
+
+You cannot run an E2E test without an NPU. When you have no hardware, run the unit tests, state in the pull request which E2E tests should cover the change, and let CI produce the hardware evidence. A CPU mock does not establish NPU correctness.
+
+[Set up a development environment](./setup.md) describes the containers to run tests in.
+
+## Unit tests
+
+### Run unit tests
+
+=== "No NPU"
+
+    Inside the CANN container, from the repository root:
+
+    ```bash
+    export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/Ascend/ascend-toolkit/latest/$(uname -m)-linux/devlib
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut
+
+    # Run one file.
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/config/test_ascend_config.py
+    ```
+
+    When no NPU is present, `tests/ut/conftest.py` installs mocks for `torch_npu` and `triton.runtime`, so the same tests run on CPU.
+
+=== "With NPUs"
+
+    ```bash
+    cd /vllm-workspace/vllm-ascend/
+
+    # Run all unit tests.
+    pytest -sv tests/ut
+
+    # Run one file.
+    pytest -sv tests/ut/config/test_ascend_config.py
+    ```
+
+### Write a unit test
+
+- Mirror the path of the source file and prefix the name with `test_`: `vllm_ascend/worker/device_metadata.py` is tested by `tests/ut/worker/test_device_metadata.py`.
+- Write the test with the `unittest` framework. `tests/ut/config/test_ascend_config.py` is a small example.
+- Every unit test must pass on a machine without an NPU. Mock the device functions on the host instead of skipping the test.
+- 310P-specific tests live in `tests/ut/_310p/` and also run on CPU through the mocks.
+
+A new file under `tests/ut/` needs no registration. CI picks it up from the test tree.
+
+## End-to-end tests
+
+### Run E2E tests locally
+
+The PR E2E tests are the files under `tests/e2e/pull_request/`. Run them with `pytest` on an NPU machine:
+
+=== "Single card"
+
+    ```bash
+    cd /vllm-workspace/vllm-ascend/
+    # Run all single-card tests.
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/one_card/
+
+    # Run one test script.
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py
+
+    # Run one case in a test script.
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py::test_qwen3_dense_graph_mode
+    ```
+
+=== "Multiple cards"
+
+    ```bash
+    cd /vllm-workspace/vllm-ascend/
+    # Run all two-card tests.
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/two_card/
+
+    # Run one test script.
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/two_card/test_qwen3_moe_eplb.py
+
+    # Run one case in a test script.
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/two_card/test_qwen3_moe_eplb.py::test_qwen3_moe_w8a8_distributed_tp2_ep_eplb
+    ```
+
+For an offline inference example, see [`test_qwen3_0_6B_basic.py`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py).
+
+The nightly operator tests under `tests/e2e/nightly/single_node/ops/` run the same way:
+
+```bash
+cd /vllm-workspace/vllm-ascend/
+# Single-card operator tests.
+VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/
+
+# Multi-card operator tests on A3.
+VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/nightly/single_node/ops/multicard_ops_a3/
+```
+
+A nightly model test is driven by a YAML case file. Set the two variables and run the shared entry point:
+
+```bash
+export CONFIG_BASE_PATH=tests/SIT/cases/models/configs/Qwen
+export CONFIG_YAML_PATH=Qwen3-32B.yaml
+VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/common/single_node/test_single_node.py
+```
+
+To run a nightly multi-node model test locally, follow [Multi-node CI tests](./multi_node_test.md#run-multi-node-tests-locally).
+
+### Add a test to the PR suite
+
+Place the file in the directory for its hardware and name it `test_*.py`. CI picks it up from the test tree, and no routing metadata needs to change.
+
+Then register it in the CI metadata, in the same pull request:
+
+- **Every new file under `tests/e2e/pull_request/`** needs one line under `estimated_times:` in [`.github/workflows/scripts/estimated_times.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/estimated_times.yaml). The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time. A PR E2E test file without an entry fails the configuration check in the `select-tests` job.
+- **A test that runs only on A5 (Ascend 950)** needs two entries in [`.github/workflows/scripts/test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/test_config.yaml). The directory defaults route `one_card` to A2 and `two_card` and `four_card` to A3, so without these entries the test is scheduled on the wrong hardware:
+    - A `runner_mapping` rule for the file with `default: a5-4`, with a comment that says why the test needs A5.
+    - The file path appended to `curated_tests.a5`, so that it is part of the A5 suite.
+- Do not add entries for files under `tests/ut/`. They run on CPU and are not divided by time.
+- Leave the entries of other test files alone. The daily workflow owns their measured values.
+
+To preview which runner a set of tests is routed to:
+
+```bash
+python3 .github/workflows/scripts/select_tests.py \
+  --explicit-e2e-tests tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py
+
+# Full suite routing, as in the main2main full-suite mode.
+python3 .github/workflows/scripts/select_tests.py --all-tests
+```
+
+[Which runner a test runs on](./ci.md#which-runner-a-test-runs-on) lists the routing rules.
+
+### Use a reduced-layer model
+
+CI resources are limited. To keep a test small, build a copy of the model with fewer layers and random weights:
+
+1. Fork the original model repository on ModelScope. Keep every file except the weights.
+2. Set `num_hidden_layers` to the number of layers you want, for example `{"num_hidden_layers": 2,}`.
+3. Save the following script as `generate_random_weight.py`. Set `MODEL_LOCAL_PATH`, `DIST_DTYPE` and `DIST_MODEL_PATH` for your model.
+
+    ```python
+    import torch
+    from transformers import AutoConfig
+    from modeling_deepseek import DeepseekV3ForCausalLM
+    from modelscope import snapshot_download
+
+    MODEL_LOCAL_PATH = "~/.cache/modelscope/models/vllm-ascend/DeepSeek-V3-Pruning"
+    DIST_DTYPE = torch.bfloat16
+    DIST_MODEL_PATH = "./random_deepseek_v3_with_2_hidden_layer"
+
+    config = AutoConfig.from_pretrained(MODEL_LOCAL_PATH, trust_remote_code=True)
+    model = DeepseekV3ForCausalLM(config)
+    model = model.to(DIST_DTYPE)
+    model.save_pretrained(DIST_MODEL_PATH)
+    ```
+
+## Run doctest
+
+Doctests validate fixed, marked Quick Start and Installation code blocks, not every code block in the documentation. Quick Start covers A2 and 310P (Atlas 300I Duo), running offline and online examples sequentially. Installation covers `pip`, `uv`, and `source` on A2, followed by offline inference verification. Both support Ubuntu and openEuler.
+
+Run one of these commands from the repository root in a prepared NPU environment:
+
+```bash
+./tests/e2e/doctests/scripts/run_doctests.sh quickstart a2
+./tests/e2e/doctests/scripts/run_doctests.sh quickstart 310p
+
+./tests/e2e/doctests/scripts/run_doctests.sh installation pip
+./tests/e2e/doctests/scripts/run_doctests.sh installation uv
+./tests/e2e/doctests/scripts/run_doctests.sh installation source
+```
+
+The entrypoint does not create a container. Use a matching vLLM Ascend image for Quick Start or a disposable CANN container for Installation, which changes system and Python packages. Prepare the examples' model cache in advance; the workers enable Hugging Face offline mode.
+
+In CI, `.github/workflows/schedule_doc_getting_started_test.yaml` appears as **Doc Test**. Relevant PR changes targeting `main` or `releases/v*` select affected cases automatically. External automation can dispatch it on a schedule, or you can run it manually with comma-separated `quickstart_devices` and/or `installation_methods`; leave an input empty to skip that test type. Each selected case runs on both operating systems.
+
+For block extraction, plan preview, and selection rules, see the usage notes and function comments in `tests/e2e/doctests/scripts/doctest_helper.py` on the corresponding branch.
+
+## Test the native build cache
+
+For changes to native build inputs or the cache adapter, run the cache engine, concurrency, and snapshot-key tests before requesting an NPU build:
+
+```bash
+pytest -q --confcutdir=tests/ut/_tools \
+  tests/ut/_tools/test_build_cache.py \
+  tests/ut/_tools/test_build_cache_concurrency.py \
+  tests/ut/_tools/test_prepare_csrc_l1_restore.py
+```
+
+On CI, a successful restore step only proves that an outer L1 snapshot was available. Check the inner cache telemetry for action HIT/MISS/BYPASS to establish whether a source build actually reused compiled work. See the [persistent csrc build cache design](../Design_Documents/persistent_csrc_build_cache.md) for the identity and failure contracts.
+
+## Choose coverage for your change
+
+Run the affected tests and required repository checks. Expand coverage when the change affects shared behavior, failures expose additional risks, or reviewers need more evidence. A full local test-suite run is not required for every change.
+
+| Change | Expected coverage |
+| --- | --- |
+| New behavior | Unit tests for the happy path, failure modes, and relevant boundary cases, such as empty input, single-element input, sequence-length limits, or overflow. |
+| Bug fix | A regression test that reproduces the original failure and passes with the fix. |
+| Integration behavior | Relevant E2E tests for the affected models, configuration, or distributed execution paths. |
+| NPU performance path | Realistic hardware benchmarks and performance regression coverage, including memory use when affected. Add nightly coverage where appropriate. |
+| Documentation or metadata | Focused checks such as Markdown linting, link validation, or parsing changed configuration. Add runtime tests when the change affects runtime behavior. |
+
+Tests must assert real behavior. A test that is written only to satisfy CI does not help the next reader.
+
+## Hardware and performance evidence
+
+NPU-specific behavior requires validation on actual hardware before merge. Record the affected hardware, relevant software versions, model, configuration, commands, and results so reviewers can assess and reproduce the validation.
+
+If local hardware or dependencies are unavailable, continue preparing the pull request with the checks that can run. Identify the remaining hardware checks for CI or reviewers.
+
+For performance changes, compare the baseline and the changed implementation under the same workload and environment. Include throughput or latency results and, when affected, memory use, fragmentation, and CPU-NPU synchronization behavior.
+
+Report all of this under **How was this patch tested?** in the pull request. [Write the PR description](./pull_requests.md#write-the-pr-description) shows the format.

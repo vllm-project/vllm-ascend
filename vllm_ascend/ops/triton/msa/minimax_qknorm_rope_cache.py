@@ -1,0 +1,386 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+"""MiniMax-M3 QK normalization, NeoX RoPE and paged cache insertion.
+
+Packed or separate main/index projections produce Q and index Q. Programs
+process tokens cyclically and reuse FP32 Gemma normalization scales. All
+input rows produce queries; only actual tokens with nonnegative slots
+write K/V or index K directly into their independent paged caches.
+"""
+
+import torch
+from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ops.triton.triton_utils import (
+    extract_slice,
+    get_vectorcore_num,
+    init_device_properties_triton,
+    insert_slice,
+)
+
+FP8_E4M3_MAX = 448.0
+
+
+@triton.jit
+def _norm_rope_with_scale(
+    input_ptr,
+    scale,
+    cos_sin_ptr,
+    HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    cols = tl.arange(0, HEAD_DIM)
+    heads = tl.arange(0, HEADS)
+    x = tl.load(input_ptr + heads[:, None] * HEAD_DIM + cols[None, :]).to(tl.float32)
+    x = x * tl.rsqrt(tl.sum(x * x, 1) / HEAD_DIM + EPS)[:, None] * scale
+    x = x.to(input_ptr.dtype.element_ty).to(tl.float32)
+    half: tl.constexpr = ROTARY_DIM // 2
+    cos = tl.load(cos_sin_ptr + tl.arange(0, half)).to(tl.float32)
+    sin = tl.load(cos_sin_ptr + half + tl.arange(0, half)).to(tl.float32)
+    a = extract_slice(x, (0, 0), (HEADS, half), (1, 1))
+    b = extract_slice(x, (0, half), (HEADS, half), (1, 1))
+    x = insert_slice(x, a * cos[None, :] - b * sin[None, :], (0, 0), (HEADS, half), (1, 1))
+    x = insert_slice(x, b * cos[None, :] + a * sin[None, :], (0, half), (HEADS, half), (1, 1))
+    return x
+
+
+# Request-dependent bounds must not specialize on their value or alignment.
+# Head dimensions and layout strides below are fixed for a warmed deployment.
+@triton.jit(do_not_specialize=["NUM_SLOTS", "NUM_TOKENS"])
+def _minimax_qknorm_rope_cache_kernel(
+    packed,
+    index_packed,
+    cos_sin,
+    positions,
+    q_weight,
+    k_weight,
+    iq_weight,
+    ik_weight,
+    query,
+    index_query,
+    key_cache,
+    value_cache,
+    index_cache,
+    index_scale,
+    k_scale,
+    v_scale,
+    slots,
+    index_slots,
+    NUM_SLOTS,
+    NUM_TOKENS,
+    Q_HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    IQ_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    INPUT_STRIDE: tl.constexpr,
+    INDEX_INPUT_STRIDE: tl.constexpr,
+    INDEX_OFFSET: tl.constexpr,
+    POSITION_STRIDE: tl.constexpr,
+    COS_SIN_STRIDE: tl.constexpr,
+    EPS: tl.constexpr,
+    K_BLOCK: tl.constexpr,
+    K_TOKEN: tl.constexpr,
+    K_HEAD: tl.constexpr,
+    V_BLOCK: tl.constexpr,
+    V_TOKEN: tl.constexpr,
+    V_HEAD: tl.constexpr,
+    I_BLOCK: tl.constexpr,
+    I_TOKEN: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    INDEX_BLOCK_SIZE: tl.constexpr,
+    CACHE_FP8: tl.constexpr,
+    INDEX_FP8: tl.constexpr,
+    QUERY_FP8: tl.constexpr,
+    MATERIALIZE_INDEX_KEY: tl.constexpr,
+    FP8_E4M3_MAX: tl.constexpr,
+    INDEX_INT8: tl.constexpr,
+    KV_INT8: tl.constexpr,
+    KS_STRIDE: tl.constexpr,
+):
+    program = tl.program_id(0).to(tl.int64)
+    programs = tl.num_programs(0).to(tl.int64)
+    weight_dim = tl.arange(0, HEAD_DIM)
+    q_weight_value = tl.load(q_weight + weight_dim).to(tl.float32)
+    k_weight_value = tl.load(k_weight + weight_dim).to(tl.float32)
+    iq_weight_value = tl.load(iq_weight + weight_dim).to(tl.float32)
+    ik_weight_value = tl.load(ik_weight + weight_dim).to(tl.float32)
+    qk_weight = tl.where(
+        tl.arange(0, Q_HEADS + KV_HEADS)[:, None] < Q_HEADS,
+        q_weight_value[None, :],
+        k_weight_value[None, :],
+    )
+    iqk_weight = tl.where(
+        tl.arange(0, IQ_HEADS + 1)[:, None] < IQ_HEADS,
+        iq_weight_value[None, :],
+        ik_weight_value[None, :],
+    )
+    qk_scale = 1.0 + qk_weight
+    iqk_scale = 1.0 + iqk_weight
+    for token in range(program, NUM_TOKENS, programs):
+        position = tl.load(positions + token * POSITION_STRIDE).to(tl.int64)
+        cs = cos_sin + position * COS_SIN_STRIDE
+        dim = tl.arange(0, HEAD_DIM)
+        row = packed + token * INPUT_STRIDE
+        qk = _norm_rope_with_scale(row, qk_scale, cs, Q_HEADS + KV_HEADS, HEAD_DIM, ROTARY_DIM, EPS)
+        q = extract_slice(qk, (0, 0), (Q_HEADS, HEAD_DIM), (1, 1))
+        offsets = token * Q_HEADS * HEAD_DIM + tl.arange(0, Q_HEADS)[:, None] * HEAD_DIM + dim[None, :]
+        if QUERY_FP8:
+            # Match the former BF16 output followed by clamp + FP8 cast.
+            q = q.to(packed.dtype.element_ty).to(tl.float32)
+            # Native clamp preserves NaNs; Triton's default min/max does not.
+            q = tl.maximum(q, -FP8_E4M3_MAX, propagate_nan=tl.PropagateNan.ALL)
+            q = tl.minimum(q, FP8_E4M3_MAX, propagate_nan=tl.PropagateNan.ALL)
+        tl.store(query + offsets, q)
+        slot = tl.load(slots + token, token < NUM_SLOTS, other=-1).to(tl.int64)
+        if slot >= 0:
+            k = extract_slice(qk, (Q_HEADS, 0), (KV_HEADS, HEAD_DIM), (1, 1))
+            k = k.to(packed.dtype.element_ty).to(tl.float32)
+            v = tl.load(
+                row + (Q_HEADS + KV_HEADS) * HEAD_DIM + tl.arange(0, KV_HEADS)[:, None] * HEAD_DIM + dim[None, :]
+            )
+            if CACHE_FP8:
+                k = tl.minimum(tl.maximum(k, -FP8_E4M3_MAX), FP8_E4M3_MAX)
+                v = tl.minimum(tl.maximum(v.to(tl.float32), -FP8_E4M3_MAX), FP8_E4M3_MAX)
+            if KV_INT8:
+                # Main-cache GBSA quantType=7 writes. K: symmetric
+                # per-(token, head) dynamic quantization (max|x|/127, zero row
+                # -> 1, round-to-nearest-even, clip [-127, 127]); V: division
+                # by the static per-channel table. Quotients go through
+                # tl.div_rn (IEEE-correctly-rounded division) and nearbyint
+                # (half-to-even), matching the indexer cache kernels. The
+                # eager fallback's npu_dynamic_quant truncates ties where
+                # this rounds them; each side stays self-consistent with the
+                # scale it writes, which is all the GBSA kernel requires.
+                k_amax = tl.max(tl.abs(k), axis=1)
+                k_s = tl.where(k_amax > 0.0, k_amax * (1.0 / 127.0), 1.0)
+                kr = tl.div_rn(k, k_s[:, None])
+                k = tl.minimum(tl.maximum(tl.extra.cann.libdevice.nearbyint(kr), -127.0), 127.0).to(tl.int8)
+                v_s = tl.load(v_scale + tl.arange(0, KV_HEADS)[:, None] * HEAD_DIM + dim[None, :])
+                # Divide in FP32, symmetric with the reader: GBSA restores V
+                # as int8 * the unrounded FP32 table, so the division must
+                # see the same unrounded table — a BF16 downcast of the
+                # quotient or the table would bias dequantized V once
+                # calibrated scales dock (see _quantize_kv_int8's eager path).
+                vr = tl.div_rn(v.to(tl.float32), v_s)
+                v = tl.minimum(tl.maximum(tl.extra.cann.libdevice.nearbyint(vr), -127.0), 127.0).to(tl.int8)
+            k_offset = slot // BLOCK_SIZE * K_BLOCK + slot % BLOCK_SIZE * K_TOKEN
+            v_offset = slot // BLOCK_SIZE * V_BLOCK + slot % BLOCK_SIZE * V_TOKEN
+            tl.store(key_cache + k_offset + tl.arange(0, KV_HEADS)[:, None] * K_HEAD + dim[None, :], k)
+            tl.store(value_cache + v_offset + tl.arange(0, KV_HEADS)[:, None] * V_HEAD + dim[None, :], v)
+            if KV_INT8:
+                # GBSA K-scale ledger in [page, head, token] order; bit-identical
+                # placement to _quantize_kv_int8's eager scatter fallback.
+                tl.store(
+                    k_scale + slot // BLOCK_SIZE * KS_STRIDE + tl.arange(0, KV_HEADS) * BLOCK_SIZE + slot % BLOCK_SIZE,
+                    k_s,
+                )
+        row = index_packed + token * INDEX_INPUT_STRIDE + INDEX_OFFSET
+        iqk = _norm_rope_with_scale(row, iqk_scale, cs, IQ_HEADS + 1, HEAD_DIM, ROTARY_DIM, EPS)
+        if INDEX_FP8:
+            iqk = tl.minimum(tl.maximum(iqk, -FP8_E4M3_MAX), FP8_E4M3_MAX)
+        iq = extract_slice(iqk, (0, 0), (IQ_HEADS, HEAD_DIM), (1, 1))
+        offsets = token * IQ_HEADS * HEAD_DIM + tl.arange(0, IQ_HEADS)[:, None] * HEAD_DIM + dim[None, :]
+        tl.store(index_query + offsets, iq)
+        ik = extract_slice(iqk, (IQ_HEADS, 0), (1, HEAD_DIM), (1, 1))
+        if MATERIALIZE_INDEX_KEY:
+            tl.store(index_cache + token * HEAD_DIM + dim, ik.reshape(HEAD_DIM))
+        else:
+            slot = tl.load(index_slots + token, token < NUM_SLOTS, other=-1).to(tl.int64)
+            if slot >= 0:
+                offset = slot // INDEX_BLOCK_SIZE * I_BLOCK + slot % INDEX_BLOCK_SIZE * I_TOKEN
+                if INDEX_INT8:
+                    # Match the separate A8C8 path, which quantizes the post-rope
+                    # BF16 tensor: round the FP32 rope output through BF16 first.
+                    ik = ik.to(packed.dtype.element_ty).to(tl.float32)
+                    # Symmetric per-token INT8 quantization, ST-golden contract:
+                    # scale = max|x| * (1/127) (zero row -> 1), round-to-nearest-even,
+                    # clip [-127, 127], via tl.div_rn + nearbyint like the indexer
+                    # cache kernels.
+                    amax = tl.max(tl.abs(ik))
+                    scale = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
+                    r = tl.div_rn(ik, scale)
+                    ik_q = tl.minimum(tl.maximum(tl.extra.cann.libdevice.nearbyint(r), -127.0), 127.0).to(tl.int8)
+                    tl.store(index_cache + offset + dim, ik_q.reshape(HEAD_DIM))
+                    tl.store(index_scale + slot, scale)
+                else:
+                    tl.store(index_cache + offset + dim, ik.reshape(HEAD_DIM))
+
+
+def minimax_qknorm_rope_cache(
+    packed: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    index_q_weight: torch.Tensor,
+    index_k_weight: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    index_cache: torch.Tensor | None,
+    slot_mapping: torch.Tensor,
+    index_slot_mapping: torch.Tensor,
+    num_actual_tokens: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    num_index_heads: int,
+    eps: float,
+    index_packed: torch.Tensor | None = None,
+    query_fp8: bool = False,
+    index_scale: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    *,
+    index_key_out: torch.Tensor | None = None,
+    index_query_out: torch.Tensor | None = None,
+    query_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return Q/index Q and insert K/V/index K, with no intermediate KV tensors.
+
+    Caches use [block, token, head, dim] and [block, token, dim] layouts.
+    Head dimensions must match (the MiniMax-M3 128-wide main/index heads).
+    The caller owns cache lifetime and orders cache readers after this call.
+    ``query_fp8`` preserves BF16 RoPE-output rounding before saturating to
+    E4M3. Use it only when the query consumer accepts FP8; KV/index-cache
+    writes and the index-query dtype are unchanged.
+    For quantized index caches, index_key_out receives normalized/rotated
+    BF16 keys for the caller's existing quantization and insertion path.
+    """
+    head_dim = q_weight.numel()
+    rotary_dim = cos_sin_cache.shape[-1]
+    assert head_dim == k_weight.numel() == index_q_weight.numel() == index_k_weight.numel()
+    assert head_dim in (64, 128, 256) and 0 < rotary_dim <= head_dim and rotary_dim % 2 == 0
+    assert packed.ndim == 2 and packed.stride(1) == 1
+    main_width = (num_q_heads + 2 * num_kv_heads) * head_dim
+    index_width = (num_index_heads + 1) * head_dim
+    if index_packed is None:
+        assert packed.shape[1] == main_width + index_width
+        index_packed = packed
+        index_offset = main_width
+    else:
+        assert packed.shape[1] == main_width
+        assert index_packed.shape == (packed.shape[0], index_width)
+        assert index_packed.stride(1) == 1 and index_packed.dtype == packed.dtype
+        index_offset = 0
+    materialize_index_key = index_key_out is not None
+    if index_key_out is not None:
+        assert index_cache is None
+        assert all(w.dtype == packed.dtype for w in (q_weight, k_weight, index_q_weight, index_k_weight))
+        assert index_key_out.shape == (packed.shape[0], head_dim)
+        assert index_key_out.dtype == packed.dtype and index_key_out.device == packed.device
+        assert index_key_out.is_contiguous()
+        # [token, 1, dim] keeps unused cache-layout constexprs independent
+        # of the request length, so token-count changes reuse one variant.
+        index_cache = index_key_out.unsqueeze(1)
+    assert index_cache is not None
+    assert key_cache.ndim == value_cache.ndim == 4 and index_cache.ndim == 3
+    assert key_cache.shape == value_cache.shape and key_cache.shape[2:] == (num_kv_heads, head_dim)
+    assert index_cache.shape[-1] == head_dim
+    assert key_cache.stride(-1) == value_cache.stride(-1) == index_cache.stride(-1) == 1
+    assert 0 <= num_actual_tokens <= packed.shape[0]
+    assert slot_mapping.numel() >= num_actual_tokens and index_slot_mapping.numel() >= num_actual_tokens
+    assert positions.ndim == 1 and positions.numel() == packed.shape[0]
+    assert cos_sin_cache.ndim == 2 and cos_sin_cache.stride(1) == 1
+    assert packed.dtype == torch.bfloat16
+    assert key_cache.dtype == value_cache.dtype and key_cache.dtype in (packed.dtype, torch.float8_e4m3fn, torch.int8)
+    if query_dtype is not None:
+        assert not query_fp8 or query_dtype == torch.float8_e4m3fn
+        query_fp8 = query_dtype == torch.float8_e4m3fn
+    assert not query_fp8 or key_cache.dtype == torch.float8_e4m3fn
+    assert index_cache.dtype in (packed.dtype, torch.float8_e4m3fn, torch.int8)
+    assert (key_cache.dtype == torch.int8) == (k_scale is not None and v_scale is not None)
+    assert (index_cache.dtype == torch.int8) == (index_scale is not None)
+    assert index_scale is None or (
+        index_scale.dtype == torch.float32
+        # Flat [page, 1, page_size] companion of the int8 index cache.
+        and index_scale.is_contiguous()
+        and index_scale.numel() == index_cache.shape[0] * index_cache.shape[1]
+    )
+    assert k_scale is None or (
+        k_scale.dtype == torch.float32
+        # GBSA K-scale ledger in [page, head, token] order, as written by the
+        # kernel and the eager npu_scatter_nd_update_sk fallback.
+        and k_scale.shape == (key_cache.shape[0], num_kv_heads, key_cache.shape[1])
+        and k_scale.stride(2) == 1
+        and k_scale.stride(1) == key_cache.shape[1]
+    )
+    assert v_scale is None or (
+        v_scale.dtype == torch.float32 and v_scale.shape == (num_kv_heads, head_dim) and v_scale.is_contiguous()
+    )
+    assert all(w.ndim == 1 and w.is_contiguous() for w in (q_weight, k_weight, index_q_weight, index_k_weight))
+    assert slot_mapping.ndim == index_slot_mapping.ndim == 1
+    assert slot_mapping.is_contiguous() and index_slot_mapping.is_contiguous()
+    num_tokens = packed.shape[0]
+    query = torch.empty(
+        (num_tokens, num_q_heads * head_dim),
+        device=packed.device,
+        dtype=torch.float8_e4m3fn if query_fp8 else (query_dtype or packed.dtype),
+    )
+    if index_query_out is None:
+        # FP8 caches carry FP8 index queries into the scoring op; INT8 C8 caches
+        # keep the query in BF16 (it is quantized per token/head at score entry).
+        iq_dtype = index_cache.dtype if index_cache.dtype == torch.float8_e4m3fn else packed.dtype
+        index_query = torch.empty((num_tokens, num_index_heads * head_dim), device=packed.device, dtype=iq_dtype)
+    else:
+        # Allow Q and K to occupy separate contiguous regions of one buffer,
+        # so native MX quantization can process both without a concatenation.
+        assert materialize_index_key
+        assert index_query_out.shape == (num_tokens, num_index_heads * head_dim)
+        assert index_query_out.dtype == index_cache.dtype and index_query_out.device == packed.device
+        assert index_query_out.is_contiguous()
+        index_query = index_query_out
+    if num_tokens == 0:
+        return query, index_query
+    init_device_properties_triton()
+    # Each program owns tokens congruent to its id modulo this grid.
+    num_programs = min(num_tokens, get_vectorcore_num())
+    _minimax_qknorm_rope_cache_kernel[(num_programs,)](
+        packed,
+        index_packed,
+        cos_sin_cache,
+        positions,
+        q_weight,
+        k_weight,
+        index_q_weight,
+        index_k_weight,
+        query,
+        index_query,
+        key_cache,
+        value_cache,
+        index_cache,
+        index_scale if index_scale is not None else index_cache,
+        k_scale if k_scale is not None else key_cache,
+        v_scale if v_scale is not None else key_cache,
+        slot_mapping,
+        index_slot_mapping,
+        num_actual_tokens,
+        num_tokens,
+        num_q_heads,
+        num_kv_heads,
+        num_index_heads,
+        head_dim,
+        rotary_dim,
+        packed.stride(0),
+        index_packed.stride(0),
+        index_offset,
+        positions.stride(0),
+        cos_sin_cache.stride(0),
+        eps,
+        *key_cache.stride()[:3],
+        *value_cache.stride()[:3],
+        *index_cache.stride()[:2],
+        key_cache.shape[1],
+        index_cache.shape[1],
+        CACHE_FP8=key_cache.dtype == torch.float8_e4m3fn,
+        INDEX_FP8=index_cache.dtype == torch.float8_e4m3fn,
+        QUERY_FP8=query_fp8,
+        MATERIALIZE_INDEX_KEY=materialize_index_key,
+        FP8_E4M3_MAX=FP8_E4M3_MAX,
+        INDEX_INT8=index_scale is not None,
+        KV_INT8=k_scale is not None and v_scale is not None,
+        KS_STRIDE=k_scale.stride(0) if k_scale is not None else key_cache.shape[1],
+        enable_fp_fusion=False,
+    )
+    return query, index_query

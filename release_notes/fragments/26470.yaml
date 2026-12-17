@@ -1,0 +1,6 @@
+pr: 26470
+entries:
+  - category: performance
+    text: Improved A3 MLA DCP decode performance for Kimi K3 DSpark by reducing short-request slot-mapping and greedy draft-token selection overhead.
+    model: kimi-k3
+    hardware: [A3]

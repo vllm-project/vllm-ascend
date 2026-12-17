@@ -1,0 +1,8 @@
+pr: 23422
+entries:
+  - category: feature
+    text: >-
+      Added AscendStore (MemCache) prefix cache reuse for HiSparse with prefill
+      context parallelism (PCP > 1) on a single A3 or Ascend 950 node.
+    model: glm-5.3
+    hardware: [A3, A5]
