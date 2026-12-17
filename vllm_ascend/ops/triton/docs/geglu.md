@@ -79,6 +79,29 @@ was 21 MiB native versus 22 MiB fused at width 21504 and equal at the
 other three widths. These figures exclude reserved allocator pools and
 driver memory.
 
+## Serving measurements
+
+To reproduce the serving comparison, run the two-step reference and the
+fused implementation with the same model, explicit KV cache budget and
+scheduler settings. On Gemma 4 31B IT (text only, BF16, TP1, Ascend 950DT),
+we used `FULL_DECODE_ONLY`, 14 GiB of KV cache, 2048 batched tokens per
+step, 32 sequences and no prefix caching. For example, with the model
+served as `gemma4` and its tokenizer at `/model`:
+
+```bash
+vllm bench serve --model gemma4 --tokenizer /model --backend openai \
+  --dataset-name random --random-input-len 8192 --random-output-len 128 \
+  --random-range-ratio 0 --max-concurrency 32 --num-prompts 32 \
+  --seed 42 --num-warmups 1 --ignore-eos --temperature 0
+```
+
+Repeat with seeds 42 and 43, swapping cards between the two implementations.
+At 8192 input tokens and concurrency 32 the pooled output rate was 50.57
+tokens/s for native and 51.23 tokens/s for fused. At 2048 tokens and
+concurrency 32 the throughput delta changed sign after swapping cards.
+The 512-row threshold targets prefill. Small decode steps use the native
+path, so serving TPOT differences do not establish a decode kernel speedup.
+
 ## Example
 
 ```python
