@@ -1,0 +1,14 @@
+pr: 26613
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missing per-step validation on pipeline-parallel (`--pipeline-parallel-size > 1`)
+      intermediate tensors received by non-first stages on Ascend, preventing silent
+      dtype conversions, trailing shape broadcasting, or dropped tensors across
+      pipeline stage boundaries.
+  - category: bugfix
+    text: >-
+      Fixed silent FP32-to-BF16 residual precision truncation across
+      pipeline-parallel stage boundaries for Step 5 models when
+      `fp32_residual_connection` is enabled.
+    model: Step-5-Preview
