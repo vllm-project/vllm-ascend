@@ -1269,3 +1269,75 @@ def test_decode_capture_uses_request_rows(num_reqs, num_tokens):
     expected.append(None)
     generate.assert_called_once_with(*expected)
     assert speculator._lmhead_pad_size is None
+
+
+def test_prefill_mtp_cache_only_prunes_only_pure_kv_producer():
+    """Opt-in cache-only mode forces num_speculative_tokens=0 only on pure KV-producer Prefill."""
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    pure_p = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False))
+    pure_d = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=False, is_kv_consumer=True))
+    hybrid_pd = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=True))
+    no_kv = SimpleNamespace(kv_transfer_config=None)
+
+    cfg_mod = "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.get_ascend_config"
+    # Disabled by default: never prunes even on pure KV producer.
+    speculator.vllm_config = pure_p
+    with patch(cfg_mod, return_value=SimpleNamespace(enable_prefill_mtp_cache_only=False)):
+        assert speculator._resolve_prefill_cache_only_tokens(
+            num_speculative_tokens=None, dummy_run=False, is_profile=False
+        ) is None
+
+    # Enabled: prunes pure KV producer, leaves consumer/hybrid/non-PD/dummy/profile/explicit untouched.
+    with patch(cfg_mod, return_value=SimpleNamespace(enable_prefill_mtp_cache_only=True)):
+        speculator.vllm_config = pure_p
+        assert speculator._resolve_prefill_cache_only_tokens(
+            num_speculative_tokens=None, dummy_run=False, is_profile=False
+        ) == 0
+        assert speculator._resolve_prefill_cache_only_tokens(
+            num_speculative_tokens=2, dummy_run=False, is_profile=False
+        ) == 2
+        assert speculator._resolve_prefill_cache_only_tokens(
+            num_speculative_tokens=None, dummy_run=True, is_profile=False
+        ) is None
+        assert speculator._resolve_prefill_cache_only_tokens(
+            num_speculative_tokens=None, dummy_run=False, is_profile=True
+        ) is None
+        for cfg in (pure_d, hybrid_pd, no_kv):
+            speculator.vllm_config = cfg
+            assert speculator._resolve_prefill_cache_only_tokens(
+                num_speculative_tokens=None, dummy_run=False, is_profile=False
+            ) is None
+
+    # Uninitialized AscendConfig fails closed to no-op.
+    speculator.vllm_config = pure_p
+    with patch(cfg_mod, side_effect=AssertionError("Ascend config is not initialized")):
+        assert speculator._resolve_prefill_cache_only_tokens(
+            num_speculative_tokens=None, dummy_run=False, is_profile=False
+        ) is None
+
+
+def test_propose_forwards_zero_spec_tokens_when_prefill_cache_only_enabled():
+    """propose() forwards num_speculative_tokens=0 to super().propose on pure KV producer."""
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.pcp_manager = None
+    speculator.dp_size = 1
+    speculator.enable_adaptive_verification = False
+    speculator.speculative_config = SimpleNamespace(enforce_eager=False)
+    speculator.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
+    )
+    speculator._lmhead_pad_size_context = lambda *a, **kw: nullcontext()
+    input_batch = SimpleNamespace(num_reqs=2)
+    cfg_mod = "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.get_ascend_config"
+    with (
+        patch(cfg_mod, return_value=SimpleNamespace(enable_prefill_mtp_cache_only=True)),
+        patch.object(TargetDependentARSpeculator, "propose", return_value="draft_out") as parent_propose,
+    ):
+        out = speculator.propose(
+            input_batch, None, {}, torch.zeros(1), None,
+            torch.zeros(1), torch.zeros(1), torch.zeros(1),
+            torch.zeros(1), torch.zeros(1), torch.zeros(1),
+        )
+    assert out == "draft_out"
+    assert parent_propose.call_args.kwargs["num_speculative_tokens"] == 0

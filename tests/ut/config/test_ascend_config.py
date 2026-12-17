@@ -3143,3 +3143,17 @@ class TestEplbConfig(TestBase):
 
         self.assertEqual(ascend_config.eplb_config, EplbConfig(load_collection_phase="prefill"))
         self.assertEqual(test_vllm_config.additional_config, additional_config)
+
+    def test_enable_prefill_mtp_cache_only_default_and_opt_in(self):
+        self.addCleanup(clear_ascend_config)
+        default_vllm_config = VllmConfig()
+        with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
+            default_cfg = init_ascend_config(default_vllm_config)
+        self.assertFalse(default_cfg.enable_prefill_mtp_cache_only)
+
+        clear_ascend_config()
+        opt_in_vllm_config = VllmConfig()
+        opt_in_vllm_config.additional_config = {"enable_prefill_mtp_cache_only": True}
+        with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
+            opt_in_cfg = init_ascend_config(opt_in_vllm_config)
+        self.assertTrue(opt_in_cfg.enable_prefill_mtp_cache_only)
