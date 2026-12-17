@@ -8,7 +8,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_MIN,
 )
-from vllm_ascend.ops.triton.qwen4_exp.c8_rounding import round_c8_symmetric
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 _QUERY_BLOCK_ROWS = 16
