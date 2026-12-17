@@ -15,6 +15,7 @@ from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend, CacheOnlyAttentionImpl
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.mem_constants import MiB_bytes
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
@@ -29,10 +30,12 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     BATCH_VERIFY_MAX_QUERIES,
     BATCH_VERIFY_SPARSE_SHAPE,
     BATCH_VERIFY_SWA_SHAPE,
+    BUDGET,
     INDEX_DIM,
     MAX_FUSED_C8_READ_ROWS,
     PAGED_POOL_DECODE_SHAPE,
     QUERY_CHUNK,
+    RATIO,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     is_prefill_batch,
@@ -529,28 +532,36 @@ class _SparsePrefillAttention:
         return selected, context
 
 
-# Amortize dispatch on the ordinary eager prefill paths.
+# Eager prefill uses wider blocks than the fused indexer's QUERY_CHUNK.
+# Window rows have fewer keys, so the window path can batch more queries.
 _PREFILL_QUERY_CHUNK = 64
 _WINDOW_PREFILL_QUERY_CHUNK = 128
-# Keep 16-query gathers for wider histories to limit temporary KV storage.
-_DENSE_PREFILL_MAX_CHUNK_KEYS = 2048
-# Budgets apply to individual FP32 tensors. Logits and softmax need additional storage.
-_FP32_ELEMENTS_PER_MIB = 1024 * 1024 // torch.float32.itemsize
-_DENSE_PREFILL_MAX_SCORE_ELEMENTS = 64 * _FP32_ELEMENTS_PER_MIB
-_SPARSE_PREFILL_MAX_GATHER_ELEMENTS = 288 * _FP32_ELEMENTS_PER_MIB
-_SPARSE_PREFILL_MAX_HISTORY_ELEMENTS = 18 * _FP32_ELEMENTS_PER_MIB
-_WINDOW_PREFILL_MAX_GATHER_ELEMENTS = 144 * _FP32_ELEMENTS_PER_MIB
+# Limit wider dense blocks to the standard HY4 recall width, even for
+# custom indexers with a larger budget. Include the current partial group.
+_DENSE_PREFILL_MAX_CHUNK_KEYS = (BUDGET + 1) * RATIO
+
+# Fixed budgets for individual FP32 tensors. The reference shapes below
+# explain the limits. Wider KV rows or candidate sets must fit the same budget.
+_FP32_ELEMENTS_PER_MIB = MiB_bytes // torch.float32.itemsize
+_DENSE_PREFILL_MAX_SCORE_ELEMENTS = 64 * _FP32_ELEMENTS_PER_MIB  # 4 heads × 2048 queries × 2048 keys
+_SPARSE_PREFILL_MAX_HISTORY_ELEMENTS = 18 * _FP32_ELEMENTS_PER_MIB  # 8192 rows × 576 values
+_SPARSE_PREFILL_MAX_GATHER_ELEMENTS = 288 * _FP32_ELEMENTS_PER_MIB  # 64 queries × 2048 keys × 576 values
+_WINDOW_PREFILL_MAX_GATHER_ELEMENTS = 144 * _FP32_ELEMENTS_PER_MIB  # 128 queries × 512 keys × 576 values
 
 
 def _prefill_gather_chunk(max_queries, elements_per_query, max_elements):
-    return max(1, min(max_queries, max_elements // max(1, elements_per_query)))
+    """Fit whole query rows in the gather budget, always making progress."""
+    rows_in_budget = max_elements // max(1, elements_per_query)
+    return max(1, min(max_queries, rows_in_budget))
 
 
 def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
     """Choose the shared history read and the expanded candidate gather independently."""
     candidates = (layer.indexer.budget + 1) * layer.indexer.ratio
     # Skip the extra index_select when a full read would fetch as many rows or more.
-    reuse = num_queries * candidates > seq_len and seq_len * layer.kv_width <= _SPARSE_PREFILL_MAX_HISTORY_ELEMENTS
+    candidate_reads = num_queries * candidates
+    history_elements = seq_len * layer.kv_width
+    reuse = candidate_reads > seq_len and history_elements <= _SPARSE_PREFILL_MAX_HISTORY_ELEMENTS
     # C8 Lightning Indexer dispatch requires a full QUERY_CHUNK tile.
     if use_c8_indexer:
         return reuse, QUERY_CHUNK
@@ -561,21 +572,27 @@ def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
 
 
 def _use_dense_prefill_gemm(layer, query, kv):
-    return (
-        query.device.type == "npu"
-        and query.dtype == torch.bfloat16
-        and kv.ndim == 2
-        and kv.dtype in (torch.bfloat16, torch.float32)
-        and kv.shape[-1] >= layer.kv_width
-        and query.shape[0] * query.shape[1] * kv.shape[0] <= _DENSE_PREFILL_MAX_SCORE_ELEMENTS
-        # Sliding-window snapshots store a shifted window per row.
-        and (layer.topk_snapshot is None or layer.indexer is not None)
-    )
+    """Check whether the entire query slice can attend to one shared KV matrix."""
+    if query.device.type != "npu" or query.dtype != torch.bfloat16:
+        return False
+    if kv.dtype not in (torch.bfloat16, torch.float32):
+        return False
+    # Sliding-window snapshots store a shifted window per row.
+    if layer.topk_snapshot is not None and layer.indexer is None:
+        return False
+
+    match query.shape, kv.shape:
+        case (num_queries, local_heads, _), (num_keys, kv_width):
+            score_elements = local_heads * num_queries * num_keys
+            return kv_width >= layer.kv_width and score_elements <= _DENSE_PREFILL_MAX_SCORE_ELEMENTS
+        case _:
+            return False
 
 
 def _dense_prefill_context(layer, query, kv, positions, start):
     """Attend to the gathered history. The final rows correspond to this query slice."""
-    query_positions = positions[-query.shape[0] :, None]
+    num_queries, _, _ = query.shape
+    query_positions = positions[-num_queries:, None]
     visible = positions[None, :] <= query_positions
     if layer.indexer is None:
         visible &= positions[None, :] >= query_positions - layer.window + 1
@@ -583,14 +600,15 @@ def _dense_prefill_context(layer, query, kv, positions, start):
     keys = kv[:, : layer.kv_width].float()
     scores = torch.matmul(query.float().transpose(0, 1).contiguous(), keys.T)
     scores.mul_(layer.scale).masked_fill_(~visible.unsqueeze(0), -torch.inf)
-    sink = layer.learnable_sink_param.view(-1, 1, 1).expand(-1, query.shape[0], -1)
+    sink = layer.learnable_sink_param.view(-1, 1, 1).expand(-1, num_queries, -1)
     probs = torch.cat((scores, sink), dim=-1).softmax(dim=-1)[..., :-1]
     context = torch.matmul(probs, kv[:, : layer.latent_dim].float())
 
     snapshot = layer.topk_snapshot
     if snapshot is not None:
-        width = min(positions.numel(), snapshot.shape[1])
-        target = snapshot[start : start + query.shape[0], :width]
+        _, snapshot_width = snapshot.shape
+        width = min(positions.numel(), snapshot_width)
+        target = snapshot[start : start + num_queries, :width]
         target.copy_(positions[:width].expand_as(target))
         target.masked_fill_(~visible[:, :width], -1)
     return context.to(query.dtype).transpose(0, 1).contiguous()
