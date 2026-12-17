@@ -19,8 +19,8 @@ name: Handle /ignore-owner Command
 
 # /ci ignore-owner lets a maintainer waive files from the CODEOWNERS approval
 # gate; /ci ignore-owner clear revokes it. Supports BOTH gate generations:
-# - Commit-status gate (main and new release branches): evaluates
-#   ci_gate_status.py directly in-place (no extra runner/dispatch).
+# - Commit-status gate (main and new release branches): dispatches
+#   `ci-gate-evaluate` to `bot_ci_gate_status.yaml` (single serialized writer).
 # - Legacy check-run gate (frozen release branches like releases/v0.34.0):
 #   re-runs the `ci-gate` job on the latest E2E run.
 on:
@@ -210,6 +210,7 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
           import os
+          import sys
           import urllib.error
           import urllib.request
 
@@ -288,7 +289,7 @@ jobs:
           if code in ("201", "409"):
               print("state=rerun_started")
           else:
-              print(f"::error::re-running the ci-gate job returned HTTP {code}", flush=True)
+              print(f"::error::re-running the ci-gate job returned HTTP {code}", file=sys.stderr, flush=True)
               print("state=rerun_failed")
               print(f"http_code={code}")
           PY

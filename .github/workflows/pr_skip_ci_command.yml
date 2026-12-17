@@ -19,7 +19,8 @@ name: Handle /ci skip Command
 
 # `/ci skip` grants the revert CI waiver; `/ci skip revoke` revokes it
 # (RFC #26486 phase 4). Runs directly on a bare CPU runner (no container)
-# and evaluates ci_gate_status.py in-place so no second runner is spawned.
+# and dispatches `ci-gate-evaluate` to `bot_ci_gate_status.yaml` so gate
+# status writes stay serialized per head SHA.
 on:
   repository_dispatch:
     types: [skip-ci-command, skip-ci-revoke-command]

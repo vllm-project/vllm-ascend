@@ -565,3 +565,37 @@ class TestReport:
         assert "vllm_ascend/a.py (@owner1)" in report
         assert "Self-owned files" in report
         assert "vllm_ascend/b.py (@author)" in report
+
+
+class TestCodeownerNoticeReaders:
+    """Pin env wiring for SELF_OWNED_OUT, IGNORED_OUT, and APPROVAL_FAILURES_OUT."""
+
+    def test_read_codeowner_notices_reads_env_paths_in_order(self, monkeypatch, tmp_path):
+        self_owned_file = tmp_path / "self_owned.txt"
+        ignored_file = tmp_path / "ignored.txt"
+        self_owned_file.write_text("  vllm_ascend/solo.py (@alice) \n\n", encoding="utf-8")
+        ignored_file.write_text("vllm_ascend/waived.py (@bob)\n  \nvllm_ascend/waived2.py (@carol)\n", encoding="utf-8")
+        monkeypatch.setenv("SELF_OWNED_OUT", str(self_owned_file))
+        monkeypatch.setenv("IGNORED_OUT", str(ignored_file))
+
+        self_owned, ignored = cgs.read_codeowner_notices()
+        assert self_owned == ["vllm_ascend/solo.py (@alice)"]
+        assert ignored == ["vllm_ascend/waived.py (@bob)", "vllm_ascend/waived2.py (@carol)"]
+
+    def test_read_codeowner_notices_handles_missing_files(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("SELF_OWNED_OUT", str(tmp_path / "missing_self.txt"))
+        monkeypatch.setenv("IGNORED_OUT", str(tmp_path / "missing_ignored.txt"))
+        assert cgs.read_codeowner_notices() == ([], [])
+
+    def test_run_codeowners_checks_reads_approval_failures_out_env(self, monkeypatch, tmp_path):
+        failures_file = tmp_path / "custom_failures.txt"
+        failures_file.write_text("vllm_ascend/x.py (@owner1)\n\n", encoding="utf-8")
+        monkeypatch.setenv("APPROVAL_FAILURES_OUT", str(failures_file))
+
+        class _Done:
+            returncode = 1
+
+        monkeypatch.setattr(cgs.subprocess, "run", lambda *a, **k: _Done())
+        ok, reasons = cgs.run_codeowners_checks(42)
+        assert ok is False
+        assert any("vllm_ascend/x.py (@owner1)" in r for r in reasons)
