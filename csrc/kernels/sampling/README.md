@@ -80,6 +80,45 @@ At batch 96, clearing one status word on the second step forced a full retry in 
 
 An independent 12-round run at batch 96 gave 7230 / 5077 / 8058 tokens/s for stock / eager / deferred. Deferred won all 12 rounds (+11.45% median paired change). Median time per output token after the first was 11.82 / 17.42 / 10.41 ms. Engine time to first token was 87.18 / 96.33 / 88.90 ms. These internal timestamps precede deferred validation. They do not measure client-visible latency. Online serving, natural stopping, other models and packaged integration remain untested in this experiment.
 
+### A3 filter profiling and deferred control
+
+Does delaying validation explain the throughput gain on its own? We added the same device-side row selection, status accumulation and final CPU check to the stock filter. Since CANN returns no Moon status, the control used preallocated success flags (eight int32 ones per row per step). This measures the cost of the extra work around CANN. It leaves CANN internals unchanged.
+
+We repeated the offline procedure above with 40 output tokens, up to 128 sequences and 4096 batched tokens. Each batch size had its own decode graph. We ran all six orders of stock, wrapped CANN and deferred Moon. All paired output IDs matched and no retries occurred. Rates are median aggregate output tokens/s. Changes are median paired differences relative to **unmodified stock**.
+
+| Batch | Stock | Wrapped CANN | CANN vs stock | Deferred Moon | Moon vs stock |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 2401 | 2373 | -1.64% | 2427 | +0.75% |
+| 64 | 5417 | 5353 | -1.48% | 6112 | +12.76% |
+| 96 | 6908 | 6729 | -2.07% | 7631 | +10.53% |
+| 112 | 7089 | 6939 | -2.00% | 8136 | +14.89% |
+
+At batch 112 the deferred gain over stock ranged from +13.79% to +15.29%. At batch 16 the range crossed zero (-2.16% to +7.58%). The deferred path still requires validation before releasing any output.
+
+#### Replay of captured logits
+
+During warmup we saved FP32 logits, K and P at filter calls 2, 20 and 39 for each batch size. We compared `torch_npu.npu_top_k_top_p` and `torch.ops._C_ascend._try_moon` on identical inputs. All 12 snapshots passed the status check and produced bitwise identical masked logits.
+
+For each snapshot, warm up each operator eight times. Alternate order over eight pairs of blocks. Record NPU events around 20 queued calls per block, synchronize the end event and divide elapsed time by 20. The table shows medians across the 24 blocks per operator per batch size. These raw calls exclude wrapper validation, row selection and recovery.
+
+| Batch | CANN (µs) | Moon (µs) | Ratio of medians |
+|---:|---:|---:|---:|
+| 16 | 420.42 | 29.83 | 14.10x |
+| 64 | 1666.25 | 101.23 | 16.46x |
+| 96 | 1867.22 | 137.15 | 13.61x |
+| 112 | 2603.16 | 190.22 | 13.69x |
+
+#### CPU and NPU trace at batch 112
+
+We separately profiled 24 queued raw calls per operator on the last snapshot (call 39) with `torch_npu.profiler`. The CPU region covers submission only. We synchronized once after that region. Times below are totals over all 24 calls.
+
+| Operator | CPU submission (ms) | First kernel start to last kernel end (ms) | Sum of kernel durations (ms) |
+|---|---:|---:|---:|
+| CANN | 1.386 | 62.401 | 62.264 |
+| Moon | 1.728 | 4.299 | 4.298 |
+
+The CANN trace attributed 60.200 ms (96.7% of filter kernel time) to `SortAiCore` and 2.064 ms to `ApplyTopKTopPWithSorted`. Moon spent 3.044 ms in `moon_scan` and 1.254 ms in `moon_finish`. The 14.49x ratio compares summed filter kernel durations for this snapshot. The full-model experiment above includes the rest of the model and the validation cost.
+
 ## Validation
 
 Build the extension, then run the one-card test.
