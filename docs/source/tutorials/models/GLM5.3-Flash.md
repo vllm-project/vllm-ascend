@@ -1592,8 +1592,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     sequences and 240 batched tokens. Both roles limit image input to one image.
     Add `--enable-prefix-caching` for this pooling example.
     Add the Memcache environment settings and replace the connectors as
-    described below. Use the pool launch commands below and override the proxy
-    engine counts for this topology.
+    described below. Use the layerwise proxy in this section for this topology.
 
     ##### Prepare the Memcache Backend
 
@@ -1659,8 +1658,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     ##### Add the Pool Environment Variables
 
-    In both `run_p.sh` and `run_d.sh`, keep the [A3 series PD example](#glm53-flash-5-3-a3) environment variables
-    and add the following exports before `exec vllm serve`:
+    In both `run_p.sh` and `run_d.sh`, add the following exports before
+    `exec vllm serve`:
 
     ```shell
     MEMCACHE_PACKAGE_DIR="<PYTHON_SITE_PACKAGES>/memcache_hybrid"
@@ -1676,8 +1675,11 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ```
 
     Use the same `PYTHONHASHSEED` and Memcache service endpoints on both nodes.
-    Keep the HCCS communication settings from [A3 series PD example](#glm53-flash-5-3-a3), including
-    `ASCEND_GLOBAL_RESOURCE_CONFIG`.
+    Memcache uses `device_sdma` over HCCS for pool access. For Prefill-to-Decode
+    transfer, MemFabric uses `device_rdma`. Both nodes need working device RoCE
+    ports. Check `ASCEND_GLOBAL_RESOURCE_CONFIG` on both nodes before reusing
+    the [A3 series PD scripts](#glm53-flash-5-3-a3), which assume RoCE ports
+    are down.
 
     ##### Update the Prefill and Decode Connectors
 
@@ -1687,9 +1689,12 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     linear-attention state, and `AscendStoreConnector`
     requires `mamba_cache_mode=align`; the model configuration selects this mode
     when prefix caching is enabled. Keep the hybrid KV cache manager enabled.
-    Set `use_layerwise=true` for `AscendStoreConnector` on both roles.
-    Prefill reads from and writes to the pool. Decode keeps `enable_lookup=false`
-    and receives KV cache through `MooncakeConnectorV2`.
+
+    Set `use_layerwise=true` for `MooncakeConnectorV2` on both roles to push
+    KV cache from Prefill to Decode layer by layer. For `AscendStoreConnector`,
+    enable layerwise pool access only on Prefill. Decode receives KV cache
+    through Mooncake and keeps both `use_layerwise` and `enable_lookup` disabled
+    on the store connector.
 
     Replace the final `--kv-transfer-config` argument in `run_p.sh` with the
     following fragment. Keep the pool-specific overrides above and
@@ -1707,7 +1712,22 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
             {
               "kv_connector": "MooncakeConnectorV2",
               "kv_role": "kv_producer",
-              "kv_port": "36680"
+              "kv_port": "30000",
+              "kv_connector_extra_config": {
+                "transfer_backend": "memfabric",
+                "memfabric_transfer_protocol": "device_rdma",
+                "prefill": {
+                  "dp_size": 1,
+                  "tp_size": 1,
+                  "pcp_size": 16
+                },
+                "decode": {
+                  "dp_size": 16,
+                  "tp_size": 1,
+                  "pcp_size": 1
+                },
+                "use_layerwise": true
+              }
             },
             {
               "kv_connector": "AscendStoreConnector",
@@ -1723,9 +1743,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       }'
     ```
 
-    In `run_d.sh`, set `--compilation-config '{"cudagraph_mode": "PIECEWISE"}'`
-    for layerwise `AscendStoreConnector`. Keep MTP3 without ReplaySSM and
-    replace the final `--kv-transfer-config` argument with the following fragment.
+    In `run_d.sh`, keep `FULL_DECODE_ONLY` graph mode from Section 5.3 and
+    use MTP3 without ReplaySSM. Replace the final `--kv-transfer-config`
+    argument with the following fragment.
 
     ```shell
       --kv-transfer-config \
@@ -1738,14 +1758,29 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
             {
               "kv_connector": "MooncakeConnectorV2",
               "kv_role": "kv_consumer",
-              "kv_port": "36580"
+              "kv_port": "36580",
+              "kv_connector_extra_config": {
+                "transfer_backend": "memfabric",
+                "memfabric_transfer_protocol": "device_rdma",
+                "prefill": {
+                  "dp_size": 1,
+                  "tp_size": 1,
+                  "pcp_size": 16
+                },
+                "decode": {
+                  "dp_size": 16,
+                  "tp_size": 1,
+                  "pcp_size": 1
+                },
+                "use_layerwise": true
+              }
             },
             {
               "kv_connector": "AscendStoreConnector",
               "kv_role": "kv_consumer",
               "kv_connector_extra_config": {
                 "backend": "memcache",
-                "use_layerwise": true,
+                "use_layerwise": false,
                 "enable_lookup": false,
                 "lookup_rpc_port": '"$((37100 + $4))"'
               }
@@ -1757,8 +1792,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     `$4` is the DP rank passed by `launch_online_dp.py`. Each engine must have a
     unique `lookup_rpc_port`. The Prefill lookup value is `37000`, and the
-    Decode lookup values are `37100-37115`. Keep the role-specific Mooncake KV
-    base ports from [A3 series PD example](#glm53-flash-5-3-a3); its workers and schedulers derive their own
+    Decode lookup values are `37100-37115`. Mooncake uses KV base port `30000`
+    on Prefill and `36580` on Decode. Workers and schedulers derive their
     ports from the topology.
 
     ##### Start the Services
@@ -1795,9 +1830,27 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
          --vllm-start-port 9081
        ```
 
-    5. In a separate terminal, set `export P_N=1 D_N=16`, then run the
-       [A3 series proxy script](#glm53-flash-a3-proxy). It uses Prefill port
-       `9081` and Decode ports `9900-9915` for this pooling scenario.
+    5. Start the layerwise proxy in a separate terminal on the Prefill node.
+       Set `P_IP` to the Prefill IPv4 address reachable from Decode. For proxy
+       versions with multiple workers, also allow the [worker callback ports](../features/pd_disaggregation_mooncake_multi_node.md#7-example-proxy-for-deployment)
+       from Decode (ports `8082-8085` with four workers).
+
+       ```shell
+       P_IP="<PREFILL_NODE_IP>"
+       D_IP="<DECODE_NODE_IP>"
+
+       unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+       python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
+         --host "$P_IP" --port 8081 \
+         --prefiller-hosts "$P_IP" --prefiller-ports 9081 \
+         --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+           "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+           "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+           "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
+         --decoder-ports 9900 9901 9902 9903 9904 9905 9906 9907 \
+           9908 9909 9910 9911 9912 9913 9914 9915
+       ```
+
        Send requests to `<PREFILL_NODE_IP>:8081` using
        [Functional Verification](#6-functional-verification).
 
