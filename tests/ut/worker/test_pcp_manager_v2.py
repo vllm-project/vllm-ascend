@@ -50,7 +50,11 @@ from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
+from vllm_ascend.worker.v2.pcp_manager import (
+    AscendPCPAttentionContext,
+    AscendPCPDecodeBalanceManager,
+    AscendPCPManager,
+)
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
@@ -121,7 +125,9 @@ def _partition_batch(manager, batch, *, batch_desc=None):
     return manager.partition_batch(batch, batch_desc)
 
 
-def _make_factory_pcp_manager(config, rank, *, batch_capacity=64, multimodal=False, block_tables=None):
+def _make_factory_pcp_manager(
+    config, rank, *, batch_capacity=64, multimodal=False, block_tables=None, manager_cls=AscendPCPManager
+):
     config.scheduler_config = SimpleNamespace(
         enable_chunked_prefill=True,
         max_num_seqs=8,
@@ -132,7 +138,7 @@ def _make_factory_pcp_manager(config, rank, *, batch_capacity=64, multimodal=Fal
         patch("vllm.v1.worker.gpu.pcp_manager.get_dcp_group", return_value=SimpleNamespace(rank_in_group=0)),
     ):
         manager = vllm_model_runner.pcp.maybe_build_pcp_manager(
-            config, torch.device("cpu"), supports_mm_inputs=multimodal, block_tables=block_tables, cls=AscendPCPManager
+            config, torch.device("cpu"), supports_mm_inputs=multimodal, block_tables=block_tables, cls=manager_cls
         )
     manager.vllm_config = config
     return manager
@@ -213,21 +219,16 @@ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
                 assert not local.seq_lens_cpu_upper_bound.any()
 
 
-@pytest.mark.parametrize("balance_policy", ["round_robin", "load_balance"])
 @pytest.mark.parametrize(
     "length,expected_chunks,expected_charge,expected_peak",
     [(16, 2, 2, 2), (17, 1, 17, 17), (23, 1, 23, 23), (24, 2, 4, 3), (225, 2, 30, 29), (226, 2, 30, 30)],
 )
-def test_dcp_prefill_chunks_keep_indexer_charge_rank_invariant(
-    length, expected_chunks, expected_charge, expected_peak, balance_policy
-):
+def test_dcp_prefill_chunks_keep_indexer_charge_rank_invariant(length, expected_chunks, expected_charge, expected_peak):
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
     batch = _make_policy_batch([length], [True])
     for rank in range(8):
         manager = _make_factory_pcp_manager(config, rank, batch_capacity=length)
-        manager.decode_balance_policy = balance_policy
-        assert not manager.decode_balance_enabled
         assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == expected_peak
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             local = _partition_batch(manager, batch)
@@ -606,10 +607,13 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
     for rank in range(2):
         config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY)
         manager = _make_factory_pcp_manager(
-            config, rank, batch_capacity=4 * query_len, block_tables=_cpu_block_tables(capacity=4 * query_len)
+            config,
+            rank,
+            batch_capacity=4 * query_len,
+            block_tables=_cpu_block_tables(capacity=4 * query_len),
+            manager_cls=AscendPCPDecodeBalanceManager,
         )
         manager.global_input_buffers = buffers
-        manager.decode_balance_policy = "load_balance"
         manager.prepare_decode_partition(
             batch.req_ids, batch.num_scheduled_tokens, batch.is_prefilling_np, scheduler_context
         )

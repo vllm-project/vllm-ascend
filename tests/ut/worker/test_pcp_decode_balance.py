@@ -15,7 +15,7 @@ from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.worker.v2 import model_runner as runner_module
 from vllm_ascend.worker.v2 import pcp_manager as pcp_module
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPDecodeBalanceManager, AscendPCPManager
 
 
 class _MockParallelConfig(SimpleNamespace):
@@ -37,14 +37,12 @@ def make_gather_batch_state(n=4, *, has_prefill=False):
     )
 
 
-def make_manager(world=2):
-    manager = AscendPCPManager.__new__(AscendPCPManager)
+def make_manager(world=2, manager_cls=AscendPCPDecodeBalanceManager):
+    manager = manager_cls.__new__(manager_cls)
     manager.pcp_world_size = world
     manager.pcp_rank = 0
     manager.dcp_world_size = 1
     manager.shard_decode_requests = True
-    manager.decode_balance_policy = "load_balance"
-    manager.decode_balance_flatten_guard_tau = 0.10
     parallel_config = _MockParallelConfig(
         pipeline_parallel_size=1, prefill_context_parallel_size=world, decode_context_parallel_size=1
     )
@@ -56,7 +54,9 @@ def make_manager(world=2):
     manager._input_buffers = SimpleNamespace(max_num_reqs=64, max_num_tokens=256)
     manager._local_block_tables = (np.empty((64, 1)),)
     manager.global_input_buffers = SimpleNamespace(max_num_reqs=64, max_num_tokens=256)
-    manager.clear_decode_partition_plan()
+    if manager_cls is AscendPCPDecodeBalanceManager:
+        manager.decode_balance_flatten_guard_tau = 0.10
+        manager.clear_decode_partition_plan()
     return manager
 
 
@@ -281,26 +281,31 @@ class TestBalanceRunner(TestCase):
         np.testing.assert_array_equal(runner.req_states.num_computed_tokens_np, cpu_counts)
 
     def test_dummy_adaptive_and_disabled_paths_do_not_plan(self):
-        for dummy, adaptive, policy in (
-            (True, False, "load_balance"),
-            (False, True, "load_balance"),
-            (False, False, "round_robin"),
+        for dummy, adaptive, manager_cls in (
+            (True, False, AscendPCPDecodeBalanceManager),
+            (False, True, AscendPCPDecodeBalanceManager),
+            (False, False, AscendPCPManager),
         ):
-            manager = make_manager()
-            prepare(manager, [1000, 1, 1000, 1])
-            manager.decode_balance_policy = policy
+            manager = make_manager(manager_cls=manager_cls)
+            if manager_cls is AscendPCPDecodeBalanceManager:
+                prepare(manager, [1000, 1, 1000, 1])
             runner = NPUModelRunner.__new__(NPUModelRunner)
             runner.pcp_manager = manager
             runner.vllm_config = manager.vllm_config
             runner._target_uses_flashmla = False
             runner.adaptive_verification = object() if adaptive else None
-            with patch.object(
-                GPUModelRunner,
-                "gather_batch_req_state",
-                return_value=(make_gather_batch_state(4, has_prefill=True), None),
+            with (
+                patch.object(
+                    GPUModelRunner,
+                    "gather_batch_req_state",
+                    return_value=(make_gather_batch_state(4, has_prefill=True), None),
+                ),
+                patch.object(AscendPCPDecodeBalanceManager, "prepare_decode_partition") as plan_mock,
             ):
                 runner.gather_batch_req_state(SimpleNamespace(scheduled_spec_decode_tokens={"a": [1]}), dummy)
-            self.assertIsNone(manager._decode_partition_plan)
+            plan_mock.assert_not_called()
+            if manager_cls is AscendPCPDecodeBalanceManager:
+                self.assertIsNone(manager._decode_partition_plan)
 
 
 class TestBalanceConfig(TestCase):

@@ -49,7 +49,7 @@ from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPDecodeBalanceManager, AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
@@ -69,7 +69,11 @@ def _make_runner():
     runner.vllm_config = SimpleNamespace(
         speculative_config=None,
         kv_transfer_config=None,
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            pcp_shard_decode_requests=False,
+        ),
     )
     runner.max_num_tokens = 16
     runner.max_num_reqs = 16
@@ -1463,8 +1467,22 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     assert state.kvpp_is_dummy_run is False
 
 
-def test_pcp_manager_cls():
-    assert _make_runner().pcp_manager_cls is AscendPCPManager
+@pytest.mark.parametrize(
+    "policy,dcp_size,expected",
+    [
+        ("round_robin", 1, AscendPCPManager),
+        ("load_balance", 1, AscendPCPDecodeBalanceManager),
+        ("load_balance", 2, AscendPCPManager),
+    ],
+)
+def test_pcp_manager_cls(policy, dcp_size, expected):
+    runner = _make_runner()
+    runner.ascend_config.pcp_decode_balance_policy = policy
+    runner.vllm_config.parallel_config = ParallelConfig(
+        prefill_context_parallel_size=2,
+        decode_context_parallel_size=dcp_size,
+    )
+    assert runner.pcp_manager_cls is expected
 
 
 def _pp_handler_with_group(group):
@@ -1837,7 +1855,7 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         kv_transfer_config=None,
     )
     runner.max_num_reqs = runner.vllm_config.scheduler_config.max_num_seqs
-    runner.pcp_manager = MagicMock(spec=AscendPCPManager)
+    runner.pcp_manager = MagicMock(spec=AscendPCPDecodeBalanceManager)
     runner.pcp_manager.input_buffers = SimpleNamespace(max_num_reqs=16)
     runner.ascend_config.pcp_decode_balance_policy = "load_balance"
     runner.ascend_config.pcp_decode_balance_flatten_guard_tau = 0.10
@@ -1896,7 +1914,7 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     assert runner.kvpp == "kvpp"
     assert runner.model_state.kvpp_runtime == "kvpp"
     runner.pcp_manager.set_runner_state.assert_called_once_with(runner.vllm_config, seen["cfg"], runner.input_buffers)
-    assert runner.pcp_manager.decode_balance_policy == "load_balance"
+    assert runner.pcp_manager.decode_balance_flatten_guard_tau == 0.10
     runner.pcp_manager.set_speculator.assert_not_called()
     assert runner.model_state.pcp_manager is runner.pcp_manager
 
@@ -2302,11 +2320,10 @@ def test_prepare_inputs_validates_dispatch_and_sizes_global_request_arrays(
         state.num_computed_prefill_tokens_np[:] = state.prefill_len_np
     if full_graph:
         desc.uniform_token_count = 2
-    manager = SimpleNamespace(
-        validate_decode_dispatch=Mock(),
-        get_global_graph_num_reqs=Mock(return_value=4 if full_graph else None),
-        partition_batch=Mock(side_effect=lambda batch, descriptor: batch),
-    )
+    manager = MagicMock(spec=AscendPCPDecodeBalanceManager)
+    manager.validate_decode_dispatch = Mock()
+    manager.get_global_graph_num_reqs = Mock(return_value=4 if full_graph else None)
+    manager.partition_batch = Mock(side_effect=lambda batch, descriptor: batch)
     runner.pcp_manager = manager
     out, batch = _run_prepare_inputs(runner, scheduler, state, desc)
     assert out is batch

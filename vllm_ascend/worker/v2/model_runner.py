@@ -148,7 +148,7 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffe
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPDecodeBalanceManager, AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
 from vllm_ascend.worker.v2.utils import (
@@ -336,6 +336,11 @@ class NPUModelRunner(GPUModelRunner):
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
+        if (
+            self.ascend_config.pcp_decode_balance_policy == "load_balance"
+            and self.vllm_config.parallel_config.pcp_shard_decode_requests
+        ):
+            return AscendPCPDecodeBalanceManager
         return AscendPCPManager
 
     def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device) -> torch.nn.Module:
@@ -590,10 +595,10 @@ class NPUModelRunner(GPUModelRunner):
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
-                self.pcp_manager.decode_balance_policy = self.ascend_config.pcp_decode_balance_policy
-                self.pcp_manager.decode_balance_flatten_guard_tau = (
-                    self.ascend_config.pcp_decode_balance_flatten_guard_tau
-                )
+                if isinstance(self.pcp_manager, AscendPCPDecodeBalanceManager):
+                    self.pcp_manager.decode_balance_flatten_guard_tau = (
+                        self.ascend_config.pcp_decode_balance_flatten_guard_tau
+                    )
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
                 self.model_state.pcp_manager = self.pcp_manager
@@ -995,7 +1000,7 @@ class NPUModelRunner(GPUModelRunner):
             super().update_requests(scheduler_output)
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
-        if self.pcp_manager is not None:
+        if isinstance(self.pcp_manager, AscendPCPDecodeBalanceManager):
             # A step that fails before partitioning can leave its plan behind.
             # Clear it before collecting request state for the current step.
             self.pcp_manager.clear_decode_partition_plan()
@@ -1058,8 +1063,7 @@ class NPUModelRunner(GPUModelRunner):
         if (
             batch_state is not None
             and not dummy_run
-            and self.pcp_manager is not None
-            and self.pcp_manager.decode_balance_enabled
+            and isinstance(self.pcp_manager, AscendPCPDecodeBalanceManager)
             and not (self.adaptive_verification is not None and scheduler_output.scheduled_spec_decode_tokens)
         ):
             # Read the scheduler-populated CPU counts in the final batch order.
@@ -1123,7 +1127,7 @@ class NPUModelRunner(GPUModelRunner):
         seq_lens_cpu here.
         """
         self._check_finegrained_tp_graph_step(batch_desc.cg_mode)
-        if self.pcp_manager is not None:
+        if isinstance(self.pcp_manager, AscendPCPDecodeBalanceManager):
             self.pcp_manager.validate_decode_dispatch(batch_desc)
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
