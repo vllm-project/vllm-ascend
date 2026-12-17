@@ -960,8 +960,8 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     **Prefill (`run_p.sh`)**
 
-    ```bash
-    --kv-transfer-config '{
+    ```json
+    {
       "kv_connector": "MultiConnector",
       "kv_role": "kv_producer",
       "kv_port": "55220",
@@ -991,13 +991,13 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
           }
         ]
       }
-    }'
+    }
     ```
 
     **Decode (`run_d.sh`)**
 
-    ```bash
-    --kv-transfer-config '{
+    ```json
+    {
       "kv_connector": "MultiConnector",
       "kv_role": "kv_consumer",
       "kv_port": "56010",
@@ -1026,7 +1026,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
           }
         ]
       }
-    }'
+    }
     ```
 
 === "A3 Series"
