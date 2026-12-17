@@ -27,8 +27,9 @@ def replay_capture_sizes(
     """Buckets for the replay graphs, ascending.
 
     Explicit sizes win. Otherwise a replay batch holds at least `window` rows per
-    request, so step by `window` up to the widest batch a replay can reach, and
-    add the sub-window power-of-two buckets a short prompt's batch lands in.
+    request, so step by `window` up to the widest batch a replay can reach (a
+    step never has more than `max_num_batched_tokens` tokens), and add the
+    sub-window power-of-two buckets a short prompt's batch lands in.
     """
     if configured:
         sizes = sorted(set(configured))
@@ -38,7 +39,7 @@ def replay_capture_sizes(
             raise ValueError("decoder_replay_cudagraph_capture_sizes must not exceed max_num_batched_tokens")
         return sizes
 
-    bound = min(max_cudagraph_capture_size, max_num_seqs * window)
+    bound = min(max_cudagraph_capture_size, max_num_batched_tokens, max_num_seqs * window)
     if bound <= 0:
         return []
 

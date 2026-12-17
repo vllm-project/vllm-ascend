@@ -33,6 +33,15 @@ def test_default_buckets_step_by_window_and_include_short_prompts():
     assert [s for s in sizes if s < 128] == [1, 2, 4, 8, 16, 32, 64]
 
 
+def test_default_buckets_stay_within_max_num_batched_tokens():
+    # A step schedules at most max_num_batched_tokens tokens, so wider replay
+    # buckets can never be selected.
+    sizes = _sizes(max_num_seqs=32, max_num_batched_tokens=2048, max_cudagraph_capture_size=8192)
+
+    assert sizes[-1] == 2048
+    assert max(sizes) <= 2048
+
+
 def test_wide_intervals_step_coarser():
     sizes = _sizes(max_cudagraph_capture_size=8192, max_num_seqs=64)
 
