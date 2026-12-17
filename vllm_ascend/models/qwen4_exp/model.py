@@ -48,6 +48,8 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
@@ -146,7 +148,7 @@ def _can_quantize_gdn_block_input(layer: torch.nn.Module) -> bool:
     hc = getattr(layer, "attn_hyper_connection", None)
     if not isinstance(hc, AscendTextGatedResidual) or getattr(hc, "_textgr_enabled", False):
         return False
-    if hc.hyper_hidden_size // hc.hc_count > 8192:
+    if hc.hyper_hidden_size // hc.hc_count > 2048:
         return False
     linear_attn = getattr(layer, "linear_attn", None)
     if linear_attn is None:
@@ -156,8 +158,6 @@ def _can_quantize_gdn_block_input(layer: torch.nn.Module) -> bool:
         if hasattr(linear_attn, "in_proj_qkv")
         else ("in_proj_qkvz", "in_proj_ba")
     )
-    from vllm_ascend.quantization.method_adapters import AscendLinearMethod
-    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 
     for attr in attrs:
         proj = getattr(linear_attn, attr, None)
