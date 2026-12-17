@@ -112,8 +112,8 @@ guide_sections:
     hosts. On each host, set `HY4_PD_RUNTIME` to the prepared runtime prefix
     that contains `bin/vllm`, and set `HY4_UB_ENDPOINTS_PATH` to its local UB
     endpoint directory. Use the same unique `HY4_PD_ID` on both hosts. Set
-    `PREFILL_HOST_IP` and `DECODE_HOST_IP` to addresses reachable from the
-    other host and the proxy. Verify host and NPU interconnects using the
+    `PREFILL_HOST_IP` and `DECODE_HOST_IP` to IPv4 addresses reachable from the
+    other host and the Coordinator. Verify host and NPU interconnects using the
     [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html).
 
     ### Launch the Prefill and Decode ranks
@@ -237,15 +237,27 @@ guide_sections:
     wait
     ```
 
-    After all ranks pass `/health`, start the proxy with all 12 HTTP endpoints.
-    Set `VLLM_ASCEND_PATH` to the vLLM Ascend source checkout on the proxy host.
+    ### Start MindIE Motor Coordinator
+
+    On a Linux host that can reach all 12 rank HTTP ports, install the standalone
+    `mindie-motor-coord` wheel with the `coord` Python entry point. Follow the
+    [MindIE Motor standalone deployment guide](https://mindie-motor.readthedocs.io/zh-cn/latest/user_guide/deployment/standalone/).
+    Set the same `PREFILL_HOST_IP` and `DECODE_HOST_IP` values in that
+    environment. After all ranks pass `/health`, start Coordinator with one
+    endpoint group for Prefill DP4 and one for Decode DP8.
 
     ```bash
-    python3 "$VLLM_ASCEND_PATH/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py" \
+    python3 -m coord \
       --host 127.0.0.1 --port 8000 \
-      --prefiller-hosts "$PREFILL_HOST_IP" "$PREFILL_HOST_IP" "$PREFILL_HOST_IP" "$PREFILL_HOST_IP" \
-      --prefiller-ports 8100 8101 8102 8103 \
-      --decoder-hosts "$DECODE_HOST_IP" "$DECODE_HOST_IP" "$DECODE_HOST_IP" "$DECODE_HOST_IP" \
-                      "$DECODE_HOST_IP" "$DECODE_HOST_IP" "$DECODE_HOST_IP" "$DECODE_HOST_IP" \
-      --decoder-ports 8200 8201 8202 8203 8204 8205 8206 8207
+      --prefill "${PREFILL_HOST_IP}:8100,8101,8102,8103" \
+      --decode "${DECODE_HOST_IP}:8200,8201,8202,8203,8204,8205,8206,8207"
+    ```
+
+    After Coordinator reports two registered instances, send a test request
+    through its inference port from a separate terminal on the same host.
+
+    ```bash
+    curl --fail-with-body -sS http://127.0.0.1:8000/v1/completions \
+      -H 'Content-Type: application/json' \
+      -d '{"model":"hy4-flash","prompt":"The capital of France is","max_tokens":8}'
     ```
