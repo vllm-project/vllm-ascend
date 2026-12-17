@@ -1230,6 +1230,10 @@ class AscendConfig:
             if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
             and vllm_config.attention_config.indexer_kv_dtype == "int8"
             else ("INT8_DYNAMIC", "W8A8_MXFP8"),
+            prefer_explicit_fp8=(
+                vllm_config.attention_config.indexer_kv_dtype == "fp8"
+                and getattr(vllm_config.attention_config, "hisparse_config", None) is not None
+            ),
         )
         (
             self._sparse_li_c4_layer_ids,
@@ -1597,14 +1601,23 @@ class AscendConfig:
 
     @classmethod
     def _parse_sparse_li_layers_from_quant_config(
-        cls, quant_config: Any, valid_quant_types: tuple[str, ...]
+        cls, quant_config: Any, valid_quant_types: tuple[str, ...], *, prefer_explicit_fp8: bool = False
     ) -> tuple[set[int], set[str]]:
         """Prefer explicit indexer cache types over projection-type fallback."""
         quant_description = getattr(quant_config, "quant_description", None)
         if not isinstance(quant_description, dict):
             return set(), set()
 
-        QUANT_SUFFIXES = (".indexer.quant_type", ".indexer.wq_b.weight")
+        quant_suffixes: tuple[str, ...] = (".indexer.quant_type", ".indexer.wq_b.weight")
+        # Mixed GLM checkpoints also quantize the projection on BF16 indexer
+        # layers. An explicit FP8 cache recipe identifies all FP8 layers, and
+        # must give the same layout for native and ordered HiSparse decode.
+        if prefer_explicit_fp8 and any(
+            isinstance(key, str) and key.endswith(".indexer.quant_type") and value == "FP8_DYNAMIC"
+            for key, value in quant_description.items()
+        ):
+            valid_quant_types = ("FP8_DYNAMIC",)
+            quant_suffixes = (".indexer.quant_type",)
 
         layer_ids: set[int] = set()
         layer_names: set[str] = set()
@@ -1613,7 +1626,7 @@ class AscendConfig:
         for key, value in quant_description.items():
             if not isinstance(key, str):
                 continue
-            matched_suffix = next((s for s in QUANT_SUFFIXES if key.endswith(s)), None)
+            matched_suffix = next((s for s in quant_suffixes if key.endswith(s)), None)
             if matched_suffix is None:
                 continue
             layer_name = key[: -len(matched_suffix)].rstrip(".")
