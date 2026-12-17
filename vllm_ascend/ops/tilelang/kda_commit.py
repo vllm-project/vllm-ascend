@@ -142,14 +142,14 @@ def _make_commit(layout: CommitLayout, index_stride: int):
 
     @T.prim_func
     def commit_kda(
-        states: T.Tensor((layers,), "int64"),
-        strides: T.Tensor((layers,), "int64"),
-        corrections: T.Tensor((layers,), "int64"),
-        decays: T.Tensor((layers,), "int64"),
-        keys: T.Tensor((layers,), "int64"),
-        indices: T.StridedTensor((batch,), (index_stride,), "int32"),
-        lengths: T.Tensor((batch,), "int32"),
-        final: T.Tensor((batch,), "int32"),
+        states: T.Tensor((layers,), "int64"),  # type: ignore[valid-type]
+        strides: T.Tensor((layers,), "int64"),  # type: ignore[valid-type]
+        corrections: T.Tensor((layers,), "int64"),  # type: ignore[valid-type]
+        decays: T.Tensor((layers,), "int64"),  # type: ignore[valid-type]
+        keys: T.Tensor((layers,), "int64"),  # type: ignore[valid-type]
+        indices: T.StridedTensor((batch,), (index_stride,), "int32"),  # type: ignore[valid-type]
+        lengths: T.Tensor((batch,), "int32"),  # type: ignore[valid-type]
+        final: T.Tensor((batch,), "int32"),  # type: ignore[valid-type]
     ):
         with T.Kernel(cores) as core:
             state_ub = T.alloc_shared((DMA_SLOTS, HEAD_DIM, HEAD_DIM), "float32")
