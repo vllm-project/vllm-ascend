@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""A5 HiSparse follower prefetch. CPU descriptors use CPU VA for mapped Host KV."""
+"""A5 HiSparse follower prefetch. Device descriptors use Host VA for mapped Host KV."""
 
-import ctypes as C
 import mmap
 import weakref
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 from vllm.logger import logger
@@ -18,33 +16,15 @@ from vllm_ascend.hisparse.urma_copy import UrmaPrefetchResources, allocate_descr
 _urma_resources = weakref.WeakSet()
 
 
-class _LayerLayout(C.Structure):
-    _fields_ = [
-        ("host_base", C.c_uint64),
-        ("hot_base", C.c_uint64),
-        ("host_rows", C.c_uint64),
-        ("hot_rows", C.c_uint64),
-        ("hot_stride", C.c_uint64),
-        ("width", C.c_uint32),
-        ("page", C.c_uint32),
-    ]
-
-
 @lru_cache(maxsize=1)
 def _device_builder():
-    path = Path(__file__).resolve().parents[1] / "libhisparse_urma_plan.so"
-    try:
-        lib = C.CDLL(str(path))
-    except OSError as exc:
-        raise RuntimeError(f"HiSparse URMA could not load the Ascend 950 descriptor library at {path}") from exc
-    try:
-        launch = lib.a5_build_urma_descriptors
-    except AttributeError as exc:
-        raise RuntimeError("Rebuild libhisparse_urma_plan.so with SIMT descriptor support") from exc
-    p, u, q = C.c_void_p, C.c_uint32, C.c_uint64
-    launch.argtypes = [p, p, p, p, p, u, u, u, q, q, C.POINTER(_LayerLayout)]
-    launch.restype = C.c_int
-    return launch
+    from vllm.triton_utils import HAS_TRITON
+
+    if not HAS_TRITON:
+        raise RuntimeError("HiSparse URMA requires Triton on Ascend 950")
+    from vllm_ascend.hisparse.urma_descriptors import build
+
+    return build
 
 
 MAX_URMA_ROWS = 1024
@@ -136,7 +116,7 @@ def shutdown():
 
 
 def prefetch_followers(runtime, followers, source, destination, counts, copy_stream):
-    """Capture SIMT descriptor build and single-stream URMA sparse_copy for three followers."""
+    """Capture Triton descriptor build and single-stream URMA sparse_copy for three followers."""
     from vllm_ascend.hisparse.cache_ops import _cache_layout, _check_tensor
 
     ws = runtime.cache_ops.urma_prefetch_workspace
@@ -166,28 +146,8 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
     producer = torch.npu.current_stream()
     if (producer.stream_id, producer.device) != (copy_stream.stream_id, copy_stream.device):
         raise RuntimeError("Record device descriptors on the group's producer stream")
-    geometry = (_LayerLayout * 3)(
-        *(
-            _LayerLayout(host, hot, host_rows, hot_rows, stride, width, page)
-            for (_, host, hot, _), (host_rows, hot_rows, width, page, stride) in zip(bindings, layouts, strict=True)
-        )
-    )
 
     def build(bank, slots):
-        status = _device_builder()(
-            urma_sync._pointer(producer),
-            source.data_ptr(),
-            destination.data_ptr(),
-            counts.data_ptr(),
-            bank.data_ptr(),
-            rows,
-            topk,
-            slots,
-            bank.shape[-1],
-            pool.zero_address,
-            geometry,
-        )
-        if status:
-            raise RuntimeError(f"SIMT URMA descriptor build returned ACL error {status}")
+        _device_builder()(source, destination, counts, bank, bindings, layouts)
 
     return capture_device(ws, rows, topk, bindings, producer, build)

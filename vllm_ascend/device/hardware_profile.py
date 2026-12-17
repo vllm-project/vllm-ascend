@@ -129,7 +129,7 @@ class HardwareCapability(Enum):
     # This is not a general statement that every FP8 operation is supported.
     FP8_ATTENTION = auto()
     CROSS_DP_HBM_ENGRAM = auto()
-    # Offload HiSparse FULL decode follower refills via Ascend 950 SIMT descriptors and MemFabric URMA.
+    # Offload HiSparse FULL decode follower refills via Ascend 950 Triton descriptors and MemFabric URMA.
     HISPARSE_URMA_PREFETCH = auto()
     # Prepare and reuse the fixed CANN GBSA schedule across supported M3 decode layers.
     # Callers must also check block size, dtype, and uniform query length.
