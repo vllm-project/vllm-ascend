@@ -9,6 +9,48 @@ using namespace AscendC;
 
 constexpr uint32_t LANES = 64U;
 
+// Reduce scores across routes in UB, as in the V3 resident scan.
+__simd_vf__ inline void MinRankedScores(
+    __ubuf__ uint16_t *scores, uint32_t pitch, uint32_t routes, uint32_t length)
+{
+    auto all = MicroAPI::CreateMask<uint16_t, MicroAPI::MaskPattern::ALL>();
+    for (uint32_t offset = 0U; offset < length; offset += 128U) {
+        MicroAPI::RegTensor<uint16_t> best;
+        MicroAPI::LoadAlign(best, scores + offset);
+        for (uint32_t route = 1U; route < routes; ++route) {
+            MicroAPI::RegTensor<uint16_t> value;
+            MicroAPI::MaskReg lower;
+            MicroAPI::LoadAlign(value, scores + route * pitch + offset);
+            MicroAPI::Compare<uint16_t, CMPMODE::LT>(lower, value, best, all);
+            MicroAPI::Select(best, value, best, lower);
+        }
+        MicroAPI::StoreAlign(scores + offset, best, all);
+    }
+}
+
+__simd_vf__ inline void CompactRankedPoolIndices(
+    __ubuf__ uint32_t *indices, __ubuf__ uint32_t *slots, uint32_t length, uint32_t budget)
+{
+    auto all = MicroAPI::CreateMask<uint32_t, MicroAPI::MaskPattern::ALL>();
+    MicroAPI::ClearSpr<SpecialPurposeReg::AR>();
+    MicroAPI::UnalignRegForStore cursor;
+    for (uint32_t offset = 0U; offset < length; offset += LANES) {
+        MicroAPI::RegTensor<int32_t> positions;
+        MicroAPI::Arange(positions, static_cast<int32_t>(offset));
+        auto &index = (MicroAPI::RegTensor<uint32_t>&)positions;
+        MicroAPI::RegTensor<uint32_t> slot;
+        MicroAPI::LoadAlign(slot, slots + offset);
+        MicroAPI::MaskReg valid;
+        MicroAPI::MaskReg occupied;
+        MicroAPI::Compares<uint32_t, CMPMODE::LT>(valid, index, length, all);
+        MicroAPI::Compares<uint32_t, CMPMODE::LT>(occupied, slot, budget, valid);
+        MicroAPI::RegTensor<uint32_t> compact;
+        MicroAPI::Squeeze<uint32_t, MicroAPI::GatherMaskMode::STORE_REG>(compact, index, occupied);
+        MicroAPI::StoreUnAlign<uint32_t, MicroAPI::PostLiteral::POST_MODE_UPDATE>(indices, compact, cursor);
+    }
+    MicroAPI::StoreUnAlignPost(indices, cursor);
+}
+
 // MrgSort emits sorted (key, source) pairs. Compare each source with its
 // global predecessor, including at vector boundaries, then compact once.
 // Invalid lanes gather pair zero, never beyond the last valid input pair.

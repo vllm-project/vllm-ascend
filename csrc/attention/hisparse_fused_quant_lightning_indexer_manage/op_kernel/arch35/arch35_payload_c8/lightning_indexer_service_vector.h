@@ -1111,11 +1111,21 @@ __aicore__ inline void QLIVector<QLIT>::FinalizePayloadUpdate(
             shortMixed ? validS2Len : lim_payload_layout::PACKED_SOURCE_CAPACITY);
     }
     PipeBarrier<PIPE_V>();
-    // Stage 3's private union consumes (key, source-id) miss pairs. Rebuild
-    // that representation after decoding the ordered public source row.
-    BuildSortedMissPairs(
-        indicesOutLocal_.template ReinterpretCast<int32_t>(),
-        currentMissCount);
+    // Single-route continuous steady consumes the published Miss prefix
+    // directly. Wide continuous steady also reads those prefixes via DMA
+    // when the SIMT packer is enabled.
+#if LIM_SIMT_POSTPROCESS
+    const bool directWideMiss = info.actS1Size > fused_quant_li_manage_workspace::ROUTES;
+#else
+    const bool directWideMiss = false;
+#endif
+    const bool needsMissPairs =
+        (info.actS1Size != 1U && !directWideMiss) || info.mixedMode != 0 || info.continuousFirstFill;
+    if (needsMissPairs) {
+        BuildSortedMissPairs(
+            indicesOutLocal_.template ReinterpretCast<int32_t>(),
+            currentMissCount);
+    }
     LocalTensor<int32_t> routeMissCountLocal =
         candidatePayloadLocal_.template ReinterpretCast<int32_t>();
     // This buffer also holds the ping-pong Source ID tags. Write the count
@@ -1154,7 +1164,7 @@ __aicore__ inline void QLIVector<QLIT>::FinalizePayloadUpdate(
         missCountGm[static_cast<uint64_t>(fixedWorkspaceRow) *
             fused_quant_li_manage_workspace::ROUTE_COUNT_STRIDE],
         routeMissCountLocal, routeScalarCopy);
-    if (currentMissCount > 0U) {
+    if (needsMissPairs && currentMissCount > 0U) {
         AscendC::DataCopyParams pairOutputCopy{
             1,
             static_cast<uint16_t>(currentMissCount * 2U * sizeof(int32_t)),

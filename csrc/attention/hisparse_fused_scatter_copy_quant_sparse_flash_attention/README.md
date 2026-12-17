@@ -105,6 +105,4 @@ torch.ops._C_ascend.hisparse_fused_scatter_copy_quant_sparse_flash_attention(
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_hisparse_fused_scatter_copy_quant_sparse_flash_attention.py
 ```
 
-独立算子仓的构建说明和真机报告覆盖 A3、A5。表中的 A2 表示 VA 迁入后增加了 `ascend910b` 注册和打包目标，尚无本次 VA 移植的 A2 实机结果。上述用例用于验证 VA 集成版本。
-
 普通安装通过 [ACLNN 构建脚本](../../build_aclnn.sh) 打包通用内核。A5 的完整构建还会通过 [CMake 规则](pipeline/build.cmake) 使用 CANN `bisheng` 构建并安装 `libhisparse_pipeline.so`。

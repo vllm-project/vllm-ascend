@@ -7,6 +7,21 @@
 
 namespace lim_simt {
 
+__simt_vf__ __launch_bounds__(LIM_SIMT_THREADS) inline void PackWideMissRow(
+    __ubuf__ const uint32_t *sources, __ubuf__ uint32_t *keys, __ubuf__ uint32_t *payload,
+    __ubuf__ uint32_t *valid, uint32_t count, uint32_t start, uint32_t end, uint32_t keyBase)
+{
+    for (uint32_t i = threadIdx.x; i < count; i += blockDim.x) {
+        const uint32_t source = sources[i];
+        if (source < start || source >= end) {
+            asc_atomic_min(valid, 0U);
+            continue;
+        }
+        keys[i] = keyBase - source;
+        payload[i] = source;
+    }
+}
+
 __simt_vf__ __launch_bounds__(LIM_SIMT_THREADS) inline void ValidateMixedTopk(
     __gm__ const int32_t *sources, __gm__ const int32_t *slots,
     __ubuf__ uint32_t *valid, uint32_t routes, uint32_t finalLen, uint32_t budget)
@@ -91,15 +106,8 @@ __simt_vf__ __launch_bounds__(LIM_SIMT_THREADS) inline void RepairWideMissSlots(
     __ubuf__ int32_t *output, uint32_t length0, uint32_t length1,
     uint32_t length2, uint32_t length3, uint32_t unionCount)
 {
-    const uint32_t end0 = length0;
-    const uint32_t end1 = end0 + length1;
-    const uint32_t end2 = end1 + length2;
-    const uint32_t total = end2 + length3;
-    for (uint32_t i = threadIdx.x; i < total; i += blockDim.x) {
-        const uint32_t offset = WideRepairOffset(i, end0, end1, end2);
-        output[offset] = LookupSlot(
-            routeSources[offset], unionSources, unionDestinations, unionCount);
-    }
+    RepairWideMissGroup(routeSources, unionSources, unionDestinations, output,
+                        threadIdx.x, blockDim.x, length0, length1, length2, length3, unionCount);
 }
 
 __simt_vf__ __launch_bounds__(LIM_SIMT_THREADS) inline void RepairWideMissSlotsGm(
@@ -109,15 +117,8 @@ __simt_vf__ __launch_bounds__(LIM_SIMT_THREADS) inline void RepairWideMissSlotsG
     __ubuf__ int32_t *output, uint32_t length0, uint32_t length1,
     uint32_t length2, uint32_t length3, uint32_t unionCount)
 {
-    const uint32_t end0 = length0;
-    const uint32_t end1 = end0 + length1;
-    const uint32_t end2 = end1 + length2;
-    const uint32_t total = end2 + length3;
-    for (uint32_t i = threadIdx.x; i < total; i += blockDim.x) {
-        const uint32_t offset = WideRepairOffset(i, end0, end1, end2);
-        output[offset] = LookupWideSlotGm(
-            routeSources[offset], unionSources, unionDestinations, unionCount);
-    }
+    RepairWideMissGroup(routeSources, unionSources, unionDestinations, output,
+                        threadIdx.x, blockDim.x, length0, length1, length2, length3, unionCount);
 }
 
 } // namespace lim_simt
