@@ -79,7 +79,6 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
-from vllm_ascend.compilation.static_kernel import get_uniform_draft_capture_sizes
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -326,7 +325,6 @@ class NPUModelRunner(GPUModelRunner):
             self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
-        self._set_draft_static_kernel_capture_sizes()
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -392,38 +390,6 @@ class NPUModelRunner(GPUModelRunner):
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
         return AscendPCPManager
-
-    def _set_draft_static_kernel_capture_sizes(self) -> None:
-        config = self.ascend_config.ascend_compilation_config
-        config._draft_static_kernel_capture_sizes = None
-        if (
-            not config.enable_npugraph_ex
-            or not config.enable_static_kernel
-            or self.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
-            or self.speculative_config is None
-            or self.speculative_config.enforce_eager
-        ):
-            return
-
-        # Profiling can compile the model before the graph managers are built.
-        # Uniform-query drafters already expose the width used by their manager.
-        num_query_per_req = getattr(self.speculator, "num_query_per_req", None)
-        if num_query_per_req is not None:
-            draft_sizes = get_uniform_draft_capture_sizes(
-                self.vllm_config, num_query_per_req, self.speculator.max_num_reqs
-            )
-            config._draft_static_kernel_capture_sizes = draft_sizes
-            # Diagnostic: a drafter that resolves its width after __init__ still
-            # reports the base-class default of 1 here, which silently
-            # under-covers its draft grid in the static kernel sym_range.
-            # Single hashable argument: logger.info_once de-duplicates by hashing
-            # its arguments, so a list argument raises TypeError.
-            logger.info_once(
-                f"Draft static kernel: method={self.speculative_config.method} "
-                f"num_query_per_req={num_query_per_req} "
-                f"max_num_reqs={self.speculator.max_num_reqs} "
-                f"sizes={list(draft_sizes)}"
-            )
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)

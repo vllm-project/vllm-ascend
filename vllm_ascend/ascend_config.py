@@ -181,10 +181,6 @@ class AscendCompilationConfig:
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
-    # Runtime state, not user input. A ClassVar stays out of the dataclass
-    # fields, so dict-based validation of additional_config cannot treat it as
-    # an unexpected keyword argument.
-    _draft_static_kernel_capture_sizes: ClassVar[tuple[int, ...] | None] = None
 
     @model_validator(mode="before")
     @classmethod
