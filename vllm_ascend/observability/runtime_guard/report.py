@@ -28,6 +28,7 @@ from typing import Any
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
 from vllm_ascend.observability.runtime_guard.io import decode_token_ids, is_int_list, is_list_of_int_lists
+from vllm_ascend.observability.runtime_guard.safe_paths import safe_req_segment
 
 logger = init_logger_ascend(__name__)
 
@@ -475,7 +476,9 @@ class ReportWriter:
             type_dir = self.report_dir / str(incident_type or "unknown")
             type_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-            req_tag = f"_{req_id}" if req_id else ""
+            # ``req_id`` is client-controllable; a raw ``/`` in it would make
+            # the filename a directory path that fails to open (#25236).
+            req_tag = f"_{safe_req_segment(req_id)}" if req_id else ""
             report_path = type_dir / f"report_{stamp}{req_tag}_pid{os.getpid()}.json"
             safe_detail = _order_detail_tail(
                 sanitize_report_detail(
@@ -500,7 +503,7 @@ class ReportWriter:
             # Req root only (no wave_*). Arm wave ≠ drain wave when dump is
             # deferred (manual / next-flush); tools must pick wave_* with .pt.
             # ``dump_arm_wave`` remains the arm-time hint.
-            dump_dirs = [str(dump_root / itype / rid) for rid in dump_req_ids]
+            dump_dirs = [str(dump_root / itype / safe_req_segment(rid)) for rid in dump_req_ids]
             record: dict[str, Any] = {
                 "ts": datetime.now().isoformat(timespec="milliseconds"),
                 "incident_type": incident_type,

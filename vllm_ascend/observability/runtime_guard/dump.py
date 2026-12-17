@@ -36,6 +36,7 @@ from vllm_ascend.observability.runtime_guard.rank_gate import (
     runner_pp_rank,
     runner_tp_rank,
 )
+from vllm_ascend.observability.runtime_guard.safe_paths import safe_req_segment
 from vllm_ascend.observability.runtime_guard.state import request_row_index, request_state_index
 
 logger = init_logger_ascend(__name__)
@@ -113,7 +114,14 @@ def write_kv_dump_skipped(
     """
     if not req_id:
         return None
-    out_dir = Path(dump_root) / str(incident_type or "unknown") / str(req_id) / kv_dump_wave_dirname(wave)
+    # ``req_id`` may carry client-controlled characters (``/``, ``..``); keep
+    # the skip marker inside ``dump_root`` (#25236).
+    out_dir = (
+        Path(dump_root)
+        / str(incident_type or "unknown")
+        / safe_req_segment(req_id)
+        / kv_dump_wave_dirname(wave)
+    )
     if rank_tag:
         out_dir = out_dir / str(rank_tag)
     path = out_dir / "dump_skipped.json"
@@ -181,7 +189,7 @@ def write_kv_dump_request_info(
         return None
     from vllm_ascend.observability.runtime_guard.report import dumps_report_json, sanitize_report_detail
 
-    out_dir = Path(dump_root) / str(incident_type or "unknown") / str(req_id) / kv_dump_wave_dirname(wave)
+    out_dir = Path(dump_root) / str(incident_type or "unknown") / safe_req_segment(req_id) / kv_dump_wave_dirname(wave)
     path = out_dir / "request_info.json"
     safe_detail = sanitize_report_detail(
         detail,
@@ -994,7 +1002,9 @@ class KvCacheReader:
                 continue
             payload_tensor, used_ids = sliced
             safe_layer = layer_name.replace("/", "_")
-            path = out_dir / f"{req_id}_{safe_layer}_req.pt"
+            # ``req_id`` may carry path separators (#25236); keep the ``.pt``
+            # file inside ``out_dir`` by sanitizing only the name component.
+            path = out_dir / f"{safe_req_segment(req_id)}_{safe_layer}_req.pt"
             produced = True
             payload: dict[str, Any] = {
                 "req_id": req_id,
