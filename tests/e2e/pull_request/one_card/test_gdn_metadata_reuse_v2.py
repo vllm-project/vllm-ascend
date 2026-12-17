@@ -9,7 +9,6 @@ import torch
 import torch_npu  # noqa: F401
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import MambaSpec
-from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.ops.test_gdn_attn_builder import _make_vllm_config
@@ -17,6 +16,7 @@ from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend, As
 from vllm_ascend.ops.triton.mamba.cached_decode import materialize_cached_gdn_decode
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.utils import adapt_patch
+from vllm_ascend.worker.mamba_utils import AscendMambaSpecDecodeGPUContext
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
 
@@ -83,7 +83,7 @@ def test_aligned_state_indices_aclgraph_replay(num_groups, max_reqs, num_reqs, s
         num_groups, max_reqs, columns
     )
     seq_lens = torch.ones(max_reqs * 2, dtype=seq_dtype, device="npu")[::2]
-    ctx = MambaSpecDecodeGPUContext.__new__(MambaSpecDecodeGPUContext)
+    ctx = AscendMambaSpecDecodeGPUContext.__new__(AscendMambaSpecDecodeGPUContext)
     ctx.is_initialized = True
     ctx.block_table_ptrs = torch.tensor([table.data_ptr() for table in tables], dtype=torch.int64, device="npu")
     ctx.aligned_index_block_table_ptrs = ctx.block_table_ptrs

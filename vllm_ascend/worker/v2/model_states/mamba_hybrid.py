@@ -37,13 +37,13 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridModelState,
 )
 from vllm.v1.worker.mamba_utils import (
-    MambaSpecDecodeGPUContext,
     get_mamba_group_ids,
     get_mamba_group_params,
     get_mamba_groups,
     preprocess_mamba_align_fused_kernel,
     validate_mamba_state_copy_funcs,
 )
+from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
 from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -53,6 +53,7 @@ from vllm_ascend.utils import (
     model_uses_kpool_indexer,
     vllm_version_is,
 )
+from vllm_ascend.worker.mamba_utils import AscendMambaSpecDecodeGPUContext
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.kv_connector import needs_mamba_state_copy_after_load
@@ -105,7 +106,7 @@ class _LayerwiseMambaCopyState:
     ``wait_for_layer_load`` hook.
     """
 
-    ctx: MambaSpecDecodeGPUContext
+    ctx: AscendMambaSpecDecodeGPUContext
     num_reqs: int
     idx_mapping: torch.Tensor
     pending_layers: set[str]
@@ -127,7 +128,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
     # Annotated locally because mypy (``--follow-imports skip``) does not
     # analyze the upstream base class body where these are defined.
-    _mamba_ctx: MambaSpecDecodeGPUContext | None
+    _mamba_ctx: AscendMambaSpecDecodeGPUContext | None
     _mamba_state_copy_funcs: Any
 
     @property
@@ -141,7 +142,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._mamba_group_ids: list[int] = []
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
-        self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        self._pending_bulk_copy: tuple[AscendMambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        self._mamba_persistent_block_tables: list[torch.Tensor] | None = None
+        self._mamba_input_block_tables: list[torch.Tensor] | None = None
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
         if kv_cache_config.hisparse_host_num_blocks is not None:
@@ -150,7 +153,41 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 # The connector keeps the raw page. Only the layer needs its state views.
                 if isinstance(layer.kv_cache, torch.Tensor):
                     layer.bind_kv_cache(layer.kv_cache)
-        super().initialize_kv_cache(kv_cache_config, block_tables)
+        # Mirror upstream MambaHybridModelState.initialize_kv_cache with the
+        # Ascend context owning the NPU state-copy kernels.
+        if self.cache_config.use_replayssm:
+            assign_replayssm_decode_planners(
+                kv_cache_config,
+                self.vllm_config.compilation_config.static_forward_context,
+            )
+        if not (self.prefix_caching or self._use_replayssm_trackers):
+            return
+        if self._mamba_state_copy_funcs is None:
+            mamba_groups = get_mamba_groups(kv_cache_config)
+            mamba_types = {spec.mamba_type for spec in mamba_groups}
+            copy_funcs = self.model.get_mamba_state_copy_funcs(mamba_types)
+            validate_mamba_state_copy_funcs(mamba_groups, copy_funcs)
+            self._mamba_state_copy_funcs = copy_funcs
+        mamba_ctx = AscendMambaSpecDecodeGPUContext.create(
+            max_num_reqs=self.max_num_reqs,
+            kv_cache_config=kv_cache_config,
+            copy_funcs=self._mamba_state_copy_funcs,
+            forward_context=self.vllm_config.compilation_config.static_forward_context,
+            device=self.device,
+        )
+        self._mamba_ctx = mamba_ctx
+        mamba_group_ids = mamba_ctx.mamba_group_ids
+        persistent_tables = [block_tables.block_tables[gid].gpu for gid in mamba_group_ids]
+        input_tables = [block_tables.input_block_tables[gid] for gid in mamba_group_ids]
+        self._mamba_persistent_block_tables = persistent_tables
+        self._mamba_input_block_tables = input_tables
+        mamba_ctx.initialize_from_forward_context(
+            kv_cache_config,
+            self.vllm_config.compilation_config.static_forward_context,
+            self._mamba_state_copy_funcs,
+            persistent_tables,
+            input_tables,
+        )
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
@@ -175,7 +212,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
     def _get_layer_state_ranges(self, kv_cache_config: KVCacheConfig) -> dict[str, tuple[int, int]]:
         """Map every mamba layer name to its (start, end) range in the
         flattened (layer, state-type) metadata arrays of
-        ``MambaSpecDecodeGPUContext`` (same iteration order as
+        ``AscendMambaSpecDecodeGPUContext`` (same iteration order as
         ``initialize_from_forward_context``)."""
         if self._layer_state_ranges is None:
             assert self._mamba_spec is not None
@@ -194,7 +231,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
     def _prepare_layerwise_mamba_copy(
         self,
-        ctx: MambaSpecDecodeGPUContext,
+        ctx: AscendMambaSpecDecodeGPUContext,
         num_reqs: int,
         idx_mapping: torch.Tensor,
         kv_cache_config: KVCacheConfig,
@@ -257,8 +294,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             return
         start, end = state_range
         ctx = pending.ctx
-        # Same kernel and arguments as MambaSpecDecodeGPUContext.run_fused_
-        # precopy, restricted to one layer's state rows: the grid's second
+        # Same kernel and arguments as the fused pre-copy launch, restricted
+        # to one layer's state rows: the grid's second
         # axis is the state index and the kernel fast-exits per request when
         # src_col < 0 or src_col == dst_col (no copy for that request).
         # Resolved through the mamba_utils module attribute so the NPU-safe
@@ -295,7 +332,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         kv_cache_config: KVCacheConfig,
         mamba_group_ids: list[int],
         block_tables: tuple[torch.Tensor, ...],
-    ) -> MambaSpecDecodeGPUContext:
+    ) -> AscendMambaSpecDecodeGPUContext:
         if self._mamba_ctx is None:
             if self._mamba_state_copy_funcs is None:
                 mamba_groups = get_mamba_groups(kv_cache_config)
@@ -304,7 +341,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 validate_mamba_state_copy_funcs(mamba_groups, copy_funcs)
                 self._mamba_state_copy_funcs = copy_funcs
             # vLLM #55688 counts state tensors from each layer's bindings.
-            self._mamba_ctx = MambaSpecDecodeGPUContext.create(
+            self._mamba_ctx = AscendMambaSpecDecodeGPUContext.create(
                 max_num_reqs=self.max_num_reqs,
                 kv_cache_config=kv_cache_config,
                 copy_funcs=self._mamba_state_copy_funcs,
@@ -313,11 +350,17 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             )
         ctx = self._mamba_ctx
         if not ctx.is_initialized:
+            persistent_tables = self._mamba_persistent_block_tables
+            input_tables = self._mamba_input_block_tables
+            if persistent_tables is None or input_tables is None:
+                persistent_tables = [block_tables[gid] for gid in mamba_group_ids]
+                input_tables = list(persistent_tables)
             ctx.initialize_from_forward_context(
                 kv_cache_config,
                 self.vllm_config.compilation_config.static_forward_context,
                 self._mamba_state_copy_funcs,
-                [block_tables[gid] for gid in mamba_group_ids],
+                persistent_tables,
+                input_tables,
             )
         return ctx
 
