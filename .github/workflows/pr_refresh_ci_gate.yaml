@@ -17,9 +17,9 @@
 
 name: CI Gate Review Signal
 
-# Review-event trigger for the commit-status ci-gate (RFC #26486 phase
+# Review-event trigger for the `ci-gate` check run (RFC #26486 phase
 # 4): a submitted or dismissed review changes the CODEOWNERS approval
-# state, so the required `ci-gate` commit status must re-judge. This
+# state, so the required `ci-gate` check run must re-judge. This
 # workflow is a pure signal: it runs no logic and ships no payload,
 # because ci_gate_status.py re-derives the whole verdict from live API
 # state (reviews, statuses, labels, waiver) - a stale review cannot
@@ -68,4 +68,4 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Signal the CI Gate Status bot
-        run: echo 'A review changed the approval state; the CI Gate Status bot re-evaluates the ci-gate commit status.'
+        run: echo 'A review changed the approval state; the CI Gate Status bot re-evaluates the ci-gate check run.'

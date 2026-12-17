@@ -114,7 +114,7 @@ Notes:
   alone starts no E2E run, so the new head has no `ci-gate` check until one is
   requested.
 - Removing the label by hand does not by itself re-evaluate an existing
-  `ci-gate` commit status (no workflow triggers on `unlabeled`). Comment `/ci run`
+  `ci-gate` check run (no workflow triggers on `unlabeled`). Comment `/ci run`
   (or submit a review / trigger another gate evaluation) to refresh `ci-gate`.
   The next non-presmoke nightly completion re-applies the label if the failure
   persists.

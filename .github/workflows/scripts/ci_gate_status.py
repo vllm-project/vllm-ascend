@@ -170,14 +170,15 @@ def gate_owns_pr(
     *,
     has_existing_gate: bool = False,
 ) -> bool:
-    """Whether the commit-status gate owns this PR's merge decision.
+    """Whether the bot_ci_gate_status gate owns this PR's merge decision.
 
     Ownership holds when:
     - at least one PR CI suite status exists on the SHA, OR
     - the PR carries ``skip_ci`` (a /ci skip grant), OR
-    - a ``ci-gate`` commit status already exists on the SHA (e.g. a previously
-      granted revert waiver being revoked by ``/ci skip revoke`` after the
-      ``skip_ci`` label is removed, with no suite statuses on the commit).
+    - a ``ci-gate`` Check Run (or legacy commit status) already exists on the
+      SHA (e.g. a previously granted revert waiver being revoked by
+      ``/ci skip revoke`` after the ``skip_ci`` label is removed, with no
+      suite statuses on the commit).
     """
     return any(context in suites for context in SUITE_ORDER) or "skip_ci" in labels or has_existing_gate
 
