@@ -54,7 +54,7 @@ def make_speculator():
     spec.draft_model_config = SimpleNamespace(
         hf_config=SimpleNamespace(target_layer_ids=[0, 2], target_hidden_size=4, num_target_layers=2)
     )
-    spec.vllm_config.speculative_config = SimpleNamespace(draft_model_config=spec.draft_model_config)
+    spec.vllm_config.speculative_config = SimpleNamespace(method="dspark", draft_model_config=spec.draft_model_config)
     # vLLM main (#62326) reads these overrides from the speculator's own config.
     spec.speculative_config = SimpleNamespace(  # type: ignore[assignment]
         moe_backend=None, attention_backend=None, kv_cache_dtype=None
