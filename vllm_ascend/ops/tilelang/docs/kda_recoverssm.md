@@ -4,12 +4,12 @@
 
 - **Function**: Verify speculative tokens for Kimi and GLM-5.3 Flash. Verify produces attention outputs and compact update records. Commit applies the accepted prefix to the checkpoint after rejection sampling.
 - **Formula**: With normalized keys `k`, normalized queries `q / sqrt(D)`, sigmoid beta `b` and transformed gate `g`: `S' = S_prev * exp(g)`, `c = b * (v - S' @ k)`, `S = S' + c @ k.T`, `o = S @ q` (gate broadcasts over state columns).
-- **Algorithm flow** — Cube projects each checkpoint onto the window's query and key vectors. Two Vector cores per Cube normalize inputs, build local dot products and solve the causal recurrence. Kimi stages projections through global workspace. GLM converts the probes to NZ in UB, copies them to L1, and sends the FP32 Cube results directly to the paired Vector cores. The Cube issues a completion event for each checkpoint tile before prefetching the next one. Alternating buffer slots and cross-core flags protect the paired transfers.
+- **Algorithm flow** — Cube projects each checkpoint onto the window's query and key vectors. Two Vector cores per Cube normalize inputs, build local dot products and solve the causal recurrence. Kimi stages projections through global workspace. GLM converts the probes to NZ in UB, copies them to L1, and uses `T.copy` with `sub_blockid=0` or `1` to send each head's FP32 result from L0C directly to the corresponding Vector core's UB. GLM reads each 128 by 128 checkpoint tile once per head with `NOTALLOC_KEEP` to limit cache pressure during the streaming read. The Cube issues a completion event for each checkpoint tile before prefetching the next one. Alternating buffer slots and cross-core flags protect the paired transfers.
 - **Supported products** — Ascend 950PR and 950DT. Other devices retain the existing verifier.
 
-GLM uses SIMD to broadcast partial dot products and evaluate corrections in FP32. The existing inline Ascend C helpers handle normalization and dot products. Pure speculative batches write directly into the attention output. Mixed batches retain the model's scatter step.
+Each Cube handles pairs of (request, head) tasks. Its two Vector cores each own one head and write disjoint output and record slices. GLM uses SIMD to broadcast partial dot products and evaluate corrections in FP32. Inline Ascend C helpers inherited from the Kimi kernel implement normalization and dot products. They can be retired when the DSL equivalents meet the same accuracy and throughput targets. Pure speculative batches write directly into the attention output. Mixed batches retain the model's scatter step.
 
-For a prefix of length `a`, Commit multiplies the old state by the product of all accepted decays. Each correction contributes an outer product with its normalized key, scaled by the decays **after** that token. A reverse scan forms these weights once per head. The Vector kernel updates four rows at a time for a partial prefix. When all six tokens are accepted, it unrolls the entire prefix and updates one row at a time to reduce register pressure. Three state buffers and two sets of records let reads, computation and writeback overlap. Together these buffers use 210 KiB of UB. The existing commit plan selects ordinary requests and routes cache-block boundary snapshots through the Triton path.
+Vector cores take turns processing one (layer, request, head) task per core in each wave. For a prefix of length `a`, Commit multiplies the old state by the product of all accepted decays. Each correction contributes an outer product with its normalized key, scaled by the decays **after** that token. A reverse scan forms these weights once per head. The Vector kernel updates four rows at a time for a partial prefix. When all six tokens are accepted, it unrolls the entire prefix and updates one row at a time to reduce register pressure. Three state buffers and two sets of records let reads, computation and writeback overlap. Together these buffers use 210 KiB of UB. The commit plan sets ordinary update lengths to zero for requests that cross a block boundary. Triton writes their boundary snapshots and final states.
 
 ## Parameters
 
@@ -18,7 +18,7 @@ For a prefix of length `a`, Commit multiplies the old state by the product of al
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `q`, `k`, `v`, `raw_g` | Input | Queries, keys, values, raw gate | BF16 | `[1,T,H,D]` |
-| `raw_beta` | Input | Pre-sigmoid update weight | BF16 | `[1,T,H]`, contiguous or a GLM merged-projection view with unit head stride |
+| `raw_beta` | Input | Pre-sigmoid update weight | BF16 | `[1,T,H]`, head stride 1, token stride H for Kimi or at least H for GLM |
 | `A_log`, `dt_bias` | Input | Gate scale and bias | FP32 | `[H]`, `H*D` elements; contiguous |
 | `lower_bound` | Attribute | Bounded sigmoid gate; `None` selects negative softplus | float or None | Scalar |
 | `checkpoint_state` | Input | Read-only recurrent state | FP32 | `[P,H,D,D]` |
@@ -46,9 +46,18 @@ Zero-length requests and null pages leave state unchanged. Convolution history c
 
 - `1 <= B <= C`, `1 <= H <= 128`, `0 < T <= B*W`. Token offsets start at zero, end at `T`, and describe windows of at most `W`; active page indices are valid checkpoint pages. Null pages produce zero output and leave records untouched. With an even head count, both GLM heads assigned to a Cube share the same page. Both sides skip the cross-core signals for an empty pair because there is no projection to synchronize.
 - Q/K/V are contiguous or views of packed QKV; head/dimension strides are `(D,1)`, also for `raw_g`. Checkpoint inner dimensions are contiguous; page stride is a multiple of `D`, with signed int32 row addressing.
-- `W <= 8` bounds the 16-row projection tiles. Kimi reserves two persistent FP32 workspaces of shape `[2*cube_cores,2,16,D]`. GLM keeps both transfers on chip. Both paths reserve a reusable output buffer before profiling.
-- ACL Graph uses warmed executors; capture misses and unsupported layouts use the existing verifier. The worker invokes these internal helpers outside standalone `torch.compile` tracing.
-- Verify specializes on layout, record dtype, index/gate/beta strides and gate mode. Batch size, page count and token count are dynamic. GLM Commit specializes on page count, record capacity, head count, vector core count and source index stride. With `enable_jit_warmup`, each layout and production gate mode registers two packed QKV variants (index strides `1` and `W`) shared by all batches from `1` to `C`.
+- `W <= 8` bounds the 16-row projection tiles. Kimi reserves two persistent FP32 workspaces of shape `[2*cube_cores,2,16,D]`. GLM keeps both transfers on chip and alternates two 16 by 128 FP32 projection buffers per Vector core. Both paths reserve a reusable BF16 output buffer of `C*W*H*D` elements per workspace slot before profiling.
+- The GLM `glm5next_kda_forward_with_output` CustomOp writes the supplied output. The returning variant produces a fresh tensor. The model owns the persistent records and checkpoints. The internal Verify and Commit calls introduce no new graph-visible arguments.
+
+### Dispatch and warmup
+
+The V2 worker finds layers with RecoverSSM records. The operator checks hardware, window and record type before reserving storage. After KV allocation it binds the checkpoint layout and shares one wrapper per compatible layout on the worker. Rebinding invalidates the old Commit kernel even if the new layout is unsupported.
+
+Verify compiles for the head count, window, checkpoint row stride, Cube count, record dtype, QKV packing, index and gate strides, and bounded or unbounded gate. Batch size, page count, token count and GLM beta row stride are dynamic. Commit fixes the page count, record capacity, head count, Vector core count and source index stride. Both kernels use the Ascend target, TVM FFI and explicit scheduling.
+
+With `enable_jit_warmup`, the worker registers packed QKV with dense gates and source index strides 1 and W for the configured gate mode. GLM also registers Commit for both index strides. With warmup disabled the same bound kernels can compile on an eager miss. During ACL Graph capture a missing executable always declines before launch. Replay uses the captured addresses and reads updated offsets, page indices and lengths from device buffers.
+
+The Verify wrapper checks actual views before borrowing output storage or writing records. If the layout is unsupported or the executable is unavailable during capture, it passes the original arguments to Triton once. The commit context owns the ordinary Commit fallback. It runs the shared commit plan once and uses Triton for ordinary rows only if TileLang declined. A launch error propagates without retrying either write.
 
 ## Origin and Differences
 
@@ -57,7 +66,7 @@ Zero-length requests and null pages leave state unchanged. Convolution history c
 
 ## Test Cases
 
-Independent FP64 recurrence, exact copied-data/write-boundary checks, and the [TileLang accuracy criteria](../../../../docs/source/developer_guide/contribution/contributing_tilelang_operators.md#reference-accuracy-criteria). Ascend 950DT coverage includes Kimi W4/H96 and W8/H3, GLM W6/H64 with ragged windows, empty pages and boundary snapshots, and capture-miss fallback. Hardware validation on 950PR is pending.
+Independent FP64 recurrence, exact copied-data/write-boundary checks, and the [TileLang accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria). Ascend 950DT coverage includes Kimi W4/H96 and W8/H3, GLM W6/H64 with ragged windows, empty pages and boundary snapshots, and capture-miss fallback. Hardware validation on 950PR is pending.
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/tilelang/test_kda_recoverssm.py
@@ -66,4 +75,6 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/ops/tilelang/test_kda_recover
 
 ## Example
 
-[Kimi](../../kimi_kda.py) and [GLM](../../../models/glm5next/kda.py) pass prepared records, checkpoint state and speculative metadata to `kda_recoverssm_verify`. The [commit context](../../triton/kda/recoverssm.py) applies the accepted prefix.
+[GLM](../../../models/glm5next/kda.py) with 64 local heads and MTP5 passes a BF16 beta view with token stride 24896 in pure speculative decode. In a batch with prefill tokens, `index_select` gathers the speculative rows and the stride becomes 64. Both views use the same warmed Verify executable for a given index stride. Verify leaves the checkpoint unchanged. After sampling the [commit context](../../triton/kda/recoverssm.py) writes only the accepted prefix, which the next Verify reads.
+
+The [dispatch tests](../../../../tests/ut/ops/tilelang/test_kda_recoverssm.py) count both launches on the same executable. A broadcast beta view with token stride zero takes the fallback once. [Kimi](../../kimi_kda.py) retains its dense beta layout and BF16 records.

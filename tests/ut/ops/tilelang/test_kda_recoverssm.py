@@ -40,6 +40,7 @@ def case(monkeypatch):
         decay_cache=torch.empty(shape, dtype=q.dtype),
         normalized_key_cache=torch.empty(shape, dtype=q.dtype),
     )
+    owner.bind(values["checkpoint_state"], {})
     setattr(values["correction_cache"], verify.VERIFY_OWNER_ATTRIBUTE, owner)
     yield owner, values
     workspace.reset_workspace_manager()
@@ -83,7 +84,8 @@ def test_dynamic_batch_outside_capacity_skips_executor(case, batch):
     assert verify._launch_kda_recoverssm_verify(**values, owner=owner) is None
 
 
-def test_glm_verify_preserves_projection_stride_and_fp32_records(case, monkeypatch):
+@pytest.fixture
+def glm_case(case, monkeypatch):
     _, values = case
     shape = (3, 3, 6, 128)
     beta_stride = 3 * 3 * 128 + 3 + 2 * 128
@@ -99,8 +101,12 @@ def test_glm_verify_preserves_projection_stride_and_fp32_records(case, monkeypat
     )
     correction = values["correction_cache"]
     layer = SimpleNamespace(
-        recoverssm_records=SimpleNamespace(correction=correction, key_gate=values["kg_cache"]),
-        recoverssm_beta_stride=beta_stride,
+        recoverssm_records=SimpleNamespace(
+            correction=correction,
+            key_gate=values["kg_cache"],
+            decay_cache=values["decay_cache"],
+            normalized_key_cache=values["normalized_key_cache"],
+        ),
         gate_lower_bound=-5.0,
         kv_cache=(None, values["checkpoint_state"]),
     )
@@ -110,23 +116,103 @@ def test_glm_verify_preserves_projection_stride_and_fp32_records(case, monkeypat
     monkeypatch.setattr(
         torch.npu, "get_device_properties", lambda _: SimpleNamespace(cube_core_num=4, vector_core_num=8)
     )
+    return layer, values
+
+
+def test_glm_verify_shares_warmed_executor_across_beta_layouts(glm_case, monkeypatch):
+    layer, values = glm_case
+    verify.prepare_kda_verify([layer])
+    register = Mock()
+    monkeypatch.setattr(verify.VerifyKernel, "register_warmup", register)
+    monkeypatch.setattr(verify.CommitKernel, "register_warmup", Mock())
+    verify.register_kda_verify({"glm": layer})
+    correction = values["correction_cache"]
+    owner = getattr(correction, verify.VERIFY_OWNER_ATTRIBUTE)
+    assert owner.kernel.layout.record_dtype == torch.float32
+    key = verify.VerifyCompileKey(True, owner.window, owner.heads * verify.HEAD_DIM, True)
+    assert key in register.call_args.args[0]
+    execute = Mock()
+    owner.kernel._compiled_cache[key] = execute
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(owner.kernel, "compile", Mock(side_effect=AssertionError("unexpected compilation")))
+    monkeypatch.setattr(verify, "_fallback_verify", Mock(side_effect=AssertionError("unexpected fallback")))
+    projection = values["raw_beta"]
+    for beta in (projection, projection.index_select(1, torch.arange(projection.shape[1]))):
+        values["raw_beta"] = beta
+        assert verify.kda_recoverssm_verify(**values) is values["out"]
+        assert execute.call_args.args[4] is beta
+        assert execute.call_args.args[11].dtype == execute.call_args.args[12].dtype == torch.float32
+    assert execute.call_count == 2
+    assert list(owner.kernel._compiled_cache) == [key]
+
+
+def test_glm_cache_rebind_invalidates_commit_and_verify(glm_case):
+    layer, values = glm_case
     verify.prepare_kda_verify([layer])
     verify.register_kda_verify({"glm": layer}, warmup=False)
+    correction = values["correction_cache"]
     owner = getattr(correction, verify.VERIFY_OWNER_ATTRIBUTE)
-    assert owner.kernel.layout.beta_stride == beta_stride
-    assert owner.kernel.layout.record_dtype == torch.float32
-    execute = Mock()
-    monkeypatch.setattr(owner.kernel, "executor", Mock(return_value=execute))
-    assert verify.kda_recoverssm_verify(**values) is values["out"]
-    assert execute.call_args.args[4] is values["raw_beta"]
-    assert execute.call_args.args[11].dtype == execute.call_args.args[12].dtype == torch.float32
     commit = correction._ascend_tilelang_kda_commit
     assert commit.supports([values["checkpoint_state"]], [correction], torch.float32)
     assert not commit.supports([values["checkpoint_state"]], [correction], torch.bfloat16)
     assert not commit.supports([values["checkpoint_state"]], [correction.transpose(0, 1)], torch.float32)
-    values["decay_cache"] = values["decay_cache"].bfloat16()
-    assert verify._launch_kda_recoverssm_verify(**values, owner=owner) is None
-    execute.assert_called_once()
+    layer.kv_cache = (None, values["checkpoint_state"].bfloat16())
+    verify.register_kda_verify({"glm": layer}, warmup=False)
+    assert owner.kernel is None
+    assert not hasattr(correction, verify.TILELANG_COMMIT_ATTRIBUTE)
+
+
+def test_glm_unsupported_records_do_not_register(glm_case, monkeypatch):
+    layer, values = glm_case
+    layer.recoverssm_records.decay_cache = values["decay_cache"].bfloat16()
+    register = Mock()
+    monkeypatch.setattr(verify.VerifyKernel, "register_warmup", register)
+    verify.prepare_kda_verify([layer])
+    verify.register_kda_verify({"glm": layer})
+    assert not hasattr(values["correction_cache"], verify.VERIFY_OWNER_ATTRIBUTE)
+    register.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["broadcast_beta", "capture_miss"])
+def test_glm_verify_declines_before_write_and_falls_back_once(glm_case, monkeypatch, reason):
+    layer, values = glm_case
+    verify.prepare_kda_verify([layer])
+    verify.register_kda_verify({"glm": layer}, warmup=False)
+    owner = getattr(values["correction_cache"], verify.VERIFY_OWNER_ATTRIBUTE)
+    if reason == "broadcast_beta":
+        values["raw_beta"] = values["raw_beta"][:, :1].expand_as(values["raw_beta"])
+        monkeypatch.setattr(owner.kernel, "executor", Mock(side_effect=AssertionError("unsupported layout")))
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(owner.kernel, "compile", Mock(side_effect=AssertionError("compile during capture")))
+    monkeypatch.setattr(owner, "output", Mock(side_effect=AssertionError("borrowed output on decline")))
+    values["out"] = None
+    tensors = [v for v in values.values() if isinstance(v, torch.Tensor)]
+    before = [v.clone() for v in tensors]
+    fallback = create_autospec(verify._fallback_verify, return_value=values["v"])
+    monkeypatch.setattr(verify, "_fallback_verify", fallback)
+    assert verify.kda_recoverssm_verify(**values) is values["v"]
+    fallback.assert_called_once()
+    assert fallback.call_args.args[4] is values["raw_beta"]
+    assert fallback.call_args.kwargs["out"] is None
+    for actual, original in zip(tensors, before):
+        torch.testing.assert_close(actual, original, rtol=0, atol=0, equal_nan=True)
+
+
+def test_glm_verify_propagates_launch_errors_without_repeating_writes(glm_case, monkeypatch):
+    layer, values = glm_case
+    verify.prepare_kda_verify([layer])
+    verify.register_kda_verify({"glm": layer}, warmup=False)
+    owner = getattr(values["correction_cache"], verify.VERIFY_OWNER_ATTRIBUTE)
+    launch = Mock(side_effect=RuntimeError("launch failed"))
+    monkeypatch.setattr(owner.kernel, "executor", Mock(return_value=launch))
+    fallback = Mock()
+    monkeypatch.setattr(verify, "_fallback_verify", fallback)
+    with pytest.raises(RuntimeError, match="launch failed"):
+        verify.kda_recoverssm_verify(**values)
+    launch.assert_called_once()
+    fallback.assert_not_called()
 
 
 def test_commit_capture_miss_does_not_compile(monkeypatch):

@@ -521,12 +521,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
             max_num_seqs = vllm_config.scheduler_config.max_num_seqs
             chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
-            # The merged projection leaves beta between QKV and the two gate inputs.
-            self.recoverssm_beta_stride = (
-                self.local_num_heads
-                if self.projection_tp is not None
-                else 3 * self.local_projection_size + self.local_num_heads + 2 * self.head_dim
-            )
             # Preserve decay and normalized-key precision across both verify paths.
             self.recoverssm_records = KDARecords.allocate(
                 max_num_seqs,

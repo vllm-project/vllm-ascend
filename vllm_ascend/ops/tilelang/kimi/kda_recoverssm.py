@@ -48,7 +48,6 @@ class VerifyLayout:
     window: int
     state_row_stride: int
     cube_cores: int
-    beta_stride: int
     record_dtype: torch.dtype
 
 
@@ -93,7 +92,6 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
                 packed_qkv=key.packed,
                 index_stride=key.index_stride,
                 gate_token_stride=key.gate_stride,
-                beta_stride=layout.beta_stride,
                 fp32_records=layout.record_dtype == torch.float32,
             )
             self._compiled_cache[key] = tilelang.compile(
@@ -130,10 +128,8 @@ class KDAParallelVerify:
         window: int,
         device: torch.device,
         *,
-        beta_stride: int | None = None,
         record_dtype: torch.dtype = torch.bfloat16,
     ):
-        self.beta_stride = heads if beta_stride is None else beta_stride
         self.record_dtype = record_dtype
         self.capacity, self.heads, self.window = capacity, heads, window
         self.device = device
@@ -153,21 +149,12 @@ class KDAParallelVerify:
             ),
         )
 
-    def output(self, value: torch.Tensor) -> torch.Tensor | None:
+    def output(self, value: torch.Tensor) -> torch.Tensor:
         """Borrow output storage until the next Verify in this execution slot.
 
         Callers consume the result on the model stream before the next layer.
         Workspace lanes and ubatches retain separate addresses for replay.
         """
-        if (
-            value.ndim != 4
-            or value.shape[0] != 1
-            or value.shape[2:] != (self.heads, HEAD_DIM)
-            or not 0 < value.shape[1] <= self.capacity * self.window
-            or value.device != self.device
-            or value.dtype != torch.bfloat16
-        ):
-            return None
         return self._output_buffer()[:, : value.shape[1]]
 
     def _workspace(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -203,7 +190,6 @@ class KDAParallelVerify:
             self.window,
             state.stride(0) // HEAD_DIM,
             self.cube_cores,
-            self.beta_stride,
             self.record_dtype,
         )
 
@@ -244,22 +230,21 @@ class KDAParallelVerify:
         decay,
         normalized_key,
     ):
-        layout = self.layout(state)
-        if layout is None or not self._eligible(
+        kernel = self.kernel
+        if kernel is None or kernel.layout != self.layout(state):
+            return None
+        if not self._eligible(
             q, k, v, raw_g, beta, a_log, bias, correction, kg, starts, indices, out, decay, normalized_key
         ):
             return None
-        kernel = self.kernel
-        if kernel is None or kernel.layout != layout:
-            if torch.npu.is_current_stream_capturing():
-                return None
-            self.kernel = kernel = VerifyKernel(layout)
         batch, tokens = indices.shape[0], q.shape[1]
         packed = q.stride(1) == VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM
         key = VerifyCompileKey(packed, indices.stride(0), raw_g.stride(1), lower_bound is not None)
         executor = kernel.executor(key)
         if executor is None:
             return None
+        if out is None:
+            out = self.output(v)
         if packed:
             q = q.as_strided(
                 (1, tokens, VERIFY_QKV_PROJECTIONS * self.heads, HEAD_DIM),
@@ -271,7 +256,7 @@ class KDAParallelVerify:
                 ),
             )
             k = v = q
-        total_rows = (state.shape[0] - 1) * layout.state_row_stride + self.heads * HEAD_DIM
+        total_rows = (state.shape[0] - 1) * kernel.layout.state_row_stride + self.heads * HEAD_DIM
         state_flat = state.as_strided((total_rows, HEAD_DIM), (HEAD_DIM, 1))
         if self.record_dtype == torch.float32:
             # GLM exchanges both tensors on chip. The two unused JIT arguments share an existing buffer.
@@ -323,12 +308,15 @@ class KDAParallelVerify:
             or bias.numel() != heads * HEAD_DIM
             or correction.shape != (self.capacity, heads, window, HEAD_DIM)
             or kg.shape != (self.capacity, heads, window, 2 * HEAD_DIM)
-            or out.shape != v.shape
         ):
             return False
         if any(t is None or t.device != self.device or t.dtype != self.record_dtype for t in (decay, normalized_key)):
             return False
-        tensors = (q, k, v, raw_g, beta, kg, out)
+        if out is not None and (
+            out.shape != v.shape or out.device != v.device or out.dtype != v.dtype or not out.is_contiguous()
+        ):
+            return False
+        tensors = (q, k, v, raw_g, beta, kg)
         if any(t is None or t.device != self.device or t.dtype != torch.bfloat16 for t in tensors):
             return False
         if any(t.device != self.device or t.dtype != torch.float32 for t in (a_log, bias, correction)):
@@ -339,9 +327,11 @@ class KDAParallelVerify:
             return False
         if starts.dtype != torch.int32 or starts.stride(0) != 1 or indices.dtype != torch.int32:
             return False
-        if beta.stride()[1:] != (self.beta_stride, 1):
+        if beta.stride(2) != 1 or beta.stride(1) < heads:
             return False
-        if not all(t.is_contiguous() for t in (a_log, bias, correction, kg, out, decay, normalized_key)):
+        if self.record_dtype == torch.bfloat16 and beta.stride(1) != heads:
+            return False
+        if not all(t.is_contiguous() for t in (a_log, bias, correction, kg, decay, normalized_key)):
             return False
         if decay.shape != correction.shape or normalized_key.shape != correction.shape:
             return False
@@ -377,7 +367,7 @@ def _launch_kda_recoverssm_verify(
     query_start_loc: torch.Tensor,
     state_indices: torch.Tensor,
     spec_query_len: int,
-    out: torch.Tensor,
+    out: torch.Tensor | None,
     decay_cache: torch.Tensor | None = None,
     normalized_key_cache: torch.Tensor | None = None,
     *,
@@ -424,25 +414,24 @@ def prepare_kda_verify(layers: Sequence[object]) -> None:
             continue
         correction = records.correction
         capacity, heads, window, dim = correction.shape
-        beta_stride = getattr(layer, "recoverssm_beta_stride", None)
-        is_glm = beta_stride is not None
-        supported_windows = (GLM_WINDOW,) if is_glm else (4, 8)
-        record_dtype = torch.float32 if is_glm else torch.bfloat16
+        record_dtype = torch.float32 if window == GLM_WINDOW else torch.bfloat16
+        decay = getattr(records, "decay_cache", None)
+        normalized_key = getattr(records, "normalized_key_cache", None)
         if (
             correction.dtype != torch.float32
             or records.key_gate.dtype != torch.bfloat16
             or dim != HEAD_DIM
             or not 0 < heads <= MAX_VERIFY_HEADS
-            or window not in supported_windows
+            or window not in (4, GLM_WINDOW, 8)
+            or (decay is not None and decay.dtype != record_dtype)
+            or (normalized_key is not None and normalized_key.dtype != record_dtype)
         ):
             continue
         if getattr(correction, VERIFY_OWNER_ATTRIBUTE, None) is None:
             setattr(
                 correction,
                 VERIFY_OWNER_ATTRIBUTE,
-                KDAParallelVerify(
-                    capacity, heads, window, correction.device, beta_stride=beta_stride, record_dtype=record_dtype
-                ),
+                KDAParallelVerify(capacity, heads, window, correction.device, record_dtype=record_dtype),
             )
 
 
@@ -458,6 +447,8 @@ def register_kda_verify(layers: Mapping[str, Any], *, warmup: bool = True) -> No
         cache = getattr(layer, "kv_cache", None)
         if not isinstance(cache, (tuple, list)) or len(cache) != 2:
             raise RuntimeError("TileLang KDA Verify requires KV binding before registration.")
+        if hasattr(correction, TILELANG_COMMIT_ATTRIBUTE):
+            delattr(correction, TILELANG_COMMIT_ATTRIBUTE)
         owner.bind(cache[1], kernels)
         if owner.kernel is None:
             logger.warning_once("TileLang KDA Verify checkpoint layout is unsupported; using the existing verifier.")
@@ -520,18 +511,15 @@ def kda_recoverssm_verify(
     )
     owner = getattr(correction_cache, VERIFY_OWNER_ATTRIBUTE, None)
     if owner is not None:
-        if out is None:
-            out = owner.output(v)
-        if out is not None:
-            result = _launch_kda_recoverssm_verify(
-                *arguments,
-                out=out,
-                decay_cache=decay_cache,
-                normalized_key_cache=normalized_key_cache,
-                owner=owner,
-            )
-            if result is not None:
-                return result
+        result = _launch_kda_recoverssm_verify(
+            *arguments,
+            out=out,
+            decay_cache=decay_cache,
+            normalized_key_cache=normalized_key_cache,
+            owner=owner,
+        )
+        if result is not None:
+            return result
     return _fallback_verify(
         *arguments,
         out=out,
@@ -814,7 +802,6 @@ def _make_kda_verify_kernel(
     packed_qkv: bool = False,
     index_stride: int = 1,
     gate_token_stride: int = 0,
-    beta_stride: int = 0,
     fp32_records: bool = False,
 ):
     import tilelang.ascend.language as T
@@ -919,7 +906,6 @@ def _make_kda_verify_kernel(
         else:
             T.copy(checkpoint[first : first + HEAD_DIM, 0:HEAD_DIM], state_tile)
 
-    beta_stride = beta_stride or num_heads
     record_dtype = "float32" if fp32_records else "bfloat16"
     assert window_size in (4, GLM_WINDOW, 8) and num_heads > 0 and state_row_stride >= num_heads * HEAD_DIM
     state_total_rows = T.dynamic("state_total_rows")
@@ -992,6 +978,8 @@ def _make_kda_verify_kernel(
             ],
         )
     total_tokens = T.dynamic("total_tokens")
+    # GLM uses a merged projection in pure decode and gathered rows in mixed batches.
+    beta_stride = T.dynamic("beta_stride") if fp32_records else num_heads
     scratch_shape = (num_heads,) if fp32_records else (actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM)
 
     @T.prim_func

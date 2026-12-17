@@ -944,7 +944,7 @@ def test_sample_tokens_closes_dump_cycle_on_last_rank():
 def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights, with_kda):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
-    layers = {"kda": SimpleNamespace(_requires_kda_state_copy=True)} if with_kda else {}
+    layers = {"kda": SimpleNamespace(recoverssm_records=object())} if with_kda else {}
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL, static_forward_context=layers)
     runner.device = torch.device("cpu")
     runner.model_memory_usage = 1000
@@ -1851,10 +1851,11 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
 
 
 @pytest.mark.parametrize("warmup_enabled", [False, True])
-def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled):
+@pytest.mark.parametrize("requires_state_copy", [False, True])
+def test_initialize_kv_cache_registers_kda_verify_after_binding(warmup_enabled, requires_state_copy):
     """The runner supplies the bound layout and warmup flag to the backend."""
     runner = _make_runner()
-    layer = SimpleNamespace(_requires_kda_state_copy=True)
+    layer = SimpleNamespace(_requires_kda_state_copy=requires_state_copy, recoverssm_records=object())
     layers = {"kda": layer}
     runner.compilation_config = SimpleNamespace(static_forward_context=layers)
     runner.vllm_config = SimpleNamespace(
