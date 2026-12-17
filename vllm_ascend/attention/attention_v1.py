@@ -1432,7 +1432,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     scale=self.scale,
                     sparse_mode=0,
                 )
-                output[begin:end].copy_(result)
+                block_output = output[begin:end]
+                block_output.copy_(result.view_as(block_output))
                 next_token = last + 1
             if next_token != length:
                 raise RuntimeError("Block-bidirectional ranges must cover the uncached prompt")

@@ -762,7 +762,7 @@ class TestAscendAttentionBackendImpl(TestBase):
                     return output.zero_()
 
                 def block_attention(block_query, *args, **kwargs):
-                    return torch.ones_like(block_query), None
+                    return block_query.flatten(1), None
 
                 with (
                     patch.object(self.impl, "forward_fused_infer_attention", side_effect=standard_attention) as regular,
@@ -772,7 +772,7 @@ class TestAscendAttentionBackendImpl(TestBase):
 
                 self.assertEqual(regular.call_count, len(query_offsets) - 1)
                 self.assertEqual([call.kwargs["actual_seq_lengths_kv"] for call in fused.call_args_list], [[2], [3]])
-                self.assertTrue(torch.equal(result[:3], torch.ones_like(query[:3])))
+                self.assertTrue(torch.equal(result[:3], query[:3]))
                 self.assertTrue(torch.equal(result[3:], torch.zeros_like(query[3:])))
 
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
