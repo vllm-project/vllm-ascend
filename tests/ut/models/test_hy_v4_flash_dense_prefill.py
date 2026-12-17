@@ -12,13 +12,14 @@ pytest.importorskip(
     reason="HY4 Flash requires the paired vLLM main revision",
 )
 
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES  # noqa: E402
 from vllm_ascend.models.hy_v4_flash import attention  # noqa: E402
 from vllm_ascend.models.hy_v4_flash import attention_backend as backend  # noqa: E402
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import dequantize_c8_rows  # noqa: E402
 
 # Keep the reference workload independent of the backend's tuning constants.
 _GROUP_SIZE = 4
-_RECALL_GROUPS = 512  # Includes the query's own group.
-_RECALL_KEYS = _GROUP_SIZE * _RECALL_GROUPS
+_RECALL_KEYS = 2048  # Includes the query's own group.
 _FIRST_SPARSE_LENGTH = _RECALL_KEYS + 1
 _HISTORY_LIMIT = 8192  # Rows in the shared history at the standard HY4 KV width.
 _PREFIX = 7
@@ -26,7 +27,7 @@ _PREFIX = 7
 
 def _layer(indexed=True):
     return SimpleNamespace(
-        indexer=SimpleNamespace(ratio=_GROUP_SIZE, budget=_RECALL_GROUPS - 1) if indexed else None,
+        indexer=SimpleNamespace(ratio=_GROUP_SIZE, budget=_RECALL_KEYS // _GROUP_SIZE - 1) if indexed else None,
         window=5,
         scale=0.5,
         kv_width=4,
@@ -114,10 +115,13 @@ def test_dense_prefill_reuses_history(indexed, chunk, gemm):
 
 def test_window_prefill_limits_chunk_gather():
     layer = _layer(indexed=False)
+    # One MiB fits 32 queries with eight keys per query and 1024 FP32 values per key.
+    layer.window = _PREFIX + 1
+    layer.kv_width = 1024
     chunk = 32
     n = chunk + 1
     layer.topk_snapshot = torch.full((n, layer.window), -1, dtype=torch.long)
-    with patch.object(backend, "_WINDOW_PREFILL_MAX_GATHER_ELEMENTS", chunk * layer.window * layer.kv_width):
+    with patch.object(backend, "_WINDOW_PREFILL_MAX_GATHER_MIB", 1):
         assert _run(layer, n) == [chunk, 1]
     expected = torch.arange(_PREFIX, _PREFIX + n)[:, None] + torch.arange(1 - layer.window, 1)
     torch.testing.assert_close(layer.topk_snapshot, expected)
@@ -125,18 +129,19 @@ def test_window_prefill_limits_chunk_gather():
 
 def test_window_prefill_chunk_uses_layer_dimensions():
     layer = _layer(indexed=False)
-    layer.kv_width = 512 + 64
-    layer.window = 512
+    # Use a nonstandard shape to catch assumptions about the model dimensions.
+    layer.kv_width = 768
+    layer.window = 384
     seq_len = 2 * layer.window
-    assert backend._window_prefill_chunk(layer, seq_len) == 128
+    assert backend._dense_prefill_chunk(layer, seq_len) == 128
 
     layer.window *= 2
-    assert backend._window_prefill_chunk(layer, seq_len) == 64
+    assert backend._dense_prefill_chunk(layer, seq_len) == 64
     # A short history still gathers only the available keys.
-    assert backend._window_prefill_chunk(layer, seq_len // 2) == 128
+    assert backend._dense_prefill_chunk(layer, seq_len // 2) == 128
 
     layer.kv_width *= 2
-    assert backend._window_prefill_chunk(layer, seq_len) == 32
+    assert backend._dense_prefill_chunk(layer, seq_len) == 32
 
 
 def test_dense_prefill_leaves_other_paths_alone():
@@ -155,7 +160,7 @@ def test_dense_prefill_leaves_other_paths_alone():
 def test_wide_dense_prefill_limits_chunk_gather():
     layer = _layer()
     # The custom indexer recalls the whole history even past the normal limit.
-    layer.indexer.budget = 2 * _RECALL_GROUPS
+    layer.indexer.budget += 1
     fallback = [16, 16, 1]
     n = sum(fallback)
     assert _run(layer, n, prefix=_FIRST_SPARSE_LENGTH - n) == fallback
@@ -189,8 +194,8 @@ def test_sparse_prefill_reads(seq_len, fused, chunks, reads, first_key):
 
 def test_sparse_prefill_limits():
     layer = _layer()
-    latent_dim, rope_dim = 512, 64
-    layer.kv_width = latent_dim + rope_dim
+    packed_row = torch.zeros(1, C8_ROW_BYTES, dtype=torch.uint8)
+    layer.kv_width = dequantize_c8_rows(packed_row).shape[-1]
     chunk = 64
     plan = backend._sparse_prefill_plan
     assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=False) == (True, chunk)
@@ -201,17 +206,18 @@ def test_sparse_prefill_limits():
         assert plan(layer, chunk, _HISTORY_LIMIT // 2, use_c8_indexer=False) == (True, chunk // 2)
         assert plan(layer, chunk, _HISTORY_LIMIT // 2 + 1, use_c8_indexer=False) == (False, chunk // 2)
     # Twice as many candidates must halve the chunk even with a shared history.
-    layer.indexer.budget = 2 * _RECALL_GROUPS - 1
+    layer.indexer.budget = 2 * (layer.indexer.budget + 1) - 1
     assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=False) == (True, chunk // 2)
     assert plan(layer, chunk, _HISTORY_LIMIT + 1, use_c8_indexer=False) == (False, chunk // 2)
 
 
-@pytest.mark.parametrize("num_queries, local_heads", [(1024, 4), (1024, 8), (512, 4)])
-def test_dense_prefill_gemm_limits(num_queries, local_heads):
+@pytest.mark.parametrize(
+    "num_queries, local_heads, max_keys",
+    [(1024, 4, 4096), (1024, 8, 2048), (256, 8, 8192)],
+)
+def test_dense_prefill_gemm_limits(num_queries, local_heads, max_keys):
     layer = _layer()
-    # Test the score limit independently of the indexed fallback's key limit.
-    max_score_elements = 4 * 2048 * 2048  # Reference shape in local heads × queries × keys.
-    max_keys = max_score_elements // (local_heads * num_queries)
+    # Each shape fills the score budget exactly. One more key must fall back.
     query_shape = (num_queries, local_heads, layer.kv_width)
     query = SimpleNamespace(device=torch.device("meta"), dtype=torch.bfloat16, shape=query_shape)
     kv = torch.empty(max_keys + 1, layer.kv_width, device="meta")
