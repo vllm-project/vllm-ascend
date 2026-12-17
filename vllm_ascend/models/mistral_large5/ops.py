@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tensor operations for the Nano BF16 reference path."""
+
+import torch
+import torch.nn.functional as F
+
+
+def causal_conv(x, history, weight):
+    """Filter real tokens before expanding the Householder steps."""
+    inputs = torch.cat((history.T, x))
+    width = weight.size(1)
+    windows = inputs.unfold(0, width, 1)
+    output = (windows.float() * weight.float()).sum(-1)
+    return F.silu(output).to(x.dtype), inputs[1 - width :].T
+
+
+def gdp_decode(q, k, v, log_decay, beta, state):
+    """One token per request. State is [requests, heads, value_dim, key_dim]."""
+
+    def normalize(x):
+        x = x.float()
+        return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
+
+    state = state * log_decay.exp()[..., None, None]
+    for step in range(k.size(2)):
+        key = normalize(k[:, :, step])
+        prediction = (state * key.unsqueeze(-2)).sum(-1)
+        error = (v[:, :, step].float() - prediction) * beta[:, :, step, None]
+        state = state + error.unsqueeze(-1) * key.unsqueeze(-2)
+    output = (state * normalize(q).unsqueeze(-2)).sum(-1) * (q.size(-1) ** -0.5)
+    return output.to(q.dtype), state
+
+
+def expert_shard(weight, scale, projection, rank, tp_size):
+    """Slice W1 along output rows and W2 along whole 32-value MX groups."""
+    if projection not in ("w1", "w2"):
+        raise ValueError(f"Unexpected Nano expert projection {projection}")
+    if weight.dtype != torch.uint8 or scale.dtype != torch.uint8:
+        raise ValueError("Expected packed MXFP4 and E8M0 bytes")
+    if weight.ndim != 2 or scale.shape != (weight.size(0), weight.size(1) // 16) or weight.size(1) % 16:
+        raise ValueError("Invalid MXFP4 weight/scale geometry")
+    dim = 0 if projection == "w1" else 1
+    if scale.size(dim) % tp_size:
+        raise ValueError("TP split crosses an MXFP4 scale group")
+    return weight.chunk(tp_size, dim)[rank].contiguous(), scale.chunk(tp_size, dim)[rank].contiguous()
+
+
+def route_tokens(x, ids, num_experts):
+    """Sort token/expert pairs into contiguous groups for both grouped matmuls."""
+    top_k = ids.size(1)
+    # Upstream marks padding with -1 and zero routing weights. Give those
+    # rows a valid group so that the scatter and inverse permutation stay total.
+    ids = ids.flatten().long().clamp_min(0)
+    order = ids.argsort()
+    counts = torch.zeros(num_experts, device=x.device, dtype=torch.int32)
+    counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
+    return x.index_select(0, order // top_k), order, counts.cumsum(0, dtype=torch.int64)
+
+
+def combine_tokens(output, order, scores):
+    restored = torch.empty_like(output).index_copy_(0, order, output)
+    weighted = restored.view(*scores.shape, -1).float() * scores.unsqueeze(-1)
+    return weighted.sum(1).to(output.dtype)

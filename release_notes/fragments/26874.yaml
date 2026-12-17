@@ -1,0 +1,8 @@
+pr: 26874
+entries:
+  - category: feature
+    text: >-
+      Mistral 5 Nano (NemoChonk) has an experimental BF16 text path with a vLLM
+      revision that includes MistralLarge5. Use --language-model-only --enforce-eager
+      --dtype bfloat16 --no-enable-prefix-caching --max-model-len 2048.
+      Allow memory for the routed experts to expand from MXFP4 to BF16 at load time.
