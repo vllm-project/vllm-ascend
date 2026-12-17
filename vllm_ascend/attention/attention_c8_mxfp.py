@@ -49,6 +49,7 @@ from vllm_ascend.attention.utils import (
     notify_kv_cache_written,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
 
 if TYPE_CHECKING:
@@ -701,6 +702,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
+        query_scale_layout: str | None = None,
     ) -> torch.Tensor:
         """One QFA call per step for the whole batch (decode + prefill alike).
 
@@ -751,7 +753,10 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
 
         # Both operators have to agree on the q scale layout: it is what
         # picks the kernel, and the metadata plan is computed for that kernel.
-        query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
+        if query_scale_layout is None:
+            query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
+        else:
+            layout_q_descale = query_scale_layout
 
         qfa_metadata = self._get_qfa_metadata(
             attn_metadata,
@@ -866,6 +871,42 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             )
 
         wait_for_kv_layer_from_connector(layer.layer_name)
+
+        num_tokens = attn_metadata.num_actual_tokens
+        max_query_len = attn_metadata.max_query_len or num_tokens
+        fusion_enabled = get_ascend_config().ascend_fusion_config.c8_mxfp_fused_prep
+        if fusion_enabled:
+            from vllm_ascend.ops.triton.c8_mxfp_fused_prep import can_fuse_c8_mxfp_prep, fused_c8_mxfp_prep
+
+            cache_owner = key is not None and value is not None and self.kv_sharing_target_layer_name is None
+            if can_fuse_c8_mxfp_prep(
+                query[:num_tokens],
+                key[:num_tokens] if cache_owner else None,
+                value[:num_tokens] if cache_owner else None,
+                layer.v_cache_scale_float_reciprocal,
+                kv_cache,
+                attn_metadata,
+            ):
+                q_scale_n2tgd = 8 * max_query_len <= QFA_QSCALE_N2TGD_MAX_G_TIMES_QS
+                query_mxfp8, query_scale = fused_c8_mxfp_prep(
+                    query[:num_tokens],
+                    key[:num_tokens] if cache_owner else None,
+                    value[:num_tokens] if cache_owner else None,
+                    layer.v_cache_scale_float_reciprocal,
+                    kv_cache,
+                    attn_metadata,
+                    q_scale_n2tgd=q_scale_n2tgd,
+                )
+                if cache_owner:
+                    notify_kv_cache_written()
+                return self._forward_mxfp8_attention(
+                    query_mxfp8,
+                    query_scale,
+                    kv_cache,
+                    attn_metadata,
+                    output,
+                    query_scale_layout=QFA_LAYOUT_N2TGD if q_scale_n2tgd else QFA_LAYOUT_TND,
+                )
 
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(
             query[: attn_metadata.num_actual_tokens],
