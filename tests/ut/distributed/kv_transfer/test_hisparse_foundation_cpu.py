@@ -224,6 +224,7 @@ def shared_offload_sdk(monkeypatch):
     sdk = NS(
         OffloadConfig=NS,
         Scene=NS(SHARED="shared"),
+        OFFLOAD_FLAG_HOST_SHM=1,
         initialize=initialize,
         empty=allocate,
         get_dva=get_dva,
@@ -249,13 +250,13 @@ def test_single_rank_memfabric_offload_uses_shared_scene(shared_offload_sdk):
 
 
 def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared_offload_sdk):
-    _, group, configs, allocations, dva_queries = shared_offload_sdk
+    sdk, group, configs, allocations, dva_queries = shared_offload_sdk
     leader = host_pool.MemFabricSharedHostRegion([32, 64], group=group)
     group.rank_in_group = 1
     follower = host_pool.MemFabricSharedHostRegion([32, 64], group=group)
     assert allocations == [1024**3]
     assert [config.alloc_size for config in configs] == [1024**3, 0]
-    assert all(not getattr(config, "flags", 0) for config in configs)
+    assert all(config.flags == sdk.OFFLOAD_FLAG_HOST_SHM for config in configs)
     assert all(config.scene == "shared" for config in configs)
     assert [config.rank_id for config in configs] == [0, 1]
     assert all(config.world_size == 2 for config in configs)
@@ -489,7 +490,7 @@ def test_memfabric_host_pool_releases_arena(monkeypatch, device_address, legacy)
         get_dva=lambda addr: device_address,
         uninitialize=lambda: released.append(True),
     )
-    offload = NS(OffloadConfig=NS, Scene=NS(LOCAL=0, SHARED=1))
+    offload = NS(OffloadConfig=NS, Scene=NS(LOCAL=0, SHARED=1), OFFLOAD_FLAG_HOST_SHM=1)
     if legacy:
         vars(offload).update(vars(arena))
     else:
@@ -514,6 +515,7 @@ def test_memfabric_host_pool_releases_arena(monkeypatch, device_address, legacy)
 
     (config,) = initialized
     assert config.scene == offload.Scene.SHARED
+    assert config.flags == offload.OFFLOAD_FLAG_HOST_SHM
     assert config.world_size == 1 and config.rank_id == 0
     assert config.store_url == "tcp://127.0.0.1:12345"
     assert released == [True]
