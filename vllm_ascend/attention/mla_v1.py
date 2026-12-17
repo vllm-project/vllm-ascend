@@ -4053,6 +4053,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
         attn_metadata: M,
         output: torch.Tensor | None = None,
+        *,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
         if attn_metadata is None:
@@ -4080,8 +4082,12 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         # Inputs and outputs may be padded for CUDA graphs
         output_padded = output
-        o_proj_input_shape = (_EXTRA_CTX.num_tokens, self.num_heads * self.v_head_dim)
-        o_proj_input = torch.zeros(o_proj_input_shape, dtype=hidden_states.dtype, device=hidden_states.device)
+        if skip_o_proj:
+            # Write directly into the caller's buffer and leave graph padding zeroed.
+            o_proj_input = output.zero_()
+        else:
+            o_proj_input_shape = (_EXTRA_CTX.num_tokens, self.num_heads * self.v_head_dim)
+            o_proj_input = torch.zeros(o_proj_input_shape, dtype=hidden_states.dtype, device=hidden_states.device)
 
         gate = None
         # ``use_output_gate`` is True whenever a standalone ``g_proj`` exists on
@@ -4218,8 +4224,8 @@ class AscendMLAImpl(MLAAttentionImpl):
                     self._load_context_chunk(kv_cache, attn_metadata, i, self.qk_rope_head_dim, torch.bfloat16)
         if gate is not None:
             flash_attention_gate(o_proj_input, gate)
-        # O proj
-        output[...] = self.o_proj(o_proj_input)[0]
+        if not skip_o_proj:
+            output[...] = self.o_proj(o_proj_input)[0]
 
         del o_proj_input
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
