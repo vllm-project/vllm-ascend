@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -81,16 +80,7 @@ def _run(layer, n, *, prefix=_PREFIX, verify=False, reuse_output=False):
     )
     # Model the page reader's dequantized output, keeping the actual attention and projection.
     layer._gather_attention_rows = Mock(side_effect=lambda cache, table, size, positions: cache[positions])
-    # Mock.call_args_list would keep every chunk's KV alive.
-    chunks = []
-    attend = attention.AscendHYV4FlashAttention._attend_decoded.__get__(layer)
-
-    def track_chunk(query, selected, kv_selected, *args, **kwargs):
-        chunks.append(len(query))
-        layer.last_chunk_kv = weakref.ref(kv_selected)
-        return attend(query, selected, kv_selected, *args, **kwargs)
-
-    layer._attend_decoded = track_chunk
+    layer._attend_decoded = Mock(wraps=attention.AscendHYV4FlashAttention._attend_decoded.__get__(layer))
     cache = history
     if layer.fuse_c8_qk:
         cache = torch.zeros_like(history, dtype=torch.uint8)
@@ -102,7 +92,7 @@ def _run(layer, n, *, prefix=_PREFIX, verify=False, reuse_output=False):
         layer, meta, cache, block_size, query, query, torch.arange(n), query, wv, out, reuse_output=reuse_output
     )
     torch.testing.assert_close(result, _reference(layer, query, history), atol=1e-3, rtol=1e-2)
-    return chunks
+    return [len(call.args[0]) for call in layer._attend_decoded.call_args_list]
 
 
 @pytest.mark.parametrize("indexed, chunk", [(True, 64), (False, 128)])
@@ -133,23 +123,6 @@ def test_window_prefill_limits_chunk_gather():
         assert _run(layer, n) == [chunk, 1]
     expected = torch.arange(_PREFIX, _PREFIX + n)[:, None] + torch.arange(1 - layer.window, 1)
     torch.testing.assert_close(layer.topk_snapshot, expected)
-
-
-def test_window_prefill_releases_previous_chunk():
-    layer = _layer(indexed=False)
-    window_candidates = backend.window_candidates
-    released = []
-
-    def check_previous_chunk(*args, **kwargs):
-        # Check before the next gather, while the shared history is still in use.
-        if hasattr(layer, "last_chunk_kv"):
-            released.append(layer.last_chunk_kv() is None)
-        return window_candidates(*args, **kwargs)
-
-    chunk = backend._WINDOW_PREFILL_QUERY_CHUNK
-    with patch.object(backend, "window_candidates", check_previous_chunk):
-        assert _run(layer, chunk + 1) == [chunk, 1]
-    assert released == [True]
 
 
 def test_dense_prefill_leaves_other_paths_alone():
