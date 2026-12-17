@@ -1040,6 +1040,64 @@ class TestAscendAttentionBackendImpl(TestBase):
         encoder_attention.assert_called_once()
         torch.testing.assert_close(result, encoder_output)
 
+    def test_gemma4_sliding_window_image_prefill(self):
+        # A decode row followed by two images in one prompt. The first image
+        # starts in cached history. Neither image may see the text after it.
+        config = self.mock_vllm_config
+        config.speculative_config = None
+        config.model_config.max_model_len = 128
+        config.model_config.runner_type = "generate"
+        config.model_config.hf_config.model_type = "gemma4_unified"
+        config.parallel_config.decode_context_parallel_size = 1
+        self.impl.sliding_window = 4
+        self.layer.use_mm_prefix = True
+        self.layer.mm_prefix_clamp_sliding_window = True
+        offsets = torch.tensor([0, 1, 9])
+        common = AscendCommonAttentionMetadata(
+            query_start_loc=offsets,
+            query_start_loc_cpu=offsets,
+            seq_lens=torch.tensor([6, 10]),
+            seq_lens_cpu=torch.tensor([6, 10]),
+            num_computed_tokens_cpu=None,
+            num_reqs=2,
+            num_actual_tokens=9,
+            max_query_len=8,
+            max_seq_len=10,
+            block_table_tensor=torch.tensor([[1], [0]], dtype=torch.int32),
+            slot_mapping=torch.arange(9),
+            attn_state=AscendAttentionState.ChunkedPrefill,
+            mm_req_doc_ranges={0: [(1, 3)], 1: [(1, 4), (6, 8)]},
+        )
+        builder = AscendAttentionMetadataBuilder(None, None, config, torch.device("cpu"))
+        metadata = builder.build(0, common)
+        query = torch.arange(9).view(9, 1, 1).expand(9, 8, 64).float()
+        cache = (torch.empty(2, 128, 8, 64), torch.empty(2, 128, 8, 64))
+
+        def fia(query, next_tokens, **kwargs):
+            if not next_tokens:
+                return torch.zeros_like(query), None
+            self.assertEqual(kwargs["actual_seq_lengths"], [3, 6])
+            self.assertEqual(kwargs["actual_seq_lengths_kv"], [5, 9])
+            self.assertEqual(kwargs["block_table"].tolist(), [[0], [0]])
+            self.assertEqual((kwargs["sparse_mode"], kwargs["pre_tokens"], next_tokens), (4, 3, 2))
+            return query, None
+
+        with (
+            patch.object(attn_module, "_EXTRA_CTX", MagicMock(capturing=False)),
+            patch("torch_npu.npu_fused_infer_attention_score", side_effect=fia),
+        ):
+            result = self.impl.forward(self.layer, query, None, None, cache, metadata, torch.empty_like(query))
+            self.assertEqual(result[:, 0, 0].tolist(), [0, 1, 2, 3, 0, 5, 6, 7, 0])
+            self.layer.use_mm_prefix = False
+            unchanged = self.impl.forward(self.layer, query, None, None, cache, metadata, torch.empty_like(query))
+            self.assertEqual(unchanged.count_nonzero(), 0)
+
+        common.mm_req_doc_ranges = {1: [(0, 1), (10, 12)]}
+        self.assertIsNone(builder.build(0, common).vision_prefill)
+        common.mm_req_doc_ranges = {1: [(8, 10)]}
+        with self.assertRaisesRegex(ValueError, "cannot be split"):
+            builder.build(0, common)
+
     def test_forward_empty_pcp_rank_updates_cache_without_calling_eager_fia(self):
         query = torch.zeros(1, 8, 64)
         output = torch.ones_like(query)
