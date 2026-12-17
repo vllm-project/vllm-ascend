@@ -143,7 +143,7 @@ def verify_and_update_config(cls, vllm_config) -> None:
         min_block_size = cdiv(mamba_raw_page_size, attn_token_page_size)
         requested_block_size = cache_config.block_size or kernel_block_size
         attn_block_size = alignment_tokens * cdiv(max(requested_block_size, min_block_size), alignment_tokens)
-        if sfa_c8_packed:
+        if sfa_c8_packed or sfa_fp4_packed:
             # The packed C8 page must cover the mamba state page, otherwise
             # the page-strided KV view gains a per-block hole and the CANN
             # operator's AutoContiguous copies the whole KV pool once per
@@ -151,11 +151,8 @@ def verify_and_update_config(cls, vllm_config) -> None:
             # formula derives from min_block_size alone (544 -> 640 for
             # GLM-5.3-Flash); cap larger requests at it, since they only
             # coarsen scheduling granularity without adding coverage.
-            c8_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
-            attn_block_size = min(attn_block_size, c8_block_size)
-        if sfa_fp4_packed:
-            fp4_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
-            attn_block_size = min(attn_block_size, fp4_block_size)
+            packed_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
+            attn_block_size = min(attn_block_size, packed_block_size)
         if cache_config.block_size != attn_block_size:
             cache_config.block_size = attn_block_size
             logger.info(
