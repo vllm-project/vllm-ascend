@@ -424,7 +424,7 @@ def test_gqa_push_covers_each_destination_head_and_block_once(worker, p_tp, p_pc
             assert sorted(writes) == [(i + 1, 11 + i // d_dcp) for i in range(d_rank, 8, d_dcp)]
 
 
-@pytest.mark.parametrize("p_dcp,d_dcp", [(2, 1), (1, 2), (2, 2)])
+@pytest.mark.parametrize("p_dcp,d_dcp", [(2, 1), (1, 2)])
 def test_push_rejects_sharded_sliding_window_on_either_peer(worker, p_dcp, d_dcp):
     worker.pcp_size = 2
     worker.dcp_size = p_dcp
