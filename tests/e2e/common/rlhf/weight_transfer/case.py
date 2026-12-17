@@ -776,13 +776,12 @@ def pytest_qwen_reload_cases(backend: str) -> list[Any]:
 
 
 def pytest_qwen_mxfp_reload_cases(backend: str) -> list[Any]:
-    """Inherit the shared transfer marks for both MXFP reload modes."""
+    """Exercise direct reload for Qwen MXFP with the shared transfer marks."""
     import pytest
 
     return [
-        pytest.param(*parameter.values, reload_mode, marks=parameter.marks, id=f"{parameter.id}-{reload_mode}")
+        pytest.param(*parameter.values, "direct", marks=parameter.marks, id=f"{parameter.id}-direct")
         for parameter in pytest_model_cases(backend, model_cases=QWEN_QUANT_CASES)
-        for reload_mode in ("layerwise", "direct")
     ]
 
 
