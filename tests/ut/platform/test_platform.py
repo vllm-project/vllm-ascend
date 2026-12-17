@@ -14,10 +14,13 @@ import vllm.envs as envs_vllm
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
 from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
+from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+from vllm.v1.core.sched.scheduler import Scheduler
 
 from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
@@ -52,6 +55,7 @@ from vllm_ascend.models.config import (
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,
+    _fix_incompatible_config,
     _fix_upstream_eplb_config,
     _force_fx_aot_cache,
     _install_device_id_narrowing,
@@ -3551,3 +3555,86 @@ def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
     _force_fx_aot_cache()
 
     assert warned and MEGA_AOT_ENV in warned[0]
+
+
+def _mm_prefix_vllm_config(*, is_mm_prefix_lm: bool, is_multimodal_model: bool, disable_chunked_mm_input: bool):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(is_mm_prefix_lm=is_mm_prefix_lm, multimodal_config=None),
+        cache_config=None,
+        observability_config=None,
+        scheduler_config=SimpleNamespace(
+            is_multimodal_model=is_multimodal_model,
+            disable_chunked_mm_input=disable_chunked_mm_input,
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        attention_config=None,
+        parallel_config=SimpleNamespace(enable_eplb=False),
+        compilation_config=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("is_mm_prefix_lm", "is_multimodal_model", "initial", "expected", "warns"),
+    [
+        (True, True, False, True, True),
+        (True, True, True, True, False),
+        (False, True, False, False, False),
+        (True, False, False, False, False),
+    ],
+)
+def test_fix_incompatible_config_mm_prefix_lm_disables_chunked_mm_input(
+    monkeypatch, is_mm_prefix_lm, is_multimodal_model, initial, expected, warns
+):
+    vllm_config = _mm_prefix_vllm_config(
+        is_mm_prefix_lm=is_mm_prefix_lm,
+        is_multimodal_model=is_multimodal_model,
+        disable_chunked_mm_input=initial,
+    )
+    warned: list[str] = []
+    monkeypatch.setattr(platform.logger, "warning_once", warned.append)
+    monkeypatch.setattr(platform, "_force_fx_aot_cache", lambda: None)
+
+    _fix_incompatible_config(vllm_config)
+
+    assert vllm_config.scheduler_config.disable_chunked_mm_input is expected
+    assert bool(warned) is warns
+
+
+def test_mm_prefix_lm_prevents_splitting_image_across_prefill_budget(monkeypatch):
+    vllm_config = _mm_prefix_vllm_config(
+        is_mm_prefix_lm=True,
+        is_multimodal_model=True,
+        disable_chunked_mm_input=False,
+    )
+    monkeypatch.setattr(platform, "_force_fx_aot_cache", lambda: None)
+    _fix_incompatible_config(vllm_config)
+
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.vllm_config = vllm_config
+    scheduler.scheduler_config = vllm_config.scheduler_config
+    scheduler.is_encoder_decoder = False
+    scheduler.ec_connector = None
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=512)
+
+    image = MultiModalFeatureSpec(
+        data=MultiModalKwargsItem.dummy(),
+        modality="image",
+        identifier="img-0",
+        mm_position=PlaceholderRange(offset=1973, length=115),
+    )
+    request = SimpleNamespace(
+        request_id="req-0",
+        has_encoder_inputs=True,
+        mm_features=[image],
+        get_num_encoder_embeds=lambda _idx: 115,
+        ec_transfer_params=None,
+    )
+
+    # Budget 2048 cuts across image [1973, 2088): step 1 stops before the image,
+    # step 2 schedules the complete image in a single prefill chunk.
+    enc_inputs, num_new, _, _, _ = scheduler._try_schedule_encoder_inputs(request, 0, 2048, 512)
+    assert (enc_inputs, num_new) == ([], 1973)
+
+    enc_inputs, num_new, _, _, _ = scheduler._try_schedule_encoder_inputs(request, 1973, 2048, 512)
+    assert (enc_inputs, num_new) == ([0], 2048)
