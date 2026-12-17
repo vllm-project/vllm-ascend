@@ -11,7 +11,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.utils.math_utils import round_up
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingWorker
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
@@ -24,7 +25,6 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import (
     NPUOffloadingWorker,
 )
@@ -34,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_co
     AscendOffloadingConnectorWorker,
     _canonicalize_split_cache,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def _make_config(extra_config: dict[str, object]) -> OffloadingConfig:
@@ -84,7 +85,8 @@ def test_npu_offloading_spec_uses_upstream_cpu_manager() -> None:
     spec = NPUOffloadingSpec(_make_config({"cpu_bytes_to_use": 10 * aligned_bytes_per_chunk}))
 
     assert spec.num_chunks == 10
-    assert isinstance(spec.get_manager(), CPUOffloadingManager)
+    manager = spec.get_manager() if vllm_version_is("0.35.0") else spec.get_manager(None)
+    assert isinstance(manager, CPUOffloadingManager)
 
 
 def test_npu_offloading_spec_loads_through_vllm_factory() -> None:
@@ -96,6 +98,21 @@ def test_npu_offloading_spec_loads_through_vllm_factory() -> None:
     )
 
     assert spec_cls is NPUOffloadingSpec
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main validates offloading options before spec construction")
+def test_npu_tiering_validates_shared_mmap_option() -> None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import validate_extra_config
+
+    options = {
+        "spec_name": "NPUTieringOffloadingSpec",
+        "spec_module_path": "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu",
+        "pin_shared_mmap": True,
+        "secondary_tiers": [],
+    }
+    validate_extra_config(_make_config(options))
+    with pytest.raises(ValueError, match="pin_shared_typo"):
+        validate_extra_config(_make_config({**options, "pin_shared_typo": True}))
 
 
 def test_npu_worker_reuses_upstream_worker_protocol() -> None:
@@ -124,7 +141,7 @@ def test_ascend_connector_replaces_worker_with_current_vllm_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vllm_config = object()
-    kv_cache_config = object()
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     spec = SimpleNamespace(
         replicated_layout=False,
         async_init=False,
@@ -236,7 +253,7 @@ def test_ascend_connector_worker_accepts_separate_kv_tensors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     layer_name = "model.layers.0.self_attn"
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=2,
         num_kv_heads=1,
         head_size=3,
@@ -244,7 +261,7 @@ def test_ascend_connector_worker_accepts_separate_kv_tensors(
     )
     kv_cache_config = SimpleNamespace(
         num_blocks=4,
-        kv_cache_groups=[KVCacheGroupSpec([layer_name], spec)],
+        kv_cache_groups=[KVCacheGroup.from_layers({layer_name: FullAttentionManager.layer_config(spec)})],
         kv_cache_tensors=[],
         # The connector offloads the groups vLLM selects, not all of them.
         prefix_cacheable_group_ids=(0,),
@@ -291,7 +308,7 @@ def test_ascend_connector_worker_accepts_aligned_mamba_states(
     )
     kv_cache_config = SimpleNamespace(
         num_blocks=4,
-        kv_cache_groups=[SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)],
+        kv_cache_groups=[KVCacheGroup.from_layers({layer_name: MambaManager.layer_config(spec)})],
         kv_cache_tensors=[],
         # The connector offloads the groups vLLM selects, not all of them.
         prefix_cacheable_group_ids=(0,),

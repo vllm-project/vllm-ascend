@@ -35,6 +35,58 @@ def mock_scatter_nd_update(monkeypatch):
     monkeypatch.setattr(sparse_mla.torch_npu, "npu_scatter_nd_update_", scatter, raising=False)
 
 
+@pytest.mark.parametrize("a5", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_nope_attention_bounds_dummy_query_lengths_to_query_capacity(monkeypatch, a5, return_lse):
+    query = torch.zeros(6, 2, 128)
+    cache = torch.zeros(1, 128, 1, 128)
+    indices = torch.full((6, 1, 2051), -1, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        dcp_context=SimpleNamespace(),
+        block_size=128,
+        block_table=torch.zeros(2, 1, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 6, 12], dtype=torch.int32),
+        seq_lens=torch.zeros(2, dtype=torch.int32),
+        smla_metadata=torch.zeros(1024, dtype=torch.int32) if a5 else None,
+        smla_topk_length=torch.zeros(6, 1, dtype=torch.int32),
+        smla_valid_mask=torch.ones(6, 1, dtype=torch.bool),
+        smla_sinks=torch.ones(2),
+    )
+    metadata.smla_valid_mask[-1] = False
+    output = torch.full_like(query, torch.nan)
+    operator = MagicMock(
+        return_value=(output, torch.zeros(1, 6, 2)) if a5 else (output, torch.zeros(2, 6, 1), torch.ones(2, 6, 1))
+    )
+    plan = MagicMock()
+    monkeypatch.setattr(sparse_mla, "build_smla_metadata", plan)
+    if a5:
+        monkeypatch.setattr(sparse_mla, "_get_sparse_flash_mla_ops", lambda: (operator, None))
+    else:
+        monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_attention", operator, raising=False)
+    for query_ends in ([6, 12], [3, 12]):
+        metadata.query_start_loc[1:].copy_(torch.tensor(query_ends))
+        original_lengths = metadata.query_start_loc.clone()
+        result = sparse_mla.sparse_mla(query, cache, indices, metadata, 1.0, return_lse=return_lse, sparse_mode=0)
+        kwargs = operator.call_args.kwargs
+        expected = torch.tensor([query_ends[0], 6], dtype=torch.int32)
+        if a5:
+            assert kwargs["ori_mask_mode"] == 0
+            torch.testing.assert_close(kwargs["cu_seqlens_q"], torch.cat((torch.zeros(1, dtype=torch.int32), expected)))
+            assert plan.call_args.args[-2] is kwargs["cu_seqlens_q"]
+        else:
+            assert kwargs["sparse_mode"] == 0
+            torch.testing.assert_close(kwargs["actual_seq_lengths_query"], expected)
+        torch.testing.assert_close(metadata.query_start_loc, original_lengths)
+        if return_lse:
+            assert result[0].eq(0).all()
+            if a5:
+                torch.testing.assert_close(result[1], torch.ones(6, 2, 1))
+            else:
+                assert result[1].isneginf().all()
+        else:
+            assert result[-1].eq(0).all()
+
+
 @pytest.mark.parametrize("block_size", [128, 640])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
@@ -51,7 +103,7 @@ def test_nope_exec_kv_preserves_padding_and_special_values(block_size, dtype, sl
         if slot >= 0:
             expected[1 + slot // block_size, slot % block_size, 0] = value
     impl = SimpleNamespace(
-        pcp_enabled=False,
+        is_pcp_decode_sharded=False,
         qk_rope_head_dim=0,
         kv_lora_rank=dim,
         kv_a_layernorm=lambda x: x,
@@ -61,7 +113,9 @@ def test_nope_exec_kv_preserves_padding_and_special_values(block_size, dtype, sl
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     native = sparse_mla.torch_npu.npu_scatter_nd_update_
     with patch.object(sparse_mla.torch_npu, "npu_scatter_nd_update_", wraps=native) as scatter:
-        result = AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, None)
+        result = AscendSFAImpl.exec_kv(
+            impl, values, None, None, (cache,), slots, SimpleNamespace(pcp_partitioned=False)
+        )
     assert result == (None, None)
     scatter.assert_called_once()
     indices = scatter.call_args.args[1]
@@ -76,7 +130,7 @@ def test_nope_exec_kv_trims_unused_slots_and_converts_values():
     values = torch.randn(2, 8, dtype=torch.float32)
     slots = torch.tensor([1, 4, 7], dtype=torch.int32)
     impl = SimpleNamespace(
-        pcp_enabled=False,
+        is_pcp_decode_sharded=False,
         qk_rope_head_dim=0,
         kv_lora_rank=8,
         kv_a_layernorm=lambda x: x,
@@ -84,21 +138,21 @@ def test_nope_exec_kv_trims_unused_slots_and_converts_values():
         enable_sparse_sfa_hif8=False,
     )
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
-    AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, None)
+    AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, SimpleNamespace(pcp_partitioned=False))
     expected = torch.zeros_like(cache)
     expected[0, 1, 0] = values[0].to(cache.dtype)
     expected[1, 0, 0] = values[1].to(cache.dtype)
     assert torch.equal(cache, expected)
 
 
-def test_nope_exec_kv_rejects_unmergeable_pages():
+def test_nope_exec_kv_uses_write_dsa_cache_for_strided_pages():
     backing = torch.randn(3, 5, 1, 8)
     cache = backing[:, :4]
     before = backing.clone()
     values = torch.randn(1, 8)
     slots = torch.tensor([4], dtype=torch.int32)
     impl = SimpleNamespace(
-        pcp_enabled=False,
+        is_pcp_decode_sharded=False,
         qk_rope_head_dim=0,
         kv_lora_rank=8,
         kv_a_layernorm=lambda x: x,
@@ -108,10 +162,18 @@ def test_nope_exec_kv_rejects_unmergeable_pages():
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     with (
         patch.object(sparse_mla.torch_npu, "npu_scatter_nd_update_") as scatter,
-        pytest.raises(RuntimeError, match="view size is not compatible"),
+        patch("vllm_ascend.attention.dsa_attn_kv_plan.write_dsa_cache") as write_dsa,
     ):
-        AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, None)
+        result = AscendSFAImpl.exec_kv(
+            impl, values, None, None, (cache,), slots, SimpleNamespace(pcp_partitioned=False)
+        )
+    assert result == (None, None)
     scatter.assert_not_called()
+    write_dsa.assert_called_once()
+    call_cache, call_values, call_slots = write_dsa.call_args.args
+    assert call_cache.data_ptr() == cache.data_ptr()
+    assert torch.equal(call_values, values)
+    assert torch.equal(call_slots, slots)
     assert torch.equal(backing, before)
 
 
@@ -538,7 +600,7 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
     impl._sharded_indexer = False
     impl._local_topk = False
     impl.use_rope = False
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl._parallel_o_proj = SimpleNamespace(
         batch=lambda **kwargs: nullcontext(), uses_full_weight=False, all_gather_weights=MagicMock()
     )
@@ -561,7 +623,7 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
         sin=None,
         num_actual_tokens=actual_tokens,
         num_input_tokens=4,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         slot_mapping=torch.tensor([0, 1, 2, -1]),
         pcp_has_global_prefill=global_prefill,
         attn_state=AscendAttentionState.ChunkedPrefill if global_prefill else AscendAttentionState.DecodeOnly,
@@ -728,7 +790,7 @@ def test_sfa_oproj_tp_aligns_uneven_and_idle_owners(monkeypatch, graph_mode, gat
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
         impl.o_proj = o_proj
         impl._parallel_o_proj = None
-        impl.pcp_enabled = False
+        impl.is_pcp_decode_sharded = False
         impl.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
         impl.qk_rope_head_dim = 0
         impl.q_lora_rank = impl.kv_lora_rank = impl.v_head_dim = head_dim
@@ -760,6 +822,7 @@ def test_sfa_oproj_tp_aligns_uneven_and_idle_owners(monkeypatch, graph_mode, gat
             metadata = None
             if count or step > 0 or graph_mode == CUDAGraphMode.FULL:
                 metadata = SimpleNamespace(
+                    pcp_partitioned=False,
                     cos=None,
                     sin=None,
                     num_actual_tokens=count,

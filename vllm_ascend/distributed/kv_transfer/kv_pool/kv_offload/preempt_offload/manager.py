@@ -17,25 +17,18 @@ from vllm.v1.core.kv_cache_coordinator import (
     KVCacheCoordinator,
     get_kv_cache_coordinator,
 )
-from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size, resolve_kv_cache_block_sizes
+from vllm.v1.core.kv_cache_utils import is_mamba_group, resolve_dcp_kv_block_size, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    MambaSpec,
-)
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 
-from vllm_ascend.core.kv_cache_compat import (
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.metadata import (
     MambaConvLoadMeta,
     PreemptOffloadMetadata,
     PreemptOffloadWorkerMetadata,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -102,7 +95,12 @@ class PreemptOffloadScheduler:
         logger.info(
             "PreemptOffloadScheduler: allocating %d CPU blocks (%.2f GB) for preempt offload, prefix caching=%s",
             self.num_cpu_blocks,
-            sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors) / (1024**3),
+            (
+                sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors)
+                if vllm_version_is("0.35.0")
+                else self.num_cpu_blocks * kv_cache_config.max_stage_bytes_per_block
+            )
+            / (1024**3),
             self.enable_offload_prefix_caching,
         )
 
@@ -139,27 +137,11 @@ class PreemptOffloadScheduler:
 
     @staticmethod
     def _get_group_is_sliding_window(kv_cache_config: "KVCacheConfig") -> list[bool]:
-        group_is_sliding_window: list[bool] = []
-        for group in kv_cache_config.kv_cache_groups:
-            if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
-                group_is_sliding_window.append(
-                    any(isinstance(spec, SlidingWindowSpec) for spec in get_group_layout(group).kv_cache_specs.values())
-                )
-            else:
-                group_is_sliding_window.append(isinstance(get_group_layout(group), SlidingWindowSpec))
-        return group_is_sliding_window
+        return [issubclass(group.manager_cls, SlidingWindowManager) for group in kv_cache_config.kv_cache_groups]
 
     @staticmethod
     def _get_group_is_mamba(kv_cache_config: "KVCacheConfig") -> list[bool]:
-        group_is_mamba: list[bool] = []
-        for group in kv_cache_config.kv_cache_groups:
-            if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
-                group_is_mamba.append(
-                    any(isinstance(spec, MambaSpec) for spec in get_group_layout(group).kv_cache_specs.values())
-                )
-            else:
-                group_is_mamba.append(isinstance(get_group_layout(group), MambaSpec))
-        return group_is_mamba
+        return [is_mamba_group(group) for group in kv_cache_config.kv_cache_groups]
 
     @staticmethod
     def _get_group_has_mamba_conv(kv_cache_config: "KVCacheConfig") -> list[bool]:
@@ -170,11 +152,7 @@ class PreemptOffloadScheduler:
         }
         group_has_mamba_conv: list[bool] = []
         for group in kv_cache_config.kv_cache_groups:
-            specs = (
-                get_group_layout(group).kv_cache_specs.values()
-                if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs)
-                else (get_group_layout(group),)
-            )
+            specs = group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values()
             group_has_mamba_conv.append(
                 any(isinstance(spec, MambaSpec) and spec.mamba_type in conv_backends for spec in specs)
             )
@@ -189,17 +167,22 @@ class PreemptOffloadScheduler:
         from vllm.v1.kv_cache_interface import KVCacheConfig as KVCacheConfigCls
         from vllm.v1.kv_cache_interface import KVCacheTensor
 
-        assert gpu_config.kv_cache_tensors
+        if vllm_version_is("0.35.0"):
+            assert gpu_config.kv_cache_tensors
         gpu_kv_cache_tensors = []
         for t in gpu_config.kv_cache_tensors:
             if get_kv_cache_tensor_layers(t):
                 gpu_kv_cache_tensors.append(t)
-        gpu_total_bytes = sum(t.size for t in gpu_kv_cache_tensors)
         num_gpu_blocks = gpu_config.num_blocks
         if cpu_capacity_bytes is None:
             num_cpu_blocks = max(1, int(offload_host_memory_ratio * num_gpu_blocks))
-        else:
+        elif vllm_version_is("0.35.0"):
+            gpu_total_bytes = sum(t.size for t in gpu_kv_cache_tensors)
             num_cpu_blocks = max(1, num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes)
+        else:
+            from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+
+            num_cpu_blocks = num_offload_blocks(gpu_config, cpu_capacity_bytes)
         cpu_tensors = [
             KVCacheTensor(
                 size=t.size // num_gpu_blocks * num_cpu_blocks,
@@ -323,9 +306,9 @@ class PreemptOffloadScheduler:
                         gpu_blocks.append(gpu_block)
                         effective_hashes.append(None)
             else:
-                group_layout = get_group_layout(kv_cache_groups[g])
-                group_block_size = resolve_dcp_kv_block_size(group_layout, self.dcp_world_size)
-                is_circular = is_circular_kv_cache_spec(group_layout)
+                group = kv_cache_groups[g]
+                group_block_size = resolve_dcp_kv_block_size(group, self.dcp_world_size)
+                is_circular = issubclass(group.manager_cls, CircularBufferManager)
                 # A ring owns one private block, independent of token position.
                 if is_circular and (len(group_gpu_ids) != 1 or group_gpu_ids[0] <= 0):
                     raise RuntimeError(f"Invalid circular cache blocks for {req_id}: {group_gpu_ids}")
@@ -395,7 +378,7 @@ class PreemptOffloadScheduler:
                             waiting_for_store = True
                         else:
                             cpu_block = next(cpu_block_iter)
-                            cpu_block._block_hash = block_hash
+                            cpu_block.set_block_hash(block_hash, gpu_block.block_hash_num_tokens)
                             self._pending_hash_blocks[block_hash] = cpu_block
                             store_gpu_block_ids.append(gpu_block.block_id)
                             store_cpu_block_ids.append(cpu_block.block_id)
@@ -474,7 +457,7 @@ class PreemptOffloadScheduler:
         cpu_block_ids: list[int] = []
         mamba_conv_loads: list[MambaConvLoadMeta] = []
         for g, group_cpu_ids in enumerate(state.cpu_block_ids):
-            group_layout = get_group_layout(self.cpu_kv_cache_config.kv_cache_groups[g])
+            group = self.cpu_kv_cache_config.kv_cache_groups[g]
             if self._group_is_mamba[g]:
                 accept_token_idx = self.num_spec_tokens - (state.num_computed_tokens - request.num_tokens + 1)
                 group_gpu_ids = block_ids_by_group[g]
@@ -499,7 +482,7 @@ class PreemptOffloadScheduler:
                 # separate accepted-token shift. If postprocess_mamba already
                 # crossed a cache boundary, only the residual in-block shift
                 # remains to be applied during resume.
-                mamba_block_size = group_layout.block_size
+                mamba_block_size = group.block_size
                 num_tokens_running_state = request.num_tokens - 1 - accept_token_idx
                 accepted_state_position = request.num_tokens - 1
                 aligned_accepted_state_position = (accepted_state_position // mamba_block_size) * mamba_block_size
@@ -521,7 +504,7 @@ class PreemptOffloadScheduler:
                         source_offset=conv_source_offset,
                     )
                 )
-            elif is_circular_kv_cache_spec(group_layout):
+            elif issubclass(group.manager_cls, CircularBufferManager):
                 # Reuse the ordinary block transfer, but always restore slot 0.
                 group_gpu_ids = block_ids_by_group[g]
                 if len(group_cpu_ids) != 1 or len(group_gpu_ids) != 1 or group_cpu_ids[0] <= 0 or group_gpu_ids[0] <= 0:
@@ -532,7 +515,7 @@ class PreemptOffloadScheduler:
                 cpu_block_ids.append(group_cpu_ids[0])
                 gpu_block_ids.append(group_gpu_ids[0])
             else:
-                group_block_size = resolve_dcp_kv_block_size(group_layout, self.dcp_world_size)
+                group_block_size = resolve_dcp_kv_block_size(group, self.dcp_world_size)
                 start_block = load_start_tokens // group_block_size
                 end_block = min(
                     len(group_cpu_ids),

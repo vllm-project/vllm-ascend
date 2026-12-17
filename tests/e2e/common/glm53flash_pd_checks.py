@@ -4,6 +4,7 @@
 import json
 import math
 from collections import defaultdict
+from pathlib import Path
 from typing import TypedDict, cast
 
 
@@ -85,6 +86,23 @@ def observe_state_copy(
         ranges=list(zip(local[start:], remote[start:], lengths[start:])),
     )
     return result, record
+
+
+def write_state_records(directory, rank, copies):
+    # Each decode rank owns one file in this mode's private log directory.
+    # Exclusive creation catches duplicate writers and unconsumed snapshots.
+    with (Path(directory) / f"flash-pd-copies-{rank}.json").open("x", encoding="utf-8") as stream:
+        json.dump({"copies": list(copies)}, stream)
+
+
+def read_state_records(directory):
+    workers = []
+    for rank in (0, 1):
+        path = Path(directory) / f"flash-pd-copies-{rank}.json"
+        workers.append(json.loads(path.read_text(encoding="utf-8")))
+        # A missing rank in the next RPC must never reuse an earlier snapshot.
+        path.unlink()
+    return workers
 
 
 def check_state_pulls(workers):

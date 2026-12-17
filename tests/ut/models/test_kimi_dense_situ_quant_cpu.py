@@ -70,7 +70,7 @@ def runtime(monkeypatch):
         QuantType=QuantType,
         WeightSwitchGatherSpec=lambda *a, **kw: None,
         register_scheme=lambda *a: lambda cls: cls,
-        as_quantized_activation=lambda x, key: None,
+        as_quantized_activation=lambda x, key, expected_layout=None: None,
         kInt8DynamicTokenSym=object(),
         kMxfp8Dynamic=object(),
     )

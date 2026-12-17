@@ -76,14 +76,16 @@ def initialize_kv_cache(
         max_num_blocks_per_group.append(kv_cache_group.block_table_width(self.vllm_config, block_table_max_model_len))
 
     target_attn_layer_names = None
+    draft_attn_layer_names = None
+    no_attn_metadata_layer_names: set[str] = set()
     if isinstance(self.speculator, upstream.DraftModelSpeculator):
+        draft_attn_layer_names = self.speculator.draft_attn_layer_names
         # Adaptive verification validates target attention separately.
         target_attn_layer_names = {
             layer_name for group in self.kv_cache_config.kv_cache_groups for layer_name in group.layer_names
-        } - self.speculator.draft_attn_layer_names
-    draft_attn_layer_names = None
-    if isinstance(self.speculator, upstream.DraftModelSpeculator):
-        draft_attn_layer_names = self.speculator.draft_attn_layer_names
+        } - draft_attn_layer_names
+        if self.speculator.speculative_config.prefill_context_kv_only:
+            no_attn_metadata_layer_names = draft_attn_layer_names
     # Metadata builders select attention kernels that need JIT warmup.
     with self.jit_warmup_registry.activate():
         (
@@ -95,6 +97,7 @@ def initialize_kv_cache(
             self.vllm_config,
             self.device,
             draft_layer_names=draft_attn_layer_names,
+            no_attn_metadata_layer_names=no_attn_metadata_layer_names,
         )
     additional_attn_cg_support = self.model_state.get_additional_cg_support()
     attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
@@ -240,7 +243,6 @@ def initialize_kv_cache(
     if is_profiling:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
-        self.kv_caches_by_layer = kv_caches_dict
         if vllm_version_is("0.35.0"):
             self.kv_connector = upstream.get_kv_connector(self.vllm_config, kv_caches_dict)
         else:

@@ -110,11 +110,18 @@ def qsa_gbsa_attention(
         )
         if output.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("QSA MX output must be FP16/BF16")
-        for scale, shape in zip((q_scale, k_scale, v_scale), expected_shapes):
+        for scale, shape, is_paged in zip((q_scale, k_scale, v_scale), expected_shapes, (False, True, True)):
             if scale.shape != shape:
                 raise ValueError("QSA MX scale shapes do not match the GBSA contract")
-            if scale.dtype != torch.float8_e8m0fnu or not scale.is_contiguous():
-                raise ValueError("QSA MX scales must be contiguous E8M0 tensors")
+            if scale.dtype != torch.float8_e8m0fnu:
+                raise ValueError("QSA MX scales must be E8M0 tensors")
+            if is_paged:
+                if not scale[:1].is_contiguous():
+                    raise ValueError("QSA MX paged scales must have contiguous page contents")
+            elif not scale.is_contiguous():
+                raise ValueError("QSA MX Q scale must be a contiguous E8M0 tensor")
+        if not v_scale.is_contiguous() and v_scale.shape[0] > 1 and (v_scale.stride(0) * v_scale.element_size()) % 512:
+            raise ValueError("QSA MX V scale page stride must be aligned to 512 bytes for CANN GBSA")
     elif k_scale is not None or v_scale is not None:
         raise ValueError("QSA MX GBSA requires all three scales")
     elif query.dtype not in (torch.float16, torch.bfloat16):
@@ -164,6 +171,18 @@ def qsa_gbsa_attention(
         # Single-token draft graphs replay one query per row, including padded requests.
         query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
 
+    fused_used_q = None
+    if (
+        used_q is None
+        and quant_mode == GBSAQuantMode.MXFP8
+        and query_start_loc is not None
+        and query_start_loc.is_contiguous()
+        and not saved_row_lengths
+        and seq_lens.dtype == torch.int32
+        and query.shape[0] >= block_table.shape[0]
+    ):
+        fused_used_q = torch.empty_like(seq_lens, memory_format=torch.contiguous_format)
+        used_q = fused_used_q
     sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
         compact_indices,
         logical_positions,
@@ -172,7 +191,8 @@ def qsa_gbsa_attention(
         block_table,
         num_kv_heads,
         query_start_loc,
-        **({"saved_row_lengths": True} if saved_row_lengths else {}),
+        used_q_out=fused_used_q,
+        saved_row_lengths=saved_row_lengths,
     )
     # FULL graph slots can reserve more queries than a padded request has KV.
     # Keep storage offsets for indexing and pass the usable causal span separately.

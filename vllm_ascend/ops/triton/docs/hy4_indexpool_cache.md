@@ -20,6 +20,7 @@ copy_prefill_pool_keys(cache, block_table, keys, first_group, block_size, ratio,
 supports_c8_page_layout(block_size, ratio)
 refresh_pages(cache, pages, table, block_size, sequence_length, *, scales=None, ratio=RATIO)
 write_pages(keys, pages, table, first, end, block_size)
+seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, ratio, *, scales=None)
 read_index_history(cache, table, block_size, first_token, count, key_offset, position_ndim)
 assemble_index_pool_groups(cache, block_table, block_size, key_offset, keys, positions_ndim, segments)
 ```
@@ -37,9 +38,30 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 | write | Attribute | True writes keys into cache; False reads into keys | bool | N/A |
 | return / supplied destinations | Output | Copied keys/positions or updated scoring pages; address helper returns device addresses | Tensor / tuple / None | ND |
 
+On graph admission, seed_history restores complete groups before the query
+window from the transferable BF16 cache. For C8 pages, it regenerates both
+E4M3 codes and FP32 scales using the eager refresh conversion. Warm requests
+skip the copy. The normal decode update owns groups completed in this step.
+
+History refresh stripes disjoint 16-group tiles across up to 64 programs per
+request. With ratio 4 and page sizes divisible by 64, each tile reads one page
+ID and loads the key lanes as a strided 64-by-32 BF16 tile. Partial final tiles
+may read the rest of an allocated page, but only complete historical groups
+are written. Other page geometries retain the existing address helper.
+
 ## Constraints
 
 pool_key_addresses is a device helper, not a direct Python launch. Model geometry uses ratio 4 and key width 128; supports_c8_page_layout defines FP8 scoring-page eligibility. Respect read/write ranges and do not let draft scratch overwrite target history. Callers own pages/scales and must refresh them after table changes. In-place destinations and table-backed aliases must stay alive through graph replay.
+
+On Ascend 950, `copy_pool_keys` reads at least 1024 groups in 64-group tiles.
+Smaller reads, writes and other devices retain 16-group tiles. This changes
+only the copy launch grid and the `GROUPS` specialization: addressing, zero
+padding, cache-write order and floating-point conversions remain unchanged.
+
+Dedicated Prefill writes reuse the Triton writer for 64/128-token pages and
+BF16/FP32 keys of width128. Strided keys are made contiguous before launch.
+Nonzero storage offsets in shared KV pools are supported. The range gather
+retains its fixed64-token read contract.
 
 ### JIT specialization and graph lifetime
 
@@ -49,22 +71,58 @@ pool_key_addresses is a device helper, not a direct Python launch. Model geometr
 | `_copy_pool_keys` | `ROW_WIDTH`, `BLOCK_SIZE`, `RATIO`, `LANES_PER_ROW`, `WIDTH`, `GROUPS`, `WRITE`, `DEVICE_START`, `DEVICE_END`, `WRITE_C8` | `triton.jit(do_not_specialize=['first_group', 'num_groups'])` |
 | `_refresh_pages` | `ROW_WIDTH`, `PAGE_SIZE`, `QUANTIZED`, `COPY_GROUPS`, `WIDTH`, `RATIO` | `triton.jit(do_not_specialize=['end_group'])` |
 | `_write_pages` | `PAGE_SIZE`, `COPY_GROUPS`, `WIDTH`, `RATIO` | `triton.jit(do_not_specialize=['count'])` |
+| `_seed_history` | `STRIDE`, `ROW`, `BLOCK`, `Q`, `R`, `SPLITS`, `QUANTIZED` | `triton.jit` |
 | `_read_index_history` | `PAGE_ROWS`, `ROW_WORDS`, `KEY_OFFSET`, `KEY_WORDS` | `triton.jit(do_not_specialize=['first_token'])` |
 | `_assemble_index_pool_groups` | `PAGE_ROWS`, `KEY_ROW`, `POSITION_ROW`, `KEY_START`, `POSITION_START`, `AXES`, `WITH_HISTORY`, `TILE` | `triton.jit(do_not_specialize=['First', 'Past', 'Current', 'Rows', 'Destination', 'HistoryIndex'])` |
 
-Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. N/A for observed cold-compile counts: no new measurement was made for this documentation patch.
+Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. First-dispatch times, including compilation, are recorded separately in the validation probes. Full-model cold compilation and cache restoration have not been benchmarked for this candidate.
 
 There is no new standalone warmup registration in this file. Use the same public wrapper during dummy/capture and runtime execution, preserving the selected branch, layout and persistent buffers. An eager allocation is not by itself evidence that arbitrary changed shapes or addresses are safe during replay.
+
+The history-refresh split count depends on host-visible table capacity and
+page geometry, not device lengths or refresh flags. Those device values can
+change during replay without changing the launch shape. `SPLITS` is a new
+compile-time specialization; warmup and capture must use the same wrapper and
+capacity as runtime. The change adds no extra graph capture.
 
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. This patch changes documentation only. No arithmetic, dispatch guard, allocation, JIT key, launch option, dtype, mutation or output layout is changed.
+- **Differences**: The read wrapper uses the Ascend 950 tiling described above. The numerical kernel body, public signature, write geometry, output dtype and mutation contract are retained. The 64-group read specialization requires compilation when not cached; no standalone warmup registration or model-selection policy is added. Prefill
+  writes additionally accept validated128-token pages without changing the copy kernel.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases
 
-Standalone NPU coverage: N/A; this module has no separately named single-operator nightly test in this PR. The model-level CPU tests below exercise host dispatch/composition, not the Triton arithmetic. Hardware qualification for every exported entry therefore remains a gap; do not treat this document or a passing CPU test as a new operator-accuracy result.
+The existing IndexPool nightly file now checks `copy_pool_keys` against CPU
+addressing, including output sentinels, FP32/BF16 destinations, zero padding,
+changed page tables and device lengths during graph replay:
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py
+```
+
+The combined candidate passed all 22 cases on Ascend 950DT/CANN 9.3.0.P253,
+torch/torch-npu 2.13 and Triton-Ascend 3.6. Copy fixtures use the model's
+1000-byte packed cache rows. Separate old/new wrapper probes
+also compared data and unchanged B1 BF16 CANN selected IDs exactly before
+timing. These checks do not qualify every exported entry in this module.
+
+Same-card graph measurements used nine alternating blocks and twenty replays
+per sample. For 16 sequential reads of a 65536-group BF16 pool with 33300
+visible groups, median copy time changed from 3222.867 to 2500.063 microseconds
+(22.4% less). At 33300-group capacity, the corresponding time changed from
+1728.766 to 1468.322 microseconds (15.1% less). These are copy-only synthetic
+operator results using synthetic 1024-byte cache rows, not model ITL or a
+claim across all shapes. A 128-group
+candidate failed compilation due to UB overflow and is not used.
+
+Prefill copy and paged-field regression, including64/128 pages, strided keys,
+nonzero backing offsets and changed graph inputs:
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_gather_paged_field.py
+```
 
 Host/model regression entry:
 
@@ -72,4 +130,6 @@ Host/model regression entry:
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
-Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+Matched model accuracy, throughput and ITL remain pending for this candidate.
+Operator checks do not establish an end-to-end score or ITL improvement.
+Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).

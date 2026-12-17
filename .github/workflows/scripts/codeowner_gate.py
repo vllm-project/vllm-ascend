@@ -58,6 +58,7 @@ import os
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
@@ -69,8 +70,10 @@ CODEOWNERS_PATH = ".github/CODEOWNERS"
 # commenter's permission on every run, so the bot's confirmation reply is UX
 # only, never authority. Requires write+ (the /run command accepts triage+,
 # but overriding ownership is a maintainer decision, not a triage one).
-IGNORE_COMMAND = "/ignore-owner"
-IGNORE_CLEAR_COMMAND = "/ignore-owner-clear"
+IGNORE_COMMAND = "/ci ignore-owner"
+IGNORE_CLEAR_COMMAND = "/ci ignore-owner clear"
+LEGACY_IGNORE_COMMAND = "/ignore-owner"
+LEGACY_IGNORE_CLEAR_COMMAND = "/ignore-owner-clear"
 # role_name values that grant write+. Overriding ownership is a maintainer
 # decision, so triage is NOT accepted (unlike /run).
 IGNORE_ALLOWED_ROLES = ("write", "maintain", "admin")
@@ -204,7 +207,7 @@ def _token() -> str:
     raise SystemExit("GH_TOKEN or GITHUB_TOKEN must be set for GitHub API access")
 
 
-def gh_api(endpoint: str, **params: object) -> Any:
+def gh_api(endpoint: str, *, ref: str | None = None, **params: object) -> Any:
     """Paginated GitHub REST call using urllib (no gh CLI dependency).
 
     Self-hosted runners do not ship the gh CLI, so requests go through the
@@ -216,7 +219,10 @@ def gh_api(endpoint: str, **params: object) -> Any:
     path = endpoint.format(owner=repo.split("/")[0], repo=repo.split("/")[1], **params)
     items: list[object] = []
     is_array = False
-    url: str | None = f"https://api.github.com/{path}?per_page=100"
+    query = {"per_page": "100"}
+    if ref is not None:
+        query["ref"] = ref
+    url: str | None = f"https://api.github.com/{path}?{urllib.parse.urlencode(query)}"
     while url:
         request = urllib.request.Request(
             url,
@@ -361,8 +367,23 @@ def is_write_plus(user: str) -> bool:
     return data.get("role_name") in IGNORE_ALLOWED_ROLES or data.get("permission") in IGNORE_ALLOWED_PERMISSIONS
 
 
+def _parse_ignore_line(first_line: str) -> tuple[str, list[str]] | None:
+    """Parse a new or legacy ignore-owner command line into (kind, paths), or None."""
+    if first_line in (IGNORE_CLEAR_COMMAND, LEGACY_IGNORE_CLEAR_COMMAND):
+        return "clear", []
+    for prefix in (IGNORE_COMMAND, LEGACY_IGNORE_COMMAND):
+        if first_line == prefix:
+            return "all", []
+        if first_line.startswith(prefix + " "):
+            paths = first_line[len(prefix) :].split()
+            if prefix == IGNORE_COMMAND and len(paths) == 1 and paths[0].lower() == "clear":
+                return "clear", []
+            return ("paths", paths) if paths else ("all", [])
+    return None
+
+
 def get_ignore_spec(pr_number: int) -> tuple[str, list[str], str]:
-    """The effective ``/ignore-owner`` state of the PR, from its comments.
+    """The effective ``/ci ignore-owner`` state of the PR, from its comments.
 
     Scans issue comments oldest-first for the latest command from a human
     account with write+ permission, then returns ``(kind, paths, by)``:
@@ -383,13 +404,14 @@ def get_ignore_spec(pr_number: int) -> tuple[str, list[str], str]:
     """
     comments = gh_api("repos/{owner}/{repo}/issues/{pr}/comments", pr=pr_number)
     roles: dict[str, bool] = {}
-    latest = None
+    latest_parsed: tuple[str, list[str], str] | None = None
     for comment in comments:
         if (comment.get("user") or {}).get("type") == "Bot":
             continue
         body = (comment.get("body") or "").strip()
         first_line = body.splitlines()[0].strip() if body else ""
-        if not (first_line in (IGNORE_COMMAND, IGNORE_CLEAR_COMMAND) or first_line.startswith(IGNORE_COMMAND + " ")):
+        parsed = _parse_ignore_line(first_line)
+        if parsed is None:
             continue
         user = (comment.get("user") or {}).get("login") or ""
         # A deleted account (empty login) or a non-write+ commenter must never
@@ -400,17 +422,11 @@ def get_ignore_spec(pr_number: int) -> tuple[str, list[str], str]:
             roles[user] = is_write_plus(user)
         if not roles[user]:
             continue
-        latest = comment
-    if latest is None:
+        kind, paths = parsed
+        latest_parsed = (kind, paths, "" if kind == "clear" else user)
+    if latest_parsed is None:
         return "none", [], ""
-    user = (latest.get("user") or {}).get("login") or ""
-    first_line = (latest.get("body") or "").strip().splitlines()[0].strip()
-    if first_line == IGNORE_CLEAR_COMMAND:
-        return "clear", [], ""
-    paths = first_line[len(IGNORE_COMMAND) :].split()
-    if not paths:
-        return "all", [], user
-    return "paths", paths, user
+    return latest_parsed
 
 
 def path_is_ignored(path: str, kind: str, patterns: list[str]) -> bool:

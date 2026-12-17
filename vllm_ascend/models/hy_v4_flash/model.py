@@ -27,10 +27,12 @@ from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4Dyna
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
+from vllm_ascend.utils import vllm_version_is
 
 from .attention import AscendHYV4FlashAttention
 from .attention_backend import FlashAttentionBackend
 from .config import group_hy4_packed_cache
+from .dfly_config import DFLY_CHECKPOINT_PREFIX, extra_target_ignored_prefixes
 from .engram import FlashEngram, FlashModelState, FlashNgramHashState
 
 
@@ -39,11 +41,6 @@ def validate_runtime(config):
     parallel = config.parallel_config
     if config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
         raise ValueError("HY4 Flash supports eager or FULL_DECODE_ONLY ACLGraph execution")
-    transfer = config.kv_transfer_config
-    if transfer is not None and (
-        transfer.kv_connector != "MooncakeConnectorV2" or transfer.get_from_extra_config("use_layerwise", False)
-    ):
-        raise ValueError("HY4 Flash PD requires MooncakeConnectorV2 in pull mode")
     if config.speculative_config is not None and getattr(config.speculative_config, "method", None) != "dfly":
         raise ValueError("HY4 Flash speculative decoding requires DFly")
     if get_ascend_config().enable_fused_mc2:
@@ -207,7 +204,11 @@ class _FlashModelHooks:
             from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
             return get_kv_cache_groups(vllm_config, layer_configs)
-        return group_hy4_packed_cache(layer_configs)
+        parallel = getattr(vllm_config, "parallel_config", None)
+        return group_hy4_packed_cache(
+            layer_configs,
+            interleave=getattr(parallel, "pipeline_parallel_size", 1) > 1,
+        )
 
     @staticmethod
     def get_model_state_cls():
@@ -248,6 +249,27 @@ class AscendHYV4FlashForCausalLM(_FlashModelHooks, HYV4FlashForCausalLM):
             lookback_token_ids,
             prepared_engram,
         )
+
+    def _target_weights(self, weights):
+        ignored = extra_target_ignored_prefixes(self.config)
+        undeclared: tuple[str, ...] = ()
+        if not ignored and not vllm_version_is("0.35.0"):
+            # Main declares logit-correction weights for any dfly layer count;
+            # keep Ascend's config-driven declaration authoritative.
+            undeclared = (f"{DFLY_CHECKPOINT_PREFIX}logit_correction.",)
+
+        def filtered():
+            for name, value in weights:
+                if name.startswith(undeclared):
+                    raise ValueError(f"Undeclared auxiliary Flash weight: {name}")
+                if not name.startswith(ignored):
+                    yield name, value
+                    continue
+                if name in self._seen_weights:
+                    raise ValueError(f"Duplicate Flash checkpoint weight: {name}")
+                self._seen_weights.add(name)
+
+        return super()._target_weights(filtered() if (ignored or undeclared) else weights)
 
     def load_weights(self, weights):
         return super().load_weights(remap_block_fp8_scale(name, value, self.quant_config) for name, value in weights)

@@ -16,7 +16,7 @@ prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 
 ## Parameters
 
-### `quantize_qsa_query(query)`
+### quantize_qsa_query(query)
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 | `codes` | Output | INT8 `[N, H, D]` | Symmetric per-token/head quantized query |
 | `scales` | Output | FP32 `[N, H]` | `max(abs(x)) / 127` clamped to `eps` |
 
-### `prepare_qli_query(query)` and `prepare_qli_metadata_inputs(...)`
+### prepare_qli_query(query) and prepare_qli_metadata_inputs(...)
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
@@ -36,7 +36,7 @@ prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 materializes `cu_query`, `visible_groups` and row-major `row_table` for the
 per-token TND QLI fallback.
 
-### `store_qsa_c8_kv_rows(...)` and `store_qsa_c8_rows(...)`
+### store_qsa_c8_kv_rows(...) and store_qsa_c8_rows(...)
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
@@ -46,11 +46,37 @@ per-token TND QLI fallback.
 | `keys`, `values` | Input | BF16 `[N, H, D]` each | Normalized/rotated K and projected V |
 | `v_scale` | Input | FP32 `[H, D]` | Static per-channel V scale |
 
+### Symmetric rounding for dynamic Q and K
+
+The Qwen4Exp GBSA and Lightning Indexer wrappers prepare queries in
+`models/qwen4_exp/gbsa.py` and `models/qwen4_exp/lightning_indexer.py`.
+The model's `qsa.py` writes main K and compressed indexer K. Compression
+can write the indexer page directly or use the standalone store below.
+
+For finite BF16 inputs promoted to FP32, a device division on A3 can move
+the quotient across a half-integer by one FP32 step. The shared
+`round_c8_symmetric` helper locates a nearby half-step using the row
+reciprocal multiplied by `(127 - 0.25) / 127`. This limits the outer
+half-steps to +/-126.5 so their products stay finite at BF16 maximum.
+Clearing the low eight significand bits splits the positive FP32 scale
+into two parts. The helper subtracts both products before rescaling the
+residual with the original reciprocal and rounding to nearest even.
+Callers clamp to [-127, 127] and cast to INT8.
+
 `store_qsa_c8_rows(compressed_cache, slots, rows)` writes strided
 `[P, 32, 1, 132]` indexer pages when not already fused into
 `qsa_compress_groups_with_ratio`.
 
+The main query, indexer query, and both fused and standalone indexer key
+writes use the same symmetric rounding helper. Indexer codes use the FP32
+scale before it is packed as FP16. Static value quantization is unchanged.
+
 ## JIT specialization and compilation counts
+
+The table estimates variants for fixed dtypes, alignment, backend and
+compiler options. It does not report measured cache misses. Changing the
+helper source can invalidate cached callers. Its constants are local to
+the expression and introduce no launch arguments or separate warmup keys.
 
 Dynamic batch counts, pool capacities, and outer tensor strides in the new C8
 kernels are annotated with `do_not_specialize=(...)`, avoiding Triton's `== 1`
@@ -58,7 +84,7 @@ and `% 16 == 0` value-specialization variants across batch sizes while keeping
 unit inner-dimension strides specialized for contiguous vector DMA and keeping
 `tl.constexpr` axes tied to static model geometry:
 
-| Kernel | `tl.constexpr` specialization axes | Compilations (cold start + all serving batch sizes) |
+| Kernel | `tl.constexpr` specialization axes | Expected variants for the indicated geometry |
 | --- | --- | --- |
 | `_quantize_c8_query` | `DIM`, `BLOCK_ROWS`, `QUANT_MAX`, `SCALE_MIN` | `1` (`DIM=256, BLOCK_ROWS=16`) |
 | `_quantize_and_pad_qli_query` | `HEADS`, `DIM`, `PADDED_HEADS`, `HEAD_BLOCK`, `HEAD_WEIGHT`, `QUANT_MAX`, `SCALE_MIN` | `1` per TP geometry (e.g. `HEADS=4, PADDED_HEADS=4, DIM=128`) |
@@ -90,6 +116,16 @@ Developed for vLLM-Ascend Qwen4Exp A2/A3 INT8 C8 execution alongside
 so TP-sharded 4-head and 8-head indexers avoid redundant Cube/Vector work.
 
 ## Test cases
+
+For each dynamic row, compare INT8 codes exactly against CPU FP32
+`round(x / scale).clamp(-127, 127)` with ties to even. Use the encoding
+scale before packing. The query tests obtain the FP32 scale
+from the main query wrapper for the same input. Recomputing the scale on
+CPU can shift a tie by one ULP and tests a different operation.
+The query cases cover 16 x 256 main heads and 4 x 128 indexer heads,
+signed half-steps, zero rows, the scale floor and finite BF16 extremes.
+The cache tests cover both main layouts and compare complete fused and
+standalone indexer pages byte for byte.
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py

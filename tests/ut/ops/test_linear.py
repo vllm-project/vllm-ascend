@@ -13,6 +13,7 @@ from tests.ut.base import TestBase
 from vllm_ascend import ascend_config
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops import linear, linear_op
+from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 from vllm_ascend.ops.head_parallel import HeadParallelMergedColumnLinear
 from vllm_ascend.ops.linear import (
     AscendDCPGroupColumnParallelLinear,
@@ -191,8 +192,8 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
         profile = SimpleNamespace(
             supports=lambda capability: False, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE
         )
-        for weight in (original, expected):
-            with self.subTest(shape=tuple(weight.shape)):
+        for weight, mode in ((original, 2), (expected, 2), (original, 1)):
+            with self.subTest(shape=tuple(weight.shape), mode=mode):
                 layer = SimpleNamespace(
                     prefix="model.layers.0.self_attn.wo_a",
                     weight=torch.nn.Parameter(weight.clone(), requires_grad=False),
@@ -200,7 +201,12 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                     o_lora_rank=16,
                 )
 
-                def convert(final_weight, fmt):
+                checkpoint = layer.weight.detach()
+
+                def convert(final_weight, fmt, checkpoint=checkpoint):
+                    if checkpoint.ndim == 2:
+                        # NZ packing uses the storage's base shape, not a 3D view of the checkpoint.
+                        self.assertNotEqual(final_weight.data_ptr(), checkpoint.data_ptr())
                     self.assertEqual(tuple(final_weight.shape), (2, 64, 16))
                     self.assertTrue(final_weight.is_contiguous())
                     torch.testing.assert_close(final_weight, expected)
@@ -209,11 +215,15 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                 with (
                     patch.object(linear, "get_current_hardware_profile", return_value=profile),
                     patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
-                    patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=2)),
+                    patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=mode)),
                     patch("torch_npu.npu_format_cast", side_effect=convert) as cast,
                 ):
                     AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
-                cast.assert_called_once()
+                if mode == 2:
+                    cast.assert_called_once()
+                else:
+                    cast.assert_not_called()
+                    self.assertEqual(layer.weight.data_ptr(), checkpoint.data_ptr())
                 torch.testing.assert_close(layer.weight, expected)
 
 
@@ -787,6 +797,33 @@ class TestPrequantizedInput(unittest.TestCase):
         layer = SimpleNamespace(custom_op=None, input_is_parallel=False, tp_size=2)
         with self.assertRaisesRegex(ValueError, "sharded"):
             linear.AscendRowParallelLinear.forward(layer, self.activation)
+
+    def test_shared_stages_use_registered_linear_forward(self):
+        expert = AscendSharedExperts.__new__(AscendSharedExperts)
+        gate_up = linear.AscendMergedColumnParallelLinear.__new__(linear.AscendMergedColumnParallelLinear)
+        down = linear.AscendRowParallelLinear.__new__(linear.AscendRowParallelLinear)
+        for layer in (gate_up, down):
+            torch.nn.Module.__init__(layer)
+            layer.custom_op = None
+            layer.bias = None
+            layer.skip_bias_add = False
+            layer.return_bias = True
+            layer.tp_size = 1
+            layer.tp_rank = 0
+            layer.quant_method = mock.Mock()
+        gate_up.gather_output = False
+        down.input_is_parallel = True
+        down.reduce_results = False
+        gate_up.quant_method.apply.return_value = torch.full((2, 4), 2.0)
+        down.quant_method.apply.return_value = torch.full((2, 4), 3.0)
+        expert.layer = SimpleNamespace(gate_up_proj=gate_up, down_proj=down)
+        expert._apply_output_gate = lambda hidden, output: output
+        for packet in (self.activation, linear.PreparedLinearInput(*self.activation, torch.bfloat16)):
+            with self.subTest(packet=type(packet).__name__):
+                torch.testing.assert_close(expert.part1(packet), torch.full((2, 4), 2.0))
+                torch.testing.assert_close(expert.part2(torch.ones(2, 4), packet), torch.full((2, 4), 3.0))
+                for layer in (gate_up, down):
+                    self.assertIs(layer.quant_method.apply.call_args.args[1], packet)
 
     def test_tensor_uses_upstream_flatten(self):
         from vllm.model_executor.layers import linear as upstream_linear

@@ -90,7 +90,7 @@ Match the earliest error string in the first column. Use **Log Source** to open 
 | `MMC_LOCAL_CONFIG_PATH is not set` (`rc=-3000`) or `Invalid key <ock.mmc.log_path>` | `vllm serve` stderr / MemCache `LocalService` log | L1 / L2A (Route A) | Run <code>env &#124; grep MMC_</code> and check `mmc-local.conf` | [Config check](#case-mmc-config) · [Q3](#case-invalid-log-path) |
 | `kv_connector_extra_config.qos_priority must be an integer in [0, 7]` | `vllm serve` stderr | L1 (Both) | Check `qos_priority` in `kv_connector_extra_config` | [QoS range](#case-qos-priority) |
 | `MemCache (hybm) store initialization failed ... version.info` | `vllm serve` stderr | L1 / L5 (Route A) | Check `/usr/local/Ascend/driver/version.info` in container | [Q1](#case-version-info) |
-| `Trying to connect to 127.0.0.1:6000 errno:111` (Meta uses another port) | `vllm serve` stderr / MemCache `LocalService` log | L2A (Route A) | Check `mmc-local.conf` for `meta_service.config_store_url` | [Q2](#case-port-6000) |
+| `Trying to connect to 127.0.0.1:6000 errno:111` (Meta uses another port) | `vllm serve` stderr / MemCache `LocalService` log | L2A (Route A) | Check `config_store_url` keys in `mmc.conf` / `mmc-local.conf` | [Q2](#case-port-6000) |
 | `Client not available` / `Failed to create client ... retry 1/20` | `vllm serve` stderr (Mooncake client glog) | L2B (Route B) | Run `curl -sS http://<master_ip>:<admin_port>/health` | [Master health](#case-client-not-available) |
 | `Failed to allocate memory: 207001` / `EL0018` / `Cannot allocate memory` | `vllm serve` stderr + CANN `plog` | L3 / L5 (Both) | Check `/proc/buddyinfo`, `/proc/meminfo`, and `mfcli mem scan` | [Memory table](#case-memory) · [Q5](#case-207001) |
 | `protocol_desc=... conflicts with InterconType=...` (`ErrorNo: 503900`) | CANN host `plog` | L4 (Route B) | Check `ASCEND_GLOBAL_RESOURCE_CONFIG` | [protocol_desc](#case-protocol-desc) |
@@ -191,8 +191,8 @@ Every error belongs to a specific process and log file. Use the first table to l
 | :--- | :--- | :--- | :--- | :--- |
 | **L0: Proxy / Orchestrator (Optional)** | Proxy or MindIE Motor | Coordinator / Controller / proxy logs | `MOTOR_LOG_LEVEL=DEBUG` | Routing decisions, KV event stats |
 | **L1: vLLM / vLLM-Ascend** | `vllm serve` (API and EngineCore) | stdout / stderr | `VLLM_LOGGING_LEVEL=DEBUG`, `--additional-config '{"kv_pool_range_debug":true}'` | `AscendStoreConnector`, `MooncakeConnector`, `[KVPOOL_RANGE_DEBUG]`, Python tracebacks |
-| **L2A: MemCache Meta** | `MetaService` | `/var/log/memcache_hybrid/` (or `ock.mmc.log_path` in `mmc-meta.conf`) | `ock.mmc.log_level = debug` | `[MMC ...]`, `MMC_*` |
-| **L2A: MemCache Local** | `vllm serve` worker (in-process) or standalone `LocalService` | `vllm serve` stdout/stderr and `/var/log/memcache_hybrid/` | `ock.mmc.log_level = debug` | `[MMC mmc.cpp]`, `[AccLink ...]`, `rc=-3000..-3110` |
+| **L2A: MemCache Meta** | `MetaService` | `/var/log/memcache_hybrid/` (or `ock.mmc.log_path`) and console (`ock.mmc.log_output_target` defaults to `both` in 1.5) | `ock.mmc.log_level = debug` | `[MMC ...]`, `MMC_*` |
+| **L2A: MemCache Local** | `vllm serve` worker (in-process) or standalone `LocalService` | `vllm serve` stdout/stderr and `/var/log/memcache_hybrid/` (`ock.mmc.log_output_target` defaults to `both` in 1.5) | `ock.mmc.log_level = debug` | `[MMC mmc.cpp]`, `[AccLink ...]`, `rc=-3000..-3110` |
 | **L3A: MemFabric Hybrid** | `vllm serve` worker / `LocalService` | `/var/log/memfabric_hybrid/` (includes `ptracer`) and worker stderr | `export MF_LOG_LEVEL=0` (`0`=DEBUG to `3`=ERROR) | `[HYBM]`, `[SMEM]`, `[HCOM]`, HAL return codes |
 | **L2B: Mooncake Master** | `mooncake_master` | `--log_dir` and stderr (`--alsologtostderr=true`) | `--v=1` | `master_service.cpp`, `master_admin_service.cpp`, `Master Admin Metrics` |
 | **L2B / L3B: Mooncake Client and TransferEngine** | `vllm serve` worker (embedded C++ library) | **`vllm serve` stderr** (glog) | `MC_LOG_LEVEL=DEBUG`, `MC_TE_METRIC=1`, `MOONCAKE_STORE_CHECKSUM=1` | `master_client.cpp`, `ascend_allocator.cpp`, `transfer_executor_base.cpp`, `SocketHandShakePlugin`, `FileStorage` |
@@ -261,7 +261,7 @@ Run these checks when `vllm serve` exits before it prints `Application startup c
 
 2. **Container mounts by hardware**:
     - **All hardware**: Mount `/usr/local/Ascend/driver`, `/usr/local/sbin/npu-smi`, `/etc/hccn.conf`, and `/usr/local/dcmi`.
-    - **950PR and 950DT Products (A5)**: Also mount `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`. Disable custom-op signature checks if the HDK release requires it. See [KV Cache Pool (Ascend Store)](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for mount commands.
+    - **950PR/950DT Products (A5)**: Also mount `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`. Disable custom-op signature checks if the HDK release requires it. See [KV Cache Pool (Ascend Store)](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for mount commands.
 
 3. **Shared library paths (`LD_LIBRARY_PATH`)**:
     - **Route A**: Run `python3 -c "import memcache_hybrid, memfabric_hybrid; print(memcache_hybrid.__file__, memfabric_hybrid.__file__)"`. Keep only `memcache_hybrid/lib` and `memfabric_hybrid/lib` from that exact Python environment in `LD_LIBRARY_PATH`.
@@ -293,15 +293,15 @@ Run these checks when `vllm serve` exits before it prints `Application startup c
 
         Use `curl` to avoid connection-close errors in minimal HTTP clients. Confirm `memcache_total_capacity_bytes > 0` and `memcache_alloc_failures_total == 0`.
 
-    2. **Check `config_store_url` in `mmc-local.conf`**:
+    2. **Check `config_store_url` in `mmc.conf` / `mmc-local.conf`**:
         - **Log source**: `vllm serve` stderr / MemCache `LocalService` log (`[AccLink ...]`).
-        - **Symptom**: `Trying to connect to 127.0.0.1:6000 errno:111` even when `MetaService` uses another port ([Ascend/memcache#381](https://gitcode.com/Ascend/memcache/issues/381)).
-        - **Cause**: `mmc-local.conf` uses `ock.mmc.meta_service.config_store_url` instead of `ock.mmc.local_service.config_store_url`. MemCache ignores the wrong key and falls back to `127.0.0.1:6000`.
-        - **Fix and verify**: Set `ock.mmc.local_service.config_store_url = tcp://<meta_ip>:<port>`, restart `vllm serve`, and confirm the log connects to `<meta_ip>:<port>`.
+        - **Symptom**: `Trying to connect to 127.0.0.1:6000 errno:111` or connecting to an unexpected ConfigStore port ([Ascend/memcache#381](https://gitcode.com/Ascend/memcache/issues/381)).
+        - **Cause**: In MemCache 1.5, `ock.mmc.meta_service.config_store_url` takes precedence over `ock.mmc.local_service.config_store_url` when both keys appear in the same config file (for example, a unified `mmc.conf` with a stale `meta_service.config_store_url`). On MemCache 1.3, `LocalService` instead ignored `meta_service.config_store_url` and fell back to `127.0.0.1:6000`.
+        - **Fix and verify**: Keep `ock.mmc.meta_service.config_store_url` and `ock.mmc.local_service.config_store_url` identical (`tcp://<meta_ip>:<port>`) whenever both keys exist, restart `vllm serve`, and confirm the log connects to `<meta_ip>:<port>`.
 
     3. **Check `SMEM` group join and HA ports**:
         - **Log source**: MemFabric log (`/var/log/memfabric_hybrid/`) and `vllm serve` stderr.
-        - `AutoRanking failed`: Raise `ock.mmc.local_service.world_size` to at least the total number of joining ranks across all nodes.
+        - `AutoRanking failed`: Raise `ock.mmc.local_service.world_size` to at least the total number of joining ranks across all nodes. In MemCache 1.5, MetaService also enforces a `world_size` limit (default `256`), so clusters exceeding 256 ranks must set `ock.mmc.local_service.world_size` in the MetaService config as well.
         - `SmemNetGroupEngine join timeout`: Slow weight loading or large DRAM registration exceeded the join timeout. Raise `MF_GROUP_JOIN_MAX_TIMEOUT` and `HCCL_EXEC_TIMEOUT`.
         - **etcd HA failover (`-3004`)**: Set `MF_CONFIG_STORE_PORT_START` and `MF_CONFIG_STORE_PORT_END` to reserve a free port range for leader failover.
 
@@ -337,23 +337,23 @@ Host memory errors and NPU HBM errors often share similar messages. Use this tab
 | Error String | Log Source | Exhausted Resource | Check and Pass Criteria | Fix |
 | :--- | :--- | :--- | :--- | :--- |
 | `aclrtMallocHostWithCfg ... 207001` / `EL0018` (`rc=-600`) | `vllm serve` stderr + CANN `plog` | Host 2 MB contiguous pinned memory | Run the `/proc/buddyinfo` script in Section 2.3. Pass: `free_2mb_blocks >= (segment_bytes / 2097152) * local_ranks`. | Run `echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory` before start, or reduce `global_segment_size`. See [FAQ #26](../../faqs.md#faq-host-pinned-memory-207001). |
-| `Unable to alloc ... with hugepage via mmap, error: 12` | MemFabric `HYBM` log (`/var/log/memfabric_hybrid/`) | OS huge pages (`HugePages_Total=0`) or per-NUMA contiguous RAM | Run `grep -i huge /proc/meminfo` and `mfcli mem scan`. | `MemCache LocalService` falls back to `halMemAlloc` on 950PR/950DT; `mfcli benchmark` requires huge pages. Follow [Huge Page Cleanup and Setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#huge-page-cleanup-and-setup) before serving. |
+| `Unable to alloc ... with hugepage via mmap, error: 12` | MemFabric `HYBM` log (`/var/log/memfabric_hybrid/`) | OS huge pages (`HugePages_Total=0`) or per-NUMA contiguous RAM | Run `grep -i huge /proc/meminfo` and `mfcli mem scan`. | `MemCache LocalService` falls back to `halMemAlloc` on 950PR/950DT; `mfcli benchmark` requires huge pages. |
 | `DevMemAllocHugePageManaged` / `torch.OutOfMemoryError` | `vllm serve` stderr + CANN `plog` | NPU HBM capacity | Run `npu-smi info` and inspect `HBM-Usage`. | Lower `--gpu-memory-utilization` or `--max-model-len`. |
 | `ibv_cmd_create_cq failed, ret 12` | CANN host `plog` | NPU Device OS system memory (not HBM) | Compare `plog` `ENOMEM` (`ret 12`) against free HBM in `npu-smi info`. | Reduce concurrent HIXL connections, registered regions, or `global_segment_size` ([cann/hixl#382](https://gitcode.com/cann/hixl/issues/382)). |
 | `adxl MallocMem` / `aclrtMapMem` `Invalid_Argument` | `vllm serve` stderr + CANN `plog` | Memory size alignment | Check `global_segment_size` and `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`. | Align sizes to `2 MB` on HCCS, or to an integer multiple of `1 GiB` when `ASCEND_ENABLE_USE_FABRIC_MEM=1`. |
 | `AddVaInfo failed: address overlap` | MemFabric `HYBM` log | MemFabric GVA reservation mismatch | Compare `ock.mmc.local_service.max.dram.size` and `max.hbm.size` across all nodes. | Set identical `max.dram.size` and `max.hbm.size` values on every rank in the group. |
 | `HalMemCreate ret: 6` | MemFabric `HYBM` log + `dmesg` | Per-NUMA contiguous host memory | Run `mfcli mem scan` and <code>dmesg &#124; tail</code>. Fail if any active NUMA node shows `0.00 GB` free contiguous RAM. | Reclaim page cache, compact memory, or rebalance NUMA binding. |
 | `0x1f466` during RDMA MR registration | MemFabric `HYBM` log / CANN `plog` | NIC 4K Memory Region (MR) table limit | Check registered buffer count in `hybm` or `hixl` logs. | Register fewer, larger contiguous segments. |
-| `ENOSPC` under `HOST_SHM` or `/dev/shm` | `vllm serve` stderr / MemFabric log | Container `/dev/shm` space | Run `df -h /dev/shm` and `ls -la /dev/shm`. | Increase Docker `--shm-size` and remove stale files from stopped processes. |
+| `ENOSPC` under `HOST_SHM` or `/dev/shm` | `vllm serve` stderr / MemFabric log | Container `/dev/shm` space (when `MF_HOST_SHM_USE_MEMFD=0`) or anonymous `memfd` memory | Run `df -h /dev/shm` and `ls -la /dev/shm`. | MemFabric 1.5 defaults `MF_HOST_SHM_USE_MEMFD=1` (anonymous `memfd`; set `0` to keep `/dev/shm` files). When using `/dev/shm`, increase Docker `--shm-size` and remove stale files from stopped processes. |
 
 ### 3.4 Network and Interconnect Checks (L4 and L5)
 
 #### Hardware Differences
 
-| Item | Atlas A2 (Ascend 910B) | Atlas A3 (Ascend 910C) | 950PR and 950DT Products (A5) |
+| Item | Atlas A2 (Ascend 910B) | Atlas A3 (Ascend 910C) | 950PR/950DT Products (A5) |
 | :--- | :--- | :--- | :--- |
 | **Data Fabric** | Intra-node and inter-node RoCE (`HCCL_INTRA_ROCE_ENABLE=1` for intra-node) | Intra-SuperPoD HCCS (`SDMA` / `FabricMem`), inter-SuperPoD RoCE | Unified Bus (`UB_CTP`, `UB_MEM`, `UB_RTP`), UBoE, and Host RoCE |
-| **MemCache Protocol (`ock.mmc.local_service.protocol`)** | `device_rdma` (do not use `device_sdma`), `host_rdma`, or `host_tcp` | `device_sdma` (intra-SuperPoD HCCS), `device_rdma`, or `host_rdma` | `device_urma` (UB), `device_uboe` (UBoE), `host_rdma`, or `host_tcp` |
+| **MemCache Protocol (`ock.mmc.local_service.protocol`)** | `device_rdma` (do not use `device_sdma`), `host_rdma`, or `host_tcp` | `device_sdma` (intra-SuperPoD HCCS), `device_rdma`, `device_sdma:device_rdma`, or `host_rdma` | `device_urma` (UB; for UBoE also set `MF_DEVICE_URMA_ENABLE_UBOE=1`), `device_rdma` (requires `MF_HYBM_RDMA_USE_HCOMM=1`), `host_rdma`, or `host_tcp` |
 | **Mooncake / HIXL Env** | Set `HCCL_IF_IP`, mount `/etc/hccn.conf`, match TLS across nodes | `ASCEND_ENABLE_USE_FABRIC_MEM=1` (1 GiB alignment) | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`; set `ASCEND_GLOBAL_RESOURCE_CONFIG` only for supported board protocols |
 | **Link Check Tool** | `hccn_tool -i <id> -link -g`, `-ip -g`, `-tls -g`, `-pfc -g` | Same `hccn_tool -i <id> -<cmd> -g` syntax as A2 | Run `urma_admin show` for UB EIDs (`ACTIVE` state). For A5 mode-first `hccn_tool` commands, follow the [HIXL Troubleshooting Handbook](https://gitcode.com/cann/hixl/wiki/HIXL%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98%E5%AE%9A%E4%BD%8D%E6%89%8B%E5%86%8C.md) (`A5常见问题` > `常见网络配置排查`). |
 
@@ -515,7 +515,7 @@ flowchart LR
 | **Small-IO allocator contention** | `msprof` (`aclrtMallocWithCfg`) and `plog` (`avg size`) | Per-IO device descriptor allocation contends on the ACL allocator lock ([cann/hixl#1089](https://gitcode.com/cann/hixl/issues/1089)). | Coalesce contiguous blocks into larger batch transfers and avoid too many HIXL instances per process. |
 | **Metadata lookup stalls** | `vllm:ascend_store_load_get_duration_seconds` and MetaService / Master metrics | Lock contention during eviction or unbatched `ExistKey` lookups delays scheduling ([Ascend/memcache#424](https://gitcode.com/Ascend/memcache/issues/424)). | Upgrade MemCache/Mooncake and increase free eviction headroom (`evict_threshold_high` / `low`). |
 | **Eviction before SSD flush** | Mooncake `/metrics/summary` (`Eviction: Attempts` and `AllocFail`) | High eviction watermark leaves less free space than one `BatchPut` burst. | Lower `--eviction_high_watermark_ratio` (for example `0.75` to `0.85`) and raise `--eviction_ratio`. |
-| **Residual huge pages (A5) or NUMA imbalance** | `kvpool_envcheck.py`, `/proc/meminfo`, and `mfcli mem scan` | Residual 1 GB or 2 MB huge pages on 950PR/950DT or unbalanced per-NUMA free RAM slow allocations. | Run [Huge Page Cleanup and Setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#huge-page-cleanup-and-setup) and check per-NUMA free memory with `mfcli mem scan`. |
+| **Residual huge pages (A5) or NUMA imbalance** | `kvpool_envcheck.py`, `/proc/meminfo`, and `mfcli mem scan` | Residual 1 GB or 2 MB huge pages on 950PR/950DT or unbalanced per-NUMA free RAM slow allocations. | Check per-NUMA free memory with `mfcli mem scan`. |
 | **Layerwise prefetch imbalance** | `msprof` stream gaps and `vllm` TTFT/TPOT | `layerwise_prefetch_layers` is too low to hide load latency, or `layerwise_max_transfer_blocks` saturates the link. | Tune `layerwise_prefetch_layers` and `layerwise_max_transfer_blocks`. See [Mooncake Layerwise Adaptation and Optimization](../../user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.md). |
 
 ---
@@ -541,8 +541,8 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 - **Log source**: `vllm serve` stderr or MemCache `LocalService` log (`/var/log/memcache_hybrid/`).
 - **Symptom**: `Trying to connect to 127.0.0.1:6000 errno:111` while `MetaService` listens on another port ([Ascend/memcache#381](https://gitcode.com/Ascend/memcache/issues/381)).
-- **Cause**: `mmc-local.conf` sets `ock.mmc.meta_service.config_store_url` instead of `ock.mmc.local_service.config_store_url`.
-- **Fix and verify**: Replace the key with `ock.mmc.local_service.config_store_url = tcp://<meta_ip>:<port>`. Restart and confirm `AccLink` connects to `<meta_ip>:<port>`.
+- **Cause**: In MemCache 1.5, `ock.mmc.meta_service.config_store_url` takes precedence over `ock.mmc.local_service.config_store_url`, so a stale `meta_service.config_store_url` in a unified `mmc.conf` overrides the local key. On MemCache 1.3, setting only `meta_service.config_store_url` in `mmc-local.conf` caused `LocalService` to fall back to `127.0.0.1:6000`.
+- **Fix and verify**: Ensure `ock.mmc.meta_service.config_store_url` and `ock.mmc.local_service.config_store_url` both point to `tcp://<meta_ip>:<port>` when both keys are present. Restart and confirm `AccLink` connects to `<meta_ip>:<port>`.
 
 <a id="case-invalid-log-path"></a>
 
@@ -550,8 +550,8 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 - **Log source**: `vllm serve` stderr or MemCache `LocalService` log.
 - **Symptom**: `Invalid key <ock.mmc.log_path>` followed by `LoadAndValidateConfig Failed to setup config`.
-- **Cause**: `ock.mmc.log_path` is valid only in `mmc-meta.conf`, not in `mmc-local.conf`.
-- **Fix and verify**: Remove `ock.mmc.log_path` from `mmc-local.conf`. Compare remaining keys with the `mmc-local.conf` template shipped with the installed `memcache_hybrid` package, then restart.
+- **Cause**: `ock.mmc.log_path` is a MetaService-only key on older separated configs, not valid in a 1.3 `mmc-local.conf`.
+- **Fix and verify**: Remove `ock.mmc.log_path` from `mmc-local.conf`, or compare remaining keys against the unified `mmc.conf` template shipped with MemCache 1.5 (`memcache_hybrid/config/mmc.conf`), then restart.
 
 #### Q4: Standalone MemCache LocalService hangs the device stream on Atlas A3
 
@@ -712,7 +712,7 @@ for i in {0..7}; do hccn_tool -i "$i" -tls -g | grep switch; done
 for i in {0..7}; do hccn_tool -i "$i" -pfc -g; done
 hccn_tool -i 0 -ping -g address <peer_ip>
 
-# --- 950PR and 950DT Products (A5) UB Check ---
+# --- 950PR/950DT Products (A5) UB Check ---
 # For A5 mode-first hccn_tool syntax, see the HIXL Troubleshooting Handbook linked in Section 3.4.
 urma_admin show                                          # List UB devices, EIDs, and ACTIVE link state
 

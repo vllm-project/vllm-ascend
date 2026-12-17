@@ -227,3 +227,5 @@ class LayerLoadTask:
     load_gate: AttentionLoadGate | None = None
     compute_boundary: torch.npu.Event | None = None
     uses_scheduler_lease: bool = False
+    # Additional adjacent layers covered by the same key-major range GET.
+    merged_layer_tasks: tuple[LayerTransferTask, ...] = ()

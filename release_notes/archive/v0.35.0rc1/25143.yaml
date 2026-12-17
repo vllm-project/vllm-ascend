@@ -1,0 +1,8 @@
+pr: 25143
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp shared-expert and HyperConnection paths use fused output
+      processing while preserving padded-input fallbacks. Variable token
+      counts reuse row-tiled shared-expert kernel binaries, reducing
+      token-count-dependent JIT compilation.

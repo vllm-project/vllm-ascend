@@ -121,7 +121,8 @@ class LoadSpec:
     kvpool_cached_tokens: int
     # Whether the scheduler allow us to load the tokens
     can_load: bool
-    # Raw KVPool hit length used to avoid storing an already pooled prefix.
+    # A bounded hybrid lookup proves no contiguous save coverage (zero).
+    # Unspecified legacy plans use their cached length as the save extent.
     kvpool_store_skip_tokens: int | None = None
 
     token_len: int = 0
@@ -133,14 +134,13 @@ class LoadSpec:
 
     @property
     def pool_hit_tokens(self) -> int:
-        """External pool coverage in tokens.
+        """Physical extent of a legacy full-page hit or the verified load endpoint."""
+        return self.kvpool_store_skip_tokens or self.kvpool_cached_tokens
 
-        Prefers the raw store-skip hit when the store reported one, else the
-        cached hit length. Load-range planning and save-range clamping share
-        this resolution; policies that must ignore the raw hit (eagle drafts,
-        hybrid groups that are not all cacheable) keep guards at call sites.
-        """
-        return self.kvpool_store_skip_tokens if self.kvpool_store_skip_tokens is not None else self.kvpool_cached_tokens
+    @property
+    def store_skip_tokens(self) -> int:
+        """Prefix eligible for range-based save skipping; zero leaves all candidates for the sender."""
+        return self.kvpool_cached_tokens if self.kvpool_store_skip_tokens is None else self.kvpool_store_skip_tokens
 
     def clamp_save_start(self, start_block: int, block_size: int) -> int:
         """Clamp ``start_block`` up past blocks the pool hit already covers.
@@ -150,7 +150,7 @@ class LoadSpec:
         """
         if not self.can_load:
             return start_block
-        return max(start_block, self.pool_hit_tokens // block_size)
+        return max(start_block, self.store_skip_tokens // block_size)
 
 
 def affinity_session_id_of(request: Any) -> str:
@@ -206,7 +206,6 @@ class ReqMeta:
 
     current_event: torch.npu.Event | None = None
     kv_cache_group_ids: list[int] | None = None
-    skip_null_blocks_by_group: list[bool] | None = None
     num_prompt_tokens: int | None = None
 
     # The following parameters are only used for kv event generation
@@ -236,7 +235,6 @@ class ReqMeta:
         is_last_chunk: bool | None = None,
         current_event: torch.npu.Event | None = None,
         kv_cache_group_ids: list[int] | None = None,
-        skip_null_blocks_by_group: list[bool] | None = None,
         num_prompt_tokens: int | None = None,
         token_ids: list[int] | None = None,
         original_block_size: list[int] | int | None = None,
@@ -286,7 +284,6 @@ class ReqMeta:
         self.is_last_chunk = is_last_chunk
         self.current_event = current_event
         self.kv_cache_group_ids = kv_cache_group_ids
-        self.skip_null_blocks_by_group = skip_null_blocks_by_group
         self.num_prompt_tokens = num_prompt_tokens
         self.token_ids = token_ids
         self.original_block_size = original_block_size

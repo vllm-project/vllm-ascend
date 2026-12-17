@@ -157,6 +157,12 @@ class AscendRoutedExperts310(AscendRoutedExperts):
 
 
 class AscendMoERunner310(AscendMoERunner):
+    @property
+    def _shared_gate_add_enabled(self) -> bool:
+        # The 310P finish hook returns gated shared output, not a combined
+        # routed/shared result. Keep the inherited runner's ordinary tail add.
+        return False
+
     def __init__(
         self,
         layer_name,

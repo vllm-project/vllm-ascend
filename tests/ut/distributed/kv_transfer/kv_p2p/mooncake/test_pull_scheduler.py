@@ -5,6 +5,7 @@ import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, call
 
 import msgspec
@@ -16,6 +17,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
@@ -43,12 +45,13 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
 
 from .helpers import (
+    make_attention_spec,
     make_blocks,
     make_circular_spec,
     make_full_spec,
+    make_group,
     make_mamba_spec,
     make_request,
-    make_sliding_spec,
     make_transfer_metadata,
 )
 
@@ -77,6 +80,27 @@ def make_sending_thread(
     )
 
 
+def test_tp1_nhd_handshake_preserves_kvpp_layer_union():
+    workers: dict[int | tuple[int, ...], Any] = {}
+    for rank, name in enumerate(("attention.a", "attention.b")):
+        metadata = make_transfer_metadata(
+            layer_names=[name],
+            block_shapes=[[(16, 2, 4)]],
+            block_lens=[[256]],
+            block_strides=[[256]],
+        )
+        workers[(0, rank, 0)] = replace(metadata, nhd_layers=(name,))
+    thread = make_sending_thread(workers, pcp_size=len(workers), use_kv_pp=True)
+    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    pp = decoded.metadata_by_pp_rank[0]
+    assert pp.nhd_layers == tuple(pp.layer_names) == ("attention.a", "attention.b")
+    with pytest.raises(ValueError, match="nhd_layers"):
+        make_sending_thread(
+            {(0, 0, 0): workers[(0, 0, 0)], (0, 1, 0): replace(workers[(0, 0, 0)], nhd_layers=())},
+            pcp_size=len(workers),
+        )
+
+
 def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> MooncakePullConnectorScheduler:
     scheduler = scheduler_cls.__new__(scheduler_cls)
     scheduler.kv_cache_config = SimpleNamespace(hash_block_size=16)
@@ -87,8 +111,7 @@ def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> Moon
     scheduler.pcp_size = 1
     scheduler.dcp_size = 1
     scheduler.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
-    scheduler.group_block_size = [16]
-    scheduler.group_unique_specs = [[make_full_spec()]]
+    scheduler.kv_cache_groups = [make_group(make_full_spec())]
     scheduler.engine_id = "engine-p"
     scheduler.side_channel_host = "10.0.0.10"
     scheduler.side_channel_port = 6000
@@ -591,8 +614,10 @@ def test_base_scheduler_clips_attention_and_keeps_mamba_state_blocks() -> None:
     scheduler.pcp_size = 1
     scheduler.dcp_size = 1
     scheduler.num_speculative_tokens = 2
-    scheduler.group_block_size = [16, 16]
-    scheduler.group_unique_specs = [[make_full_spec()], [replace(make_mamba_spec(), num_speculative_blocks=2)]]
+    scheduler.kv_cache_groups = [
+        make_group(make_full_spec()),
+        make_group(make_mamba_spec(), MambaManager.config(num_speculative_blocks=2)),
+    ]
 
     result = scheduler._get_transfer_block_ids(
         ([10, 11, 12, 13], [20, 21, 22, 23]),
@@ -615,21 +640,18 @@ def test_base_scheduler_clips_attention_and_keeps_mamba_state_blocks() -> None:
 )
 def test_pull_publishes_swa_tail_after_trimming_speculative_blocks(prompt_len, extra_retained_tokens, expected) -> None:
     scheduler = make_pull_scheduler()
-    scheduler.group_unique_specs = [[replace(make_sliding_spec(), extra_retained_tokens=extra_retained_tokens)]]
+    policy = SlidingWindowManager.config(sliding_window=64, extra_retained_tokens=extra_retained_tokens)
+    scheduler.kv_cache_groups = [make_group(make_attention_spec(), policy)]
     assert scheduler._get_transfer_block_ids((list(range(100, 112)),), prompt_len) == (expected,)
 
 
-@pytest.mark.parametrize("extra_retained_tokens,first_block", [(0, 107), (80, 106)])
-def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens, first_block) -> None:
+@pytest.mark.parametrize("extra_retained_tokens,first_block", [(0, 107), (16, 106)])
+def test_pull_swa_tail_uses_shared_group_policy(extra_retained_tokens, first_block) -> None:
     scheduler = make_pull_scheduler()
-    scheduler.group_block_size = [16, 16]
-    scheduler.group_unique_specs = [
-        [
-            replace(make_sliding_spec(), extra_retained_tokens=extra_retained_tokens),
-            replace(make_sliding_spec(), sliding_window=128),
-        ],
-        [make_full_spec()],
-    ]
+    policy = SlidingWindowManager.config(sliding_window=128, extra_retained_tokens=extra_retained_tokens)
+    group = make_group(make_attention_spec(), policy)
+    group.kv_cache_specs["layer.1"] = replace(make_attention_spec(), head_size=16)
+    scheduler.kv_cache_groups = [group, make_group(make_full_spec())]
     blocks = (list(range(100, 120)), list(range(200, 220)))
     assert scheduler._get_transfer_block_ids(blocks, 256) == (list(range(first_block, 116)), list(range(200, 216)))
     # Push and Pull share the same SWA suffix publication contract.
@@ -920,7 +942,6 @@ def test_base_scheduler_detects_state_and_compressed_prefill_truncation() -> Non
 
     def set_layouts(*specs):
         scheduler.kv_cache_groups = [KVCacheGroupSpec([f"layer.{i}"], spec) for i, spec in enumerate(specs)]
-        scheduler.group_unique_specs = [scheduler._get_group_unique_specs(group) for group in scheduler.kv_cache_groups]
 
     set_layouts(make_full_spec())
     assert scheduler._needs_prefill_token_truncation() is False
