@@ -23,6 +23,9 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
 )
+from vllm_ascend.utils import vllm_version_is
+
+INT8_BLOCK_BYTES = 2 * (128 << 10)
 
 
 def _cache_specs(int8_long_kv=False):
@@ -84,13 +87,12 @@ def test_int8_long_kv_views_and_capacity(draft_layers):
     assert [len(g.layer_names) for g in groups] == [8, 2, 1] + [2] * 20 + ([2, 1] if draft_layers else [])
     assert groups == _cache_groups(specs)
     assert len({name for g in groups for name in g.layer_names}) == len(specs)
-    page = 2 * (128 << 10)
+    page = INT8_BLOCK_BYTES
     assert get_deepseek_v41_pool_bytes_per_block(groups) == page
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
     cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=3)
-    assert cfg.num_blocks == 3 and cfg.needs_kv_cache_zeroing
+    assert cfg.num_blocks == 3 and cfg.has_mixed_precision_kv_cache
     assert all(d.size == 3 * page and d.block_stride == page // 2 for d in cfg.kv_cache_tensors)
-    assert kv_cache_utils.generate_scheduler_kv_cache_config([cfg]).num_blocks == 3
     (raw,), caches = allocate_cache_views(cfg)
     assert raw.numel() == 3 * page
     for group in groups:
@@ -244,8 +246,7 @@ def test_h8_smoke_maps_long_and_swa_rows_into_the_shared_pool(monkeypatch):
         assert torch.count_nonzero(view[0]) == 0
 
 
-@pytest.mark.parametrize("pcp,tp", [(1, 8), (4, 2)])
-def test_int8_long_kv_rank_planner(pcp, tp):
+def _plan_int8_long_kv(pcp, tp):
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     specs = _cache_specs(int8_long_kv=True)
@@ -265,33 +266,39 @@ def test_int8_long_kv_rank_planner(pcp, tp):
         speculative_config=None,
     )
     builder = AscendKVCacheConfigBuilder()
-    page = 256 << 10
     layer_configs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(runtime, layer_configs)
-    assert builder._get_pool_bytes_per_block(runtime, groups) == page
-    budgets = [(256 + i) * page + 17 for i in range(8)]
+    assert builder._get_pool_bytes_per_block(runtime, groups) == INT8_BLOCK_BYTES
+    budgets = [(256 + i) * INT8_BLOCK_BYTES + 17 for i in range(8)]
     with patch(
         "vllm.platforms.current_platform.get_kv_cache_config_builder_cls",
         return_value="vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder",
     ):
-        ranks = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs] * 8, budgets, groups)
+        if vllm_version_is("0.35.0"):
+            ranks = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs] * 8, budgets, groups)
+            return kv_cache_utils.generate_scheduler_kv_cache_config(ranks), ranks
+        return kv_cache_planning.plan_kv_cache(runtime, [layer_configs] * 8, budgets, groups)
+
+
+@pytest.mark.parametrize("pcp,tp", [(1, 8), (4, 2)])
+def test_int8_long_kv_rank_planner(pcp, tp):
+    scheduler, ranks = _plan_int8_long_kv(pcp, tp)
+    assert scheduler.num_blocks == 256 and len(scheduler.kv_cache_groups) == 23
+    assert scheduler.needs_kv_cache_zeroing
     assert len(ranks) == 8
     for rank in ranks:
-        assert rank.num_blocks == 256 and rank.kv_cache_tensors == ranks[0].kv_cache_tensors
-        assert {d.size for d in rank.kv_cache_tensors} == {256 * page}
-    assert len(kv_cache_utils.generate_scheduler_kv_cache_config(ranks).kv_cache_groups) == 23
+        assert rank.num_blocks == scheduler.num_blocks and rank.needs_kv_cache_zeroing
+        assert rank.kv_cache_tensors == ranks[0].kv_cache_tensors
+        assert {d.size for d in rank.kv_cache_tensors} == {rank.num_blocks * INT8_BLOCK_BYTES}
 
 
 def test_all_groups_share_one_block_pool_and_reuse_prefix():
     from vllm.sampling_params import SamplingParams
     from vllm.v1.request import Request
 
-    specs = _cache_specs(int8_long_kv=True)
-    groups = _cache_groups(specs)
-    runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
-    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=256)
+    scheduler, _ = _plan_int8_long_kv(pcp=1, tp=8)
     mgr = KVCacheManager(
-        kv_cache_utils.generate_scheduler_kv_cache_config([cfg]),
+        scheduler,
         1024,
         128,
         128,

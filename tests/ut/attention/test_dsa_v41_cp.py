@@ -727,6 +727,7 @@ class TestPCPMetadata:
                 SimpleNamespace(
                     layer_names=names,
                     kernel_block_size=None,
+                    metadata_builders=[builder],
                     get_metadata_builder=lambda _, b=builder: b,
                     _with_kernel_block_table=lambda common: common,
                     build_metadata=builder.build,

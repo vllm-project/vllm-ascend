@@ -103,7 +103,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: revert command failed: you do not have permission. Only the PR author or users with triage+ permission can trigger /revert.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/pr revert` permission denied
+            > Only the PR author or users with triage+ permission can trigger `/pr revert`.
           reactions: confused
 
       - name: Post not-merged comment
@@ -114,7 +117,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: revert command failed: PR #${{ github.event.client_payload.pull_request.number }} is not merged. Only merged PRs can be reverted.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/pr revert` skipped
+            > PR #${{ github.event.client_payload.pull_request.number }} is not merged. Only merged PRs can be reverted.
           reactions: confused
 
       - name: Fail if unauthorized or not merged
@@ -268,7 +274,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: revert completed successfully. New PR created: ${{ steps.revert.outputs.new_pr_url }}
+            ***
+            > [!TIP]
+            > **🤖 vLLM Ascend Bot** · `/pr revert` completed
+            > New revert PR created: ${{ steps.revert.outputs.new_pr_url }}
           reactions: hooray
 
       - name: Comment refreshed result
@@ -279,7 +288,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: revert branch has been refreshed. Existing PR: ${{ steps.revert.outputs.existing_pr_url }}
+            ***
+            > [!TIP]
+            > **🤖 vLLM Ascend Bot** · `/pr revert` branch refreshed
+            > Existing revert PR updated: ${{ steps.revert.outputs.existing_pr_url }}
           reactions: hooray
 
       - name: Comment conflict failure
@@ -290,7 +302,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: revert failed due to merge conflicts. Please revert manually.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/pr revert` failed
+            > Merge conflicts detected. Please revert manually.
           reactions: confused
 
       - name: Comment missing branch failure
@@ -301,7 +316,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: revert failed: base branch `${{ steps.check_merged.outputs.base_branch }}` does not exist.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/pr revert` failed
+            > Base branch `${{ steps.check_merged.outputs.base_branch }}` does not exist.
           reactions: confused
 
       - name: Comment missing commit failure
@@ -312,7 +330,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: revert failed: merge commit `${{ steps.check_merged.outputs.merge_commit }}` not found in repository.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/pr revert` failed
+            > Merge commit `${{ steps.check_merged.outputs.merge_commit }}` not found in repository.
           reactions: confused
 
       - name: Comment generic failure
@@ -323,5 +344,8 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: revert command failed. Please check the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/pr revert` failed
+            > Check the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.
           reactions: confused

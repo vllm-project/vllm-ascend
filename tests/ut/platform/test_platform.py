@@ -3,12 +3,13 @@ import importlib
 import logging
 import os
 from copy import deepcopy
-from functools import partial
+from functools import cache, partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+import vllm.envs as envs_vllm
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
@@ -19,6 +20,7 @@ from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
 from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
+from vllm_ascend import platform
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -27,6 +29,7 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,
     _fix_upstream_eplb_config,
+    _force_fx_aot_cache,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
@@ -39,6 +42,7 @@ from vllm_ascend.platform import (
     _validate_parallel_config,
     _validate_target_dcp_config,
     adjust_dcp_kv_cache_interleave_size,
+    validate_dcp_kv_interleave,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -752,7 +756,7 @@ def test_sfa_dcp_validation_only_bypasses_separate_draft(model_role):
     )
     with (
         patch("vllm_ascend.platform.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
-        patch("vllm_ascend.platform.enable_sfa_dcp_replicated_indexer", return_value=True) as enable_sfa,
+        patch("vllm_ascend.platform.enable_sfa_dcp", return_value=True) as enable_sfa,
     ):
         if model_role == "draft":
             _validate_parallel_config(config)
@@ -777,7 +781,7 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
     )
     with (
         patch("vllm_ascend.platform.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
-        patch("vllm_ascend.platform.enable_sfa_dcp_replicated_indexer", return_value=True),
+        patch("vllm_ascend.platform.enable_sfa_dcp", return_value=True),
         patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
     ):
         _validate_parallel_config(config)
@@ -1030,6 +1034,7 @@ class TestNPUPlatform(TestBase):
         mock_ascend_config.enable_shared_expert_dp = False
         mock_ascend_config.scheduler_config.short_request_first_config.enabled = False
         mock_ascend_config.scheduler_config.dyntra_lb_config.enabled = False
+        mock_ascend_config.scheduler_config.decoder_append_prefill_enable = False
         mock_ascend_config.update_compile_ranges_split_points = MagicMock()
         return mock_ascend_config
 
@@ -1079,7 +1084,7 @@ class TestNPUPlatform(TestBase):
         draft_parallel.tensor_parallel_size = 4
         _validate_draft_decode_context_parallel_config(config)
 
-    @patch("vllm_ascend.platform.enable_sfa_dcp_replicated_indexer", return_value=True)
+    @patch("vllm_ascend.platform.enable_sfa_dcp", return_value=True)
     @patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True)
     def test_sfa_dcp_replicated_indexer_aligns_interleave_to_block_size(
         self,
@@ -1104,6 +1109,21 @@ class TestNPUPlatform(TestBase):
             "Override cp_kv_cache_interleave_size to 128",
             mock_warning.call_args.args[0],
         )
+
+    def test_glm_kpool_dcp_aligns_interleave_to_cache_page(self):
+        config = SimpleNamespace(
+            cache_config=SimpleNamespace(block_size=2176),
+            model_config=SimpleNamespace(
+                architecture="Glm5NextForConditionalGeneration",
+                hf_text_config=SimpleNamespace(index_kpool=4, index_topk=2048),
+            ),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
+            kv_transfer_config=None,
+        )
+
+        validate_dcp_kv_interleave(config, config.cache_config.block_size)
+
+        assert config.parallel_config.cp_kv_cache_interleave_size == 2176
 
     def test_validate_eplb_config_rejects_weight_offload(self):
         for cpu_gb, group_size in ((1, 0), (0, 2)):
@@ -3256,3 +3276,44 @@ def test_mxfp_block_size(backends, size, expected):
 def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backends, size, unsupported):
     with pytest.raises(ValueError, match=f"{unsupported.split('.')[-1]} does not support --block-size {size}"):
         _resolve_mxfp_size(backends, size, hybrid=True)
+
+
+MEGA_AOT_ENV = "VLLM_USE_MEGA_AOT_ARTIFACT"
+
+
+@pytest.fixture
+def _mega_aot_env(monkeypatch):
+    monkeypatch.setenv(MEGA_AOT_ENV, "1")
+    envs_vllm.disable_envs_cache()
+    yield
+
+
+def test_explicit_enable_is_overridden(_mega_aot_env):
+    assert envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT is True
+    _force_fx_aot_cache()
+    assert os.environ[MEGA_AOT_ENV] == "0"
+    assert envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT is False
+
+
+def test_cached_getter_is_invalidated(_mega_aot_env, monkeypatch):
+    cached = cache(envs_vllm.__getattr__)
+    monkeypatch.setattr(envs_vllm, "__getattr__", cached, raising=False)
+    assert envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT is True
+    _force_fx_aot_cache()
+    assert envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT is False
+
+
+def test_other_compilation_controls_are_untouched(_mega_aot_env, monkeypatch):
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    _force_fx_aot_cache()
+    assert envs_vllm.VLLM_USE_AOT_COMPILE is True
+
+
+def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
+    monkeypatch.setitem(vars(envs_vllm), MEGA_AOT_ENV, True)
+    warned: list[str] = []
+    monkeypatch.setattr(platform.logger, "warning_once", warned.append)
+
+    _force_fx_aot_cache()
+
+    assert warned and MEGA_AOT_ENV in warned[0]

@@ -15,6 +15,7 @@ from torch import nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import (
+    get_dcp_group,
     get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -30,16 +31,30 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     max_decode_query_len,
 )
+from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
-from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, has_requests_to_run_as_prefill
+from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
+    _index_select_kv_blocks,
+    as_byte_view,
+    build_sfa_dcp_compact_kv_metadata,
+    get_sfa_dcp_local_block_table,
+    get_sfa_dcp_max_local_block_table_cols,
+    get_sfa_pcp_global_metadata,
+)
+from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    has_requests_to_run_as_prefill,
+    split_decodes_and_prefills,
+)
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
 # Below this many query rows per rank, keep every rank scoring the whole
 # batch: short batches spend more on the extra TP gather than the removed
@@ -251,6 +266,18 @@ def _get_kpool_pcp_global_metadata(
 
 
 @dataclass
+class _DCPPoolSelection:
+    """Per-query CANN inputs and merge bounds shared by all scoring layers."""
+
+    interleave: int
+    query_ends: torch.Tensor
+    pool_lens: torch.Tensor
+    pool_tail: torch.Tensor
+    block_table: torch.Tensor
+    visible_lengths: torch.Tensor
+
+
+@dataclass
 class AscendIndexerKPoolMetadata:
     """Metadata for compressed indexer cache writes and top-k reads."""
 
@@ -276,6 +303,9 @@ class AscendIndexerKPoolMetadata:
     pcp_local_token_count: int = 0
     # Per-rank contiguous scoring slice, or None for the replicated path.
     indexer_row_shard: AscendIndexerKPoolRowShard | None = None
+    dcp_selection: _DCPPoolSelection | None = None
+    # Prefill with DCP uses a transient, rank-major view of the active history.
+    kv_gather_block_ids: torch.Tensor | None = None
 
 
 @dataclass
@@ -289,7 +319,6 @@ class _KPoolMetadataBuffers:
     start_pos: torch.Tensor
     pool_tail: torch.Tensor
     start_offsets: torch.Tensor
-    token_indices: torch.Tensor
     pooled_slot_mapping: torch.Tensor
 
 
@@ -333,14 +362,23 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # AttentionGroup.create_metadata_builders() passes a copied spec whose
         # block_size is the final per-group kernel block size.
         self.kernel_block_size = kv_cache_spec.block_size
-        self.compress_ratio = compress_ratio
-        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         if self.kernel_block_size <= 0 or self.logical_block_size % self.kernel_block_size:
             raise ValueError(
                 "GLM-Next logical block size must contain whole kernel blocks: "
                 f"logical={self.logical_block_size}, kernel={self.kernel_block_size}."
             )
+        self.compress_ratio = compress_ratio
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.dcp_pool_interleave = 0
+        if self.dcp_size > 1:
+            interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
+            if interleave < self.kernel_block_size or interleave % self.kernel_block_size:
+                raise ValueError("GLM KPool DCP interleave must contain whole indexer kernel pages.")
+            self.dcp_pool_interleave = interleave // compress_ratio
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        self.decode_threshold = 1 + (spec_config.num_speculative_tokens if spec_config is not None else 0)
+        self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         if self.kernel_block_size % self.compress_ratio:
             raise ValueError(
                 "GLM-Next kernel block size must be divisible by the compression "
@@ -349,6 +387,13 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         self.kernel_row_block_size = self.kernel_block_size // self.compress_ratio
         # MTP tables count expanded kernel pages.
         self.kernel_blocks_per_logical_block = self.logical_block_size // self.kernel_block_size
+        self._dcp_local_cols = get_sfa_dcp_max_local_block_table_cols(
+            vllm_config.model_config.max_model_len,
+            self.logical_block_size,
+            self.dcp_size,
+            self.kernel_blocks_per_logical_block,
+        )
+        self._dcp_columns = torch.arange(self._dcp_local_cols * self.dcp_size, device=device, dtype=torch.int32)
         scheduler_config = vllm_config.scheduler_config
         # Builders also run in CPU unit tests without the distributed runtime;
         # treat that as TP1 so the sharding gate stays closed there.
@@ -361,6 +406,7 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         self._metadata_buffers: dict[int, _KPoolMetadataBuffers] = {}
         self._write_metadata_buffers: dict[int, _KPoolMetadataBuffers] = {}
         self._captured_state_tables: dict[tuple[int, int, int], torch.Tensor] = {}
+        self._captured_dcp_selections: dict[tuple[int, int, int], _DCPPoolSelection] = {}
         self._state_table_scratch: dict[int, torch.Tensor] = {}
         self._state_table_shapes: dict[int, tuple[int, int]] = {}
 
@@ -487,11 +533,85 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
                 start_pos=torch.empty(reqs, dtype=torch.int32, device=self.device),
                 pool_tail=torch.empty(reqs, dtype=torch.int64, device=self.device),
                 start_offsets=torch.empty(reqs, dtype=torch.int32, device=self.device),
-                token_indices=torch.arange(tokens, dtype=torch.int32, device=self.device),
                 pooled_slot_mapping=torch.empty(tokens + 1, dtype=torch.int64, device=self.device),
             )
             metadata_buffers[key] = buffers
         return buffers
+
+    def _build_dcp_history(self, metadata: AscendIndexerKPoolMetadata, common: AscendCommonAttentionMetadata) -> None:
+        pcp_context = common.pcp_context
+        if pcp_context is None:
+            _, num_prefills, _, _ = split_decodes_and_prefills(
+                common,
+                decode_threshold=self.decode_threshold,
+                treat_short_extends_as_decodes=is_pd_decode_recompute_scheduler_enabled(self.vllm_config),
+            )
+            if not num_prefills:
+                return
+            global_table = global_counts = None
+        else:
+            if not has_requests_to_run_as_prefill(pcp_context.global_batch):
+                return
+            group_idx = common.pcp_cache_group_idx
+            if group_idx is None or pcp_context.global_block_table_num_blocks is None:
+                raise RuntimeError("PCP+DCP KPool prefill requires global cache-group block counts.")
+            global_table = get_sfa_dcp_local_block_table(
+                pcp_context.global_block_tables[group_idx], pcp_context.global_batch.num_reqs, self._dcp_local_cols
+            )
+            global_counts = pcp_context.global_block_table_num_blocks[group_idx]
+        local_table = get_sfa_dcp_local_block_table(metadata.block_table, common.num_reqs, self._dcp_local_cols)
+        metadata.kv_gather_block_ids, metadata.block_table = build_sfa_dcp_compact_kv_metadata(
+            local_table,
+            self._dcp_columns,
+            self.dcp_size,
+            self.kernel_block_size,
+            self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
+            seq_lens=common.seq_lens,
+            global_dcp_block_table=global_table,
+            global_dcp_num_blocks=global_counts,
+        )
+
+    def _build_dcp_selection(self, metadata: AscendIndexerKPoolMetadata, graph_capture: bool) -> _DCPPoolSelection:
+        # Capture the padded shape, not just the live rows. Replay and MTP
+        # rebuild the contents even when the slot buffer address is unchanged.
+        rows, cols = metadata.positions.numel(), metadata.block_table.shape[1]
+        key = (metadata.slot_mapping.data_ptr(), rows, cols)
+        selection = self._captured_dcp_selections.get(key)
+        if selection is None:
+            selection = _DCPPoolSelection(
+                interleave=self.dcp_pool_interleave,
+                query_ends=torch.arange(1, rows + 1, dtype=torch.int64, device=self.device),
+                pool_lens=metadata.positions.new_empty(rows),
+                pool_tail=metadata.positions.new_zeros(rows),
+                block_table=metadata.block_table.new_empty((rows, cols)),
+                visible_lengths=torch.empty(rows, dtype=torch.int32, device=self.device),
+            )
+            if graph_capture:
+                self._captured_dcp_selections[key] = selection
+
+        ends = metadata.cum_query_lens
+        assert ends is not None
+        if not ends.numel():
+            selection.pool_lens.zero_()
+            selection.visible_lengths.zero_()
+            selection.block_table.zero_()
+            return selection
+        # Each MTP row has its own causal bound. One-based row ends map to
+        # the first request whose cumulative end is at least that large.
+        request_ids = torch.searchsorted(ends, selection.query_ends)
+        local_pools = get_dcp_local_seq_lens(
+            (metadata.positions + 1) // self.compress_ratio,
+            self.dcp_size,
+            dcp_rank=get_dcp_group().rank_in_group,
+            cp_kv_cache_interleave_size=self.dcp_pool_interleave,
+        )
+        local_pools.masked_fill_(request_ids == ends.numel(), 0)
+        selection.pool_lens.copy_(local_pools)
+        selection.visible_lengths.copy_(local_pools)
+        torch.index_select(metadata.block_table, 0, request_ids.clamp_max_(ends.numel() - 1), out=selection.block_table)
+        # The nonempty adapter reads one pool even for an empty rank or padding.
+        selection.block_table[:, 0].masked_fill_(local_pools == 0, 0)
+        return selection
 
     def _get_state_table(self, common: CommonAttentionMetadata, graph_capture: bool, step: int) -> torch.Tensor:
         # Capture owns each table; eager shapes reuse one growing allocation.
@@ -533,6 +653,11 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         graph_capture = kwargs.pop("_graph_capture", False)
         del common_prefix_len, fast_build
         metadata = self._build_metadata(common_attn_metadata, graph_capture)
+        if self.dcp_size > 1:
+            if not graph_capture:
+                self._build_dcp_history(metadata, common_attn_metadata)
+            if metadata.kv_gather_block_ids is None:
+                metadata.dcp_selection = self._build_dcp_selection(metadata, graph_capture)
         metadata.indexer_row_shard = self._build_indexer_row_shard(common_attn_metadata, graph_capture)
         pcp_context = common_attn_metadata.pcp_context
         if pcp_context is not None and (
@@ -547,8 +672,8 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             # PCP-local requests already describe separate contiguous chunks.
             # CANN compresses the original requests in causal order, while
             # selection retains the local chunk boundaries and block tables.
-            # Sharded decodes also write every rank's cache so their owner may
-            # change in the next batch without losing compressed keys or tails.
+            # DCP writes only the owned slots supplied by the global batch.
+            # The compressor still consumes every input token in causal order.
             metadata.write_metadata = self._build_metadata(
                 global_common, graph_capture, write=True, step_key=common_attn_metadata.slot_mapping.data_ptr()
             )
@@ -598,6 +723,8 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             self.compress_ratio,
         )
         block_table = common_attn_metadata.block_table_tensor[:num_reqs]
+        if self.dcp_size > 1:
+            block_table = block_table[:, : self._dcp_local_cols]
         return AscendIndexerKPoolMetadata(
             block_table=block_table,
             slot_mapping=slot_mapping,
@@ -882,13 +1009,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             raise ValueError(
                 f"GLM-Next KPool indexing supports NoPE queries only, got qk_rope_head_dim={qk_rope_head_dim}."
             )
-        parallel_config = vllm_indexer.vllm_config.parallel_config
-        if parallel_config.decode_context_parallel_size > 1:
-            raise NotImplementedError("GLM-Next KPool indexing does not support DCP.")
-
         if get_current_hardware_profile().attention_backend_family is AttentionBackendFamily.COMPATIBILITY:
             raise NotImplementedError("KPool sparse attention requires Ascend A2, A3 or A5.")
-
         self.n_head: int = vllm_indexer.n_head
         self.head_dim: int = vllm_indexer.head_dim
         self.topk_tokens: int = vllm_indexer.topk_tokens
@@ -913,6 +1035,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         # init runs before the memory profile on every runner, so the KV-cache
         # budget accounts for the worst sharded step even when profiling skips
         # attention (MRv2). All layers and the draft layers share one pair.
+        parallel_config = vllm_indexer.vllm_config.parallel_config
         if self.topk_indices_buffer is not None and _row_shard_exchange_reservation_supported(
             parallel_config,
             vllm_indexer.vllm_config.compilation_config.cudagraph_mode,
@@ -1136,13 +1259,56 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 "the matching CANN ops-transformer operator package and Triton cache/index adapters."
             ) from exc
 
-    def _pool_key_indexer_fp8(self, query: torch.Tensor, *args, k_descale: torch.Tensor, **kwargs):
-        query, q_descale = torch_npu.npu_dynamic_quant(query, dst_type=torch.float8_e4m3fn)
-        # Zero rows, including the sentinel, use a unit descale.
-        q_descale.masked_fill_(q_descale == 0, 1.0)
+    def _pool_key_indexer_quantized(self, query, cache, weights, tails, *, k_descale, **kwargs):
+        if cache.dtype == torch.float8_e4m3fn:
+            query, q_descale = torch_npu.npu_dynamic_quant(query, dst_type=torch.float8_e4m3fn)
+            # Zero rows, including the sentinel, use a unit descale.
+            q_descale.masked_fill_(q_descale == 0, 1.0)
+            quant_mode = 0
+        else:
+            query, q_descale = self._symmetric_int8(query)
+            quant_mode = 2
         return self._cann_pool_key_indexer(
-            query, *args, q_descale=q_descale, k_descale=k_descale, quant_mode=0, **kwargs
+            query, cache, weights, tails, q_descale=q_descale, k_descale=k_descale, quant_mode=quant_mode, **kwargs
         )
+
+    def _select_dcp_pools(self, select, query, cache, weights, selection: _DCPPoolSelection, **kwargs):
+        """Score local completed pools, then merge pool IDs in global order."""
+        rows = query.shape[0]
+        pool_topk = self.topk_tokens // self.index_kpool
+        indices, scores = select(
+            query,
+            cache,
+            weights,
+            selection.pool_tail[:rows],
+            actual_seq_q=selection.query_ends[:rows],
+            actual_seq_k=selection.pool_lens[:rows],
+            block_table=selection.block_table[:rows],
+            topk=pool_topk,
+            pool_size=1,
+            return_value=True,
+            **kwargs,
+        )
+        return distributed_topk(
+            indices.unsqueeze(1),
+            scores.unsqueeze(1),
+            get_dcp_group(),
+            pool_topk,
+            selection.interleave,
+            visible_lengths=selection.visible_lengths[:rows],
+        ).squeeze(1)
+
+    @staticmethod
+    def _gather_dcp_history(cache, scale_cache, blocks):
+        if blocks is None or not blocks.numel():
+            return cache, scale_cache
+        group = get_dcp_group()
+        # Exchange FP8 keys as bytes. Scales use the identical page order.
+        key_pages = as_byte_view(_index_select_kv_blocks(cache, blocks))
+        gathered, _ = all_gather_async(key_pages, group, async_op=False)
+        if scale_cache is not None:
+            scale_cache, _ = all_gather_async(scale_cache.index_select(0, blocks), group, async_op=False)
+        return gathered.view(cache.dtype), scale_cache
 
     def _forward_cann(
         self,
@@ -1173,9 +1339,12 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 raise ValueError("GLM KPool output buffer must cover the token rows and top-k width.")
         if self.index_kpool <= 0 or self.topk_tokens <= 0 or self.topk_tokens % self.index_kpool:
             raise ValueError("KPool top-k must be divisible by its positive pool size.")
+        gather_blocks = indexer_metadata.kv_gather_block_ids
         if hidden_states.shape[0] == 0:
             if not compute_topk:
                 return None
+            # Peers still need this rank's key and scale pages when it has no local queries.
+            self._gather_dcp_history(indexer_cache, indexer_scale_cache, gather_blocks)
             if self.topk_indices_buffer is not None:
                 return self.topk_indices_buffer[:0, :output_width].unsqueeze(1)
             return torch.empty((0, 1, output_width), dtype=torch.int32, device=hidden_states.device)
@@ -1260,6 +1429,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         # Sharing top-k still advances the compressed cache and raw tail.
         if not compute_topk:
             return None
+        # PCP ranks without query rows must still supply their owned history.
+        indexer_cache, indexer_scale_cache = self._gather_dcp_history(indexer_cache, indexer_scale_cache, gather_blocks)
         # Empty batches must update caches but skip CANN's unsafe no-work path.
         # FULL capture retains selection because replay may have live queries.
         if num_tokens == 0 or (
@@ -1285,10 +1456,11 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         else:
             scoring = indexer_metadata
             output_buffer = self.topk_indices_buffer
-        if fp8:
+        dcp_selection = indexer_metadata.dcp_selection
+        if fp8 or (int8 and dcp_selection is not None):
             assert indexer_scale_cache is not None
             query = q_values
-            indexer_op = partial(self._pool_key_indexer_fp8, k_descale=indexer_scale_cache[..., 0])
+            indexer_op = partial(self._pool_key_indexer_quantized, k_descale=indexer_scale_cache[..., 0])
             select = partial(self._pool_key_indexer, indexer_op)
             extra = {}
         elif int8:
@@ -1300,10 +1472,16 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             query = q_values.to(indexer_cache.dtype)
             select = partial(self._pool_key_indexer, self._cann_pool_key_indexer)
             extra = {}
+        weights = weights.to(torch.float16 if int8 else torch.bfloat16)
+        if dcp_selection is not None:
+            indices = self._select_dcp_pools(select, query, indexer_cache, weights, dcp_selection, **extra)
+            return self._pack_keypool_indices(
+                indices, indexer_metadata, self.topk_tokens, self.index_kpool, output_buffer, pooled_indices=True
+            )
         indices, _ = select(
             query,
             indexer_cache,
-            weights.to(torch.float16 if int8 else torch.bfloat16),
+            weights,
             scoring.pool_tail,
             actual_seq_q=scoring.cum_query_lens,
             actual_seq_k=scoring.seq_lens,

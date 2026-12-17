@@ -22,7 +22,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.meta
     PreemptOffloadMetadata,
     PreemptOffloadWorkerMetadata,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -97,18 +97,19 @@ class PreemptOffloadWorker:
         self.num_gpu_blocks = self.kv_cache_config.num_blocks
         self.block_size_scale = {}
 
-        scheduler_gpu_kv_cache_tensors = []
-        for t in self.kv_cache_config.kv_cache_tensors:
-            if get_kv_cache_tensor_layers(t):
-                scheduler_gpu_kv_cache_tensors.append(t)
-        scheduler_gpu_total_bytes = sum(t.size for t in scheduler_gpu_kv_cache_tensors)
         if self.cpu_capacity_bytes is None:
             scheduler_num_cpu_blocks = max(1, int(self.offload_host_memory_ratio * self.num_gpu_blocks))
-        else:
-            scheduler_num_cpu_blocks = max(
-                1,
-                self.num_gpu_blocks * self.cpu_capacity_bytes // scheduler_gpu_total_bytes,
+        elif vllm_version_is("0.35.0"):
+            scheduler_gpu_total_bytes = sum(
+                t.size for t in self.kv_cache_config.kv_cache_tensors if get_kv_cache_tensor_layers(t)
             )
+            scheduler_num_cpu_blocks = max(
+                1, self.num_gpu_blocks * self.cpu_capacity_bytes // scheduler_gpu_total_bytes
+            )
+        else:
+            from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+
+            scheduler_num_cpu_blocks = num_offload_blocks(self.kv_cache_config, self.cpu_capacity_bytes)
 
         mamba_layers: dict[str, MambaSpec] = {}
         for group in self.kv_cache_config.kv_cache_groups:

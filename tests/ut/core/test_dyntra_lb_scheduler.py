@@ -231,7 +231,12 @@ def test_dyntra_lb_invalid_async_load_scans_kv_holding_waiting(monkeypatch):
         _capture_requests,
     )
 
-    assert scheduler._handle_invalid_blocks({1}, {}) == set()
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.35.0"):
+        assert scheduler._handle_invalid_blocks({1}, {}) == set()
+    else:
+        assert scheduler._handle_invalid_blocks({1}) == set()
     assert scanned_requests[0] == [request]
 
 

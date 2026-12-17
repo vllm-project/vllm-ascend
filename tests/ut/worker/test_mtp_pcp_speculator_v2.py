@@ -515,6 +515,9 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
     speculator = object.__new__(AscendMTPSpeculator)
     speculator.enable_adaptive_verification = False
     speculator.speculative_config = SimpleNamespace(enforce_eager=False)
+    speculator.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    )
     speculator.dp_size = 2
     speculator.pcp_manager = object() if pcp_enabled else None
     input_batch = object()
@@ -562,6 +565,7 @@ def test_capture_follows_upstream_contract(speculator_cls) -> None:
     speculator = object.__new__(speculator_cls)
     events: list[tuple[str, object]] = []
     speculator.num_speculative_steps = 3
+    speculator.supports_decode_metadata_update = False
     speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=3)
     speculator.max_num_reqs = 4
     speculator.last_token_indices = torch.full((4,), 7)

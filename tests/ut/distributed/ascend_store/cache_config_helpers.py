@@ -31,6 +31,8 @@ def make_resolved_cache_config(config, cache=None):
             cache_hit_alignment_tokens=None,
             prefix_cache_retention_interval=config.cache_config.prefix_cache_retention_interval,
         )
+    if "pipeline_stages" not in vars(cache):
+        cache.pipeline_stages = ()
     if isinstance(getattr(cache, "hash_block_size", None), int) and isinstance(
         getattr(cache, "cache_hit_alignment_tokens", None), int
     ):

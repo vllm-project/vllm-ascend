@@ -1147,6 +1147,24 @@ def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torc
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
 
 
+def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> bool:
+    from vllm_ascend.ascend_forward_context import use_cann_megamoe
+    from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
+    from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
+
+    if not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs() or moe_config.deepgemm_mega_moe:
+        return False
+    # A5 MegaMoE writes every row. Draft quantization can still fall back to
+    # plain MC2 after weight loading, so only exempt the target here.
+    if not is_draft_layer and get_ascend_config().megamoe_shared_expert_fusion and use_cann_megamoe(vllm_config):
+        return False
+
+    # Uniform MC2 can leave masked rows unwritten. MegaMHC can then propagate
+    # stale NaNs to valid tokens in the same tile during graph replay.
+    mc2 = get_moe_comm_method(MoECommType.MC2, moe_config)
+    return mc2 is not None and typing.cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs == 0
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
 
@@ -1203,6 +1221,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             and config.hidden_size % 1024 == 0
             and config.hc_sinkhorn_iters >= 1
             and supports_deepgemm_mega_mhc()
+            and not _uses_masked_mc2_graph(vllm_config, self.mlp.experts.moe_config, is_draft_layer)
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)

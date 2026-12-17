@@ -58,8 +58,9 @@ from vllm_ascend.utils import (
     get_dsv4_compress_ratio,
     bootstrap_custom_op_env,
     check_kv_extra_config,
-    enable_sfa_dcp_replicated_indexer,
+    enable_sfa_dcp,
     is_c8_mxfp_kv_quant,
+    is_decoder_append_prefill_scheduler,
     is_moe_model,
     model_supports_dcp,
     model_uses_kpool_indexer,
@@ -943,6 +944,12 @@ class NPUPlatform(Platform):
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
+        # Resolve any model-owned transfer view before scheduler and worker configs diverge.
+        if vllm_config.kv_transfer_config is not None:
+            from vllm_ascend.models import configure_kv_transfer
+
+            configure_kv_transfer(vllm_config)
+
     @classmethod
     def set_additional_forward_context(
         cls,
@@ -1138,6 +1145,26 @@ def _normalize_sleep_backend(model_config) -> None:
     elif model_config.sleep_mode_backend != "camem":
         raise ValueError(
             "Only the in-tree camem backend is supported on Ascend; third-party backends are not supported yet."
+        )
+
+
+def _force_fx_aot_cache() -> None:
+    """Keep vLLM on the FX-based AOT cache instead of mega artifacts."""
+    # Mega AOT artifacts require Inductor's serialize()/deserialize() contract.
+    # AscendCompiler returns other callables, which vLLM silently omits when
+    # saving such an artifact; reload then binds the missing subgraphs to None.
+    os.environ["VLLM_USE_MEGA_AOT_ARTIFACT"] = "0"
+    # The cache is normally still off here, since enable_envs_cache() runs later
+    # in the engine core; only a getter that already cached a value needs it.
+    cache_clear = getattr(getattr(envs_vllm, "__getattr__", None), "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
+    # Compare against what vLLM reads rather than how the cache is implemented,
+    # so a cached value that outlives the override stays visible.
+    if envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT:
+        logger.warning_once(
+            "VLLM_USE_MEGA_AOT_ARTIFACT is still enabled after being set to 0, so "
+            "mega artifacts may drop the subgraphs AscendCompiler returns."
         )
 
 
@@ -1369,6 +1396,8 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
             )
             vllm_config.compilation_config.use_inductor_graph_partition = False
 
+    _force_fx_aot_cache()
+
     # ==================== 11. VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS ====================
     if envs_vllm.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS < 1836:
         envs_vllm.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS = 3000
@@ -1452,7 +1481,8 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     """Validate Ascend-specific options.
 
     Covers the scheduler extension policies (enable_balance_scheduling / short_request_first_config /
-    dyntra_lb_config / recompute_scheduler_enable). Reads from the AscendConfig singleton
+    dyntra_lb_config / decoder_append_prefill_enable / recompute_scheduler_enable).
+    Reads from the AscendConfig singleton
     initialized from vllm_config; env fallbacks are handled inside AscendConfig.
     """
     # Validate scheduler extension policies (read ascend_config.scheduler_config)
@@ -1470,6 +1500,13 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
         vllm_config.additional_config = {}
         additional_config = vllm_config.additional_config
     scheduler_extension_config = ascend_config.scheduler_config
+    decoder_append_enabled = scheduler_extension_config.decoder_append_prefill_enable
+    decoder_append = decoder_append_enabled or is_decoder_append_prefill_scheduler(
+        vllm_config.scheduler_config.scheduler_cls
+    )
+    if decoder_append:
+        # Fail before Ascend policy selection can overwrite cache admission.
+        _validate_decoder_append_prefill_policies(vllm_config, scheduler_extension_config)
 
     # enable_balance_scheduling: only supported in PD-mixed mode
     if scheduler_extension_config.enable_balance_scheduling:
@@ -1568,6 +1605,7 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
             recompute_scheduler_config.scheduler_cls = _get_recompute_scheduler_cls(
                 async_scheduling=async_scheduling,
                 dyntra_lb_enabled=dyntra_lb_config.enabled,
+                decoder_append_prefill=decoder_append,
             )
             vllm_config.scheduler_config = recompute_scheduler_config
 
@@ -1875,6 +1913,10 @@ def _setup_worker_and_scheduler(
         vllm_config.scheduler_config.scheduler_cls = _get_dyntra_lb_scheduler_cls(
             async_scheduling=vllm_config.scheduler_config.async_scheduling
         )
+    if scheduler_config.decoder_append_prefill_enable and not scheduler_config.recompute_scheduler_enable:
+        vllm_config.scheduler_config.scheduler_cls = _get_decoder_append_prefill_scheduler_cls(
+            async_scheduling=vllm_config.scheduler_config.async_scheduling
+        )
 
     # Extend original scheduler_config to use BatchJobAwareScheduler.
     if scheduler_config.batch_job_sched_config.enabled:
@@ -2034,7 +2076,7 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
             f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}. {interleave_hint}"
         )
 
-    if model_uses_sfa_sparse(vllm_config.model_config):
+    if model_uses_sfa_sparse(vllm_config.model_config, include_kpool=True):
         logger.warning_once(
             "The current SFA decode-context-parallel implementation requires "
             f"cp_kv_cache_interleave_size({cp_kv_cache_interleave_size})"
@@ -2481,11 +2523,77 @@ def _config_deprecated_logging():
     warnings_logger.propagate = False
 
 
+def _validate_decoder_append_prefill_policies(vllm_config, config) -> None:
+    """Reject unimplemented policy combinations, not standalone scheduler use.
+
+    This feature targets long-input, short-output agentic requests on
+    PD-disaggregated Decoders. These are current support boundaries, not
+    restrictions on all agentic workloads or on using a proxy in general.
+    """
+    unsupported = (
+        # Balance has no PD-disaggregated P/D implementation.
+        (config.enable_balance_scheduling, "balance", "only supports PD-mixed deployments"),
+        # Append-prefill violates DyntraLB's decode-only execution contract.
+        (
+            config.dyntra_lb_config.enabled,
+            "dyntra_lb",
+            "DyntraLB is currently unsupported: it requires decode-only Decoder instances",
+        ),
+        # P nodes may still use ShortRequestFirst independently.
+        (
+            config.short_request_first_config.enabled,
+            "short_request_first",
+            "supports prefill or PD-mixed nodes, not PD-disaggregated Decoders",
+        ),
+        # BatchJobAware targets throughput-first job grouping, with no
+        # starvation prevention. Defer composition for this agentic workload;
+        # it is not inherently incompatible with online APIs or proxies.
+        (
+            config.batch_job_sched_config.enabled,
+            "batch_job",
+            "BatchJobAware composition is deferred: this feature targets long-input, short-output agentic requests, "
+            "rather than throughput-first batch jobs with job-level decode-length prioritization",
+        ),
+    )
+    conflicts = [f"{name}: {reason}" for enabled, name, reason in unsupported if enabled]
+    if conflicts:
+        raise ValueError(
+            "Decoder append-prefill is incompatible with these currently unsupported policies: " + "; ".join(conflicts)
+        )
+    # The feature flag and an explicit append-prefill scheduler require the same role.
+    kv_transfer_config = vllm_config.kv_transfer_config
+    kv_role = getattr(kv_transfer_config, "kv_role", None)
+    if kv_transfer_config is None or kv_role != "kv_consumer":
+        raise ValueError(
+            "Decoder append-prefill is only supported on PD-disaggregated D nodes "
+            f"(kv_role='kv_consumer', but got kv_role={kv_role!r})."
+        )
+    if not vllm_config.cache_config.enable_prefix_caching:
+        raise ValueError("Decoder append-prefill requires --enable-prefix-caching on the Decoder.")
+    selected = vllm_config.scheduler_config.scheduler_cls
+    if not is_decoder_append_prefill_scheduler(selected):
+        return
+    name = selected.__name__ if isinstance(selected, type) else selected.rsplit(".", 1)[-1]
+    if "Recompute" in name and not config.recompute_scheduler_enable:
+        raise ValueError("The combined scheduler requires recompute_scheduler_enable.")
+    if bool(vllm_config.scheduler_config.async_scheduling) != name.startswith("Async"):
+        raise ValueError("Select the decoder cache admission class matching async_scheduling.")
+
+
 def _get_recompute_scheduler_cls(
     *,
     async_scheduling: bool,
     dyntra_lb_enabled: bool,
+    decoder_append_prefill: bool = False,
 ) -> str:
+    if decoder_append_prefill:
+        module = "vllm_ascend.core.decoder_append_prefill_scheduler"
+        name = (
+            "AsyncDecoderAppendPrefillRecomputeScheduler"
+            if async_scheduling
+            else "DecoderAppendPrefillRecomputeScheduler"
+        )
+        return f"{module}.{name}"
     if dyntra_lb_enabled:
         if async_scheduling:
             return "vllm_ascend.core.recompute_scheduler.AsyncDyntraLBRecomputeScheduler"
@@ -2493,6 +2601,12 @@ def _get_recompute_scheduler_cls(
     if async_scheduling:
         return "vllm_ascend.core.recompute_scheduler.AsyncRecomputeScheduler"
     return "vllm_ascend.core.recompute_scheduler.RecomputeScheduler"
+
+
+def _get_decoder_append_prefill_scheduler_cls(*, async_scheduling: bool) -> str:
+    if async_scheduling:
+        return "vllm_ascend.core.decoder_append_prefill_scheduler.AsyncDecoderAppendPrefillScheduler"
+    return "vllm_ascend.core.decoder_append_prefill_scheduler.DecoderAppendPrefillScheduler"
 
 
 def _get_dyntra_lb_scheduler_cls(*, async_scheduling: bool) -> str:
@@ -2584,14 +2698,13 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
     ):
         return
 
-    sfa_dcp_replicated_indexer = enable_sfa_dcp_replicated_indexer(vllm_config)
-    if sfa_dcp_replicated_indexer:
+    if enable_sfa_dcp(vllm_config):
         pcp_size = parallel_config.prefill_context_parallel_size
         full_dcp_size = parallel_config.tensor_parallel_size * pcp_size
         supported_dcp_sizes = {pcp_size, full_dcp_size}
         if parallel_config.decode_context_parallel_size not in supported_dcp_sizes:
             raise AssertionError(
-                "DCP for SFA with replicated indexer is only supported when "
+                "DCP for SFA is only supported when "
                 f"dcp_size({parallel_config.decode_context_parallel_size}) "
                 f"is pcp_size({pcp_size}) or tp_size({parallel_config.tensor_parallel_size}) "
                 f"* pcp_size({pcp_size}) ({full_dcp_size})."
