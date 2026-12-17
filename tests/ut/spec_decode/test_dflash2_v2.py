@@ -371,6 +371,7 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
 
     from vllm_ascend.models import register_model
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+    from vllm_ascend.platform import _validate_speculative_watermarking
 
     monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
@@ -415,7 +416,14 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator"
     )
 
-    cfg = SimpleNamespace(speculative_config=speculative)
+    speculative.draft_sample_method = "probabilistic"
+    speculative.prefill_context_kv_only = False
+    cfg = SimpleNamespace(speculative_config=speculative, watermark_config=object())
+    with pytest.raises(ValueError, match="Watermarking with probabilistic speculative decoding"):
+        _validate_speculative_watermarking(cfg)
+
+    cfg.watermark_config = None
+    _validate_speculative_watermarking(cfg)
     with (
         patch("vllm_ascend.worker.v2.spec_decode.dflash2.speculator.AscendDFlash2Speculator") as d2,
         patch("vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator") as d1,
