@@ -133,6 +133,16 @@ spec:
             volumeMounts:
               - mountPath: /root/.cache
                 name: shared-volume
+{% if recipe_configmap | default("") %}
+              - &recipe-scripts-mount
+                mountPath: /root/.cache/tests
+                name: pd-recipe
+                readOnly: true
+              - &recipe-config-mount
+                mountPath: "{{ config_base_path }}"
+                name: pd-recipe
+                readOnly: true
+{% endif %}
               - mountPath: /usr/local/Ascend/driver
                 name: ascend-driver
               - mountPath: /dev/shm
@@ -155,6 +165,27 @@ spec:
         - name: ascend-driver
           hostPath:
             path: /usr/local/Ascend/driver
+{% if recipe_configmap | default("") %}
+        - &recipe-volume
+          name: pd-recipe
+          configMap:
+            name: "{{ recipe_configmap }}"
+            items:
+              - key: case.yaml
+                path: {{ config_file_path.split("/")[-1] | tojson }}
+              - key: external_dp_config.py
+                path: external_dp/external_dp_config.py
+              - key: runtime.py
+                path: external_dp/runtime.py
+              - key: run.sh
+                path: run.sh
+              - key: download_archive.sh
+                path: download_archive.sh
+              - key: bisect_args.sh
+                path: bisect_args.sh
+              - key: collect_download.py
+                path: collect_download.py
+{% endif %}
     workerTemplate:
       metadata:
         labels:
@@ -271,6 +302,10 @@ spec:
             volumeMounts:
               - mountPath: /root/.cache
                 name: shared-volume
+{% if recipe_configmap | default("") %}
+              - *recipe-scripts-mount
+              - *recipe-config-mount
+{% endif %}
               - mountPath: /usr/local/Ascend/driver
                 name: ascend-driver
               - mountPath: /dev/shm
@@ -293,6 +328,9 @@ spec:
         - name: ascend-driver
           hostPath:
             path: /usr/local/Ascend/driver
+{% if recipe_configmap | default("") %}
+        - *recipe-volume
+{% endif %}
 ---
 apiVersion: v1
 kind: Service

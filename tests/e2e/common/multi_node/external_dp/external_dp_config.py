@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import regex as re
-
 from tests.e2e.common.kv_pool.config import (
     KVPoolConfig,
     parse_kv_pool_config,
@@ -133,6 +132,7 @@ class ExternalDPConfig:
     acceptance_rate: dict[str, Any] = field(default_factory=dict)
     api_keyword_args: dict[str, Any] | list | None = None
     expected_response: dict[str, Any] = field(default_factory=dict)
+    data_parallel_multi_port: bool = False
 
     @property
     def is_disaggregated_prefill(self) -> bool:
@@ -249,6 +249,7 @@ class ExternalDPConfigLoader:
             acceptance_rate=dict(raw_config.get("acceptance_rate", {})),
             api_keyword_args=raw_config.get("api_keyword_args"),
             expected_response=dict(raw_config.get("expected_response", {})),
+            data_parallel_multi_port=raw_config.get("data_parallel_multi_port", False),
         )
         cls._validate_config(config)
         return config
