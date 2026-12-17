@@ -683,6 +683,15 @@ presets:
         label: DP8 Prefill and DP8 Decode
         default: true
         roles:
+          prefill:
+            args: [--enable-eplb]
+            json_args:
+              --eplb-config: &dsv41_950dt_dp8_eplb
+                window_size: 100
+                step_interval: 200
+                policy: stair
+                num_redundant_experts: 16
+                communicator: torch_gloo
           decode: &dsv41_950dt_dp8_decode
             args: ['--max-num-batched-tokens', '1024', '--max-num-seqs', '86']
             json_args:
@@ -781,8 +790,8 @@ presets:
             kv_connector_extra_config: null
     source:
       label: v0.34 950DT DP8 Prefill and DP8 Decode
-      href: https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L408-L855
-      revision: &dsv41_950dt_dp8_revision 2f3a99760213fbd3661f5d0c134e97453966a378
+      href: https://github.com/vllm-project/vllm-ascend/blob/4e3ea9db6b7a13a9ca2347a68ddd3f6f6b0f74be/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L408-L868
+      revision: &dsv41_950dt_dp8_revision 4e3ea9db6b7a13a9ca2347a68ddd3f6f6b0f74be
     runbook: >-
       By default the supervisor starts eight endpoints per role on
       ports 7100–7107. The separate DP groups each use RPC port 12321.
@@ -804,7 +813,7 @@ presets:
       features: {tool_calling: true, reasoning: true, spec_decoding: true, encoder_parallel: false}
     source:
       label: DeepSeek-V4.1-Flash §5.3.1 · 950DT Memcache
-      href: https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1756-L2135
+      href: https://github.com/vllm-project/vllm-ascend/blob/4e3ea9db6b7a13a9ca2347a68ddd3f6f6b0f74be/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1799-L2186
       revision: *dsv41_950dt_dp8_revision
     router_port: 1999
     pd_launch:
@@ -882,7 +891,9 @@ presets:
         default: true
         roles: &dsv41_950dt_dp8_memcache_roles
           prefill:
+            args: [--enable-eplb]
             json_args:
+              --eplb-config: *dsv41_950dt_dp8_eplb
               --kv-transfer-config:
                 AscendStoreConnector:
                   kv_connector_extra_config: {use_layerwise: true}
