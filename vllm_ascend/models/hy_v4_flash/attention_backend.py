@@ -531,6 +531,7 @@ class _SparsePrefillAttention:
 
 # Amortize dispatch on the ordinary eager prefill paths.
 _PREFILL_QUERY_CHUNK = 64
+_WINDOW_PREFILL_QUERY_CHUNK = 128
 # Keep 16-query gathers for wider histories to limit temporary KV storage.
 _DENSE_PREFILL_MAX_CHUNK_KEYS = 2048
 # Budgets apply to individual FP32 tensors. Logits and softmax need additional storage.
@@ -538,6 +539,7 @@ _FP32_ELEMENTS_PER_MIB = 1024 * 1024 // torch.float32.itemsize
 _DENSE_PREFILL_MAX_SCORE_ELEMENTS = 64 * _FP32_ELEMENTS_PER_MIB
 _SPARSE_PREFILL_MAX_GATHER_ELEMENTS = 288 * _FP32_ELEMENTS_PER_MIB
 _SPARSE_PREFILL_MAX_HISTORY_ELEMENTS = 18 * _FP32_ELEMENTS_PER_MIB
+_WINDOW_PREFILL_MAX_GATHER_ELEMENTS = 144 * _FP32_ELEMENTS_PER_MIB
 
 
 def _prefill_gather_chunk(max_queries, elements_per_query, max_elements):
@@ -814,8 +816,12 @@ def _attend_eager(
             )
             processed_until = loop_stop
         if dense_prefill:
-            max_keys = seq_len if layer.indexer is not None else min(seq_len, layer.window)
-            if max_keys <= _DENSE_PREFILL_MAX_CHUNK_KEYS:
+            if layer.indexer is None:
+                # Match the width of window_candidates, including short requests.
+                max_keys = min(seq_len, layer.window)
+                limit = _WINDOW_PREFILL_QUERY_CHUNK if max_keys <= _DENSE_PREFILL_MAX_CHUNK_KEYS else QUERY_CHUNK
+                chunk = _prefill_gather_chunk(limit, max_keys * layer.kv_width, _WINDOW_PREFILL_MAX_GATHER_ELEMENTS)
+            elif seq_len <= _DENSE_PREFILL_MAX_CHUNK_KEYS:
                 chunk = _PREFILL_QUERY_CHUNK
         early_fusion = layer.use_eager_prefill_fusions and is_prefill and snapshot is None
         sparse_prefill = None

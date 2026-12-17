@@ -82,21 +82,31 @@ def _run(layer, n, *, prefix=7, verify=False, reuse_output=False):
     return [call.args[0].shape[0] for call in layer._attend_decoded.call_args_list]
 
 
-@pytest.mark.parametrize("indexed", [True, False])
+@pytest.mark.parametrize("indexed, n, fallback", [(True, 65, [64, 1]), (False, 129, [128, 1])])
 @pytest.mark.parametrize("gemm", [True, False])
-def test_dense_prefill_reuses_history(indexed, gemm):
+def test_dense_prefill_reuses_history(indexed, n, fallback, gemm):
     layer = _layer(indexed)
     if indexed:
-        layer.topk_snapshot = torch.full((65, 72), -1, dtype=torch.long)
-    # Force the NPU-only path on CPU, or exercise the 64-query fallback and tail.
+        layer.topk_snapshot = torch.full((n, n + 7), -1, dtype=torch.long)
+    # Force the NPU-only path on CPU, or exercise the fallback and its tail.
     with patch.object(backend, "_use_dense_prefill_gemm", return_value=gemm):
-        chunks = _run(layer, 65, reuse_output=gemm)
-    assert chunks == ([] if gemm else [64, 1])
+        chunks = _run(layer, n, reuse_output=gemm)
+    assert chunks == ([] if gemm else fallback)
     layer._gather_attention_rows.assert_called_once()
     if indexed:
-        positions = torch.arange(72).expand(65, -1)
-        expected = positions.masked_fill(positions > torch.arange(7, 72)[:, None], -1)
+        positions = torch.arange(n + 7).expand(n, -1)
+        expected = positions.masked_fill(positions > torch.arange(7, n + 7)[:, None], -1)
         torch.testing.assert_close(layer.topk_snapshot, expected)
+
+
+def test_window_prefill_limits_chunk_gather():
+    layer = _layer(indexed=False)
+    n, prefix = 33, 7
+    layer.topk_snapshot = torch.full((n, layer.window), -1, dtype=torch.long)
+    with patch.object(backend, "_WINDOW_PREFILL_MAX_GATHER_ELEMENTS", 32 * layer.window * layer.kv_width):
+        assert _run(layer, n, prefix=prefix) == [32, 1]
+    expected = torch.arange(prefix, prefix + n)[:, None] + torch.arange(1 - layer.window, 1)
+    torch.testing.assert_close(layer.topk_snapshot, expected)
 
 
 def test_dense_prefill_leaves_other_paths_alone():
