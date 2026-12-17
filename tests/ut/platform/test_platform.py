@@ -9,7 +9,6 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
-from transformers import AutoConfig
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
@@ -616,6 +615,8 @@ def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
     ],
 )
 def test_qwen3_5_target_dcp(model_type, architecture, heads):
+    from transformers import AutoConfig
+
     # Construct the hybrid configs offline. TP4 replicates each of the two KV heads
     # twice, so DCP2 fits the head counts but is unsupported by the Ascend backend.
     hf_config = AutoConfig.for_model(
