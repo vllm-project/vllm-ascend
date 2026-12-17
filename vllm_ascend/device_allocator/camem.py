@@ -56,6 +56,9 @@ def unmap_and_release(allocation_handle: HandleType) -> None:
 
 
 # Marks tensors registered with aclrtHostRegisterV2; is_pinned() does not cover them.
+ACL_MEMCPY_HOST_TO_DEVICE = 1
+ACL_MEMCPY_DEVICE_TO_HOST = 2
+
 _PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
 
 
@@ -149,7 +152,7 @@ class CaMemAllocator(CuMemAllocator):
 
     def _copy(self, src_ptr: int, dst_ptr: int, nbytes: int) -> None:
         """Copy `nbytes` bytes from `src_ptr` to `dst_ptr`."""
-        kind = 2 if src_ptr in self.pointer_to_data else 1
+        kind = ACL_MEMCPY_DEVICE_TO_HOST if src_ptr in self.pointer_to_data else ACL_MEMCPY_HOST_TO_DEVICE
         dest_max = dst_ptr + nbytes * 2
         memcpy(dst_ptr, dest_max, src_ptr, nbytes, kind)
 
