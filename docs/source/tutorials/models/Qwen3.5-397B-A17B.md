@@ -710,6 +710,7 @@ export HCCL_SOCKET_IFNAME="${nic_name}"
 
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=AIV
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 export VLLM_USE_FASTOKENS=1
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
@@ -760,9 +761,7 @@ vllm serve "${MODEL_PATH}" \
     "kv_buffer_device": "npu",
     "kv_role": "kv_producer",
     "kv_port": "55220",
-    "engine_id": "0",
     "kv_connector_extra_config": {
-      "ascend_local_comm_res_path": "/etc/hixlep",
       "prefill": {
         "dp_size": 1,
         "tp_size": 8
@@ -817,6 +816,7 @@ export HCCL_SOCKET_IFNAME="${nic_name}"
 
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=AIV
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 export VLLM_USE_FASTOKENS=1
 export VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
@@ -871,9 +871,7 @@ vllm serve "${MODEL_PATH}" \
     "kv_buffer_device": "npu",
     "kv_role": "kv_consumer",
     "kv_port": "56010",
-    "engine_id": "2",
     "kv_connector_extra_config": {
-      "ascend_local_comm_res_path": "/etc/hixlep",
       "prefill": {
         "dp_size": 1,
         "tp_size": 8
