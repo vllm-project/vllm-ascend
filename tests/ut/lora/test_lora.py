@@ -15,6 +15,7 @@ from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
 
 from vllm_ascend.lora.fused_moe import (
+    AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
     _assert_ascend_moe_lora_supported,
     _recover_moe_lora_routing_all2all,
@@ -32,7 +33,14 @@ from vllm_ascend.lora.fused_moe import (
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
 
-def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_experts=None, use_ep=False):
+def _make_base_layer(
+    *,
+    num_local_experts=256,
+    is_act_and_mul=True,
+    shared_experts=None,
+    use_ep=False,
+    expert_placement_strategy="linear",
+):
     return SimpleNamespace(
         moe_config=SimpleNamespace(
             hidden_dim=4096,
@@ -40,10 +48,13 @@ def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_exper
             num_experts=num_local_experts,
             intermediate_size_per_partition=256,
             experts_per_token=8,
-            moe_parallel_config=SimpleNamespace(tp_size=8, tp_rank=3, ep_rank=0, use_ep=use_ep),
+            moe_parallel_config=SimpleNamespace(
+                tp_size=8, tp_rank=3, ep_rank=0, use_ep=use_ep, all2all_backend="flashinfer_all2allv"
+            ),
             is_act_and_mul=is_act_and_mul,
         ),
         _shared_experts=shared_experts,
+        expert_placement_strategy=expert_placement_strategy,
     )
 
 
@@ -107,6 +118,28 @@ def test_build_lora_context_propagates_ep_flag() -> None:
     assert isinstance(out, MoELoRAContext)
     assert all(getattr(out, field.name) is getattr(context, field.name) for field in fields(MoELoRAContext))
     assert out.use_ep is True
+
+
+@pytest.mark.parametrize(
+    ("wrapper_cls", "use_ep", "placement", "should_raise"),
+    [
+        (AscendFusedMoEWithLoRA, False, "round_robin", False),
+        (AscendFusedMoEWithLoRA, True, "linear", False),
+        (AscendFusedMoEWithLoRA, True, "round_robin", True),
+        (AscendFusedMoE3DWithLoRA, True, "round_robin", True),
+    ],
+)
+def test_ascend_moe_lora_ep_requires_linear_expert_placement(wrapper_cls, use_ep, placement, should_raise) -> None:
+    base_layer = _make_base_layer(use_ep=use_ep, expert_placement_strategy=placement)
+    with (
+        patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
+        patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
+    ):
+        if should_raise:
+            with pytest.raises(ValueError, match="expert_placement_strategy='linear'"):
+                wrapper_cls(base_layer)
+        else:
+            wrapper_cls(base_layer)
 
 
 def test_moe_lora_apply_uses_adapter_enabled() -> None:
