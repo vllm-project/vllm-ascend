@@ -147,7 +147,7 @@ def register_specs():
     register_ascend_kv_cache_specs()
 
 
-def allocate_test_views(monkeypatch, runtime, config, specs):
+def allocate_test_views(monkeypatch, runtime, config, specs, kv_layout=KVCacheLayout.LBNHC):
     from vllm_ascend.attention.dsa_v1 import AscendDSABackend
     from vllm_ascend.worker.v2 import attn_utils
 
@@ -165,12 +165,13 @@ def allocate_test_views(monkeypatch, runtime, config, specs):
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
     kernel_block_sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), kv_layout, kernel_block_sizes)
     return caches, allocations
 
 
 @pytest.mark.parametrize("cache_format,model", [("a3", "flash"), ("a5_packed", "pro")])
-def test_real_allocator_and_typed_views_keep_block_ownership(cache_format, model, monkeypatch):
+@pytest.mark.parametrize("kv_layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
+def test_real_allocator_and_typed_views_keep_block_ownership(cache_format, model, kv_layout, monkeypatch):
     runtime, groups, specs = make_layout(model, cache_format=cache_format, independent=[0, 1, 4], mtp=True)
     runtime.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE)
     num_blocks = 2 * len(groups) + 1
@@ -180,7 +181,7 @@ def test_real_allocator_and_typed_views_keep_block_ownership(cache_format, model
     builder = AscendKVCacheConfigBuilder()
     cost = builder._get_pool_bytes_per_block(runtime, groups)
     assert 0 < cost < builder._get_native_pool_bytes_per_block(runtime, groups)
-    caches, allocations = allocate_test_views(monkeypatch, runtime, config, specs)
+    caches, allocations = allocate_test_views(monkeypatch, runtime, config, specs, kv_layout)
     assert allocations == [num_blocks * cost]
     assert len({components[0].untyped_storage().data_ptr() for components in caches.values()}) == 1
     draft_group = next(

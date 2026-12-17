@@ -323,7 +323,7 @@ class AscendDSABackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         # Single-head DSA caches (num_kv_heads == 1) are byte-identical in
         # LBNHC and LBHNC; keep LBNHC first as the default physical order.
-        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC, KVCacheLayout.BLNHC)
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(

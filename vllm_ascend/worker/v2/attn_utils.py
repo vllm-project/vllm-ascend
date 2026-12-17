@@ -1668,12 +1668,8 @@ def unified_allocate_kv_cache(
     )
 
 
-_UNIFIED_KV_CACHE_MODEL_TYPES = (
-    "deepseek_v4",
-    "deepseek_v41",
-    "deepseek_v41_text",
-    "glm_moe_dsa",
-)
+_DEEPSEEK_V4_MODEL_TYPES = ("deepseek_v4", "deepseek_v41", "deepseek_v41_text")
+_UNIFIED_KV_CACHE_MODEL_TYPES = (*_DEEPSEEK_V4_MODEL_TYPES, "glm_moe_dsa")
 
 
 def _can_use_unified_kv_cache(
@@ -1687,9 +1683,9 @@ def _can_use_unified_kv_cache(
         return can_use_unified_kv_cache(vllm_config, kv_cache_config.kv_cache_groups)
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
-    # V4.1 already records the block stride for each cache slot in its allocation plan.
-    v41_blnhc = layout is KVCacheLayout.BLNHC and model_type in ("deepseek_v41", "deepseek_v41_text")
-    if not layout.is_block_compact or (layout.is_block_outermost and not v41_blnhc):
+    # V4 and V4.1 record the block stride for each cache slot in their allocation plans.
+    v4_blnhc = layout is KVCacheLayout.BLNHC and model_type in _DEEPSEEK_V4_MODEL_TYPES
+    if not layout.is_block_compact or (layout.is_block_outermost and not v4_blnhc):
         return False
     if any(getattr(spec, "store_on_host", False) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()):
         return False

@@ -2,4 +2,4 @@ pr: 26614
 entries:
   - category: bugfix
     text: >-
-      Fixed a DeepSeek V4.1 startup failure when decode context parallelism requires the BLNHC KV cache layout.
+      Restored BLNHC KV cache support for DeepSeek V4 and V4.1 when decode context parallelism requires this layout.
