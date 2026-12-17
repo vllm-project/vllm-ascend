@@ -7,14 +7,14 @@ import torch
 
 
 @dataclass(frozen=True)
-class DenseDecodeInputs:
+class TorchKVSelection:
     slots: torch.Tensor
     indices: torch.Tensor
     visible: torch.Tensor
 
 
 @dataclass(frozen=True)
-class SparseDecodeInputs:
+class QSADecodeRow:
     positions: torch.Tensor
     raw_pages: torch.Tensor
     main_slots: torch.Tensor
@@ -26,20 +26,27 @@ class SparseDecodeInputs:
 
 
 @dataclass(frozen=True)
-class SparseDecodeBatch:
-    rows: tuple[SparseDecodeInputs, ...]
-    use_native: bool
+class QSADecodeBatch:
+    """Each step supplies either per-query KV selections or indexer rows."""
+
+    rows: tuple[QSADecodeRow, ...] = ()
+    use_native: bool = False
+    selection: TorchKVSelection | None = None
     # Share derived tensors across QSA layers within one forward or capture.
     schedules: dict[tuple[int, int], dict] = field(default_factory=dict)
 
-    def native_inputs(self, start: int, end: int) -> tuple[SparseDecodeInputs, dict]:
+    def __post_init__(self):
+        if bool(self.rows) == (self.selection is not None) or (self.use_native and not self.rows):
+            raise ValueError("Expected either indexer rows or a Torch KV selection")
+
+    def native_inputs(self, start: int, end: int) -> tuple[QSADecodeRow, dict]:
         schedule = self.schedules.setdefault((start, end), {})
         if "maps" not in schedule:
             rows = self.rows[start:end]
             schedule["maps"] = (
                 rows[0]
                 if len(rows) == 1
-                else SparseDecodeInputs(
+                else QSADecodeRow(
                     positions=torch.cat([row.positions for row in rows]),
                     raw_pages=torch.cat([row.raw_pages for row in rows]),
                     main_slots=torch.cat([row.main_slots for row in rows]),

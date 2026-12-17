@@ -5,8 +5,7 @@
 
 import torch
 
-from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch
-from .qsa_sparse import eager_paged_qsa, graph_paged_qsa, graph_sparse_paged_qsa
+from .qsa_sparse import eager_paged_qsa, graph_paged_qsa
 
 
 def project_mtp_qkv_gate(
@@ -60,16 +59,16 @@ def configure_paged_qsa(self, vllm_config):
 
     install_qsa_metadata_patch()
 
-    self._dense_qsa_budget = vllm_config.model_config.hf_text_config.indexer_budget
+    self._indexer_budget = vllm_config.model_config.hf_text_config.indexer_budget
     self._use_native_qsa_310 = use_native_qsa(vllm_config)
     speculative = vllm_config.speculative_config
-    self._requires_sparse_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
+    self._exceeds_indexer_budget_310 = vllm_config.model_config.max_model_len > self._indexer_budget
     # The upstream projections validate TP, and vLLM sizes the KV cache
     # for the requested context. The Torch path uses the local head counts.
     parallel = vllm_config.parallel_config
     single_replica_and_stage = parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
     supported_spec = speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1)
-    if self._requires_sparse_qsa_310 and (
+    if self._exceeds_indexer_budget_310 and (
         vllm_config.model_config.dtype != torch.float16 or speculative is not None or not single_replica_and_stage
     ):
         raise ValueError("310P long QSA requires FP16, DP1, PP1, and MTP disabled.")
@@ -97,8 +96,8 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
     if query is None or key is None or value is None:
         raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
     decode_inputs = getattr(main_metadata, "qsa_310_decode_inputs", None)
-    if isinstance(decode_inputs, SparseDecodeBatch):
-        graph_sparse_paged_qsa(
+    if decode_inputs is not None:
+        graph_paged_qsa(
             self.indexer,
             hidden_states,
             positions,
@@ -109,14 +108,11 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
             output,
             decode_inputs,
             self.impl.scale,
-            self._dense_qsa_budget,
+            self._indexer_budget,
         )
         return
-    if isinstance(decode_inputs, DenseDecodeInputs):
-        graph_paged_qsa(query, key, value, self.kv_cache, output, decode_inputs, self.impl.scale)
-        return
     compressed = None
-    if self._requires_sparse_qsa_310 or self._use_native_qsa_310:
+    if self._exceeds_indexer_budget_310 or self._use_native_qsa_310:
         compressed = metadata[self.indexer.compressed_key_cache.prefix]
     eager_paged_qsa(
         self.indexer,
@@ -131,5 +127,5 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
         side_metadata,
         compressed,
         self.impl.scale,
-        self._dense_qsa_budget,
+        self._indexer_budget,
     )

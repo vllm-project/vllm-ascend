@@ -11,7 +11,7 @@ from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 from .native_decode_schedule import GBSA_PAGE
 from .qsa import use_native_qsa_decode
 from .qsa_cache import _page_major_index_cache, _supports_direct_group_pages, _supports_direct_main_pages
-from .qsa_inputs import DecodeSnapshot, DenseDecodeInputs, SparseDecodeBatch, SparseDecodeInputs, stage_device_rows
+from .qsa_inputs import DecodeSnapshot, QSADecodeBatch, QSADecodeRow, TorchKVSelection, stage_device_rows
 
 
 class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybridModelState):
@@ -29,7 +29,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         self._graph_query_len = vllm_config.num_speculative_tokens + 1
         capacity = max_requests * self._graph_query_len
         self._graph_qsa_capacity = capacity
-        self._graph_qsa = None
+        self._visible_kv = None
         self._uses_sparse_qsa_graph = self._use_native_qsa_decode or vllm_config.model_config.max_model_len > budget
         self._qsa_compress_ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
         self._graph_ple = (
@@ -53,7 +53,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
 
     _graph_ple_layers = ()
     _use_native_qsa_decode = False
-    _long_rows = None
+    _qsa_rows = None
     _native_decode_cache = None
 
     @property
@@ -82,20 +82,25 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         rows[:, 3:split] = (pages if self._compact_main_pages else rows[:, 2])[:, None]
         rows[:, split:] = (pages if self._group_page_size is not None else pages * group_width)[:, None]
 
-    def _init_long_qsa_graph_inputs(self) -> None:
+    def _init_qsa_graph_inputs(self) -> None:
         # vLLM may reduce max_model_len after measuring KV cache capacity.
         # Use that final value at graph capture and keep the buffers for replay.
         max_len = self.vllm_config.model_config.max_model_len
-        if max_len <= self._graph_arange.numel():
-            if not self._use_native_qsa_decode:
-                return
-            # Keep a full TopK input extent for the native operator at short lengths.
-            max_len = self._graph_arange.numel()
         capacity = self._graph_qsa_capacity
+        device = self._graph_arange.device
+        budget = self._graph_arange.numel()
+        if max_len <= budget and not self._use_native_qsa_decode:
+            self._visible_kv = TorchKVSelection(
+                torch.zeros(capacity, device=device, dtype=torch.int64),
+                torch.zeros((capacity, budget), device=device, dtype=torch.int64),
+                torch.ones((capacity, budget), device=device, dtype=torch.bool),
+            )
+            return
+        # Native LI needs a full TopK extent even for short contexts.
+        max_len = max(max_len, budget)
         if getattr(self, "_graph_query_len", 1) != 1:
             raise ValueError("310P long QSA graph requires one query per request")
         group_count = max_len // self._qsa_compress_ratio
-        device = self._graph_arange.device
         layers = getattr(self, "_graph_qsa_layers", ())
         self._compact_main_pages = (
             self._use_native_qsa_decode
@@ -116,7 +121,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 group_count = (group_count + self._group_page_size - 1) // self._group_page_size
         sizes = (1, 1, 1, main_width, group_count)
         self._graph_qsa_storage = torch.zeros(capacity * sum(sizes), device=device, dtype=torch.long)
-        self._long_rows = tuple(row.split(sizes) for row in self._graph_qsa_storage.view(capacity, -1))
+        self._qsa_rows = tuple(row.split(sizes) for row in self._graph_qsa_storage.view(capacity, -1))
         self._host_columns = np.empty(0, dtype=np.int64)
         self._graph_main_columns = torch.arange(main_width, device=device, dtype=torch.long)
         self._graph_group_columns = torch.arange(group_count, device=device, dtype=torch.long)
@@ -318,7 +323,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         if (
             capture
             or not self._use_native_qsa_decode
-            or self._long_rows is None
+            or self._qsa_rows is None
             or not self._graph_qsa_layers
             or tables is None
         ):
@@ -375,7 +380,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         for layer in self._graph_qsa_layers:
             metadata[layer.layer_name].qsa_310_decode_inputs = inputs
         if active:
-            padding_base = getattr(self, "_padding_base", None) if self._long_rows is not None else None
+            padding_base = getattr(self, "_padding_base", None) if self._qsa_rows is not None else None
             prepare_ple_graph_inputs(metadata, batch, self._graph_ple, self._graph_query_len, capture, padding_base)
 
     def _prepare_qsa_inputs(self, batch, metadata, capture, tables):
@@ -384,10 +389,10 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             raise ValueError("310P Qwen4 Decode ACLGraph exceeds its configured capacity")
         live = 0 if capture else batch.num_tokens
 
-        if self._long_rows is None and self._graph_qsa is None:
-            self._init_long_qsa_graph_inputs()
-        if self._long_rows is None:
-            return self._dense_inputs(batch, metadata, tokens, live)
+        if self._qsa_rows is None and self._visible_kv is None:
+            self._init_qsa_graph_inputs()
+        if self._qsa_rows is None:
+            return QSADecodeBatch(selection=self._stage_visible_kv(batch, metadata, tokens, live))
         if (
             live
             and live != tokens
@@ -398,7 +403,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             )
         ):
             raise ValueError("Invalid padded QSA Decode layout")
-        rows = self._long_rows[:tokens]
+        rows = self._qsa_rows[:tokens]
         if live and self._graph_qsa_layers:
             layer = self._graph_qsa_layers[0]
             if tables is not None:
@@ -422,9 +427,9 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                     self._compact_main_pages,
                     self._group_page_size is not None,
                 )
-        return SparseDecodeBatch(
+        return QSADecodeBatch(
             tuple(
-                SparseDecodeInputs(
+                QSADecodeRow(
                     *row,
                     main_page_table=getattr(self, "_compact_main_pages", False),
                     context_capacity=getattr(self, "_qsa_context_capacity", None),
@@ -435,18 +440,12 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             use_native=self._use_native_qsa_decode,
         )
 
-    def _dense_inputs(self, batch, metadata, tokens, live):
+    def _stage_visible_kv(self, batch, metadata, tokens, live):
         """Short Torch contexts, including multi-query MTP, need only main KV."""
-        if self._graph_qsa is None:
-            device = self._graph_arange.device
-            capacity = self._graph_qsa_capacity
-            budget = self._graph_arange.numel()
-            self._graph_qsa = (
-                torch.zeros(capacity, device=device, dtype=torch.int64),
-                torch.zeros((capacity, budget), device=device, dtype=torch.int64),
-                torch.ones((capacity, budget), device=device, dtype=torch.bool),
-            )
-        slot, indices, visible = (tensor[:tokens] for tensor in self._graph_qsa)
+        buffers = self._visible_kv
+        slot = buffers.slots[:tokens]
+        indices = buffers.indices[:tokens]
+        visible = buffers.visible[:tokens]
         if live < tokens:
             slot[live:].zero_()
             indices[live:].zero_()
@@ -466,7 +465,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             pages = main.block_table.index_select(0, req).gather(1, col // page)
             indices[:live].copy_(pages * page + col % page)
             slot[:live].copy_(main.slot_mapping[:live])
-        return DenseDecodeInputs(slot, indices, visible)
+        return TorchKVSelection(slot, indices, visible)
 
     def flush_sampled_history(self, states):
         self._flush_host_sample(states)

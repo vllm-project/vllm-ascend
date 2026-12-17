@@ -17,7 +17,7 @@ from .qsa_cache import (
     _write_graph_slots,
     _write_slots,
 )
-from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch
+from .qsa_inputs import QSADecodeBatch, TorchKVSelection
 
 _SPARSE_ROWS_PER_TILE = 8
 
@@ -54,7 +54,7 @@ def _shared_key_attention(query, keys, values, allowed, output, scale):
     output.copy_(attended.transpose(0, 1).reshape_as(output))
 
 
-def graph_paged_qsa(query, key, value, cache, output, inputs, scale):
+def _torch_paged_attention(query, key, value, cache, output, inputs, scale):
     """Fixed decode batch with GQA and a causal mask per request."""
     slots, indices, visible = inputs.slots, inputs.indices, inputs.visible
     key_cache, value_cache = (tensor.flatten(0, 1) for tensor in cache)
@@ -240,10 +240,13 @@ def eager_paged_qsa(indexer, hidden, positions, query, key, value, cache, output
             output[start:end].copy_(result.reshape_as(output[start:end]))
 
 
-def graph_sparse_paged_qsa(
-    indexer, hidden, positions, query, key, value, cache, output, inputs: SparseDecodeBatch, scale, budget
+def graph_paged_qsa(
+    indexer, hidden, positions, query, key, value, cache, output, inputs: QSADecodeBatch, scale, budget
 ):
-    """Run fixed-shape long Decode in batches supported by the selected backend."""
+    """Run a captured batch with either preselected or indexed KV rows."""
+    if inputs.selection is not None:
+        _torch_paged_attention(query, key, value, cache, output, inputs.selection, scale)
+        return
     if len(inputs.rows) == 1:
         row, schedule = inputs.native_inputs(0, 1) if inputs.use_native else (inputs.rows[0], None)
         _graph_sparse_chunk(indexer, hidden, positions, query, key, value, cache, output, row, scale, budget, schedule)
@@ -368,4 +371,6 @@ def _graph_sparse_chunk(indexer, hidden, positions, query, key, value, cache, ou
     selected = torch.cat((complete, tail))
     valid = torch.cat(((best[:, None] < visible).expand(-1, ratio).flatten(), tail <= pos))
     slots = kv_rows.index_select(0, torch.minimum(selected, pos))
-    graph_paged_qsa(query, key, value, cache, output, DenseDecodeInputs(main_slot, slots[None], valid[None]), scale)
+    _torch_paged_attention(
+        query, key, value, cache, output, TorchKVSelection(main_slot, slots[None], valid[None]), scale
+    )

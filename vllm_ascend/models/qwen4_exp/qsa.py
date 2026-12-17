@@ -2133,7 +2133,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self.indexer.configure_cache_format(indexer_format)
         if use_310p_fp16:
             self.kv_cache_torch_dtype = torch.float16
-            if self._requires_sparse_qsa_310 or self._use_native_qsa_310:
+            if self._exceeds_indexer_budget_310 or self._use_native_qsa_310:
                 self.indexer.indexer_dtype = torch.float16
                 self.indexer.raw_key_cache.dtype = torch.float16
                 self.indexer.compressed_key_cache.dtype = torch.float16

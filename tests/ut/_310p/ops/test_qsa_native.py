@@ -15,7 +15,7 @@ from vllm_ascend._310p.models.qwen4_exp.native_decode_schedule import (
     split_page_table,
 )
 from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks, native_slots, rope_schedule
-from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import SparseDecodeBatch, SparseDecodeInputs
+from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow
 from vllm_ascend.ascend_config import AscendConfig
 
 
@@ -56,7 +56,7 @@ def test_native_decode_canonicalizes_transposed_singleton_head(monkeypatch):
         raw_key_cache=SimpleNamespace(key_cache=torch.zeros_like(groups), rope_position_cache=None),
     )
     zero = torch.tensor([0])
-    inputs = SparseDecodeInputs(zero, zero, zero, torch.arange(512), torch.arange(128))
+    inputs = QSADecodeRow(zero, zero, zero, torch.arange(512), torch.arange(128))
     schedule = Mock()
     monkeypatch.setattr(NativeDecodeSchedule, "allocate", Mock(return_value=schedule))
     q = torch.zeros(1, 1, 256)
@@ -229,7 +229,7 @@ def test_graph_slot_stores_update_physical_pages(width, gap):
 def test_native_slots_shared_only_within_layout(ratio, width):
     rows = torch.arange(2304).flip(0)
     for i in (0, 1, 2, 3, 4, 7, 8, 95, 96, 383, 384, 385, 3071, 3072, 9215):
-        inputs = SparseDecodeInputs(torch.tensor([i]), torch.tensor([7]), rows, rows, rows)
+        inputs = QSADecodeRow(torch.tensor([i]), torch.tensor([7]), rows, rows, rows)
         schedule = {}
         result = native_slots(inputs, ratio, width, schedule)
         assert native_slots(inputs, ratio, width, schedule) is result
@@ -268,7 +268,7 @@ def test_native_batch_shapes_and_slots(monkeypatch, bs):
     assert sched.sparse_shape.shape == (2, bs, 512)
     pages = torch.arange(bs) + 5
     rows = torch.arange(bs * 1024)
-    _, hist, done, slot, raw = native_slots(SparseDecodeInputs(lengths - 1, pages, rows, rows, rows), 4, 96, {})
+    _, hist, done, slot, raw = native_slots(QSADecodeRow(lengths - 1, pages, rows, rows, rows), 4, 96, {})
     assert torch.equal(slot, torch.arange(bs) * 1024 + (lengths - 1) // 4)
     assert torch.equal(raw, pages * 96 + (lengths - 1) % 96)
     assert torch.equal(done.flatten(), lengths % 4 == 0)
@@ -281,8 +281,8 @@ def test_native_batch_shapes_and_slots(monkeypatch, bs):
 
 
 def test_sparse_decode_batch_preserves_shard_order_and_reuses_maps():
-    rows = tuple(SparseDecodeInputs(*(torch.tensor([i]) for _ in range(5))) for i in range(33))
-    batch = SparseDecodeBatch(rows, use_native=True)
+    rows = tuple(QSADecodeRow(*(torch.tensor([i]) for _ in range(5))) for i in range(33))
+    batch = QSADecodeBatch(rows, use_native=True)
     first, first_schedule = batch.native_inputs(0, 32)
     last, last_schedule = batch.native_inputs(32, 33)
     assert first.positions.tolist() == list(range(32))
@@ -293,8 +293,8 @@ def test_sparse_decode_batch_preserves_shard_order_and_reuses_maps():
 
 
 def test_sparse_decode_maps_are_cached_by_full_span():
-    rows = tuple(SparseDecodeInputs(*(torch.tensor([i]) for _ in range(5))) for i in range(3))
-    batch = SparseDecodeBatch(rows, use_native=True)
+    rows = tuple(QSADecodeRow(*(torch.tensor([i]) for _ in range(5))) for i in range(3))
+    batch = QSADecodeBatch(rows, use_native=True)
     first, first_schedule = batch.native_inputs(0, 1)
     first_two, first_two_schedule = batch.native_inputs(0, 2)
     assert first.positions.tolist() == [0]
@@ -305,6 +305,6 @@ def test_sparse_decode_maps_are_cached_by_full_span():
 
 @pytest.mark.parametrize("compact", [{"main_page_table": True}, {"group_page_size": 128}])
 def test_torch_graph_rejects_page_tables_before_cache_access(compact):
-    row = SparseDecodeInputs(*(torch.zeros(1, dtype=torch.long) for _ in range(5)), **compact)
+    row = QSADecodeRow(*(torch.zeros(1, dtype=torch.long) for _ in range(5)), **compact)
     with pytest.raises(ValueError, match="native schedule"):
         qsa_sparse._graph_sparse_chunk(*([None] * 8), row, 1 / 16, 2048, None)
