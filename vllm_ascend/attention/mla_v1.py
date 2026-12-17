@@ -2368,16 +2368,33 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self._supports_strided_mla_projection()
         )
 
+    def _needs_hybrid_kv_workspace(self) -> bool:
+        """Stage hybrid MLA writes without PCP or DCP when PROLOG_V3 is unavailable."""
+        return (
+            self.vllm_config.model_config.is_hybrid
+            and not self.use_pcp
+            and not self.use_dcp
+            and self.use_mla_rope
+            and self.qk_rope_head_dim > 0
+            and self.dtype == torch.bfloat16
+            and not self.enable_kv_nz
+            and not self.supports_prolog_v3_writer()
+        )
+
+    def _has_regular_kv_workspace(self) -> bool:
+        # DSpARK's FlashMLA workspace is valid only for specific cache views and calls.
+        return getattr(self, "_strided_kv_workspace", None) is not None and not getattr(
+            self, "_flashmla_strided_kv_writer", False
+        )
+
     def supports_strided_mla_writer(self) -> bool:
         """Allocation requires either PROLOG_V3 or a prepared writer adapter."""
-        return self.supports_prolog_v3_writer() or (
-            self._uses_strided_kv_adapter() and getattr(self, "_strided_kv_workspace", None) is not None
-        )
+        return self.supports_prolog_v3_writer() or self._has_regular_kv_workspace()
 
     def _should_use_strided_kv_writer(
         self, kv_cache, slots: torch.Tensor, num_tokens: int, *, allow_flashmla: bool = True
     ) -> bool:
-        if self._uses_strided_kv_adapter():
+        if self._has_regular_kv_workspace() or self._uses_strided_kv_adapter():
             return any(not cache.is_contiguous() for cache in kv_cache)
         if not allow_flashmla or not getattr(self, "_flashmla_strided_kv_writer", False):
             return False
@@ -2412,6 +2429,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             # Mistral uses a separate KV-A projection. W_UV is on the layer's
             # execution device by the time the weight-loading hook runs.
             device = self.W_UV.device
+        elif self._needs_hybrid_kv_workspace():
+            assert self.kv_a_layernorm is not None
+            device = self.kv_a_layernorm.weight.device
         else:
             return
         capacity = max(

@@ -313,6 +313,7 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             runner_type="draft" if is_draft else "generate",
+            is_hybrid=False,
             dtype=torch.bfloat16,
             hf_config=SimpleNamespace(model_type="deepseek_v3"),
         ),
@@ -472,6 +473,7 @@ def test_mla_fused_preprocess_checks_weight_support(quant_method, device_type, e
 @pytest.mark.parametrize("scheme_type", [AscendW8A8LinearMethod, AscendW8A8MXFP8DynamicLinearMethod])
 def test_mla_nz_management_respects_hardware_profile(device_type, enable_mlapo, fa_quant_layer, scheme_type):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(is_hybrid=False))
     impl.use_flashmla = False
     impl.dcp_q_replicate_enabled = False
     profile = get_hardware_profile(device_type)
@@ -520,6 +522,7 @@ def test_mla_nz_management_respects_hardware_profile(device_type, enable_mlapo, 
 )
 def test_mla_dynamic_int8_weight_whitelist(device_type, scheme_type, expected_enabled):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(is_hybrid=False))
     impl.use_flashmla = False
     impl.dcp_q_replicate_enabled = False
     profile = get_hardware_profile(device_type)
