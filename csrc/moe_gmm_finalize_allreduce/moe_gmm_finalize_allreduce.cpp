@@ -619,8 +619,12 @@ private:
     AscendC::TBuf<AscendC::TPosition::CO1> cL0Buf;
     AscendC::LocalTensor<int8_t> aL1, bL1, aL0, bL0;
     AscendC::LocalTensor<int32_t> cL0;
-    GM_ADDR workspaceAddr = nullptr, xAddr = nullptr, w2Addr = nullptr, topkIdsAddr = nullptr;
-    GM_ADDR sharedXAddr = nullptr, sharedWeightAddr = nullptr;
+    GM_ADDR workspaceAddr = nullptr;
+    GM_ADDR xAddr = nullptr;
+    GM_ADDR w2Addr = nullptr;
+    GM_ADDR topkIdsAddr = nullptr;
+    GM_ADDR sharedXAddr = nullptr;
+    GM_ADDR sharedWeightAddr = nullptr;
     UbButterfly::Context exchange;
     uint32_t logicalGroup = 0U;
     uint32_t activeBlockLedger[kTopK], sortedRows[kTopK];
