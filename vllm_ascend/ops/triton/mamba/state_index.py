@@ -6,69 +6,10 @@ from __future__ import annotations
 import math
 
 import torch
-from vllm.triton_utils import tl, triton
 
+# Historical Triton block size. The Triton kernels are gone, but the constant
+# stays because the e2e suite imports it.
 STATE_IO_BLOCK_SIZE = 1024
-
-
-@triton.jit
-def _gather_ssm_states_kernel(
-    state_ptr,
-    indices_ptr,
-    has_initial_state_ptr,
-    output_ptr,
-    stride_state_batch: tl.int64,
-    stride_indices,
-    stride_has_initial_state,
-    row_size: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    block_idx = tl.program_id(0)
-    batch_idx = tl.program_id(1)
-    offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < row_size
-
-    has_initial_state = tl.load(has_initial_state_ptr + batch_idx * stride_has_initial_state).to(tl.int1)
-    state_idx = tl.load(
-        indices_ptr + batch_idx * stride_indices,
-        mask=has_initial_state,
-        other=0,
-    ).to(tl.int64)
-
-    values = tl.load(
-        state_ptr + state_idx * stride_state_batch + offsets,
-        mask=mask & has_initial_state,
-        other=0.0,
-    )
-    tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
-
-
-@triton.jit
-def _scatter_ssm_states_kernel(
-    state_ptr,
-    indices_ptr,
-    source_ptr,
-    stride_state_batch: tl.int64,
-    stride_indices,
-    stride_source_batch: tl.int64,
-    row_size: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    block_idx = tl.program_id(0)
-    batch_idx = tl.program_id(1)
-    offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < row_size
-
-    state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
-    values = tl.load(
-        source_ptr + batch_idx * stride_source_batch + offsets,
-        mask=mask,
-    )
-    tl.store(
-        state_ptr + state_idx * stride_state_batch + offsets,
-        values,
-        mask=mask,
-    )
 
 
 def _validate_state_and_indices(
@@ -121,6 +62,26 @@ def _validate_scatter_inputs(
         raise ValueError("each source row must be contiguous")
 
 
+def _wide_rows(state: torch.Tensor) -> torch.Tensor | None:
+    """Re-interpret a page-padded state cache as a contiguous ``[rows, stride0]``
+    matrix.
+
+    Under the hybrid KV-cache manager the state cache is a view over padded
+    physical pages (``stride(0) > row size``). Feeding such a view straight to
+    ``index_select``/``index_copy_`` makes the aclnn adapter materialize the
+    whole cache first (a full-pool copy per call). Re-interpreting each padded
+    row as one wide contiguous row keeps the same bytes addressable without
+    the materialization. Returns ``None`` when the underlying storage cannot
+    hold the wide view (caller falls back to the direct op).
+    """
+    stride0 = state.stride(0)
+    rows = state.shape[0]
+    offset = state.storage_offset()
+    if state.untyped_storage().nbytes() // state.element_size() < offset + rows * stride0:
+        return None
+    return state.as_strided((rows, stride0), (stride0, 1), offset)
+
+
 def gather_ssm_states(
     state: torch.Tensor,
     indices: torch.Tensor,
@@ -130,41 +91,37 @@ def gather_ssm_states(
 ) -> torch.Tensor:
     """Gather selected rows from a state cache with a padded batch stride.
 
-    Unlike ``state[indices]`` or ``index_select``, this kernel reads only the
-    requested rows. ``has_initial_state=False`` produces a zero row without
-    reading the state cache.
-
     ``state`` has shape ``[num_state_rows, *inner_dims]``. The inner
     dimensions must be contiguous; only ``state.stride(0)`` may include
     physical page padding. ``indices`` select physical state rows and may be
-    unsorted or non-contiguous. Callers must provide valid row IDs. The
-    optional ``output_dtype`` only changes the gathered output dtype.
+    unsorted or non-contiguous. ``has_initial_state=False`` produces a zero
+    row; stale index contents on such rows are clamped to a valid row before
+    the read, so arbitrary garbage row IDs stay harmless. The optional
+    ``output_dtype`` only changes the gathered output dtype.
+
+    The gather runs through ``torch.index_select`` (aclnn) on a contiguous
+    row-width re-interpretation of the cache (see :func:`_wide_rows`), so only
+    the selected rows move.
     """
     _validate_gather_inputs(state, indices, has_initial_state)
 
-    output = torch.empty(
-        (indices.numel(), *state.shape[1:]),
-        dtype=state.dtype if output_dtype is None else output_dtype,
-        device=state.device,
-    )
+    out_dtype = state.dtype if output_dtype is None else output_dtype
     if indices.numel() == 0:
-        return output
+        return torch.empty((0, *state.shape[1:]), dtype=out_dtype, device=state.device)
 
     row_size = math.prod(state.shape[1:])
-    grid = (triton.cdiv(row_size, STATE_IO_BLOCK_SIZE), indices.numel())
-    _gather_ssm_states_kernel[grid](
-        state,
-        indices,
-        has_initial_state,
-        output,
-        state.stride(0),
-        indices.stride(0),
-        has_initial_state.stride(0),
-        row_size=row_size,
-        BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
-        num_warps=8,
-    )
-    return output
+    idx = indices.reshape(-1).to(torch.int64).clamp_(0, state.shape[0] - 1)
+    wide = _wide_rows(state)
+    if wide is not None and state.stride(0) > row_size:
+        output = torch.index_select(wide, 0, idx)
+        if output.dtype != out_dtype:
+            output = output.to(out_dtype)
+        output = output[:, :row_size].view(indices.numel(), *state.shape[1:])
+    else:
+        output = torch.index_select(state, 0, idx)
+        if output.dtype != out_dtype:
+            output = output.to(out_dtype)
+    return output.masked_fill_(~has_initial_state.reshape(-1, *([1] * (output.dim() - 1))), 0)
 
 
 def scatter_ssm_states_(
@@ -178,21 +135,32 @@ def scatter_ssm_states_(
     contiguous and padding is represented by ``state.stride(0)``. ``indices``
     select physical rows and may be unsorted or non-contiguous. ``source``
     must have the logical state shape and contiguous inner dimensions.
+    Callers must provide valid row IDs.
+
+    Like the gather path this writes through the contiguous row-width
+    re-interpretation of the cache. The per-row padding gap of the target
+    rows is preserved: the rows are read back first and only the logical row
+    contents are overwritten, so unselected bytes (including the physical
+    padding) stay untouched, matching the triton kernels' contract.
     """
     _validate_scatter_inputs(state, indices, source)
     if indices.numel() == 0:
         return
 
     row_size = math.prod(state.shape[1:])
-    grid = (triton.cdiv(row_size, STATE_IO_BLOCK_SIZE), indices.numel())
-    _scatter_ssm_states_kernel[grid](
-        state,
-        indices,
-        source,
-        state.stride(0),
-        indices.stride(0),
-        source.stride(0),
-        row_size=row_size,
-        BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
-        num_warps=8,
-    )
+    idx = indices.reshape(-1).to(torch.int64).clamp_(0, state.shape[0] - 1)
+    wide = _wide_rows(state)
+    if wide is not None and state.stride(0) > row_size:
+        # Read the target rows back (fast gather on the wide view), overwrite
+        # only the logical row contents, then write the rows back. This keeps
+        # the padding gap of every written row bit-identical to its previous
+        # contents instead of zero-filling it.
+        src_wide = torch.index_select(wide, 0, idx)
+        src_wide[:, :row_size] = source.reshape(indices.numel(), row_size)
+        wide.index_copy_(0, idx, src_wide)
+    else:
+        if source.dtype != state.dtype:
+            # The Triton kernels converted on store; keep accepting mixed
+            # dtypes (e.g. bf16 recurrent state into an fp32 cache).
+            source = source.to(state.dtype)
+        state.index_copy_(0, idx, source)
