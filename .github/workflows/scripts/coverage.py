@@ -75,8 +75,8 @@ for p in ut_files:
     else:
         cpu_ut_files.add(p)
 
-# Operator files share one runner and one pytest process, so they are not
-# load-balanced and do not need per-file estimated_times.
+# Operator files share one scheduling group on a single runner, so
+# per-file time estimates are optional.
 _OPS_ET_PREFIX = "tests/e2e/pull_request/two_card/ops/"
 ops_files = {p for p in e2e_files if p.replace("\\", "/").startswith(_OPS_ET_PREFIX)}
 
@@ -189,13 +189,13 @@ print("\n[2] estimated_times coverage (file-level):")
 e2e_need = e2e_files - ops_files
 print(f"    E2E: {len([p for p in e2e_need if p in existing_et_keys])}/{len(e2e_need)} covered")
 print(f"    NPU UT: {len([p for p in npu_ut_files if p in existing_et_keys])}/{len(npu_ut_files)} covered")
-print(f"    Operator tests (one runner, no estimate): {len(ops_files)} exempt")
+print(f"    Operator tests (one runner): {len(ops_files)} exempt from the estimate requirement")
 print(f"    CPU UT (should be 0): {len(cpu_ut_leaked)} leaked")
 if missing_et:
     for p in missing_et:
         print(f"    ✗ MISSING: {p}")
 else:
-    print("    ✓ All E2E + NPU UT tests have estimated_times")
+    print("    ✓ All required E2E and NPU UT estimates are present")
 if cpu_ut_leaked:
     for p in cpu_ut_leaked:
         print(f"    ✗ LEAKED (CPU UT should not have et): {p}")
