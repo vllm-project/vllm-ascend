@@ -65,20 +65,22 @@ config:
 env_common: &env_common
   SERVER_PORT: "${PORT}"
   ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
-  TORCH_EXTENSIONS_DIR: "/tmp/torch_extensions"
   VLLM_SERVER_DEV_MODE: "1"
   VLLM_KV_CACHE_LAYOUT: "HND"
   VLLM_ENGINE_READY_TIMEOUT_S: "3600"
   VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
   HCCL_EXEC_TIMEOUT: "3600"
   HCCL_CONNECT_TIMEOUT: "3600"
-  ASCEND_TRANSFER_TIMEOUT: "10000"
+  ASCEND_TRANSFER_TIMEOUT: "3600"
   MC_TRANSFER_TIMEOUT: "120"
   HCCL_OP_EXPANSION_MODE: "AIV"
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   VLLM_USE_V2_MODEL_RUNNER: "1"
   PYTHONHASHSEED: "0"
   ACL_OP_INIT_MODE: "1"
+  python_root: "/usr/local/python3.12.13"
+  LD_LIBRARY_PATH: "$python_root/lib/python3.12/site-packages/memfabric_hybrid/lib:$LD_LIBRARY_PATH"
+
   VLLM_USE_MODELSCOPE: "true"
 
 env_prefill: &env_prefill
