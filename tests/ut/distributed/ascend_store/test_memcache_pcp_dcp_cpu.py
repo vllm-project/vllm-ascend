@@ -371,13 +371,16 @@ class TestMemcachePCPDCP(unittest.TestCase):
 
         def make_namespace(config, state_sizes, *, projected=False):
             groups = self.groups(mamba=False)
+            global_groups = []
             for i, size in enumerate(state_sizes):
                 spec = _MambaSpec()
                 spec.block_size = size
+                global_groups.append(SimpleNamespace(kv_cache_specs={f"state.{i}": spec}))
                 spec = _UniformSpecs(spec) if projected else spec
                 groups.append(SimpleNamespace(layer_names=[f"state.{i}"], kv_cache_spec=spec))
             sizes = infer_sizes(16, groups, dcp_size=8)
-            return namespace(config, SimpleNamespace(kv_cache_groups=groups), sizes)
+            kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=tuple(global_groups))
+            return namespace(config, kv, sizes)
 
         keys = []
         for state_sizes in ((32,), (32, 32), (32, 64), (64, 32)):
@@ -387,6 +390,41 @@ class TestMemcachePCPDCP(unittest.TestCase):
                 self.assertEqual(key, make_namespace(worker, state_sizes, projected=True))
         self.assertEqual(len(set(keys)), len(keys))
         self.assertEqual(scheduler.cache_config.mamba_block_size, 143360)
+        self.assertEqual(worker.cache_config.mamba_block_size, 32)
+
+    def test_global_mamba_span_survives_empty_pp_projection_and_preserves_warm_keys(self):
+        scheduler, worker = self.config(), self.config()
+        scheduler.cache_config.mamba_block_size = 64
+        worker.cache_config.mamba_block_size = 32
+        groups = self.groups()
+        global_groups = (SimpleNamespace(kv_cache_specs={"state": _MambaSpec()}),)
+        sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)
+        namespace = self.production["_cp_layout_namespace"]
+        kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=global_groups)
+        empty = _NativeKVCacheGroup()
+        empty.kv_cache_specs = {}
+        empty.block_size = 32
+        empty.dcp_sharded = False
+        stage = SimpleNamespace(kv_cache_groups=[groups[0], empty], global_kv_cache_groups=global_groups)
+        self.assertEqual(self.production["infer_group_block_sizes"](16, stage.kv_cache_groups, dcp_size=8), sizes)
+        # Preserve the old writer's hash input when it already used the resolved span.
+        hashed_spans = []
+
+        def record_hash(config):
+            if hasattr(config, "mamba_block_size"):
+                hashed_spans.append(config.mamba_block_size)
+            return _config_hash(config)
+
+        with patch.dict(self.production, hash_config=record_hash):
+            expected = namespace(worker, kv, sizes)
+        self.assertEqual(hashed_spans, [32])
+        self.assertEqual(namespace(scheduler, kv, sizes), expected)
+        self.assertEqual(namespace(worker, stage, sizes), expected)
+        stage.global_kv_cache_groups = ()
+        fallback = namespace(worker, stage, sizes)
+        self.assertNotEqual(fallback, expected)
+        self.assertEqual(fallback, namespace(scheduler, stage, sizes))
+        self.assertEqual(scheduler.cache_config.mamba_block_size, 64)
         self.assertEqual(worker.cache_config.mamba_block_size, 32)
 
     def test_state_span_upgrade_also_invalidates_standalone_dcp_objects(self):

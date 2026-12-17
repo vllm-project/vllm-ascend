@@ -740,7 +740,7 @@ For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase bef
 
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
 
-For layerwise pooling with context parallelism, the scheduler and workers identify hybrid caches by their resolved Mamba block sizes. Upgrade them together. If a previous process used a different configured block size to generate its keys, requests will repopulate those entries under the corrected keys.
+For layerwise pooling with context parallelism, upgrade the scheduler and workers together. They now derive the Mamba block size for cache keys from the whole model, including on pipeline stages with no local Mamba layers. When all Mamba groups share one block size, entries already keyed with that size remain reusable if the rest of the layout is unchanged. Requests refill entries whose keys changed.
 
 With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 

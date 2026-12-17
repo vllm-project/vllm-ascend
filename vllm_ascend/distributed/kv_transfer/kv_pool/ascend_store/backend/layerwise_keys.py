@@ -14,7 +14,6 @@ from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 
@@ -25,16 +24,17 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
     cache = copy(vllm_config.cache_config)
     # Core can rewrite CacheConfig.block_size after workers are spawned.
     # Use the resolved group specs, never worker-local layer membership.
-    groups = getattr(kv_cache_config, "kv_cache_groups", None)
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, groups))
-    # EngineCore and workers can also disagree on the configured Mamba span.
-    mamba_sizes = set()
-    for group in groups or ():
-        layout = get_group_layout(group)
-        specs = layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
-        mamba_sizes.update(spec.block_size for spec in specs if isinstance(spec, MambaSpec))
-    # Mixed spans or models without Mamba layers have no single size.
-    # Normalizing to None ensures process-local config differences do not cause a digest mismatch.
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, getattr(kv_cache_config, "kv_cache_groups", None)))
+    # A projected PP group may have no local state layers. Use only the
+    # global layout to preserve existing single-span keys on every stage.
+    # Without a unique global span, the ordered block_sizes identify spans.
+    global_groups = getattr(kv_cache_config, "global_kv_cache_groups", ()) or ()
+    mamba_sizes = {
+        spec.block_size
+        for group in global_groups
+        for spec in group.kv_cache_specs.values()
+        if isinstance(spec, MambaSpec)
+    }
     cache.mamba_block_size = next(iter(mamba_sizes)) if len(mamba_sizes) == 1 else None
     partitions = [
         get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
