@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 #
 # Ascend 950DT (dav-3510) SHMEM/UBMEM low-latency DP collective fusion for
 # DeepSeek-V4.1 CASE=M (EP=0, DP<=8):
@@ -13,7 +14,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -21,7 +22,11 @@ import torch.distributed as dist
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend.ops.triton.moe_init_routing_triton import is_dsv41_model
+from vllm_ascend import utils as ascend_utils
+from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ops.fused_moe.dsv41_guards import is_dsv41_model
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
+from vllm_ascend.quantization.quant_type import QuantType
 
 DEFAULT_MAX_M_PAD = 64
 _MAX_SYMM_RANKS = 8
@@ -33,11 +38,24 @@ _L2_SECTOR_BYTES = 128
 _AG_DISP_DATA_OFFSET = 34816  # 2048 + 32768 (local meta cache)
 _RS_DATA_OFFSET = 2048
 
-_LOGGED_AG_DISP_HIT: bool = False
-_LOGGED_RS_HIT: bool = False
-_LOGGED_RS_ASYNC_SHARED_HIT: bool = False
-_HAS_ACTIVE_SYMM_AG_DISPATCH: bool = False
-_SDMA_SIGNAL_ONE_CACHE: dict[int, torch.Tensor] = {}
+
+@dataclass
+class _SymmCommRuntimeState:
+    """Process-lifetime runtime state for DSV4.1 SHMEM/UBMEM DP collectives.
+
+    Lifetime & concurrency:
+    - ``has_active_symm_ag_dispatch`` is set during single-threaded model
+      construction when UBMEM registration succeeds and read-only afterward.
+    - ``sdma_signal_one_cache`` caches one static 128B device constant tensor
+      per NPU index so ACLGraph capture references a fixed device address and
+      never allocates inside forward.
+    """
+
+    has_active_symm_ag_dispatch: bool = False
+    sdma_signal_one_cache: dict[int, torch.Tensor] = field(default_factory=dict)
+
+
+_RUNTIME_STATE = _SymmCommRuntimeState()
 
 
 @dataclass(frozen=True)
@@ -88,9 +106,7 @@ def _get_symm_rs_buffer_bytes(
 def _ensure_custom_op_loaded() -> None:
     if torch.compiler.is_compiling():
         return
-    from vllm_ascend.utils import enable_custom_op
-
-    enable_custom_op()
+    ascend_utils.enable_custom_op()
 
 
 def _has_ag_dispatch_op() -> bool:
@@ -155,7 +171,6 @@ def ensure_symm_comm_initialized(
     Must be called during model construction (before ACLGraph capture) in
     lockstep across all DP ranks. Returns None on ineligible configs or errors.
     """
-    global _HAS_ACTIVE_SYMM_AG_DISPATCH
     hidden = int(getattr(moe_config, "hidden_dim", 0))
     top_k = int(getattr(moe_config, "experts_per_token", 0))
     if not _is_static_topology_eligible(moe_config, hidden=hidden, top_k=top_k):
@@ -163,10 +178,12 @@ def ensure_symm_comm_initialized(
 
     dp_group = getattr(moe_config, "dp_group", None)
     device_group = getattr(dp_group, "device_group", None) if dp_group is not None else None
-    if device_group is None:
+    if dp_group is None or device_group is None:
         return None
 
-    cache: dict[tuple[int, int, int], SymmCommContext | None] = getattr(dp_group, "_dsv41_symm_comm_cache", None)
+    cache: dict[tuple[int, int, int], SymmCommContext | None] | None = getattr(
+        dp_group, "_dsv41_symm_comm_cache", None
+    )
     if cache is None:
         cache = {}
         dp_group._dsv41_symm_comm_cache = cache
@@ -175,7 +192,7 @@ def ensure_symm_comm_initialized(
     if key in cache:
         cached = cache[key]
         if cached is not None and cached.ag_disp_peer_ptrs is not None:
-            _HAS_ACTIVE_SYMM_AG_DISPATCH = True
+            _RUNTIME_STATE.has_active_symm_ag_dispatch = True
         return cached
 
     has_ag_disp = _has_ag_dispatch_op()
@@ -185,6 +202,7 @@ def ensure_symm_comm_initialized(
         return None
 
     try:
+        # Lazy load optional deep_gemm extension only when initializing SymmBuffer.
         from vllm_ascend.third_party.deepgemm import load_deepgemm
 
         _symm_buf_mod = load_deepgemm()._C
@@ -195,7 +213,8 @@ def ensure_symm_comm_initialized(
             cache[key] = None
             return None
 
-        # Ensure the HCCL device group is initialized before UBMEM registration.
+        # One-time model-init synchronization (off inference hot path): ensure the
+        # HCCL device group is initialized before UBMEM SymmBuffer registration.
         if not getattr(dp_group, "_dsv41_symm_hccl_probed", False):
             probe = torch.ones(1, dtype=torch.float32, device=torch.device("npu"))
             dist.all_reduce(probe, group=device_group)
@@ -213,6 +232,8 @@ def ensure_symm_comm_initialized(
 
         hccl_comm_name = device_group._get_backend(torch.device("npu")).get_hccl_comm_name(rank_idx)
         handle = _symm_buf_mod.SymmBuffer(rank_idx, num_ranks, hccl_comm_name, total_bytes)
+        # One-time model-init barrier so all DP ranks finish UBMEM registration
+        # before any rank accesses remote peer pointers.
         torch.npu.synchronize()
         dist.barrier(device_group)
 
@@ -229,7 +250,7 @@ def ensure_symm_comm_initialized(
         )
         cache[key] = ctx
         if ctx.ag_disp_peer_ptrs is not None:
-            _HAS_ACTIVE_SYMM_AG_DISPATCH = True
+            _RUNTIME_STATE.has_active_symm_ag_dispatch = True
         logger.info(
             "[SYMM_COMM] INITIALIZED rank=%d/%d max_m_pad=%d H=%d K=%d total_mib=%.2f ag_dispatch=%s rs=%s",
             rank_idx,
@@ -271,7 +292,7 @@ def _lookup_symm_comm(
 
 def has_active_symm_ag_dispatch() -> bool:
     """Return True when DSV4.1 symm_ag_dispatch is active for the worker."""
-    return _HAS_ACTIVE_SYMM_AG_DISPATCH and is_dsv41_model()
+    return _RUNTIME_STATE.has_active_symm_ag_dispatch and is_dsv41_model()
 
 
 def get_symm_comm_for_ag_dispatch(
@@ -290,6 +311,104 @@ def get_symm_comm_for_ag_dispatch(
     if ctx.num_ranks * m_pad * top_k > _MAX_SYMM_AG_DISP_PAIRS:
         return None
     return ctx
+
+
+def can_use_packed_mxfp8_allgather(
+    routed_experts: Any,
+    gate: torch.nn.Module | None,
+    hidden_states: torch.Tensor,
+    *,
+    moe_comm_type: Any,
+    max_tokens_across_dp: int,
+    in_profile_run: bool,
+) -> bool:
+    """Return True when CASE=M DP-AllGather can use bf16_mega_gate + symm_ag_dispatch."""
+    if in_profile_run or not is_dsv41_model():
+        return False
+    if gate is None or routed_experts is None:
+        return False
+
+    if moe_comm_type is not MoECommType.ALLGATHER:
+        return False
+    if getattr(routed_experts, "quant_type", None) != QuantType.W4A8MXFP:
+        return False
+    if getattr(routed_experts, "_ascend_moe_lora_context", None) is not None:
+        return False
+    if getattr(routed_experts, "apply_router_weight_on_input", False):
+        return False
+    if getattr(routed_experts, "ascend_expert_map", None) is not None:
+        return False
+
+    moe_config = routed_experts.moe_config
+    if moe_config.dp_size <= 1 or moe_config.pcp_size > 1 or moe_config.is_sequence_parallel:
+        return False
+
+    router = getattr(routed_experts, "router", None)
+    if not isinstance(router, AscendFusedTopKRouter):
+        return False
+    num_experts = moe_config.num_experts
+    top_k = moe_config.experts_per_token
+    if (num_experts, top_k) not in ((384, 6), (128, 3)):
+        return False
+    if hidden_states.ndim != 2 or hidden_states.dtype != torch.bfloat16 or not hidden_states.is_contiguous():
+        return False
+    m_loc, hidden_dim = hidden_states.shape
+    if m_loc <= 0 or (hidden_dim % 128) != 0 or max_tokens_across_dp < m_loc:
+        return False
+
+    if (
+        get_symm_comm_for_ag_dispatch(
+            moe_config,
+            hidden_dim=hidden_dim,
+            top_k=top_k,
+            num_experts=num_experts,
+            m_pad=max_tokens_across_dp,
+        )
+        is None
+    ):
+        return False
+
+    weight = getattr(gate, "weight", None)
+    bias = getattr(gate, "e_score_correction_bias", None)
+    if (
+        weight is None
+        or weight.dtype != torch.bfloat16
+        or weight.shape != (num_experts, hidden_dim)
+        or weight.device != hidden_states.device
+        or not weight.is_contiguous()
+    ):
+        return False
+    if bias is not None and (
+        bias.dtype != torch.float32
+        or bias.shape != (num_experts,)
+        or bias.device != hidden_states.device
+        or not bias.is_contiguous()
+    ):
+        return False
+    bias_vl = getattr(router, "bias_vl", None)
+    if bias_vl is not None and (
+        bias_vl.dtype != torch.float32
+        or bias_vl.shape != (num_experts,)
+        or bias_vl.device != hidden_states.device
+        or not bias_vl.is_contiguous()
+    ):
+        return False
+    ok = (
+        router.scoring_func == "sqrtsoftplus"
+        and router.renormalize
+        and not router.use_grouped_topk
+        and router.custom_routing_function is None
+        and router.tid2eid is None
+        and getattr(router, "capture_fn", None) is None
+        and getattr(router, "eplb_state", None) is None
+    )
+    if ok:
+        logger.info_once(
+            "[PACKED_MXFP8_ALLGATHER] ENABLED dp=%d bias_vl=%s",
+            moe_config.dp_size,
+            bias_vl is not None,
+        )
+    return ok
 
 
 def is_symm_fused_shared_enabled() -> bool:
@@ -312,10 +431,10 @@ def should_use_async_shared_add_in_symm_rs(tp_fused_mlp_active: bool) -> bool:
 def get_sdma_signal_one(device: torch.device | None = None) -> torch.Tensor:
     dev = device if device is not None else torch.device("npu", torch.npu.current_device())
     idx = dev.index if dev.index is not None else torch.npu.current_device()
-    one = _SDMA_SIGNAL_ONE_CACHE.get(idx)
+    one = _RUNTIME_STATE.sdma_signal_one_cache.get(idx)
     if one is None:
         one = torch.ones(16, dtype=torch.int64, device=torch.device("npu", idx))
-        _SDMA_SIGNAL_ONE_CACHE[idx] = one
+        _RUNTIME_STATE.sdma_signal_one_cache[idx] = one
     return one
 
 
@@ -348,7 +467,6 @@ def symm_ag_dispatch(
     prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused MXFP8+TopK UBMEM P2P AllGather + SIMD Stable Sort + 1-Read-K-Write Gather."""
-    global _LOGGED_AG_DISP_HIT
     assert ctx.ag_disp_peer_ptrs is not None
     if prequantized_mx is not None:
         x_fp8, x_sf = prequantized_mx
@@ -381,18 +499,14 @@ def symm_ag_dispatch(
             ctx.max_m_pad,
         )
     )
-    if not _LOGGED_AG_DISP_HIT:
-        _LOGGED_AG_DISP_HIT = True
-        logger.info(
-            "[SYMM_AG_DISPATCH] ENABLED rank=%d/%d m_loc=%d m_pad=%d H=%d K=%d E=%d",
-            ctx.rank_idx,
-            ctx.num_ranks,
-            hidden_states.shape[0],
-            m_pad,
-            ctx.hidden,
-            ctx.top_k,
-            num_experts,
-        )
+    logger.info_once(
+        "[SYMM_AG_DISPATCH] ENABLED rank=%d/%d H=%d K=%d E=%d",
+        ctx.rank_idx,
+        ctx.num_ranks,
+        ctx.hidden,
+        ctx.top_k,
+        num_experts,
+    )
     return sorted_x, expanded_row_idx, expert_tokens, dyn_scale, topk_weights_bf16
 
 
@@ -408,7 +522,6 @@ def symm_unpermute_reduce_scatter(
     shared_ready_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused Unpermute + UBMEM P2P ReduceScatter (+ optional Shared Add)."""
-    global _LOGGED_RS_HIT, _LOGGED_RS_ASYNC_SHARED_HIT
     if not permuted_tokens.is_contiguous():
         permuted_tokens = permuted_tokens.contiguous()
     if not sorted_indices.is_contiguous():
@@ -448,21 +561,13 @@ def symm_unpermute_reduce_scatter(
         )
     fused_shared = shared_out is not None
     async_shared = fused_shared and shared_ready_flag is not None
-    need_log = (not _LOGGED_RS_ASYNC_SHARED_HIT) if async_shared else (not _LOGGED_RS_HIT)
-    if need_log:
-        if async_shared:
-            _LOGGED_RS_ASYNC_SHARED_HIT = True
-        else:
-            _LOGGED_RS_HIT = True
-        logger.info(
-            "[SYMM_UNPERMUTE_RS] ENABLED rank=%d/%d m_loc=%d m_pad=%d H=%d K=%d fused_shared=%s async_shared=%s",
-            ctx.rank_idx,
-            ctx.num_ranks,
-            m_loc,
-            m_pad,
-            ctx.hidden,
-            ctx.top_k,
-            fused_shared,
-            async_shared,
-        )
+    logger.info_once(
+        "[SYMM_UNPERMUTE_RS] ENABLED rank=%d/%d H=%d K=%d fused_shared=%s async_shared=%s",
+        ctx.rank_idx,
+        ctx.num_ranks,
+        ctx.hidden,
+        ctx.top_k,
+        fused_shared,
+        async_shared,
+    )
     return output

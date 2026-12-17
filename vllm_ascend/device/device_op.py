@@ -35,6 +35,10 @@ from vllm_ascend.device.paged_mla_cache_read import try_load_strided_mla_cache
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
+from vllm_ascend.ops.triton.moe_init_routing_triton import (
+    can_use_fast_moe_init_routing_mxfp8,
+    fast_moe_init_routing_mxfp8,
+)
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import QUANT_DTYPES, get_dynamic_mx_quant_scale_alg
 
@@ -1291,11 +1295,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         quant_mode: int = -1,
         act_quant_type: torch.dtype | None = None,
     ):
-        from vllm_ascend.ops.triton.moe_init_routing_triton import (
-            can_use_fast_moe_init_routing_mxfp8,
-            fast_moe_init_routing_mxfp8,
-        )
-
         if can_use_fast_moe_init_routing_mxfp8(
             hidden_states,
             topk_ids,

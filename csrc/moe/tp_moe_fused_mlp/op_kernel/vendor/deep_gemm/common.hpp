@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * Vendored from deep-gemm-ascend (Ascend 950 / dav-3510 thin CANN SIMT/SIMD
+ * helper headers) to keep the ACLNN tp_moe_fused_mlp op self-contained.
+ */
+
 #pragma once
 
 // CLion uses a regular C++ frontend, so load the CCE shim before any CANN header.

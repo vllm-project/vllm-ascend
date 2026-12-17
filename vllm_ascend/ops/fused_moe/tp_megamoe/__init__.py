@@ -10,22 +10,25 @@ from typing import Any
 
 import torch
 import torch_npu
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import logger
 
-from vllm_ascend.ops.triton.moe_init_routing_triton import is_dsv41_model
+from vllm_ascend import utils as ascend_utils
+from vllm_ascend.ascend_forward_context import use_cann_megamoe
+from vllm_ascend.ops.fused_moe.dsv41_guards import is_dsv41_model
 from vllm_ascend.quantization.quant_type import QuantType
+
 
 def _has_tp_fused_mlp_op() -> bool:
     ns = getattr(torch.ops, "_C_ascend", None)
     if ns is not None and hasattr(ns, "npu_tp_moe_fused_mlp"):
         return True
     if not torch.compiler.is_compiling():
-        from vllm_ascend.utils import enable_custom_op
-
-        enable_custom_op()
+        ascend_utils.enable_custom_op()
         ns = getattr(torch.ops, "_C_ascend", None)
         return ns is not None and hasattr(ns, "npu_tp_moe_fused_mlp")
     return False
+
 
 _SUPPORTED_HIDDEN = 5120
 _SUPPORTED_INTER = 288
@@ -36,10 +39,11 @@ _MAX_N1_BLOCKS = 5
 _META_BUF_U64 = 230912
 _MAX_SINGLE_ROW_START = 65535
 
-# Persistent per-device workspace (pre-allocated at weight-loading time so
-# ACLGraph capture never captures workspace creation or meta_buf zeroing).
+# Process-lifetime per-device workspace cache. Pre-allocated during single-threaded
+# weight loading so ACLGraph capture references fixed device addresses without
+# workspace allocation or meta_buf zeroing; each worker process owns one NPU device
+# and executes layers sequentially on its main stream.
 _WORKSPACES: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-_LOGGED_RUN: set[tuple[int, int, str]] = set()
 
 
 def is_tp_fused_mlp_enabled() -> bool:
@@ -50,8 +54,6 @@ def is_tp_fused_mlp_enabled() -> bool:
 
 def _check_vllm_config_eligible() -> bool:
     try:
-        from vllm.config import get_current_vllm_config_or_none
-
         vllm_config = get_current_vllm_config_or_none()
     except Exception:
         vllm_config = None
@@ -60,8 +62,6 @@ def _check_vllm_config_eligible() -> bool:
     if getattr(vllm_config, "lora_config", None) is not None:
         return False
     try:
-        from vllm_ascend.ascend_forward_context import use_cann_megamoe
-
         if use_cann_megamoe(vllm_config):
             return False
     except Exception:
@@ -180,6 +180,7 @@ def _ensure_workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor,
 def _scale_fp4_weight_sf_plus6_u8(sf_u8: torch.Tensor) -> torch.Tensor:
     exp = sf_u8.view(torch.uint8)
     valid = (exp <= 248) | (exp == 255)
+    # Weight-loading validation only (executed once per layer off the inference hot path).
     if not valid.all().item():
         raise ValueError("FP4 weight scale exponent must be in [0..248, 255]")
     return torch.where(exp == 255, exp, exp + 6)
@@ -338,21 +339,18 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
             meta_buf,
             clamp_val,
         )
-        key = (E, I, "single")
-        if key not in _LOGGED_RUN:
-            _LOGGED_RUN.add(key)
-            logger.info(
-                "[TP_FUSED_MLP] ENABLED E=%d H=%d I=%d N=%d clamp=%s mode=single",
-                E,
-                H,
-                I,
-                N,
-                clamp_val,
-            )
+        logger.info_once(
+            "[TP_FUSED_MLP] ENABLED E=%d H=%d I=%d clamp=%s mode=single",
+            E,
+            H,
+            I,
+            clamp_val,
+        )
         return output
 
-    # Chunked Eager Prefill path: splits arbitrary large N into contiguous expert/row
-    # chunks within _MAX_ACTIVE_BLOCKS and _MAX_SINGLE_ROW_START, reusing the same op & workspace.
+    # Chunked Eager Prefill fallback: triggered only when N exceeds _MAX_SINGLE_ROW_START
+    # (65535 rows) or E + (N - 1) // _BLOCK_M > _MAX_ACTIVE_BLOCKS (2048); decode and
+    # standard 4096-token prefill chunks take the zero-sync single-shot path above.
     output = torch.empty((N, H), dtype=torch.bfloat16, device=device)
     counts_cpu = counts.cpu().tolist()
     max_single_expert_rows = _MAX_ACTIVE_BLOCKS * _BLOCK_M
@@ -421,15 +419,11 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
             )
             row_off += chunk_rows
 
-    key = (E, I, "chunked")
-    if key not in _LOGGED_RUN:
-        _LOGGED_RUN.add(key)
-        logger.info(
-            "[TP_FUSED_MLP] ENABLED E=%d H=%d I=%d N=%d clamp=%s mode=chunked",
-            E,
-            H,
-            I,
-            N,
-            clamp_val,
-        )
+    logger.info_once(
+        "[TP_FUSED_MLP] ENABLED E=%d H=%d I=%d clamp=%s mode=chunked",
+        E,
+        H,
+        I,
+        clamp_val,
+    )
     return output

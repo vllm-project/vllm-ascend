@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import weakref
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -49,10 +50,12 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
+from vllm_ascend.ops.fused_moe.dsv41_guards import is_dsv41_model, register_dsv41_model_from_current_config
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.ops.fused_moe.routed_experts_capture import collect_local_routing_rows
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import deepseek_v4_image_token_mask
 from vllm_ascend.ops.fused_moe.shared_experts import (
     AscendSharedExperts,
     PreparedSharedExpertExecution,
@@ -60,6 +63,13 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SubmittedSharedExpertGateUp,
     shared_expert_gate_add_is_local,
 )
+from vllm_ascend.ops.fused_moe.symm_comm import (
+    can_use_packed_mxfp8_allgather,
+    create_shared_ready_flag,
+    ensure_symm_comm_initialized,
+    is_symm_fused_shared_enabled,
+)
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import super_kernel_scope
 
 
@@ -202,6 +212,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
     _explicit_muls_add: bool = False
+    _logged_shared_quant_reuse: bool = False
     # The value the router's gating kernel was constructed with; ``None`` when
     # the router does not take a routed_scaling_factor at all.
     _router_routed_scaling_factor: float | None = None
@@ -251,8 +262,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Resolved once so the hot path never reads the config. See
         # ``_plain_tail_add_enabled`` for why the graph modes keep foreach.
         self._plain_tail_add = _plain_tail_add_enabled()
-        from vllm_ascend.ops.triton.moe_init_routing_triton import register_dsv41_model_from_current_config
-
         register_dsv41_model_from_current_config()
 
         self.quant_type = routed_experts.quant_type
@@ -273,11 +282,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         setup_moe_comm_method(
             self.moe_config, self.quant_type, packed_weights=getattr(scheme, "deepgemm_packed_weights", None)
         )
-        from vllm_ascend.ops.fused_moe.symm_comm import (
-            create_shared_ready_flag,
-            ensure_symm_comm_initialized,
-        )
-
         symm_ctx = ensure_symm_comm_initialized(self.moe_config)
         if self.moe_config.deepgemm_mega_moe and (
             shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
@@ -889,6 +893,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
         bf16_mega_gate = None
         try:
+            # Lazy load optional deep_gemm extension on first gated call.
             from vllm_ascend.third_party.deepgemm import _get_deepgemm
 
             dg_mod = _get_deepgemm()
@@ -901,8 +906,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 if image_token_mask is not None:
                     mask = image_token_mask[: shared_hidden_states.shape[0]]
                 else:
-                    from vllm_ascend.ops.fused_moe.router.fused_topk_router import deepseek_v4_image_token_mask
-
                     assert input_ids is not None
                     mask = deepseek_v4_image_token_mask(
                         input_ids[: shared_hidden_states.shape[0]],
@@ -971,20 +974,22 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         router_output_ready = maybe_record_event()
         if prepared_execution is not None and prepared_execution.gate_up_input_ready is not None:
             gate_up_in = prepared_execution.gate_up_input
+            prequant_pair: tuple[torch.Tensor, torch.Tensor] | None = None
+            if isinstance(gate_up_in, tuple) and len(gate_up_in) == 2:
+                prequant_pair = (gate_up_in[0], gate_up_in[1])
+            elif isinstance(gate_up_in, PreparedLinearInput) and gate_up_in.scale is not None:
+                prequant_pair = (gate_up_in.quantized, gate_up_in.scale)
             if (
-                isinstance(gate_up_in, tuple)
-                and len(gate_up_in) == 2
-                and gate_up_in[0].dtype == torch.float8_e4m3fn
-                and gate_up_in[0].shape == shared_hidden_states.shape
-                and gate_up_in[0].is_contiguous()
-                and gate_up_in[1].is_contiguous()
+                prequant_pair is not None
+                and prequant_pair[0].dtype == torch.float8_e4m3fn
+                and prequant_pair[0].shape == shared_hidden_states.shape
+                and prequant_pair[0].is_contiguous()
+                and prequant_pair[1].is_contiguous()
             ):
                 torch.npu.current_stream().wait_event(prepared_execution.gate_up_input_ready)
-                shared_prequantized_mx = gate_up_in
-            if shared_prequantized_mx is not None and not getattr(
-                AscendMoERunner._prepare_packed_ag_router_and_milestones, "_logged_shared_quant_reuse", False
-            ):
-                AscendMoERunner._prepare_packed_ag_router_and_milestones._logged_shared_quant_reuse = True
+                shared_prequantized_mx = prequant_pair
+            if shared_prequantized_mx is not None and not AscendMoERunner._logged_shared_quant_reuse:
+                AscendMoERunner._logged_shared_quant_reuse = True
                 logger.info(
                     "[PACKED_MXFP8_SHARED_QUANT_REUSE] ENABLED shape=%s src=%s",
                     tuple(shared_prequantized_mx[0].shape),
@@ -1061,9 +1066,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         self,
         og_hidden_dim_pre_xform: int | None,
     ) -> bool:
-        from vllm_ascend.ops.fused_moe.symm_comm import is_symm_fused_shared_enabled
-        from vllm_ascend.ops.triton.moe_init_routing_triton import is_dsv41_model
-
         shared_experts = self.ascend_shared_experts
         return (
             is_dsv41_model()
@@ -1155,8 +1157,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 and shared_hidden_states is hidden_states
                 and is_forward_context_available()
             ):
-                from vllm_ascend.ops.triton.moe_init_routing_triton import can_use_packed_mxfp8_allgather
-
                 layer_moe_comm_type = get_moe_comm_type_for_layer(_EXTRA_CTX, getattr(self, "layer_name", None))
                 use_packed_ag = can_use_packed_mxfp8_allgather(
                     self.routed_experts,
@@ -1210,7 +1210,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     )
                 )
 
-            routed_extra_kwargs = {}
+            routed_extra_kwargs: dict[str, Any] = {}
             effective_prequant = shared_prequantized_mx if shared_prequantized_mx is not None else prequantized_mx
             if effective_prequant is not None:
                 routed_extra_kwargs["prequantized_mx"] = effective_prequant

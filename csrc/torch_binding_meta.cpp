@@ -1684,11 +1684,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_symm_
     auto sf_cols = hidden / 32;
     c10::SymInt m_glob = c10::SymInt(num_ranks) * c10::SymInt(m_pad);
     c10::SymInt total_pairs = m_glob * top_k;
-    at::Tensor sorted_x = at::empty_symint({total_pairs, hidden}, x_fp8.options());
-    at::Tensor dyn_scale = at::empty_symint({total_pairs, sf_cols}, x_fp8.options().dtype(at::kFloat8_e8m0fnu));
-    at::Tensor expanded_row_idx = at::empty_symint({total_pairs}, x_fp8.options().dtype(at::kInt));
-    at::Tensor expert_tokens = at::empty_symint({c10::SymInt(num_experts)}, x_fp8.options().dtype(at::kLong));
-    at::Tensor topk_weights_bf16 = at::empty_symint({m_glob, top_k}, x_fp8.options().dtype(at::kBFloat16));
+    at::Tensor sorted_x = at::empty_symint(c10::SymDimVector{total_pairs, hidden}, x_fp8.options());
+    at::Tensor dyn_scale = at::empty_symint(
+        c10::SymDimVector{total_pairs, sf_cols}, x_fp8.options().dtype(at::kFloat8_e8m0fnu));
+    at::Tensor expanded_row_idx = at::empty_symint(
+        c10::SymDimVector{total_pairs}, x_fp8.options().dtype(at::kInt));
+    at::Tensor expert_tokens = at::empty_symint(
+        c10::SymDimVector{c10::SymInt(num_experts)}, x_fp8.options().dtype(at::kLong));
+    at::Tensor topk_weights_bf16 = at::empty_symint(
+        c10::SymDimVector{m_glob, top_k}, x_fp8.options().dtype(at::kBFloat16));
     return std::make_tuple(sorted_x, dyn_scale, expanded_row_idx, expert_tokens, topk_weights_bf16);
 }
 
@@ -1722,7 +1726,7 @@ at::Tensor npu_symm_unpermute_rs_add_meta(
     (void)max_m_pad;
     (void)num_blocks;
     (void)shared_ready_flag;
-    return at::empty_symint({c10::SymInt(m_loc), permuted_tokens.sym_size(1)},
+    return at::empty_symint(c10::SymDimVector{c10::SymInt(m_loc), permuted_tokens.sym_size(1)},
                             permuted_tokens.options().dtype(at::kBFloat16));
 }
 
@@ -1753,7 +1757,8 @@ at::Tensor npu_tp_moe_fused_mlp_meta(
     if (out.has_value()) {
         return out.value();
     }
-    return at::empty_symint({x.sym_size(0), x.sym_size(1)}, x.options().dtype(at::kBFloat16));
+    return at::empty_symint(
+        c10::SymDimVector{x.sym_size(0), x.sym_size(1)}, x.options().dtype(at::kBFloat16));
 }
 
 } // namespace meta

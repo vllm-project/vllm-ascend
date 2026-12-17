@@ -97,6 +97,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
+from vllm_ascend.ops.fused_moe.symm_comm import has_active_symm_ag_dispatch
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
     deepseek_v4_image_token_mask,
@@ -1145,11 +1146,8 @@ class DecoderMHCState:
 def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torch.Tensor | None:
     if input_ids is None or not getattr(config, "vision_n_layers", 0):
         return None
-    if not is_deepgemm_mega_moe_requested():
-        from vllm_ascend.ops.fused_moe.symm_comm import has_active_symm_ag_dispatch
-
-        if not has_active_symm_ag_dispatch():
-            return None
+    if not is_deepgemm_mega_moe_requested() and not has_active_symm_ag_dispatch():
+        return None
     base = getattr(config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
 

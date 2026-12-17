@@ -1,3 +1,8 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0.
+ */
+
 #ifndef SYMM_UNPERMUTE_RS_ADD_TILING_H
 #define SYMM_UNPERMUTE_RS_ADD_TILING_H
 

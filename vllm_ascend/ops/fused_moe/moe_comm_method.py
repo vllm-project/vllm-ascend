@@ -43,6 +43,7 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
 )
+from vllm_ascend.ops.fused_moe.symm_comm import get_sdma_signal_one
 from vllm_ascend.ops.fused_moe.token_dispatcher import (
     MoETokenDispatcher,
     TokenDispatcherWithAll2AllV,
@@ -185,8 +186,6 @@ class MoECommMethod(ABC):
             symm_rs_cfg = getattr(self.token_dispatcher, "_symm_unpermute_rs_cfg", None)
             async_flag = symm_rs_cfg[3] if symm_rs_cfg is not None else None
             if async_flag is not None:
-                from vllm_ascend.ops.fused_moe.symm_comm import get_sdma_signal_one
-
                 self.token_dispatcher._symm_early_shared_out = early_shared_cb(
                     None,
                     signal_flag=async_flag,

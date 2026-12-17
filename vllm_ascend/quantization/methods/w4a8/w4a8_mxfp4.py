@@ -34,6 +34,11 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,  # noqa: F401
     EplbExpertTensorList,
 )
+from vllm_ascend.ops.fused_moe.tp_megamoe import (
+    can_allow_unpadded_tp_fused_mlp_for_layer,
+    can_use_tp_fused_mlp_for_layer,
+    prepare_tp_fused_mlp_weights,
+)
 from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz, fp4_semantic_nz
 from vllm_ascend.utils import FP8_METHOD, dispose_tensor, is_deepseek_v41
 
@@ -194,8 +199,6 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # tp_moe_fused_mlp kernel without 64-alignment padding.
         if self.group_size == 32 and intermediate_size_per_partition % 64:
             if not self.use_expert_weight_list:
-                from vllm_ascend.ops.fused_moe.tp_megamoe import can_allow_unpadded_tp_fused_mlp_for_layer
-
                 if can_allow_unpadded_tp_fused_mlp_for_layer(layer, self.quant_type, intermediate_size_per_partition):
                     return
             raise ValueError(
@@ -349,11 +352,6 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # Evaluate after distributed initialization, when the EP group exists.
         self.use_expert_weight_list = self.use_expert_weight_list or use_cann_megamoe(get_current_vllm_config())
         if not self.use_expert_weight_list:
-            from vllm_ascend.ops.fused_moe.tp_megamoe import (
-                can_use_tp_fused_mlp_for_layer,
-                prepare_tp_fused_mlp_weights,
-            )
-
             if can_use_tp_fused_mlp_for_layer(layer, self.quant_type):
                 prepare_tp_fused_mlp_weights(layer)
                 layer._mxfp4_transformed = True

@@ -40,14 +40,13 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
+from vllm_ascend.ops.fused_moe.dsv41_guards import is_dsv41_model
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
-
-_LOGGED_UNEVEN_DP_PREFILL = False
 
 
 def _uneven_dp_all_gather(x: torch.Tensor, splits: list[int], dp_group) -> torch.Tensor:
@@ -111,6 +110,10 @@ class PrepareAndFinalize(ABC):
         moe_config (FusedMoEConfig): Configuration object containing TP/DP/EP group info,
                                      sizes, ranks, and communication settings.
     """
+
+    num_tokens: int = 0
+    _uneven_dp_splits: list[int] | None = None
+    _uneven_dp_offset: int = 0
 
     def __init__(self, moe_config: FusedMoEConfig):
         self.moe_config = moe_config
@@ -517,8 +520,6 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             return None
         if _EXTRA_CTX.in_profile_run or _EXTRA_CTX.capturing or torch.compiler.is_compiling():
             return None
-        from vllm_ascend.ops.triton.moe_init_routing_triton import is_dsv41_model
-
         if not is_dsv41_model():
             return None
         dp_metadata = get_forward_context().dp_metadata
@@ -673,7 +674,6 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # Keep the hierarchical path when PCP requires additional padding or
         # LoRA owns metadata aligned with the hierarchical layout.
         # Preserve PCP pre-gather quantization for the existing 8-bit paths.
-        global _LOGGED_UNEVEN_DP_PREFILL
         self._uneven_dp_splits = None
         self._uneven_dp_offset = 0
         self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
@@ -687,16 +687,11 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 dp_group = self.moe_config.dp_group
                 hidden_states = _uneven_dp_all_gather(hidden_states, splits, dp_group)
                 router_logits = _uneven_dp_all_gather(router_logits, splits, dp_group)
-                if not _LOGGED_UNEVEN_DP_PREFILL:
-                    _LOGGED_UNEVEN_DP_PREFILL = True
-                    logger.info(
-                        "[UNEVEN_DP_PREFILL] ENABLED rank=%d/%d splits=%s total=%d padded=%d",
-                        dp_group.rank_in_group,
-                        dp_group.world_size,
-                        splits,
-                        sum(splits),
-                        max(splits) * dp_group.world_size,
-                    )
+                logger.info_once(
+                    "[UNEVEN_DP_PREFILL] ENABLED rank=%d/%d",
+                    dp_group.rank_in_group,
+                    dp_group.world_size,
+                )
             else:
                 max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
                 pad_size = max_tokens_across_dp - self.num_tokens

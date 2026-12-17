@@ -56,6 +56,11 @@ from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.ops.fused_moe.symm_comm import (
+    get_symm_comm_for_ag_dispatch,
+    get_symm_comm_for_rs,
+    should_use_async_shared_add_in_symm_rs,
+)
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -761,8 +766,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and topk_after is None
             and isinstance(moe_comm_method, AllGatherCommImpl)
         ):
-            from vllm_ascend.ops.fused_moe.symm_comm import get_symm_comm_for_ag_dispatch
-
             local_topk_ids, local_topk_weights = precomputed_local_topk
             symm_ag_disp_ctx = get_symm_comm_for_ag_dispatch(
                 self.moe_config,
@@ -857,8 +860,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and not self.moe_config.is_sequence_parallel
             and self.moe_config.pcp_size == 1
         ):
-            from vllm_ascend.ops.fused_moe.symm_comm import get_symm_comm_for_rs
-
             symm_rs_ctx = get_symm_comm_for_rs(
                 self.moe_config,
                 hidden_dim=source_hidden_dim,
@@ -870,8 +871,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self._symm_shared_state = (False, None)
         async_shared_flag = None
         if symm_rs_ctx is not None:
-            from vllm_ascend.ops.fused_moe.symm_comm import should_use_async_shared_add_in_symm_rs
-
             tp_fused_mlp_active = getattr(self, "_tp_fused_mlp_cfg", None) is not None
             if (
                 num_source_tokens > 0

@@ -21,7 +21,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
-from typing import Generic
+from typing import Any, Generic
 
 import torch
 import torch_npu
@@ -49,7 +49,13 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoETokenDispatchOutput,
     TMoECombineMetadata,
 )
+from vllm_ascend.ops.fused_moe.dsv41_guards import register_dsv41_model_from_current_config
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
+from vllm_ascend.ops.fused_moe.symm_comm import symm_ag_dispatch, symm_unpermute_reduce_scatter
+from vllm_ascend.ops.triton.moe_init_routing_triton import (
+    can_use_fast_moe_unpermute,
+    fast_moe_unpermute,
+)
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_across_dp_group
@@ -67,6 +73,13 @@ def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> 
 
 
 class MoETokenDispatcher(ABC, Generic[TMoECombineMetadata]):
+    _symm_ag_dispatch_cfg: Any = None
+    _symm_unpermute_rs_cfg: Any = None
+    _symm_rs_completed: bool = False
+    _symm_rs_fused_shared: bool = False
+    _symm_early_shared_cb: Any = None
+    _symm_early_shared_out: Any = None
+
     def __init__(self, **kwargs) -> None:
         """
         Initialize the MoE Token Dispatcher.
@@ -374,8 +387,6 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         self.num_experts_local = (
             num_experts_local.item() if torch.is_tensor(num_experts_local) else int(num_experts_local)
         )
-        from vllm_ascend.ops.triton.moe_init_routing_triton import register_dsv41_model_from_current_config
-
         register_dsv41_model_from_current_config()
 
     def token_dispatch(
@@ -384,8 +395,6 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
     ):
         symm_ag_disp_cfg = getattr(self, "_symm_ag_dispatch_cfg", None)
         if symm_ag_disp_cfg is not None and self.num_experts_local == self.num_experts:
-            from vllm_ascend.ops.fused_moe.symm_comm import symm_ag_dispatch
-
             symm_ctx, m_pad, prequantized_mx = symm_ag_disp_cfg
             sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale, topk_weights_bf16 = (
                 symm_ag_dispatch(
@@ -518,8 +527,6 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 and probs.shape == (m_global, symm_ctx.top_k)
                 and hidden_states.shape == (m_global * symm_ctx.top_k, symm_ctx.hidden)
             ):
-                from vllm_ascend.ops.fused_moe.symm_comm import symm_unpermute_reduce_scatter
-
                 shared_out = None
                 active_async_flag = None
                 post_rs_join_evt = None
@@ -559,11 +566,6 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 self._symm_rs_fused_shared = shared_out is not None
                 return final_hidden_states
         if self.num_experts_local == self.num_experts:
-            from vllm_ascend.ops.triton.moe_init_routing_triton import (
-                can_use_fast_moe_unpermute,
-                fast_moe_unpermute,
-            )
-
             if can_use_fast_moe_unpermute(hidden_states, combine_metadata.expanded_row_idx, probs):
                 final_hidden_states = fast_moe_unpermute(
                     hidden_states, combine_metadata.expanded_row_idx, probs

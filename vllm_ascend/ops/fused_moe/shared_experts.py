@@ -38,7 +38,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
-from vllm_ascend.ops.activation import AscendSiluAndMul
+from vllm_ascend.ops.activation import AscendSiluAndMul, AscendSiluAndMulWithClamp
 from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
@@ -802,13 +802,30 @@ class AscendSharedExperts:
 
         integrated_out = self.layer(test_input)
         part1_out = self.part1(test_input)
+        used_clamped_mxfp_fuse = False
         if self._select_mlp_path() is SharedExpertMLPPath.W8A8_MXFP_LINEAR:
+            used_clamped_mxfp_fuse = (
+                getattr(self, "swiglu_limit", 0.0) > 0.0
+                and self._can_fuse_w8a8_mxfp_activation(part1_out)
+            )
             down_input = self._prepare_w8a8_mxfp_down_input(part1_out)
         else:
             down_input = self.apply_activation(part1_out)
         split_out = self.part2(test_input, down_input)
 
-        if not torch.allclose(integrated_out, split_out):
+        # Fused npu_swiglu_group_quant computes clamped SwiGLU in FP32 before
+        # MXFP8 quantization, whereas A5 eager clipped_swiglu rounds in BF16.
+        # Use scale-invariant relative L2 tolerance so layers with large output
+        # norms (e.g. dspark drafter) do not false-fail on 1-ULP FP8 flips.
+        if used_clamped_mxfp_fuse:
+            ref_f = integrated_out.float()
+            out_f = split_out.float()
+            cos = F.cosine_similarity(ref_f.flatten(), out_f.flatten(), dim=0)
+            rel_l2 = (ref_f - out_f).norm() / ref_f.norm().clamp_min(1e-6)
+            is_close = bool(torch.isfinite(out_f).all() and cos >= 0.995 and rel_l2 <= 5e-2)
+        else:
+            is_close = torch.allclose(integrated_out, split_out)
+        if not is_close:
             diff = (integrated_out - split_out).abs()
             logger.error(
                 "[fused_moe/layer] Shared expert split computation validation failed."
@@ -1339,15 +1356,44 @@ class AscendSharedExperts:
         # Lazy import: the quantization module imports routed/shared MoE code.
         from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
+        try:
+            from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
+                AscendW8A8MXFP8DSDynamicLinearMethod,
+            )
+        except ImportError:
+            ds_scheme_cls: type | None = None
+        else:
+            ds_scheme_cls = AscendW8A8MXFP8DSDynamicLinearMethod
+
         down_proj = self.layer.down_proj
         scheme = getattr(getattr(down_proj, "quant_method", None), "quant_method", None)
+        if type(scheme) is not AscendW8A8MXFP8DynamicLinearMethod and (
+            ds_scheme_cls is None or type(scheme) is not ds_scheme_cls
+        ):
+            return False
+
+        swiglu_limit = getattr(self, "swiglu_limit", 0.0)
+        act_fn = self.layer.act_fn
+        if swiglu_limit == 0.0:
+            if type(act_fn) is not AscendSiluAndMul:
+                return False
+        elif swiglu_limit > 0.0:
+            clamp_act_cls = globals().get("AscendSiluAndMulWithClamp")
+            if (
+                clamp_act_cls is None
+                or type(act_fn) is not clamp_act_cls
+                or getattr(act_fn, "alpha", 1.0) != 1.0
+                or getattr(act_fn, "beta", 0.0) != 0.0
+                or getattr(act_fn, "swiglu_limit", None) != swiglu_limit
+            ):
+                return False
+        else:
+            return False
+
         # Prepared input bypasses the scheme's input padding and quantization.
         # Limit fusion to the existing kernel's BF16/default-MX contract.
         return (
-            type(scheme) is AscendW8A8MXFP8DynamicLinearMethod
-            and type(self.layer.act_fn) is AscendSiluAndMul
-            and self.swiglu_limit == 0.0
-            and scheme.dynamic_mx_quant_scale_alg == 0
+            scheme.dynamic_mx_quant_scale_alg == 0
             and scheme.group_size == MXFP8_ACTIVATION_GROUP_SIZE
             and not any(getattr(down_proj, "mxfp8_tp_padding", (0, 0)))
             and getattr(down_proj, "input_is_parallel", False)
@@ -1361,13 +1407,20 @@ class AscendSharedExperts:
     def _prepare_w8a8_mxfp_down_input(self, gate_up: torch.Tensor) -> LinearInput:
         """Try fused SwiGLU/MX quant, otherwise use the scheme's preparation."""
         if self._can_fuse_w8a8_mxfp_activation(gate_up):
+            swiglu_limit = getattr(self, "swiglu_limit", 0.0)
+            if swiglu_limit > 0.0:
+                logger.info_once(
+                    "[SHARED_W8A8_MXFP_SWIGLU_FUSE] ENABLED shape=%s clamp_value=%s",
+                    tuple(gate_up.shape),
+                    swiglu_limit,
+                )
             quantized_x, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
                 gate_up,
                 topk_weight=None,
                 group_index=None,
                 dst_type=torch.float8_e4m3fn,
                 quant_mode=SWIGLU_MX_QUANT_MODE,
-                clamp_value=0.0,
+                clamp_value=swiglu_limit,
             )
             return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
 
