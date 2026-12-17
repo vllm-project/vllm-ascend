@@ -16,9 +16,9 @@ constexpr R::CastTrait BfRoundOdd{R::RegLayout::ONE, R::SatMode::NO_SAT, R::Mask
 
 // Convert logical IDs to bounded record numbers. Keep their original lane order,
 // including duplicates. The last occupied tile may follow arbitrary empty tiles.
-template <bool Trim>
+template <bool Trim, int Width, bool Paged>
 __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias, __ubuf__ int32_t *count,
-                                   uint32_t visible) {
+                                   uint32_t visible, __ubuf__ uint32_t *table, uint32_t pageCount) {
     auto all = R::CreateMask<uint32_t, R::MaskPattern::ALL>();
     R::RegTensor<uint32_t> id, safe, invalid, zero, latest, block, selected;
     R::RegTensor<float> minusInf, noBias, w;
@@ -28,9 +28,28 @@ __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias,
     R::Duplicate(latest, 0U);
     R::Duplicate(noBias, 0.F);
     R::Duplicate(minusInf, Excluded);
-    for (uint16_t c = 0; c < TopK / 64; ++c) {
+    constexpr int slots = (Width + KTile - 1) / KTile * KTile;
+    uint32_t remaining = Width;
+    for (uint16_t c = 0; c < slots / 64; ++c) {
         R::LoadAlign(id, ids + c * 64);
-        R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, visible, all);
+        if constexpr (Paged) {
+            // The DMA reads exactly Width integers. Mask the two partial vectors before page lookup.
+            auto present = R::UpdateMask<uint32_t>(remaining);
+            R::Select(id, id, invalid, present);
+            R::RegTensor<uint32_t> logical, physical, offset, base;
+            R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, visible, all);
+            R::Select(id, id, zero, live);
+            R::ShiftRights(logical, id, static_cast<int16_t>(6), all);
+            R::Gather(physical, table, logical, all);
+            R::Select(physical, physical, invalid, live);
+            R::CompareScalar<uint32_t, CMPMODE::LT>(live, physical, pageCount, all);
+            R::Muls(base, logical, 64U, all);
+            R::Sub(offset, id, base, all);
+            R::Muls(base, physical, 64U, all);
+            R::Add(id, base, offset, all);
+        } else {
+            R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, visible, all);
+        }
         R::Select(safe, id, invalid, live);
         R::Select(w, noBias, minusInf, live);
         R::StoreAlign(ids + c * 64, safe, all);

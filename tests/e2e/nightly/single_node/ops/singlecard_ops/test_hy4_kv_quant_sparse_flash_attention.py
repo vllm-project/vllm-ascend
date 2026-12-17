@@ -8,6 +8,7 @@ import torch_npu  # noqa: F401
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import _use_hy4_qsfa, c8_sparse_attention
 from vllm_ascend.utils import enable_custom_op
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
@@ -77,3 +78,52 @@ def _reference(query, key, value, indices, valid, sinks, scale):
     # Scatter-add preserves the weight of every occurrence of a repeated index.
     dense_weights = torch.zeros_like(scores).scatter_add_(-1, positions, weights)
     return (dense_weights.flatten(1, 2) @ value).view(batch, rows, heads, -1)
+
+
+@pytest.mark.parametrize("paged", [False, True], ids=["window-64h", "paged-tail"])
+@torch.inference_mode()
+def test_hy4_decode_routes_and_outputs(paged):
+    assert enable_custom_op()
+    batch = 6
+    heads, width, capacity = (32, 2054, 2112) if paged else (64, 512, 512)
+    rng = torch.Generator().manual_seed(1217)
+    query = torch.randn(batch, 1, heads, 576, generator=rng).bfloat16()
+    payload = (torch.randn(batch, capacity, 512, generator=rng) * 0.25).to(torch.float8_e4m3fn)
+    rope = (torch.randn(batch, capacity, 64, generator=rng) * 0.25).bfloat16()
+    scales = torch.tensor([0.125, 0.25, 0.5, 1.0]).expand(batch, capacity, 4).contiguous()
+    packed = pack_c8_components(payload, rope, scales).view(batch, capacity, 1, C8_ROW_BYTES)
+    value = payload.float() * scales.repeat_interleave(128, dim=-1)
+    key = torch.cat((value, rope.float()), dim=-1)
+    table = None
+    if paged:
+        # All six queries share the same physical pages in a non-identity order.
+        table = torch.randperm(33, generator=rng).int().repeat(batch, 1)
+        packed = packed[0].view(33, 64, 1, C8_ROW_BYTES)
+        key = key[0].view(33, 64, 576)[table.long()].reshape(batch, capacity, 576)
+        value = key[..., :512]
+    ids = torch.arange(width, dtype=torch.int32).repeat(batch, 1, 1)
+    ids[0, :, :-6] = -1
+    ids[1, :, 5::17] = -1
+    ids[2, :, 2:4] = 0
+    ids[3, :, :] = -1
+    lengths = torch.tensor([width, width, 65, width, 64, 1], dtype=torch.int32)
+    sinks = torch.linspace(-3.0, 6.0, heads)
+    layout = dict(
+        layout_query="BSND",
+        layout_kv="PA_BSND" if paged else "BSND",
+        actual_seq_lengths_kv=lengths.npu(),
+        block_table=table.npu() if paged else None,
+    )
+    args = (query.npu(), packed.npu().view(torch.float8_e4m3fn), ids.unsqueeze(2).npu(), sinks.npu())
+    assert _use_hy4_qsfa(*args, layout)
+    assert not _use_hy4_qsfa(*args, {**layout, "sparse_block_size": 2})
+    assert not _use_hy4_qsfa(*args, {**layout, "actual_seq_lengths_kv": None})
+    if paged:
+        assert not _use_hy4_qsfa(*args, {**layout, "block_table": None})
+        assert not _use_hy4_qsfa(*args, {**layout, "block_table": layout["block_table"][:, :-1]})
+    scale = 576**-0.5
+    actual = c8_sparse_attention(*args, scale, **layout).cpu()
+    valid = (ids >= 0) & (ids < lengths[:, None, None])
+    expected = _reference(query, key, value, ids, valid, sinks, scale)
+    assert torch.count_nonzero(actual[3]).item() == 0
+    torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-2)

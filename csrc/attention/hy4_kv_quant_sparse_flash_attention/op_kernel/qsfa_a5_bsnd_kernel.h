@@ -16,7 +16,7 @@ template <typename Unit>
 __aicore__ inline void GatherChunk(GlobalTensor<Unit> gm, int tile, int sub, int half) {
     constexpr int rows = 32;
     constexpr int pitch = RawPitch / sizeof(Unit);
-    auto ids = Local<uint32_t>(Ub::Id, TopK)[tile * KTile + sub * 64 + half * rows];
+    auto ids = Local<uint32_t>(Ub::Id, MaxSlots)[tile * KTile + sub * 64 + half * rows];
     auto raw = Local<Unit>(Ub::Raw + ((tile & 1) * 64 + half * rows) * RawPitch, rows * pitch);
     DataCopyExtParams single{1, RecordBytes, 0, 0, 0}, pair{2, RecordBytes, 0, 0, 0};
     // The 16 trailing UB bytes are alignment slack. Decode only consumes bytes [0, 656).
@@ -153,9 +153,12 @@ __aicore__ inline void Credits(bool start) {
     }
 }
 
-template <bool Decode>
+template <bool Decode, int Width = TopK, int Groups = 1, bool Paged = false>
 __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_ADDR out, GM_ADDR scratch, int batch,
-                           int sq, int sk, float scale, GM_ADDR sinks) {
+                           int sq, int sk, float scale, GM_ADDR sinks, GM_ADDR table = nullptr, int pages = 0) {
+    // Four window tiles have a fixed cost. Avoid publishing a tile count through GM.
+    // Masked positions (including an entirely empty tile) contribute zero with a finite sink.
+    constexpr bool trim = Decode && Width > 512;
     int core = GetBlockIdx();
     if ASCEND_IS_AIV {
         core /= 2;
@@ -167,32 +170,47 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
     if ASCEND_IS_AIV {
         if (cacheKV)
             Predecode(k, scratch, sk);
-        DataCopy(Local<float>(Ub::Sink, HalfHeads), Global<float>(sinks)[sub * HalfHeads], HalfHeads);
-        Fence<HardEvent::MTE2_V>(0);
+        if constexpr (Groups == 1) {
+            DataCopy(Local<float>(Ub::Sink, HalfHeads), Global<float>(sinks)[sub * HalfHeads], HalfHeads);
+            Fence<HardEvent::MTE2_V>(0);
+        }
     }
     Credits(true);
-    for (int row = core; row < batch * sq; row += GetBlockNum()) {
-        const int b = Decode ? row : 0;
+    // Q and output are contiguous in 32-head units. The two units share IDs, lengths and KV only.
+    for (int row = core; row < batch * sq * Groups; row += GetBlockNum()) {
+        const int request = row / Groups;
+        const int b = Decode ? request : 0;
         const int used = Decode ? Global<int32_t>(lens).GetValue(b) : sk;
         // HY4 supplies causal visibility in the explicit sparse indices (mode 0).
         const int visible = used < 0 ? 0 : (used > sk ? sk : used);
-        int tiles = visible > 0 ? TopK / KTile : 0;
+        int tiles = visible > 0 ? (Width + KTile - 1) / KTile : 0;
         if (visible > 0) {
             if ASCEND_IS_AIV {
-                auto idx = Local<int32_t>(Ub::Id, TopK);
-                DataCopy(idx, Global<int32_t>(ids)[static_cast<int64_t>(row) * TopK], TopK);
+                if constexpr (Groups > 1) {
+                    const int first = (row % Groups) * Heads + sub * HalfHeads;
+                    DataCopy(Local<float>(Ub::Sink, HalfHeads), Global<float>(sinks)[first], HalfHeads);
+                }
+                auto idx = Local<int32_t>(Ub::Id, MaxSlots);
+                auto src = Global<int32_t>(ids)[static_cast<int64_t>(request) * Width];
+                if constexpr (Paged) {
+                    DataCopyPad(idx, src, DataCopyExtParams{1, Width * 4, 0, 0, 0}, DataCopyPadExtParams<int32_t>{});
+                    DataCopyPad(Local<int32_t>(Ub::Table, 64), Global<int32_t>(table)[request * 33],
+                                DataCopyExtParams{1, 33 * 4, 0, 0, 0}, DataCopyPadExtParams<int32_t>{});
+                } else {
+                    DataCopy(idx, src, Width);
+                }
                 Fence<HardEvent::MTE2_V>(0);
                 auto cnt = Local<int32_t>(Ub::Stats + 512, 8);
-                ResolveIds<Decode>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
-                                   UbPtr<int32_t>(Ub::Stats + 512), visible);
+                ResolveIds<trim, Width, Paged>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
+                                   UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(Ub::Table), pages);
                 Fence<HardEvent::V_S>(0);
-                if constexpr (Decode) {
+                if constexpr (trim) {
                     tiles = cnt.GetValue(0);
                     Fence<HardEvent::V_MTE3>(0);
                     DataCopy(counts[static_cast<int64_t>(row) * 16 + sub * 8], cnt, 8);
                     Send<PIPE_MTE3>(CountReady);
                 }
-            } else if constexpr (Decode) {
+            } else if constexpr (trim) {
                 Receive<PIPE_S>(CountReady);
                 auto slot = counts[static_cast<int64_t>(row) * 16];
                 DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(slot);
@@ -242,11 +260,11 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 Consume(tiles - 1, tiles, sub, row, output);
             } else {
                 using Unit = uint32_t;
-                auto kv = Global<Unit>(k)[static_cast<int64_t>(b) * sk * (RecordBytes / sizeof(Unit))];
+                auto kv = Global<Unit>(k)[static_cast<int64_t>(Paged ? 0 : b) * sk * (RecordBytes / sizeof(Unit))];
                 if (!Decode && sk >= 524288) kv.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
                 if constexpr (Decode) {
                     // Three or more waves read different batches with little cross-query reuse.
-                    if (sk >= TopK && batch > 2 * GetBlockNum()) {
+                    if (!Paged && sk >= TopK && batch > 2 * GetBlockNum()) {
                         kv.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
                     }
                 }
