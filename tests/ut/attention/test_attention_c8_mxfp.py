@@ -4,8 +4,29 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from tests.ut.base import TestBase
-from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
+from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend, AscendC8MXFPAttentionBackendImpl
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
+
+
+class TestC8ParallelConfig(TestBase):
+    def test_replicated_draft_skips_only_pcp_while_tag_is_active(self):
+        from vllm.compilation.backends import set_model_tag
+
+        with patch("vllm_ascend.attention.utils.get_current_vllm_config") as config:
+            parallel = config.return_value.parallel_config
+            parallel.prefill_context_parallel_size = 2
+            for select in (AscendC8MXFPAttentionBackend.get_impl_cls, AscendC8MXFPAttentionBackend.get_builder_cls):
+                with self.subTest(select=select):
+                    with set_model_tag("dspark_head"):
+                        parallel.decode_context_parallel_size = 1
+                        self.assertIsNotNone(select())
+                        parallel.decode_context_parallel_size = 2
+                        with self.assertRaisesRegex(NotImplementedError, "PCP/DCP"):
+                            select()
+
+                    parallel.decode_context_parallel_size = 1
+                    with self.assertRaisesRegex(NotImplementedError, "PCP/DCP"):
+                        select()
 
 
 class TestC8TransferConnector(TestBase):

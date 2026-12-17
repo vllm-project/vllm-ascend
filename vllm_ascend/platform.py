@@ -57,6 +57,7 @@ from vllm_ascend.utils import (
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
     bootstrap_custom_op_env,
+    bootstrap_flashinfer_op_env,
     check_kv_extra_config,
     enable_sfa_dcp,
     is_c8_mxfp_kv_quant,
@@ -326,6 +327,7 @@ class NPUPlatform(Platform):
         """
         # Keep runtime initialization lazy and independent of compute-op flags.
         bootstrap_custom_op_env()
+        bootstrap_flashinfer_op_env()
         import_module("vllm_ascend.vllm_ascend_C")
         return torch.ops._C_ascend.get_physical_device_id(device_id)
 
@@ -583,6 +585,7 @@ class NPUPlatform(Platform):
         if _CUSTOM_OP_REGISTERED:
             return
         bootstrap_custom_op_env()
+        bootstrap_flashinfer_op_env()
         _CUSTOM_OP_REGISTERED = True
 
     @classmethod
@@ -879,6 +882,7 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        _validate_speculative_watermarking(vllm_config)
         _normalize_sleep_backend(vllm_config.model_config)
 
         # vLLM #61392 folds `compress_ratios` into `layer_types`/`compress_rates`.
@@ -2275,7 +2279,6 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     parallel = config.parallel_config
     return (
         parallel.pipeline_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
         and not getattr(spec, "enable_adaptive_verification", False)
         and selector.attn_type == AttentionType.DECODER
@@ -2754,6 +2757,18 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
     if num_experts == 384:
         return "V4 Pro"
     return None
+
+
+def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
+    spec = vllm_config.speculative_config
+    if spec is None or vllm_config.watermark_config is None or spec.prefill_context_kv_only:
+        return
+    # Only probabilistic drafts pass watermark tensors to the NPU rejection sampler.
+    if spec.draft_sample_method == "probabilistic":
+        raise ValueError(
+            "Watermarking with probabilistic speculative decoding is not supported on NPU. "
+            "Remove --watermark-config or disable speculative decoding."
+        )
 
 
 def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:

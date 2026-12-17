@@ -40,9 +40,7 @@ def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1)
             scheduler_config=SimpleNamespace(max_num_seqs=4),
             parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
         )
-        builder = AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
-        builder.use_pcp = False
-        return builder
+        return AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
 
 
 @pytest.mark.parametrize("head_size,padding", [(128, None), (256, None), (192, None), (192, 64), (192, 1048576)])
@@ -487,6 +485,7 @@ def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch,
         get_splitfuse_attn_mask=Mock(return_value=torch.ones(2, 2)),
     )
     common = SimpleNamespace(
+        pcp_partitioned=False,
         num_reqs=2,
         num_actual_tokens=12,
         query_start_loc_cpu=torch.tensor([0, 999, 1998], dtype=torch.int32) if cpu_mirrors else None,
@@ -516,13 +515,16 @@ def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch,
     assert ops.flash_attn_metadata.call_count == 1
     assert result.block_tables.shape == (2, 2)
     assert result.slot_mapping.shape == (12,)
-    builder.use_pcp, builder.pcp_size = True, 2
-    common.pcp_context = object()
-    builder._split_decodes_and_prefills = Mock(return_value=(1, 1, 6, 6))
+    assert not result.pcp_partitioned
+    builder.pcp_size = 2
+    builder.decode_threshold = 6
+    common.pcp_partitioned = True
+    common.query_start_loc_cpu = common.query_start_loc[:3]
+    common.is_prefilling = torch.tensor([False, True])
     pcp = builder.build_for_cudagraph_capture(common) if for_capture else builder.build(0, common)
     assert pcp.slot_mapping is common.slot_mapping
     assert pcp.pcp_local_num_input_tokens == 12
-    assert pcp.uses_pcp_sharded_layout and pcp.num_decode_tokens == 6
+    assert pcp.pcp_partitioned and pcp.num_decode_tokens == 6
     assert pcp.seq_lens_gpu.data_ptr() == common.seq_lens.data_ptr()
     torch.testing.assert_close(result.seq_lens_gpu, common.seq_lens[:2])
     torch.testing.assert_close(result.query_start_loc_gpu, common.query_start_loc[:3])
