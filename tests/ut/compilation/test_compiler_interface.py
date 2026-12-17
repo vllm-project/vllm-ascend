@@ -195,6 +195,26 @@ def test_parallel_draft_shapes_cover_their_own_query_width():
     assert options["_vllm_aclnn_static_kernel_sym_range"] == [3, 4, 6, 8]
 
 
+@pytest.mark.parametrize(
+    ("base_method", "sample_from_anchor", "expected"),
+    [
+        ("dspark", True, (3, 6)),
+        ("dspark", False, (4, 8)),
+        ("dflash", None, (4, 8)),
+    ],
+)
+def test_parallel_draft_width_from_checkpoint_layout(base_method, sample_from_anchor, expected):
+    """vLLM 0.34 DFlash/DSpark configs do not expose num_query_tokens."""
+    vllm_config = _make_decode_config(
+        capture_sizes=[4, 8],
+        speculator_config=SimpleNamespace(parallel_drafting=True, base_method=base_method),
+    )
+    vllm_config.speculative_config.draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(sample_from_anchor=sample_from_anchor)
+    )
+    assert get_parallel_draft_capture_token_sizes(vllm_config) == expected
+
+
 def test_resolved_capture_sizes_keep_draft_shapes_below_target_query_len():
     """vLLM records one-token draft decode (EAGLE/MTP) token counts in
     cudagraph_capture_sizes. They can be below the target query length and must

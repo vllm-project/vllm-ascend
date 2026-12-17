@@ -50,22 +50,35 @@ def get_parallel_draft_capture_token_sizes(vllm_config: VllmConfig) -> tuple[int
     if not speculator_config.parallel_drafting:
         return ()
 
-    request_sizes = list(compilation_config.decode_cudagraph_capture_request_sizes or ())
-    if not request_sizes:
-        return ()
     max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-    if speculator_config.base_method == "dfly":
+    base_method = speculator_config.base_method
+    if base_method == "dfly":
         # AscendFlashDFlySpeculator fixes its width and capacity independently
         # of the checkpoint layout.
         width = speculative_config.num_speculative_tokens + 1
         max_num_reqs = min(max_num_seqs, vllm_config.scheduler_config.max_num_batched_tokens // width)
-        request_sizes = [size for size in request_sizes if 0 < size <= max_num_reqs]
+        query_lens = {width: max_num_reqs}
     else:
         width = getattr(speculator_config, "num_query_tokens", None)
         if width is None:
-            return ()
-        max_num_reqs = max_num_seqs
-    query_lens = {width: max_num_reqs}
+            if base_method == "dspark":
+                hf_config = speculative_config.draft_model_config.hf_config
+                width = speculative_config.num_speculative_tokens + (
+                    0 if getattr(hf_config, "sample_from_anchor", True) else 1
+                )
+            elif base_method == "dflash":
+                width = speculative_config.num_speculative_tokens + 1
+            else:
+                return ()
+        query_lens = {width: max_num_seqs}
+    if any(width <= 0 for width in query_lens):
+        return ()
+    request_sizes = list(compilation_config.decode_cudagraph_capture_request_sizes or ())
+    if base_method == "dfly":
+        max_num_reqs = max(query_lens.values())
+        request_sizes = [size for size in request_sizes if 0 < size <= max_num_reqs]
+    if not request_sizes:
+        return ()
 
     shapes = decode_cudagraph_capture_shapes(
         request_sizes,
