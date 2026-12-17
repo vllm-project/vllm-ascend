@@ -23,16 +23,17 @@ KV Cache supports the following three external storage backends, choose the stor
 With automatic prefix caching, a draft model can require tokens after a block to
 identify its KV. If the model needs one such token, two prompts that first differ
 immediately after a block cannot reuse that block. The same rule applies to
-local prefix caching and to Store keys, including layerwise transfers. Layerwise
-transfers still require complete transfer units and do not publish the bulk
-connector's partial checkpoints or CPU KV events.
+local prefix caching and to Store keys, including layerwise transfers. When KV events are
+enabled, layerwise transfers publish CPU storage events after the required
+writes complete. Events include the lookahead token IDs used for each hash.
 
 Use the same model, drafter, hash settings and hash seed on the prefill and
 decode instances. Upgrade both instances together and allow the pool to warm
-up again. Entries written with legacy MTP hashes will miss. On vLLM v0.34.0,
-every child of a MultiConnector must support lookahead hashing for it to be
-enabled. The resolved length depends on the drafter, not the number of
-speculative tokens requested per step.
+up again. Entries written with legacy MTP hashes will miss. The drafter determines
+the hash lookahead length, which can differ from the number of speculative
+tokens requested per step. If any child of a MultiConnector lacks lookahead
+support, vLLM warns that speculative acceptance may drop. The lookahead
+length stays unchanged.
 
 For a stateful model, prefill can leave the last prompt token for decode. When
 the producer's sample cannot prove a reusable draft page, decode replays from
@@ -56,7 +57,7 @@ stays private even if generation later fills it.
 
     | Category | Constraints |
     | :--- | :--- |
-    | Software Dependencies | • Mooncake >= 0.3.11.post1 (non-default tenant requires >= 0.3.12).<br>• Mooncake wheel requires glibc >= 2.35.<br>• Layerwise support requires Mooncake >= 0.3.14. |
+    | Software Dependencies | • Mooncake >= 0.3.14.post1.<br>• Mooncake wheel requires glibc >= 2.35. |
     | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios, Store/PD traffic separation applies to A3 and 950PR&950DT Products. |
 
 === "Memcache backend"

@@ -57,7 +57,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
+from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
@@ -117,7 +117,6 @@ from vllm_ascend.utils import (
     is_hidden_state_cache_spec,
     is_qfa_int8_kv_quant,
     kv_cache_spec_uses_packed_sfa_main_cache,
-    vllm_version_is,
 )
 from vllm_ascend.worker.kvpp_cache import allocate_kvpp_cache
 from vllm_ascend.worker.utils import (
@@ -126,16 +125,17 @@ from vllm_ascend.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
-    from vllm.v1.worker.utils import customize_layer_config
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+from vllm.v1.worker.utils import customize_layer_config
 
-    from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
+from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
 
@@ -179,11 +179,9 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     return _collect_cache_layouts(vllm_config)[0]
 
 
-if not vllm_version_is("0.34.0"):
-
-    def get_kv_cache_layer_configs(vllm_config: VllmConfig) -> dict[str, KVCacheLayerConfig]:
-        layouts, configs = _collect_cache_layouts(vllm_config)
-        return {name: replace(configs[name], spec=spec) for name, spec in layouts.items()}
+def get_kv_cache_layer_configs(vllm_config: VllmConfig) -> dict[str, KVCacheLayerConfig]:
+    layouts, configs = _collect_cache_layouts(vllm_config)
+    return {name: replace(configs[name], spec=spec) for name, spec in layouts.items()}
 
 
 def _collect_cache_layouts(vllm_config: VllmConfig):
@@ -199,15 +197,11 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if getattr(attn_module, "kv_sharing_target_layer_name", None):
             continue
 
-        if vllm_version_is("0.34.0"):
-            spec = attn_module.get_kv_cache_spec(vllm_config)
-            sliding = isinstance(spec, SlidingWindowSpec)
-        else:
-            config = attn_module.get_kv_cache_config(vllm_config)
-            if config is None:
-                continue
-            spec = config.spec
-            sliding = issubclass(config.manager_cls, SlidingWindowManager)
+        config = attn_module.get_kv_cache_config(vllm_config)
+        if config is None:
+            continue
+        spec = config.spec
+        sliding = issubclass(config.manager_cls, SlidingWindowManager)
         if (
             isinstance(attn_module, Attention)
             and attn_module.is_draft_layer
@@ -220,22 +214,15 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             layer_config = copy(vllm_config)
             layer_config.cache_config = copy(vllm_config.cache_config)
             layer_config.cache_config.skip_page_size_padded = None
-            if vllm_version_is("0.34.0"):
-                spec = attn_module.get_kv_cache_spec(layer_config)
-            else:
-                config = attn_module.get_kv_cache_config(layer_config)
-                assert config is not None
-                spec = config.spec
+            config = attn_module.get_kv_cache_config(layer_config)
+            assert config is not None
+            spec = config.spec
         if spec is None:
             continue
 
         # Speculator.load_model marks draft modules before cache planning.
         # Apply the upstream ownership tag before Ascend rebuilds MLA specs.
-        if vllm_version_is("0.34.0"):
-            if attn_module.is_draft_layer:
-                spec = replace(spec, is_draft=True)
-        else:
-            configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
+        configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
         if isinstance(spec, MambaSpec):
             # Keep Mamba groups after attention groups. Ascend graph parameter
@@ -245,17 +232,10 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
 
         if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
-            if vllm_version_is("0.34.0"):
-                spec = customize_attention_spec(attn_module.get_attn_backend(), spec)
-            else:
-                config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
-                configs[layer_name] = config
-                spec = config.spec
-        full_attention = (
-            type(spec) is FullAttentionSpec
-            if vllm_version_is("0.34.0")
-            else type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
-        )
+            config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
+            configs[layer_name] = config
+            spec = config.spec
+        full_attention = type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
         if (
             full_attention
             and is_c8_mxfp_kv_quant(vllm_config)
@@ -264,8 +244,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             spec = mxfp_cache_spec(spec)
         elif full_attention and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
-        if not vllm_version_is("0.34.0"):
-            spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
+        spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
         is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
         if (
@@ -402,6 +381,7 @@ def build_attn_metadata(
     copy_sfa_draft_index: int | None = None,
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
+    draft_index: int = 0,
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
@@ -534,6 +514,7 @@ def build_attn_metadata(
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
+            draft_index=draft_index,
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
             positions=positions,
@@ -1407,10 +1388,7 @@ def _get_cache_attention_groups(
                     # sizes when synthetic test specs use sub-kernel blocks.
                     try:
                         kernel_block_size = select_common_block_size(
-                            kernel_block_sizes[group_id],
-                            [backend],
-                            [layer_spec],
-                            **({} if vllm_version_is("0.34.0") else {"layer_names": [[layer_name]]}),
+                            kernel_block_sizes[group_id], [backend], [layer_spec], layer_names=[[layer_name]]
                         )
                     except ValueError:
                         kernel_block_size = kernel_block_sizes[group_id]
@@ -1615,6 +1593,38 @@ def _resolve_cache_attention_groups(
     return attn_layers, shared_layers, attn_groups
 
 
+def can_use_unified_kv_cache(
+    vllm_config: VllmConfig,
+    kv_cache_groups: Sequence["KVCacheGroup"],
+    *,
+    attn_layers: Mapping[str, AttentionLayerBase] | None = None,
+) -> bool:
+    """Keep allocation and budget admission on the same declared shared layout."""
+    names = [name for group in kv_cache_groups for name in group.layer_names]
+    if not names:
+        return False
+    if attn_layers is None:
+        # Without registered owners there is no backend declaration to trust.
+        if getattr(vllm_config, "compilation_config", None) is None:
+            return False
+        attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+    for name in names:
+        layer = attn_layers.get(name)
+        if layer is None or getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is not True:
+            return False
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if not layout.is_layer_compact or not layout.is_block_compact or getattr(layout, "is_block_outermost", False):
+        return False
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    if additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1:
+        return False
+    return not any(
+        getattr(spec, "store_on_host", False)
+        for group in kv_cache_groups
+        for spec in get_group_layer_layouts(group).values()
+    )
+
+
 def unified_allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -1667,7 +1677,7 @@ def _can_use_unified_kv_cache(
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES:
-        return False
+        return can_use_unified_kv_cache(vllm_config, kv_cache_config.kv_cache_groups)
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
     if not layout.is_block_compact or layout.is_block_outermost:
@@ -2177,6 +2187,7 @@ def build_attn_metadata_factory(
     seq_lens_cpu=None,
     *,
     attn_state=None,
+    draft_index: int = 0,
     parallel_config=None,
     offload_kwargs=None,
     transform_model_metadata: Callable[[ModelSpecificAttnMetadata | None], ModelSpecificAttnMetadata | None]
@@ -2197,6 +2208,7 @@ def build_attn_metadata_factory(
         if is_prefilling is not None:
             kwargs["is_prefilling"] = is_prefilling
         kwargs["attn_state"] = attn_state
+        kwargs["draft_index"] = draft_index
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()

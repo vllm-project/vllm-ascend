@@ -48,6 +48,9 @@ def selector_runtime(monkeypatch):
     runtime.select = namespace["_validate_flash_attn_backend"]
     runtime.backends = backends
     runtime.config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["MiniMaxM3SparseForConditionalGeneration"])
+        ),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
         ),

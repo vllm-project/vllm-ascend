@@ -10,6 +10,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheTensor,
     compute_layout_strides,
 )
@@ -22,7 +23,6 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
-    KVCacheGroupSpec,
     get_group_layer_layouts,
     get_group_layout,
 )
@@ -32,19 +32,11 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     register_ascend_kv_cache_specs,
 )
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
-
-if vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-else:
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 
 @pytest.fixture(autouse=True)
 def register_specs_and_small_blocks(monkeypatch):
-    if vllm_version_is("0.34.0"):
-        register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     for backend in (AscendSFABackend, AscendSFAIndexerBackend, AscendAttentionBackend):
         sizes = backend.get_supported_kernel_block_sizes()
@@ -106,14 +98,12 @@ def _build_glm_plan(
     num_blocks: int = 3,
 ) -> KVCacheConfig:
     builder = AscendKVCacheConfigBuilder()
-    builder_inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    builder_inputs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(runtime, builder_inputs)
     return builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=num_blocks)
 
 
 def _make_cache_group(layer_names, spec):
-    if vllm_version_is("0.34.0"):
-        return KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec)
     return KVCacheGroup.from_layers(make_layer_cache_configs(dict.fromkeys(layer_names, spec)))
 
 
@@ -809,7 +799,7 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     ]
 
     # Default (unset env, no connector) keeps LBNHC first.
-    layout_inputs = tuple((specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)).values())
+    layout_inputs = tuple(make_layer_cache_configs(specs).values())
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
     default_runtime = _make_glm_runtime()
     assert resolve_kv_cache_layout(default_runtime, worker_layouts, layout_inputs) is KVCacheLayout.LBNHC
@@ -837,9 +827,7 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
             dcp_sharded=False,
         ),
     }
-    dcp_layout_inputs = tuple(
-        (dcp_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(dcp_specs)).values()
-    )
+    dcp_layout_inputs = tuple(make_layer_cache_configs(dcp_specs).values())
     dcp_worker_layouts = [
         [
             layout.name
