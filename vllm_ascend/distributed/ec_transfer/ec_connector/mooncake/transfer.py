@@ -33,9 +33,9 @@ class AscendMooncakeTransfer(MooncakeTransfer):
 
     def _ensure_engine(self) -> TransferEngine:
         """Lazily initialize the Ascend engine with the selected EC transport."""
+        torch.npu.set_device(self._device_index)
         with self._engine_lock:
             if self._engine is None:
-                torch.npu.set_device(self._device_index)
                 self._engine = global_te.get_transfer_engine(self._hostname, device_name=None)
             return self._engine
 
