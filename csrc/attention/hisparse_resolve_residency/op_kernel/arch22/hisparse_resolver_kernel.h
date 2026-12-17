@@ -3222,7 +3222,11 @@ public:
         auto *htStagePtr = reinterpret_cast<__ubuf__ int16_t *>(htStage16.GetPhyAddr());
         int32_t evBufCnt = 0, htBufCnt = 0;
 
-        if (myLruChunks > 0) {
+        // RPLRU packs holes over the full shard in UB. Report a capacity
+        // failure through worker metadata so all cores still reach barrier 4.
+        if (d.ages && !fitsFullUb) {
+            errSub = 1;
+        } else if (myLruChunks > 0) {
             LocalTensor<int16_t> lruBufs[2] = {
                 order[0].ReinterpretCast<int16_t>(),
                 order[256].ReinterpretCast<int16_t>()
