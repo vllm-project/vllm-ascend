@@ -238,3 +238,56 @@ def test_single_module_mtp_consumer_prefill_keeps_checkpoints_and_progress(
     if not eagle_block_drop:
         assert intervals[-2][1] == 48
     assert all(49 - end >= 1 for _, end in intervals[:-1])
+
+
+@pytest.mark.parametrize(
+    "drafts, threshold, prompt_len, has_mamba, cache_mode, shared, boundary, expected",
+    [
+        (k, limit, length, True, "align", False, 0, 1 if limit == k else k + 1)
+        for k in (1, 2, 3, 4, 8)
+        for limit in (0, k, k + 1)
+        for length in (29, 30, 31, 32, 33, 36)
+    ]
+    + [
+        pytest.param(3, 0, 32, False, "none", False, 0, 4, id="attention-only"),
+        pytest.param(3, 0, 32, True, "none", False, 0, 4, id="prefix-cache-disabled"),
+        pytest.param(3, 0, 32, True, "align", True, 32, 1, id="mandatory-prompt-checkpoint"),
+        pytest.param(3, 0, 32, True, "align", True, 16, 4, id="earlier-checkpoint"),
+        pytest.param(3, 0, 32, True, "align", False, 32, 4, id="checkpoint-disabled"),
+    ],
+)
+def test_cached_final_token_preserves_full_draft_width(
+    monkeypatch, tmp_path, drafts, threshold, prompt_len, has_mamba, cache_mode, shared, boundary, expected
+):
+    from vllm_ascend.core.recompute_scheduler import RecomputeScheduler
+
+    scheduler = _make_scheduler(
+        monkeypatch,
+        tmp_path,
+        RecomputeScheduler,
+        has_mamba=has_mamba,
+        cache_mode=cache_mode,
+        budget=32,
+        role="kv_consumer",
+        speculative_method="mtp",
+        num_speculative_tokens=drafts,
+    )
+    if boundary:
+        local_hit = scheduler._get_local_prefix_cache_hit
+
+        def lookup(request, max_cache_hit_length):
+            blocks, count, _, diverged = local_hit(request, max_cache_hit_length)
+            return blocks, count, boundary, diverged
+
+        monkeypatch.setattr(scheduler, "_get_local_prefix_cache_hit", lookup)
+        monkeypatch.setattr(scheduler, "mamba_shared_prefix_checkpoint", shared)
+    if not has_mamba or cache_mode != "align":
+        monkeypatch.setattr(scheduler, "_mamba_block_aligned_split", Mock(side_effect=AssertionError))
+    scheduler.scheduler_config.long_prefill_token_threshold = threshold
+    # Use the generic fixture connector, without a Mooncake-specific type.
+    scheduler.connector.get_num_new_matched_tokens.return_value = (prompt_len - 1, False)
+    request = create_request(5, num_tokens=prompt_len, block_size=16)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[request.request_id] == expected
+    assert output.scheduled_spec_decode_tokens.get(request.request_id, []) == [-1] * (expected - 1)
