@@ -328,7 +328,7 @@ def add_reaction(repo: str, comment_id: int, reaction: str, token: str) -> None:
 def format_bot_alert(level: str, title: str, detail: str) -> str:
     """Format a GitHub Alert card appended below the user's comment."""
     quoted_detail = "\n".join(f"> {line}" if line else ">" for line in detail.splitlines())
-    return f"---\n> [!{level}]\n> **🤖 vLLM Ascend Bot** · {title}\n{quoted_detail}"
+    return f"***\n> [!{level}]\n> **🤖 vLLM Ascend Bot** · {title}\n{quoted_detail}"
 
 
 def append_comment(repo: str, comment_id: int, body: str, token: str) -> None:

@@ -7,10 +7,191 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
 from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as pack_c8_queries_ops
+from vllm_ascend.ops.triton.hy_v4_flash import indexpool_cache as pool_cache_ops
 from vllm_ascend.ops.triton.hy_v4_flash import select_indexpool as select_indexpool_ops
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+
+
+@torch.inference_mode()
+def test_bf16_paged_b1_keeps_shared_page_tail_write_order_in_graph():
+    groups, block_size, ratio, used = 1024, 64, 4, 1023
+    cache = torch.zeros(groups * ratio, 1000, dtype=torch.uint8, device="npu")
+    table = torch.arange(groups // 16, dtype=torch.int32, device="npu")
+    pages = torch.zeros(groups // 16, 16, 1, 128, dtype=torch.bfloat16, device="npu")
+    first, end = torch.tensor(0, device="npu"), torch.tensor(groups, device="npu")
+    keys = torch.randn(groups, 128, device="npu")
+    pool_cache_ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end)
+    pool_cache_ops.refresh_pages(cache, pages, table, block_size, groups * ratio)
+    first.fill_(groups - 3)
+    end.fill_(used)
+    updates = [torch.randn(2, 128, device="npu") for _ in range(2)]
+    query = torch.randn(6, 16, 128, device="npu").bfloat16()
+    weights = torch.rand(6, 16, device="npu")
+    visible = torch.arange(used * ratio - 4, used * ratio + 2, device="npu")
+    pools = [torch.empty(groups, 128, dtype=torch.bfloat16, device="npu") for _ in range(2)]
+
+    def sequence():
+        outputs = []
+        # Both requests deliberately overwrite the same physical tail page.
+        # Each request must score before the following request's page write.
+        for update, pool in zip(updates, pools):
+            pool_cache_ops.copy_pool_keys(cache, table, update, first, block_size, ratio, write=True, end_group=end)
+            pool_cache_ops.write_pages(update, pages, table, first, end, block_size)
+            pool_cache_ops.copy_pool_keys(cache, table, pool, 0, block_size, ratio, write=False, end_group=end)
+            original = attention_ops.native_indexpool_select(query, weights, pool, visible, fuse_postprocess=True)
+            paged = attention_ops.native_indexpool_select(
+                query, weights, pages, visible, fuse_postprocess=True, block_table=table, max_groups=groups
+            )
+            outputs.append((original, paged))
+        return outputs
+
+    for original, paged in sequence():
+        torch.testing.assert_close(paged, original, rtol=0, atol=0)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        outputs = sequence()
+    for _ in range(2):
+        updates[0].add_(0.125)
+        updates[1].sub_(0.25)
+        graph.replay()
+        for original, paged in outputs:
+            torch.testing.assert_close(paged, original, rtol=0, atol=0)
+        torch.testing.assert_close(pages.flatten(0, 2)[:used], pools[-1][:used], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "groups,style,visibility",
+    [
+        (640, "random", "long"),
+        (1024, "near_tie", "long"),
+        (33312, "duplicate", "long"),
+        (65536, "zero_weights", "long"),
+        (1024, "random", "padded_tail"),
+        (640, "random", "short"),
+        (640, "random", "inactive"),
+        (1024, "near_tie", "mixed"),
+    ],
+)
+@torch.inference_mode()
+def test_bf16_paged_b1_selection_matches_contiguous_with_changed_input_graph(groups, style, visibility):
+    generator = torch.Generator().manual_seed(1216)
+    used = {"short": 128, "inactive": 0, "mixed": 512}.get(visibility, groups - 16)
+    keys = torch.randn(groups, 128, generator=generator).bfloat16()
+    if style == "near_tie":
+        keys = (1 + keys.float() / 1024).bfloat16()
+    elif style == "duplicate":
+        keys = keys[:4].repeat(groups // 4, 1)
+    pool_cpu = keys.clone()
+    pool_cpu[used:].zero_()
+    table_cpu = torch.arange(groups // 16, dtype=torch.int32).flip(0).contiguous()
+    pages_cpu = torch.empty(groups // 16, 16, 1, 128, dtype=torch.bfloat16)
+    # Invalid cached rows deliberately differ from the zero-padded snapshot.
+    # Correct length and causal masking must exclude these stale rows.
+    keys[used:].fill_(1000)
+    pages_cpu[table_cpu.long()] = keys.reshape(-1, 16, 1, 128)
+    visible_cpu = torch.arange(used * 4 - 3, used * 4 + 3)
+    if visibility == "padded_tail":
+        visible_cpu[-2:] = -1
+    elif visibility == "short":
+        visible_cpu = torch.arange(509, 515)
+    elif visibility == "inactive":
+        visible_cpu.fill_(-1)
+    elif visibility == "mixed":
+        visible_cpu = torch.tensor([2043, 2044, 2047, 2048, 2050, -1])
+    query = torch.randn(6, 16, 128, generator=generator).bfloat16().to("npu")
+    weights = torch.rand(6, 16, generator=generator).to("npu")
+    if style == "zero_weights":
+        weights.zero_()
+    pool, pages, table, visible = [value.to("npu") for value in (pool_cpu, pages_cpu, table_cpu, visible_cpu)]
+
+    def select(paged):
+        options = {"block_table": table, "max_groups": groups} if paged else {}
+        selected = attention_ops.native_indexpool_select(
+            query, weights, pages if paged else pool, visible, fuse_postprocess=True, **options
+        )
+        dense = torch.arange(2048, device="npu").expand_as(selected)
+        dense = dense.masked_fill(dense > visible[:, None], -1)
+        return torch.where((visible // 4 > 511)[:, None], selected, dense)
+
+    torch.testing.assert_close(select(True), select(False), rtol=0, atol=0)
+    graphs, outputs = [], []
+    for paged in (False, True):
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            output = select(paged)
+        graphs.append(graph)
+        outputs.append(output)
+    for replay in range(2):
+        query.add_(0.125)
+        table_cpu = table_cpu.flip(0).contiguous()
+        pages_cpu[table_cpu.long()] = keys.reshape(-1, 16, 1, 128)
+        table.copy_(table_cpu.to("npu"))
+        pages.copy_(pages_cpu.to("npu"))
+        visible.copy_(visible_cpu.to("npu") if replay == 0 else torch.full_like(visible, -1))
+        for graph in graphs:
+            graph.replay()
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "groups,dtype",
+    [
+        (17, torch.float32),
+        (65, torch.bfloat16),
+        (513, torch.bfloat16),
+        (1023, torch.bfloat16),
+        (1024, torch.bfloat16),
+        (1025, torch.float32),
+        (33300, torch.bfloat16),
+    ],
+)
+@torch.inference_mode()
+def test_indexpool_copy_keeps_padding_and_changed_table_graph(groups, dtype):
+    block_size, ratio, width, row_width, first = 128, 4, 128, 500, 5
+    pages = (first + groups + block_size // ratio - 1) // (block_size // ratio) + 1
+    table_cpu = torch.arange(pages, dtype=torch.int32).flip(0).contiguous()
+    cache_cpu = torch.randint(-1024, 1024, (pages * block_size, row_width)).bfloat16()
+    cache, table = cache_cpu.to("npu"), table_cpu.to("npu")
+    start = torch.tensor(first, device="npu")
+    end = torch.tensor(first + groups - 1, device="npu")
+    destination = torch.full((groups + 2, width), 123.0, dtype=dtype, device="npu")
+
+    def copy():
+        pool_cache_ops.copy_pool_keys(
+            cache.view(torch.uint8), table, destination[1:-1], start, block_size, ratio, write=False, end_group=end
+        )
+
+    copy()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        copy()
+    for used in (first + groups - 1, 0, first + groups):
+        end.fill_(used)
+        table_cpu = table_cpu.flip(0).contiguous()
+        table.copy_(table_cpu.to("npu"))
+        cache_cpu.add_(1)
+        cache.copy_(cache_cpu.to("npu"))
+        graph.replay()
+        token = (torch.arange(groups) + first) * ratio
+        slot = table_cpu.long()[token // block_size] * block_size + token % block_size
+        lane = torch.arange(width)
+        address = (
+            (slot[:, None] + lane[None] // (width // ratio)) * row_width
+            + row_width
+            - width // ratio
+            + lane[None] % (width // ratio)
+        )
+        expected = cache_cpu.flatten()[address].masked_fill((token // ratio >= used)[:, None], 0).to(dtype)
+        actual = destination.cpu()
+        assert torch.equal(actual[1:-1].view(torch.uint8), expected.view(torch.uint8))
+        assert torch.all(actual[[0, -1]] == 123.0)
+        assert torch.equal(cache.cpu(), cache_cpu)
 
 
 @pytest.mark.parametrize("batch,quantized", [(1, False), (1, True), (16, False), (16, True), (32, False), (32, True)])
@@ -65,3 +246,33 @@ def test_cann_indexpool_keeps_request_topk_and_partial_group(batch, quantized):
             ]
         )
     assert torch.equal(actual.cpu(), expected)
+
+
+@torch.inference_mode()
+def test_graph_replay_seeds_only_imported_history_before_decode_tail():
+    cache = torch.zeros(256, 1000, dtype=torch.uint8, device="npu")
+    pages = torch.full((4, 16, 1, 128), -1, dtype=torch.bfloat16, device="npu")
+    table = torch.tensor([[3, 0], [1, 2], [0, 0]], dtype=torch.int32, device="npu")
+    keys = torch.arange(1, 33).view(-1, 1).repeat(1, 128).float().npu()
+    for row in range(2):
+        pool_cache_ops.copy_pool_keys(cache, table[row], keys, 0, 64, 4, write=True)
+    flags = torch.tensor([1, 0, 1], dtype=torch.int32, device="npu")
+    lengths = torch.tensor([85, 102, 0], dtype=torch.int64, device="npu")
+
+    def seed():
+        pool_cache_ops.seed_history(cache, pages, table, lengths, flags, 64, 6, 4)
+
+    seed()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        seed()
+    for incoming, groups in enumerate((19, 24)):
+        pages.fill_(-1)
+        flags[:2].copy_(torch.tensor([1 - incoming, incoming], dtype=torch.int32))
+        graph.replay()
+        for row in range(2):
+            actual = pages.cpu()[table[row].cpu().long()].reshape(32, 128)
+            expected = torch.full_like(actual, -1)
+            if row == incoming:
+                expected[:groups] = keys.cpu()[:groups]
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
