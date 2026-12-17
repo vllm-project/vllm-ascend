@@ -99,15 +99,31 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     v_scale = torch.rand(heads, dim, device="npu") * 0.01 + 0.01
     k_in = torch.randn(512, heads, dim, dtype=torch.bfloat16, device="npu")
     v_in = torch.randn_like(k_in)
+    # Half of each BF16 peak lies near 63.5 after division by its FP32 scale.
+    peak = torch.arange(128, 256, dtype=torch.float32, device="cpu") / 128
+    keys = torch.zeros(128, heads, dim, dtype=torch.bfloat16, device="cpu")
+    keys[:, 0, :3] = torch.stack((peak, peak / 2, -peak / 2), dim=1)
+    keys[1:, 1, :5] = torch.tensor([127, 0.5, 1.5, -0.5, -1.5], device="cpu")
+    k_in[128:256] = keys.npu()
     kv_slots = torch.arange(512, device="npu")
     for parity in (0, 1):
         store_qsa_c8_kv_rows(kc, vc, ks, kv_slots[parity::2], k_in[parity::2], v_in[parity::2], v_scale)
 
+    kc_tok = kc.transpose(1, 2) if hnd else kc
+    scale = ks[1].cpu().transpose(0, 1)
+    expected = (keys.float() / scale).round().to(torch.int8)
+    torch.testing.assert_close(kc_tok[1].cpu(), expected, rtol=0, atol=0)
+
     idx_cache = torch.zeros(4, 32, 1, 132, dtype=torch.int8, device="npu")
-    idx_in = torch.randn(128, 1, 128, dtype=torch.bfloat16, device="npu")
+    idx_in = keys[:, :1, :128].contiguous()
+    idx_expected, _ = quantize_qsa_rows(idx_in)
+    idx_in = idx_in.npu()
     idx_slots = torch.arange(128, device="npu")
     for parity in (0, 1):
         store_qsa_c8_rows(idx_cache, idx_slots[parity::2], idx_in[parity::2])
+
+    idx_codes, _ = qsa_int8_c8_indexer_cache_views(idx_cache)
+    torch.testing.assert_close(idx_codes.cpu().view_as(idx_expected), idx_expected, rtol=0, atol=0)
 
     # 3. End-to-end QLI top-k selection, INT8 GBSA attention, and Union BF16 page restore
     meta = SimpleNamespace(
@@ -139,7 +155,6 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
         torch.tensor([127.0], device="npu"),
         key_scales=ks,
     )
-    kc_tok = kc.transpose(1, 2) if hnd else kc
     vc_tok = vc.transpose(1, 2) if hnd else vc
     torch.testing.assert_close(
         out.float().cpu(), _dense_ref(query, kc_tok, vc_tok, ks, table, init_lens, v_scale), rtol=2e-2, atol=2e-2
@@ -158,77 +173,18 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     torch.testing.assert_close(part_k_tok[1, 0], k_in[0], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("layout", ["BLNHC", "BLHNC"])
 @torch.inference_mode()
-def test_c8_key_rounding_at_half_steps(layout: str) -> None:
+def test_c8_query_rounding_at_half_steps() -> None:
     init_device_properties_triton()
-    rows, heads, dim = 128, 2, 256
-    spec = QSAInt8C8Spec(block_size=rows, num_kv_heads=heads, head_size=dim, head_size_v=dim, dtype=torch.int8)
-    pitch = rows * heads * (2 * dim + 4)
-    kc, vc, ks = make_qsa_int8_c8_kernel_page_cache(
-        torch.zeros(pitch, dtype=torch.uint8, device="npu"),
-        spec=spec,
-        num_blocks=1,
-        storage_offset=0,
-        block_stride=pitch,
-        kv_cache_layout=layout,
-    )
-    # Sweep all BF16 significands. Half the row maximum divided by the
-    # rounded scale can land on either side of 63.5 in FP32.
-    keys = torch.zeros(rows, heads, dim, dtype=torch.bfloat16, device="cpu")
     peak = torch.arange(128, 256, dtype=torch.float32, device="cpu") / 128
-    keys[:, 0, 0] = peak
-    keys[:, 0, 1] = peak / 2
-    keys[:, 0, 2] = -peak / 2
-    # Unit scale covers exact ties with both even and odd lower neighbors.
-    keys[:, 1, 0] = 127
-    keys[:, 1, 1:7] = torch.tensor([0.5, 1.5, 2.5, -0.5, -1.5, -2.5], device="cpu")
-    keys[0, 1].zero_()
-    store_qsa_c8_kv_rows(
-        kc,
-        vc,
-        ks,
-        torch.arange(rows, device="npu"),
-        keys.npu(),
-        torch.zeros_like(keys, device="npu"),
-        torch.ones(heads, dim, device="npu"),
-    )
-    # Use the stored scale to isolate division and rounding from scale generation.
-    scale = ks.cpu()[0].transpose(0, 1)
-    expected = (keys.float() / scale).round().clamp(-127, 127).to(torch.int8)
-    actual = kc.cpu()[0]
-    if layout == "BLHNC":
-        actual = actual.transpose(0, 1)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("path", ["main_query", "indexer_query", "indexer_key"])
-@torch.inference_mode()
-def test_c8_query_and_indexer_half_steps(path: str) -> None:
-    init_device_properties_triton()
-    heads, dim = {"main_query": (16, 256), "indexer_query": (4, 128), "indexer_key": (1, 128)}[path]
-    # Exercise both signs near 63.5 without relying on random input.
-    peak = torch.arange(128, 256, dtype=torch.float32, device="cpu") / 128
-    rows = torch.zeros(len(peak), heads, dim, dtype=torch.bfloat16, device="cpu")
-    rows[:, :, 0] = peak[:, None]
-    rows[:, :, 1] = peak[:, None] / 2
-    rows[:, :, 2] = -peak[:, None] / 2
-    if path == "main_query":
-        codes, scale = quantize_qsa_query(rows.npu())
-        expected = (rows.float() / scale.cpu().unsqueeze(-1)).round().to(torch.int8)
-    else:
-        # Indexer scales are packed as FP16 only after encoding.
-        if path == "indexer_query":
-            # Reproduce vector scale generation before the indexer packs it to FP16.
-            _, scale = quantize_qsa_rows(rows.npu())
-            expected = (rows.float() / scale.cpu().unsqueeze(-1)).round().to(torch.int8)
-            codes, _, _ = prepare_qli_query(rows.npu())
-        else:
-            expected, _ = quantize_qsa_rows(rows)
-            cache = torch.zeros((4, 32, 1, 132), dtype=torch.int8, device="npu")
-            store_qsa_c8_rows(cache, torch.arange(len(peak), device="npu"), rows.npu())
-            codes, _ = qsa_int8_c8_indexer_cache_views(cache)
-    torch.testing.assert_close(codes.cpu().reshape_as(expected), expected, rtol=0, atol=0)
+    query = torch.zeros(32, 4, 128, dtype=torch.bfloat16, device="cpu")
+    query.view(128, -1)[:, :3] = torch.stack((peak, peak / 2, -peak / 2), dim=1)
+    main, scale = quantize_qsa_query(query.npu())
+    indexer, _, _ = prepare_qli_query(query.npu())
+    # Both query paths use the FP32 scale before the indexer packs it to FP16.
+    expected = (query.float() / scale.cpu().unsqueeze(-1)).round().to(torch.int8)
+    torch.testing.assert_close(main.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(indexer.cpu(), expected, rtol=0, atol=0)
 
 
 @torch.inference_mode()
