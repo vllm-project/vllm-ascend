@@ -37,9 +37,7 @@ class _NpuAll2AllManager:
 
     # MC2 kernels do not detect faults themselves; the mask is written
     # host-side by FT recovery, so a per-step query can never observe one.
-    # vLLM main's FTOnlyCommunicator requires FT-capable all2all managers to
-    # advertise this before scale_down retires device collectives.
-    support_fault_tolerance = not vllm_version_is("0.35.0")
+    support_fault_tolerance = False
 
     def __init__(self, ep_world_size: int, device: torch.device | None = None) -> None:
         self._ep_world_size = ep_world_size
