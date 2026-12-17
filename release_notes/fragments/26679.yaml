@@ -2,8 +2,7 @@ pr: 26679
 entries:
   - category: bugfix
     text: >-
-      Fixed MoE LoRA with expert parallelism silently loading misaligned
-      per-expert adapter weights when non-linear expert placement (such as
-      --expert-placement-strategy round_robin) is active; initialization now
-      raises a ValueError instructing users to set
-      expert_placement_strategy='linear'.
+      MoE LoRA with expert parallelism now fails to initialize if non-linear
+      expert placement (such as `round_robin`) is active. Previously, this
+      could apply LoRA weights to the wrong experts and silently produce
+      incorrect outputs. Use `--expert-placement-strategy linear` (the default).
