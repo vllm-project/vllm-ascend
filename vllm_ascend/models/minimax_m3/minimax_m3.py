@@ -147,6 +147,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import (
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _index_key_scale, _quantize_index_int8
 from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
+from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import (
     COMPACT_A8C4_PHYSICAL_HEAD_SIZE,
@@ -724,7 +725,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict):
             return False
-        batch = metadata[self.layer_name]
+        batch = metadata.get(self.layer_name)
+        if batch is None:
+            return False
         prefill = batch.prefill
         return (
             prefill is not None
@@ -1441,6 +1444,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
         self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # Ascend AddRmsNorm reads the residual and returns a new residual tensor.
+        self._use_residual_view = model_config.enforce_eager and isinstance(
+            self.post_attention_layernorm, AscendGemmaRMSNorm
+        )
 
     def forward(
         self,
@@ -1491,9 +1498,17 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
 
         # Fully Connected
-        if self.use_sequence_parallel:
-            # `sp_reduce_scatter` has been included in `SequenceParallelMMReduceScatterOp`
-            if not input_is_sequence_parallel:
+        if self.use_sequence_parallel and not input_is_sequence_parallel:
+            # The O projection already reduced and scattered the attention output.
+            # Slice the aligned residual outside the non-aliasing sp_shard custom op.
+            if (
+                self._use_residual_view
+                and not torch.compiler.is_compiling()
+                and residual.shape[0] == hidden_states.shape[0] * get_tensor_model_parallel_world_size()
+            ):
+                rows = hidden_states.shape[0]
+                residual = residual.narrow(0, get_tensor_model_parallel_rank() * rows, rows)
+            else:
                 residual = sp_shard(residual)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
 
@@ -1526,6 +1541,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         self.config = config
         self._enable_eagle3_aux_hidden_states = (
             vllm_config.speculative_config is not None and vllm_config.speculative_config.method in ("eagle3", "dspark")
+        )
+        self._reuse_gathered_aux = (
+            self._enable_eagle3_aux_hidden_states
+            and vllm_config.parallel_config.use_sequence_parallel_moe
+            and model_config.enforce_eager
+            and getattr(get_tp_group().device_communicator, "custom_all_gather", None) is None
         )
 
         self.vocab_size = text_config.vocab_size
@@ -1633,7 +1654,11 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                     # Gather only requested snapshots, not both outputs per layer.
                     auxiliary = hidden_states + residual
                     auxiliary = sp_all_gather(auxiliary)[: positions.shape[0]]
-                    self._maybe_add_hidden_state(aux_hidden_states, idx + 1, auxiliary, None)
+                    # The standard all-gather owns fresh storage for each snapshot.
+                    if self._reuse_gathered_aux and not torch.compiler.is_compiling():
+                        aux_hidden_states.append(auxiliary)
+                    else:
+                        self._maybe_add_hidden_state(aux_hidden_states, idx + 1, auxiliary, None)
             else:
                 self._maybe_add_hidden_state(aux_hidden_states, idx + 1, hidden_states, residual)
 

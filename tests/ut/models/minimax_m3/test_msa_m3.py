@@ -826,6 +826,8 @@ def test_fp8_union_requires_one_complete_prefill():
             assert not eligible(layer, 8)
         with patch.object(context, "attn_metadata", None):
             assert not eligible(layer, 8)
+        with patch.object(context, "attn_metadata", {}):
+            assert not eligible(layer, 8)
 
 
 def test_fp8_fallback_without_union_reuses_only_fused_topk(monkeypatch, mock_gbsa_ops):

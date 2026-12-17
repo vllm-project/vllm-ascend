@@ -150,6 +150,7 @@ def _make_decoder_layer(*, use_sequence_parallel: bool, is_moe: bool = True) -> 
     layer = MiniMaxM3DecoderLayer.__new__(MiniMaxM3DecoderLayer)
     nn.Module.__init__(layer)
     layer.use_sequence_parallel = use_sequence_parallel
+    layer._use_residual_view = use_sequence_parallel
     layer.is_layer_sparse = is_moe
     layer.input_layernorm = _PairNorm()
     layer.post_attention_layernorm = _PairNorm()
@@ -290,6 +291,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                         torch.testing.assert_close(state, torch.full((2, 4), 12.0 + 11 * index))
 
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_shard")
+    @patch("vllm_ascend.models.minimax_m3.minimax_m3.get_tensor_model_parallel_world_size", new=lambda: 2)
     def test_decoder_enters_sequence_parallel(
         self,
         shard: Mock,
@@ -305,13 +307,31 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             residual=residual,
         )
 
-        # The O-projection custom op owns the hidden-states ReduceScatter on
-        # every path, so the decoder only shards the residual.
+        # An uneven token count still needs the padding in sp_shard.
         shard.assert_called_once()
         torch.testing.assert_close(shard.call_args.args[0], residual)
         self.assertEqual(layer.self_attn.input_shapes, [torch.Size([3, 2])])
         self.assertEqual(output.shape, torch.Size([3, 2]))
         self.assertEqual(output_residual.shape, torch.Size([2, 2]))
+
+    def test_sp_entry_uses_rank_local_residual_view_only_in_eager(self):
+        layer = _make_decoder_layer(use_sequence_parallel=True)
+        x = torch.arange(16, dtype=torch.bfloat16).view(8, 2)
+        layer.self_attn.forward = Mock(return_value=x.new_zeros(2, 2))
+        with (
+            patch.object(m3, "get_tensor_model_parallel_world_size", return_value=4),
+            patch.object(m3, "get_tensor_model_parallel_rank", return_value=2),
+            patch.object(m3, "sp_shard", side_effect=lambda r: r[4:6].clone()) as shard,
+        ):
+            # The test norm returns its residual input unchanged.
+            _, local = layer(torch.arange(8), x, None)
+            torch.testing.assert_close(local, x[4:6])
+            self.assertEqual(local.data_ptr(), x[4:6].data_ptr())
+            shard.assert_not_called()
+            with patch("torch.compiler.is_compiling", return_value=True):
+                _, compiled = layer(torch.arange(8), x, None)
+            torch.testing.assert_close(compiled, local)
+            self.assertNotEqual(compiled.data_ptr(), local.data_ptr())
 
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_all_gather")
     def test_consecutive_moe_keeps_residual_sharded(
@@ -385,6 +405,40 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         all_gather.assert_called_once_with(hidden_states)
         reduce_scatter.assert_called_once()
         torch.testing.assert_close(output, hidden_states + 2)
+
+    def test_sp_auxiliary_snapshots_reuse_independent_gathers(self):
+        class Layer(nn.Module):
+            use_sequence_parallel = True
+
+            def forward(self, positions, hidden_states, residual, input_is_sequence_parallel=False):
+                return hidden_states[:2] + 1, hidden_states[:2] * 10
+
+        model = MiniMaxM3Model.__new__(MiniMaxM3Model)
+        nn.Module.__init__(model)
+        model.start_layer, model.end_layer = 0, 2
+        model.layers = nn.ModuleList([Layer(), Layer()])
+        model.aux_hidden_state_layers = (1, 2)
+        pp = SimpleNamespace(is_first_rank=True, is_last_rank=False)
+        gathered = []
+
+        def gather(x):
+            gathered.append(torch.cat((x, x + 100)))
+            return gathered[-1]
+
+        for reuse in (True, False):
+            gathered.clear()
+            model._reuse_gathered_aux = reuse
+            with (
+                self.subTest(reuse=reuse),
+                patch.object(m3, "get_pp_group", return_value=pp),
+                patch.object(m3, "sp_all_gather", side_effect=gather),
+            ):
+                output = model.forward(None, torch.arange(3), None, inputs_embeds=torch.ones(3, 2))
+            for i, value in enumerate((12, 23)):
+                state = output[f"{model.AUX_HIDDEN_STATE_KEY}{i}"]
+                expected = torch.tensor([value, value, value + 100], dtype=torch.float32)
+                torch.testing.assert_close(state, expected[:, None].expand(3, 2))
+                self.assertEqual(state.data_ptr() == gathered[i].data_ptr(), reuse)
 
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_all_gather")
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.get_pp_group")
@@ -909,7 +963,7 @@ class TestAGMMIntegration(unittest.TestCase):
     def test_decoder_bypasses_agmm(self):
         for reason in ("unbound", "full", "no_residual"):
             sp = reason != "full"
-            decoder = Mock(use_sequence_parallel=True, is_layer_sparse=False)
+            decoder = Mock(use_sequence_parallel=True, is_layer_sparse=False, _use_residual_view=False)
             decoder.self_attn = Mock(spec=[] if reason == "unbound" else ["agmm_modules"])
             x = torch.ones(512, 16)
             residual = None if reason == "no_residual" else x
