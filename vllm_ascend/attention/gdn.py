@@ -735,12 +735,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
             proj_input = hidden_states
 
+        is_prepared = isinstance(hidden_states, PreparedLinearInput)
+        input_dtype = hidden_states.output_dtype if is_prepared else hidden_states.dtype
+        input_tensor = hidden_states.quantized if is_prepared else hidden_states
         core_attn_out = None
         if use_packed:
             packed_qkvz, packed_ba = _project_packed_qkvz_ba(self.in_proj_qkvz, self.in_proj_ba, proj_input)
             num_tokens = packed_qkvz.size(0)
         elif separate_qkv:
-            num_tokens = hidden_states.size(0)
+            num_tokens = input_tensor.size(0)
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
             z, _ = self.in_proj_z(hidden_states)
@@ -757,7 +760,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # A single token already provides contiguous QKV/B/A views.
             if (
                 num_tokens > 1
-                and mixed_qkvz.dtype == hidden_states.dtype
+                and mixed_qkvz.dtype == input_dtype
                 and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
             ):
                 mixed_qkv, z, b, a, core_attn_out = fla_fused_gdn_prepare(
@@ -790,11 +793,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # The packed custom op initializes every row in this buffer before
             # recurrent GDN writes the live rows, so graph padding remains
             # deterministic without a separate zero-fill launch.
-            core_attn_out = hidden_states.new_empty((num_tokens, *head_shape))
+            core_attn_out = input_tensor.new_empty((num_tokens, *head_shape), dtype=input_dtype)
             if use_scatter:
                 assert metadata is not None
                 # TP sequence shards can require additional padding beyond the PCP extent.
-                scattered_core_attn_out = hidden_states.new_empty((metadata.pcp_scatter_idx.numel(), *head_shape))
+                scattered_core_attn_out = input_tensor.new_empty((metadata.pcp_scatter_idx.numel(), *head_shape), dtype=input_dtype)
                 torch.ops.vllm.qwen_gdn_packed_attention_core_norm_scatter_with_output(
                     packed_qkvz,
                     packed_ba,
@@ -812,7 +815,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
         else:
             if core_attn_out is None:
-                core_attn_out = hidden_states.new_zeros((num_tokens, *head_shape))
+                core_attn_out = input_tensor.new_zeros((num_tokens, *head_shape), dtype=input_dtype)
             torch.ops.vllm.qwen_gdn_attention_core_norm_with_output(
                 mixed_qkv,
                 b,
