@@ -223,13 +223,15 @@ class TestAscendAttentionMetadataBuilder(TestBase):
             self.assertEqual((draft.num_decodes, draft.num_prefills, draft.num_decode_tokens), (1, 1, 1))
             torch.testing.assert_close(draft.slot_mapping, common.slot_mapping)
 
-    def test_unpadded_preserves_internal_seq_lens_cpu(self):
+    def test_unpadded_preserves_internal_seq_lens_cpu_and_pcp_layout(self):
         internal_seq_lens_cpu = torch.tensor([4, 5, 6], dtype=torch.int32)
         common_attn_metadata = AscendCommonAttentionMetadata(
             query_start_loc=torch.tensor([0, 2, 5, 9]),
             query_start_loc_cpu=torch.tensor([0, 2, 5, 9]),
             seq_lens=torch.tensor([4, 5, 6], dtype=torch.int32),
             _seq_lens_cpu=internal_seq_lens_cpu,
+            pcp_context=MagicMock(),
+            pcp_cache_group_idx=3,
             seq_lens_cpu=None,
             num_computed_tokens_cpu=None,
             num_reqs=3,
@@ -248,6 +250,9 @@ class TestAscendAttentionMetadataBuilder(TestBase):
 
         self.assertTrue(torch.equal(unpadded_metadata._seq_lens_cpu, internal_seq_lens_cpu[:2]))
         self.assertIsNone(unpadded_metadata.seq_lens_cpu)
+        self.assertIs(unpadded_metadata.pcp_context, common_attn_metadata.pcp_context)
+        self.assertEqual(unpadded_metadata.pcp_cache_group_idx, 3)
+        self.assertTrue(unpadded_metadata.pcp_partitioned)
 
     @patch.object(AscendAttentionMetadataBuilder, "metadata_cls")
     def test_build(self, mock_ascend_metadata):
