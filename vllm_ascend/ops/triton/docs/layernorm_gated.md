@@ -13,7 +13,7 @@
   2. BASE processes one row tile per program. HOIST loads weight and optional bias once per program and reuses them in a grid-stride row loop.
   3. Normalize, apply affine transformation and optional gating, then store masked outputs and group-major statistics. LayerNorm masks padded columns before reduction and divides by the actual group width.
 - **Callers**: `AscendRMSNormGated` in `vllm_ascend/ops/layernorm.py` uses `LayerNormFn` to flatten leading dimensions, call this wrapper and restore the output shape. GDN output normalization flattens `[T,H_local,D_v]` to `[T*H_local,D_v]`; model heads are rows, not normalization groups. FLA's separately registered `FusedRMSNormGated` is a different path.
-- **Supported modes**: Ascend NPU forward inference, LayerNorm or RMSNorm, optional gate/bias and both gate orders. Recorded adaptive-route device validation uses Ascend910B3, including a limited Qwen3.5-4B model capture/replay check; additional-device coverage remains pending.
+- **Supported modes**: Ascend NPU forward inference, LayerNorm or RMSNorm, optional gate/bias and both gate orders. Adaptive paths require the resource and interface conditions below; other inputs retain upstream BASE/BM64.
 
 ## Parameters
 
@@ -39,35 +39,18 @@
 - In the NPU branch, the wrapper calls the existing `init_device_properties_triton()` before the no-argument P/UB getters. The first standalone call queries device properties; initialized workers and repeated calls reuse the existing cache. UB uses the shared getter's existing detection/default behavior, including its 192 KiB compatibility default. This operator does not track UB provenance or add hardware-family validation. Invalid property/core queries retain the initializer's errors; there is no silent fallback from initialization failure. No explicit synchronization, tensor copies or global configuration changes are added by the wrapper.
 - Statistics are fp32 in group-major layout `group*M+row`; RMSNorm returns `mean=None`. Use finite floating inputs and positive finite `eps`. This module has no backward implementation.
 
-## Adaptive row tiles
-
-Let `BN` be `N_group` rounded up to a power of two. BASE and HOIST independently choose the largest power-of-two BM fitting a fixed 192 KiB estimated UB budget, capped at BM16 and BM32 respectively. There is no separate width or mathematical-mode whitelist. Each candidate checks its own padded offsets; if even BM1 does not fit, that candidate is unavailable. If BASE is unavailable, the wrapper retains BASE/BM64.
-
-The working-set estimate uses `F=4*BM*BN` for an fp32 matrix, `V=4*BN` for a parameter vector, and `C=element_size*BM*BN` for fp16/bf16 conversion (`C=0` for fp32 activations). With `z`, `b` and `p` denoting gate, bias and normalize-before-gate flags:
-
-```text
-BASE  = (3+z)*F + (1+z*(1-p))*C + (1+b)*V + R
-HOIST = (5+2*z+b)*F + (1+int(z or b))*C + R
-R = 8 KiB
-```
-
-Coefficients represent live intermediates and buffer reuse, calibrated against compile/device evidence. HOIST includes parameter broadcasts in its matrix coefficient; fp32 parameter storage does not change activation conversion costs. The 8 KiB reserve covers statistics, alignment and scratch. These are empirical estimates, not compiler allocation measurements or guaranteed upper bounds; larger reported UB capacities do not enlarge the budget.
-
-For example, BF16 RMSNorm with post-gating and no bias yields BASE/BM16 and HOIST/BM8 at BN512. At BN8192, gated BF16 RMSNorm has no fitting HOIST candidate, while lighter no-gate/no-bias modes can use HOIST/BM1.
-
-For one group, select HOIST when available and `ceil(M/HOIST_BM)/P >= 0.25`, otherwise BASE. Grouped inputs always use BASE, with per-group resource sizing and signed 32-bit checks covering group offsets and group-major statistics. HOIST launches `min(P, ceil(M/HOIST_BM))` programs and uses that grid size as its loop stride. The BM caps and shared quarter-wave cutoff are empirical performance choices; below one wave this ratio is a wave fraction, not iterations per active program. The scalar selector, constants and estimate are colocated with the kernels in `layernorm_gated.py`.
-
 ## Origin and Differences
 
 - **Origin**: Adapted from Flash Linear Attention's gated LayerNorm and the Triton LayerNorm tutorial; see the source header.
 - **Differences**:
-    - Reuses the BASE kernel with adaptive row tiles and adds persistent HOIST execution for parameter reuse.
+    - Independently selects the largest power-of-two row tile fitting an estimated 192 KiB UB budget, capped at BASE/BM16 and HOIST/BM32. The live-buffer estimate and 8 KiB reserve are empirical, not compiler allocation measurements; larger reported capacities do not enlarge the budget. See the constants and formulas in `layernorm_gated.py`.
+    - Uses adaptive BASE for one or more groups. For one group, HOIST is selected when available and `ceil(M / HOIST_BM) / P >= 0.25`, launching `min(P, ceil(M / HOIST_BM))` programs. The caps and shared cutoff are empirical performance choices, not per-shape optima.
     - Uses the existing cached device initializer and getters, preserving the public signature, activation aliases and statistics layout.
     - Both LayerNorm kernels explicitly clear padded columns before the mean reduction, including after pre-gating.
 
 ## Test Cases
 
-The single-card test uses a CPU fp32 reference that preserves independent weight/bias precision. Coverage includes fp16/bf16/fp32, LayerNorm/RMSNorm, both gate orders and activation IDs, optional bias/gate, grouping, column tails, real GDN shapes such as M20449/N128, adaptive-route boundaries, row strides, caller-output reuse and unchanged padding.
+The single-card test uses a CPU fp32 reference that preserves independent weight/bias precision. Coverage includes fp16/bf16/fp32, LayerNorm/RMSNorm, both gate orders and activation IDs, optional bias/gate, grouping, column tails, real GDN shapes such as M20449/N128, representative BASE/HOIST execution, row strides, caller-output reuse and unchanged padding.
 
 Each applicable `out`, `mean` and `rstd` must be finite. At least 99% of elements must satisfy `abs(actual-reference) <= atol + rtol*abs(reference)`, and the maximum absolute error must meet the following bound:
 
@@ -77,28 +60,9 @@ Each applicable `out`, `mean` and `rstd` must be finite. At least 99% of element
 | bf16 | 2^-6 | 2^-6 | 1 |
 | fp32 | 2^-10 | 2^-16 | 0.01 |
 
-Statistics always use fp32 tolerances. NPU and CPU unit tests share `tests/accuracy_utils.py`. Host tests check dispatch, wrapper launch arguments, gate semantics and accuracy-assertion boundaries; they do not emulate Triton execution.
+Statistics always use fp32 tolerances. NPU and CPU unit tests share `tests/accuracy_utils.py`. CPU tests check dispatch boundaries, resource estimates, wrapper launch arguments, gate semantics and accuracy-assertion boundaries. NPU tests check representative numerical and storage behavior; they do not repeat detailed selection assertions.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m unittest discover -s tests/ut/ops -p 'test_layernorm_gated.py' -v
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_layernorm_gated.py
 ```
-
-Previously tested B3 public-wrapper checks pass the numerical criteria and expected launches, including model-selected BASE/HOIST through BN8192. Full-width N8192 and column-tail N4097 cases include no-gate/no-bias HOIST/BM1 in all three activation dtypes. Compile-only checks are separate from device numerics; performance measurements retain their tested-source attribution. The selector colocation and first-call initialization change also passed a finite B3 smoke: four cases with two seeds (8/8 items), covering BASE16, HOIST32, N192 LayerNorm and grouped caller-out. Each item queried device properties once on its first public call and added no query on its repeat; repeated outputs matched exactly, all compared elements met the tolerance and grouped output padding was preserved. The two kernel bodies and selector rules are unchanged.
-
-The finite model regression uses Qwen3.5-4B BF16/TP1 on B3 with v0.30.0, against the unmodified image implementation. Greedy outputs match token-for-token on the first 16 GSM8K test samples (zero-shot, thinking disabled, temperature 0, seed 0): all requests stop without truncation. This fixed-subset equivalence is the proposed model-regression criterion; benchmark scoring has not been performed. Limited eager and FULL_DECODE_ONLY model timing comparisons do not establish a stable end-to-end speedup.
-
-The graph diagnostic records the target kernel during capture and successful wrapper-level replay calls for batch sizes 1 and 16. Replay reuses the captured kernel configuration rather than rerunning the Python selector. Per-key equivalence to eager routing is not established. In-tree NPU CI/Nightly and broader device/workload coverage remain separate from these offline checks. See [PR #17602](https://github.com/vllm-project/vllm-ascend/pull/17602) for the submitted results and their scope.
-
-## JIT specialization and recompilation
-
-| Argument/configuration | Specialization behavior |
-| --- | --- |
-| Tensor pointers and optional `bias`/`z` | Dtype, alignment class and `None` versus Tensor can specialize; contents and full addresses are not keys. |
-| Row strides, row count and group width (`M`/`N` in BASE, `num_rows`/`group_size` in HOIST), `eps`, HOIST `num_m_blocks` | Marked `do_not_specialize`; `num_m_blocks` belongs only to HOIST. Runtime type differences still matter. |
-| `BLOCK_M`, `BLOCK_N` | Compile-time tile sizes derived from shape and resource estimates. |
-| `NORM_BEFORE_GATE`, `IS_RMS_NORM`, `ACTIVATION` | Compile-time mathematical modes; `swish`/`silu` share ID0, `sigmoid` uses ID1. |
-
-Changing only the launch grid does not create a specialization, but shape-dependent tile selection, compiler/target/source changes and cache state can require compilation. No autotuning or warmup registration is added.
-
-The finite eager Qwen3.5-4B workload observed BASE/BM16/BN128 and HOIST/BM32/BN128 specializations. With a cold Triton cache, startup compiled HOIST once and the first request compiled BASE once; subsequent repeats and tested input-length/batch changes added no backend compilations. A new process using the same disk cache loaded both artifacts without backend compilation. These observations do not imply that all variants compile at startup or that arbitrary workloads cannot recompile; the [Triton contribution guide](../../../../docs/source/developer_guide/contribution/triton_operators.md) describes the reporting requirements.

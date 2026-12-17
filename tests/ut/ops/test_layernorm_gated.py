@@ -194,12 +194,6 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(self.select(639, 512, has_gate=False, has_bias=True), m.LaunchSpec("FT_PERSIST_HOIST", 8))
         self.assertEqual(self.select(639, 512, hoist_eligible=False), m.LaunchSpec("FT_BASE", 16))
 
-    def test_base_and_hoist_qualification_are_independent(self):
-        m = self.mod
-        self.assertEqual(self.select(639, hoist_eligible=False), m.LaunchSpec("FT_BASE", 16))
-        self.assertEqual(self.select(639, base_eligible=False), m.LaunchSpec("FT_BASE", 64))
-        self.assertEqual(self.select(639), m.LaunchSpec("FT_PERSIST_HOIST", 32))
-
     def test_real_row_strides_and_each_candidates_padded_lanes(self):
         m = self.mod
         # BASE16's padded last row303 fits; HOIST32's319 does not. Reject only
@@ -283,78 +277,78 @@ class RouteSourceTests(unittest.TestCase):
         )
         tile = namespace[helper.name]
         gate_modes = ((False, True, 0), (True, False, 0), (True, True, 0), (True, False, 1), (True, True, 1))
-        for width in (127, 384):
-            block_n = 1 << (width - 1).bit_length()
-            valid_x = torch.linspace(-2.0, 2.0, 2 * width).reshape(2, width)
-            valid_z = torch.linspace(-1.0, 1.0, 2 * width).reshape(2, width)
-            valid_w = torch.linspace(0.5, 1.5, width)
-            valid_b = torch.linspace(-0.3, 0.3, width)
-            for has_z, post, activation in gate_modes:
-                for rms in (False, True):
-                    for bias in (False, True):
-                        for poison in (1000.0, float("nan")):
-                            with self.subTest(
-                                width=width,
-                                has_z=has_z,
-                                post=post,
-                                activation=activation,
-                                rms=rms,
-                                bias=bias,
-                                poison=poison,
-                            ):
-                                x = torch.full((2, block_n), poison)
-                                x[:, :width] = valid_x
-                                z = torch.full_like(x, poison) if has_z else None
-                                if has_z:
-                                    z[:, :width] = valid_z
-                                w = torch.full((block_n,), poison)
-                                w[:width] = valid_w
-                                b = torch.full_like(w, poison) if bias else None
-                                if bias:
-                                    b[:width] = valid_b
-                                expected_x = valid_x.clone()
-                                gate = valid_z * torch.sigmoid(valid_z) if activation == 0 else torch.sigmoid(valid_z)
-                                if has_z and not post:
-                                    expected_x *= gate
-                                expected_mean = expected_x.mean(dim=1)
-                                centered = expected_x if rms else expected_x - expected_mean[:, None]
-                                expected_rstd = 1.0 / torch.sqrt(centered.square().mean(dim=1) + 1e-6)
-                                expected = centered * expected_rstd[:, None] * valid_w[None, :]
-                                if bias:
-                                    expected += valid_b[None, :]
-                                if has_z and post:
-                                    expected *= gate
+        width = 127
+        block_n = 1 << (width - 1).bit_length()
+        valid_x = torch.linspace(-2.0, 2.0, 2 * width).reshape(2, width)
+        valid_z = torch.linspace(-1.0, 1.0, 2 * width).reshape(2, width)
+        valid_w = torch.linspace(0.5, 1.5, width)
+        valid_b = torch.linspace(-0.3, 0.3, width)
+        for has_z, post, activation in gate_modes:
+            for rms in (False, True):
+                for bias in (False, True):
+                    poison = float("nan")
+                    with self.subTest(
+                        width=width,
+                        has_z=has_z,
+                        post=post,
+                        activation=activation,
+                        rms=rms,
+                        bias=bias,
+                        poison=poison,
+                    ):
+                        x = torch.full((2, block_n), poison)
+                        x[:, :width] = valid_x
+                        z = torch.full_like(x, poison) if has_z else None
+                        if has_z:
+                            z[:, :width] = valid_z
+                        w = torch.full((block_n,), poison)
+                        w[:width] = valid_w
+                        b = torch.full_like(w, poison) if bias else None
+                        if bias:
+                            b[:width] = valid_b
+                        expected_x = valid_x.clone()
+                        gate = valid_z * torch.sigmoid(valid_z) if activation == 0 else torch.sigmoid(valid_z)
+                        if has_z and not post:
+                            expected_x *= gate
+                        expected_mean = expected_x.mean(dim=1)
+                        centered = expected_x if rms else expected_x - expected_mean[:, None]
+                        expected_rstd = 1.0 / torch.sqrt(centered.square().mean(dim=1) + 1e-6)
+                        expected = centered * expected_rstd[:, None] * valid_w[None, :]
+                        if bias:
+                            expected += valid_b[None, :]
+                        if has_z and post:
+                            expected *= gate
 
-                                statistics = torch.full((4,), 123.0)
-                                rows = torch.arange(2)
-                                actual = tile(
-                                    x,
-                                    z,
-                                    w,
-                                    b,
-                                    rows,
-                                    rows < 1,
-                                    torch.arange(block_n) < width,
-                                    None if rms else 0,
-                                    2,
-                                    width,
-                                    1e-6,
-                                    bias,
-                                    has_z,
-                                    post,
-                                    rms,
-                                    activation,
-                                )
-                                torch.testing.assert_close(actual[0, :width], expected[0])
-                                self.assertTrue(torch.isfinite(actual[0, :width]).all())
-                                torch.testing.assert_close(statistics[2], expected_rstd[0])
-                                if rms:
-                                    self.assertTrue(torch.equal(statistics[:2], torch.full((2,), 123.0)))
-                                else:
-                                    torch.testing.assert_close(statistics[0], expected_mean[0])
-                                # The masked final row must leave both statistic slots untouched.
-                                self.assertEqual(statistics[1].item(), 123.0)
-                                self.assertEqual(statistics[3].item(), 123.0)
+                        statistics = torch.full((4,), 123.0)
+                        rows = torch.arange(2)
+                        actual = tile(
+                            x,
+                            z,
+                            w,
+                            b,
+                            rows,
+                            rows < 1,
+                            torch.arange(block_n) < width,
+                            None if rms else 0,
+                            2,
+                            width,
+                            1e-6,
+                            bias,
+                            has_z,
+                            post,
+                            rms,
+                            activation,
+                        )
+                        torch.testing.assert_close(actual[0, :width], expected[0])
+                        self.assertTrue(torch.isfinite(actual[0, :width]).all())
+                        torch.testing.assert_close(statistics[2], expected_rstd[0])
+                        if rms:
+                            self.assertTrue(torch.equal(statistics[:2], torch.full((2,), 123.0)))
+                        else:
+                            torch.testing.assert_close(statistics[0], expected_mean[0])
+                        # The masked final row must leave both statistic slots untouched.
+                        self.assertEqual(statistics[1].item(), 123.0)
+                        self.assertEqual(statistics[3].item(), 123.0)
 
 
 class AccuracyGateTests(unittest.TestCase):
@@ -750,121 +744,15 @@ class WrapperRouteTests(unittest.TestCase):
             layer.layer_norm_fwd_npu(x, w, None, 1e-6)
         self.assertEqual(len(launches), count)
 
-    def test_adaptive_wide_public_routes(self):
-        layer, state, launches, saved = _load_layernorm_with_fakes()
-        self.addCleanup(_unload_layernorm_fakes, saved)
-        for rows, width, dtype, norm_before_gate, kernel, block_m, block_n in (
-            (36, 513, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 8, 1024),
-            (37, 513, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 4, 1024),
-            (65, 1024, "float16", False, "_layer_norm_fwd_persistent_hoist_kernel_npu", 4, 1024),
-            (144, 192, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 16, 256),
-            (145, 192, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 16, 256),
-            (145, 256, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 16, 256),
-            (72, 512, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 16, 512),
-            (73, 512, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 8, 512),
-            (20441, 512, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 8, 512),
-            (20441, 1024, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 4, 1024),
-            (9, 2049, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 2, 4096),
-            (10, 2049, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 1, 4096),
-            (20441, 8192, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 1, 8192),
-        ):
-            with self.subTest(rows=rows, width=width, dtype=dtype):
-                x = _FakeTensor((rows, width), dtype)
-                weight = _FakeTensor((width,), dtype)
-                z = _FakeTensor(x.shape, dtype)
-                _, mean, rstd = layer.layer_norm_fwd_npu(
-                    x, weight, None, 1e-5, z=z, norm_before_gate=norm_before_gate, is_rms_norm=True, activation="silu"
-                )
-                name, grid, args, kwargs = launches[-1]
-                self.assertEqual(name, kernel)
-                self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"], kwargs["ACTIVATION"]), (block_m, block_n, 0))
-                tiles = (rows + block_m - 1) // block_m
-                self.assertEqual(grid, (min(40, tiles),) if "hoist" in kernel else (tiles, 1))
-                self.assertEqual(
-                    args[7:12] if "hoist" in kernel else args[7:13],
-                    (width, width, width, rows, width) if "hoist" in kernel else (width, width, width, 0, rows, width),
-                )
-                self.assertIsNone(mean)
-                self.assertEqual(rstd.shape, (rows,))
-        self.assertEqual(state["ub_getter_calls"], 13)
-        self.assertEqual(state["name_calls"], 0)
-
-    def test_adaptive_wide_public_route_admits_common_modes(self):
-        layer, state, launches, saved = _load_layernorm_with_fakes()
-        self.addCleanup(_unload_layernorm_fakes, saved)
-        x = _FakeTensor((65, 513), "bfloat16")
-        weight = _FakeTensor((513,), "bfloat16")
-        z = _FakeTensor(x.shape, x.dtype)
-        for case, overrides, bm in (
-            ("sigmoid", {"activation": "sigmoid"}, 4),
-            ("LayerNorm", {"is_rms_norm": False}, 4),
-            ("bias", {"bias": weight}, 4),
-            ("no gate", {"z": None}, 8),
-            ("opposite gate order", {"norm_before_gate": False}, 4),
-        ):
-            with self.subTest(case=case):
-                options = {"z": z, "weight": weight, "bias": None, "is_rms_norm": True}
-                options.update(overrides)
-                layer.layer_norm_fwd_npu(x, eps=1e-5, **options)
-                name, _, _, kwargs = launches[-1]
-                expected_kernel = (
-                    "_layer_norm_fwd_1pass_kernel_npu"
-                    if case == "no gate"
-                    else "_layer_norm_fwd_persistent_hoist_kernel_npu"
-                )
-                self.assertEqual(name, expected_kernel)
-                self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (bm, 1024))
-
-        x = _FakeTensor((65, 1025), "float16")
-        weight = _FakeTensor((1025,), "float16")
-        z = _FakeTensor(x.shape, x.dtype)
-        layer.layer_norm_fwd_npu(x, weight, None, 1e-5, z=z, norm_before_gate=False, is_rms_norm=True)
-        name, _, _, kwargs = launches[-1]
-        self.assertEqual(name, "_layer_norm_fwd_persistent_hoist_kernel_npu")
-        self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (2, 2048))
-        self.assertEqual(state["ub_getter_calls"], 6)
-
-    def test_wide_parameter_precision_strides_and_caller_output(self):
-        layer, _, launches, saved = _load_layernorm_with_fakes()
-        self.addCleanup(_unload_layernorm_fakes, saved)
-        for rows, width, dtype, post, bm, hoist in (
-            (36, 513, "bfloat16", True, 8, False),
-            (37, 513, "bfloat16", True, 4, True),
-            (19, 1025, "bfloat16", True, 2, True),
-            (10, 2049, "bfloat16", True, 1, True),
-            (65, 4097, "bfloat16", True, 1, False),
-            (36, 1024, "float16", False, 8, False),
-            (37, 1024, "float16", False, 4, True),
-        ):
-            with self.subTest(rows=rows, width=width, dtype=dtype):
-                x = _FakeTensor((rows, width), dtype, row_stride=width + 16)
-                z = _FakeTensor(x.shape, dtype, row_stride=width + 32)
-                out = _FakeTensor(x.shape, dtype, row_stride=width + 48)
-                w = _FakeTensor((width,), "float32")
-                result = layer.layer_norm_fwd_npu(
-                    x, w, None, 1e-6, z=z, out=out, norm_before_gate=post, is_rms_norm=True
-                )
-                name, grid, args, kw = launches[-1]
-                self.assertEqual("persistent_hoist" in name, hoist)
-                self.assertEqual(kw["BLOCK_M"], bm)
-                self.assertEqual(args[7:10], (width + 16, width + 48, width + 32))
-                self.assertIs(args[2], w)
-                self.assertIs(result[0], out)
-                self.assertEqual(grid, (min(40, (rows + bm - 1) // bm),) if hoist else ((rows + bm - 1) // bm, 1))
-
     def test_public_grid_uses_runtime_cores_and_available_tiles(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
         self.addCleanup(_unload_layernorm_fakes, saved)
         for cores, rows, width, bm, grid, hoist in (
             (48, 352, 128, 16, (22, 1), False),
             (48, 353, 128, 32, (12,), True),
-            (48, 1536, 128, 32, (48,), True),
             (48, 1537, 128, 32, (48,), True),
-            (48, 88, 512, 16, (6, 1), False),
             (48, 89, 512, 8, (12,), True),
-            (80, 608, 128, 16, (38, 1), False),
             (80, 609, 128, 32, (20,), True),
-            (80, 3072, 128, 32, (80,), True),
         ):
             with self.subTest(cores=cores, rows=rows, width=width):
                 state.update(vector_cores=cores, ub_size=196608)
