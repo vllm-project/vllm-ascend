@@ -46,6 +46,14 @@ class GQACodebooks:
     value: NovaCodebook
     decode_books: torch.Tensor
 
+    def pack_decode_planes(self) -> torch.Tensor:
+        """Split each FP16 component into two byte planes without changing any bits."""
+        heads = self.key.centers.shape[0]
+        # Two K/V tables per layer. Each 256-byte plane fits one lookup register.
+        components = self.decode_books.view(2, heads, 64, 256, 4).transpose(3, 4).contiguous()
+        planes = components.view(torch.uint8).reshape(2, heads, 64, 4, 256, 2).transpose(-1, -2).contiguous()
+        return planes.view(torch.float16)
+
     @classmethod
     def from_tensors(cls, key_mean, key_transform, key_inverse, value_transform, codebooks, value_codebooks):
         if codebooks.dtype != torch.float16 or value_codebooks.dtype != torch.float16:

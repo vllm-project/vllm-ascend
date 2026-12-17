@@ -16,7 +16,8 @@ back to the model basis. No persistent dense history is allocated.
 | `query` | Input | Projected queries | FP32 | Grouped projection |
 | `mean` | Input | Key mean contribution | FP32 | Per query row |
 | `views` | Input | Two index planes and one scale plane | UINT8, BF16 | [pages, heads, 64 or 3, page size] |
-| `books` | Input | Independent K/V center tables | FP16 | [2 × heads, 64, 256, 4] |
+| `books` | Input | Independent K/V center tables | FP16 | [2 × heads, 64, 256, 4] or packed [2, heads, 64, 4, 2, 128] |
+| `pipelined` | Attribute | Use packed byte planes for single-token GQA6 | bool | Scalar |
 | `table` | Input | Logical to physical pages | INT32 | [batch, blocks] |
 | `starts`, `ends` | Input | Half-open visible ranges | INT32 | [batch] |
 | `query_ends` | Input | Optional causal limits for MTP | INT32 | [batch, query tile] |
@@ -33,6 +34,9 @@ rows return zero output and negative infinity for log-sum-exp.
 
 The implementation reconstructs dual vector-quantized history on chip.
 Both the current decode token and earlier tokens use compressed pages.
+The [pipelined specialization](nova_kv_pipelined_decode.md) applies the key
+RMS to each dot product and the value RMS to the softmax numerator. Its
+FP16 rounding points and reduction order differ from the generic path.
 
 ## Test Cases
 

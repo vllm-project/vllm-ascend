@@ -105,4 +105,12 @@ and before the step returns. Mixed batches, graph replay and speculative
 verification use synchronous writes. All weight formats use the same
 prefill kernels after producing BF16 activations.
 
+Single-token GQA with six query heads per KV head can use pipelined decode
+when batch size times local KV head count is at most 32 and the block table
+is contiguous. This path packs a copy of the FP16 centers during warmup
+(256 KiB per full-attention layer per local KV head). It uses the same
+on-disk codebooks and compressed pages. The different floating-point
+rounding and reduction order may change generated tokens. Speculative
+decoding and batch-invariant mode use the generic implementation.
+
 Profile peak memory at the intended context length and concurrency.

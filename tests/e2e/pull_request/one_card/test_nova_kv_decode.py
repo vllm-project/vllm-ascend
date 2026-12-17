@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _reference(query, mean, views, books, table, starts, ends):
+def _reference(query, mean, views, books, table, starts, ends, pipelined):
     outputs, lses = [], []
     key, value, scales = (tensor.cpu() for tensor in views)
     books = books.cpu().float()
@@ -31,10 +31,15 @@ def _reference(query, mean, views, books, table, starts, ends):
             codes = key[pages, head, :, offsets].long()
             key_scale = scales[pages, head, 0, offsets].float()
             dense_key = books[head, torch.arange(64)[None], codes].flatten(1)
-            dense_key = (dense_key * key_scale[:, None]).half().float()
             values = value[pages, head, :, offsets].long()
             dense_value = books[head + query.shape[1], torch.arange(64)[None], values].flatten(1)
-            dense_value = (dense_value * scales[pages, head, 1, offsets].float()[:, None]).half().float()
+            # The pipelined kernel scales QK logits and the PV numerator.
+            # Only the generic path rounds reconstructed K/V to FP16 before GEMM.
+            dense_key = dense_key * key_scale[:, None]
+            dense_value = dense_value * scales[pages, head, 1, offsets].float()[:, None]
+            if not pipelined:
+                dense_key = dense_key.half().float()
+                dense_value = dense_value.half().float()
             score = (query[request, head].cpu().half().float() @ dense_key.T + mean[request, head].cpu()[:, None]) / 16
             heads_out.append(score.softmax(-1) @ dense_value)
             heads_lse.append(score.logsumexp(-1))
@@ -43,14 +48,17 @@ def _reference(query, mean, views, books, table, starts, ends):
     return torch.stack(outputs), torch.stack(lses)
 
 
-@pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize(
+    "batch,heads,pipelined", [(1, 2, False), (4, 2, False), (1, 2, True), (4, 2, True), (1, 1, True)]
+)
 @pytest.mark.parametrize("padded", [False, True])
-def test_paged_attention_and_dynamic_graph_replay(batch, padded):
+def test_paged_attention_and_dynamic_graph_replay(batch, heads, pipelined, padded):
     from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecodeKernel
+    from vllm_ascend.quantization.methods.kv_cache.nova_kv.codebook import GQACodebooks
 
     torch.manual_seed(9413)
     device = torch.device("npu:0")
-    pages, heads, page_tokens, groups = batch * 3, 2, 256, 6
+    pages, page_tokens, groups = batch * 3, 256, 6
     page_stride = heads * 64 * page_tokens + (128 if padded else 0)
     key = torch.empty_strided(
         (pages, heads, 64, page_tokens),
@@ -80,11 +88,18 @@ def test_paged_attention_and_dynamic_graph_replay(batch, padded):
     mean = torch.randn((batch, heads, groups), device=device).mul_(0.1)
     starts = torch.full((batch,), 64, dtype=torch.int32, device=device)
     ends = torch.full_like(starts, 700)
-    work = NovaKVDecodeKernel(768, heads, groups, views, table, device, batch=batch, split_tokens=512)
-    work(query, mean, views, books, table, starts, ends)
+    work = NovaKVDecodeKernel(
+        768, heads, groups, views, table, device, batch=batch, split_tokens=512, pipelined=pipelined
+    )
+    kernel_books = books
+    if pipelined:
+        eye = torch.eye(256, device=device).expand(heads, -1, -1)
+        kv = GQACodebooks.from_tensors(torch.zeros(heads, 256, device=device), eye, eye, eye, *books.chunk(2))
+        kernel_books = kv.pack_decode_planes()
+    work(query, mean, views, kernel_books, table, starts, ends)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        output, lse = work(query, mean, views, books, table, starts, ends)
+        output, lse = work(query, mean, views, kernel_books, table, starts, ends)
     for end in (700, 513, 512, 257, 65, 64):
         query.normal_(0, 0.3)
         ends.fill_(end)
@@ -92,6 +107,6 @@ def test_paged_attention_and_dynamic_graph_replay(batch, padded):
             ends[-1] = 64
         graph.replay()
         torch.npu.synchronize()
-        expected, expected_lse = _reference(query, mean, views, books, table, starts.cpu(), ends.cpu())
+        expected, expected_lse = _reference(query, mean, views, books, table, starts.cpu(), ends.cpu(), pipelined)
         torch.testing.assert_close(output.cpu(), expected, atol=3e-4, rtol=5e-3)
         torch.testing.assert_close(lse.cpu(), expected_lse, atol=1e-5, rtol=1e-5)

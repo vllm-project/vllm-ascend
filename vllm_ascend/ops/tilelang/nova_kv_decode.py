@@ -469,6 +469,7 @@ class NovaKVDecodeKernel:
         split_tokens=1024,
         query_tile=_QUERY_TILE,
         use_query_ends=False,
+        pipelined=False,
         balance_mtp=True,
         skip_interior_mask=True,
         valid_splits_only=True,
@@ -504,6 +505,14 @@ class NovaKVDecodeKernel:
         self.batch, self.heads, self.groups = batch, heads, groups
         self.query_tile = query_tile
         self.use_query_ends = use_query_ends
+        self.pipelined = pipelined
+        if pipelined:
+            if groups != 6 or query_tile != 16 or use_query_ends or batch * heads > num_blocks:
+                raise ValueError("Pipelined decode requires single-token GQA6 and one core per batch head")
+            if table.dtype != torch.int32 or not table.is_contiguous():
+                raise ValueError("Pipelined decode requires a contiguous INT32 block table")
+            self._init_pipelined(key, scales, table, device, num_blocks, scale)
+            return
         is_mtp3_gqa6 = use_query_ends and groups == 24 and query_tile == 32
         active_rows = 12 if is_mtp3_gqa6 and balance_mtp else query_tile // 2
         self.valid_splits_only = is_mtp3_gqa6 and valid_splits_only
@@ -549,6 +558,32 @@ class NovaKVDecodeKernel:
             is_mtp3_gqa6 and self.splits <= 64 and reuse_merge_weights,
         )
 
+    def _init_pipelined(self, key, scales, table, device, num_blocks, scale):
+        from vllm_ascend.ops.tilelang.nova_kv_pipelined_decode import build_pipelined_decode, build_pipelined_merge
+
+        # One balanced partition per active core. Read live token counts
+        # inside the kernel so graph replay never depends on captured lengths.
+        rows = self.batch * self.heads
+        self.splits = num_blocks // rows
+        shape = (rows, self.splits, self.query_tile)
+        self.partial = torch.empty((*shape, 256), dtype=torch.float32, device=device)
+        self.partial_lse = torch.empty(shape, dtype=torch.float32, device=device)
+        self.output = torch.empty((self.batch, self.heads, self.groups, 256), dtype=torch.float32, device=device)
+        self.lse = torch.empty(self.output.shape[:-1], dtype=torch.float32, device=device)
+        self.kernel = build_pipelined_decode(
+            self.batch,
+            self.heads,
+            self.groups,
+            key.shape[0],
+            key.shape[-1],
+            key.stride(0),
+            scales.stride(0),
+            table.shape[1],
+            self.splits,
+            scale,
+        )
+        self.merge = build_pipelined_merge(rows, self.splits)
+
     def __call__(self, query, mean, views, books, table, starts, ends, query_ends=None):
         if books.numel() != self.heads * 65536 * 2:
             raise ValueError("Incompatible NOVA-KV decode books")
@@ -560,6 +595,28 @@ class NovaKVDecodeKernel:
                 f"kernel batch={self.batch}, table={tuple(table.shape)}, "
                 f"starts={tuple(starts.shape)}, ends={tuple(ends.shape)}"
             )
+        if self.pipelined:
+            if books.shape != (2, self.heads, 64, 4, 2, 128) or query_ends is not None:
+                raise ValueError("Expected prepacked K/V byte planes and a single end per request")
+            if query.dtype != torch.float32 or mean.dtype != torch.float32:
+                raise ValueError("Expected FP32 projected queries and means")
+            if not query.is_contiguous() or not mean.is_contiguous():
+                raise ValueError("Projected queries and means must be contiguous")
+            self.kernel(
+                query.view(-1, self.groups, 256),
+                mean.view(-1, self.groups),
+                *views,
+                books.view(-1),
+                table,
+                starts,
+                ends,
+                self.partial,
+                self.partial_lse.view(-1),
+            )
+            self.merge(
+                self.partial, self.partial_lse, self.output.view(-1, self.groups, 256), self.lse.view(-1, self.groups)
+            )
+            return self.output, self.lse
         if self.use_query_ends:
             if query_ends is None or query_ends.shape != (self.batch, self.query_tile):
                 raise ValueError("Grouped NOVA-KV verify requires one causal end per padded query row")

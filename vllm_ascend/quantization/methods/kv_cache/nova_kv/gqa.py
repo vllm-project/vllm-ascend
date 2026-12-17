@@ -188,6 +188,7 @@ class NovaKVGQA:
         self.vllm_config = impl.vllm_config
         self._artifact_dir = artifact_directory(impl.vllm_config.model_config)
         self.books = None
+        self._decode_planes = None
         block_size = self.vllm_config.cache_config.block_size
         if block_size < 128 or block_size % 128:
             raise ValueError("NOVA-KV requires cache block_size divisible by 128")
@@ -213,6 +214,14 @@ class NovaKVGQA:
             )
             if self.books.key.mean is None or self.books.key.mean.shape != (self.num_kv_heads, self.head_size):
                 raise ValueError("NOVA-KV artifact head size does not match the attention layer")
+            # Pack once during model warmup. Dynamic partitioning depends on the
+            # batch shape and cannot preserve batch-invariant reduction order.
+            if (
+                self.num_heads == 6 * self.num_kv_heads
+                and not envs.VLLM_BATCH_INVARIANT
+                and self.vllm_config.speculative_config is None
+            ):
+                self._decode_planes = self.books.pack_decode_planes()
         return self.books
 
     def _decode_compressed(self, query, views, metadata, output, books):
@@ -227,7 +236,7 @@ class NovaKVGQA:
         compute_decode_bounds(metadata.seq_lens_gpu, metadata.slot_mapping, starts, ends)
         grouped = query[:batch].reshape(batch, self.num_kv_heads, -1, self.head_size).float().contiguous()
         history, _ = self._attend_history(
-            grouped, books, views, metadata.block_tables[:batch], starts, ends, max_tokens
+            grouped, books, views, metadata.block_tables[:batch], starts, ends, max_tokens, single_token=True
         )
         result = restore_output(history, books)
         output[:batch].copy_(result.reshape_as(output[:batch]).to(output.dtype))
@@ -510,11 +519,18 @@ class NovaKVGQA:
         *,
         query_ends=None,
         query_tile=DECODE_QUERY_TILE,
+        single_token=False,
     ):
         from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecodeKernel
 
         batch = grouped.shape[0]
         groups = grouped.shape[2]
+        pipelined = (
+            single_token
+            and self._decode_planes is not None
+            and batch * self.num_kv_heads <= 32
+            and table.is_contiguous()
+        )
         # Splits change the FP16 probability scaling and FP32 reduction order.
         # In batch-invariant mode mixed eager batches and padded graph batches
         # must use the same split size for a given context limit.
@@ -527,6 +543,7 @@ class NovaKVGQA:
         work = get_capture_resource(
             (
                 "nova_decode",
+                pipelined,
                 batch,
                 max_tokens,
                 self.num_kv_heads,
@@ -550,7 +567,9 @@ class NovaKVGQA:
                 split_tokens=_LONG_CONTEXT_SPLIT_TOKENS if wide_splits else 1024,
                 query_tile=query_tile,
                 use_query_ends=query_ends is not None,
+                pipelined=pipelined,
                 scale=self.scale,
             ),
         )
-        return work(transformed, mean, views, books.decode_books, table, starts, ends, query_ends)
+        centers = self._decode_planes if pipelined else books.decode_books
+        return work(transformed, mean, views, centers, table, starts, ends, query_ends)

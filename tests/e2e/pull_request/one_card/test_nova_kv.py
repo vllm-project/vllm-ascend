@@ -99,6 +99,7 @@ def test_windowless_replay_writes_live_slots_only(batch):
     impl.scale = 1 / 16
     impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=capacity))
     impl.books = books
+    impl._decode_planes = books.pack_decode_planes()
     query = torch.randn(batch, heads * groups, dim, device=device, dtype=torch.bfloat16)
     key, value, output = (
         history_key[:, 0].clone().contiguous(),
