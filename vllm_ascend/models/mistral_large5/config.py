@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
+from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 
-class NanoConfig:
+class NanoConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config):
         config = model_config.hf_text_config
@@ -15,6 +16,9 @@ class NanoConfig:
             raise ValueError("Mistral 5 Nano requires --language-model-only")
         if model_config.quantization or model_config.quantization_config:
             raise ValueError("Nano loads the original MXFP4 experts into BF16. Omit --quantization.")
+        quant = model_config.model_arch_config.quantization_config
+        if quant and quant.get("quant_method") != "mistral_large5":
+            raise ValueError("Nano requires the original MistralLarge5 MXFP4 checkpoint")
 
         if config.index_topk != 2048 or model_config.max_model_len > config.index_topk:
             raise ValueError("Nano dense MQA requires --max-model-len 2048 or less (prompt plus output)")

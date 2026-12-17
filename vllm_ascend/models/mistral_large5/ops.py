@@ -3,6 +3,7 @@
 
 import torch
 import torch.nn.functional as F
+from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequantize_mxfp4_e8m0
 
 
 def routed_clamped_relu2(x, limit):
@@ -53,8 +54,8 @@ def gdp_decode(q, k, v, log_decay, beta, state):
     return output.to(q.dtype), state
 
 
-def expert_shard(weight, scale, projection, rank, tp_size):
-    """Slice W1 along output rows and W2 along whole 32-value MX groups."""
+def dequantize_expert_shard(weight, scale, projection, rank, tp_size):
+    """Shard W1 by row and W2 by whole MX groups before unpacking to GMM [K, N]."""
     if projection not in ("w1", "w2"):
         raise ValueError(f"Unexpected Nano expert projection {projection}")
     if weight.dtype != torch.uint8 or scale.dtype != torch.uint8:
@@ -64,7 +65,9 @@ def expert_shard(weight, scale, projection, rank, tp_size):
     dim = 0 if projection == "w1" else 1
     if scale.size(dim) % tp_size:
         raise ValueError("TP split crosses an MXFP4 scale group")
-    return weight.chunk(tp_size, dim)[rank].contiguous(), scale.chunk(tp_size, dim)[rank].contiguous()
+    packed = weight.chunk(tp_size, dim)[rank].contiguous().cpu()
+    scales = scale.chunk(tp_size, dim)[rank].contiguous().cpu()
+    return dequantize_mxfp4_e8m0(packed, scales, torch.bfloat16).T
 
 
 def route_tokens(x, ids, num_experts):

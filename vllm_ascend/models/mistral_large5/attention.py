@@ -10,36 +10,10 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp import (  # type: ignore[impo
     _expand_householder_updates,
 )
 
-from vllm_ascend.attention.gdn_attn_builder import (
-    AscendGDNAttentionBackend,
-    AscendGDNAttentionMetadataBuilder,
-    _build_non_spec_chunked_prefill_metadata,
-)
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
+from .gdp_metadata import NanoGDPBackend, NanoGDPPrefillMetadata
 from .ops import batch_causal_conv, gdp_decode
-
-
-class NanoGDPMetadataBuilder(AscendGDNAttentionMetadataBuilder):
-    # Only the expanded recurrence needs device chunk tables. Convolution
-    # consumes the ordinary builder's host offsets in real tokens.
-    build_device_chunk_metadata = False
-
-    def _attach_non_spec_prefill_metadata(self, attn_metadata, chunk_metadata, non_spec_cache_indices):
-        super()._attach_non_spec_prefill_metadata(attn_metadata, chunk_metadata, non_spec_cache_indices)
-        if attn_metadata.num_prefills:
-            steps = self.vllm_config.model_config.hf_text_config.linear_num_householder
-            offsets = torch.tensor(chunk_metadata.cu_seqlens_host, device="cpu", dtype=torch.int32) * steps
-            device = attn_metadata.prefill_query_start_loc.device
-            attn_metadata.gdp_cu_seqlens = attn_metadata.prefill_query_start_loc * steps
-            attn_metadata.gdp_chunk = _build_non_spec_chunked_prefill_metadata(self, offsets, device)
-        return attn_metadata
-
-
-class NanoGDPBackend(AscendGDNAttentionBackend):
-    @staticmethod
-    def get_builder_cls():
-        return NanoGDPMetadataBuilder
 
 
 class NanoGDP(MistralGDPAttention):
@@ -60,7 +34,7 @@ class NanoGDP(MistralGDPAttention):
             spec, {"q": self.q_dim // self.tp_size, "k": self.k_dim // self.tp_size, "v": self.v_dim // self.tp_size}
         )
 
-    def _prefill(self, q, k, v, decay, beta, initial_state, metadata):
+    def _prefill(self, q, k, v, decay, beta, initial_state, prefill: NanoGDPPrefillMetadata):
         q, k, v, decay, beta = _expand_householder_updates(q, k, v, decay, beta)
         output, state = chunk_gated_delta_rule(
             q=q,
@@ -70,8 +44,8 @@ class NanoGDP(MistralGDPAttention):
             beta=beta,
             initial_state=initial_state.transpose(-1, -2).contiguous(),
             output_final_state=True,
-            cu_seqlens=metadata.gdp_cu_seqlens,
-            prebuilt_meta=metadata.gdp_chunk,
+            cu_seqlens=prefill.step_offsets,
+            prebuilt_meta=prefill.step_chunks,
             use_qk_l2norm_in_kernel=True,
         )
         return output[0, self.num_householder - 1 :: self.num_householder], state.transpose(-1, -2)
@@ -109,7 +83,8 @@ class NanoGDP(MistralGDPAttention):
         history.masked_fill_(fresh[:, None, None], 0)
         state.masked_fill_(fresh[:, None, None, None], 0)
 
-        boundaries = metadata.non_spec_prefill_metadata.chunk.cu_seqlens_host if metadata.num_prefills else ()
+        prefill = metadata.non_spec_prefill_metadata
+        boundaries = prefill.chunk.cu_seqlens_host if metadata.num_prefills else ()
         filtered = batch_causal_conv(mixed, history, weight, num_decodes, boundaries)
         q, k, v = self._split_qkv(filtered)
         output = v.new_empty(num_tokens, self.local_v_heads, self.head_v_dim)
@@ -119,7 +94,7 @@ class NanoGDP(MistralGDPAttention):
         if metadata.num_prefills:
             rows = slice(num_decodes, None)
             output[rows], state[rows] = self._prefill(
-                q[rows], k[rows], v[rows], decay[rows], beta[rows], state[rows], metadata
+                q[rows], k[rows], v[rows], decay[rows], beta[rows], state[rows], prefill
             )
         conv_cache.index_copy_(0, slots, history)
         state_cache.index_copy_(0, slots, state)

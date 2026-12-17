@@ -7,7 +7,6 @@ from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_pa
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequantize_mxfp4_e8m0
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
 
@@ -28,7 +27,7 @@ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (  # type: i
 
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoFFN, NanoMoE
-from .ops import expert_shard
+from .ops import dequantize_expert_shard
 
 
 class NanoBlock(nn.Module):
@@ -133,11 +132,15 @@ class AscendNanoForCausalLM(MistralLarge5ForCausalLM):
         params = dict(self.named_parameters())
 
         def text_weights():
+            seen = set()
             for raw_name, tensor in weights:
                 name = map_ml5_weight_name(raw_name, blocks)
                 if name is None or ".indexer." in name or name.endswith((".qscale_weight", ".qscale_act")):
                     continue
                 if ".experts." not in name:
+                    if name in seen:
+                        raise ValueError(f"Duplicate Nano text weight {raw_name}")
+                    seen.add(name)
                     if tensor.dtype not in (torch.bfloat16, torch.float32):
                         raise ValueError(f"Expected BF16 or FP32 text weight for {raw_name}, got {tensor.dtype}")
                     yield name, tensor
@@ -155,12 +158,11 @@ class AscendNanoForCausalLM(MistralLarge5ForCausalLM):
                     raise ValueError(f"Unexpected or duplicate expert tensor {raw_name}")
                 pair[leaf] = tensor
                 if len(pair) == 2:
-                    weight, scale = expert_shard(pair["weight"], pair["weight_scale"], projection, rank, tp_size)
-                    shard = dequantize_mxfp4_e8m0(weight.cpu(), scale.cpu(), torch.bfloat16)
+                    shard = dequantize_expert_shard(pair["weight"], pair["weight_scale"], projection, rank, tp_size)
                     target = params[destination][index]
-                    if target.shape != shard.T.shape:
+                    if target.shape != shard.shape:
                         raise ValueError(f"Unexpected shape for {raw_name}: {shard.shape}")
-                    target.copy_(shard.T)
+                    target.copy_(shard)
                     loaded_experts.add(key)
                     del pending[key]
 
