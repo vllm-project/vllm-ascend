@@ -247,9 +247,12 @@ it from trusted data before reuse.
 1. Follow the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
    and set `MOONCAKE_CONFIG_PATH` to the Store configuration. Use `protocol=ascend`,
    disable SSD offload and prefetch, and leave sleep mode off.
-2. Use a Store-owned transfer engine. Leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset.
-   Set both HIXL options in the scheduler and worker environments. If you already
-   have resource settings, merge these two fields into the existing JSON.
+2. Leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset. HiSparse uses a Store-owned
+   transfer engine even when `ASCEND_GLOBAL_RESOURCE_CONFIG` is unset. The
+   following HIXL settings were tested on Ascend 950. Missing or different
+   settings produce a warning and leave transport selection to HIXL. If the
+   installed HIXL defaults cannot register Host memory, merge these two
+   fields into the scheduler and worker environments.
 
    ```bash
    export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub_ctp"}'

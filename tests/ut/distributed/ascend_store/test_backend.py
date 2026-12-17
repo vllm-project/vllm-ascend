@@ -650,6 +650,24 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                 self.assertEqual(os.environ["ASCEND_ENABLE_USE_FABRIC_MEM"], fabric_mem)
                 self.assertEqual(os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"], resource_config)
 
+    def test_hisparse_uses_store_engine_with_hixl_defaults(self):
+        with (
+            patch.dict(os.environ, {"ASCEND_ENABLE_USE_FABRIC_MEM": "0"}),
+            patch.object(MooncakeStoreConfig, "load_from_env", return_value=_make_mooncake_store_config()),
+            patch.object(MooncakeBackend, "_setup_store", return_value=MagicMock()),
+            patch.object(mooncake_module, "global_te") as global_engine,
+        ):
+            os.environ.pop("ASCEND_GLOBAL_RESOURCE_CONFIG", None)
+            backend = MooncakeBackend(MagicMock(), hisparse=True)
+            store = backend.store
+            backend._setup_store_kwargs(store, "host", {})
+            self.assertNotIn("engine", store.setup.call_args.kwargs)
+            store.register_buffer.return_value = 0
+            backend.register_buffer([BufferDescriptor(address=100, size_bytes=8, memory_location=MemoryLocation.HOST)])
+            store.register_buffer.assert_called_once_with(100, 8)
+            global_engine.get_transfer_engine.assert_not_called()
+            self.assertNotIn("ASCEND_GLOBAL_RESOURCE_CONFIG", os.environ)
+
     def test_shared_engine_preserves_configured_pool_and_local_buffer(self):
         config = _make_mooncake_store_config()
         with (
@@ -1166,11 +1184,19 @@ class TestMooncakeBackendMethods(unittest.TestCase):
                 backend.register_buffer(buffers)
         backend.store.register_buffer.assert_not_called()
 
-    def test_host_transfer_requires_registration(self):
+    def test_failed_first_host_registration_closes_store(self):
         backend = self._make_backend()
-        for transfer in (backend.put, backend.get):
-            with self.assertRaisesRegex(ValueError, "not been registered"):
-                transfer(["a"], [[100]], [[4]], memory_location=MemoryLocation.HOST)
+        backend._use_store_independent_te = True
+        backend.config.enable_ssd_offload = False
+        backend.config.enable_ssd_prefetch = False
+        store = backend.store
+        store.register_buffer.return_value = -1
+        store.close.return_value = 0
+        with self.assertRaisesRegex(RuntimeError, "register_buffer"):
+            backend.register_buffer([BufferDescriptor(address=100, size_bytes=8, memory_location=MemoryLocation.HOST)])
+        store.unregister_buffer.assert_not_called()
+        store.close.assert_called_once_with()
+        self.assertFalse(backend._has_host_buffers)
 
     def test_exists(self):
         b = self._make_backend()

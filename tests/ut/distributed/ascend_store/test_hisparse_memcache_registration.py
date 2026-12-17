@@ -754,7 +754,9 @@ def test_hisparse_accepts_mooncake_ub_ctp(role, hisparse_pool, monkeypatch):
         '{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub_ctp"}',
     )
     config, cache, scheduler, worker = hisparse_pool
-    connector = AscendStoreConnector(config, role, cache)
+    with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.logger") as log:
+        connector = AscendStoreConnector(config, role, cache)
+    log.warning.assert_not_called()
     assert connector.backend_name == "mooncake"
     if role == KVConnectorRole.SCHEDULER:
         assert connector.connector_scheduler is scheduler.return_value
@@ -776,16 +778,17 @@ def test_hisparse_accepts_mooncake_ub_ctp(role, hisparse_pool, monkeypatch):
         '{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub"}',
     ],
 )
-def test_hisparse_rejects_unsupported_mooncake_transport(role, hisparse_pool, resources, monkeypatch):
+def test_hisparse_warns_on_other_mooncake_transports(role, hisparse_pool, resources, monkeypatch):
     if resources is None:
         monkeypatch.delenv("ASCEND_GLOBAL_RESOURCE_CONFIG", raising=False)
     else:
         monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", resources)
     config, cache, scheduler, worker = hisparse_pool
-    with pytest.raises(ValueError, match="PEER2PEER and ub_ctp"):
+    with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.logger") as log:
         AscendStoreConnector(config, role, cache)
-    scheduler.assert_not_called()
-    worker.assert_not_called()
+    log.warning.assert_called_once()
+    assert "PEER2PEER and ub_ctp" in log.warning.call_args.args[0]
+    (scheduler if role == KVConnectorRole.SCHEDULER else worker).assert_called_once()
 
 
 @pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])

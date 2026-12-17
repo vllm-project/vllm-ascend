@@ -422,6 +422,8 @@ class MooncakeBackend(Backend):
         lazy_init: bool = False,
         contribute_memory: bool = True,
         extra_config: dict[str, Any] | None = None,
+        *,
+        hisparse: bool = False,
     ):
         self.parallel_config = parallel_config
         self.config = MooncakeStoreConfig.load_from_env()
@@ -435,6 +437,9 @@ class MooncakeBackend(Backend):
         self._released_regions: set[int] = set()
         self.local_seg: str | None = None
         self._configure_transfer_engine(extra_config)
+        # Host registration needs a Store-owned engine even when HIXL uses its defaults.
+        if hisparse and not self._use_fabric_mem:
+            self._use_store_independent_te = True
         self.device_id = torch.npu.current_device()
         self._lazy_init = lazy_init and self._use_fabric_mem
         self._contribute_memory = contribute_memory
@@ -655,14 +660,10 @@ class MooncakeBackend(Backend):
             or config.get("comm_resource_config.link_priority") != "PEER2PEER"
             or config.get("comm_resource_config.protocol_desc") != "ub_ctp"
         ):
-            raise ValueError(
-                "HiSparse with Mooncake requires PEER2PEER and ub_ctp in ASCEND_GLOBAL_RESOURCE_CONFIG "
-                "for direct Host registration. Alternatively, use backend=memcache with host_tcp."
+            logger.warning(
+                "HiSparse with Mooncake was tested with PEER2PEER and ub_ctp in ASCEND_GLOBAL_RESOURCE_CONFIG. "
+                "Continuing with the configured HIXL settings or defaults."
             )
-        logger.warning(
-            "HiSparse with Mooncake Store is experimental. A timed-out PUT can overwrite another "
-            "object after its destination is reused (kvcache-ai/Mooncake#4491). Use an isolated pool."
-        )
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
@@ -843,8 +844,6 @@ class MooncakeBackend(Backend):
     ) -> list[bool] | bool:
         # session_ids (per-key session affinity) is a MemCache-only placement
         # hint; mooncake placement is governed by its own replicate config.
-        if memory_location is MemoryLocation.HOST and not self._has_host_buffers:
-            raise ValueError("Mooncake Host buffers have not been registered")
         self.ensure_initialized()
         assert self.store is not None
         try:
@@ -896,8 +895,6 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
-        if memory_location is MemoryLocation.HOST and not self._has_host_buffers:
-            raise ValueError("Mooncake Host buffers have not been registered")
         if self._lazy_init and not self._store_initialized:
             logger.error(
                 "Failed to get %d keys out of %d. Store is not initialized; "
