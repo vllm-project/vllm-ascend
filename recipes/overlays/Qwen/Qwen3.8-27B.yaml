@@ -393,40 +393,6 @@ presets:
     default: true
     select:
       frontend: python
-  ascend_910b_short:
-    label: A2 W8A8 (133120 tokens)
-    hardware: ascend_910b
-    variants:
-    - ascend_w8a8
-    select:
-      frontend: python
-    args:
-    - --max-model-len
-    - '133120'
-  ascend_910c_python:
-    label: A3 Python frontend
-    hardware: ascend_910c
-    default: true
-    select:
-      frontend: python
-  ascend_950pr_python:
-    label: 950PR Python frontend
-    hardware: ascend_950pr
-    default: true
-    select:
-      frontend: python
-  ascend_950pr_8x_python:
-    label: 950PR 8x Python frontend
-    hardware: ascend_950pr_8x
-    default: true
-    select:
-      frontend: python
-  ascend_950dt_python:
-    label: 950DT Python frontend
-    hardware: ascend_950dt
-    default: true
-    select:
-      frontend: python
   ascend_a2_w8a8c8:
     label: A2 W8A8C8 · TP2 with INT8 KV cache
     hardware: ascend_910b

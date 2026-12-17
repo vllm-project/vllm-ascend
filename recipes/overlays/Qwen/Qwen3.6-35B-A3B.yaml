@@ -319,28 +319,6 @@ presets:
     select: { frontend: python }
     env: { ASCEND_RT_VISIBLE_DEVICES: '0' }
 
-  # The core variants inherit the upstream Rust frontend.
-  ascend_910b_core_python:
-    label: A2 core checkpoints (Python)
-    hardware: ascend_910b
-    variants: [default, fp8, redhat_fp8, redhat_fp8_plain]
-    default: true
-    select: { frontend: python }
-  ascend_910c_core_python:
-    label: A3 core checkpoints (Python)
-    hardware: ascend_910c
-    variants: [default, fp8, redhat_fp8, redhat_fp8_plain]
-    default: true
-    select: { frontend: python }
-  ascend_950dt_core_python:
-    label: 950DT core checkpoints (Python)
-    hardware: ascend_950dt
-    variants: [default, fp8, redhat_fp8, redhat_fp8_plain]
-    default: true
-    select: { frontend: python }
-
-  # shared_node splits the full host in half. Use explicit, disjoint device
-  # lists and point both role endpoints at the same host instead.
   ascend_a3_pd:
     label: A3 W8A8 direct 1P1D (one host)
     description: >-
