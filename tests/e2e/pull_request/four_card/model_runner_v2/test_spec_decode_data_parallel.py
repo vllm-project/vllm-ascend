@@ -143,7 +143,6 @@ def _leg(use_pool: bool, case_name: str):
     os.environ,
     {
         **SPEC_DECODE_HCCL_ENV,
-        "HCCL_BUFFSIZE": "2048",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     },

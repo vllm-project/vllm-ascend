@@ -16,8 +16,11 @@ from vllm_ascend.device.device_config import is_950
 
 ACCEPTANCE_LENGTH_RTOL = 0.08
 
-# Limit collective waits after a peer failure in multi-card speculative decoding tests.
-SPEC_DECODE_HCCL_ENV = {"HCCL_EXEC_TIMEOUT": "300"}
+# Shared HCCL settings for multi-card speculative decoding tests.
+SPEC_DECODE_HCCL_ENV = {
+    "HCCL_BUFFSIZE": "2048",
+    "HCCL_EXEC_TIMEOUT": "300",
+}
 
 PROMPTS_SHORT = [
     "Hello, my name is",

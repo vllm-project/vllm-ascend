@@ -146,7 +146,6 @@ def _run_mtp_case(model_name: str, is_moe: bool, use_replayssm: bool) -> tuple[i
     os.environ,
     {
         **SPEC_DECODE_HCCL_ENV,
-        "HCCL_BUFFSIZE": "1024",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "LCCL_DETERMINISTIC": "1",
         "HCCL_DETERMINISTIC": "true",

@@ -92,7 +92,6 @@ def _check_gdn_verification_logprobs(base_seq, comp_seq, prompt_idx):
     os.environ,
     {
         **SPEC_DECODE_HCCL_ENV,
-        "HCCL_BUFFSIZE": "1024",
         "OMP_NUM_THREADS": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "TASK_QUEUE_ENABLE": "1",
