@@ -92,3 +92,32 @@ def test_missing_upstream_tiering_preserves_other_registrations(isolated_registr
     assert isolated_registry["ECCPUConnector"]().__name__ == "AscendECCPUConnector"
     # Loading the Mooncake class would import optional runtime dependencies.
     assert "ECMooncakeConnector" in isolated_registry
+
+
+def test_mooncake_store_registration_is_lazy_and_repeatable(monkeypatch, isolated_registry):
+    name = "EMoonCakeStoreConnector"
+    isolated_registry.pop(name, None)
+    isolated_registry["ECMooncakeConnector"] = object
+    original_import = importlib.import_module
+    imports = []
+
+    def track_import(module, package=None):
+        imports.append(module)
+        return original_import(module, package)
+
+    monkeypatch.setattr(ec_registration.importlib, "import_module", track_import)
+    ec_registration.register_connector()
+    loader = isolated_registry[name]
+    ec_registration.register_connector()
+    assert isolated_registry[name] is loader
+    assert not any("mooncake_store" in module for module in imports)
+    assert isolated_registry["ECCPUConnector"]().__name__ == "AscendECCPUConnector"
+    assert isolated_registry["ECMooncakeConnector"]().__name__ == "AscendECMooncakeConnector"
+    assert loader().__module__ == "vllm_ascend.distributed.ec_transfer.ec_connector.mooncake_store.connector"
+    assert loader().__name__ == name
+
+
+def test_mooncake_store_preserves_existing_registration(isolated_registry):
+    isolated_registry["EMoonCakeStoreConnector"] = object
+    ec_registration.register_connector()
+    assert isolated_registry["EMoonCakeStoreConnector"] is object
