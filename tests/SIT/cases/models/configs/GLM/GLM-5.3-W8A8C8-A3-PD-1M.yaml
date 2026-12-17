@@ -80,6 +80,7 @@ env_common: &env_common
   ACL_OP_INIT_MODE: "1"
   python_root: "/usr/local/python3.12.13"
   LD_LIBRARY_PATH: "$python_root/lib/python3.12/site-packages/memfabric_hybrid/lib:$LD_LIBRARY_PATH"
+  TORCH_EXTENSIONS_DIR: "/tmp/torch_extensions"
   VLLM_USE_MODELSCOPE: "true"
 
 env_prefill: &env_prefill
