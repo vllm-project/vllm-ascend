@@ -6,16 +6,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-pytest.importorskip("tilelang")
 pytest.importorskip("torch_npu")
 
+from vllm_ascend.attention.attention_nova_kv import NovaKVAttentionImpl
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.nova_kv import NovaAttentionImpl
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.triton.nova_kv.cache import planar_cache_views, write_planar_packets
-from vllm_ascend.quantization.methods.kv_cache.nova_kv.codec import NovaCodec
+from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.triton.nova_kv.cache import write_planar_packets
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import planar_cache_views
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.codec import NovaKVCodec
 
-pytestmark = pytest.mark.skipif(not torch.npu.is_available() or not is_950(), reason="requires Ascend 950")
+pytestmark = pytest.mark.skipif(
+    not HAS_TILELANG or not torch.npu.is_available() or not is_950(), reason="requires Ascend 950 and TileLang"
+)
 
 
 @pytest.mark.parametrize("batch", [1, 2, 4])
@@ -23,7 +26,7 @@ def test_windowless_replay_writes_live_slots_only(batch):
     torch.manual_seed(319)
     device, heads, groups, dim, capacity = "npu:0", 1, 6, 256, 768
     identity = torch.eye(dim, device=device)[None]
-    codec = NovaCodec(
+    codec = NovaKVCodec(
         torch.randn(heads, dim, device=device) * 0.1,
         identity,
         identity,
@@ -33,13 +36,11 @@ def test_windowless_replay_writes_live_slots_only(batch):
     )
     history_key = torch.randn(batch, capacity, heads, dim, device=device, dtype=torch.bfloat16)
     history_value = torch.randn_like(history_key)
-    impl = object.__new__(NovaAttentionImpl)
+    impl = object.__new__(NovaKVAttentionImpl)
     impl.head_size, impl.num_kv_heads, impl.num_heads = dim, heads, heads * groups
     impl.scale = 1 / 16
     impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=capacity))
-    impl._options = SimpleNamespace(codec_batch_size=64)
     impl.nova_codec = codec
-    impl._causal_mask = None
     query = torch.randn(batch, heads * groups, dim, device=device, dtype=torch.bfloat16)
     key, value, output = (
         history_key[:, 0].clone().contiguous(),
@@ -114,7 +115,7 @@ def test_mtp3_verification_is_causal():
     torch.manual_seed(714)
     device = "npu:0"
     identity = torch.eye(256, device=device)[None]
-    codec = NovaCodec(
+    codec = NovaKVCodec(
         torch.zeros(1, 256, device=device),
         identity,
         identity,
@@ -122,7 +123,7 @@ def test_mtp3_verification_is_causal():
         torch.randn(1, 64, 256, 4, device=device).half(),
         torch.randn(1, 64, 256, 4, device=device).half(),
     )
-    impl = object.__new__(NovaAttentionImpl)
+    impl = object.__new__(NovaKVAttentionImpl)
     impl.head_size, impl.num_kv_heads, impl.num_heads, impl.scale = 256, 1, 6, 1 / 16
     impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=2048))
     impl.nova_codec = codec

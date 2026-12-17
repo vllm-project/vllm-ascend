@@ -16,7 +16,7 @@ def head_transform(x: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
 
 
 @dataclass
-class NovaCodec:
+class NovaKVCodec:
     key_mean: torch.Tensor
     key_transform: torch.Tensor
     key_inverse: torch.Tensor
@@ -158,29 +158,3 @@ class NovaCodec:
             key = key.to(output_dtype)
             value = value.to(output_dtype)
         return key, value
-
-
-def packet_bytes(head_dim: int) -> int:
-    if head_dim < GROUP_SIZE or head_dim % GROUP_SIZE:
-        raise ValueError("NOVA-KV head dimension must be divisible by four")
-    return head_dim // 2 + 6
-
-
-def cache_views(raw: torch.Tensor, spec, kernel_block_size: int):
-    if isinstance(raw, (tuple, list)):
-        raise ValueError("NOVA-KV requires a combined raw cache allocation")
-    if raw.dtype not in (torch.int8, torch.uint8) or raw.ndim != 1 or not raw.is_contiguous():
-        raise ValueError("NOVA-KV requires a contiguous one-dimensional byte allocation")
-    if raw.numel() % spec.page_size_bytes or spec.page_size_bytes % 2 or raw.storage_offset() % 2:
-        raise ValueError("NOVA-KV cache pages must be complete and BF16 aligned")
-    if spec.block_size * spec.num_kv_heads * packet_bytes(spec.head_size) > spec.page_size_bytes:
-        raise ValueError("NOVA-KV page is smaller than its packed contents")
-    pages = raw.numel() // spec.page_size_bytes
-    shape = (pages, spec.block_size, spec.num_kv_heads, packet_bytes(spec.head_size))
-    if spec.block_size != kernel_block_size:
-        raise ValueError("NOVA-KV reference backend does not split kernel pages")
-    return torch.as_strided(
-        raw.view(torch.uint8),
-        shape,
-        (spec.page_size_bytes, spec.num_kv_heads * shape[-1], shape[-1], 1),
-    )

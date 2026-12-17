@@ -200,6 +200,10 @@ calls shared normalization, activation and attention-gate operators directly.
 | [step5/indexer_qkz_norm_rope.py](step5/indexer_qkz_norm_rope.py) | Step5 sparse-indexer Q/K norm + NeoX RoPE with Z passthrough and e4m3-at-store quantization. [Operator documentation](docs/step5_indexer_qkz_norm_rope.md) |
 | [step5/summary_update.py](step5/summary_update.py) | Step5 CSA region summaries: [decode](docs/step5_update_decode.md), [verify](docs/step5_update_verify.md), [prefill](docs/step5_update_prefill.md), [prefill grouping](docs/step5_build_prefill_groups.md), [GBSA id pack](docs/step5_append_current_region.md) |
 | [triton_utils.py](triton_utils.py) | Model/attention primitive or shared utility |
+| [nova_kv/cache.py](nova_kv/cache.py) | [NOVA-KV page writes](docs/nova_kv.md) |
+| [nova_kv/encode.py](nova_kv/encode.py) | [NOVA-KV decode-time encoding](docs/nova_kv.md) |
+| [nova_kv/metadata.py](nova_kv/metadata.py) | [NOVA-KV causal bounds](docs/nova_kv.md) |
+| [nova_kv/query.py](nova_kv/query.py) | [NOVA-KV query projection](docs/nova_kv.md) |
 | [turboquant_finalize.py](turboquant_finalize.py) | Model/attention primitive or shared utility |
 
 HY4 paged cache and graph input contracts: [HY4 Flash cache](docs/hy4_flash_cache.md).

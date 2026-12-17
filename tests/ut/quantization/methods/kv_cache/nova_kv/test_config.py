@@ -5,8 +5,7 @@ from vllm_ascend.ascend_config import NovaKVConfig
 
 
 def test_compression_configuration():
-    assert NovaKVConfig(artifact_path="/artifacts").codec_batch_size == 256
-    assert NovaKVConfig(artifact_path="/artifacts", codec_batch_size=32).codec_batch_size == 32
+    assert NovaKVConfig(artifact_path="/artifacts").artifact_path == "/artifacts"
 
 
 @pytest.mark.parametrize(
@@ -20,7 +19,7 @@ def test_compression_configuration():
         {"artifact_path": "/books", "recent_tokens": 0},
         {"artifact_path": "/books", "sink_tokens": 0},
         {"artifact_path": "/books", "bf16_layers": []},
-        {"artifact_path": "/books", "codec_batch_size": 0},
+        {"artifact_path": "/books", "codec_batch_size": 256},
     ],
 )
 def test_invalid_config(options):

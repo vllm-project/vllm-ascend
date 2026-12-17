@@ -1,31 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NOVA-KV compressed page views, cache writes and attention merging."""
+"""Write NOVA-KV packets to allocator-owned cache pages."""
 
-import torch
 from vllm.triton_utils import tl, triton
-
-
-def planar_cache_views(cache):
-    """Reinterpret allocator-owned pages, preserving padding between pages."""
-    if cache.dtype != torch.uint8 or cache.ndim != 4 or cache.stride(-1) != 1:
-        raise ValueError("NOVA-KV requires a four-dimensional packed byte cache")
-    pages, page, heads, packet = cache.shape
-    payload = (packet - 6) // 2
-    if packet != 2 * payload + 6 or payload != 64 or page % 32:
-        raise ValueError("compressed kernel requires dim=256 and page divisible by 32")
-    stride = cache.stride(0)
-    content = page * heads * packet
-    if stride < content or stride % 2 or cache.storage_offset() % 2:
-        raise ValueError("cache page stride must fit content and BF16 alignment")
-    code_bytes = heads * payload * page
-    shape = (pages, heads, payload, page)
-    strides = (stride, payload * page, page, 1)
-    base = cache.storage_offset()
-    key = torch.as_strided(cache, shape, strides, base)
-    value = torch.as_strided(cache, shape, strides, base + code_bytes)
-    scale_bytes = torch.as_strided(cache, (pages, heads * 6 * page), (stride, 1), base + 2 * code_bytes)
-    scales = scale_bytes.view(torch.bfloat16).view(pages, heads, 3, page)
-    return key, value, scales
 
 
 @triton.jit
@@ -87,16 +63,3 @@ def write_planar_packets(views, slots, key_codes, value_codes, scales):
             key.stride(0),
             scale_cache.stride(0),
         )
-
-
-def merge_attention_segments(cold, cold_lse, exact, exact_lse):
-    """Combine normalized segment outputs, including empty/padded requests."""
-    maximum = torch.maximum(cold_lse, exact_lse)
-    finite = torch.isfinite(maximum)
-    safe_maximum = torch.where(finite, maximum, torch.zeros_like(maximum))
-    cold_weight = torch.exp(cold_lse - safe_maximum)
-    exact_weight = torch.exp(exact_lse - safe_maximum)
-    total = (cold_weight + exact_weight).clamp_min(torch.finfo(torch.float32).tiny)
-    out = (cold * cold_weight[..., None] + exact * exact_weight[..., None]) / total[..., None]
-    lse = torch.where(finite, safe_maximum + total.log(), -torch.inf)
-    return out, lse

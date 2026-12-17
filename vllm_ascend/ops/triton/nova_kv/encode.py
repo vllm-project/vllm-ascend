@@ -73,7 +73,7 @@ def _encode_write(
             tl.store(scales + 2 * PAGE, 0.0)
 
 
-def encode_decode_cache(key, value, codec, views, slots, groups=4):
+def encode_and_store_decode_kv(key, value, codec, views, slots, groups=4):
     rows, heads, dim = key.shape
     if dim != 256 or rows > 4 or value.shape != key.shape or groups not in (1, 2, 4, 8):
         raise ValueError("NOVA-KV decode cache encoding expects up to four tokens and D256")

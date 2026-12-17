@@ -713,9 +713,9 @@ class NPUPlatform(Platform):
         if nova_options is not None:
             # Platform discovery precedes worker backend construction. Use the
             # packed per-token size when balancing attention and Mamba pages.
-            from vllm_ascend.attention.nova_kv import NovaAttentionBackend
+            from vllm_ascend.attention.attention_nova_kv import NovaKVAttentionBackend
 
-            backend_cls = NovaAttentionBackend
+            backend_cls = NovaKVAttentionBackend
         if (
             vllm_config.model_config.use_mla
             and vllm_config.cache_config.cache_dtype in ("int8", "fp8")

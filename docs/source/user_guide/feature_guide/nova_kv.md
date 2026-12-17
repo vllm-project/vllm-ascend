@@ -59,13 +59,9 @@ VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /models/Qwen3.5 \
   --additional-config '{"nova_kv":{"artifact_path":"/data/nova-artifacts"}}'
 ```
 
-Omitting `nova_kv` preserves native attention. When enabled, only these two
-options are accepted. Remove any offline calibration or window settings.
-
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `artifact_path` | required | Directory containing matching v2 K/V codebooks |
-| `codec_batch_size` | 256 | Positive chunk size for the reference encoder |
+Omitting `nova_kv` preserves native attention. When enabled, the only
+accepted option is `artifact_path`, the directory of matching v2 K/V
+codebooks. Remove older calibration, window and encoder tuning options.
 
 ## Storage and execution
 

@@ -4,14 +4,14 @@ import pytest
 import torch
 
 from vllm_ascend.ops import nova_kv as ops
-from vllm_ascend.ops.nova_kv_prefill import _select_cold_rows, bounded_fia_prefill
-from vllm_ascend.ops.triton.nova_kv.cache import merge_attention_segments, planar_cache_views
-from vllm_ascend.quantization.methods.kv_cache.nova_kv.codec import NovaCodec
+from vllm_ascend.ops.nova_kv import _select_history_rows, bounded_fia_prefill, merge_attention_segments
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import planar_cache_views
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.codec import NovaKVCodec
 
 
 def test_cache_interface_preserves_codec_packets_and_padding_slots(monkeypatch):
     identity = torch.eye(8)[None]
-    codec = NovaCodec(
+    codec = NovaKVCodec(
         torch.zeros(1, 8),
         identity,
         identity,
@@ -19,15 +19,25 @@ def test_cache_interface_preserves_codec_packets_and_padding_slots(monkeypatch):
         torch.randn(1, 2, 256, 4).half(),
         torch.randn(1, 2, 256, 4).half(),
     )
-    key, value = torch.randn(3, 1, 8), torch.randn(3, 1, 8)
-    expected = codec.encode(key, value, chunk_size=2)
-    slots = torch.tensor([0, 129, -1], dtype=torch.int32)
+    key, value = torch.randn(257, 1, 8), torch.randn(257, 1, 8)
+    expected = codec.encode(key, value, chunk_size=257)
+    slots = torch.arange(257, dtype=torch.int32)
+    slots[-1] = -1
+    chunks = []
+    encode_groups = codec._encode_groups
+
+    def record_chunks(rows, books, norms):
+        chunks.append(len(rows))
+        return encode_groups(rows, books, norms)
+
+    monkeypatch.setattr(codec, "_encode_groups", record_chunks)
     calls = []
     monkeypatch.setattr(ops, "write_planar_packets", lambda *args: calls.append(args))
-    ops.nova_quant_cache(key, value, codec, (), slots, chunk_size=2)
+    ops.encode_and_store_kv(key, value, codec, (), slots)
     assert len(calls) == 1
     assert calls[0][1].dtype == torch.int64
-    assert calls[0][1].tolist() == [0, 129, -1]
+    assert calls[0][1].tolist() == slots.tolist()
+    assert chunks == [256, 256, 1, 1]
     for actual, reference in zip(calls[0][2:], expected):
         assert actual.is_contiguous()
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -48,15 +58,15 @@ def test_prefill_dispatch_uses_only_compressed_history(monkeypatch, old_length):
 
         monkeypatch.setattr(ops.torch_npu, "npu_fused_infer_attention_score", fia, raising=False)
     else:
-        monkeypatch.setattr(ops, "planar_cold_reader", lambda *args: "cold")
+        monkeypatch.setattr(ops, "planar_history_reader", lambda *args: "history")
 
         def bounded(*args, **kwargs):
             calls.append((args, kwargs))
-            assert args[3:] == (15, "cold")
+            assert args[3:] == (15, "history")
             return expected, None
 
         monkeypatch.setattr(ops, "bounded_fia_prefill", bounded)
-    output, _ = ops.nova_prefill_attention(
+    output, _ = ops.nova_kv_prefill_attention(
         query,
         None,
         (None, None, None),
@@ -65,13 +75,13 @@ def test_prefill_dispatch_uses_only_compressed_history(monkeypatch, old_length):
         key=key,
         value=value,
         old_length=old_length,
-        causal_mask=torch.ones(3, 3, dtype=torch.bool).triu(1),
         kv_tile=128,
     )
     torch.testing.assert_close(output, expected)
     assert len(calls) == 1
     if old_length == 0:
         assert calls[0]["sparse_mode"] == 3
+        assert calls[0]["atten_mask"] is ops.get_causal_mask(query.device)
 
 
 def test_shuffled_page_gather_with_padding_and_offset():
@@ -81,7 +91,7 @@ def test_shuffled_page_gather_with_padding_and_offset():
     for page in range(3):
         for i, view in enumerate(views):
             view[page].fill_(page * 10 + i)
-    gathered = _select_cold_rows(views, torch.tensor([2, 0, 1]), 126, 259)
+    gathered = _select_history_rows(views, torch.tensor([2, 0, 1]), 126, 259)
     for i, rows in enumerate(gathered):
         assert rows[:, 0, 0].tolist() == [20 + i] * 2 + [i] * 128 + [10 + i] * 3
     assert (raw[:, :32] == 251).all() and (raw[:, -32:] == 251).all()

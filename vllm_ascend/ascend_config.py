@@ -49,13 +49,10 @@ class NovaKVConfig:
     """Experimental windowless NOVA-KV for calibrated full-attention layers."""
 
     artifact_path: str
-    codec_batch_size: int = 256
 
     def __post_init__(self):
         if not self.artifact_path.strip():
             raise ValueError("NOVA-KV requires a non-empty artifact_path")
-        if self.codec_batch_size < 1:
-            raise ValueError("NOVA-KV requires codec_batch_size >= 1")
 
 
 @config(config=ConfigDict(frozen=True, extra="forbid"))

@@ -4,13 +4,14 @@
 import pytest
 import torch
 
-pytest.importorskip("tilelang")
 pytest.importorskip("torch_npu")
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.tilelang.nova_kv_decode import NovaDecodeKernel
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 
-pytestmark = pytest.mark.skipif(not torch.npu.is_available() or not is_950(), reason="requires Ascend 950")
+pytestmark = pytest.mark.skipif(
+    not HAS_TILELANG or not torch.npu.is_available() or not is_950(), reason="requires Ascend 950 and TileLang"
+)
 
 
 def _reference(query, mean, views, books, table, starts, ends):
@@ -45,6 +46,8 @@ def _reference(query, mean, views, books, table, starts, ends):
 @pytest.mark.parametrize("batch", [1, 4])
 @pytest.mark.parametrize("padded", [False, True])
 def test_paged_attention_and_dynamic_graph_replay(batch, padded):
+    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecodeKernel
+
     torch.manual_seed(9413)
     device = torch.device("npu:0")
     pages, heads, page_tokens, groups = batch * 3, 2, 256, 6
@@ -77,7 +80,7 @@ def test_paged_attention_and_dynamic_graph_replay(batch, padded):
     mean = torch.randn((batch, heads, groups), device=device).mul_(0.1)
     starts = torch.full((batch,), 64, dtype=torch.int32, device=device)
     ends = torch.full_like(starts, 700)
-    work = NovaDecodeKernel(768, heads, groups, views, table, device, batch=batch, split_tokens=512)
+    work = NovaKVDecodeKernel(768, heads, groups, views, table, device, batch=batch, split_tokens=512)
     work(query, mean, views, books, table, starts, ends)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):

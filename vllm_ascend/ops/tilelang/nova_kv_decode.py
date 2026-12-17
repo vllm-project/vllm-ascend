@@ -478,7 +478,7 @@ def _build_nova_fia(
     return main
 
 
-class NovaDecodeKernel:
+class NovaKVDecodeKernel:
     """Own fixed-shape scratch and a compiled compressed-attention kernel."""
 
     def __init__(

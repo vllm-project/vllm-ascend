@@ -9,7 +9,6 @@ import regex as re
 import torch
 from vllm import envs
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
-from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionType, MultipleOf
 
 from vllm_ascend.ascend_config import NovaKVConfig
@@ -22,13 +21,20 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.nova_kv import nova_prefill_attention, nova_quant_cache
-from vllm_ascend.ops.nova_kv_prefill import bounded_fia_prefill, tiled_fia_prefill
-from vllm_ascend.ops.triton.nova_kv.cache import merge_attention_segments, planar_cache_views
-from vllm_ascend.ops.triton.nova_kv.encode import encode_decode_cache, prepare_encoder
+from vllm_ascend.ops.nova_kv import (
+    bounded_fia_prefill,
+    encode_and_store_kv,
+    get_causal_mask,
+    merge_attention_segments,
+    nova_kv_prefill_attention,
+    tiled_fia_prefill,
+)
+from vllm_ascend.ops.triton.nova_kv.encode import encode_and_store_decode_kv, prepare_encoder
+from vllm_ascend.ops.triton.nova_kv.metadata import compute_decode_bounds, prepare_verification
 from vllm_ascend.ops.triton.nova_kv.query import prepare_query_projection, project_query
 from vllm_ascend.quantization.methods.kv_cache.nova_kv import DECODE_QUERY_TILE, MAX_DECODE_REQUESTS
-from vllm_ascend.quantization.methods.kv_cache.nova_kv.codec import NovaCodec, cache_views, packet_bytes
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import cache_views, packet_bytes, planar_cache_views
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.codec import NovaKVCodec
 
 _ENCODE_GROUP = 1
 _PREFILL_KV_TOKENS = 32768
@@ -39,56 +45,15 @@ _LONG_CONTEXT_SPLIT_TOKENS = 4096
 _LONG_CONTEXT_MIN_TOKENS = 65536
 
 
-@triton.jit
-def _compressed_bounds(SEQ, TOKEN_SLOTS, STARTS, ENDS):
-    row = tl.program_id(0)
-    valid = tl.load(TOKEN_SLOTS + row) >= 0
-    tl.store(STARTS + row, 0)
-    tl.store(ENDS + row, tl.where(valid, tl.maximum(tl.load(SEQ + row), 0), 0))
-
-
-@triton.jit
-def _prepare_verification(
-    QUERY,
-    SEQ,
-    SLOTS,
-    FP32_QUERY,
-    STARTS,
-    ENDS,
-    QUERY_ENDS,
-    BATCH: tl.constexpr,
-    HEADS: tl.constexpr,
-    WIDTH: tl.constexpr,
-    GROUPS: tl.constexpr,
-    TILE: tl.constexpr,
-    DIM: tl.constexpr,
-):
-    request, token, head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    channels = tl.arange(0, DIM)
-    for group in range(GROUPS):
-        source = ((((request * WIDTH + token) * HEADS + head) * GROUPS) + group) * DIM + channels
-        target = ((((head * BATCH + request) * WIDTH + token) * GROUPS) + group) * DIM + channels
-        tl.store(FP32_QUERY + target, tl.load(QUERY + source).to(tl.float32))
-    if (token == 0) & (head == 0):
-        row = tl.arange(0, TILE)
-        position = row // GROUPS
-        length = tl.load(SEQ + request)
-        slot = tl.load(SLOTS + request * WIDTH + position, position < WIDTH, other=-1)
-        end = tl.where(slot >= 0, tl.maximum(length - (WIDTH - 1 - position), 0), 0)
-        tl.store(STARTS + request, 0)
-        tl.store(ENDS + request, tl.max(end, 0))
-        tl.store(QUERY_ENDS + request * TILE + row, end)
-
-
 @dataclass
-class NovaMetadata(AscendMetadata):
+class NovaKVMetadata(AscendMetadata):
     is_prefilling: list[bool] | None = None
     graph_verify_query_len: int = 0
 
 
-class NovaMetadataBuilder(AscendAttentionMetadataBuilder):
+class NovaKVMetadataBuilder(AscendAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
-    metadata_cls = NovaMetadata
+    metadata_cls = NovaKVMetadata
 
     @classmethod
     def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
@@ -114,14 +79,14 @@ class NovaMetadataBuilder(AscendAttentionMetadataBuilder):
         return metadata
 
 
-class NovaAttentionBackend(AscendAttentionBackend):
+class NovaKVAttentionBackend(AscendAttentionBackend):
     # Both code planes and the scales share the same padded page allocation.
     supports_unified_kv_cache = False
     uses_nova_kv_cache = True
 
     @staticmethod
     def get_impl_cls():
-        return NovaAttentionImpl
+        return NovaKVAttentionImpl
 
     @staticmethod
     def reshape_cache(raw, spec, kernel_block_size):
@@ -137,10 +102,10 @@ class NovaAttentionBackend(AscendAttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        return NovaMetadataBuilder
+        return NovaKVMetadataBuilder
 
 
-class NovaAttentionImpl(AscendAttentionBackendImpl):
+class NovaKVAttentionImpl(AscendAttentionBackendImpl):
     """Encode each historical token once and attend directly to compressed pages."""
 
     def __init__(self, *args, **kwargs):
@@ -160,13 +125,13 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
             raise ValueError("NOVA-KV does not support sliding windows, ALiBi or attention sinks")
         if self.attn_type != AttentionType.DECODER or self.kv_sharing_target_layer_name is not None:
             raise ValueError("NOVA-KV requires full decoder attention without cross-layer KV sharing")
-        self.nova_codec = self._causal_mask = None
+        self.nova_codec = None
         self._prefill_kv_tile = _PREFILL_KV_TOKENS
 
     def _codec(self, layer, device):
         if self.nova_codec is None:
             layer_id = int(re.search(r"layers\.(\d+)", layer.layer_name).group(1))
-            self.nova_codec = NovaCodec.load(
+            self.nova_codec = NovaKVCodec.load(
                 str(Path(self._options.artifact_path) / f"layer_{layer_id:02d}.pt"),
                 device,
                 get_tensor_model_parallel_rank(),
@@ -182,10 +147,6 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
         prepare_query_projection(codec)
         return codec
 
-    def _ensure_runtime(self, device):
-        if self._causal_mask is None:
-            self._causal_mask = torch.ones((2048, 2048), device=device, dtype=torch.bool).triu_(1)
-
     def _decode_compressed(self, query, views, metadata, output, codec):
         batch = len(metadata.seq_lens_list)
         if not 1 <= batch <= MAX_DECODE_REQUESTS:
@@ -195,10 +156,12 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
             ("nova_compressed_bounds", batch, query.device),
             lambda: tuple(torch.empty(batch, device=query.device, dtype=torch.int32) for _ in range(2)),
         )
-        _compressed_bounds[(batch,)](metadata.seq_lens_gpu, metadata.slot_mapping, starts, ends)
+        compute_decode_bounds(metadata.seq_lens_gpu, metadata.slot_mapping, starts, ends)
         grouped = query[:batch].reshape(batch, self.num_kv_heads, -1, self.head_size).float().contiguous()
-        cold, _ = self._attend_cold(grouped, codec, views, metadata.block_tables[:batch], starts, ends, max_tokens)
-        result = torch.einsum("bhgd,hde->bhge", cold, codec.value_transform.transpose(-1, -2))
+        history, _ = self._attend_history(
+            grouped, codec, views, metadata.block_tables[:batch], starts, ends, max_tokens
+        )
+        result = torch.einsum("bhgd,hde->bhge", history, codec.value_transform.transpose(-1, -2))
         output[:batch].copy_(result.reshape_as(output[:batch]).to(output.dtype))
         return output
 
@@ -219,25 +182,8 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
         starts, ends, row_ends, fp32_query = get_capture_resource(
             ("nova_verify_packed", batch, heads, groups, query.device), allocate
         )
-        _prepare_verification[(batch, query_len, heads)](
-            query,
-            seq_lens,
-            slots,
-            fp32_query,
-            starts,
-            ends,
-            row_ends,
-            batch,
-            heads,
-            query_len,
-            query_groups,
-            tile,
-            self.head_size,
-            compile_mode="simd",
-            num_stages=1,
-            enable_auto_bind_sub_block=False,
-        )
-        rotated, _ = self._attend_cold(
+        prepare_verification(query, seq_lens, slots, fp32_query, starts, ends, row_ends, query_len)
+        rotated, _ = self._attend_history(
             fp32_query.transpose(0, 1),
             codec,
             views,
@@ -298,7 +244,7 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
                     ends[:, query_start:query_stop].repeat_interleave(query_groups, dim=1)
                 )
                 max_ends = ends[:, query_start:query_stop].amax(dim=1)
-                cold, _ = self._attend_cold(
+                history, _ = self._attend_history(
                     grouped.float().contiguous(),
                     codec,
                     views,
@@ -309,7 +255,7 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
                     query_ends=query_ends,
                     query_tile=query_tile,
                 )
-                result = torch.einsum("bhgd,hde->bhge", cold, inverse)
+                result = torch.einsum("bhgd,hde->bhge", history, inverse)
                 result = result.reshape(batch, self.num_kv_heads, chunk_queries, query_groups, self.head_size).permute(
                     0, 2, 1, 3, 4
                 )
@@ -323,7 +269,7 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
         for start in range(0, count, MAX_DECODE_REQUESTS):
             stop = min(start + MAX_DECODE_REQUESTS, count)
             grouped = query[start:stop].reshape(stop - start, self.num_kv_heads, -1, self.head_size)
-            cold, _ = self._attend_cold(
+            history, _ = self._attend_history(
                 grouped.float().contiguous(),
                 codec,
                 views,
@@ -332,7 +278,7 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
                 flat_ends[start:stop],
                 max_tokens,
             )
-            result = torch.einsum("bhgd,hde->bhge", cold, inverse)
+            result = torch.einsum("bhgd,hde->bhge", history, inverse)
             output[start:stop].copy_(result.reshape_as(output[start:stop]).to(output.dtype))
         return output
 
@@ -343,9 +289,9 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
         history_out, history_lse = [], []
         for tile in query.split(DECODE_QUERY_TILE // groups):
             packed = tile.transpose(0, 1).reshape(1, heads, -1, dim).float().contiguous()
-            cold, lse = self._attend_cold(packed, codec, views, table, starts, ends, max_tokens)
-            cold = torch.einsum("bhgd,hde->bhge", cold, codec.value_transform.transpose(-1, -2))
-            history_out.append(cold.reshape(heads, tile.shape[0], groups, dim).transpose(0, 1))
+            history, lse = self._attend_history(packed, codec, views, table, starts, ends, max_tokens)
+            history = torch.einsum("bhgd,hde->bhge", history, codec.value_transform.transpose(-1, -2))
+            history_out.append(history.reshape(heads, tile.shape[0], groups, dim).transpose(0, 1))
             history_lse.append(lse.reshape(heads, tile.shape[0], groups).transpose(0, 1).clone())
 
         # Only the new segment needs masking. The complete cached prefix is
@@ -358,7 +304,6 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
 
     def _forward_compressed(self, layer, query, key, value, kv_cache, metadata, output):
         codec = self._codec(layer, query.device)
-        self._ensure_runtime(query.device)
         views = planar_cache_views(kv_cache)
         graph_verify_query_len = getattr(metadata, "graph_verify_query_len", 0)
         if graph_verify_query_len:
@@ -369,7 +314,7 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
             slots = metadata.slot_mapping[:count]
             if seq_lens.numel() * graph_verify_query_len != count or slots.numel() != count:
                 raise ValueError("NOVA-KV MTP graph requires uniform, padded decode inputs")
-            nova_quant_cache(key[:count], value[:count], codec, views, slots, chunk_size=self._options.codec_batch_size)
+            encode_and_store_kv(key[:count], value[:count], codec, views, slots)
             return self._verify_compressed(
                 query,
                 codec,
@@ -390,9 +335,9 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
         # Decode reads the current compressed token too. Keep encoding and
         # attention on the same stream so no partial packet can be observed.
         if decoding and count in (1, 4):
-            encode_decode_cache(key[:count], value[:count], codec, views, slots, groups=_ENCODE_GROUP)
+            encode_and_store_decode_kv(key[:count], value[:count], codec, views, slots, groups=_ENCODE_GROUP)
         else:
-            nova_quant_cache(key[:count], value[:count], codec, views, slots, chunk_size=self._options.codec_batch_size)
+            encode_and_store_kv(key[:count], value[:count], codec, views, slots)
         if decoding:
             return self._decode_compressed(query, views, metadata, output, codec)
         max_tokens = self.vllm_config.model_config.max_model_len
@@ -454,7 +399,7 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
                     )
                     output[start:end].copy_(result.reshape_as(output[start:end]))
                 else:
-                    result, _ = nova_prefill_attention(
+                    result, _ = nova_kv_prefill_attention(
                         query[start:end].reshape(size, self.num_kv_heads, -1, self.head_size),
                         codec,
                         views,
@@ -463,7 +408,6 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
                         key=key[start:end],
                         value=value[start:end],
                         old_length=old_length,
-                        causal_mask=self._causal_mask,
                         kv_tile=self._prefill_kv_tile,
                     )
                     output[start:end].copy_(result.reshape_as(output[start:end]).to(output.dtype))
@@ -482,12 +426,13 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
         if output is None or output_scale is not None or output_block_scale is not None:
             raise ValueError("NOVA-KV warmup requires an unquantized output buffer")
         codec = self._codec(layer, query.device)
-        self._ensure_runtime(query.device)
+        # Profile the shared, device-local prefill mask once during warmup.
+        get_causal_mask(query.device)
         if key is not None and value is not None:
-            codec.encode(key, value, chunk_size=self._options.codec_batch_size)
+            codec.encode(key, value)
         return output.zero_()
 
-    def _attend_cold(
+    def _attend_history(
         self,
         grouped,
         codec,
@@ -501,7 +446,7 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
         query_tile=DECODE_QUERY_TILE,
         packed_projection=False,
     ):
-        from vllm_ascend.ops.tilelang.nova_kv_decode import NovaDecodeKernel
+        from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecodeKernel
 
         batch = grouped.shape[0]
         groups = grouped.shape[2]
@@ -535,7 +480,7 @@ class NovaAttentionImpl(AscendAttentionBackendImpl):
                 packed_projection,
                 grouped.device,
             ),
-            lambda: NovaDecodeKernel(
+            lambda: NovaKVDecodeKernel(
                 max_tokens,
                 self.num_kv_heads,
                 groups,

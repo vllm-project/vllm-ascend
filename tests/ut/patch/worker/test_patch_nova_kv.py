@@ -7,14 +7,17 @@ import torch
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.attention.nova_kv import NovaAttentionBackend, NovaMetadataBuilder
+from vllm_ascend.attention.attention_nova_kv import NovaKVAttentionBackend, NovaKVMetadataBuilder
 from vllm_ascend.patch.worker import patch_nova_kv as patch
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import config as nova_config
 
 
 def make_config(options=None):
     return SimpleNamespace(
         additional_config={} if options is None else {"nova_kv": options},
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_5_text"), max_model_len=91024),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, hf_text_config=SimpleNamespace(model_type="qwen3_5_text"), max_model_len=91024
+        ),
         use_v2_model_runner=True,
         scheduler_config=SimpleNamespace(async_scheduling=False, max_num_seqs=4, max_num_batched_tokens=8192),
         compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(name="NONE")),
@@ -51,23 +54,33 @@ def test_unsupported_configuration(monkeypatch, v2, batch, length, tokens):
     config.model_config.max_model_len = length
     monkeypatch.setattr(patch, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(patch, "is_draft_config_context", lambda: False)
-    monkeypatch.setattr(patch, "enable_sp", lambda config: False)
+    monkeypatch.setattr(nova_config, "enable_sp", lambda config: False)
     with pytest.raises(ValueError, match="NOVA-KV"):
         patch.nova_init(SimpleNamespace(), 4, 256, 0.0625)
+
+
+def test_model_dtype_and_v2_only_runtime(monkeypatch):
+    config = make_config()
+    del config.use_v2_model_runner
+    monkeypatch.setattr(nova_config, "enable_sp", lambda config: False)
+    nova_config.validate_nova_kv(config)
+    config.model_config.dtype = torch.float16
+    with pytest.raises(ValueError, match="BF16 model"):
+        nova_config.validate_nova_kv(config)
 
 
 def test_unsupported_speculative_method():
     config = make_config()
     config.speculative_config = SimpleNamespace(method="ngram")
     with pytest.raises(ValueError, match="Qwen MTP"):
-        patch._validate(config)
+        nova_config.validate_nova_kv(config)
 
 
 def test_mtp_capture_requires_uniform_batches():
     config = make_config()
-    assert NovaMetadataBuilder.get_cudagraph_support(config, None) == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    assert NovaKVMetadataBuilder.get_cudagraph_support(config, None) == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     config.speculative_config = SimpleNamespace(method="mtp")
-    assert NovaMetadataBuilder.get_cudagraph_support(config, None) == AttentionCGSupport.UNIFORM_BATCH
+    assert NovaKVMetadataBuilder.get_cudagraph_support(config, None) == AttentionCGSupport.UNIFORM_BATCH
 
 
 def test_nova_backend_selected_before_initialization(monkeypatch):
@@ -76,24 +89,25 @@ def test_nova_backend_selected_before_initialization(monkeypatch):
     config.scheduler_config.max_num_seqs = 4
     config.model_config.max_model_len = 91024
     monkeypatch.setattr(patch, "is_draft_config_context", lambda: False)
-    backend = type("NovaBackend", (NovaAttentionBackend,), {})
-    monkeypatch.setattr("vllm_ascend.attention.nova_kv.NovaAttentionBackend", backend)
+    backend = type("NovaBackend", (NovaKVAttentionBackend,), {})
+    monkeypatch.setattr("vllm_ascend.attention.attention_nova_kv.NovaKVAttentionBackend", backend)
     monkeypatch.setattr(patch, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(patch, "enable_sp", lambda config: False)
+    monkeypatch.setattr(nova_config, "enable_sp", lambda config: False)
+    monkeypatch.delitem(sys.modules, "vllm_ascend.ops.tilelang.nova_kv_decode", raising=False)
     observed = []
     monkeypatch.setattr(patch, "_ORIGINAL_INIT", lambda *args, **kwargs: observed.append(kwargs["attn_backend"]))
     layer = SimpleNamespace()
     patch.nova_init(layer, 4, 256, 0.0625)
     assert observed == [backend]
     assert layer.align_kv_cache_with_mamba is False
-    assert "vllm_ascend.ops.triton.nova_direct_decode" not in sys.modules
+    assert "vllm_ascend.ops.tilelang.nova_kv_decode" not in sys.modules
 
 
 def test_packed_spec_preserves_allocator_padding():
     dense = AttentionSpec(block_size=128, num_kv_heads=2, head_size=256, dtype=torch.bfloat16, page_size_padded=262144)
-    result = NovaAttentionBackend.customize_spec(dense)
+    result = NovaKVAttentionBackend.customize_spec(dense)
     assert result.dtype == torch.uint8
     assert result.state_content_bytes == 134
     assert result.page_size_padded == 262144
     assert result.real_page_size_bytes == 128 * 2 * 134
-    assert NovaAttentionBackend.customize_spec(result) == result
+    assert NovaKVAttentionBackend.customize_spec(result) == result
