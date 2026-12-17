@@ -9,16 +9,49 @@ import torch
 import torch_npu
 from safetensors.torch import load, save
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+
+
+@pytest.mark.parametrize(
+    "activation, expected_rows",
+    [(MoEActivation.RELU2_NO_MUL, 64), (MoEActivation.SILU, 128)],
+)
+def test_modelopt_mxfp8_w13_layout(activation, expected_rows):
+    """ModelOpt must allocate one up projection or both gate and up, including their scales."""
+    quant_config = AscendModelOptMxFp8Config(
+        is_checkpoint_mxfp8_serialized=True, kv_cache_quant_algo=None, exclude_modules=[]
+    )
+    config = SimpleNamespace(quant_config=quant_config, parallel_config=SimpleNamespace(enable_eplb=False))
+    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.moe_config = FusedMoEConfig.__new__(FusedMoEConfig)
+    layer.moe_config.activation = activation
+    with (
+        patch.object(w8a8_mxfp8, "get_current_vllm_config", return_value=config),
+        patch.object(w8a8_mxfp8, "require_mx_weight_format"),
+        patch.object(w8a8_mxfp8, "get_dynamic_mx_quant_scale_alg", return_value=DynamicMXQuantScaleAlg.CEIL),
+    ):
+        method = quant_config.get_quant_method(layer, "model.layers.1.feed_forward.experts")
+
+    assert isinstance(method, AscendFusedMoEMethod)
+    method.create_weights(
+        layer, num_experts=3, hidden_size=128, intermediate_size_per_partition=64, params_dtype=torch.bfloat16
+    )
+    assert layer.w13_weight.shape == (3, expected_rows, 128)
+    assert layer.w13_weight_scale.shape == (3, expected_rows, 4)
+    assert layer.w2_weight.shape == (3, 128, 64)
+    assert layer.w2_weight_scale.shape == (3, 128, 2)
 
 
 def test_ergo_checkpoint_and_staged_expert_forward():
