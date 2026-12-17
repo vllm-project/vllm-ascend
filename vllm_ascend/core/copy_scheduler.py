@@ -3,6 +3,8 @@ from typing import NamedTuple
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
+from vllm_ascend import envs
+
 
 class _TailCheckpoint(NamedTuple):
     start: int
@@ -38,7 +40,47 @@ class _CopyOwnership:
         return copies, retained
 
 
+class _GraphBatch(_CopyOwnership):
+    """Account for successful admissions only, never split a cached tail."""
+
+    def __init__(self, manager, capacity):
+        super().__init__(manager)
+        self.capacity = capacity
+        self.used = 0
+        self.prefill_rows = 0
+
+    def allocate_slots(self, request, num_new_tokens, *args, **kwargs):
+        blocks = self._manager.allocate_slots(request, num_new_tokens, *args, **kwargs)
+        if blocks is not None:
+            self.used += num_new_tokens
+            self.prefill_rows += int(num_new_tokens > 1)
+        return blocks
+
+    def would_leave_graph(self, num_new_tokens: int) -> bool:
+        # A single prefill is not a batch worth protecting. For long tails,
+        # forcing one request per step serializes a saturated queue.
+        return self.prefill_rows >= 2 and self.used <= self.capacity < self.used + num_new_tokens
+
+
 class AscendCopyScheduler(AsyncScheduler):
+    def _prefill_capacity(self) -> int:
+        if (
+            not envs.VLLM_ASCEND_GDN_BATCH_GRAPH
+            or self.num_spec_tokens
+            or self.connector is not None
+            or not self.mamba_has_prefill_checkpoint_blocks
+            or not self.mamba_partial_cache_hit
+            or not getattr(self, "waiting", None)
+        ):
+            return 0
+        cfg = getattr(self, "vllm_config", None)
+        if cfg is None:
+            return 0
+        cc = cfg.compilation_config
+        if cfg.parallel_config.data_parallel_size != 1 or not cc.cudagraph_mode.has_piecewise_cudagraphs():
+            return 0
+        return max(getattr(cc, "prefill_cudagraph_capture_token_sizes", None) or (), default=0)
+
     def schedule(self, *args, **kwargs):
         manager = self.kv_cache_manager
         self._give_decode_turn = False
@@ -90,7 +132,8 @@ class AscendCopyScheduler(AsyncScheduler):
             self._give_decode_turn = True
         self._deferred_admission = False
         self._tail_checkpoints = {}
-        probe = _CopyOwnership(manager)
+        capacity = self._prefill_capacity()
+        probe = _GraphBatch(manager, capacity) if capacity else _CopyOwnership(manager)
         self.kv_cache_manager = probe
         try:
             out = super().schedule(*args, **kwargs)
@@ -159,6 +202,21 @@ class AscendCopyScheduler(AsyncScheduler):
             and request.num_prompt_tokens - num_new_local_computed_tokens > self.num_spec_tokens + 1
         ):
             self._deferred_admission = True
+            return 0
+        # Preserve a replayable prefill batch when the next local cache hit
+        # would force eager execution. Core leaves the request at the head
+        # of the queue on zero. Never block the first prefill or a continuation.
+        if (
+            num_new_local_computed_tokens
+            and isinstance(self.kv_cache_manager, _GraphBatch)
+            and not num_external_computed_tokens
+            and not request.num_computed_tokens
+            and not request.num_preemptions
+            and not request.has_encoder_inputs
+            and num_new_tokens > 1
+            and num_new_tokens == request.num_prompt_tokens - num_new_local_computed_tokens
+            and self.kv_cache_manager.would_leave_graph(num_new_tokens)
+        ):
             return 0
         original = super()._mamba_block_aligned_split(
             request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens

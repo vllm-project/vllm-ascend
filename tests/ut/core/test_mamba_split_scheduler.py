@@ -300,6 +300,7 @@ def test_copy_scheduler_requires_ready_decode(monkeypatch):
 
     monkeypatch.setattr(AsyncScheduler, "_mamba_block_aligned_split", lambda self, req, count, *args: count)
     scheduler = object.__new__(AscendCopyScheduler)
+    scheduler.kv_cache_manager = SimpleNamespace()
     scheduler._give_decode_turn = True
     scheduler._ready_decodes = 0
     scheduler._hold_continuations = False
@@ -465,3 +466,77 @@ def test_cached_admission_defers_at_most_one_non_spec_turn(monkeypatch, size, re
     for _ in range(3):
         scheduler.schedule()
     assert seen == [768, *expected]
+
+
+@pytest.mark.parametrize(
+    "rows, tail, deferred",
+    [
+        ([740, 740], 740, True),
+        ([812, 812], 812, True),
+        ([740, 740], 568, False),
+        ([740, 740, 1], 568, True),
+        ([1240], 1240, False),
+        ([1240, 1240], 1240, False),
+        ([740, 1, 1], 1400, False),
+    ],
+)
+def test_preserve_batched_prefill_graph(monkeypatch, rows, tail, deferred):
+    from types import SimpleNamespace as NS
+
+    from vllm_ascend.core.copy_scheduler import AscendCopyScheduler, AsyncScheduler
+
+    monkeypatch.setenv("VLLM_ASCEND_GDN_BATCH_GRAPH", "1")
+    scheduler = object.__new__(AscendCopyScheduler)
+    manager = NS(coordinator=NS(single_type_managers=[]), allocate_slots=Mock(return_value=[]))
+    scheduler.kv_cache_manager = manager
+    scheduler.num_spec_tokens = 0
+    scheduler.connector = None
+    scheduler.mamba_has_prefill_checkpoint_blocks = True
+    scheduler.mamba_partial_cache_hit = True
+    scheduler.waiting = [object()]
+    mode = NS(has_piecewise_cudagraphs=lambda: True)
+    scheduler.vllm_config = NS(
+        parallel_config=NS(data_parallel_size=1),
+        compilation_config=NS(cudagraph_mode=mode, prefill_cudagraph_capture_token_sizes=[2048, 1024]),
+    )
+    req = NS(
+        num_computed_tokens=0,
+        num_prompt_tokens=6272 + tail,
+        num_tokens=6272 + tail,
+        num_preemptions=0,
+        has_encoder_inputs=False,
+    )
+
+    def run_step(self):
+        split = self._mamba_block_aligned_split
+        assert split(req, tail, 6272) == tail
+        for count in rows:
+            assert self.kv_cache_manager.allocate_slots(req, count) == []
+        assert split(req, tail, 6272) == (0 if deferred else tail)
+        assert split(req, tail, 6272, 1) == tail
+        return NS(num_scheduled_tokens={})
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", run_step)
+    monkeypatch.setattr(AsyncScheduler, "_mamba_block_aligned_split", lambda self, req, count, *args: count)
+    scheduler.schedule()
+    assert scheduler.kv_cache_manager is manager
+    scheduler.schedule()
+    assert manager.allocate_slots.call_count == 2 * len(rows)
+    monkeypatch.delenv("VLLM_ASCEND_GDN_BATCH_GRAPH")
+    assert scheduler._prefill_capacity() == 0
+    monkeypatch.setenv("VLLM_ASCEND_GDN_BATCH_GRAPH", "0")
+    assert scheduler._prefill_capacity() == 0
+
+
+def test_graph_budget_ignores_failed_allocations():
+    from vllm_ascend.core.copy_scheduler import _GraphBatch
+
+    manager = Mock()
+    manager.allocate_slots.side_effect = [[], None, []]
+    batch = _GraphBatch(manager, 2048)
+    request = object()
+    assert batch.allocate_slots(request, 740) == []
+    assert batch.allocate_slots(request, 740) is None
+    assert not batch.would_leave_graph(740)
+    assert batch.allocate_slots(request, 740) == []
+    assert batch.would_leave_graph(740)
