@@ -7,13 +7,20 @@ from dataclasses import replace
 
 import pytest
 
-from tests.e2e.common.rlhf.weight_transfer.case import GLM53_FLASH_CASE, QWEN38_CASE, WeightUpdateModelCase, mxfp8_case
+from tests.e2e.common.rlhf.weight_transfer.case import (
+    GLM53_FLASH_CASE,
+    QWEN38_CASE,
+    WeightUpdateModelCase,
+    mxfp8_case,
+    pytest_model_cases,
+)
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_npu_ipc_weight_transfer_transaction
 from vllm_ascend.utils import is_950
 
 # Keep more experts than the ten selected per token without exporting all 512.
 QWEN38_FLASH = replace(
     QWEN38_CASE,
+    full_transfer_matrix=True,
     hf_overrides={
         **QWEN38_CASE.hf_overrides,
         "language_model_only": True,
@@ -36,7 +43,7 @@ FLASH_MXFP8_CASES = (
         ),
     ),
     mxfp8_case(
-        GLM53_FLASH_CASE,
+        replace(GLM53_FLASH_CASE, full_transfer_matrix=True),
         case_id="glm-5.3-flash-mxfp8",
         # Only the fourth layer uses sparse attention in the reduced stack.
         projection_pattern=r"\.mlp\..*(gate|up|down)_proj\.|\.layers\.3\.self_attn\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|o_proj)\.",
@@ -46,15 +53,6 @@ FLASH_MXFP8_CASES = (
 
 
 @pytest.mark.skipif(not is_950(), reason="MXFP weight transfer requires Ascend 950")
-@pytest.mark.parametrize(
-    "case", [pytest.param(case, id=case.id, marks=pytest.mark.e2e_model(case.model)) for case in FLASH_MXFP8_CASES]
-)
-@pytest.mark.parametrize(
-    "packed",
-    [
-        pytest.param(True, id="packed"),
-        pytest.param(False, id="unpacked", marks=pytest.mark.skip(reason="Unpacked IPC runs in local validation only")),
-    ],
-)
+@pytest.mark.parametrize(("case", "packed"), pytest_model_cases("npu_ipc", model_cases=FLASH_MXFP8_CASES))
 def test_flash_mxfp8_npu_ipc(case: WeightUpdateModelCase, packed: bool):
     run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode="direct")
