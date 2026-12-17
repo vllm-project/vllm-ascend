@@ -33,6 +33,18 @@ from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
 )
 from vllm_ascend.utils import current_stream
 
+_FP8_BYTE_BROADCAST_DTYPES = frozenset(
+    getattr(torch, name)
+    for name in (
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "float8_e4m3fnuz",
+        "float8_e5m2fnuz",
+        "float8_e8m0fnu",
+    )
+    if hasattr(torch, name)
+)
+
 
 class PyHcclCommunicator:
     def __init__(
@@ -149,15 +161,6 @@ class PyHcclCommunicator:
             f"this hccl communicator is created to work on {self.device}, but the input tensor is on {in_tensor.device}"
         )
 
-        dtype = hcclDataTypeEnum.from_torch(in_tensor.dtype)
-        # HcclBroadcast supports FP8 payloads, but HcclAllReduce cannot reduce them.
-        if dtype in (
-            hcclDataTypeEnum.hcclFloat8E4M3,
-            hcclDataTypeEnum.hcclFloat8E5M2,
-            hcclDataTypeEnum.hcclFloat8E8M0,
-        ):
-            raise ValueError(f"HcclAllReduce does not support FP8 dtype {in_tensor.dtype}")
-
         out_tensor = torch.empty_like(in_tensor)
 
         if stream is None:
@@ -166,7 +169,7 @@ class PyHcclCommunicator:
             buffer_type(in_tensor.data_ptr()),
             buffer_type(out_tensor.data_ptr()),
             in_tensor.numel(),
-            dtype,
+            hcclDataTypeEnum.from_torch(in_tensor.dtype),
             hcclRedOpTypeEnum.from_torch(op),
             self.comm,
             aclrtStream_t(stream.npu_stream),
@@ -190,10 +193,17 @@ class PyHcclCommunicator:
                 stream_id=stream.stream_id, device_index=stream.device_index, device_type=stream.device_type
             )
         buffer = buffer_type(tensor.data_ptr())
+        # Broadcast copies bytes without arithmetic. Keep the FP8 tensor and
+        # element count unchanged and use uint8 only for the HCCL call.
+        hccl_dtype = (
+            hcclDataTypeEnum.hcclUint8
+            if tensor.dtype in _FP8_BYTE_BROADCAST_DTYPES
+            else hcclDataTypeEnum.from_torch(tensor.dtype)
+        )
         self.hccl.hcclBroadcast(
             buffer,
             tensor.numel(),
-            hcclDataTypeEnum.from_torch(tensor.dtype),
+            hccl_dtype,
             src,
             self.comm,
             aclrtStream_t(stream.npu_stream),
