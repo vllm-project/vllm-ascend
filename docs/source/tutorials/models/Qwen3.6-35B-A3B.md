@@ -407,10 +407,6 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
       "enable_static_kernel": false,
       "enable_super_kernel": false
     },
-    "enable_fused_mc2": 2,
-    "mega_moe_max_tokens": 65535,
-    "enable_prefill_mc2": false,
-    "enable_shared_expert_dp": true,
     "multistream_overlap_shared_expert": false
   }' \
   --kv-transfer-config '{
@@ -510,10 +506,6 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
       "enable_static_kernel": false,
       "enable_super_kernel": false
     },
-    "enable_fused_mc2": 2,
-    "mega_moe_max_tokens": 65535,
-    "enable_prefill_mc2": false,
-    "enable_shared_expert_dp": true,
     "multistream_overlap_shared_expert": false,
     "scheduler_config": {"recompute_scheduler_enable": true}
   }' \
