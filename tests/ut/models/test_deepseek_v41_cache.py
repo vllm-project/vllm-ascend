@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+
+from vllm_ascend.utils import vllm_version_is
 
 pytest.importorskip(
     "vllm.transformers_utils.configs.deepseek_v41",
@@ -517,7 +520,10 @@ def test_upstream_entrypoint_and_admission_use_slot_reservation(runtime):
     assert _pool_bytes_per_block(runtime, groups) == page
     assert _max_memory_usage_bytes_from_groups(runtime, groups) == demand * page
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, config) == 100 / demand
-    scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    if vllm_version_is("0.35.0"):
+        scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    else:
+        scheduler_config = replace(config, kv_cache_tensors=[])
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, scheduler_config) == 100 / demand
 
 

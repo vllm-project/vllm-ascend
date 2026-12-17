@@ -53,6 +53,12 @@ def test_qsa_draft_indexer_metadata_graph_replay(compressed: bool, monkeypatch: 
         slot_mapping=torch.tensor([254, 511, 768], dtype=torch.int64, device=device),
     )
     captured = builder.build(0, metadata)
+    if compressed:
+        # Model-side LightningIndexer preparation binds persistent length buffers.
+        captured.qsa_compressed_lengths = torch.empty_like(metadata.seq_lens)
+        captured.qsa_residual_lengths = torch.empty_like(metadata.seq_lens)
+        captured.qsa_cu_seqlens_q = torch.empty_like(metadata.query_start_loc)
+        captured.qsa_num_live_tokens = metadata.num_actual_tokens
     builder.update_draft_decode_metadata(captured)
     torch.npu.synchronize()
 
@@ -70,3 +76,7 @@ def test_qsa_draft_indexer_metadata_graph_replay(compressed: bool, monkeypatch: 
         rebuilt = reference.build(0, metadata)
         for field in ("token_to_req", "logical_positions", "visible_blocks", "slot_mapping", "k_work_metadata"):
             torch.testing.assert_close(getattr(captured, field).cpu(), getattr(rebuilt, field).cpu(), rtol=0, atol=0)
+        if compressed:
+            torch.testing.assert_close(captured.qsa_compressed_lengths, rebuilt.seq_lens // 4, rtol=0, atol=0)
+            torch.testing.assert_close(captured.qsa_residual_lengths, rebuilt.seq_lens % 4, rtol=0, atol=0)
+            torch.testing.assert_close(captured.qsa_cu_seqlens_q, rebuilt.query_start_loc, rtol=0, atol=0)

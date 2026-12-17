@@ -18,7 +18,7 @@
 #
 import logging
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from copy import copy
 from typing import TYPE_CHECKING, Any
 
@@ -308,12 +308,17 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # TODO: Remove this workaround once the supported vLLM version preserves
         # uniform query lengths when rebuilding idle DP dummy batches:
         # https://github.com/vllm-project/vllm/pull/64878.
-        # An eager drafter only needs the agreed padded token count.
+        # Graphs can be disabled without setting enforce_eager on the drafter.
+        # Eager dispatch only needs the agreed padded token count.
         if (
             dummy_run
             and sync_state is not None
             and sync_state.uniform_token_count is not None
-            and (self.enable_adaptive_verification or self.speculative_config.enforce_eager)
+            and (
+                self.enable_adaptive_verification
+                or self.speculative_config.enforce_eager
+                or self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+            )
         ):
             sync_state = replace(sync_state, uniform_token_count=None)
         if attn_metadata is not None:
@@ -418,8 +423,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             raise ValueError(f"Unsupported attention backend: {self.attn_backend}")
 
     def _configure_decode_metadata_update(self) -> None:
+        use_model_update = False
         configure = getattr(self.model, "configure_draft_decode_metadata_update", None)
-        model_update_enabled = False
         if callable(configure):
             parallel_config = self.vllm_config.parallel_config
             enabled = (
@@ -431,11 +436,14 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 and not self.speculative_config.uses_dynamic_speculative_decoding()
                 and not get_ascend_config().sparse_kv_offload_config.enabled
             )
-            model_update_enabled = configure(self.attn_groups, enabled=enabled)
-
-        # The model configures the builders before the shared capability check.
+            use_model_update = configure(self.attn_groups, model_state=self.model_state, enabled=enabled)
         super()._configure_decode_metadata_update()
-        self._use_model_draft_metadata_update = model_update_enabled and self.supports_decode_metadata_update
+        self._use_model_draft_metadata_update = use_model_update and self.supports_decode_metadata_update
+
+    def _update_draft_decode_metadata(self, attn_metadata: dict[str, Any], num_reqs: int) -> None:
+        super()._update_draft_decode_metadata(attn_metadata, num_reqs)
+        if self._use_model_draft_metadata_update:
+            self.model.prepare_draft_decode_metadata(attn_metadata)
 
     def capture(self) -> None:
         self._eplb_dummy_run = True
@@ -478,14 +486,16 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if verification_width <= 1:
             return
 
-        # Capture all decode draft generation steps as a single graph.
+        # Match runtime dispatch: fused graph for in-place metadata updates,
+        # otherwise keep the existing merged multi-step decode graph.
         assert self.decode_cudagraph_manager is not None
         self.on_multi_step_decode_begin(self.max_num_reqs)
+        decode_fn = self._fused_multi_step_decode if self.supports_decode_metadata_update else self._multi_step_decode
         with (
             build_attn_metadata_wrapper(),
         ):
             self.decode_cudagraph_manager.capture(
-                self._run_fused_multi_step_decode if self._use_model_draft_metadata_update else self._multi_step_decode,
+                decode_fn,
                 self.model_state,
                 self.input_buffers,
                 self.block_tables,
@@ -534,28 +544,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 cudagraph_runtime_mode,
                 num_speculative_steps,
             )
-        if attn_metadata is not None:
+        if attn_metadata is not None and not self.supports_decode_metadata_update:
             self._update_decode_attn_metadata(attn_metadata, 1, num_reqs)
-
-    def _run_fused_multi_step_decode(
-        self,
-        num_reqs: int,
-        skip_attn: bool,
-        batch_desc: BatchExecutionDescriptor,
-        num_tokens_across_dp: torch.Tensor | None,
-        seq_lens_cpu_upper_bound: torch.Tensor,
-        num_speculative_steps: int,
-    ) -> None:
-        # Upstream refreshes the persistent block tables before FULL replay.
-        # The Ascend graph manager also needs the prepared draft request count.
-        with (
-            draft_metadata_request_count(self, num_reqs, reset_fia_lengths=False)
-            if self._use_model_draft_metadata_update and batch_desc.cg_mode == CUDAGraphMode.FULL
-            else nullcontext()
-        ):
-            super()._run_fused_multi_step_decode(
-                num_reqs, skip_attn, batch_desc, num_tokens_across_dp, seq_lens_cpu_upper_bound, num_speculative_steps
-            )
 
     def _multi_step_decode(
         self,
@@ -688,7 +678,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 metadata.attn_state = AscendAttentionState.DecodeOnly
             # Only draft decode steps (step > 0) update CPU-side lengths.
             # Step 0 is draft prefill and skips this decode update.
-            if step > 0:
+            if step > 0 and not self.supports_decode_metadata_update:
                 self._update_decode_attn_metadata(attn_metadata, step, num_reqs)
         return attn_metadata
 

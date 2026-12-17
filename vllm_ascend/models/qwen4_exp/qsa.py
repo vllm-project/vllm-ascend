@@ -58,8 +58,8 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
+from vllm_ascend.attention.mxfp_v_scale import QSAMXFPVScale, fill_mxfp_v_scale_cache
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     maybe_save_kv_layer_to_connector,
@@ -1446,11 +1446,29 @@ def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
         _qsa_full_graph_replay.reset(token)
 
 
+def _prepare_qsa_lengths_torch(
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    compressed_lengths: torch.Tensor,
+    residual_lengths: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    rows: int,
+    compress_ratio: int,
+) -> None:
+    requests = seq_lens.shape[0]
+    torch.div(seq_lens, compress_ratio, rounding_mode="floor", out=compressed_lengths[:requests])
+    torch.remainder(seq_lens, compress_ratio, out=residual_lengths[:requests])
+    torch.clamp(query_start_loc[: requests + 1], max=rows, out=cu_seqlens_q[: requests + 1])
+
+
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     supports_idle_dp_metadata = True
 
     # A replacement table invalidates the Union plan and its physical page IDs.
     supports_update_block_table = False
+
+    # Ascend QSA must rebuild draft plans and compressed lengths before replay.
+    supports_draft_decode_metadata_update = False
 
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
@@ -1473,12 +1491,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         if parallel is not None and parallel.decode_context_parallel_size > 1:
             return AttentionCGSupport.NEVER
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        parallel = getattr(vllm_config, "parallel_config", None)
-        if parallel is not None and parallel.decode_context_parallel_size > 1:
-            self.supports_draft_decode_metadata_update = False
 
     def prepare_step_metadata(
         self,
@@ -1555,16 +1567,14 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 int(layer.indexer.compress_ratio),
             )
         else:
-            # Metadata is prepared before graph replay. Keep persistent buffers
-            # and the same integer semantics when the optional fused op is absent.
-            lengths = compressed_metadata.seq_lens[:requests]
-            ratio = int(layer.indexer.compress_ratio)
-            torch.div(lengths, ratio, rounding_mode="floor", out=buffers["compressed_lengths"][:requests])
-            torch.remainder(lengths, ratio, out=buffers["residual_lengths"][:requests])
-            torch.clamp(
-                compressed_metadata.query_start_loc[: requests + 1],
-                max=rows,
-                out=buffers["cu_seqlens_q"][: requests + 1],
+            _prepare_qsa_lengths_torch(
+                compressed_metadata.seq_lens,
+                compressed_metadata.query_start_loc,
+                buffers["compressed_lengths"],
+                buffers["residual_lengths"],
+                buffers["cu_seqlens_q"],
+                rows,
+                int(layer.indexer.compress_ratio),
             )
         compressed_metadata.qsa_num_live_tokens = rows
         compressed_metadata.qsa_compressed_lengths = buffers["compressed_lengths"]
@@ -1917,6 +1927,18 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
             work[:, 0].copy_(torch.where(active, work_rows, -1))
             work[:, 1].copy_(torch.where(active, 0, -1))
 
+            compressed_lengths = getattr(metadata, "qsa_compressed_lengths", None)
+            if compressed_lengths is not None:
+                _prepare_qsa_lengths_torch(
+                    metadata.seq_lens,
+                    metadata.query_start_loc,
+                    compressed_lengths,
+                    metadata.qsa_residual_lengths,  # type: ignore[attr-defined]
+                    metadata.qsa_cu_seqlens_q,  # type: ignore[attr-defined]
+                    metadata.qsa_num_live_tokens,  # type: ignore[attr-defined]
+                    ratio,
+                )
+
 
 class AscendQSAIndexerBackend(QSAIndexerBackend):
     @staticmethod
@@ -2232,8 +2254,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self._qsa_model_dtype = vllm_config.model_config.dtype
             if use_mxfp4 and kv_role == "kv_producer":
                 union_restore.register_warmup(self, self._qsa_model_dtype)
-            # MRV2 assigns cache views directly. Protect the static V scale on owners and aliases.
-            self.static_kv_cache_components = (3,)
+            self.binds_materialized_kv_cache = True
             self.kv_cache_dtype = effective_cache_dtype
             self.kv_cache_torch_dtype = torch.uint8 if use_mxfp4 else torch.float8_e4m3fn
             self.impl.kv_cache_dtype = effective_cache_dtype
@@ -2389,9 +2410,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
     def _v_scale_view(self, cache: QSAKVCache | torch.Tensor) -> torch.Tensor:
         """Expose QSA channel pairs in the axis order expected by fill_mxfp_v_scale_cache."""
-        if isinstance(cache, torch.Tensor) or len(cache) != 4:
-            raise ValueError("QSA MX requires K/V and two scale caches")
-        pages = cache[3]
+        pages = cache[QSAMXFPVScale.cache_component]
         if resolve_qsa_kv_layout(cache[0])[1] == "PA_BNBD":
             pages = pages.transpose(1, 2)
         return pages.unflatten(-1, (self.head_dim // 16, 16, 2)).permute(0, 2, 3, 1, 4, 5)
@@ -2420,16 +2439,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 num_head_slots=2,
                 state_content_bytes=self.num_kv_heads * (self.head_dim + INT8_C8_SCALE_BYTES),
             )
-        get_spec = getattr(super(), "get_kv_cache_spec", None)
-        if get_spec is not None:
-            return get_spec(vllm_config)
         return super().get_kv_cache_config(vllm_config).spec
-
-    def get_mxfp_v_scale_cache_entry(self):
-        """Expose the GBSA scale storage in the axis order used by the page restorer."""
-        if not layer_kv_format(self).is_mx:
-            return None
-        return self.attn.v_cache_scale, self._v_scale_view(self.kv_cache), self._refresh_mxfp_v_scale
 
     def _main_fused_norm_rope_eligible(
         self,
@@ -2550,10 +2560,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
         if layer_kv_format(self).is_mx:
-            value_scale_cache = self._v_scale_view(kv_cache)
-            if not getattr(self, "kv_sharing_target_layer_name", None):
-                fill_mxfp_v_scale_cache(self.attn.v_cache_scale, value_scale_cache)
-        elif isinstance(kv_cache, torch.Tensor) and self.hisparse_cache is None:
+            QSAMXFPVScale.bind(self, kv_cache)
+            return
+
+        if isinstance(kv_cache, torch.Tensor) and self.hisparse_cache is None:
             # Core reserves both slots in every dense MTP cache block. GBSA
             # needs contiguous rows in each K and V page, even under BLNHC.
             num_blocks, _, block_size, head_width = kv_cache.shape

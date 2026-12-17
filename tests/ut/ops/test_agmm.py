@@ -19,6 +19,7 @@ def layer():
     with (
         patch.object(agmm, "get_ascend_device_type", return_value=AscendDeviceType.A3),
         patch.object(agmm.torch_npu, "npu_all_gather_base_mm", create=True),
+        patch.object(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", create=True),
     ):
         yield SimpleNamespace(
             custom_op=None,
@@ -34,6 +35,11 @@ def layer():
 def test_supported_tp(layer, tp):
     layer.tp_size = tp
     assert agmm.is_agmm_supported(layer) == (tp in (2, 4, 8))
+    with patch.object(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None):
+        assert not agmm.is_agmm_supported(layer)
+        layer.quant_method = AscendUnquantizedLinearMethod()
+        layer.weight = torch.empty(32, 256, dtype=torch.bfloat16)
+        assert agmm.is_agmm_supported(layer) == (tp in (2, 4, 8))
 
 
 def test_disabled_tp_resolves_to_single_rank(layer):
@@ -49,6 +55,7 @@ def test_unsupported_device(layer, device):
 
 
 def test_projection_requirements(layer):
+    layer.weight = torch.empty(32, 256, dtype=torch.float32)
     assert agmm.is_agmm_supported(layer)
     for attr, value in (
         ("input_size_per_partition", 255),

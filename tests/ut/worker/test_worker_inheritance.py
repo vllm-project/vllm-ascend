@@ -272,6 +272,7 @@ def worker_constructor(monkeypatch):
     def record(name):
         return Mock(side_effect=lambda *args, **kwargs: events.append(name))
 
+    monkeypatch.setattr(utils, "_potential_max_tokens", None)
     monkeypatch.setattr(utils, "adapt_patch", record("patches"))
     kda = ModuleType("vllm_ascend.patch.worker.patch_kda_recoverssm")
     kda.patch_kda_recoverssm = record("kda")  # type: ignore[attr-defined]
@@ -339,10 +340,12 @@ def worker_constructor(monkeypatch):
     )
 
 
-def construct_worker(setup, worker_class=None, cache_dtype="auto"):
+def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_encoder_only=False):
     import torch
 
     config = SimpleNamespace(
+        is_mm_encoder_only=is_mm_encoder_only,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
         model_config=SimpleNamespace(dtype=torch.float16),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         parallel_config=SimpleNamespace(
@@ -350,14 +353,13 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto"):
         ),
         gpu_iteration_timing=False,
         kernel_config=SimpleNamespace(ir_op_priority=SimpleNamespace(set_default=Mock())),
-        compilation_config=SimpleNamespace(ir_enable_torch_wrap=False),
+        compilation_config=SimpleNamespace(ir_enable_torch_wrap=False, cudagraph_capture_sizes=[]),
         profiler_config=SimpleNamespace(profiler="torch"),
         quant_config=object(),
     )
     for name in (
         "lora_config",
         "load_config",
-        "scheduler_config",
         "device_config",
         "speculative_config",
         "observability_config",
@@ -499,13 +501,26 @@ def xlite_worker_module(monkeypatch):
 
 
 @pytest.mark.parametrize("xlite", [False, True], ids=["default", "xlite"])
+def test_encoder_only_worker_token_capacity(worker_constructor, xlite_worker_module, xlite):
+    from vllm_ascend import utils
+
+    worker_constructor.ascend_config.xlite_graph_config = SimpleNamespace(enabled=xlite)
+    worker_cls = xlite_worker_module.XliteWorker if xlite else None
+    construct_worker(worker_constructor, worker_cls, is_mm_encoder_only=True)
+
+    if xlite:
+        assert utils.get_potential_max_tokens() == 4
+    else:
+        assert utils._potential_max_tokens is None
+
+
+@pytest.mark.parametrize("xlite", [False, True], ids=["default", "xlite"])
 def test_init_device_selects_runner_and_orders_registration(
     worker_constructor, monkeypatch, xlite_worker_module, xlite
 ):
     xlite_worker = xlite_worker_module
     device, runner = object(), object()
     worker = construct_worker(worker_constructor, xlite_worker.XliteWorker if xlite else None)
-    worker.vllm_config.is_mm_encoder_only = False
     if xlite:
         assert xlite_worker.XliteWorker.__bases__ == (worker_constructor.module.NPUWorker,)
         # Runner selection is the hook's job; the init_device skeleton stays inherited.
