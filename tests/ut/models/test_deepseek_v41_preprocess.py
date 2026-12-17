@@ -9,6 +9,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch_npu
+from vllm import envs
+from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+from vllm.model_executor.model_loader.reload.layerwise import record_metadata_for_reloading
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -47,6 +52,60 @@ def test_indexer_qw_selection(monkeypatch, case):
     vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=16384))
     layer = indexer.DeepseekV41Indexer(config, False, vllm_config, "indexer", 4, main_q_projection=main_q)
     assert layer.fused_prologue_qw is (kernel if case == "mxfp8" else None)
+    for projection in (index_q, weights_proj):
+        assert getattr(projection, "skip_weight_nz_conversion", False) is (case == "mxfp8")
+
+
+@pytest.mark.parametrize("reload_mode", ["direct", "layerwise"])
+def test_indexer_qw_reload_preserves_linear_layout_and_graph_inputs(monkeypatch, reload_mode):
+    from vllm_ascend.models.deepseek_v41 import indexer
+
+    # A format cast allocates distinct storage on the device.
+    def format_cast(tensor, fmt):
+        assert fmt == indexer.ACL_FORMAT_FRACTAL_NZ
+        return tensor.contiguous().clone()
+
+    monkeypatch.setattr(torch_npu, "npu_format_cast", format_cast)
+    layer = indexer.DeepseekV41Indexer.__new__(indexer.DeepseekV41Indexer)
+    torch.nn.Module.__init__(layer)
+    layer.n_heads, layer.width, layer.rope_width = 2, 3, 2
+    layer.weights_scale = 1.0
+    layer.fused_prologue_qw = Mock()
+    layer.wq_b = torch.nn.Module()
+    layer.weights_proj = torch.nn.Module()
+    # Use the post-linear shapes. Only the QW hook changes the layout under test.
+    layer.wq_b.weight = torch.nn.Parameter(torch.zeros(4, 6))
+    layer.wq_b.weight_scale = torch.nn.Parameter(torch.zeros(1, 6, 2, dtype=torch.uint8), requires_grad=False)
+    layer.weights_proj.weight = torch.nn.Parameter(torch.zeros(2, 4, dtype=torch.bfloat16))
+    config = SimpleNamespace(dtype=torch.bfloat16, quantization=None, word_embeddings_untied_by_checkpoint=False)
+    monkeypatch.setattr(envs, "VLLM_RELOAD_MODE", reload_mode)
+    for param in layer.parameters():
+        param.weight_loader = default_weight_loader
+    if reload_mode == "layerwise":
+        record_metadata_for_reloading(layer)
+    original = [(p.data_ptr(), p.shape, p.stride()) for p in layer.parameters()]
+    rope = torch.zeros(1, layer.rope_width)
+    with torch.no_grad():
+        process_weights_after_loading(layer, config, torch.device("cpu"))
+        layer.project_fused(None, None, None, rope, rope)
+        args = layer.fused_prologue_qw.call_args.args
+        captured = [args[i].data_ptr() for i in (2, 3, 5)]
+        for step in (1, 2):
+            start_reload(layer)
+            # Layerwise processing can replace a module's parameter dictionary during a load.
+            for param in list(layer.parameters()):
+                value = torch.arange(param.numel()).reshape(param.shape).to(param.dtype) + step
+                param.weight_loader(param, value)
+            finish_reload(layer, config, torch.device("cpu"))
+            assert [(p.data_ptr(), p.shape, p.stride()) for p in layer.parameters()] == original
+            layer.project_fused(None, None, None, rope, rope)
+            _, _, wqb, ww, _, qw_scale, *_ = layer.fused_prologue_qw.call_args.args
+            assert [t.data_ptr() for t in (wqb, ww, qw_scale)] == captured
+            assert ww.data_ptr() != layer.weights_proj.weight.data_ptr()
+            assert torch.equal(wqb, layer.wq_b.weight.T)
+            assert torch.equal(ww, layer.weights_proj.weight)
+            assert torch.equal(qw_scale, layer.wq_b.weight_scale.transpose(0, 1))
+            assert ww[0, 0] == step
 
 
 def test_dsa_v41_custom_op_forwards_its_output_buffer(monkeypatch):
