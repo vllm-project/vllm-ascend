@@ -115,6 +115,13 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen4ExpForConditionalGeneration",
     }
 )
+_STEP3P7_FLASH_ATTN_ARCHITECTURES = frozenset(
+    {
+        "Step3p5ForCausalLM",
+        "Step3p7ForConditionalGeneration",
+        "Step3p5MTP",
+    }
+)
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
 
 
@@ -2237,9 +2244,11 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         "DSparkMiniMaxDraftModel",
     }.intersection(spec.draft_model_config.architectures or ()):
         return _validate_minimax_dspark_flash_attn(config, selector)
-    if "Qwen3ForCausalLM" not in (
-        config.model_config.hf_config.architectures or ()
-    ) and not _is_supported_flash_attn_draft(spec, model_tag):
+    if (
+        "Qwen3ForCausalLM" not in (config.model_config.hf_config.architectures or ())
+        and not _uses_step3p7_flash_attn(config)
+        and not _is_supported_flash_attn_draft(spec, model_tag)
+    ):
         return False
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -2258,6 +2267,12 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
             or selector.use_per_head_quant_scales
         )
     )
+
+
+def _uses_step3p7_flash_attn(config) -> bool:
+    """Select CANN FlashAttn for Step3.7 targets and their MTP draft."""
+    architectures = config.model_config.hf_config.architectures or ()
+    return bool(_STEP3P7_FLASH_ATTN_ARCHITECTURES.intersection(architectures))
 
 
 def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
