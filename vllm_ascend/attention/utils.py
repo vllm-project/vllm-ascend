@@ -27,8 +27,6 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_compat import (
-    CrossAttentionSpec,
-    FullAttentionSpec,
     SlidingWindowMLASpec,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
@@ -353,7 +351,7 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
     return bool(pa_shape_list) if runtime_shape is None else runtime_shape in pa_shape_list
 
 
-def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
+def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
     """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
     # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
@@ -775,16 +773,27 @@ def _select_seq_lens(
 
     Defaults to the CPU mirror: ``_seq_lens_cpu`` is always available and
     updated during draft iterations, while ``seq_lens_cpu`` is None in async
-    spec decode mode. Cross-attention and generic parallel drafting override
-    this with the NPU ``seq_lens``; the one exception is DSpark on the GLM5.2
-    family, whose CPU mirror carries the same post-rejection-sampling lengths
-    across draft iterations, so building from it skips the NPU->CPU sync at
-    ``seq_lens.tolist()`` in the metadata build.
+    spec decode mode. Cross-attention prefers ``seq_lens_cpu_upper_bound``
+    (populated from the original encoder lengths by ``CrossAttentionBuilder``
+    even when decode rows are zeroed in ``encoder_seq_lens_cpu``), avoiding an
+    NPU->CPU sync at ``seq_lens.tolist()`` while ``seq_lens_gpu`` keeps the
+    device tensor. Generic parallel drafting overrides with the NPU
+    ``seq_lens``; the one exception is DSpark on the GLM5.2 family, whose CPU
+    mirror carries the same post-rejection-sampling lengths across draft
+    iterations.
     """
-    # Prefer _seq_lens_cpu (always available, updated during draft
-    # iterations) over seq_lens_cpu (None in async spec decode mode).
     model_config = vllm_config.model_config
     num_reqs = common_attn_metadata.num_reqs
+    if common_attn_metadata.encoder_seq_lens is not None or common_attn_metadata.encoder_seq_lens_cpu is not None:
+        # CrossAttentionBuilder populates seq_lens_cpu_upper_bound from the
+        # original encoder lengths even when it zeroes decode rows in
+        # encoder_seq_lens_cpu for slot mapping.
+        if common_attn_metadata.seq_lens_cpu_upper_bound is not None:
+            return common_attn_metadata.seq_lens_cpu_upper_bound[:num_reqs]
+        return common_attn_metadata.seq_lens
+
+    # Prefer _seq_lens_cpu (always available, updated during draft
+    # iterations) over seq_lens_cpu (None in async spec decode mode).
     if common_attn_metadata._seq_lens_cpu is not None:
         seq_lens = common_attn_metadata._seq_lens_cpu[:num_reqs]
     elif common_attn_metadata.seq_lens_cpu is not None:
@@ -792,8 +801,6 @@ def _select_seq_lens(
     else:
         seq_lens = common_attn_metadata.seq_lens[:num_reqs].to("cpu")
 
-    if isinstance(kv_cache_spec, CrossAttentionSpec):
-        seq_lens = common_attn_metadata.seq_lens
     if speculative_config is not None:
         # vLLM #63373 moved this capability off the deprecated legacy field.
         parallel_drafting = speculative_config.speculator_config.parallel_drafting

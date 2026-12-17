@@ -44,7 +44,7 @@ from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
 QFA_INT8_GQA_QUANT_MODE = 12
 QFA_INT8_SCALE_LEVEL = 127.0
@@ -77,7 +77,7 @@ def qfa_int8_page_size_bytes(num_kv_heads: int, block_size: int, head_dim: int) 
     return k_elems + v_elems + 4 * kd_elems
 
 
-def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
+def qfa_int8_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     """Budget the K descale into the page so the planner sizes the pool.
 
     Mirrors mxfp_cache_spec: keep the real D and the scheduler block size,
