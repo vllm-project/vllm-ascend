@@ -1131,6 +1131,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         AscendSwigluStepAndMul,
     )
     from vllm_ascend.ops.bailing_moe_linear_attn import AscendBailingMoELinearAttention
+    from vllm_ascend.ops.bailing_moe_v3_kda import AscendBailingMoeV3KimiDeltaAttention
     from vllm_ascend.ops.conv import AscendConv3dLayer
     from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
     from vllm_ascend.ops.fused_moe.gate_linear import AscendGateLinear
@@ -1192,6 +1193,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         "RelPosAttention": AscendRelPosAttention,
         "CustomQwen2Decoder": AscendCustomQwen2Decoder,
         "BailingMoELinearAttention": AscendBailingMoELinearAttention,
+        "BailingMoeV3KimiDeltaAttention": AscendBailingMoeV3KimiDeltaAttention,
         "MoERunner": AscendMoERunner,
         "RoutedExperts": AscendRoutedExperts,
         "GateLinear": AscendGateLinear,
