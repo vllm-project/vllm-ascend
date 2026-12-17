@@ -13,6 +13,7 @@ from typing import Any
 
 import msgspec
 import numpy as np
+import numpy.typing as npt
 import zmq
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
@@ -200,7 +201,7 @@ class MembPullReadThread(threading.Thread):
                 return
             finally:
                 self.ready_event.set()
-            decoder = msgspec.msgpack.Decoder(type=tuple)
+            decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
             encoder = msgspec.msgpack.Encoder()
             while not self._stop_event.is_set():
                 try:
@@ -764,8 +765,8 @@ class MembPullReadThread(threading.Thread):
             p_main_block_ids[start - main_start_block : end - main_start_block],
             dtype=np.int64,
         )
-        dst_blocks = np.arange(start, end, dtype=np.int64)
-        dst_tokens = dest.pool_slot * state.topk_row_tokens + dst_blocks * state.block_size
+        dst_blocks: npt.NDArray[np.int64] = np.arange(start, end, dtype=np.int64)
+        dst_tokens: npt.NDArray[np.int64] = dest.pool_slot * state.topk_row_tokens + dst_blocks * state.block_size
         partial = np.minimum(dest.kv_tokens - dst_blocks * state.block_size, state.block_size)
         for p_base, p_block_len, token_bytes, topk_base in (
             (int(layer["p_k_base"]), p_k_len, token_bytes_k, state.topk_k_bases[offload_id]),

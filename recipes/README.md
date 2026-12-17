@@ -11,6 +11,14 @@ The [recipes renderer](https://github.com/vllm-project/recipes) owns the site,
 command builder, JSON API, schema, and shared vocabulary. Adding this
 directory does not register a website source or change published pages.
 
+## Overlay templates
+
+Start with the [English template](recipe-overlay-template.yaml) or the
+[Chinese template](recipe-overlay-template.zh-CN.yaml). Both use the same
+example IDs. Copy the active A01 example into the overlay for your model,
+replace the placeholders, and merge only the sections you need. The renderer
+skips these templates when it assembles published recipes.
+
 ## Layout and ownership
 
 ```text
@@ -92,6 +100,11 @@ node scripts/validate-source.mjs --source vllm-ascend --dir /path/to/vllm-ascend
 Use a disposable checkout because the validator writes and removes
 `.content/validate`. Clear inherited `RECIPES_*` overrides when reproducing CI.
 Static validation does not establish NPU correctness or performance.
+
+The subsequent `Ascend configuration` job checks effective NPU installation and
+serving settings against the PR target branch through the local
+`_recipes_validate_ascend.yaml` reusable workflow. See the [checker guide](tools/README.md)
+for its rules, baseline policy, local commands and coverage limits.
 
 ## Pull request previews
 

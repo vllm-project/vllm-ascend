@@ -14,6 +14,8 @@
 
 """Ascend wrapper for Qwen3.8-Flash-Next MTP."""
 
+from collections.abc import Iterable
+from copy import copy
 from typing import Any
 
 import regex as re
@@ -22,12 +24,54 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.config import iter_rope_parameters
+
+from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
-from . import model as _model  # noqa: F401
+from .model import filter_skipped_qsa_scales
+from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
-_MTP_LAYER_PREFIX = re.compile(r"^mtp\.layers\.(\d+)(?=\.)")
+_MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
+
+
+def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
+    """Size Qwen4Exp's MTP RoPE cache for the target position space."""
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is None:
+        return
+
+    draft_model_config = speculative_config.draft_model_config
+    target_model_config = speculative_config.target_model_config
+    if draft_model_config is None or target_model_config is None:
+        return
+
+    architectures = set(draft_model_config.architectures or ())
+    if QWEN4_MTP_ARCHITECTURES.isdisjoint(architectures):
+        return
+
+    draft_text_config = draft_model_config.hf_text_config
+    draft_max_position_embeddings = getattr(
+        draft_text_config,
+        "max_position_embeddings",
+        None,
+    )
+    target_max_model_len = target_model_config.max_model_len
+    if draft_max_position_embeddings is None or draft_max_position_embeddings >= target_max_model_len:
+        return
+
+    # Dict-style target HF overrides are not applied to the nested MTP draft.
+    # Only grow Qwen4Exp's plain RoPE cache; copying target YaRN parameters would
+    # change the draft's rotary frequencies rather than just its cache capacity.
+    if not all(params.get("rope_type", "default") == "default" for params in iter_rope_parameters(draft_text_config)):
+        return
+
+    draft_text_config.max_position_embeddings = target_max_model_len
+    draft_model_config.max_model_len = max(
+        draft_model_config.max_model_len,
+        target_max_model_len,
+    )
 
 
 def _remap_modelslim_mtp_layer_ids(
@@ -60,7 +104,16 @@ def _remap_modelslim_mtp_layer_ids(
             count=1,
         )
 
-    quant_config.quant_description = {remap_name(name): description for name, description in quant_description.items()}
+    remapped: dict[str, Any] = {}
+    for name, description in quant_description.items():
+        new_name = remap_name(name)
+        if new_name != name and new_name in quant_description:
+            continue
+        remapped[new_name] = description
+    quant_config.quant_description = remapped
+    refresh = getattr(quant_config, "_add_kvcache_quant_metadata", None)
+    if callable(refresh):
+        refresh()
 
 
 _upstream_make_draft_vllm_config = upstream_mtp._make_draft_vllm_config
@@ -69,16 +122,38 @@ _upstream_make_draft_vllm_config = upstream_mtp._make_draft_vllm_config
 def _make_draft_vllm_config(
     vllm_config: VllmConfig,
     mtp_start_layer_idx: int,
+    num_mtp_layers: int | None = None,
 ) -> VllmConfig:
-    draft_vllm_config = _upstream_make_draft_vllm_config(
-        vllm_config,
-        mtp_start_layer_idx,
-    )
-    num_mtp_layers = getattr(
-        vllm_config.model_config.hf_text_config,
-        "mtp_num_hidden_layers",
-        1,
-    )
+    # Run before the Qwen4Exp MTP layers construct their rotary embeddings so
+    # graph capture cannot retain an undersized cache.
+    _align_qwen4_exp_mtp_position_cache(vllm_config)
+    if getattr(vllm_config.cache_config, "use_replayssm", False) or getattr(
+        vllm_config.cache_config, "use_kda_recoverssm", False
+    ):
+        # Qwen4 MTP has only QSA self-attention layers and no GDN/Mamba state.
+        # Isolate target ReplaySSM flags before upstream replace(..., model_config=draft)
+        # re-runs VllmConfig.validate_mamba_cached_kernel on the draft architecture.
+        draft_cache_config = copy(vllm_config.cache_config)
+        draft_cache_config.use_replayssm = False
+        draft_cache_config.use_kda_recoverssm = False
+        vllm_config = copy(vllm_config)
+        vllm_config.cache_config = draft_cache_config
+    if num_mtp_layers is None:
+        draft_vllm_config = _upstream_make_draft_vllm_config(
+            vllm_config,
+            mtp_start_layer_idx,
+        )
+        num_mtp_layers = getattr(
+            vllm_config.model_config.hf_text_config,
+            "mtp_num_hidden_layers",
+            1,
+        )
+    else:
+        draft_vllm_config = _upstream_make_draft_vllm_config(
+            vllm_config,
+            mtp_start_layer_idx,
+            num_mtp_layers,
+        )
     _remap_modelslim_mtp_layer_ids(
         draft_vllm_config.quant_config,
         mtp_start_layer_idx,
@@ -92,6 +167,9 @@ upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config
 
 class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor):
     """Qwen4Exp predictor adapted to Ascend's local PP drafter layout."""
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
 
     def forward(
         self,
@@ -108,10 +186,11 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         if positions.ndim > 1:
             positions = positions[0]
 
-        # Ascend PP loads the local MTP drafter on the last target stage. It is
-        # therefore the first logical draft stage even though the global PP
-        # coordinator reports that it is not the first target stage.
-        if get_pp_group().is_first_rank or intermediate_tensors is None:
+        # The V2 speculator builds the complete local drafter on the last
+        # target PP rank. Follow the upstream Qwen4Exp contract: the absence
+        # of transported intermediates identifies that local drafter entry,
+        # independently of the global target-model PP rank.
+        if intermediate_tensors is None:
             assert hidden_states is not None
             if inputs_embeds is None:
                 assert input_ids is not None
@@ -132,6 +211,10 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         layer = self.layers[current_step_idx]
+        # Match the upstream transport contract: the drafter boundary is
+        # full-token, and HC SP owns the local shard independently of MoE SP.
+        if self.use_hc_sequence_parallel:
+            hidden_states = sp_shard(hidden_states)
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
             prev_block_output=None,
@@ -148,6 +231,13 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         multi_hidden, sample_hidden_states, _ = self.hyper_connection_mixer.combine_and_mix(
             hidden_states, block_output, injection
         )
+        if self.use_hc_sequence_parallel:
+            full_num_tokens = positions.shape[-1]
+            multi_hidden_size = multi_hidden.shape[-1]
+            gathered_hidden = sp_all_gather(torch.cat((multi_hidden, sample_hidden_states), dim=-1))[:full_num_tokens]
+            multi_hidden, sample_hidden_states = gathered_hidden.split((multi_hidden_size, hidden_size), dim=-1)
+            multi_hidden = multi_hidden.contiguous()
+            sample_hidden_states = sample_hidden_states.contiguous()
         return sample_hidden_states, multi_hidden
 
 
@@ -157,6 +247,34 @@ upstream_mtp.Qwen4ExpMultiTokenPredictor = AscendQwen4ExpMultiTokenPredictor
 
 class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        cache_config = self.vllm_config.cache_config
+        if cache_config.cache_dtype == "mxfp8" and cache_config.kv_cache_dtype_skip_layers:
+            # The checkpoint numbers MTP layers locally. Use the constructed
+            # layer's dtype, which already accounts for global skip-layer IDs.
+            skipped_scales = {
+                f"model.layers.{idx}.self_attn.{suffix}"
+                for idx, layer in enumerate(self.model.layers)
+                if layer.self_attn.kv_cache_dtype == "auto"
+                for suffix in ("fa_v.scale", "attn.v_cache_scale")
+            }
+            if skipped_scales:
+                weights = (
+                    (name, tensor)
+                    for name, tensor in weights
+                    if not name.endswith((".fa_v.scale", ".attn.v_cache_scale"))
+                    or upstream_mtp._remap_mtp_weight_name(name) not in skipped_scales
+                )
+        return super().load_weights(weights)
+
+    def process_weights_after_loading(self) -> None:
+        from .hc_fused import prepare_model_textgr_weights
+
+        parent_hook = getattr(super(), "process_weights_after_loading", None)
+        if parent_hook is not None:
+            parent_hook()
+        prepare_model_textgr_weights(self)
 
     def embed_input_ids(
         self,

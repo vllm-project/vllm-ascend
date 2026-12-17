@@ -115,7 +115,7 @@ def create_ascend_mooncake_embedding_store_client(
     except ImportError as error:
         raise ImportError("Install mooncake with Store support to enable cross_encoder_cache.") from error
 
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import rdma_utils
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
 
     store = MooncakeDistributedStore()
     local_hostname = rdma_utils.get_requester_local_hostname(get_ip())

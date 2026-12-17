@@ -8,7 +8,6 @@ _envs: &envs
   HCCL_OP_EXPANSION_MODE: "AIV"
   TASK_QUEUE_ENABLE: "1"
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
-  VLLM_ASCEND_ENABLE_FUSED_MC2: "1"
   VLLM_ASCEND_ENABLE_FLASHCOMM1: "1"
 _server_cmd: &server_cmd
   - "--port"
@@ -78,8 +77,6 @@ test_cases:
       <<: *envs
     server_cmd: *server_cmd
     server_cmd_extra:
-      - "--decode-context-parallel-size"
-      - "2"
       - "--max-num-batched-tokens"
       - "32000"
       - "--max-num-seqs"

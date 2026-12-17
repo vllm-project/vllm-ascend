@@ -61,6 +61,11 @@ from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 
+from vllm_ascend.models.qwen_gdn_recoverssm import (
+    gdn_mamba_state_dtype_from_config,
+    gdn_mamba_state_shape_from_config,
+)
+
 # Marker stored in the mm_kwargs dicts produced by select_encoder_cudagraph_items
 # once device-side preprocessing has been applied. The graph manager re-packs
 # sub-batches (and the DP path re-selects rank-local subsets), so without this
@@ -184,6 +189,13 @@ class AscendQwen3_5MoeProcessingInfo(_AscendProcessorMixin, Qwen3_5MoeProcessing
 
 
 class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
+    def __init__(self, info, dummy_inputs):
+        super().__init__(info, dummy_inputs)
+        # Pruned frames carry their own markers. Opt into upstream's wrapper-first
+        # matching (with bare-token fallback) on Transformers < 5.25 only.
+        if getattr(self, "_expands_only_video_token", False) and info.ctx.get_mm_config().get_video_pruning_spec():
+            self._expands_only_video_token = False
+
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
         config = dict(super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs))
         if "image_hw" not in hf_inputs:
@@ -394,7 +406,13 @@ class _AscendVLPreprocessMixin:
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5ForConditionalGeneration):
-    pass
+    @classmethod
+    def get_mamba_state_shape_from_config(cls, config):
+        return gdn_mamba_state_shape_from_config(config)
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(cls, config):
+        return gdn_mamba_state_dtype_from_config(config)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -403,4 +421,10 @@ class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5For
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5MoeForConditionalGeneration):
-    pass
+    @classmethod
+    def get_mamba_state_shape_from_config(cls, config):
+        return gdn_mamba_state_shape_from_config(config)
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(cls, config):
+        return gdn_mamba_state_dtype_from_config(config)
