@@ -183,7 +183,7 @@ for output in outputs:
 
 ## Scheduling Limitations
 
-Chunked prefill, prefix caching, and request preemption (eviction and recomputation) are not supported with batch invariance.
+Outside the experimental Qwen4 path below, chunked prefill, prefix caching, and request preemption (eviction and recomputation) are not supported with batch invariance.
 
 These scheduling features are not disabled automatically. You must explicitly disable chunked prefill and prefix caching in your configuration, and pair the chunked prefill disabling with a KV cache block size of 128 — pass `--block-size 128` together with `--no-enable-chunked-prefill` when starting the server, or `block_size=128` together with `enable_chunked_prefill=False` for offline inference — as shown in the examples above.
 
@@ -194,6 +194,18 @@ Request preemption is triggered when the KV cache runs out: the preempted reques
 - Increase `--gpu-memory-utilization` to leave more memory for the KV cache.
 
 Use the startup logs (`NPU KV cache size` and `Maximum concurrency for ... tokens per request`) to size your workload against the KV cache capacity, and watch the engine stats: `NPU KV cache usage` approaching 100% signals imminent preemption. See the [preemption FAQ](../../faqs.md#22-why-does-tpot-increase-drastically-as-concurrency-grows) for details.
+
+### Experimental Qwen4 scheduling check
+
+For the 40-layer Qwen4-35B-A3B BF16 model on Ascend 950, `VLLM_BATCH_INVARIANT=1` selects the decode recurrence for Gated Delta Network (GDN) prefill and uses one logical query per attention row. A token replayed during prefill then follows the same attention path as a decoded token. This can increase prefill latency.
+
+Use the unquantized model and BF16 cache, without speculative decoding, context parallelism, HiSparse, or internal GDN prefill checkpoints. The check uses text inputs, eager execution, and tensor parallelism of four. From the repository root, run:
+
+```bash
+VLLM_BATCH_INVARIANT=1 python examples/rl/qwen4_batch_invariance.py --model /path/to/Qwen4-35B-A3B
+```
+
+The check compares greedy token IDs and the FP32 bits of their selected log probabilities. It replays a generated prefix as input, changes the prefill budget available to the request by adding a companion, checks for a nonzero prefix-cache hit, and preempts a running request through the scheduler. A missing cache hit or preemption fails the check. This tests prefill and decode in one engine. It does not exercise cache transfer between separate engines.
 
 ## Tested Models
 
