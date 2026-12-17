@@ -1,0 +1,5 @@
+pr: 26167
+entries:
+  - category: feature
+    text: Added prefill context parallelism for INT8 grouped-query attention on A3 with QK_INT8_DYNAMIC_V_INT8 checkpoints and `--kv-cache-dtype int8`.
+    hardware: [A3]
