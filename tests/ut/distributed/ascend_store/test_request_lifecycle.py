@@ -238,6 +238,11 @@ class BytePoolingSession:
         )
         config.scheduler_config.max_model_len = 1024
         config.cache_config.num_gpu_blocks = num_blocks
+        if use_layerwise:
+            # The session drives layerwise transfers directly through a
+            # synthetic backend, without attention hooks; opt out of the
+            # plain-attention layerwise gate, which keys on architectures.
+            config.model_config.hf_config.architectures = []
         block_size, hash_size = resolve_kv_cache_block_sizes(self.plan, config)
         self.plan = make_resolved_cache_config(config, self.plan)
         self.worker = KVConnectorFactory.create_connector(config, KVConnectorRole.WORKER, self.plan)
