@@ -46,6 +46,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     window_candidates,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import sparse_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import _LATENT, _ROPE
 from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
     empty_packed_c8_rows,
     gather_compact_c8_packed_rows,
@@ -526,23 +527,22 @@ class _SparsePrefillAttention:
 _PREFILL_QUERY_CHUNK = 64
 _WINDOW_PREFILL_QUERY_CHUNK = 128
 
-# Fixed MiB budgets for individual FP32 tensors, independent of TP and layer dimensions.
-_DENSE_PREFILL_MAX_SCORE_MIB = 64
-_SPARSE_PREFILL_MAX_HISTORY_MIB = 18
-_SPARSE_PREFILL_MAX_GATHER_MIB = 288
-_WINDOW_PREFILL_MAX_GATHER_MIB = 144
+# At full recall width, count one query row per token and local head.
+_DENSE_PREFILL_QUERY_ROWS = 8192
+# History counts distinct tokens. Gathers count every selected KV row, including repeats.
+_SPARSE_PREFILL_MAX_HISTORY_LEN = 8192
+_SPARSE_PREFILL_MAX_GATHER_ROWS = 131_072
+_WINDOW_PREFILL_MAX_GATHER_ROWS = 65_536
 
 
-def _fp32_element_limit(budget_mib):
-    """Convert a MiB budget to a count of four-byte FP32 elements."""
-    return budget_mib * (1024**2 // 4)
+def _prefill_kv_row_limit(layer, c8_rows):
+    """Scale a length in decoded C8 rows to the actual KV width of this layer."""
+    return c8_rows * (_LATENT + _ROPE) // layer.kv_width
 
 
-def _prefill_gather_chunk(layer, max_queries, keys_per_query, budget_mib):
-    """Size a [queries, keys, KV width] gather using the current layer's dimensions."""
-    elements_per_query = keys_per_query * layer.kv_width
-    rows_in_budget = _fp32_element_limit(budget_mib) // max(1, elements_per_query)
-    return max(1, min(max_queries, rows_in_budget))
+def _prefill_gather_chunk(layer, max_queries, keys_per_query, max_rows):
+    rows = _prefill_kv_row_limit(layer, max_rows)
+    return max(1, min(max_queries, rows // max(1, keys_per_query)))
 
 
 def _dense_prefill_chunk(layer, seq_len):
@@ -553,7 +553,7 @@ def _dense_prefill_chunk(layer, seq_len):
     # Match the width of window_candidates, including short requests.
     window_keys = min(seq_len, layer.window)
     limit = _WINDOW_PREFILL_QUERY_CHUNK if window_keys <= max_chunk_keys else QUERY_CHUNK
-    return _prefill_gather_chunk(layer, limit, window_keys, _WINDOW_PREFILL_MAX_GATHER_MIB)
+    return _prefill_gather_chunk(layer, limit, window_keys, _WINDOW_PREFILL_MAX_GATHER_ROWS)
 
 
 def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
@@ -561,12 +561,11 @@ def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
     candidates = (layer.indexer.budget + 1) * layer.indexer.ratio
     # Skip the extra index_select when a full read would fetch as many rows or more.
     candidate_reads = num_queries * candidates
-    history_elements = seq_len * layer.kv_width
-    reuse = candidate_reads > seq_len and history_elements <= _fp32_element_limit(_SPARSE_PREFILL_MAX_HISTORY_MIB)
+    reuse = candidate_reads > seq_len and seq_len <= _prefill_kv_row_limit(layer, _SPARSE_PREFILL_MAX_HISTORY_LEN)
     # C8 Lightning Indexer dispatch requires a full QUERY_CHUNK tile.
     if use_c8_indexer:
         return reuse, QUERY_CHUNK
-    chunk = _prefill_gather_chunk(layer, _PREFILL_QUERY_CHUNK, candidates, _SPARSE_PREFILL_MAX_GATHER_MIB)
+    chunk = _prefill_gather_chunk(layer, _PREFILL_QUERY_CHUNK, candidates, _SPARSE_PREFILL_MAX_GATHER_ROWS)
     return reuse, chunk
 
 
@@ -584,8 +583,9 @@ def _use_dense_prefill_gemm(layer, query, kv):
         case (num_queries, local_heads, query_width), (num_keys, kv_width):
             if query_width != layer.kv_width or kv_width < layer.kv_width:
                 return False
-            score_elements = local_heads * num_queries * num_keys
-            return score_elements <= _fp32_element_limit(_DENSE_PREFILL_MAX_SCORE_MIB)
+            query_rows = local_heads * num_queries
+            candidate_len = (BUDGET + 1) * RATIO
+            return query_rows * num_keys <= _DENSE_PREFILL_QUERY_ROWS * candidate_len
         case _:
             return False
 
