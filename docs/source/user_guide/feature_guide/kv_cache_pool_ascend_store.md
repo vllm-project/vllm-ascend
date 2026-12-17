@@ -62,6 +62,20 @@ For non-layerwise whole-block transfers, adjacent MLA components sharing one bac
 
 This bulk fast path uses physical-page-major object contents instead of the previous component-major segmented contents. A fresh namespace is required even when upgrading from the earlier segmented version of this fix. Writers and readers must agree on transfer mode and cache layout; do not share these objects with layerwise readers or workers using a different component layout.
 
+### Recurrent checkpoints with local prefix caching disabled
+
+For hybrid models such as GLM-5.3-Flash, `--no-enable-prefix-caching` disables
+local HBM prefix lookups. With the hybrid KV cache manager enabled,
+`AscendStoreConnector` can still save recurrent checkpoints for external
+reuse, either directly or as a member of `MultiConnector`. This path excludes
+the `extract_hidden_states` speculative method.
+
+A reusable prefix needs both the attention pages and the recurrent state
+at the same boundary. Prefill may end a chunk at that boundary to save the
+checkpoint. For example, with a 2,176-token block and DCP4, the common
+boundary is 8,704 tokens. A request with 14,756 prompt tokens can therefore
+save a checkpoint at 8,704 before computing its remaining 6,052 tokens.
+
 ### Prefix Cache Retention
 
 Configure retention with the upstream vLLM argument `--prefix-cache-retention-interval`.
