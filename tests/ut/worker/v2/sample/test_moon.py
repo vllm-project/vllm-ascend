@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
@@ -27,14 +27,18 @@ class TestMoon(TestCase):
             )
 
         self.args = (tensor((2, 248320), torch.float32), tensor((2,), torch.int32), tensor((2,), torch.float32))
-        self.npu = SimpleNamespace(device=lambda _: nullcontext(), is_current_stream_capturing=lambda: False)
+        # make_fx may lazily import the real device interface during tracing.
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        self.npu = getattr(torch, "npu", SimpleNamespace())
+        if not hasattr(torch, "npu"):
+            patches.enter_context(patch.object(torch, "npu", self.npu, create=True))
+        patches.enter_context(patch.object(self.npu, "device", lambda _: nullcontext(), create=True))
+        patches.enter_context(patch.object(self.npu, "is_current_stream_capturing", lambda: False, create=True))
         self.op = Mock()
         self.stock = Mock()
         self.ops = SimpleNamespace(_try_moon=self.op)
-        for target, name, value in ((torch, "npu", self.npu), (torch.ops, "_C_ascend", self.ops)):
-            patcher = patch.object(target, name, value, create=True)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patches.enter_context(patch.object(torch.ops, "_C_ascend", self.ops, create=True))
 
     def test_batch_status(self):
         cases = (
