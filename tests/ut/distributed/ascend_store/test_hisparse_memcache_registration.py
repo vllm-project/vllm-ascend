@@ -748,7 +748,11 @@ def hisparse_pool(request):
 
 @pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
 @pytest.mark.parametrize("hisparse_pool", [{}, {"backend": "mooncake"}], indirect=True, ids=["default", "explicit"])
-def test_hisparse_accepts_mooncake_staging(role, hisparse_pool):
+def test_hisparse_accepts_mooncake_ub_ctp(role, hisparse_pool, monkeypatch):
+    monkeypatch.setenv(
+        "ASCEND_GLOBAL_RESOURCE_CONFIG",
+        '{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub_ctp"}',
+    )
     config, cache, scheduler, worker = hisparse_pool
     connector = AscendStoreConnector(config, role, cache)
     assert connector.backend_name == "mooncake"
@@ -758,6 +762,30 @@ def test_hisparse_accepts_mooncake_staging(role, hisparse_pool):
     else:
         assert connector.connector_worker is worker.return_value
         scheduler.assert_not_called()
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize("hisparse_pool", [{}], indirect=True)
+@pytest.mark.parametrize(
+    "resources",
+    [
+        None,
+        "[]",
+        '{"comm_resource_config.link_priority":"PEER2PEER"}',
+        '{"comm_resource_config.protocol_desc":"ub_ctp"}',
+        '{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub"}',
+    ],
+)
+def test_hisparse_rejects_unsupported_mooncake_transport(role, hisparse_pool, resources, monkeypatch):
+    if resources is None:
+        monkeypatch.delenv("ASCEND_GLOBAL_RESOURCE_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", resources)
+    config, cache, scheduler, worker = hisparse_pool
+    with pytest.raises(ValueError, match="PEER2PEER and ub_ctp"):
+        AscendStoreConnector(config, role, cache)
+    scheduler.assert_not_called()
+    worker.assert_not_called()
 
 
 @pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])

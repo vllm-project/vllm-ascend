@@ -22,7 +22,7 @@ class MooncakeMemFabricBackend(MooncakeBackend):
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
-        # This backend registers Host memory directly and does not use staging.
+        # MemFabric does not use the HIXL configuration validated by MooncakeBackend.
         raise ValueError(
             "HiSparse with mooncake_memfabric is disabled because a timed-out PUT can overwrite "
             "another pool object (kvcache-ai/Mooncake#4491)."

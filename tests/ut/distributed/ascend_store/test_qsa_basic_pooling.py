@@ -80,7 +80,7 @@ def make_backend(backend_name, store):
     backend._lazy_init = False
     backend._store_initialized = True
     if isinstance(backend, MooncakeBackend):
-        backend._host_staging = None
+        backend._has_host_buffers = False
     backend.config = SimpleNamespace(preferred_segment=False, prefer_alloc_in_same_node=True)
     return backend
 

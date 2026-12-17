@@ -3,7 +3,6 @@ import functools
 import json
 import os
 import threading
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -29,10 +28,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     set_scheduler_device,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_staging import (
-    MooncakeHostStaging,
-    normalize_get_results,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -432,8 +427,9 @@ class MooncakeBackend(Backend):
         if self.config.protocol != "ascend":
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
         self.store: Any | None = None
-        # Only device regions registered directly with this store. GlobalTE
+        # Only regions registered directly with this store. GlobalTE
         # releases and restores its own registrations in the worker hooks.
+        self._has_host_buffers = False
         self._device_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
         self.local_seg: str | None = None
@@ -443,26 +439,20 @@ class MooncakeBackend(Backend):
         self._contribute_memory = contribute_memory
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
-        self._host_staging: MooncakeHostStaging | None = None
         self._prefetch_conf = SsdPrefetchConf.disabled()
 
         if not self._lazy_init:
             self.store = self._setup_store()
             self._store_initialized = True
 
-    def release_for_recovery(self) -> None:
-        staging = self._host_staging
-        if staging is None:
-            self._close_store()
-            return
-        try:
-            staging.shutdown()
-        finally:
-            # If Store close failed, retain the mappings for a retry.
-            if self.store is None:
-                self._host_staging = None
+    def close(self) -> None:
+        # Release Store registrations before HiSparse unmaps its Host memory.
+        # Device-only stores retain their existing process-exit cleanup.
+        if self._has_host_buffers:
+            self.unregister_kv_caches()
+            self.release_for_recovery()
 
-    def _close_store(self) -> None:
+    def release_for_recovery(self) -> None:
         """Release the store's engine reference after its transfer threads exit."""
         with self._store_init_lock:
             if self.store is not None:
@@ -474,11 +464,7 @@ class MooncakeBackend(Backend):
                 self._store_initialized = False
                 self._device_regions.clear()
                 self._released_regions.clear()
-
-    def close(self) -> None:
-        # Only staging owns buffers that must be released before worker exit.
-        if self._host_staging is not None:
-            self.release_for_recovery()
+                self._has_host_buffers = False
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
@@ -662,48 +648,44 @@ class MooncakeBackend(Backend):
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
+        config = json.loads(os.environ.get("ASCEND_GLOBAL_RESOURCE_CONFIG") or "{}")
+        if (
+            not isinstance(config, dict)
+            or config.get("comm_resource_config.link_priority") != "PEER2PEER"
+            or config.get("comm_resource_config.protocol_desc") != "ub_ctp"
+        ):
+            raise ValueError(
+                "HiSparse with Mooncake requires PEER2PEER and ub_ctp in ASCEND_GLOBAL_RESOURCE_CONFIG "
+                "for direct Host registration. Alternatively, use backend=memcache with host_tcp."
+            )
         logger.warning(
             "HiSparse with Mooncake Store is experimental. A timed-out PUT can overwrite another "
             "object after its destination is reused (kvcache-ai/Mooncake#4491). Use an isolated pool."
         )
 
-    def _register_buffers_with_host_staging(self, buffers: list[BufferDescriptor]) -> None:
-        if not self._use_store_independent_te:
-            raise RuntimeError("Mooncake mixed bulk registration requires a Store-owned transfer engine")
-        if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
-            raise ValueError("Mooncake Host staging requires a DDR Store without SSD offload or prefetch")
-        if self._host_staging is not None:
-            raise RuntimeError("Mooncake mixed bulk buffers are already registered")
-        assert self.store is not None
-        staging = MooncakeHostStaging(self.store, self._close_store)
-        self._host_staging = staging
-        try:
-            staging.register(buffers)
-        except Exception:
-            try:
-                self.close()
-            except Exception:
-                logger.exception("Mooncake mixed bulk registration rollback raised")
-            raise
-
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
-            self._register_buffers_with_host_staging(buffers)
-            return
+            if not self._use_store_independent_te:
+                raise ValueError("Mooncake Host buffers require a Store-owned transfer engine")
+            if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
+                raise ValueError("Mooncake Host buffers require a DDR Store without SSD offload or prefetch")
+            self._has_host_buffers = True
         ptrs, sizes = buffer_arrays(buffers)
         if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
             assert self.store is not None
-            for ptr, size in zip(ptrs, sizes):
-                ret = self.store.register_buffer(ptr, size)
-                if ret != 0:
-                    logger.error(
-                        "Failed to register buffer via store: ptr=%s, length=%s, ret=%s",
-                        ptr,
-                        size,
-                        ret,
-                    )
-                else:
-                    self._device_regions[ptr] = size
+            try:
+                for ptr, size in zip(ptrs, sizes):
+                    ret = self.store.register_buffer(ptr, size)
+                    if ret == 0:
+                        self._device_regions[ptr] = size
+                    elif self._has_host_buffers:
+                        raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
+                    else:
+                        logger.error("Failed to register buffer via store: ptr=%s, length=%s, ret=%s", ptr, size, ret)
+            except Exception:
+                if self._has_host_buffers:
+                    self.close()
+                raise
         elif not self._use_fabric_mem:
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
@@ -730,8 +712,6 @@ class MooncakeBackend(Backend):
             self._released_regions.remove(ptr)
 
     def exists(self, keys: list[str]) -> list[int]:
-        if self._host_staging is not None and not self._host_staging.ready:
-            return [0] * len(keys)
         if self._lazy_init and not self._store_initialized:
             logger.debug(
                 "MooncakeBackend.exists called before store initialization; treating %d keys as missing.",
@@ -849,18 +829,6 @@ class MooncakeBackend(Backend):
             raise RuntimeError("Mooncake client does not support batch_get_session_end")
         return int(method(keys))
 
-    def _staging_for_transfer(
-        self, operation: str, memory_location: MemoryLocation | None
-    ) -> MooncakeHostStaging | None:
-        """Ordinary pools may omit the location. Mixed pools must specify Host or Device."""
-        staging = self._host_staging
-        if staging is None:
-            if memory_location is MemoryLocation.HOST:
-                raise RuntimeError("Mooncake Host buffers have not been registered")
-        elif memory_location not in (MemoryLocation.HOST, MemoryLocation.DEVICE):
-            raise ValueError(f"Unsupported Mooncake {operation} memory location: {memory_location!r}")
-        return staging
-
     def put(
         self,
         keys: list[str],
@@ -872,23 +840,14 @@ class MooncakeBackend(Backend):
     ) -> list[bool] | bool:
         # session_ids (per-key session affinity) is a MemCache-only placement
         # hint; mooncake placement is governed by its own replicate config.
-        staging = self._staging_for_transfer("PUT", memory_location)
-        if staging is None:
-            self.ensure_initialized()
-            assert self.store is not None
-        elif memory_location is MemoryLocation.HOST:
-            with staging.send_lock:
-                if not staging.ready:
-                    return False
-                return staging.put(keys, addrs, sizes, self._build_replicate_config())
-
+        if memory_location is MemoryLocation.HOST and not self._has_host_buffers:
+            raise ValueError("Mooncake Host buffers have not been registered")
+        self.ensure_initialized()
+        assert self.store is not None
         try:
-            with staging.send_lock if staging is not None else nullcontext():
-                if staging is not None and not staging.ready:
-                    return False
-                config = self._build_replicate_config()
-                _emit_whole_key_debug_event("put", len(keys))
-                res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
+            config = self._build_replicate_config()
+            _emit_whole_key_debug_event("put", len(keys))
+            res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
             failed_codes = [int(value) for value in res if value < 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -924,36 +883,27 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
-        staging = self._staging_for_transfer("GET", memory_location)
-        if staging is None:
-            if self._lazy_init and not self._store_initialized:
-                logger.error(
-                    "Failed to get %d keys out of %d. Store is not initialized; "
-                    "call put() first to trigger initialization.",
-                    len(keys),
-                    len(keys),
-                )
-                logger.debug("Failed to get key details. keys=%s", keys)
-                return None
-            assert self.store is not None
-        elif memory_location is MemoryLocation.HOST:
-            with staging.recv_lock:
-                if not staging.ready:
-                    return None
-                return staging.get(keys, addrs, sizes)
-
+        if memory_location is MemoryLocation.HOST and not self._has_host_buffers:
+            raise ValueError("Mooncake Host buffers have not been registered")
+        if self._lazy_init and not self._store_initialized:
+            logger.error(
+                "Failed to get %d keys out of %d. Store is not initialized; "
+                "call put() first to trigger initialization.",
+                len(keys),
+                len(keys),
+            )
+            logger.debug("Failed to get key details. keys=%s", keys)
+            return
+        assert self.store is not None
         logger.debug(
             "MooncakeBackend.get enter keys=%d sample_keys=%s",
             len(keys),
             keys[:3],
         )
         try:
-            with staging.recv_lock if staging is not None else nullcontext():
-                if staging is not None and not staging.ready:
-                    return None
-                _emit_whole_key_debug_event("get", len(keys))
-                res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
-                res_list = list(res)
+            _emit_whole_key_debug_event("get", len(keys))
+            res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
+            res_list = list(res)
             failed_codes = [int(value) for value in res_list if value < 0]
             failed_count = len(failed_codes)
             error_codes = sorted(set(failed_codes))
@@ -965,9 +915,12 @@ class MooncakeBackend(Backend):
                     error_codes,
                 )
                 logger.debug("Failed to get key details. keys=%s, result=%s", keys, res_list)
-            if staging is not None:
-                # Validate Indexer bytes before normalizing successful reads to zero.
-                return normalize_get_results(res_list, sizes)
+            if self._has_host_buffers:
+                # Both main KV and Indexer K must be complete before reusing a prefix.
+                for i, (count, parts) in enumerate(zip(res_list, sizes, strict=True)):
+                    if count >= 0:
+                        res_list[i] = 0 if count == sum(parts) else -1
+                return res_list
             for i, value in enumerate(res_list):
                 if value > 0:
                     res_list[i] = 0

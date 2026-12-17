@@ -32,7 +32,8 @@ serving path or change the existing non-HiSparse BF16 path.
 On a single A3 or Ascend 950PR&950DT node with colocated Prefill and Decode, you can
 [combine HiSparse with AscendStore](#combining-hisparse-with-ascendstore)
 to offload historical KV to local DDR and reuse full KV blocks across requests.
-MemCache and experimental Mooncake Store staging are available.
+MemCache is supported. Experimental direct Mooncake Store transfers have been
+tested on Ascend 950 with HIXL `ub_ctp`.
 
 ### Constraints and Limitations
 
@@ -224,7 +225,7 @@ See [KV Cache Pool](kv_cache_pool_ascend_store.md) for MemCache setup and
 See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
 for the metrics to check after startup.
 
-#### Experimental Mooncake Store staging
+#### Experimental direct Mooncake Store transfers over HIXL
 
 For colocated serving, keep the connector order above and replace the
 AscendStore child's `kv_connector_extra_config` with the following settings.
@@ -240,23 +241,27 @@ AscendStore child's `kv_connector_extra_config` with the following settings.
 
 Use an isolated DDR pool. A [timed-out PUT](https://github.com/kvcache-ai/Mooncake/issues/4491)
 can overwrite another object if the Store reuses its destination before the
-transfer finishes. If a Host staging transfer cannot be confirmed, the worker exits
-to prevent local buffer reuse. Direct Indexer K transfers use the existing Mooncake
-Device error handling. Neither path prevents remote address reuse. If a PUT times out,
-stop using the affected pool and rebuild it from trusted data before reuse.
+transfer finishes. Stop using the affected pool after a timeout and rebuild
+it from trusted data before reuse.
 
 1. Follow the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
    and set `MOONCAKE_CONFIG_PATH` to the Store configuration. Use `protocol=ascend`,
    disable SSD offload and prefetch, and leave sleep mode off.
-2. Set `ASCEND_GLOBAL_RESOURCE_CONFIG` for a Store-owned transfer engine
-   and leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset. The single-node 950DT test
-   used `export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.link_priority":"PEER2PEER"}'`.
+2. Use a Store-owned transfer engine. Leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset.
+   Set both HIXL options in the scheduler and worker environments. If you already
+   have resource settings, merge these two fields into the existing JSON.
+
+   ```bash
+   export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub_ctp"}'
+   ```
+
 3. Enable prefix caching and keep `hisparse_config.eager_host_mirror=true`.
-   Budget 128 MiB of extra Host DDR per staged backend. Main KV uses separate
-   64 MiB send and receive buffers. Each Host key must fit in one buffer.
-   HIXL transfers Indexer K directly to and from NPU memory.
-4. Replay a saved prefix after local eviction and check the external hit counter
-   below. A successful response alone can also result from recomputation.
+   HiSparse owns the main KV pages in Host DDR and Indexer K on the NPU.
+   The Store registers these existing buffers and transfers each group at
+   its original addresses. The connector allocates no intermediate KV buffers.
+4. Replay a saved prefix after local eviction. Check that external hit tokens
+   increase while local hit tokens stay unchanged. Compare the generated output
+   with a cold request. A successful response alone can result from recomputation.
 
 #### Qualifying direct Mooncake Store transfers over MemFabric
 
@@ -267,7 +272,7 @@ The private HiSparse mapping stays live through Store teardown. The pool
 worker registers complete 2 MiB ranges only when they fit in the underlying
 tensor storage. Transfers retain their original addresses and byte lengths.
 The direct `mooncake_memfabric` backend remains disabled for colocated HiSparse serving.
-The staging configuration above uses `mooncake` instead.
+The HIXL configuration above uses `mooncake`.
 
 Run the following check on a dedicated two-host pool with Ascend devices,
 the MemFabric Offload and Trans APIs, and a Mooncake build with TENT and
@@ -376,7 +381,7 @@ For whole-block caching in a single Prefill/Decode instance, use the following s
 | Parameter | Description |
 | --- | --- |
 | `kv_connector` / `kv_role` | In `--kv-transfer-config`, use `MultiConnector` with one `HiSparseConnector` and one `AscendStoreConnector`. Set `kv_role=kv_both` on the parent and both children. |
-| `backend` / `load_async` | In the AscendStore child's `kv_connector_extra_config`, set `load_async=true` and choose `backend=memcache` or `backend=mooncake` (experimental staging). |
+| `backend` / `load_async` | In the AscendStore child's `kv_connector_extra_config`, set `load_async=true` and choose `backend=memcache` or `backend=mooncake` (experimental HIXL `ub_ctp`). |
 | `use_layerwise` / `discard_partial_chunks` | For whole-block caching, set `use_layerwise=false` and `discard_partial_chunks=true` on `AscendStoreConnector`. |
 | `protocol` | Use `host_tcp` in the MemCache local configuration or `ascend` in the Mooncake Store configuration. |
 | `hisparse_config.eager_host_mirror` | Set to `true` in `--attention-config`, including for Prefill-only saves. |

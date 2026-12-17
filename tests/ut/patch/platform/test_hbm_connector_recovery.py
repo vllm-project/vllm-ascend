@@ -46,7 +46,7 @@ def test_pool_closes_store_only_after_transfers_exit(alive):
 
 def test_normal_shutdown_does_not_native_close_mooncake_store():
     close = load_method(BACKEND, "MooncakeBackend", "close")
-    backend = NS(store=Mock(), _host_staging=None)
+    backend = NS(store=Mock(), _has_host_buffers=False)
     close(backend)
     backend.store.close.assert_not_called()
 
@@ -67,13 +67,10 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     backend = NS(
         store=calls.store,
         _store_init_lock=threading.Lock(),
-        _host_staging=None,
         _device_regions={100: 20},
         _released_regions={100},
     )
     calls.store.close.return_value = None
-    close = load_method(BACKEND, "MooncakeBackend", "_close_store")
-    backend._close_store = lambda: close(backend)
     backend.release_for_recovery = lambda: release(backend)
     manager = calls.manager
     manager.initialization_args = ("host", None)
