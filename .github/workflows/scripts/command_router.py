@@ -352,6 +352,25 @@ def append_comment(repo: str, comment_id: int, body: str, token: str) -> None:
     github_request("PATCH", url, token, {"body": updated_body})
 
 
+ALLOWED_RUN_ROLES = frozenset({"triage", "write", "maintain", "admin"})
+
+
+def is_ci_run_authorized(repo: str, actor: str, pr_author: str, token: str) -> bool:
+    """Return True if actor is the PR author or has triage+ repo permission."""
+    if actor and actor == pr_author:
+        return True
+    if not actor:
+        return False
+    url = f"https://api.github.com/repos/{repo}/collaborators/{actor}/permission"
+    try:
+        data = github_request("GET", url, token) or {}
+    except urllib.error.URLError:
+        return False
+    role = data.get("role_name") or ""
+    legacy = data.get("permission") or ""
+    return role in ALLOWED_RUN_ROLES or legacy in ("write", "admin")
+
+
 def uses_commit_status_gate(repo: str, base_ref: str, token: str) -> bool:
     """Return True if base_ref carries the RFC #26486 commit-status gate workflow."""
     if not base_ref:
@@ -461,6 +480,21 @@ def handle_event(
     if event_type == "run-command" and pr_data is not None:
         base_ref = (pr_data.get("base") or {}).get("ref", "")
         if uses_commit_status_gate(repo, base_ref, token):
+            actor = (comment.get("user") or {}).get("login", "")
+            pr_author = (pr_data.get("user") or {}).get("login", "")
+            if not is_ci_run_authorized(repo, actor, pr_author, token):
+                add_reaction(repo, comment_id, "confused", reaction_token)
+                append_comment(
+                    repo,
+                    comment_id,
+                    format_bot_alert(
+                        "CAUTION",
+                        "`/ci run` permission denied",
+                        "Only the PR author or users with triage+ permission can trigger `/ci run`.",
+                    ),
+                    token,
+                )
+                return 0
             event_type = "pr-ci-run"
 
     client_payload = build_client_payload(event, parsed, pr_data)

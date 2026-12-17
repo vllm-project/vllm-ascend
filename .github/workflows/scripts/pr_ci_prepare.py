@@ -410,6 +410,24 @@ def has_in_flight_basic_run(repo: str, head_sha: str, current_run_id: int, token
     return False
 
 
+def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None:
+    """Reset the required ci-gate status to pending before new suites run."""
+    code, _ = gh_request(
+        f"{API_ROOT}/repos/{repo}/statuses/{sha}",
+        token,
+        {
+            "state": "pending",
+            "context": "ci-gate",
+            "description": "waiting for the required CI suites to finish",
+            "target_url": target_url,
+        },
+        method="POST",
+    )
+    print(f"ci-gate -> pending (HTTP {code})")
+    if code != 201:
+        raise RuntimeError(f"Failed to write pending status for ci-gate (HTTP {code})")
+
+
 def write_pending_status(repo: str, sha: str, context: str, target_url: str, token: str) -> None:
     code, _ = gh_request(
         f"{API_ROOT}/repos/{repo}/statuses/{sha}",
@@ -633,6 +651,7 @@ def cmd_resolve(output_path: str) -> int:
             emit_outputs(base_out, output_path)
             return 0
         write_pending_status(repo, head_sha, own_ctx, target_url, token)
+        write_gate_pending(repo, head_sha, target_url, token)
         base_out.update({"guard": "idle", "precise_skip": "false", "proceed": "true"})
         emit_outputs(base_out, output_path)
         return 0
@@ -667,6 +686,11 @@ def cmd_resolve(output_path: str) -> int:
         write_pending_status(repo, head_sha, "ci-basic", target_url, token)
     if has_rp and not has_mm and not precise_skip:
         write_pending_status(repo, head_sha, "ci-e2e", target_url, token)
+
+    # Reset ci-gate to pending immediately before dispatching/running new suites
+    # (e.g. adding ready-a5 or main2main after ci-e2e already passed) so the PR
+    # cannot be merged while the newly requested suite is in flight.
+    write_gate_pending(repo, head_sha, target_url, token)
 
     # When ci-basic is already green, fan out a5 / main2main right away (no extra job).
     if not basic_missing:

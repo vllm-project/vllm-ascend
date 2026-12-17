@@ -463,13 +463,51 @@ def current_pull(repo: str, token: str, pr_number: int) -> dict | None:
         return None
 
 
+def has_active_skip_command(repo_url: str, token: str, pr_number: int) -> bool:
+    """Return True if the newest maintain+ /ci skip command on the PR is a grant."""
+    comments: list[dict] = []
+    page = 1
+    while True:
+        batch = gh_request(f"{repo_url}/issues/{pr_number}/comments?per_page=100&page={page}", token) or []
+        comments.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+
+    perm_cache: dict[str, bool] = {}
+
+    def is_maintainer(login: str) -> bool:
+        if login in perm_cache:
+            return perm_cache[login]
+        data = gh_request(f"{repo_url}/collaborators/{login}/permission", token) or {}
+        role = data.get("role_name") or ""
+        legacy = data.get("permission") or ""
+        allowed = role in ("maintain", "admin") or legacy == "admin"
+        perm_cache[login] = allowed
+        return allowed
+
+    for comment in reversed(comments):
+        user = comment.get("user") or {}
+        if user.get("type") != "User":
+            continue
+        first_line = next((line.strip() for line in (comment.get("body") or "").splitlines() if line.strip()), "")
+        lowered = first_line.lower()
+        if lowered == "/ci skip revoke":
+            if is_maintainer(user.get("login") or ""):
+                return False
+        elif lowered == "/ci skip" or lowered.startswith("/ci skip "):
+            # Ignore unrecognized subcommands other than bare `/ci skip`
+            if lowered == "/ci skip" and is_maintainer(user.get("login") or ""):
+                return True
+    return False
+
+
 def verify_waiver(pull: dict, repo_url: str, token: str) -> tuple[bool, str]:
     """Re-verify the revert CI waiver against live API state.
 
-    The /ci skip command handler is UX only; the gate re-checks every
-    condition here (revert title, label presence, label author permission,
-    protected paths) exactly like the old check-revert-waiver job did, so
-    a stale or forged grant cannot reach the verdict.
+    Requires ALL of: revert title, skip_ci label applied by a write+ user,
+    no protected .github/ paths touched, AND an active `/ci skip` command
+    from a maintain+ user (not superseded by `/ci skip revoke`).
     """
     title = (pull.get("title") or "").casefold()
     if "[revert]" not in title and not title.startswith('revert "'):
@@ -483,6 +521,8 @@ def verify_waiver(pull: dict, repo_url: str, token: str) -> tuple[bool, str]:
         _, protected_paths = revert_waiver.inspect_pr_paths(f"{repo_url}/pulls/{pull['number']}", token, pull)
         if protected_paths:
             return False, "the PR touches protected paths under .github/."
+        if not has_active_skip_command(repo_url, token, pull["number"]):
+            return False, "an active `/ci skip` approval comment from a maintain+ user is required."
     except (OSError, ValueError, KeyError, TypeError) as error:
         return False, f"the waiver could not be verified ({error})."
     return True, ""

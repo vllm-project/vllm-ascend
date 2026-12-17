@@ -299,8 +299,18 @@ class TestVerifyWaiver:
             return pull, False
 
         monkeypatch.setattr(cgs.revert_waiver, "inspect_pr_paths", no_protected_paths)
+        monkeypatch.setattr(cgs, "has_active_skip_command", lambda *a, **k: True)
         ok, why = cgs.verify_waiver(self._pull(), "https://api.github.com/repos/o/r", "t")
         assert (ok, why) == (True, "")
+
+    def test_label_only_without_maintain_skip_command_is_refused(self, monkeypatch):
+        monkeypatch.setattr(cgs.revert_waiver, "active_label_event", lambda *a, **k: {"id": 1})
+        monkeypatch.setattr(cgs.revert_waiver, "label_actor_has_write_access", lambda *a, **k: True)
+        monkeypatch.setattr(cgs.revert_waiver, "inspect_pr_paths", lambda url, tok, pull: (pull, False))
+        monkeypatch.setattr(cgs, "has_active_skip_command", lambda *a, **k: False)
+        ok, why = cgs.verify_waiver(self._pull(), "https://api.github.com/repos/o/r", "t")
+        assert ok is False
+        assert "/ci skip" in why
 
     def test_unauthorized_label_actor_is_refused(self, monkeypatch):
         monkeypatch.setattr(cgs.revert_waiver, "active_label_event", lambda *a, **k: {"id": 1})

@@ -311,6 +311,7 @@ def test_handle_event_routes_ci_run_by_base_branch_gate(
         if method == "GET" and "/pulls/42" in url:
             pr = _make_pr([])
             pr["base"]["ref"] = base_ref
+            pr["user"] = {"login": "alice"}
             return pr
         if method == "GET" and "bot_ci_gate_status.yaml" in url:
             if has_status_gate:
@@ -324,6 +325,34 @@ def test_handle_event_routes_ci_run_by_base_branch_gate(
     with mock.patch.object(cr, "github_request", side_effect=fake_request):
         cr.handle_event(_make_event("/ci run", is_pr=True), "o/r", "t", "rt")
     assert dispatched == [expected_event]
+
+
+def test_handle_event_blocks_unauthorized_ci_run_before_dispatch() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fake_request(
+        method: str,
+        url: str,
+        token: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        calls.append((method, url))
+        if method == "GET" and "/pulls/42" in url:
+            pr = _make_pr([])
+            pr["user"] = {"login": "someone-else"}
+            return pr
+        if method == "GET" and "bot_ci_gate_status.yaml" in url:
+            return {"name": "bot_ci_gate_status.yaml"}
+        if method == "GET" and "/collaborators/alice/permission" in url:
+            return {"role_name": "read", "permission": "read"}
+        if method == "GET" and "/issues/comments/1001" in url:
+            return {"body": "/ci run"}
+        return None
+
+    with mock.patch.object(cr, "github_request", side_effect=fake_request):
+        rc = cr.handle_event(_make_event("/ci run", is_pr=True), "o/r", "t", "rt")
+    assert rc == 0
+    assert not any(url.endswith("/dispatches") for _, url in calls)
 
 
 def test_uses_commit_status_gate_reraises_non_404_http_error() -> None:

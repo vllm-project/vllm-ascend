@@ -85,6 +85,7 @@ jobs:
           DISPATCH_PR: ${{ github.event.client_payload.pr_number }}
           DISPATCH_SHA: ${{ github.event.client_payload.head_sha }}
           DISPATCH_BASE: ${{ github.event.client_payload.base_ref }}
+          DISPATCH_URL: ${{ github.event.client_payload.target_url }}
         run: |
           if [ "$EVENT_NAME" = "workflow_run" ]; then
             {
@@ -104,7 +105,7 @@ jobs:
               echo "head_sha=$DISPATCH_SHA"
               echo "head_branch="
               echo "pr_number=$DISPATCH_PR"
-              echo "target_url="
+              echo "target_url=$DISPATCH_URL"
               echo "base_ref=$DISPATCH_BASE"
             } >> "$GITHUB_OUTPUT"
           fi

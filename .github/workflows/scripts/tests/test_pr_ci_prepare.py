@@ -294,19 +294,27 @@ class TestPrCiPrepare(unittest.TestCase):
             rc, out = self._run_cmd(prep.cmd_resolve, base_env)
         self.assertEqual((rc, out["proceed"], out["guard"]), (0, "false", "busy"))
 
-        # Idle e2e run writes pending ci-basic and proceeds
-        with mock.patch.object(
-            prep,
-            "gh_request",
-            side_effect=[
+        # Idle e2e run writes pending ci-basic AND resets ci-gate to pending
+        posted_contexts: list[str] = []
+        responses = iter(
+            [
                 (200, make_pr()),
                 (200, {"state": "pending", "statuses": []}),
                 (200, {"workflow_runs": []}),
                 (201, {}),
-            ],
-        ):
+                (201, {}),
+            ]
+        )
+
+        def fake_req(url, token, body=None, method=None):
+            if method == "POST" and isinstance(body, dict) and "context" in body:
+                posted_contexts.append(f"{body['context']}:{body['state']}")
+            return next(responses)
+
+        with mock.patch.object(prep, "gh_request", side_effect=fake_req):
             rc, out = self._run_cmd(prep.cmd_resolve, base_env)
         self.assertEqual((rc, out["proceed"], out["accepted"]), (0, "true", "true"))
+        self.assertEqual(posted_contexts, ["ci-basic:pending", "ci-gate:pending"])
 
     def test_cmd_context_validates_title_and_falls_back_to_base_repo(self) -> None:
         base_env = {

@@ -75,7 +75,10 @@ concurrency:
     }}-${{
       github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pull_request.number
     }}
-  cancel-in-progress: true
+  # Cancel stale basic runs on rapid reopen, but never cancel in-flight
+  # dispatched suites before prepare's duplicate guard can run (/ci cancel
+  # handles explicit cancellation).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -857,6 +860,7 @@ jobs:
           PRE_COMMIT_RESULT: ${{ needs.pre-commit.result }}
           CODEQL_RESULT: ${{ needs.codeql.result }}
           SELECT_RESULT: ${{ needs.select-tests.result }}
+          SELECTION_SOURCE: ${{ needs.select-tests.outputs.source }}
           UNIT_TEST_RESULT: ${{ needs.unit-test.result }}
           HAS_UT: ${{ needs.select-tests.outputs.has_ut }}
           HAS_TESTS: ${{ needs.select-tests.outputs.has_tests }}
@@ -894,6 +898,8 @@ jobs:
                   env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
               ):
                   problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
+              if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
+                  problems.append("The CI pipeline smoke selection produced no unit tests.")
               coverage_errors = env("COVERAGE_CONFIG_ERRORS")
               if coverage_errors:
                   problems.append(coverage_errors.splitlines()[0])
@@ -921,6 +927,9 @@ jobs:
                       ):
                           tier_ok = False
                           problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
+                      if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
+                          tier_ok = False
+                          problems.append("The CI pipeline smoke selection produced no unit tests.")
                       coverage_errors = env("COVERAGE_CONFIG_ERRORS")
                       if coverage_errors:
                           tier_ok = False
@@ -941,6 +950,11 @@ jobs:
                   if env("SELECT_RESULT") != "success" and tier_ok:
                       problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
                   has_tests = env("HAS_TESTS") == "true"
+                  if env("SELECTION_SOURCE") == "smoke" and not has_tests and tier_ok:
+                      problems.append(
+                          "The CI pipeline smoke selection produced no NPU E2E tests; "
+                          "check configs/test_config.yaml and skip_tests."
+                      )
                   if has_tests and tier_ok:
                       for name, result in (
                           ("end-to-end-test", env("E2E_RESULT")),
@@ -1173,42 +1187,39 @@ jobs:
               dispatch("pr-ci-a5", "ci-e2e-a5")
           PY
 
-      - name: Checkout base branch CODEOWNERS
-        if: ${{ always() && needs.prepare.outputs.mode != 'basic' }}
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.base_ref }}
-          persist-credentials: false
-          sparse-checkout: .github
-          fetch-depth: 1
-
-      - name: Checkout evaluator scripts from default branch
-        if: ${{ always() && needs.prepare.outputs.mode != 'basic' }}
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/workflows/scripts
-          fetch-depth: 1
-          path: gate-scripts
-
-      - name: Evaluate ci-gate commit status
+      - name: Request serialized ci-gate evaluation
+        # Delegate ci-gate evaluation to bot_ci_gate_status.yaml so all suites
+        # finishing on the same head SHA serialize through one concurrency group
+        # (prevents a slower suite from overwriting a newer green verdict with
+        # a stale pending result).
         if: ${{ always() && needs.prepare.outputs.mode != 'basic' }}
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          BASE_REF: ${{ needs.prepare.outputs.base_ref }}
           TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          UNCLAIMED_OUT: ${{ runner.temp }}/unclaimed_files.txt
-          SELF_OWNED_OUT: ${{ runner.temp }}/self_owned_files.txt
-          APPROVAL_FAILURES_OUT: ${{ runner.temp }}/approval_failures.txt
-          IGNORED_OUT: ${{ runner.temp }}/ignored_files.txt
-          COVERAGE_ERRORS_OUT: ${{ runner.temp }}/coverage_errors.txt
         run: |
-          export PYTHONPATH="$GITHUB_WORKSPACE/gate-scripts/.github/workflows/scripts"
-          python3 gate-scripts/.github/workflows/scripts/ci_gate_status.py \
-            --pr "$PR_NUMBER" \
-            --head-sha "$HEAD_SHA" \
-            --target-url "$TARGET_URL"
+          PAYLOAD=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "event_type": "ci-gate-evaluate",
+              "client_payload": {
+                  "pr_number": int(os.environ["PR_NUMBER"]),
+                  "head_sha": os.environ["HEAD_SHA"],
+                  "base_ref": os.environ["BASE_REF"],
+                  "target_url": os.environ["TARGET_URL"],
+              },
+          }))
+          PY
+          )
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/dispatches" \
+            -d "$PAYLOAD")
+          echo "ci-gate-evaluate dispatch -> HTTP $CODE"
+          [ "$CODE" = "204" ] || { echo "::error::Dispatching ci-gate-evaluate failed (HTTP $CODE)."; exit 1; }
 
       - name: Write PR context for the coverage-comment bot
         if: ${{ !cancelled() && needs.prepare.outputs.src == 'true' }}
