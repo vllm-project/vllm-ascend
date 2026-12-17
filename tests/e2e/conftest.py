@@ -35,6 +35,9 @@ import tempfile
 import threading
 import time
 import traceback
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -60,7 +63,7 @@ from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.multi_node.internal_dp.multi_node_config import DisaggregatedPrefillCfg, NodeInfo
-from tests.e2e.common.spec_decode import init_spec_decode_env, spec_decode_server_env
+from tests.e2e.common.spec_decode import SPECULATIVE_CONFIG_FLAGS, get_speculative_config
 from tests.e2e.coverage_taxonomy import (
     validate_coverage_marker,
 )
@@ -427,6 +430,47 @@ class MooncakeLauncher:
             pass
 
 
+_spec_decode_env: ContextVar[Callable[[], dict[str, str]] | None] = ContextVar("spec_decode_env", default=None)
+
+
+@contextmanager
+def use_spec_decode_env(init_env: Callable[[], dict[str, str]]) -> Iterator[None]:
+    """Register a speculative engine environment for the current test."""
+    token = _spec_decode_env.set(init_env)
+    try:
+        yield
+    finally:
+        _spec_decode_env.reset(token)
+
+
+@contextmanager
+def _spec_decode_llm_env(speculative_config: Any) -> Iterator[None]:
+    init_env = _spec_decode_env.get()
+    if init_env is None or not speculative_config:
+        yield
+        return
+    with pytest.MonkeyPatch.context() as env:
+        for key, value in init_env().items():
+            env.setenv(key, value)
+        yield
+
+
+def _spec_decode_server_env(server_cmd: list[str], env: dict[str, str]) -> dict[str, str]:
+    init_env = _spec_decode_env.get()
+    if init_env is None:
+        return env
+    args: list[str] = []
+    for arg in server_cmd:
+        flag, separator, value = arg.partition("=")
+        if separator and flag in SPECULATIVE_CONFIG_FLAGS:
+            args.extend((flag, value))
+        else:
+            args.append(arg)
+    if not get_speculative_config(args):
+        return env
+    return {**init_env(), **env}
+
+
 class RemoteOpenAIServer:
     DUMMY_API_KEY = "token-abc123"  # vLLM's OpenAI server does not need API key
 
@@ -441,7 +485,7 @@ class RemoteOpenAIServer:
         logger.info("Starting server with command: %s", " ".join(server_cmd))
         self.proc: subprocess.Popen = subprocess.Popen(
             server_cmd,
-            env=spec_decode_server_env(server_cmd, env),
+            env=_spec_decode_server_env(server_cmd, env),
             stdout=sys.stdout,
             stderr=sys.stderr,
         )
@@ -786,7 +830,7 @@ class RemotePDServer(RemoteOpenAIServer):
         env = os.environ.copy()
         if env_dict is not None:
             env.update(env_dict)
-        env = spec_decode_server_env(server_cmd, env)
+        env = _spec_decode_server_env(server_cmd, env)
         proc = subprocess.Popen(
             server_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, bufsize=1
         )
@@ -943,7 +987,7 @@ class RemoteEPDServer(RemoteOpenAIServer):
         env = os.environ.copy()
         if env_dict is not None:
             env.update(env_dict)
-        env = spec_decode_server_env(server_cmd, env)
+        env = _spec_decode_server_env(server_cmd, env)
         proc = subprocess.Popen(
             server_cmd,
             env=env,
@@ -1085,12 +1129,8 @@ def _normalize_score_inputs(text_1: str | list[str], text_2: str | list[str]) ->
 
 
 def create_test_llm(**kwargs: Any) -> LLM:
-    """Start an offline engine with the test timeout when speculation is enabled."""
-    if not kwargs.get("speculative_config"):
-        return LLM(**kwargs)
-    with pytest.MonkeyPatch.context() as env:
-        for key, value in init_spec_decode_env().items():
-            env.setenv(key, value)
+    """Apply the current test's speculative environment while starting the engine."""
+    with _spec_decode_llm_env(kwargs.get("speculative_config")):
         return LLM(**kwargs)
 
 
@@ -1147,7 +1187,7 @@ def _run_vllm_runner_dp_worker(
             start = dp_rank * chunk
             os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(full_device_ids[start : start + chunk])
 
-        llm = create_test_llm(**llm_kwargs)
+        llm = LLM(**llm_kwargs)
         conn.send({"status": "ready", "rank": dp_rank})
 
         while True:
@@ -1785,7 +1825,8 @@ class DPVllmRunner(VllmRunner):
                     target=_run_vllm_runner_dp_worker,
                     args=(child_conn, llm_kwargs, dp_rank, self._dp_size, master_port, str(log_file)),
                 )
-                proc.start()
+                with _spec_decode_llm_env(llm_kwargs.get("speculative_config")):
+                    proc.start()
                 child_conn.close()
                 self._dp_parent_conns.append(parent_conn)
                 self._dp_processes.append(proc)
