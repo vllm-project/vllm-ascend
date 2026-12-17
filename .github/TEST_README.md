@@ -6,9 +6,9 @@ This document describes the CI workflows for `vllm-ascend`, how to add tests, an
 
 | Workflow | Trigger | What it runs |
 |----------|---------|---------------|
-| `pr_test.yaml` | PR opened/reopened, a label is added, or a `/run` comment | Lint + selective tests (UT + E2E) |
+| `pr_test.yaml` | PR opened/reopened, a label is added, or a `/ci run` comment | Lint + selective tests (UT + E2E) |
 | `_selected_tests.yaml` | Called by `pr_test.yaml` | Runs tests selected by `select_tests.py` |
-| `pr_e2e_command.yml` | PR comment `/e2e` | Runs specific E2E tests |
+| `pr_e2e_command.yml` | PR comment `/ci e2e` | Runs specific E2E tests |
 | `schedule_nightly_test_a2.yaml` | External scheduler (`workflow_dispatch`) | Nightly E2E on A2 runners |
 | `schedule_nightly_test_a3.yaml` | External scheduler (`workflow_dispatch`) | Nightly E2E on A3 runners |
 | `schedule_weekly_test_a3.yaml` | External scheduler (`workflow_dispatch`) | Weekly E2E on A3 runners |
@@ -138,7 +138,7 @@ a transient single-shard partition for that invocation.
 | Mode | Flag | Used by |
 |------|------|---------|
 | Recommended | `--test-list-file <file>` | PR precision testing (coverage/AST recommendation) |
-| Explicit | `--explicit-e2e-tests <path>...` | `/e2e` PR comment command |
+| Explicit | `--explicit-e2e-tests <path>...` | `/ci e2e` PR comment command |
 | Full suite | `--all-tests` | `main2main` PRs, scheduled full scans |
 | Curated | `--curated <name>` | Curated suites (e.g. A5) |
 
@@ -224,7 +224,7 @@ Then run it with `select_tests.py --curated a5` (optionally combined with
 printf 'tests/ut/config/test_envs.py\ntests/e2e/pull_request/one_card/test_foo.py\n' > /tmp/recommended.txt
 python3 .github/workflows/scripts/select_tests.py --test-list-file /tmp/recommended.txt
 
-# Run a specific subset of e2e tests (mirrors the /e2e slash command)
+# Run a specific subset of e2e tests (mirrors the /ci e2e slash command)
 python3 .github/workflows/scripts/select_tests.py \
   --explicit-e2e-tests tests/e2e/pull_request/one_card/test_foo.py \
                         tests/e2e/pull_request/two_card/test_bar.py

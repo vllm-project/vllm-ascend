@@ -569,39 +569,74 @@ def test_prefetch_checks_cross_owner_byte_ranges():
     assert _disjoint_buffer_owners({"first": storage[:9], "second": storage[8:12], "third": storage[12:]}) == {"third"}
 
 
-def test_shared_slot_prefetch_requires_distinct_groups_and_exact_page_stride():
+@pytest.mark.parametrize("overlay_style", ["positive_layer_stride", "legacy_zero_stride"])
+def test_shared_slot_prefetch_requires_distinct_groups_and_exact_page_stride(overlay_style):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 
     alignment = KV_CACHE_BUFFER_ALIGNMENT
     blocks, stride = 4, 32
-    backing = torch.empty(alignment + blocks * stride, dtype=torch.uint8)
+    slot_bytes = blocks * stride
+    total_bytes = 2 * slot_bytes
+    backing = torch.empty(alignment + total_bytes, dtype=torch.uint8)
     offset = -backing.data_ptr() % alignment
-    first = backing[offset:].as_strided((blocks, 16), (stride, 1))
-    second = backing[offset + 4 :].as_strided((blocks, 16), (stride, 1))
-    config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(layer_names=["first"]), SimpleNamespace(layer_names=["second"])],
-        kv_cache_tensors=[
+    aligned_base = backing[offset:].data_ptr()
+    first_0 = backing[offset:].as_strided((blocks, 16), (stride, 1))
+    second_0 = backing[offset + 4 :].as_strided((blocks, 16), (stride, 1))
+    first_1 = backing[offset + slot_bytes :].as_strided((blocks, 16), (stride, 1))
+    second_1 = backing[offset + slot_bytes + 4 :].as_strided((blocks, 16), (stride, 1))
+    if overlay_style == "positive_layer_stride":
+        kv_cache_tensors = [
             SimpleNamespace(
-                layers=["first", "second"], block_stride=stride, layer_stride=0, offset=0, size=blocks * stride
-            )
+                layers=["first_0", "first_1"], block_stride=stride, layer_stride=slot_bytes, offset=0, size=total_bytes
+            ),
+            SimpleNamespace(
+                layers=["second_0", "second_1"],
+                block_stride=stride,
+                layer_stride=slot_bytes,
+                offset=0,
+                size=total_bytes,
+            ),
+        ]
+    else:
+        kv_cache_tensors = [
+            SimpleNamespace(
+                layers=["first_0", "second_0"], block_stride=stride, layer_stride=0, offset=0, size=total_bytes
+            ),
+            SimpleNamespace(
+                layers=["first_1", "second_1"], block_stride=stride, layer_stride=0, offset=slot_bytes, size=total_bytes
+            ),
+        ]
+    config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(layer_names=["first_0", "first_1"]),
+            SimpleNamespace(layer_names=["second_0", "second_1"]),
         ],
+        kv_cache_tensors=kv_cache_tensors,
         num_blocks=blocks,
     )
-    caches = {"first": first, "second": second}
+    caches = {"first_0": first_0, "second_0": second_0, "first_1": first_1, "second_1": second_1}
     assert not _disjoint_buffer_owners(caches)
     slots = _certified_shared_slots(config, caches)
     assert set(slots) == set(caches)
-    assert [slots[name].group for name in caches] == [0, 1]
+    assert [slots[name].group for name in caches] == [0, 1, 0, 1]
     assert _disjoint_buffer_owners(caches, slots) == set(caches)
-    slot = slots["first"]
-    assert slot.contains(2, first[2].data_ptr(), 16)
-    assert not slot.contains(2, first[1].data_ptr(), 16)
-    assert not slot.contains(2, first[2].data_ptr(), stride + 1)
-    assert not slot.contains(0, first[0].data_ptr(), 16)
+    assert slots["first_0"].index == slots["second_0"].index
+    assert slots["first_1"].index == slots["second_1"].index
+    assert slots["first_1"].index != slots["first_0"].index
+    assert slots["first_0"].base == aligned_base
+    assert slots["first_1"].base == slots["second_1"].base == aligned_base + slot_bytes
+    slot_0 = slots["first_0"]
+    slot_1 = slots["first_1"]
+    assert slot_0.contains(2, first_0[2].data_ptr(), 16)
+    assert not slot_0.contains(2, first_0[1].data_ptr(), 16)
+    assert not slot_0.contains(2, first_0[2].data_ptr(), stride + 1)
+    assert not slot_0.contains(0, first_0[0].data_ptr(), 16)
+    assert slot_1.contains(2, first_1[2].data_ptr(), 16)
+    assert not slot_1.contains(2, first_0[2].data_ptr(), 16)
 
     wrong_stride = backing[offset + 4 :].as_strided((blocks, 16), (stride - 1, 1))
-    assert not _certified_shared_slots(config, {"first": first, "second": wrong_stride})
-    config.kv_cache_groups = [SimpleNamespace(layer_names=["first", "second"])]
+    assert set(_certified_shared_slots(config, {**caches, "second_0": wrong_stride})) == {"first_1", "second_1"}
+    config.kv_cache_groups = [SimpleNamespace(layer_names=list(caches))]
     assert not _certified_shared_slots(config, caches)
 
 

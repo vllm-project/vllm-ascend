@@ -3616,7 +3616,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         for blocks in ([], [2], [2, 1, 2]):
             with self.subTest(blocks=blocks):
                 ids = np.array(blocks, dtype=np.int64)
-                gvas = np.arange(len(ids)) + 100
+                gvas: np.ndarray = np.arange(len(ids)) + 100
                 shared = SharedBlockData(ids, gvas, ["r1"], [True])
                 worker._stagger_shared_read(shared)
                 self.assertIs(shared.block_ids_arr, ids)

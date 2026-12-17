@@ -63,15 +63,15 @@ jobs:
           EVENT_ACTION: ${{ github.event.action }}
         run: |
           if [ "$EVENT_ACTION" = "ignore-owner-clear-command" ]; then
-            WORD=ignore-owner-clear
+            WORD="/ci ignore-owner clear"
             EFFECT="The CODEOWNERS approval gate will require owner approval for all paths again on every CI run of this PR from now on."
           else
-            WORD=ignore-owner
-            EFFECT="The CODEOWNERS approval gate will skip the ignored paths on every CI run of this PR from now on (a bare /ignore-owner ignores the whole PR; /ignore-owner-clear revokes)."
+            WORD="/ci ignore-owner"
+            EFFECT="The CODEOWNERS approval gate will skip the ignored paths on every CI run of this PR from now on (a bare \`/ci ignore-owner\` ignores the whole PR; \`/ci ignore-owner clear\` revokes)."
           fi
           {
             echo "word=${WORD}"
-            echo "accepted=${WORD} command accepted"
+            echo "accepted=\`${WORD}\` accepted"
             echo "effect=${EFFECT}"
           } >> "$GITHUB_OUTPUT"
 
@@ -108,7 +108,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: ${{ steps.cmd.outputs.word }} command failed: you do not have permission. Only users with **write** permission or above can use /${{ steps.cmd.outputs.word }}.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci ignore-owner` permission denied
+            > Only users with **write** permission or above can use `/ci ignore-owner`.
           reactions: confused
 
       - name: Fail if unauthorized
@@ -220,9 +223,12 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: ${{ steps.cmd.outputs.accepted }}. ${{ steps.cmd.outputs.effect }} The CODEOWNERS coverage health check is never waived.
-
-            The `ci-gate` job is being re-run so it re-judges the latest command. Only the gate is re-run, not the NPU UT/E2E jobs; failures caused by code or tests stay red.
+            ***
+            > [!NOTE]
+            > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }}
+            > ${{ steps.cmd.outputs.effect }} The CODEOWNERS coverage health check is never waived.
+            >
+            > Re-running the `ci-gate` job to re-judge (NPU UT/E2E jobs are not re-run; code/test failures stay red).
           reactions: rocket
 
       - name: Comment in-flight notice on PR
@@ -233,9 +239,12 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: ${{ steps.cmd.outputs.accepted }}. ${{ steps.cmd.outputs.effect }} The CODEOWNERS coverage health check is never waived.
-
-            A CI run is already in flight; its ci-gate job runs last and will judge with the latest command.
+            ***
+            > [!NOTE]
+            > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }}
+            > ${{ steps.cmd.outputs.effect }} The CODEOWNERS coverage health check is never waived.
+            >
+            > A CI run is already in flight; its `ci-gate` job runs last and will judge with the latest command.
           reactions: rocket
 
       - name: Comment stale-head notice on PR
@@ -246,7 +255,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: ${{ steps.cmd.outputs.accepted }}, but a newer commit has been pushed since then. The command still applies to the PR; comment `/run` on the latest commit (or wait for its run) and the gate will judge accordingly.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }}
+            > A newer commit has been pushed since then. The command still applies to the PR; comment `/ci run` on the latest commit (or wait for its run) and the gate will judge accordingly.
           reactions: rocket
 
       - name: Comment no-run notice on PR
@@ -257,7 +269,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: ${{ steps.cmd.outputs.accepted }}, but there is no E2E run for commit `${{ github.event.client_payload.pull_request.head.sha }}` yet. Comment `/run` to start CI; the gate will then judge with the latest command.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }}
+            > No E2E run exists for commit `${{ github.event.client_payload.pull_request.head.sha }}` yet. Comment `/ci run` to start CI; the gate will judge with the latest command.
           reactions: rocket
 
       - name: Comment rerun failure on PR
@@ -268,7 +283,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: ${{ steps.cmd.outputs.accepted }}, but re-running the `ci-gate` job failed (HTTP ${{ steps.rerun.outputs.http_code }}). Trigger it manually from the Actions page; the gate will judge with the latest command on the next run either way.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }} (gate re-run failed)
+            > Re-running the `ci-gate` job failed (HTTP ${{ steps.rerun.outputs.http_code }}). Trigger it manually from the Actions page; the gate will judge with the latest command on the next run either way.
           reactions: confused
 
       - name: Fail if the rerun API call failed

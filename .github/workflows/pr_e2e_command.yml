@@ -74,16 +74,54 @@ jobs:
             esac
           fi
 
-      - name: Post workflow URL
-        id: notify
+      - name: Check ready label prerequisite
+        id: label_gate
         if: steps.auth.outputs.authorized == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pull_request.number }}
+          REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
+        run: |
+          HAS_READY=$(gh api "repos/$REPO/pulls/$PR_NUMBER" \
+            --jq '[.labels[].name] | any(. == "ready-precise" or . == "ready-a5" or . == "main2main")')
+          if [ "$HAS_READY" = "true" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::PR #$PR_NUMBER does not carry ready-precise, ready-a5, or main2main."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post missing-label comment
+        if: steps.auth.outputs.authorized == 'true' && steps.label_gate.outputs.ready == 'false'
         uses: peter-evans/create-or-update-comment@v5
         with:
           token: ${{ secrets.PAT_TOKEN }}
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: e2e command triggered. See [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci e2e` blocked
+            > `/ci e2e` requires one of the following labels on this PR: `ready-precise` / `ready-a5` / `main2main`. Ask a maintainer to add it first, then re-comment.
+          reactions: confused
+
+      - name: Fail if missing ready label
+        if: steps.auth.outputs.authorized == 'true' && steps.label_gate.outputs.ready == 'false'
+        run: exit 1
+
+      - name: Post workflow URL
+        id: notify
+        if: steps.auth.outputs.authorized == 'true' && steps.label_gate.outputs.ready == 'true'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
+          body: |
+            ***
+            > [!NOTE]
+            > **🤖 vLLM Ascend Bot** · `/ci e2e` triggered
+            > See [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.
           reactions: rocket
 
       - name: Post unauthorized comment
@@ -94,7 +132,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: e2e command failed: you do not have permission. Only the PR author or users with triage+ permission can trigger /e2e.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci e2e` permission denied
+            > Only the PR author or users with triage+ permission can trigger `/ci e2e`.
           reactions: confused
 
       - name: Fail if unauthorized
@@ -251,5 +292,8 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ needs.e2e-test.outputs.notify_comment_id }}
           body: |
-            [Bot]: e2e command ${{ (needs.trigger-selected-tests.result == 'success' || needs.trigger-selected-tests.result == 'skipped') && 'completed successfully' || 'failed' }}.
+            ***
+            > [!${{ (needs.trigger-selected-tests.result == 'success' || needs.trigger-selected-tests.result == 'skipped') && 'TIP' || 'CAUTION' }}]
+            > **🤖 vLLM Ascend Bot** · `/ci e2e` ${{ (needs.trigger-selected-tests.result == 'success' || needs.trigger-selected-tests.result == 'skipped') && 'completed successfully' || 'failed' }}
+            > See [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.
           reactions: ${{ (needs.trigger-selected-tests.result == 'success' || needs.trigger-selected-tests.result == 'skipped') && 'hooray' || 'confused' }}

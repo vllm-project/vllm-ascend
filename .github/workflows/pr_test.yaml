@@ -58,9 +58,11 @@ name: E2E
 #   and the run behaves like the unlabeled row.
 #
 # Job dependency graph (needs:, top to bottom; run-* wait for cpu-ut when
-# the selection included UT):
+# the selection included UT; cpu-ut, prepare-csrc-cache and run-* also wait
+# for codeql):
 #
 #   check-revert-waiver   lint-image
+#          ├────────────────────────────────> codeql-detect ──> codeql
 #          └──────────────────┴─────────────> pre-commit
 #          └─────────────────────────────────> precision-test-plug
 #                                                 │
@@ -77,7 +79,7 @@ name: E2E
 #                                                   │
 #                                                   ▼
 #                                            gate (ci-gate)
-#   (gate additionally reads check-revert-waiver and lint-image results)
+#   (gate additionally reads check-revert-waiver, lint-image and codeql results)
 #
 # - pre-commit also runs dorny/paths-filter, whose outputs (src,
 #   non_ut_src, ci_pipeline_logic, ut_relevant) feed
@@ -426,8 +428,10 @@ jobs:
               - '.github/workflows/scripts/run_selected_tests.sh'
               - '.github/workflows/scripts/coverage.py'
               # The extracted decision cores of this workflow: the gate
-              # verdict, the selection mode, and the vLLM ref policy.
+              # verdict, the CodeQL alert diff, the selection mode, and the
+              # vLLM ref policy.
               - '.github/workflows/scripts/ci_gate.py'
+              - '.github/workflows/scripts/codeql_gate.py'
               - '.github/workflows/scripts/selection_mode.py'
               - '.github/workflows/scripts/resolve_vllm_refs.py'
               # Routing metadata — controls which tests run and on which runner.
@@ -620,6 +624,215 @@ jobs:
           github-pr: ${{ github.repository }}#${{ github.event.pull_request.number }}
           source-dir: ./vllm-ascend/covstub
           map-file: test_case_map.json
+
+  codeql-detect:
+    # Select the CodeQL languages touched by this PR before expanding the
+    # codeql matrix. Filtering inside the matrix would still allocate one
+    # runner per language even when its steps are skipped.
+    name: codeql-detect
+    permissions:
+      # dorny/paths-filter lists the PR's changed files through the REST API.
+      pull-requests: read
+    needs: check-revert-waiver
+    # Mirrors the codeql/pre-commit job condition: unrelated labels skip CI;
+    # an ineligible or failed waiver falls back to regular CI.
+    if: >-
+      ${{ !cancelled() && github.event.pull_request.state == 'open' &&
+          (github.event.action != 'labeled' ||
+           contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
+          (needs.check-revert-waiver.result != 'success' ||
+           needs.check-revert-waiver.outputs.verified_label_event == '') }}
+    runs-on: linux-amd64-cpu-1-hk
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      # On pull_request events dorny/paths-filter reads the changed files via
+      # the API, so it needs no checkout. The filters key on the file types
+      # each analyzed language covers, not on a directory list, so python
+      # anywhere (benchmarks, docs, .agents, collect_env.py, ...), C/C++
+      # anywhere and actions workflows/composite actions all trigger their
+      # own language.
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            python:
+              - '**/*.py'
+            actions:
+              - '.github/workflows/**'
+              - '.github/actions/**'
+              - '**/action.yml'
+              - '**/action.yaml'
+            javascript_typescript:
+              - '**/*.js'
+              - '**/*.mjs'
+              - '**/*.cjs'
+              - '**/*.ts'
+              - '**/*.tsx'
+              - '**/*.jsx'
+            cpp:
+              - '**/*.c'
+              - '**/*.cc'
+              - '**/*.cpp'
+              - '**/*.h'
+              - '**/*.hpp'
+
+      - name: Select CodeQL languages
+        id: select
+        env:
+          CHANGED_PYTHON: ${{ steps.filter.outputs.python }}
+          CHANGED_ACTIONS: ${{ steps.filter.outputs.actions }}
+          CHANGED_JS_TS: ${{ steps.filter.outputs.javascript_typescript }}
+          CHANGED_CPP: ${{ steps.filter.outputs.cpp }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          entries = []
+          if os.environ["CHANGED_PYTHON"] == "true":
+              entries.append({"language": "python"})
+          if os.environ["CHANGED_ACTIONS"] == "true":
+              entries.append({"language": "actions"})
+          if os.environ["CHANGED_JS_TS"] == "true":
+              entries.append({"language": "javascript-typescript"})
+          if os.environ["CHANGED_CPP"] == "true":
+              entries.append({"language": "cpp", "build-mode": "none"})
+          # Keep one green matrix leg when no analyzed language changed (for
+          # example docs-only PRs) so needs.codeql.result stays 'success'.
+          if not entries:
+              entries.append({"language": "none"})
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"matrix={json.dumps(entries)}\n")
+          PY
+
+  codeql:
+    # Shift-left CodeQL so code scanning alerts show up on the PR instead of
+    # on main after merge. Runs in parallel with pre-commit: the only
+    # dependency is check-revert-waiver, and the label/state and waiver
+    # conditions below mirror pre-commit's exactly. CodeQL always analyzes
+    # the full tree (diff-only analysis is not supported); "introduced by
+    # this PR" is decided at the alert level by codeql_gate.py, which diffs
+    # the SARIF saved via the analyze `output:` input against the alerts
+    # already open on the base branch. The matrix only contains languages
+    # with changed files, selected by codeql-detect; docs-only PRs still get
+    # a single skipped 'none' leg so the job result is green for the gate.
+    # The language filters are deliberately CodeQL-specific rather than the
+    # pre-commit src filter: src excludes examples/**, which CodeQL does
+    # analyze - one of the alerts fixed in #22965 lived in examples/rfork/.
+    #
+    # The analyze step runs with `upload: never`: the repository's CodeQL
+    # default setup stays enabled for main push/scheduled scans (the
+    # Security tab), and GitHub rejects SARIF uploads from an advanced
+    # configuration while default setup is enabled ("CodeQL analyses from
+    # advanced configurations cannot be processed when the default setup is
+    # enabled"), failing the analyze step before the gate script runs. The
+    # PR gate only needs the local SARIF from `output:`, so not uploading
+    # avoids the conflict and lets both scan paths coexist.
+    name: codeql (${{ matrix.language }})
+    permissions:
+      contents: read
+      # Reading the base-ref alert list for the new-alert diff; nothing is
+      # uploaded, so read is enough.
+      security-events: read
+    # Disable codeql-action's diff-informed analysis for PRs so this job runs
+    # the same full-tree analysis with the default query suite as the default
+    # setup's main push/scheduled scans; otherwise queries adapted to the
+    # restrictAlertsTo predicate omit alerts outside the PR's changed lines.
+    # The gate does its own new-vs-base diff on the full result set.
+    env:
+      CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
+    needs: [check-revert-waiver, codeql-detect]
+    # Mirrors the pre-commit job's condition: unrelated labels skip CI; an
+    # ineligible or failed waiver falls back to regular CI.
+    if: >-
+      ${{ !cancelled() && github.event.pull_request.state == 'open' &&
+          (github.event.action != 'labeled' ||
+           contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
+          (needs.check-revert-waiver.result != 'success' ||
+           needs.check-revert-waiver.outputs.verified_label_event == '') }}
+    runs-on: linux-amd64-cpu-2-hk
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Mirror the languages analyzed by the default setup's main scans,
+        # limited to the languages changed by this PR.
+        include: ${{ fromJSON(needs.codeql-detect.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        if: matrix.language != 'none'
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        if: matrix.language != 'none'
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          # Use the CodeQL bundle linked to the action (2.27.7 today) instead
+          # of searching toolcache paths on the self-hosted runner, so the
+          # PR gate runs the same tool and default query suite as the
+          # default setup scans. (The tools input accepts only a tarball
+          # path/URL, "linked" or "nightly" - not a bare version number.)
+          tools: linked
+
+      - name: Perform CodeQL analysis
+        if: matrix.language != 'none'
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
+          output: sarif-results
+          # Never upload: default setup is enabled and would reject the
+          # SARIF, failing this step. The gate works off the local output
+          # instead; default setup keeps covering main on push/schedule.
+          upload: never
+
+      # Run the gate script from the base commit, like revert_waiver.py and
+      # codeowner_gate.py in this workflow: the script deciding whether the PR
+      # is blocked must not be the PR's own (tamperable) copy. Checked out
+      # AFTER the analysis so the base tree copy never enters CodeQL's source
+      # root (duplicate findings would be keyed as base-scripts/... and never
+      # match the base alerts). Non-cone mode limits the checkout to the
+      # scripts directory.
+      - name: Checkout gate script from the base commit
+        if: matrix.language != 'none'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: |
+            .github/workflows/scripts
+          sparse-checkout-cone-mode: false
+          path: base-scripts
+          persist-credentials: false
+
+      - name: Fail on alerts introduced by this PR
+        if: matrix.language != 'none'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          gate=base-scripts/.github/workflows/scripts/codeql_gate.py
+          if [ -f "$gate" ]; then
+            python3 "$gate" sarif-results
+          else
+            # The base commit doesn't have the gate yet (this PR introduces it).
+            echo "::notice::No codeql_gate.py on the base commit; running the PR copy for this run."
+            python3 .github/workflows/scripts/codeql_gate.py sarif-results
+          fi
+
+      - name: Upload CodeQL SARIF results
+        # always() so the raw SARIF is still published when the gate step
+        # above fails; docs-only PRs never run analyze, so skip there.
+        if: ${{ always() && matrix.language != 'none' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: codeql-sarif-${{ matrix.language }}
+          path: sarif-results
+          if-no-files-found: warn
 
   select-tests:
     needs:
@@ -967,15 +1180,20 @@ jobs:
     needs:
       - pre-commit
       - select-tests
+      - codeql
     # !cancelled() keeps this job from inheriting a skip. The revert waiver
     # is skipped for ordinary PRs; without this, that skip would hide the
     # has_ut check. A ut_relevant diff is already in the recommendation, so
-    # this job only runs when selection included UT.
+    # this job only runs when selection included UT. A failed security scan
+    # skips the UT run on purpose: the PR cannot merge anyway, and codeql
+    # finishes in parallel with pre-commit (~4 min), so this adds no
+    # measurable latency; ci-gate reports only the codeql reason then.
     if: >-
       ${{
         !cancelled() &&
         needs.pre-commit.result == 'success' &&
         needs.select-tests.result == 'success' &&
+        needs.codeql.result == 'success' &&
         needs.select-tests.outputs.has_ut == 'true'
       }}
     strategy:
@@ -997,9 +1215,12 @@ jobs:
       # unchanged because select-tests already waited for it.
       - pre-commit
       - select-tests
+      - codeql
     # Sibling of cpu-ut: both start after select-tests and neither waits for
     # the other. !cancelled() keeps the explicit select-tests success check
-    # authoritative over GitHub's skip propagation.
+    # authoritative over GitHub's skip propagation. Also waits for codeql:
+    # the cache only feeds E2E, which is skipped when the security scan
+    # fails.
     # Gated on the selection outputs, not the labels: prepare is needed
     # exactly when run-selected-tests or run-selected-tests-a5 will run.
     # The label-based form also fired for label combinations whose selection
@@ -1009,6 +1230,7 @@ jobs:
       ${{
         !cancelled() &&
         needs.select-tests.result == 'success' &&
+        needs.codeql.result == 'success' &&
         (
           (
             needs.select-tests.outputs.has_tests == 'true' &&
@@ -1034,18 +1256,21 @@ jobs:
       - cpu-ut
       - select-tests
       - prepare-csrc-cache
+      - codeql
     # When the selection includes UT, require every CPU UT version to succeed
     # before allocating NPU runners. A selection with no UT skips cpu-ut and
     # still runs E2E. !cancelled() keeps this job's own gating authoritative
     # over GitHub's skip propagation - e.g. a skipped cpu-ut job (the
     # selection had no UT) must not short-circuit the E2E decision - without
     # running after workflow cancel. An unlabeled PR selects tests and may
-    # run CPU UT, but this job still requires a label.
+    # run CPU UT, but this job still requires a label. A failed security scan
+    # skips E2E entirely.
     if: >-
       ${{
         !cancelled() &&
         needs.pre-commit.result == 'success' &&
         needs.select-tests.result == 'success' &&
+        needs.codeql.result == 'success' &&
         needs.prepare-csrc-cache.result == 'success' &&
         (
           needs.select-tests.outputs.has_ut != 'true' ||
@@ -1080,18 +1305,20 @@ jobs:
       - cpu-ut
       - select-tests
       - prepare-csrc-cache
+      - codeql
     # When the selection includes UT, require every CPU UT version to succeed
     # before allocating NPU runners. A selection with no UT skips cpu-ut and
     # still runs these tests. !cancelled() keeps this job's own gating
     # authoritative over GitHub's skip propagation - e.g. a skipped cpu-ut
     # job (the selection had no UT) must not short-circuit the decision -
     # without running after workflow cancel.
-    # Unlabeled PRs do not run this job.
+    # Unlabeled PRs do not run this job. A failed security scan skips it.
     if: >-
       ${{
         !cancelled() &&
         needs.pre-commit.result == 'success' &&
         needs.select-tests.result == 'success' &&
+        needs.codeql.result == 'success' &&
         needs.prepare-csrc-cache.result == 'success' &&
         (
           needs.select-tests.outputs.has_ut != 'true' ||
@@ -1120,17 +1347,19 @@ jobs:
       - pre-commit
       - cpu-ut
       - select-tests
+      - codeql
     # When the selection includes UT, require every CPU UT version to succeed
     # before allocating NPU runners. A selection with no UT skips cpu-ut and
     # still runs A5. !cancelled() keeps this job's own gating authoritative
     # over GitHub's skip propagation - e.g. a skipped cpu-ut job (the
     # selection had no UT) must not short-circuit the decision - without
-    # running after workflow cancel.
+    # running after workflow cancel. A failed security scan skips A5 entirely.
     if: >-
       ${{
         !cancelled() &&
         needs.pre-commit.result == 'success' &&
         needs.select-tests.result == 'success' &&
+        needs.codeql.result == 'success' &&
         (
           needs.select-tests.outputs.has_ut != 'true' ||
           needs.cpu-ut.result == 'success'
@@ -1159,7 +1388,7 @@ jobs:
     name: >-
       ${{ needs.pre-commit.result == 'skipped' && needs.lint-image.result == 'skipped' &&
           needs.check-revert-waiver.outputs.verified_label_event == '' && 'ci-ignored' || 'ci-gate' }}
-    needs: [check-revert-waiver, lint-image, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5]
+    needs: [check-revert-waiver, lint-image, pre-commit, cpu-ut, codeql, select-tests, run-selected-tests, run-selected-tests-a5]
     # The only producer of the required `ci-gate` check. Review events
     # re-evaluate the gate by re-running this job inside the original
     # pull_request run (see pr_refresh_ci_gate.yaml), so the required check
@@ -1285,6 +1514,7 @@ jobs:
           # Job results and raw selection outputs the verdict reads.
           PRE_COMMIT_RESULT: ${{ needs.pre-commit.result }}
           CPU_UT_RESULT: ${{ needs.cpu-ut.result }}
+          CODEQL_RESULT: ${{ needs.codeql.result }}
           SELECT_TESTS_RESULT: ${{ needs.select-tests.result }}
           RUN_SELECTED_TESTS_RESULT: ${{ needs.run-selected-tests.result }}
           RUN_SELECTED_TESTS_A5_RESULT: ${{ needs.run-selected-tests-a5.result }}

@@ -163,13 +163,14 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
 
     spec = speculator_cls.__new__(speculator_cls)
     spec.vllm_config = draft_config
+    spec.draft_model_config = draft_config.speculative_config.draft_model_config
     if method == "dspark":
+        spec.context_kv_only = draft_config.speculative_config.prefill_context_kv_only
         spec.use_draft_logits = False
         spec.draft_logits = None
         spec.enable_adaptive_verification = False
     if method == "mtp":
         spec.method = method
-        spec.draft_model_config = target_config.speculative_config.draft_model_config
         # Trigger a second reconstruction inside the real MTP weight loader.
         target_config.speculative_config.moe_backend = "auto"
         spec.draft_vllm_config = spec._create_draft_vllm_config()
