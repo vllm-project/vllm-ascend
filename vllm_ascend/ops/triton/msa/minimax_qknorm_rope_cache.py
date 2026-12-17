@@ -370,6 +370,435 @@ def _minimax_qknorm_rope_cache_kernel(
             )
 
 
+@triton.jit
+def _encode_compact_fp4_rows(x):
+    amax = tl.max(tl.abs(x), axis=1)
+    scale = tl.where(amax > 0, amax / 6.0, 1.0).to(tl.bfloat16).to(tl.float32)
+    y = tl.minimum(tl.abs(x / scale[:, None]), 6.0)
+    # E2M1 in [0, 2) has step 0.5. FP32 spacing at 2**22 is 0.5, so adding
+    # it performs one nearest-even rounding. Above 2, round away the low 22
+    # mantissa bits with an even-tie correction, retaining the exponent carry.
+    # 2097151 = 2**21 - 1. The FP32-to-E2M1 exponent bias change is (127 - 1) * 2.
+    # Keep the normalized quotient in FP32: a BF16 cast can move it across a tie.
+    raw = y.to(tl.int32, bitcast=True)
+    upper = ((raw + 2097151 + ((raw >> 22) & 1)) >> 22) - 252
+    lower = (y + 4194304.0).to(tl.int32, bitcast=True) & 7
+    code = tl.where(y < 2.0, lower, upper)
+    code = code | ((x < 0).to(tl.int32) << 3)
+    return code, scale
+
+
+@triton.jit
+def _norm_rope_tile(
+    ptr,
+    scale,
+    table,
+    pos,
+    tokens,
+    valid,
+    STRIDE: tl.constexpr,
+    POSITION_STRIDE: tl.constexpr,
+    COS_SIN_STRIDE: tl.constexpr,
+    EPS: tl.constexpr,
+    TILE: tl.constexpr,
+    HEADS: tl.constexpr,
+):
+    # Read one pair of sine/cosine vectors per token for all HEADS heads.
+    cols = tl.arange(0, HEADS * 128)
+    rows = tl.load(ptr + tokens[:, None] * STRIDE + cols[None, :], valid[:, None], 0.0)
+    x = rows.to(tl.float32).reshape(TILE * HEADS, 128)
+    x = x * tl.rsqrt(tl.sum(x * x, 1) / 128 + EPS)[:, None] * scale
+    x = x.to(tl.bfloat16).to(tl.float32)
+    p = tl.load(pos + tokens * POSITION_STRIDE, valid, 0).to(tl.int64)
+    cs = tl.load(table + p[:, None] * COS_SIN_STRIDE + tl.arange(0, 64)[None, :]).to(tl.float32)
+    a = extract_slice(x, (0, 0), (TILE * HEADS, 32), (1, 1)).reshape(TILE, HEADS, 32)
+    b = extract_slice(x, (0, 32), (TILE * HEADS, 32), (1, 1)).reshape(TILE, HEADS, 32)
+    co = extract_slice(cs, (0, 0), (TILE, 32), (1, 1))[:, None, :]
+    si = extract_slice(cs, (0, 32), (TILE, 32), (1, 1))[:, None, :]
+    x = insert_slice(x, (a * co - b * si).reshape(TILE * HEADS, 32), (0, 0), (TILE * HEADS, 32), (1, 1))
+    x = insert_slice(x, (b * co + a * si).reshape(TILE * HEADS, 32), (0, 32), (TILE * HEADS, 32), (1, 1))
+    return x
+
+
+@triton.jit
+def _write_query_tile(
+    pid,
+    dim,
+    packed,
+    cos_sin,
+    positions,
+    q_weight,
+    query,
+    NUM_TOKENS,
+    INPUT_STRIDE: tl.constexpr,
+    POSITION_STRIDE: tl.constexpr,
+    COS_SIN_STRIDE: tl.constexpr,
+    EPS: tl.constexpr,
+    Q_TILE: tl.constexpr,
+):
+    tok = pid * Q_TILE + tl.arange(0, Q_TILE)
+    good = tok < NUM_TOKENS
+    gain = 1.0 + tl.load(q_weight + dim).to(tl.float32)
+    q = _norm_rope_tile(
+        packed,
+        gain[None, :],
+        cos_sin,
+        positions,
+        tok,
+        good,
+        INPUT_STRIDE,
+        POSITION_STRIDE,
+        COS_SIN_STRIDE,
+        EPS,
+        Q_TILE,
+        16,
+    )
+    q = q.to(tl.bfloat16).to(tl.float32)
+    q = tl.maximum(q, -448.0, propagate_nan=tl.PropagateNan.ALL)
+    q = tl.minimum(q, 448.0, propagate_nan=tl.PropagateNan.ALL)
+    tl.store(query + tok[:, None] * 2048 + tl.arange(0, 2048)[None, :], q.reshape(Q_TILE, 2048), good[:, None])
+
+
+@triton.jit
+def _write_index_tile(
+    pid,
+    dim,
+    index_packed,
+    cos_sin,
+    positions,
+    iq_weight,
+    ik_weight,
+    index_query,
+    index_cache,
+    index_slots,
+    mx_query_scale,
+    mx_key_scale,
+    NUM_TOKENS,
+    NUM_SLOTS,
+    IQ_HEADS: tl.constexpr,
+    INDEX_INPUT_STRIDE: tl.constexpr,
+    INDEX_OFFSET: tl.constexpr,
+    POSITION_STRIDE: tl.constexpr,
+    COS_SIN_STRIDE: tl.constexpr,
+    EPS: tl.constexpr,
+    INDEX_TILE: tl.constexpr,
+):
+    it = pid * INDEX_TILE + tl.arange(0, INDEX_TILE)
+    iv = it < NUM_TOKENS
+    iqa = tl.load(iq_weight + dim).to(tl.float32)
+    ika = tl.load(ik_weight + dim).to(tl.float32)
+    h: tl.constexpr = IQ_HEADS + 1
+    ig = 1.0 + tl.where((tl.arange(0, INDEX_TILE * h) % h)[:, None] < IQ_HEADS, iqa[None, :], ika[None, :])
+    x = _norm_rope_tile(
+        index_packed + INDEX_OFFSET,
+        ig,
+        cos_sin,
+        positions,
+        it,
+        iv,
+        INDEX_INPUT_STRIDE,
+        POSITION_STRIDE,
+        COS_SIN_STRIDE,
+        EPS,
+        INDEX_TILE,
+        h,
+    )
+    bytes_, sc = _pack_mxfp4_rows(x, INDEX_TILE * h, DECODE=IQ_HEADS == 4)
+    by = bytes_.reshape(INDEX_TILE, h * 64)
+    s = sc.to(tl.uint8).reshape(INDEX_TILE, h * 4)
+    target = tl.load(index_slots + it, it < NUM_SLOTS, -1).to(tl.int64)
+    tl.store(
+        index_query + it[:, None] * (IQ_HEADS * 64) + tl.arange(0, IQ_HEADS * 64)[None, :],
+        extract_slice(by, (0, 0), (INDEX_TILE, IQ_HEADS * 64), (1, 1)),
+        iv[:, None],
+    )
+    tl.store(
+        mx_query_scale + it[:, None] * (IQ_HEADS * 4) + tl.arange(0, IQ_HEADS * 4)[None, :],
+        extract_slice(s, (0, 0), (INDEX_TILE, IQ_HEADS * 4), (1, 1)),
+        iv[:, None],
+    )
+    tl.store(
+        index_cache + target[:, None] * 64 + tl.arange(0, 64)[None, :],
+        extract_slice(by, (0, IQ_HEADS * 64), (INDEX_TILE, 64), (1, 1)),
+        target[:, None] >= 0,
+    )
+    tl.store(
+        mx_key_scale + target[:, None] * 4 + tl.arange(0, 4)[None, :],
+        extract_slice(s, (0, IQ_HEADS * 4), (INDEX_TILE, 4), (1, 1)),
+        target[:, None] >= 0,
+    )
+
+
+@triton.jit
+def _write_main_cache_tile(
+    pid,
+    dim,
+    packed,
+    cos_sin,
+    positions,
+    k_weight,
+    key_cache,
+    value_cache,
+    packed_k,
+    packed_v,
+    scale_k,
+    scale_v,
+    slots,
+    NUM_TOKENS,
+    NUM_SLOTS,
+    INPUT_STRIDE: tl.constexpr,
+    POSITION_STRIDE: tl.constexpr,
+    COS_SIN_STRIDE: tl.constexpr,
+    EPS: tl.constexpr,
+    PK_BLOCK: tl.constexpr,
+    PV_BLOCK: tl.constexpr,
+    SK_BLOCK: tl.constexpr,
+    SV_BLOCK: tl.constexpr,
+    COMPACT_A8C4: tl.constexpr,
+    KV_TILE: tl.constexpr,
+):
+    # M3 main layout is 16 Q heads, one K head and one V head of width 128.
+    kt = pid * KV_TILE + tl.arange(0, KV_TILE)
+    slot = tl.load(slots + kt, kt < NUM_SLOTS, -1).to(tl.int64)
+    kg = 1.0 + tl.load(k_weight + dim).to(tl.float32)
+    kv = kt < NUM_TOKENS
+    k = _norm_rope_tile(
+        packed + 2048,
+        kg[None, :],
+        cos_sin,
+        positions,
+        kt,
+        kv,
+        INPUT_STRIDE,
+        POSITION_STRIDE,
+        COS_SIN_STRIDE,
+        EPS,
+        KV_TILE,
+        1,
+    )
+    k = k.to(tl.bfloat16).to(tl.float32)
+    v = tl.load(packed + 2176 + kt[:, None] * INPUT_STRIDE + dim[None, :], kv[:, None], 0.0).to(tl.float32)
+    block = slot // 128
+    off = slot % 128
+    if COMPACT_A8C4:
+        for side in tl.static_range(2):
+            if side == 0:
+                data_ptr = packed_k
+                sc_ptr = scale_k
+                bi = block * PK_BLOCK
+                bs = block * SK_BLOCK
+                mat = k
+            else:
+                data_ptr = packed_v
+                sc_ptr = scale_v
+                bi = block * PV_BLOCK
+                bs = block * SV_BLOCK
+                mat = v
+            code, scales = _encode_compact_fp4_rows(mat.reshape(KV_TILE * 8, 16))
+            lo, hi = tl.split(code.reshape(KV_TILE * 64, 2))
+            data = (lo | (hi << 4)).to(tl.uint8).reshape(KV_TILE, 64)
+            tl.store(data_ptr + (bi + off * 64)[:, None] + tl.arange(0, 64)[None, :], data, slot[:, None] >= 0)
+            tl.store(
+                sc_ptr + (bs + off * 8)[:, None] + tl.arange(0, 8)[None, :],
+                scales.reshape(KV_TILE, 8),
+                slot[:, None] >= 0,
+            )
+    else:
+        k = tl.minimum(tl.maximum(k, -448.0), 448.0)
+        v = tl.minimum(tl.maximum(v, -448.0), 448.0)
+        tl.store(key_cache + (block * PK_BLOCK + off * 128)[:, None] + dim[None, :], k, slot[:, None] >= 0)
+        tl.store(value_cache + (block * PV_BLOCK + off * 128)[:, None] + dim[None, :], v, slot[:, None] >= 0)
+
+
+@triton.jit(do_not_specialize=["NUM_TOKENS", "NUM_SLOTS"])
+def _minimax_qknorm_rope_cache_tiled_kernel(
+    packed,
+    index_packed,
+    cos_sin,
+    positions,
+    q_weight,
+    k_weight,
+    iq_weight,
+    ik_weight,
+    query,
+    index_query,
+    key_cache,
+    value_cache,
+    index_cache,
+    packed_k,
+    packed_v,
+    scale_k,
+    scale_v,
+    slots,
+    index_slots,
+    mx_query_scale,
+    mx_key_scale,
+    NUM_TOKENS,
+    NUM_SLOTS,
+    IQ_HEADS: tl.constexpr,
+    INPUT_STRIDE: tl.constexpr,
+    INDEX_INPUT_STRIDE: tl.constexpr,
+    INDEX_OFFSET: tl.constexpr,
+    POSITION_STRIDE: tl.constexpr,
+    COS_SIN_STRIDE: tl.constexpr,
+    EPS: tl.constexpr,
+    PK_BLOCK: tl.constexpr,
+    PV_BLOCK: tl.constexpr,
+    SK_BLOCK: tl.constexpr,
+    SV_BLOCK: tl.constexpr,
+    COMPACT_A8C4: tl.constexpr,
+    Q_TILE: tl.constexpr,
+    INDEX_TILE: tl.constexpr,
+    KV_TILE: tl.constexpr,
+):
+    # On decode, separate program ranges own Q, index Q/K and main K/V tiles.
+    pid = tl.program_id(0).to(tl.int64)
+    nq = (NUM_TOKENS + Q_TILE - 1) // Q_TILE
+    ni = (NUM_TOKENS + INDEX_TILE - 1) // INDEX_TILE
+    dim = tl.arange(0, 128)
+
+    if IQ_HEADS == 1:
+        # Long prefills reuse a fixed grid across all three sets of tiles.
+        grid = tl.num_programs(0).to(tl.int64)
+        for qi in range(pid, nq, grid):
+            _write_query_tile(
+                qi,
+                dim,
+                packed,
+                cos_sin,
+                positions,
+                q_weight,
+                query,
+                NUM_TOKENS,
+                INPUT_STRIDE,
+                POSITION_STRIDE,
+                COS_SIN_STRIDE,
+                EPS,
+                Q_TILE,
+            )
+        for ii in range(pid, ni, grid):
+            _write_index_tile(
+                ii,
+                dim,
+                index_packed,
+                cos_sin,
+                positions,
+                iq_weight,
+                ik_weight,
+                index_query,
+                index_cache,
+                index_slots,
+                mx_query_scale,
+                mx_key_scale,
+                NUM_TOKENS,
+                NUM_SLOTS,
+                IQ_HEADS,
+                INDEX_INPUT_STRIDE,
+                INDEX_OFFSET,
+                POSITION_STRIDE,
+                COS_SIN_STRIDE,
+                EPS,
+                INDEX_TILE,
+            )
+        for ki in range(pid, (NUM_TOKENS + KV_TILE - 1) // KV_TILE, grid):
+            _write_main_cache_tile(
+                ki,
+                dim,
+                packed,
+                cos_sin,
+                positions,
+                k_weight,
+                key_cache,
+                value_cache,
+                packed_k,
+                packed_v,
+                scale_k,
+                scale_v,
+                slots,
+                NUM_TOKENS,
+                NUM_SLOTS,
+                INPUT_STRIDE,
+                POSITION_STRIDE,
+                COS_SIN_STRIDE,
+                EPS,
+                PK_BLOCK,
+                PV_BLOCK,
+                SK_BLOCK,
+                SV_BLOCK,
+                COMPACT_A8C4,
+                KV_TILE,
+            )
+    else:
+        if pid < nq:
+            _write_query_tile(
+                pid,
+                dim,
+                packed,
+                cos_sin,
+                positions,
+                q_weight,
+                query,
+                NUM_TOKENS,
+                INPUT_STRIDE,
+                POSITION_STRIDE,
+                COS_SIN_STRIDE,
+                EPS,
+                Q_TILE,
+            )
+        elif pid < nq + ni:
+            _write_index_tile(
+                pid - nq,
+                dim,
+                index_packed,
+                cos_sin,
+                positions,
+                iq_weight,
+                ik_weight,
+                index_query,
+                index_cache,
+                index_slots,
+                mx_query_scale,
+                mx_key_scale,
+                NUM_TOKENS,
+                NUM_SLOTS,
+                IQ_HEADS,
+                INDEX_INPUT_STRIDE,
+                INDEX_OFFSET,
+                POSITION_STRIDE,
+                COS_SIN_STRIDE,
+                EPS,
+                INDEX_TILE,
+            )
+        else:
+            _write_main_cache_tile(
+                pid - nq - ni,
+                dim,
+                packed,
+                cos_sin,
+                positions,
+                k_weight,
+                key_cache,
+                value_cache,
+                packed_k,
+                packed_v,
+                scale_k,
+                scale_v,
+                slots,
+                NUM_TOKENS,
+                NUM_SLOTS,
+                INPUT_STRIDE,
+                POSITION_STRIDE,
+                COS_SIN_STRIDE,
+                EPS,
+                PK_BLOCK,
+                PV_BLOCK,
+                SK_BLOCK,
+                SV_BLOCK,
+                COMPACT_A8C4,
+                KV_TILE,
+            )
+
+
 def minimax_qknorm_rope_cache(
     packed: torch.Tensor,
     cos_sin_cache: torch.Tensor,
@@ -534,6 +963,61 @@ def minimax_qknorm_rope_cache(
     if pack_prefill:
         pending = torch.empty((2, num_actual_tokens, head_dim), device=packed.device, dtype=packed.dtype)
         planes = (pending[0], pending[1], extras[2], extras[3])
+    if (
+        mxfp4_scales is not None
+        and num_q_heads == 16
+        and num_kv_heads == 1
+        and query_fp8
+        and packed.dtype == torch.bfloat16
+        and torch.float8_e4m3fn == key_cache.dtype
+        and key_cache.shape[1] == 128
+        and ((not has_prefill and 32 <= num_tokens <= 512) or (has_prefill and not compact_a8c4 and num_tokens >= 4096))
+        and get_vectorcore_num() in (56, 64)
+        and (compact_a8c4 or (a8c4_cache is None and key_cache.stride(1) == value_cache.stride(1) == 128))
+    ):
+        if has_prefill:
+            bq, bi, bk = 4, 32, 32
+            n = get_vectorcore_num()
+        else:
+            # A 64-row decode fits a single wave of 54 programs on both A5 SKUs.
+            # For longer batches allow finer Q scheduling and amortize FP4 packing.
+            bq, bi, bk = (4, 3, 4) if num_tokens <= 66 else (2, 4, 8)
+            n = triton.cdiv(num_tokens, bq) + triton.cdiv(num_tokens, bi) + triton.cdiv(num_tokens, bk)
+        _minimax_qknorm_rope_cache_tiled_kernel[(n,)](
+            packed,
+            index_packed,
+            cos_sin_cache,
+            positions,
+            q_weight,
+            k_weight,
+            index_q_weight,
+            index_k_weight,
+            query,
+            index_query,
+            key_cache,
+            value_cache,
+            index_cache,
+            *planes,
+            slot_mapping,
+            index_slot_mapping,
+            *mxfp4_scales,
+            num_tokens,
+            num_actual_tokens,
+            num_index_heads,
+            packed.stride(0),
+            index_packed.stride(0),
+            index_offset,
+            positions.stride(0),
+            cos_sin_cache.stride(0),
+            eps,
+            *(tensor.stride(0) for tensor in extras),
+            compact_a8c4,
+            bq,
+            bi,
+            bk,
+            enable_fp_fusion=False,
+        )
+        return query, index_query
     _minimax_qknorm_rope_cache_kernel[(num_programs,)](
         packed,
         index_packed,

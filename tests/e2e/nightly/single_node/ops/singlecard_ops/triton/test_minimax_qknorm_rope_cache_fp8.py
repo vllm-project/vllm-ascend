@@ -11,12 +11,81 @@ from tests.e2e.pull_request.one_card.test_minimax_qknorm_rope_cache import (
     jit_variant_count,
     make_compile_case,
 )
+from vllm_ascend.ops.triton.msa import minimax_qknorm_rope_cache as fused
 from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
+from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views
 
 
 def require_fp8_device():
     if not any(tag in torch.npu.get_device_name(0).lower() for tag in ("950", "910_95")):
         pytest.skip("FP8 query output requires A5")
+
+
+@pytest.mark.parametrize("tokens,actual", [(32, 0), (64, 64), (66, 63), (67, 66), (272, 269), (512, 512)])
+@pytest.mark.parametrize("compact", [False, True])
+@torch.inference_mode()
+def test_mxfp4_decode_tiling_matches_cyclic_writer(monkeypatch, tokens, actual, compact):
+    require_fp8_device()
+    fused.init_device_properties_triton()
+    if fused.get_vectorcore_num() not in (56, 64):
+        pytest.skip("The tiled writer requires 56 or 64 vector cores")
+
+    torch.manual_seed(1217)
+    pages = (tokens + 127) // 128 + 1
+    packed = torch.randn(tokens, 23 * 128, dtype=torch.bfloat16)
+    # A BF16-rounded quotient would change the code of 0.125 when the group maximum is 1.
+    group = [1.0, 0.125, 0.208984375, 0.41796875, 0.8359375, 0.0, -0.0, 0.5]
+    packed[0, 2176:2192] = torch.tensor(group + [-x for x in group], dtype=torch.bfloat16)
+    ties = [6.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0]
+    packed[1, 2176:2192] = torch.tensor(ties + [-x for x in ties], dtype=torch.bfloat16)
+    packed[2].zero_()
+    inputs = (
+        packed.npu(),
+        torch.randn(tokens, 64, dtype=torch.bfloat16).npu(),
+        torch.randperm(tokens).npu(),
+        *(torch.randn(128, dtype=torch.bfloat16).npu() for _ in range(4)),
+    )
+    slots = torch.randperm(pages * 128, dtype=torch.int32)[: max(1, actual)]
+    index_slots = torch.randperm(pages * 128)[: max(1, actual)]
+    slots[5::7] = -1
+    index_slots[torch.arange(index_slots.numel()) % 4 != 0] = -1
+    slots, index_slots = slots.npu(), index_slots.npu()
+
+    def sentinel(*shape):
+        return torch.full(shape, 165, device="npu", dtype=torch.uint8)
+
+    def run():
+        k, v = (sentinel(pages, 128, 1, 80 if compact else 128).view(torch.float8_e4m3fn) for _ in range(2))
+        ik, qs, ks = sentinel(pages, 128, 64), sentinel(tokens, 4, 4), sentinel(pages, 128, 2, 2)
+        planes = None
+        if compact:
+            (pk, sk), (pv, sv) = compact_a8c4_cache_views((k, v))
+            planes = pk, pv, sk, sv
+        q, iq = minimax_qknorm_rope_cache(
+            *inputs,
+            k,
+            v,
+            ik,
+            slots,
+            index_slots,
+            actual,
+            16,
+            1,
+            4,
+            1e-6,
+            query_fp8=True,
+            compact_a8c4=compact,
+            a8c4_cache=planes,
+            mxfp4_scales=(qs, ks),
+        )
+        return q, iq, qs, ik, ks, k, v
+
+    # Select the existing cyclic implementation with a smaller legal grid.
+    with monkeypatch.context() as ctx:
+        ctx.setattr(fused, "get_vectorcore_num", lambda: 48)
+        reference = run()
+    for result, expected in zip(run(), reference, strict=True):
+        assert_same_bytes(result, expected)
 
 
 def make_fp8_case(tokens=136, q_heads=16, blocks=4, layout="dense", index_fp8=True, saturation=False):
