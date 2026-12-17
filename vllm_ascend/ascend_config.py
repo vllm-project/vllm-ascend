@@ -27,7 +27,7 @@ from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
-from pydantic import ConfigDict, Field, StrictInt, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -677,8 +677,7 @@ class ExpertOffloadConfig:
     # Speculatively refill the two buffers at the end of a prefill forward.
     wrap_prefetch: bool = False
     residency_policy: Literal["dynamic", "static"] = "dynamic"
-    host_allocator: Literal["torch", "va0", "memfabric", "linux_hugetlb_2m"] = "torch"
-    host_numa_nodes: tuple[StrictInt, ...] | None = None
+    host_allocator: Literal["torch", "memfabric"] = "torch"
     transfer_backend: Literal["acl", "memfabric"] = "acl"
     memfabric_pool_size_gb: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     num_layer_buffers: Literal[2, 4] = 2

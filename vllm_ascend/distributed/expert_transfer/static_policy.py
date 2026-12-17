@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
 
 import torch
 
@@ -133,7 +132,6 @@ class StaticLayerBinding:
             layer,
             staging,
             self.num_static,
-            allocate=policy.allocate,
             reuse=policy._reuse.pop(index) if policy._reuse is not None else None,
             scratch=policy._verify_scratch,
         )
@@ -187,24 +185,10 @@ class StaticExpertPolicy:
         self._reuse = None
         self.num_rotating = None
         self.memfabric = None
-        self.allocate = None
         if self.options.host_allocator == "memfabric":
             from .memfabric import MemfabricPool
 
             self.memfabric = MemfabricPool(self.options.memfabric_pool_size_gb)
-            self.allocate = self.memfabric.allocate
-        elif self.options.host_allocator == "linux_hugetlb_2m":
-            from .hugetlb_host import allocate_buffer
-
-            nodes = self.options.host_numa_nodes
-            index = torch.npu.current_device()
-            if nodes is None or not 0 <= index < len(nodes):
-                raise ValueError(f"missing host_numa_nodes entry for logical NPU {index}")
-            self.allocate = partial(allocate_buffer, node=nodes[index])
-        elif self.options.host_allocator == "va0":
-            from .va0_pinned import empty_registered
-
-            self.allocate = empty_registered
         self.pool = None
         self.d2d_stream = None
         self.plans = {}

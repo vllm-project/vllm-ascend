@@ -103,9 +103,8 @@ for a complete launch command, verification steps, and memory tuning.
 | `enabled` | bool | `false` | Enable expert-weight offload. |
 | `residency_policy` | str | `"dynamic"` | Select `dynamic` or `static`. |
 | `num_device_experts` | int or null | `null` | Required when enabled. Per-layer, per-rank resident count `S`. Dynamic requires `top_k <= S < E`. Static requires `0 < S < E`. |
-| `host_allocator` | str | `"torch"` | Torch pinned memory in chunks of up to 32 experts. Static also accepts `"va0"` for CANN host memory with VA flag 0, `"linux_hugetlb_2m"` for registered 2 MiB HugeTLB pages or `"memfabric"` for a LOCAL pool. |
-| `host_numa_nodes` | list of int or null | `null` | Required only with `"linux_hugetlb_2m"`. Each logical NPU indexes the NUMA node to use for its expert weights. Reserve enough 2 MiB pages on each selected node before launch. |
-| `transfer_backend` | str | `"acl"` | Inference H2D transport. `"acl"` works with all allocators. `"memfabric"` requires the memfabric allocator and selects AICPU sparse copies. D2D always uses ACL. |
+| `host_allocator` | str | `"torch"` | Torch pinned memory in chunks of up to 32 experts. Static also supports `"memfabric"` for a LOCAL pool backed by 2 MiB HugeTLB pages. |
+| `transfer_backend` | str | `"acl"` | Inference H2D transport. `"acl"` works with either allocator. `"memfabric"` requires the memfabric allocator and selects AICPU sparse copies. D2D always uses ACL. |
 | `memfabric_pool_size_gb` | float or null | `null` | Required only for the memfabric allocator. Capacity in GiB per worker, positive and aligned to 2 MiB. |
 | `num_layer_buffers` | int | `2` | Shared device buffers for all offloaded layers. Static also supports `4`. Each combined buffer holds `E` experts in addition to the per-layer resident memory. |
 | `prefetch_enabled` | bool | `true` | Static can disable lookahead and submit transfers on the compute stream. |

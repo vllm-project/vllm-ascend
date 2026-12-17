@@ -83,14 +83,7 @@ def test_fixed_split_roundtrip(native_runtime, quant_type, mega):
     layer.local_num_experts = 6
     store = HostExpertStore(layer, STAGING_NAMES)
     store.remember_layout((name, t) for name, t in full.items())
-    resident = store.prepare_suffix(
-        layer,
-        staging,
-        2,
-        allocate=Mock(side_effect=AssertionError),
-        reuse=reuse,
-        scratch=torch.empty(96, dtype=torch.uint8),
-    )
+    resident = store.prepare_suffix(layer, staging, 2, reuse=reuse, scratch=torch.empty(96, dtype=torch.uint8))
     host = store.prepared
 
     def convert(slot):
@@ -246,7 +239,9 @@ def test_direct_memfabric_staging_lifetime_and_bounds(monkeypatch):
             pool.prepare([(100, buf.data_ptr() + 1, 24, 1)], device, sparse=sparse)
     make_tensor = torch.tensor
     monkeypatch.setattr(torch, "tensor", lambda values, dtype, device: make_tensor(values, dtype=dtype))
-    tensors = pool.prepare([(100, buf.data_ptr(), 24, 1)], device)
+    records = [(100, buf.data_ptr(), 24, 1)]
+    assert pool.prepare(records, device, sparse=False) == records
+    tensors = pool.prepare(records, device)
     pool.submit(tensors, device)
     assert [value.item() for value in tensors] == [buf.data_ptr(), 100, 24, 1]
     api.sparse_copy.assert_called_once()
@@ -485,83 +480,6 @@ def test_static_restores_local_count_on_failed_initial_allocation(monkeypatch):
             assert moe.num_local_experts == 2
             raise RuntimeError("allocation failed")
         assert moe.num_local_experts == 6
-
-
-@pytest.mark.parametrize("failure", [None, "bind", "register"])
-def test_hugetlb_registration_follows_storage(monkeypatch, failure):
-    import gc
-    import mmap
-
-    from vllm_ascend.distributed.expert_transfer import hugetlb_host as host
-
-    page = host.PAGE_BYTES
-    memory = mmap.mmap(-1, 2 * page)
-    allocate = Mock(return_value=memory)
-    bind = Mock(return_value=int(failure == "bind"))
-    register = Mock(side_effect=RuntimeError("pin failed") if failure == "register" else None)
-    unregister = Mock()
-    monkeypatch.setattr(
-        host, "mmap", SimpleNamespace(mmap=allocate, MAP_ANONYMOUS=1, MAP_PRIVATE=2, PROT_READ=1, PROT_WRITE=2)
-    )
-    monkeypatch.setattr(host, "_mbind", lambda: bind)
-    monkeypatch.setattr(torch.ops._C_ascend, "register_pinned_host_mmap", register, raising=False)
-    monkeypatch.setattr(torch.ops._C_ascend, "unregister_pinned_host_mmap", unregister, raising=False)
-    if failure:
-        with pytest.raises(OSError if failure == "bind" else RuntimeError):
-            host.allocate_buffer(page + 1, 3)
-        assert memory.closed
-        unregister.assert_not_called()
-        if failure == "bind":
-            register.assert_not_called()
-        return
-
-    source = host.allocate_buffer(page + 1, 3)
-    address = source.data_ptr()
-    assert source.numel() == page + 1
-    assert allocate.call_args.args == (-1, 2 * page)
-    assert allocate.call_args.kwargs["flags"] & host.MAP_HUGETLB
-    assert bind.call_args.args[3]._obj.value == 1 << 3
-    region = register.call_args.args[0]
-    assert region.data_ptr() == address and region.numel() == 2 * page
-    view = source[page:]
-    del source
-    gc.collect()
-    unregister.assert_not_called()
-    assert not memory.closed
-    del view
-    gc.collect()
-    unregister.assert_called_once_with(region)
-    assert memory.closed
-
-
-@pytest.mark.parametrize("fail_attributes", [True, False])
-def test_va0_releases_registered_pointer_after_last_view(monkeypatch, fail_attributes):
-    import ctypes
-
-    from vllm_ascend.distributed.expert_transfer import va0_pinned as va0
-
-    memory = ctypes.create_string_buffer(16)
-    lib = Mock()
-
-    def allocate(out, n, cfg):
-        assert cfg._obj.attrs[0].value.vaFlag == 0
-        out._obj.value = ctypes.addressof(memory)
-        return 0
-
-    lib.aclrtMallocHostWithCfg.side_effect = allocate
-    lib.aclrtPointerGetAttributes.return_value = int(fail_attributes)
-    lib.aclrtFreeHost.return_value = 0
-    monkeypatch.setattr(va0, "api", lambda: lib)
-    if fail_attributes:
-        with pytest.raises(RuntimeError, match="pointer attributes"):
-            va0.empty_registered(16)
-    else:
-        view = va0.empty_registered(16)[2:]
-        assert view.data_ptr() == ctypes.addressof(memory) + 2
-        lib.aclrtFreeHost.assert_not_called()
-        del view
-    lib.aclrtFreeHost.assert_called_once()
-    assert lib.aclrtFreeHost.call_args.args[0].value == ctypes.addressof(memory)
 
 
 def test_byte_check_covers_partial_last_chunk(native_runtime):

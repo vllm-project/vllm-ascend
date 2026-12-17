@@ -12,11 +12,6 @@ if TYPE_CHECKING:
 
 
 def validate_offload_options(options: ExpertOffloadConfig) -> None:
-    if options.host_allocator == "linux_hugetlb_2m":
-        if not options.host_numa_nodes or any(node < 0 or node >= 64 for node in options.host_numa_nodes):
-            raise ValueError("linux_hugetlb_2m requires host_numa_nodes with node IDs in [0, 63]")
-    elif options.host_numa_nodes is not None:
-        raise ValueError("host_numa_nodes requires host_allocator=linux_hugetlb_2m")
     if options.transfer_backend == "memfabric" and options.host_allocator != "memfabric":
         raise ValueError("memfabric transfers require host_allocator=memfabric")
     if options.host_allocator == "memfabric":
