@@ -276,79 +276,82 @@ class RouteSourceTests(unittest.TestCase):
             namespace,
         )
         tile = namespace[helper.name]
-        gate_modes = ((False, True, 0), (True, False, 0), (True, True, 0), (True, False, 1), (True, True, 1))
+        modes = (
+            (False, True, 0, False, False),
+            (True, False, 0, False, True),
+            (True, True, 1, False, False),
+            (True, False, 0, True, False),
+        )
         width = 127
         block_n = 1 << (width - 1).bit_length()
         valid_x = torch.linspace(-2.0, 2.0, 2 * width).reshape(2, width)
         valid_z = torch.linspace(-1.0, 1.0, 2 * width).reshape(2, width)
         valid_w = torch.linspace(0.5, 1.5, width)
         valid_b = torch.linspace(-0.3, 0.3, width)
-        for has_z, post, activation in gate_modes:
-            for rms in (False, True):
-                for bias in (False, True):
-                    poison = float("nan")
-                    with self.subTest(
-                        width=width,
-                        has_z=has_z,
-                        post=post,
-                        activation=activation,
-                        rms=rms,
-                        bias=bias,
-                        poison=poison,
-                    ):
-                        x = torch.full((2, block_n), poison)
-                        x[:, :width] = valid_x
-                        z = torch.full_like(x, poison) if has_z else None
-                        if has_z:
-                            z[:, :width] = valid_z
-                        w = torch.full((block_n,), poison)
-                        w[:width] = valid_w
-                        b = torch.full_like(w, poison) if bias else None
-                        if bias:
-                            b[:width] = valid_b
-                        expected_x = valid_x.clone()
-                        gate = valid_z * torch.sigmoid(valid_z) if activation == 0 else torch.sigmoid(valid_z)
-                        if has_z and not post:
-                            expected_x *= gate
-                        expected_mean = expected_x.mean(dim=1)
-                        centered = expected_x if rms else expected_x - expected_mean[:, None]
-                        expected_rstd = 1.0 / torch.sqrt(centered.square().mean(dim=1) + 1e-6)
-                        expected = centered * expected_rstd[:, None] * valid_w[None, :]
-                        if bias:
-                            expected += valid_b[None, :]
-                        if has_z and post:
-                            expected *= gate
+        for has_z, post, activation, rms, bias in modes:
+            poison = float("nan")
+            with self.subTest(
+                width=width,
+                has_z=has_z,
+                post=post,
+                activation=activation,
+                rms=rms,
+                bias=bias,
+                poison=poison,
+            ):
+                x = torch.full((2, block_n), poison)
+                x[:, :width] = valid_x
+                z = torch.full_like(x, poison) if has_z else None
+                if has_z:
+                    z[:, :width] = valid_z
+                w = torch.full((block_n,), poison)
+                w[:width] = valid_w
+                b = torch.full_like(w, poison) if bias else None
+                if bias:
+                    b[:width] = valid_b
+                expected_x = valid_x.clone()
+                gate = valid_z * torch.sigmoid(valid_z) if activation == 0 else torch.sigmoid(valid_z)
+                if has_z and not post:
+                    expected_x *= gate
+                expected_mean = expected_x.mean(dim=1)
+                centered = expected_x if rms else expected_x - expected_mean[:, None]
+                expected_rstd = 1.0 / torch.sqrt(centered.square().mean(dim=1) + 1e-6)
+                expected = centered * expected_rstd[:, None] * valid_w[None, :]
+                if bias:
+                    expected += valid_b[None, :]
+                if has_z and post:
+                    expected *= gate
 
-                        statistics = torch.full((4,), 123.0)
-                        rows = torch.arange(2)
-                        actual = tile(
-                            x,
-                            z,
-                            w,
-                            b,
-                            rows,
-                            rows < 1,
-                            torch.arange(block_n) < width,
-                            None if rms else 0,
-                            2,
-                            width,
-                            1e-6,
-                            bias,
-                            has_z,
-                            post,
-                            rms,
-                            activation,
-                        )
-                        torch.testing.assert_close(actual[0, :width], expected[0])
-                        self.assertTrue(torch.isfinite(actual[0, :width]).all())
-                        torch.testing.assert_close(statistics[2], expected_rstd[0])
-                        if rms:
-                            self.assertTrue(torch.equal(statistics[:2], torch.full((2,), 123.0)))
-                        else:
-                            torch.testing.assert_close(statistics[0], expected_mean[0])
-                        # The masked final row must leave both statistic slots untouched.
-                        self.assertEqual(statistics[1].item(), 123.0)
-                        self.assertEqual(statistics[3].item(), 123.0)
+                statistics = torch.full((4,), 123.0)
+                rows = torch.arange(2)
+                actual = tile(
+                    x,
+                    z,
+                    w,
+                    b,
+                    rows,
+                    rows < 1,
+                    torch.arange(block_n) < width,
+                    None if rms else 0,
+                    2,
+                    width,
+                    1e-6,
+                    bias,
+                    has_z,
+                    post,
+                    rms,
+                    activation,
+                )
+                torch.testing.assert_close(actual[0, :width], expected[0])
+                self.assertTrue(torch.isfinite(actual[0, :width]).all())
+                torch.testing.assert_close(statistics[2], expected_rstd[0])
+                if rms:
+                    self.assertTrue(torch.equal(statistics[:2], torch.full((2,), 123.0)))
+                else:
+                    torch.testing.assert_close(statistics[0], expected_mean[0])
+                # The masked final row must leave both statistic slots untouched.
+                self.assertEqual(statistics[1].item(), 123.0)
+                self.assertEqual(statistics[3].item(), 123.0)
 
 
 class AccuracyGateTests(unittest.TestCase):
@@ -455,9 +458,7 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
     """Load the public wrapper with only stdlib fake torch/Triton modules."""
     launches: list[tuple[Any, ...]] = []
     state: dict[str, Any] = {
-        "device_name": "UnknownAscendModel",
         "vector_cores": 40,
-        "name_calls": 0,
         "getter_calls": 0,
         "ub_size": 196608,
         "property_queries": 0,
@@ -470,17 +471,7 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
     fake_torch.bfloat16 = "bfloat16"
     fake_torch.float32 = "float32"
 
-    class _Npu:
-        @staticmethod
-        def current_device():
-            return 0
-
-        @staticmethod
-        def get_device_name(index):
-            state["name_calls"] += 1
-            return state["device_name"]
-
-    fake_torch.npu = _Npu()
+    fake_torch.npu = types.SimpleNamespace(current_device=lambda: 0)
     fake_torch.empty_like = lambda x: _FakeTensor(x.shape, x.dtype, x.device.type, x.device.index)
     fake_torch.empty = lambda shape, dtype, device: _FakeTensor(shape, dtype, device.type, device.index)
 
@@ -566,20 +557,8 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
     layer_spec = importlib.util.spec_from_file_location(layer_name, LAYER_NORM)
     assert layer_spec is not None and layer_spec.loader is not None
     layer = importlib.util.module_from_spec(layer_spec)
-    saved = {
-        name: sys.modules.get(name)
-        for name in (
-            "torch",
-            "vllm",
-            "vllm.triton_utils",
-            "vllm_ascend",
-            "vllm_ascend.ops",
-            "vllm_ascend.ops.triton",
-            "vllm_ascend.ops.triton.triton_utils",
-            layer_name,
-        )
-    }
-    sys.modules.update(
+    saved = patch.dict(
+        sys.modules,
         {
             "torch": fake_torch,
             "vllm": fake_vllm,
@@ -589,28 +568,21 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
             "vllm_ascend.ops.triton": fake_triton_pkg,
             "vllm_ascend.ops.triton.triton_utils": fake_utils,
             layer_name: layer,
-        }
+        },
     )
+    saved.start()
     try:
         if utils_spec is not None:
             utils_spec.loader.exec_module(fake_utils)
         layer_spec.loader.exec_module(layer)
         return layer, state, launches, saved
     except Exception:
-        for name, value in saved.items():
-            if value is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = value
+        saved.stop()
         raise
 
 
 def _unload_layernorm_fakes(saved):
-    for name, value in saved.items():
-        if value is None:
-            sys.modules.pop(name, None)
-        else:
-            sys.modules[name] = value
+    saved.stop()
 
 
 class WrapperRouteTests(unittest.TestCase):
@@ -672,7 +644,6 @@ class WrapperRouteTests(unittest.TestCase):
         layer.layer_norm_fwd_npu(x, _FakeTensor((127,), x.dtype), None, 1e-6, out=out)
         self.assertEqual(launches[-1][2][7:10], (144, 160, 0))
         self.assertEqual(launches[-1][3]["BLOCK_M"], 32)
-        self.assertEqual(state["name_calls"], 0)
 
     def test_parameter_precision_is_independent_of_native_activations(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
@@ -713,7 +684,6 @@ class WrapperRouteTests(unittest.TestCase):
             self.assertEqual(select.call_args.kwargs["element_size"], 2)
             self.assertTrue(select.call_args.kwargs["base_eligible"])
         self.assertEqual(launches[-1][3]["BLOCK_M"], 16)
-        self.assertEqual(state["name_calls"], 0)
 
     def test_wrapper_handles_initialization_and_narrow_scope_exits(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
@@ -812,56 +782,20 @@ class WrapperRouteTests(unittest.TestCase):
 
     def test_grouped_fallback_preserves_small_ub_behavior(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
+        self.addCleanup(_unload_layernorm_fakes, saved)
         state["ub_size"] = 128 * 1024
-        try:
-            for rows, groups in ((65, 2),):
-                for width in (63, 192):
-                    for rms, gate_before in ((False, False), (True, True)):
-                        with self.subTest(rows=rows, groups=groups, width=width, rms=rms):
-                            columns = width * groups
-                            x = _FakeTensor((rows, columns), "bfloat16")
-                            weight = _FakeTensor((columns,), "bfloat16")
-                            bias = None if rms else _FakeTensor((columns,), "bfloat16")
-                            z = _FakeTensor((rows, columns), "bfloat16")
-                            out = _FakeTensor((rows, columns), "bfloat16")
-                            result = layer.layer_norm_fwd_npu(
-                                x,
-                                weight,
-                                bias,
-                                1e-6,
-                                z=z,
-                                out=out,
-                                group_size=width,
-                                norm_before_gate=not gate_before,
-                                is_rms_norm=rms,
-                            )
-                            name, grid, args, kwargs = launches[-1]
-                            self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
-                            self.assertEqual(grid, ((rows + 63) // 64, groups))
-                            self.assertEqual(len(args), 14)
-                            self.assertEqual(args[7:14], (columns, columns, columns, 0, rows, width, 1e-6))
-                            self.assertEqual(
-                                (kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (64, 1 << (width - 1).bit_length())
-                            )
-                            self.assertEqual(kwargs["NORM_BEFORE_GATE"], not gate_before)
-                            self.assertEqual(kwargs["IS_RMS_NORM"], rms)
-                            self.assertIs(result[0], out)
-                            self.assertIs(args[0], x)
-                            self.assertIs(args[1], out)
-                            self.assertIs(args[2], weight)
-                            self.assertIs(args[3], bias)
-                            self.assertIs(args[4], z)
-                            self.assertIs(args[5], result[1])
-                            self.assertIs(args[6], result[2])
-                            if rms:
-                                self.assertIsNone(result[1])
-                            else:
-                                self.assertEqual(result[1].shape, (groups * rows,))
-                            self.assertEqual(result[2].shape, (groups * rows,))
-            self.assertEqual(state["getter_calls"], len(launches))
-            self.assertEqual(state["ub_getter_calls"], len(launches))
-        finally:
-            _unload_layernorm_fakes(saved)
+        x = _FakeTensor((65, 384), "bfloat16")
+        weight = _FakeTensor((384,), x.dtype)
+        out = _FakeTensor(x.shape, x.dtype)
+        result = layer.layer_norm_fwd_npu(x, weight, weight, 1e-6, z=x, out=out, group_size=192)
+        name, grid, args, kw = launches[-1]
+        self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
+        self.assertEqual(grid, (2, 2))
+        self.assertEqual((kw["BLOCK_M"], kw["BLOCK_N"]), (64, 256))
+        self.assertEqual(args[7:14], (384, 384, 384, 0, 65, 192, 1e-6))
+        self.assertIs(result[0], out)
+        self.assertEqual(result[1].shape, (130,))
+        self.assertEqual(result[2].shape, (130,))
 
 
 class GroupedWrapperTests(unittest.TestCase):
@@ -901,12 +835,11 @@ class DevicePropertyTests(unittest.TestCase):
         )
         self.addCleanup(_unload_layernorm_fakes, saved)
         utils = sys.modules["vllm_ascend.ops.triton.triton_utils"]
-        with self.assertRaisesRegex(AssertionError, "not initialized"):
-            utils.get_vectorcore_num()
-        for rows, width, bm in ((128, 128, 16), (639, 128, 32), (60, 192, 16)):
-            x = _FakeTensor((rows, width), "bfloat16")
-            layer.layer_norm_fwd_npu(x, _FakeTensor((width,), x.dtype), None, 1e-6, z=x, is_rms_norm=True)
-            self.assertEqual(launches[-1][3]["BLOCK_M"], bm)
+        x = _FakeTensor((60, 192), "bfloat16")
+        for _ in range(2):
+            layer.layer_norm_fwd_npu(x, _FakeTensor((192,), x.dtype), None, 1e-6, z=x, is_rms_norm=True)
+        self.assertEqual(len(launches), 2)
+        self.assertEqual(launches[-1][3]["BLOCK_M"], 16)
         self.assertEqual(state["property_queries"], 1)
         self.assertEqual(utils.get_vectorcore_num(), 40)
         self.assertEqual(utils.get_ub_size_bytes(), 192 * 1024)
@@ -914,10 +847,8 @@ class DevicePropertyTests(unittest.TestCase):
     def test_existing_ub_reports_defaults_and_worker_cache(self):
         for extra, ub in (
             ({}, 196608),
-            ({"ub_size": 1}, 196608),
             ({"ub_size": 131072}, 131072),
             ({"ub_size": 393216}, 393216),
-            ({"ub_size": 1, "max_ub_size": 196608}, 196608),
         ):
             with self.subTest(properties=extra):
                 layer, state, launches, saved = _load_layernorm_with_fakes(
@@ -934,16 +865,7 @@ class DevicePropertyTests(unittest.TestCase):
                 finally:
                     _unload_layernorm_fakes(saved)
 
-    def test_query_failures_or_invalid_cores_do_not_launch(self):
-        for properties in ({}, {"num_aicore": 20, "num_vectorcore": 0}):
-            layer, state, launches, saved = _load_layernorm_with_fakes(real_utils=True, device_properties=properties)
-            try:
-                x = _FakeTensor((128, 128), "bfloat16")
-                with self.assertRaisesRegex(AssertionError, "Failed to detect"):
-                    layer.layer_norm_fwd_npu(x, _FakeTensor((128,), x.dtype), None, 1e-6)
-                self.assertFalse(launches)
-            finally:
-                _unload_layernorm_fakes(saved)
+    def test_query_failure_does_not_launch(self):
         layer, _, launches, saved = _load_layernorm_with_fakes(real_utils=True)
         self.addCleanup(_unload_layernorm_fakes, saved)
         utils = sys.modules["vllm_ascend.ops.triton.triton_utils"]

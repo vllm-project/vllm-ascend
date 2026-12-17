@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from tests.accuracy_utils import assert_reference_accuracy
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton import layernorm_gated
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, init_device_properties_triton
 
@@ -209,7 +210,9 @@ def test_layer_norm_fwd_npu_correctness(
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param(dict(rows=20449, width=128), id="persistent-rms-post"),
+        pytest.param(
+            dict(rows=20449, width=128, kernel="_layer_norm_fwd_persistent_hoist_kernel_npu"), id="persistent-rms-post"
+        ),
         pytest.param(dict(rows=288, width=128, post=False), id="rms-pre-m288-regression"),
         pytest.param(
             dict(
@@ -241,7 +244,14 @@ def test_layer_norm_fwd_npu_correctness(
         ),
         pytest.param(dict(rows=65, width=513), id="hoist-bn1024-column-tail"),
         pytest.param(
-            dict(rows=5, width=1024, dtype=torch.float16, weight_dtype=torch.float32, post=False),
+            dict(
+                rows=5,
+                width=1024,
+                dtype=torch.float16,
+                weight_dtype=torch.float32,
+                post=False,
+                kernel="_layer_norm_fwd_1pass_kernel_npu",
+            ),
             id="base-fp16-pre-wide",
         ),
         pytest.param(
@@ -261,10 +271,20 @@ def test_layer_norm_fwd_npu_correctness(
     ],
 )
 @torch.inference_mode()
-def test_layer_norm_fwd_npu_numerics(case):
-    """Representative device arithmetic and storage contracts, without routing or tile assertions."""
+def test_layer_norm_fwd_npu_numerics(case, monkeypatch):
+    """Representative device numerics/storage and two kernel-execution checks; no tile assertions."""
     if get_ub_size_bytes() < 192 * 1024:
         pytest.skip("Adaptive numerical cases require at least 192 KiB UB")
+    reached = []
+    if "kernel" in case:
+        kernel = getattr(layernorm_gated, case["kernel"])
+        original_run = kernel.run
+
+        def observe_run(*args, **kwargs):
+            reached.append(True)
+            return original_run(*args, **kwargs)
+
+        monkeypatch.setattr(kernel, "run", observe_run)
     rows, width = case["rows"], case["width"]
     groups = case.get("groups", 1)
     columns = groups * width
@@ -308,6 +328,8 @@ def test_layer_norm_fwd_npu_numerics(case):
         post,
         rms,
     )
+    if "kernel" in case:
+        assert reached, f"Expected representative kernel {case['kernel']} to execute"
     assert_reference_accuracy(actual, expected)
     assert_reference_accuracy(rstd, expected_rstd)
     if rms:
