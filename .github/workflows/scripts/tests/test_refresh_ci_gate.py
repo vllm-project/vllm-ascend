@@ -239,7 +239,6 @@ def workflow_jq(filename, step_id, variable):
         ("pr_run_command.yml", "inflight", "ACTIVE", "in_progress", "1"),
         ("pr_run_command.yml", "inflight", "AWAITING", "action_required", "1"),
         ("pr_run_command.yml", "inflight", "LAST_CONCLUSION", "completed", "failure"),
-        ("pr_rerun_command.yml", "rerun", "CANDIDATE_RUNS", "completed", "200|E2E|completed|failure|pull_request"),
         (
             "pr_ignore_owner_command.yml",
             "rerun",
@@ -531,19 +530,8 @@ class TestHelpers:
         jobs = green_jobs() + [job("ci-gate", "failure")]
         assert rerun.owner_gate_blocked(jobs) is True
 
-    @pytest.mark.parametrize(
-        "failed_job",
-        [
-            "pre-commit",
-            "Docs link check / Markdown link check",
-            "Doc Test / Quick Start (a2, ubuntu)",
-            "Recipes / Ascend configuration / Validate",
-            "Lint Image Build / vllm-ascend lint image build",
-            "Tools Image Build / Build tools (amd64, arm64)",
-        ],
-    )
-    def test_owner_gate_blocked_rejects_code_failure(self, failed_job):
-        jobs = green_jobs() + [job(failed_job, "failure"), job("ci-gate", "failure")]
+    def test_owner_gate_blocked_rejects_code_failure(self):
+        jobs = green_jobs() + [job("pre-commit", "failure"), job("ci-gate", "failure")]
         assert rerun.owner_gate_blocked(jobs) is False
 
     def test_owner_gate_blocked_requires_ci_gate_job(self):

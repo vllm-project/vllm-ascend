@@ -819,7 +819,9 @@ def registered_kv_cache_specs():
 
 def _plan_hisparse_c8_allocation(monkeypatch, *, block_size: int, num_layers: int, use_c8_indexer: bool):
     vllm_config = NS(
-        attention_config=NS(hisparse_config=NS(device_buffer_size=None, eager_host_mirror=True)),
+        attention_config=NS(
+            hisparse_config=NS(device_buffer_size=None, eager_host_mirror=True, auto_total_host_mem_gib=None)
+        ),
         cache_config=NS(
             kv_cache_layout=KVCacheLayout.BLHNC,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,

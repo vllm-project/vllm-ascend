@@ -98,8 +98,8 @@ When preparing or reviewing a PR, read the [Choose coverage for your change](doc
 
 **Adding a test file — update the CI metadata in the same PR:**
 
-- Every new file under `tests/e2e/pull_request/` needs one line under `estimated_times:` in [`.github/workflows/scripts/estimated_times.yaml`](.github/workflows/scripts/estimated_times.yaml). The value is seconds and a rough estimate is fine: CI replaces it with the measured time. Without the entry, the `select-tests` job fails its configuration check.
-- A test that only runs on A5 (Ascend 950) needs two entries in [`.github/workflows/scripts/test_config.yaml`](.github/workflows/scripts/test_config.yaml), because the directory defaults route `one_card` to A2 and `two_card`/`four_card` to A3:
+- Every new file under `tests/e2e/pull_request/` needs one line under `estimated_times:` in [`.github/workflows/configs/estimated_times.yaml`](.github/workflows/configs/estimated_times.yaml). The value is seconds and a rough estimate is fine: CI replaces it with the measured time. Without the entry, the `select-tests` job fails its configuration check.
+- A test that only runs on A5 (Ascend 950) needs two entries in [`.github/workflows/configs/test_config.yaml`](.github/workflows/configs/test_config.yaml), because the directory defaults route `one_card` to A2 and `two_card`/`four_card` to A3:
     - a `runner_mapping` rule for the file with `default: a5-4`, with a comment stating why it needs A5. Without it the test is scheduled on the wrong hardware.
     - the file path appended to `curated_tests.a5`, so that it is part of the A5 suite.
 - A new file under `tests/ut/` needs no entry anywhere.

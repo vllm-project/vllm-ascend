@@ -275,6 +275,41 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
         assert (desc.num_reqs, desc.num_tokens) == (reqs, tokens)
 
 
+def test_fused_decode_capture_and_replay_delegate_to_upstream():
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.speculator = SimpleNamespace(
+        supports_decode_metadata_update=True,
+        speculative_config=SimpleNamespace(uses_dynamic_speculative_decoding=lambda: True),
+        build_draft_attn_metadatas=MagicMock(),
+    )
+    manager.is_draft_model_prefill = False
+    args = tuple(object() for _ in range(6))
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.communicator_switch",
+            return_value=nullcontext(),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.model_capture_wrapper",
+            return_value=nullcontext(),
+        ),
+        patch.object(SpeculatorCudaGraphManager, "capture", autospec=True) as capture,
+    ):
+        manager.capture(*args)
+    capture.assert_called_once_with(
+        manager,
+        *args,
+        progress_bar_desc="Capturing CUDA graphs",
+        specialize_spec_tokens=True,
+    )
+    manager.update_stream = None
+    desc = MagicMock()
+    with patch.object(SpeculatorCudaGraphManager, "run_fullgraph", autospec=True, return_value="result") as replay:
+        assert manager.run_fullgraph(desc) == "result"
+    replay.assert_called_once_with(manager, desc)
+    manager.speculator.build_draft_attn_metadatas.assert_not_called()
+
+
 @pytest.mark.parametrize("warmup", [False, True])
 @pytest.mark.parametrize("verification_width", [3, 0])
 def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, verification_width):
@@ -346,7 +381,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, veri
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():
     """Verify draft decode capture prepares inputs and invokes the forward path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.speculator = SimpleNamespace(num_speculative_steps=3)
+    manager.speculator = SimpleNamespace(num_speculative_steps=3, supports_decode_metadata_update=False)
     manager.is_draft_model_prefill = False
     manager.max_num_reqs = 3
     # vLLM #53934 turned `dp_size` into a read-only property backed by

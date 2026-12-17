@@ -128,10 +128,6 @@ def is_gate_job(name: str) -> bool:
     """Whether a failed ``name`` job counts as a real code-CI failure."""
     return (
         name in ("pre-commit", "select-tests")
-        # GitHub prefixes each reusable workflow job with its caller's display name.
-        or name.startswith(
-            ("Docs link check / ", "Doc Test / ", "Recipes / ", "Lint Image Build / ", "Tools Image Build / ")
-        )
         or name.startswith("run-selected-tests (vllm@")
         or name.startswith("run-selected-tests-a5 (vllm@")
         or (name.startswith("cpu-ut (vllm@") and " / cpu-ut card" in name)

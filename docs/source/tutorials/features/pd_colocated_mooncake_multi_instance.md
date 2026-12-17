@@ -144,7 +144,7 @@ python -c "import mooncake; print(mooncake.__file__)"
 
 Expected output path:
 
-```text
+```output
 /usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake/__init__.py
 ```
 
