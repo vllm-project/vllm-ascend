@@ -1067,6 +1067,11 @@ class BaseDeviceAdaptor:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state[keep_meta]
 
+        # Keep the kernel's intermediate chunk states in (V, K) layout
+        # (state_v_first=False) and transpose only the boundary states.  The
+        # adaptor contract stays [N, Hv, Dk, Dv] for callers.
+        initial_state_kern = initial_state_kern.transpose(-2, -1).contiguous()
+
         output, final_state, *_ = fused_fwd(
             q,
             k,
@@ -1085,8 +1090,9 @@ class BaseDeviceAdaptor:
             use_beta_sigmoid_in_kernel=False,
             allow_neg_eigval=False,
             disable_recompute=False,
-            state_v_first=True,
+            state_v_first=False,
         )
+        final_state = final_state.transpose(-2, -1).contiguous()
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
