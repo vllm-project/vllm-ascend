@@ -78,7 +78,8 @@ def launch_vllm_serve(
         VLLM_RELOAD_MODE="direct",
     )
     if os.getenv("RDT_CHECKPOINT_VERIFY_DIR"):
-        env["PYTHONPATH"] = os.pathsep.join((os.path.dirname(os.path.abspath(__file__)), env.get("PYTHONPATH", "")))
+        example_dir = os.path.dirname(os.path.abspath(__file__))
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (example_dir, env.get("PYTHONPATH"))))
         # DP inference actors start in a separate Ray job and need the example worker on their import path.
         copy_vars = env.get("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "")
         env["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(

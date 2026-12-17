@@ -13,7 +13,7 @@ from vllm_ascend.worker.worker import NPUWorker
 
 
 def _digest(param):
-    data = param.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy()
+    data = param.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
     return hashlib.sha256(data).hexdigest()
 
 
