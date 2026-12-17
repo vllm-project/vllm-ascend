@@ -75,12 +75,10 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
-    EncoderOnlyAttentionSpec,
     FullAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
-    get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -441,7 +439,9 @@ def build_attn_metadata(
         slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
     )
     kv_cache_groups = kv_cache_config.kv_cache_groups
-    batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
+    global_groups = () if vllm_version_is("0.35.0") else kv_cache_config.global_kv_cache_groups
+    tq_groups = global_groups or kv_cache_groups
+    batch_tq_slots = uses_turboquant_groups(tq_groups)
     formatted_slot_mappings = None
     if batch_tq_slots:
         dsa_builder = next(
@@ -466,8 +466,12 @@ def build_attn_metadata(
                 # so metadata preparation does not add an H2D copy on every step.
                 block_sizes = torch.tensor(
                     [
-                        (layout.first_spec if isinstance(layout, UniformTypeKVCacheSpecs) else layout).num_states
-                        for layout in map(get_group_layout, kv_cache_groups)
+                        (
+                            group.distinct_specs[0]
+                            if vllm_version_is("0.35.0")
+                            else next(iter(group.kv_cache_specs.values()))
+                        ).num_states
+                        for group in tq_groups
                     ],
                     dtype=slot_mappings.dtype,
                     device=slot_mappings.device,
@@ -1324,8 +1328,6 @@ def _get_cache_attention_groups(
         group_order: list[tuple[str, KVCacheSpec, int]] = []
         for layer_name, layer_spec in get_group_layer_layouts(kv_cache_group, excluded_layers=shared_layers).items():
             layer = attn_layers[layer_name]
-            if isinstance(layer_spec, EncoderOnlyAttentionSpec):
-                continue
             backend = layer.get_attn_backend()
             key = (backend.full_cls_name(), layer_spec, getattr(layer, "num_heads", 0))
             if key not in group_map:
