@@ -1826,6 +1826,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                     request.block_ids_by_group[0],
                     token_len,
                     mask_num,
+                    request.req_id,
                 )
                 if loaded is False:
                     self._record_failed_request(request)
@@ -2101,6 +2102,7 @@ class KVPoolWorker(BaseKVPoolWorker):
         block_ids: list[int],
         token_len: int,
         mask_num: int,
+        req_id: str,
     ) -> bool | None:
         keys, addrs, sizes, key_block_ids = self._build_tp_mismatch_keys_and_addrs(
             block_hashes, block_ids, token_len, mask_num
@@ -2117,9 +2119,21 @@ class KVPoolWorker(BaseKVPoolWorker):
             len(keys_c),
             keys_c[:3],
         )
+        leased_keys: list[str] | None = None
+        # Gate on backend_name, not hasattr (see start_load_kv for why).
+        if self.sync_load_lease and self.backend_name == "memcache":
+            leased_keys = self._acquire_sync_read_lease(req_id, keys_c)
+            if leased_keys is None:
+                # Fail closed like an existing get failure: the pool blobs
+                # cannot be pinned against eviction for the in-flight DMA.
+                return False
         load_get_start = time.perf_counter()
         self._wait_for_block_zeroing_before_get()
-        ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        try:
+            ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        finally:
+            if leased_keys is not None:
+                self._release_sync_read_lease(req_id, leased_keys)
         self._record_kv_connector_operation(
             "load_get",
             time.perf_counter() - load_get_start,

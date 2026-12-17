@@ -16,7 +16,7 @@
 #
 
 import unittest
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, patch
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
@@ -175,3 +175,60 @@ class TestSyncBulkLoadLease(unittest.TestCase):
         worker.m_store.batch_remove_lease.assert_not_called()
         worker.m_store.get.assert_called_once()
         self.assertNotEqual(request.can_save, False)
+
+
+class TestTpMismatchLoadLease(unittest.TestCase):
+    """The tp-mismatch strided load has the same in-flight DMA race."""
+
+    def _make_strided_worker(self, backend: str = "memcache"):
+        worker = make_worker(
+            self,
+            tp_size=2,
+            kv_role="kv_consumer",
+            extra_config={"backend": backend, "prefill_tp_size": 4},
+            num_kv_heads=8,
+            num_layers=36,
+            num_hidden_layers=36,
+        )
+        worker.m_store = MagicMock()
+        worker.m_store.get.return_value = [0, 0]
+        worker._build_tp_mismatch_keys_and_addrs = MagicMock(return_value=(["a", "b"], [[0], [0]], [16, 16], [10, 11]))
+        return worker
+
+    def test_tp_mismatch_lease_pins_before_get_and_releases_after(self):
+        worker = self._make_strided_worker()
+        order = []
+
+        def add_lease(keys, ttl):
+            order.append("add_lease")
+            return [0] * len(keys)
+
+        def get(keys, addrs, sizes):
+            order.append("get")
+            return [0] * len(keys)
+
+        def remove_lease(keys):
+            order.append("remove_lease")
+            return 0
+
+        worker.m_store.batch_add_lease.side_effect = add_lease
+        worker.m_store.get.side_effect = get
+        worker.m_store.batch_remove_lease.side_effect = remove_lease
+
+        result = worker._load_kv_tp_mismatch([b"h0", b"h1"], [10, 11], 8, 8, "r1")
+
+        self.assertIsNone(result)
+        self.assertEqual(order, ["add_lease", "get", "remove_lease"])
+        self.assertEqual(worker.m_store.batch_add_lease.call_args, call(["a", "b"], SYNC_LOAD_LEASE_TTL_MS))
+        self.assertEqual(worker.m_store.batch_remove_lease.call_args, call(["a", "b"]))
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.SYNC_LOAD_LEASE_RETRY_COUNT", 1)
+    def test_tp_mismatch_fails_closed_when_lease_unavailable(self, _retries):
+        worker = self._make_strided_worker()
+        worker.m_store.batch_add_lease.return_value = [1, 1]
+
+        result = worker._load_kv_tp_mismatch([b"h0", b"h1"], [10, 11], 8, 8, "r1")
+
+        self.assertFalse(result)
+        worker.m_store.get.assert_not_called()
+        worker.m_store.batch_remove_lease.assert_not_called()
