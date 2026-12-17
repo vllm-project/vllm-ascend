@@ -12,8 +12,6 @@ pytest.importorskip(
     reason="HY4 Flash requires the paired vLLM main revision",
 )
 
-from vllm.utils.mem_constants import MiB_bytes  # noqa: E402
-
 from vllm_ascend.models.hy_v4_flash import attention  # noqa: E402
 from vllm_ascend.models.hy_v4_flash import attention_backend as backend  # noqa: E402
 
@@ -192,8 +190,8 @@ def test_sparse_prefill_limits():
 def test_dense_prefill_gemm_limits(num_queries, local_heads):
     layer = _layer()
     # Test the score limit independently of the indexed fallback's key limit.
-    score_budget_bytes = 64 * MiB_bytes
-    max_keys = score_budget_bytes // (torch.float32.itemsize * num_queries * local_heads)
+    max_score_elements = 4 * 2048 * 2048  # Reference shape in local heads × queries × keys.
+    max_keys = max_score_elements // (local_heads * num_queries)
     query_shape = (num_queries, local_heads, layer.kv_width)
     query = SimpleNamespace(device=torch.device("meta"), dtype=torch.bfloat16, shape=query_shape)
     kv = torch.empty(max_keys + 1, layer.kv_width, device="meta")
