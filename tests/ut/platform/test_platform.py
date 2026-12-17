@@ -852,10 +852,10 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
     [
         (2, 1, 1, False, "linear", False, None),
         (1, 1, 1, False, "round_robin", False, None),
-        (2, 2, 1, True, "linear", False, "sequence parallelism"),
-        (1, 1, 2, False, "linear", False, "PCP size"),
-        (1, 2, 1, False, "round_robin", False, "linear expert placement"),
-        (2, 1, 1, False, "linear", True, "linear expert placement"),
+        (2, 2, 1, True, "linear", False, "enable_flashcomm1"),
+        (1, 1, 2, False, "linear", False, "--prefill-context-parallel-size 1"),
+        (1, 2, 1, False, "round_robin", False, "--expert-placement-strategy linear"),
+        (2, 1, 1, False, "linear", True, "mix_placement"),
     ],
 )
 def test_full_graph_ep_lora_layout(tp, dp, pcp, sp, placement, mixed, error):

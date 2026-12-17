@@ -2169,10 +2169,21 @@ def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendC
     ep_size = parallel.tensor_parallel_size * parallel.data_parallel_size * parallel.prefill_context_parallel_size
     if ep_size == 1:
         return
-    if parallel.use_sequence_parallel_moe or parallel.prefill_context_parallel_size != 1:
-        raise ValueError("Full-graph EP LoRA requires MoE sequence parallelism off and PCP size 1.")
+    if parallel.use_sequence_parallel_moe:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires MoE sequence parallelism off. "
+            "Unset additional_config.enable_flashcomm1 and VLLM_ASCEND_ENABLE_FLASHCOMM1 to disable FlashComm1."
+        )
+    if parallel.prefill_context_parallel_size != 1:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires prefill context parallelism size 1. "
+            "Set --prefill-context-parallel-size 1."
+        )
     if parallel.expert_placement_strategy != "linear" or ascend_config.mix_placement:
-        raise ValueError("Full-graph EP LoRA requires linear expert placement.")
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires linear expert placement. "
+            "Set --expert-placement-strategy linear and disable additional_config.mix_placement."
+        )
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:

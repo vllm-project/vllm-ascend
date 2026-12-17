@@ -21,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 from vllm_ascend.lora.fused_moe import (
     AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
+    AscendMoELoRAContext,
     _assert_ascend_moe_lora_supported,
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
@@ -268,17 +269,27 @@ def test_allgather_ep_lora_skips_all_remote_routes() -> None:
     assert slots.tolist() == [-1] * 4
 
 
-def test_allgather_ep_uses_gathered_slots_with_rank_local_experts() -> None:
-    wrapper = SimpleNamespace(token_lora_indices=torch.tensor([1]))
-    ctx = SimpleNamespace(use_ep=True, top_k=2, ep_rank=1, local_num_experts=2, dp_size=2, punica_wrapper=wrapper)
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_allgather_ep_rank_local_routing(dp_size: int) -> None:
+    ctx = AscendMoELoRAContext(
+        **{field.name: Mock() for field in fields(MoELoRAContext) if field.init},
+        use_ep=True,
+        ep_rank=1,
+        dp_size=dp_size,
+    )
+    ctx.top_k = 2
+    ctx.local_num_experts = 2
+    ctx.punica_wrapper = Mock(
+        spec_set=PunicaWrapperNPU, token_lora_indices=torch.tensor([1, 0] if dp_size == 1 else [1])
+    )
     rows = torch.tensor([1, -1, 0, -1])
     routes = torch.tensor([[3, 0], [2, 1]], dtype=torch.int32)
-    with pytest.raises(ValueError, match="cross-DP"):
-        _recover_moe_lora_routing_allgather(ctx, rows, routes)
-    ctx.gathered_lora_indices = torch.tensor([1, 0])
-    with pytest.raises(ValueError, match="cross-DP"):
-        _recover_moe_lora_routing_allgather(ctx, rows, routes)
-    wrapper.moe_lora_slot_ids = torch.tensor([42, 17])
+    if dp_size > 1:
+        # Local slots alone cannot identify the adapter for a token from another DP rank.
+        with pytest.raises(ValueError, match="cross-DP"):
+            _recover_moe_lora_routing_allgather(ctx, rows, routes)
+        return
+
     experts, slots = _recover_moe_lora_routing_allgather(ctx, rows, routes)
     assert experts.tolist() == [0, 1, 0, 0]
     assert slots.tolist() == [0, 1, -1, -1]
