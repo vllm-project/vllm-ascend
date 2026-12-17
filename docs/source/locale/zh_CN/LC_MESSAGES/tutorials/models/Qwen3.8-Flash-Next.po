@@ -581,6 +581,9 @@ msgid ""
 "repository root:"
 msgstr "两个模型 API 就绪后，从 vLLM-Ascend 仓库根目录运行代理："
 
+msgid "Run the proxy from the vLLM Ascend repository root."
+msgstr "从 vLLM Ascend 仓库根目录运行代理。"
+
 msgid "**Before starting:**"
 msgstr "**开始之前：**"
 
