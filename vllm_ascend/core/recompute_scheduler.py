@@ -1097,7 +1097,9 @@ class RecomputeScheduler(Scheduler):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids(),
+                req_to_new_blocks[req.request_id].get_block_ids()
+                if vllm_version_is("0.35.0")
+                else req_to_new_blocks[req.request_id].get_block_ids(packed=True),
                 req._all_token_ids,
                 **new_request_kwargs,
             )

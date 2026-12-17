@@ -19,6 +19,7 @@ import copy
 import tempfile
 import time
 import unittest
+from array import array
 from contextlib import ExitStack
 from dataclasses import replace
 from threading import Lock
@@ -1348,7 +1349,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             mm_features=[],
             sampling_params=None,
             pooling_params=None,
-            block_ids=([0, 1],),
+            **({"block_ids": ([0, 1],)} if vllm_version_is("0.35.0") else {"packed_block_ids": (array("i", [0, 1]),)}),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=None,
