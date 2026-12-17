@@ -5252,23 +5252,17 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         worker = self._make_strided_worker()
         worker.m_store, worker.enable_kv_events = MagicMock(), True
         worker.m_store.exists.return_value = [0, -900]
-        send_thread = MagicMock(spec=KVCacheStoreSendingThread)
-        send_thread.m_store = worker.m_store
-        send_thread.is_live_store_job.return_value = True
-        send_thread.get_saved_offset.return_value = 0
-        send_thread.block_write_sharding.return_value = (0, 1)
-        send_thread.check_keys_exist.side_effect = lambda keys, req_id=None: KVCacheStoreSendingThread.check_keys_exist(
-            send_thread, keys, req_id
-        )
-        worker.kv_send_thread = send_thread
+        sender = KVCacheStoreSendingThread(worker.m_store, worker.token_database, 4, tp_rank=0, enable_kv_event=True)
+        worker.kv_send_thread = sender
         event = MagicMock()
         req = ReqMeta("r1", token_len_chunk=4, block_ids_by_group=[[5]], block_hashes=[b"h0"], current_event=event)
+        sender.add_stored_request(req)
 
         with self.assertLogs("vllm", level="WARNING"):
             self.assertFalse(worker._store_kv_tp_mismatch(req))
         worker.m_store.put.assert_not_called()
         event.synchronize.assert_not_called()
-        send_thread.update_kv_event.assert_not_called()
+        self.assertEqual(sender.get_kv_events(), [])
 
 
 class TestKVPoolWorkerReachableMasks(unittest.TestCase):
