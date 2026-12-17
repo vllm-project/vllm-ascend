@@ -546,6 +546,18 @@ class AscendEplbState(_eplb_state.EplbState):
         worker = self.async_worker
         if worker is None:
             return
+        # vLLM #68132 signals and joins the EPLB worker before calling
+        # this hook during FT scale-down.
+        # vLLM #66146 renamed async_worker_error to async_worker_fatal_error.
+        if (
+            self._stop_async.is_set()
+            and not worker.is_alive()
+            and getattr(self, "async_worker_fatal_error", None) is None
+            and getattr(self, "async_worker_error", None) is None
+        ):
+            self.raise_if_close_failed()
+            super().stop_async_loop()
+            return
         _raise_if_async_worker_stopped(self)
         # Acknowledge pending results before stopping a worker waiting for consumption.
         self.drain_async()
