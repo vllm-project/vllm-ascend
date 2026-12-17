@@ -87,7 +87,7 @@ class AscendInkling2Attention(nn.Module):
 
     @eager_break_during_capture
     def _paged_into(self, cache, q, k, v, r, projection, sink, out):
-        from vllm_ascend.ops.triton.inkling2_paged import write_kv
+        from vllm_ascend.device.device_op import DeviceOperator
 
         owner = cache.owner
         md = get_forward_context().attn_metadata[owner.layer_name]
@@ -96,7 +96,13 @@ class AscendInkling2Attention(nn.Module):
             kc, vc = kc.transpose(1, 2), vc.transpose(1, 2)
         count = md.num_actual_tokens
         if count:
-            write_kv(k[:count], v[:count], kc, vc, md.slot_mapping[:count])
+            DeviceOperator.reshape_and_cache(
+                k[:count],
+                v[:count],
+                *owner.kv_cache,
+                md.slot_mapping[:count],
+                use_bnsd=owner.impl.use_bnsd_kv_cache,
+            )
         window = owner.sliding_window or 0
         # Tiled prefill reads only the prefix. Current rows may have no
         # physical slot when the scheduler already evicted their window.
