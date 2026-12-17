@@ -743,12 +743,16 @@ def build_vision_bidirectional_swa_indices(
                 ),
                 start_positions,
             )
+            # A chunk boundary (chunked prefill or a prefix-cache hit) can
+            # fall inside this span. Positions after the last token written
+            # by this step are not in the KV cache yet, so never expose them.
+            span_end_in_chunk = torch.minimum(
+                end_positions.new_full((), span_end),
+                (seq_lens[req_idx] - 1).to(end_positions.dtype),
+            )
             end_positions = torch.where(
                 in_span,
-                torch.maximum(
-                    end_positions,
-                    end_positions.new_full((), span_end),
-                ),
+                torch.maximum(end_positions, span_end_in_chunk),
                 end_positions,
             )
 
