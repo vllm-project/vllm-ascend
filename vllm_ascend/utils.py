@@ -20,13 +20,13 @@
 from __future__ import annotations
 
 import functools
-import importlib.util
 import json
 import math
 import os
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -553,15 +553,11 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
 def bootstrap_flashinfer_op_env() -> None:
     """Import flashinfer before CANN snapshots ``ASCEND_CUSTOM_OPP_PATH``.
 
-    The INT8-GQA paged attention operators ship in the flashinfer wheel,
-    which registers its vendor directories into ``ASCEND_CUSTOM_OPP_PATH``
-    at import time. CANN reads that variable once, at the first NPU call in
-    the process, but the attention path only imports the package lazily at
-    its first forward -- long after weight loading and KV cache profiling
-    have initialized CANN. Importing here lands the registration before
-    the snapshot. No-op when the wheel is not installed.
+    The wheel registers its vendor directories at import time, but CANN
+    reads the variable once at the first NPU call -- the attention path's
+    lazy import is too late. No-op when the wheel is absent.
     """
-    if importlib.util.find_spec("flashinfer") is None:
+    if find_spec("flashinfer") is None:
         return
     try:
         import flashinfer  # noqa: F401
