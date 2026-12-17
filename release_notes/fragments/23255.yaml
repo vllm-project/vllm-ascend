@@ -1,0 +1,9 @@
+pr: 23255
+entries:
+  - category: feature
+    text: >-
+      Enabled MindStudio service metrics by default for vLLM on Ascend when
+      `ms_service_metric` is installed. `PROMETHEUS_MULTIPROC_DIR` is now
+      auto-configured before worker processes start (reusing vLLM's
+      multiprocess directory when unset), and collection can still be turned
+      off at runtime with `ms-service-metric off`.
