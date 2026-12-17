@@ -16,6 +16,7 @@ The revision columns identify the software used for each run. The Doc column lin
 | `Cloudflare/clef-omni` | Verified | One Ascend 950DT | [`62d4bc3c7e`](https://github.com/vllm-project/vllm/commit/62d4bc3c7e) | [`50d1866ba7`](https://github.com/vllm-project/vllm-ascend/commit/50d1866ba7) (r207 nightly) | BF16 eager, TP=1, with text, PNG image, WAV audio, and MP4 video | [CLEF-Omni validation](https://github.com/vllm-project/vllm-ascend/pull/24136) |
 | `vllm-sr/d3-edge` and `vllm-sr/d3-nano` | Verified | One Ascend 950DT per model | [`766c837b`](https://github.com/vllm-project/vllm/commit/766c837b) | Exact revision not recorded for the two-checkpoint run | Text pooling with media inputs disabled. The separate System One endpoint test passed on Ascend [`9a7eba51`](https://github.com/vllm-project/vllm-ascend/commit/9a7eba5103ffc5187bd75143cfb7c55cdb36bb9f) with vLLM [`24420b7`](https://github.com/vllm-project/vllm/commit/24420b7a341af37a9bc3186e6fc6062512e0aa58). | [Decision 3.0 validation](https://github.com/vllm-project/vllm-ascend/pull/19804) |
 | `LiquidAI/d1-3B` | Verified | One Ascend 950DT | [`ba15685ab`](https://github.com/vllm-project/vllm/commit/ba15685ab) | [`f1f1ba4a44`](https://github.com/vllm-project/vllm-ascend/commit/f1f1ba4a44eec466096cc7c7138d72fab55beab3) | BF16 text and image decisions in eager and `FULL_DECODE_ONLY` modes | [Liquid d1 validation](https://github.com/vllm-project/vllm-ascend/pull/22324) |
+| `kakaocorp/kanana-2-v-decide-3b-2611` | Verified | One Ascend 950DT | [`c5e0ae8`](https://github.com/vllm-project/vllm/commit/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51) | [`957536a`](https://github.com/vllm-project/vllm-ascend/commit/957536a33495f1dfaced371a2a512f91324e8bf9) | BF16 eager, TP=1, text and image decisions via `/v1/systemone` | [Kanana validation](#kanana-2-v-decide-3b) |
 | `google/diffusiongemma-26B-A4B-it` | Verified | One Ascend 950DT | [`c410543`](https://github.com/vllm-project/vllm/commit/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15) | [`0e23e1a`](https://github.com/vllm-project/vllm-ascend/commit/0e23e1abb37648e59864b4cef9f49a172db9fd61) | BF16, TP=1, with text and image decisions through the structured diffusion server | [DiffusionGemma validation](https://github.com/vllm-project/vllm-ascend/pull/22665) |
 
 ### Experimental validation
@@ -113,3 +114,19 @@ Send text and optional `images`, `audio`, or `videos` to `/v1/systemone`.
 ```bash
 vllm serve Cloudflare/clef-omni --revision 189097bdeaaaea246bd876310d4ae30f9a50415a --dtype bfloat16 --enforce-eager --max-model-len 4096
 ```
+
+### Kanana-2-v-decide 3B
+
+Kanana scores candidate answers by comparing their embeddings to the question embedding. It serves text and top-level `images` on `/v1/systemone`. At the tested vLLM revision, `/v1/decisions` returns HTTP 501 for this model.
+
+```bash
+vllm serve kakaocorp/kanana-2-v-decide-3b-2611 \
+    --revision 12820d654ed9789a0f7f48daeee1703c3483c464 \
+    --served-model-name kanana --trust-remote-code --dtype bfloat16 --enforce-eager \
+    --max-model-len 8192 --max-num-batched-tokens 8192 --max-num-seqs 32 \
+    --kv-cache-memory-bytes 6442450944
+```
+
+The same-checkpoint Kakao Transformers BF16 SDPA reference agreed on 160/160 top options across 64 text and image requests. Maximum absolute option-probability differences were 0.00546 on AG News, 0.02596 on Typed Decisions, and 0.01612 on rendered SST-2.
+Kakao reports public Decision Index 0.4.1 scores of 61.34 for text and 61.12 for vision. Those scores use different benchmarks from the System One Bench results below.
+[Kakao model card](https://huggingface.co/kakaocorp/kanana-2-v-decide-3b-2611)
