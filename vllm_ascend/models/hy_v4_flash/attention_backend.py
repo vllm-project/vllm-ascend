@@ -535,9 +535,8 @@ _PREFILL_QUERY_CHUNK = 64
 _WINDOW_PREFILL_QUERY_CHUNK = 128
 _SPARSE_PREFILL_MAX_HISTORY_LEN = 8192
 
-# Query and candidate lengths used to size the eager prefill work.
+# Reference query length for the dense prefill score limit.
 _DENSE_PREFILL_QUERY_LEN = 2048
-_PREFILL_CANDIDATE_LEN = 2048
 
 
 def _prefill_kv_row_limit(layer, c8_rows):
@@ -551,11 +550,12 @@ def _prefill_gather_chunk(layer, max_queries, keys_per_query, max_rows):
 
 
 def _dense_prefill_chunk(layer, seq_len):
+    _, tp8_candidates = BATCH_VERIFY_SPARSE_SHAPE
     if layer.indexer is not None:
-        return _PREFILL_QUERY_CHUNK if seq_len <= _PREFILL_CANDIDATE_LEN else QUERY_CHUNK
+        return _PREFILL_QUERY_CHUNK if seq_len <= tp8_candidates else QUERY_CHUNK
     # Match the width of window_candidates, including short requests.
     window_keys = min(seq_len, layer.window)
-    limit = _WINDOW_PREFILL_QUERY_CHUNK if window_keys <= _PREFILL_CANDIDATE_LEN else QUERY_CHUNK
+    limit = _WINDOW_PREFILL_QUERY_CHUNK if window_keys <= tp8_candidates else QUERY_CHUNK
     # Bound the gather by the existing A5 TP8 shape even for models with wider windows.
     _, tp8_window = BATCH_VERIFY_SWA_SHAPE
     max_rows = _WINDOW_PREFILL_QUERY_CHUNK * tp8_window
@@ -573,7 +573,8 @@ def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
         return reuse, QUERY_CHUNK
     # Direct cache reads also materialize the packed rows and dequantization buffers.
     max_queries = _PREFILL_QUERY_CHUNK if reuse else QUERY_CHUNK
-    max_rows = _PREFILL_QUERY_CHUNK * _PREFILL_CANDIDATE_LEN
+    _, tp8_candidates = BATCH_VERIFY_SPARSE_SHAPE
+    max_rows = _PREFILL_QUERY_CHUNK * tp8_candidates
     chunk = _prefill_gather_chunk(layer, max_queries, candidates, max_rows)
     return reuse, chunk
 
@@ -593,8 +594,8 @@ def _use_dense_prefill_gemm(layer, query, kv):
             if query_width != layer.kv_width or kv_width < layer.kv_width:
                 return False
             # Keep the A5 TP8 score limit fixed as the actual head count changes.
-            tp8_heads, _ = BATCH_VERIFY_SPARSE_SHAPE
-            max_scores = tp8_heads * _DENSE_PREFILL_QUERY_LEN * _PREFILL_CANDIDATE_LEN
+            tp8_heads, tp8_candidates = BATCH_VERIFY_SPARSE_SHAPE
+            max_scores = tp8_heads * _DENSE_PREFILL_QUERY_LEN * tp8_candidates
             return local_heads * num_queries * num_keys <= max_scores
         case _:
             return False
