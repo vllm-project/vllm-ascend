@@ -8,7 +8,7 @@ One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/
 
 | Mode | When it runs | What it does | Status |
 | --- | --- | --- | --- |
-| `basic` | PR opened or reopened | The lightweight tier: PR title check, secret scan, lint hooks and mypy (`pre-commit`), the coverage recommendation, test selection, and the selected unit tests on CPU (`cpu-ut`). | `ci-basic` |
+| `basic` | PR opened or reopened | The lightweight tier: PR title check, secret scan, lint hooks and mypy (`pre-commit`), CodeQL (`codeql`), the coverage recommendation, test selection, and the selected unit tests on CPU (`unit-test`). | `ci-basic` |
 | `e2e` | `/ci run` | Runs whatever the PR's current labels authorize: the lightweight tier if `ci-basic` is not already green on this commit, plus the precise NPU E2E with `ready-precise`. Dispatches the `a5` and `main2main` modes when those labels are present. | `ci-e2e` |
 | `a5` | `/ci run` with `ready-a5` | The curated A5 tests, independently of the precise suite. | `ci-e2e-a5` |
 | `main2main` | `/ci run` with `main2main` | The full suite on both the verified vLLM main commit and the matched release tag. | `ci-e2e-main2main` |
@@ -60,7 +60,7 @@ With `ready-precise` or no label, CI selects tests in two steps:
 1. `test_selector.py` builds a mapping from test cases to the source lines they cover, from the coverage data of earlier runs. It then recommends the tests that cover the changed lines. If a changed line has no mapping, it falls back to the enclosing function and then to the file.
 2. `select_tests.py` routes each recommended test to a runner by its path and splits the tests of each runner into balanced groups, using the estimated run time of each test.
 
-The selected unit tests run in `cpu-ut`. The selected E2E tests run only when a label asks for them.
+The selected unit tests run in `unit-test`. The selected E2E tests run only when a label asks for them.
 
 A PR that only changes the test selection or execution pipeline (the `ci_pipeline_logic` paths) runs the smoke pair from `curated_tests.smoke` instead: one unit test and one E2E test that prove the machinery end to end. A PR that also touches source files (for example `requirements.txt`) is recommended tests as usual, and its dependency change additionally forces the CPU unit tests so it can never merge with zero tests run.
 
@@ -72,7 +72,7 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 
 1. The most specific pattern wins. Patterns are sorted longest first.
 2. A few individual files are pinned to a partition by a pattern of their own, for example A5-only tests to the `a5-4` partition.
-3. The directory decides the default partition. Unit tests do not go through these rules: every file under `tests/ut/` is collected into one group that runs in the `cpu-ut` job on a CPU runner.
+3. The directory decides the default partition. Unit tests do not go through these rules: every file under `tests/ut/` is collected into one group that runs in the `unit-test` job on a CPU runner.
 
 | Test path | Partition | Hardware |
 | --- | --- | --- |

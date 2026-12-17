@@ -938,10 +938,10 @@ jobs:
               else:
                   if prep != "success":
                       problems.append(f"prepare ended as '{prep}'")
-                  if env("SELECT_RESULT") != "success":
+                  if env("SELECT_RESULT") != "success" and tier_ok:
                       problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
                   has_tests = env("HAS_TESTS") == "true"
-                  if has_tests:
+                  if has_tests and tier_ok:
                       for name, result in (
                           ("end-to-end-test", env("E2E_RESULT")),
                           ("end-to-end-test-upstream", env("UPSTREAM_RESULT")),
