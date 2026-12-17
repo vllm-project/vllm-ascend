@@ -91,16 +91,22 @@ jobs:
         if: ${{ steps.prepare.outputs.target_count != '0' && steps.prepare.outcome == 'success' }}
         timeout-minutes: 20
         continue-on-error: true
-        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
-        with:
-          lycheeVersion: v0.24.2
-          args: --config .github/lychee.toml docs/_build/linkcheck/targets.html
-          format: json
-          output: docs/_build/linkcheck/lychee.json
-          fail: false
-          failIfEmpty: false
-          jobSummary: false
-          checkbox: false
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          # The composite action resolves its entrypoint to a host path outside this container.
+          tool_dir="$(mktemp -d)"
+          archive="${tool_dir}/lychee.tar.gz"
+          curl -fsSL -o "${archive}" \
+            https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz
+          echo "1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a  ${archive}" | sha256sum -c -
+          tar -xzf "${archive}" -C "${tool_dir}" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
+
+          # Exit code 2 also produces a report. Let the checker classify the results.
+          status=0
+          "${tool_dir}/lychee" --config .github/lychee.toml --format json \
+            --output docs/_build/linkcheck/lychee.json docs/_build/linkcheck/targets.html || status=$?
+          echo "exit_code=${status}" >> "${GITHUB_OUTPUT}"
 
       - name: Reconcile results
         if: ${{ !cancelled() && steps.prepare.outcome != 'skipped' }}
