@@ -34,20 +34,32 @@ def _copy_ranges(src, dst, sizes, direction):
 
 class TestMLAReadDedup(unittest.TestCase):
     def setUp(self):
-        self.packets: list[torch.Tensor] = []
         self.dist = start_patch(self, "torch.distributed")
-        self.dist.get_global_rank.return_value = 4
-        self.dist.broadcast.side_effect = self.broadcast
+        self.dist.get_world_size.return_value = 2
         start_patch(self, "torch.npu.current_device", return_value="cpu")
         start_patch(self, "torch.ops._C_ascend.swap_blocks_batch", _copy_ranges, create=True)
-        start_patch(self, f"{kv_transfer.__name__}._MLA_BROADCAST_BYTES", 5)
+        # Force packets to split inside a page.
+        start_patch(self, f"{kv_transfer.__name__}._MLA_EXCHANGE_BYTES", 6)
 
-    def broadcast(self, tensor, src, group):
-        self.assertEqual(src, 4)  # The TP leader need not be global rank zero.
-        if self.dist.get_rank() == 0:
-            self.packets.append(tensor.clone())
-        else:
-            tensor.copy_(self.packets.pop(0))
+    def simulate_peers(self, rank, failed, payloads):
+        self.dist.get_rank.return_value = rank
+        offset = 0
+
+        def reduce(status, op, group):
+            self.assertEqual(op, self.dist.ReduceOp.MAX)
+            self.assertEqual(status.tolist(), [error if i == rank else 0 for i, error in enumerate(failed)])
+            status.copy_(torch.tensor(failed))
+
+        def gather(output, local, group):
+            nonlocal offset
+            width = local.numel()
+            packets = [data[offset : offset + width].ljust(width, b"\x00") for data in payloads]
+            self.assertEqual(bytes(local.tolist()), packets[rank])
+            output.copy_(torch.tensor(list(b"".join(packets))))
+            offset += width
+
+        self.dist.all_reduce.side_effect = reduce
+        self.dist.all_gather_into_tensor.side_effect = gather
 
     def test_replicated_load(self):
         for load_async in (False, True):
@@ -63,7 +75,8 @@ class TestMLAReadDedup(unittest.TestCase):
                 expected[block, 5:7] = 20 + i
 
         for rank in (0, 1):
-            self.dist.get_rank.return_value = rank
+            payloads = [bytes([10 + i] * 3 + [20 + i] * 2) if not code else b"" for i, code in enumerate(codes)]
+            self.simulate_peers(rank, [int(c != 0) for c in codes], payloads)
             worker = make_worker(
                 self,
                 use_mla=True,
@@ -76,15 +89,15 @@ class TestMLAReadDedup(unittest.TestCase):
             ptr = cache.data_ptr()
             worker.token_database.set_group_buffers({0: [ptr, ptr + 5]}, {0: [3, 2]}, {0: [8, 8]})
 
-            def get(keys, addrs, sizes):
+            def get(keys, addrs, sizes, rank=rank):
                 if not load_async:
                     stream.return_value.synchronize.assert_called_once()
-                self.assertEqual(len(keys), 2)
-                for i, (first, second) in enumerate(addrs):
-                    if codes[i] == 0:
-                        ctypes.memset(first, 10 + i, 3)
-                        ctypes.memset(second, 20 + i, 2)
-                return codes
+                self.assertEqual(len(keys), 1)
+                if not codes[rank]:
+                    first, second = addrs[0]
+                    ctypes.memset(first, 10 + rank, 3)
+                    ctypes.memset(second, 20 + rank, 2)
+                return [codes[rank]]
 
             worker.m_store.get.side_effect = get
             meta = AscendConnectorMetadata(set())
@@ -106,29 +119,35 @@ class TestMLAReadDedup(unittest.TestCase):
                         self.assertEqual(worker.kv_recv_thread.get_and_clear_finished_requests(), {"r"})
                 finally:
                     worker.shutdown()
-            self.assertEqual(worker.m_store.get.call_count, int(rank == 0))
-            self.assertEqual(worker.get_stats().data["load_get_keys"], 2 if rank == 0 else 0)
+            worker.m_store.get.assert_called_once()
+            self.assertEqual(worker.get_stats().data["load_get_keys"], 1)
             self.assertEqual(worker.get_block_ids_with_load_errors(), {b for b, code in zip([3, 1], codes) if code})
             self.assertTrue(torch.equal(cache, expected))
-        self.assertFalse(self.packets)
         self.assertEqual(self.dist.destroy_process_group.call_count, 2 if load_async else 0)
         self.dist.destroy_process_group.reset_mock()
 
     def test_different_local_strides_and_partial_pages(self):
-        # The leader can merge adjacent ranges. Peers can have gaps at different offsets.
-        src = torch.arange(1, 10, dtype=torch.uint8)
-        dest = torch.zeros(12, dtype=torch.uint8)
-        store = MagicMock()
-        store.get.return_value = [0, 0, 0]
-        for rank, cache, offsets in ((0, src, [0, 3, 5, 6]), (1, dest, [7, 0, 5, 2])):
-            self.dist.get_rank.return_value = rank
+        # Rank 0 can merge its adjacent pages. Rank 1 has gaps at different offsets.
+        for rank, offsets in ((0, [0, 3, 5, 6]), (1, [7, 0, 5, 2])):
+            self.simulate_peers(rank, [0, 0, 0], [bytes(range(1, 6)), bytes(range(6, 10))])
+            cache = torch.zeros(12, dtype=torch.uint8)
             a, b, c, d = [cache.data_ptr() + offset for offset in offsets]
+            store = MagicMock()
+            if rank == 0:
+                cache[:5] = torch.arange(1, 6)
+                store.get.return_value = [0, 0]
+            else:
+                cache[5] = 6
+                cache[2:5] = torch.arange(7, 10)
+                store.get.return_value = [0]
             ret = kv_transfer.get_mla_kv(
                 store, ["a", "b", "c"], [[a], [b], [c, d]], [[3], [2], [1, 3]], self.dist.group
             )
             self.assertEqual(ret, [0, 0, 0])
-        self.assertEqual(dest.tolist(), [4, 5, 7, 8, 9, 6, 0, 1, 2, 3, 0, 0])
-        store.get.assert_called_once()
+            self.assertEqual(store.get.call_args.args[0], ["a", "b"] if rank == 0 else ["c"])
+            self.assertEqual(
+                cache.tolist(), list(range(1, 10)) + [0] * 3 if rank == 0 else [4, 5, 7, 8, 9, 6, 0, 1, 2, 3, 0, 0]
+            )
 
     def test_backend_failure_reaches_peers(self):
         buf = torch.zeros(5, dtype=torch.uint8)
@@ -136,9 +155,10 @@ class TestMLAReadDedup(unittest.TestCase):
             store = MagicMock()
             store.get.side_effect = [result]
             for rank in (0, 1):
-                self.dist.get_rank.return_value = rank
+                self.simulate_peers(rank, [1], [b"", b""])
                 self.assertEqual(kv_transfer.get_mla_kv(store, ["k"], [[buf.data_ptr()]], [[5]], self.dist.group), [1])
             store.get.assert_called_once()
+            self.dist.all_gather_into_tensor.assert_not_called()
 
     def test_fallback(self):
         for name, options, extra in (

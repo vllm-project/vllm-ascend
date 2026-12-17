@@ -69,8 +69,50 @@ def get_bulk_by_memory_location(
     return results
 
 
-_MLA_BROADCAST_BYTES = 32 * 1024 * 1024
+_MLA_EXCHANGE_BYTES = 128 * 1024 * 1024
 _DEVICE_TO_DEVICE = 2
+
+
+def _mla_shard(count: int, size: int, rank: int) -> range:
+    per_rank, extra = divmod(count, size)
+    start = rank * per_rank + min(rank, extra)
+    return range(start, start + per_rank + (rank < extra))
+
+
+def mla_read_count(count: int, group: torch.distributed.ProcessGroup | None) -> int:
+    if group is None:
+        return count
+    return len(_mla_shard(count, torch.distributed.get_world_size(group), torch.distributed.get_rank(group)))
+
+
+def _mla_ranges(
+    addrs: list[list[int]], sizes: list[list[int]], indices: range, failed: list[int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Merge adjacent pages locally without making packet sizes depend on physical layout."""
+    hits = [(addrs[i], sizes[i]) for i in indices if not failed[i] and sizes[i]]
+    if not hits:
+        return np.empty(0, dtype=np.int64), np.zeros(1, dtype=np.int64)
+    # Pack layer first for uniform layouts, keeping padding and partial pages out of the payload.
+    if all(len(a) == len(hits[0][0]) for a, _ in hits):
+        ptrs, lengths = (np.asarray(rows, dtype=np.int64).T.ravel() for rows in zip(*hits, strict=True))
+    else:
+        ptrs, lengths = (np.concatenate(rows, dtype=np.int64) for rows in zip(*hits, strict=True))
+    starts = np.r_[0, np.flatnonzero(np.diff(ptrs) != lengths[:-1]) + 1]
+    offsets = np.cumsum(np.append(0, lengths))
+    return ptrs[starts], offsets[np.append(starts, len(ptrs))]
+
+
+def _copy_mla_chunk(ranges: tuple[np.ndarray, np.ndarray], start: int, buffer: torch.Tensor, *, pack: bool) -> None:
+    ptrs, offsets = ranges
+    bounds = np.clip(offsets, start, start + buffer.numel())
+    lengths = np.diff(bounds)
+    active = lengths > 0
+    if not active.any():
+        return
+    cache = torch.from_numpy((ptrs + bounds[:-1] - offsets[:-1])[active])
+    packed = torch.from_numpy((buffer.data_ptr() + bounds[:-1] - start)[active])
+    src, dst = (cache, packed) if pack else (packed, cache)
+    torch.ops._C_ascend.swap_blocks_batch(src, dst, torch.from_numpy(lengths[active]), _DEVICE_TO_DEVICE)
 
 
 def get_mla_kv(
@@ -80,55 +122,47 @@ def get_mla_kv(
     sizes: list[list[int]],
     group: torch.distributed.ProcessGroup,
 ) -> list[int]:
-    """Read replicated MLA keys on TP rank zero and copy only successful ranges."""
+    """Read each key on one TP rank, then exchange successful ranges in bounded chunks."""
     if not keys:
         return []
-    leader = torch.distributed.get_rank(group) == 0
-    src = torch.distributed.get_global_rank(group, 0)
-    failed = [1] * len(keys)
-    if leader:
+    rank = torch.distributed.get_rank(group)
+    world = torch.distributed.get_world_size(group)
+    shards = [_mla_shard(len(keys), world, i) for i in range(world)]
+    owned = shards[rank]
+    shard = slice(owned.start, owned.stop)
+    failed = [0] * len(keys)
+    if owned:
         try:
-            codes = require_aligned_batch_results("MLA GET", keys, backend.get(keys, addrs, sizes))
-            failed = [int(code != 0) for code in codes]
+            result = backend.get(keys[shard], addrs[shard], sizes[shard])
+            codes = require_aligned_batch_results("MLA GET", keys[shard], result)
+            failed[shard] = [int(code != 0) for code in codes]
         except Exception:
-            # Peers must receive a failure even if the backend raises or returns a short batch.
-            logger.exception("MLA KV pool leader GET failed")
-    status = torch.tensor(failed, dtype=torch.uint8, device=torch.npu.current_device())
-    torch.distributed.broadcast(status, src=src, group=group)
-    if not leader:
-        failed = status.cpu().tolist()
+            # Still participate in the collectives so peers can use the other shards.
+            logger.exception("MLA KV pool shard GET failed on rank %d", rank)
+            failed[shard] = [1] * len(owned)
 
-    # Keep collective sizes independent of rank-local cache addresses.
-    hits = [(a, s) for a, s, error in zip(addrs, sizes, failed, strict=True) if not error]
-    if not hits:
+    status = torch.tensor(failed, dtype=torch.uint8, device=torch.npu.current_device())
+    torch.distributed.all_reduce(status, op=torch.distributed.ReduceOp.MAX, group=group)
+    failed = status.cpu().tolist()
+    ranges = [_mla_ranges(addrs, sizes, indices, failed) for indices in shards]
+    largest = max(int(offsets[-1]) for _, offsets in ranges)
+    if not largest:
         return failed
-    # Pack layer first when the layout is uniform, so consecutive pages can share a copy.
-    if all(len(a) == len(hits[0][0]) for a, _ in hits):
-        ptrs, lengths = (np.asarray(rows, dtype=np.int64).T.ravel() for rows in zip(*hits, strict=True))
-    else:
-        ptrs, lengths = (np.concatenate(rows, dtype=np.int64) for rows in zip(*hits, strict=True))
-    if not lengths.size:
-        return failed
-    offsets = np.cumsum(np.append(0, lengths))
-    capacity = min(int(offsets[-1]), max(_MLA_BROADCAST_BYTES, int(lengths.max())))
-    buffer = torch.empty(capacity, dtype=torch.uint8, device=status.device)
-    start = 0
-    while start < lengths.size:
-        end = int(offsets.searchsorted(offsets[start] + capacity, side="right")) - 1
-        # Only merge adjacent bytes inside this packet. Reused blocks and padding split a run.
-        spans = ptrs[start:end]
-        breaks = np.flatnonzero(np.diff(spans) != lengths[start : end - 1]) + start + 1
-        bounds = np.r_[start, breaks, end]
-        cache = torch.from_numpy(ptrs[bounds[:-1]])
-        packed = torch.from_numpy(buffer.data_ptr() + offsets[bounds[:-1]] - offsets[start])
-        count = torch.from_numpy(np.diff(offsets[bounds]))
-        if leader:
-            torch.ops._C_ascend.swap_blocks_batch(cache, packed, count, _DEVICE_TO_DEVICE)
-        torch.distributed.broadcast(buffer[: offsets[end] - offsets[start]], src=src, group=group)
-        if not leader:
-            torch.ops._C_ascend.swap_blocks_batch(packed, cache, count, _DEVICE_TO_DEVICE)
-        start = end
-    # Async completion hands cache ownership back to the scheduler.
+
+    capacity = min(largest, _MLA_EXCHANGE_BYTES // world)
+    send = torch.empty(capacity, dtype=torch.uint8, device=status.device)
+    recv = torch.empty(capacity * world, dtype=torch.uint8, device=status.device)
+    for start in range(0, largest, capacity):
+        width = min(largest - start, capacity)
+        if start + width > ranges[rank][1][-1]:
+            send[:width].zero_()
+        _copy_mla_chunk(ranges[rank], start, send[:width], pack=True)
+        gathered = recv[: width * world]
+        torch.distributed.all_gather_into_tensor(gathered, send[:width], group=group)
+        for owner, chunk in enumerate(gathered.view(world, width).unbind()):
+            if owner != rank:  # GET already populated our own cache pages.
+                _copy_mla_chunk(ranges[owner], start, chunk, pack=False)
+    # Complete cache writes before the receive thread publishes completion.
     torch.npu.current_stream().synchronize()
     return failed
 
@@ -1503,7 +1537,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 self._record_operation_cb(
                     "load_get",
                     time.perf_counter() - load_get_start,
-                    len(key_list) if self.mla_read_group is None or self.tp_rank == 0 else 0,
+                    mla_read_count(len(key_list), self.mla_read_group),
                 )
             # A hybrid request must acknowledge a failed import as a unit.
             if (

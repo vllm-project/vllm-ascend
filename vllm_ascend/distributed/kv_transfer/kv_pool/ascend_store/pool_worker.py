@@ -71,6 +71,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     get_mla_kv,
     group_lookup_key_coordinates,
     key_head_or_tp_rank,
+    mla_read_count,
     record_failed_blocks,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -1855,7 +1856,7 @@ class KVPoolWorker(BaseKVPoolWorker):
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
-                len(key_list_c) if self._mla_read_group is None or self.tp_rank == 0 else 0,
+                mla_read_count(len(key_list_c), self._mla_read_group),
             )
             if (
                 self.backend_name == "memcache"
