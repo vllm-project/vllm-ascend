@@ -7,7 +7,12 @@ from dataclasses import replace
 
 import pytest
 
-from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V41_CASE, mxfp8_case
+from tests.e2e.common.rlhf.weight_transfer.case import (
+    DEEPSEEK_V41_CASE,
+    WeightUpdateModelCase,
+    mxfp8_case,
+    pytest_model_cases,
+)
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_npu_ipc_weight_transfer_transaction
 from vllm_ascend.utils import is_950
 
@@ -46,13 +51,6 @@ DEEPSEEK_V41_MXFP8 = mxfp8_case(
 
 
 @pytest.mark.skipif(not is_950(), reason="MXFP weight transfer requires Ascend 950")
-@pytest.mark.e2e_model(DEEPSEEK_V41_MXFP8.model)
-@pytest.mark.parametrize(
-    "packed",
-    [
-        pytest.param(True, id="packed"),
-        pytest.param(False, id="unpacked", marks=pytest.mark.skip(reason="Unpacked IPC runs in local validation only")),
-    ],
-)
-def test_deepseek_v41_mxfp8_npu_ipc(packed: bool):
-    run_npu_ipc_weight_transfer_transaction(DEEPSEEK_V41_MXFP8, packed, reload_mode="direct")
+@pytest.mark.parametrize(("case", "packed"), pytest_model_cases("npu_ipc", model_cases=(DEEPSEEK_V41_MXFP8,)))
+def test_deepseek_v41_mxfp8_npu_ipc(case: WeightUpdateModelCase, packed: bool):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode="direct")
