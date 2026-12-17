@@ -29,7 +29,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import vllm_version_is
 
-if not vllm_version_is("0.34.0"):
+if not vllm_version_is("0.35.0"):
     from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
 
 
@@ -40,7 +40,7 @@ class _MambaPrefillCheckpointFields(TypedDict, total=False):
 def mamba_prefill_checkpoint_fields(
     scheduler_output: SchedulerOutput, req_ids: Sequence[str]
 ) -> _MambaPrefillCheckpointFields:
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         return {}
     checkpoints = align_mamba_prefill_checkpoints(scheduler_output.mamba_prefill_checkpoints, req_ids)
     return {"mamba_prefill_checkpoints": checkpoints}
@@ -108,6 +108,7 @@ class AscendInputBatch(InputBatch):
         max_query_len: int | None = None,
         is_padding: bool = True,
         uniform_token_count: int | None = None,
+        is_prefill: bool = False,
     ) -> "AscendInputBatch":
         """Override the make_dummy method to calculate seq_lens_np."""
         # The incoming count includes graph padding. Save it for the model input
@@ -126,7 +127,11 @@ class AscendInputBatch(InputBatch):
             input_buffers,
             max_query_len=max_query_len,
             is_padding=is_padding,
-            **({} if vllm_version_is("0.34.0") else {"uniform_token_count": uniform_token_count}),
+            **(
+                {}
+                if vllm_version_is("0.35.0")
+                else {"uniform_token_count": uniform_token_count, "is_prefill": is_prefill}
+            ),
         )
         if num_tokens_after_padding != num_tokens:
             input_batch.num_tokens_after_padding = num_tokens_after_padding
@@ -146,6 +151,6 @@ class AscendInputBatch(InputBatch):
         return cls(
             **base_fields,
             seq_lens_np=seq_lens_np,
-            attn_state=AscendAttentionState.DecodeOnly,
+            attn_state=AscendAttentionState.PrefillNoCache if is_prefill else AscendAttentionState.DecodeOnly,
             is_dummy=True,
         )

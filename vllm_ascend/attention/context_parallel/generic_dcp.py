@@ -19,6 +19,11 @@ def get_producer_dcp_validator(model_config: Any) -> ProducerDCPValidator | None
         from vllm_ascend.models.deepseek_v41 import cache_config
 
         return cache_config
+
+    from vllm_ascend.models.qwen4_exp import qsa_dcp
+
+    if qsa_dcp.supports_dcp(model_config):
+        return qsa_dcp
     return None
 
 

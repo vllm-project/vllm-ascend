@@ -281,7 +281,7 @@ def init_git_repos(tmp_path: Path):
     return repo, origin, upstream, base_sha, upstream_sha
 
 
-def seed_summary(fake: FakeGitHub, findings=None, *, head=HEAD_SHA, round_total=1, budget_used=1, guide_id=None):
+def seed_summary(fake: FakeGitHub, findings=None, *, head=HEAD_SHA, round_total=1, budget_used=1):
     state = ai.empty_state() | {
         "head": head,
         "round_total": round_total,
@@ -300,8 +300,6 @@ def seed_summary(fake: FakeGitHub, findings=None, *, head=HEAD_SHA, round_total=
         ],
         "last_review": {"snapshot": None, "summary": "- Initial summary.", "run_url": "https://run", "elapsed": 12},
     }
-    if guide_id is not None:
-        state["guide_id"] = guide_id
     for f in state["findings"]:
         root = fake.pull_comments[f["comment_id"]]
         root["body"] = ai.FINDING_MARKER + ai.state_block(f)
@@ -445,7 +443,6 @@ def test_command_feedback(env_gh):
 
 def test_summary_board_render_and_state_roundtrip(env_gh):
     fake, _ = env_gh
-    guide = fake.add_issue_comment(f"{ai.GUIDE_MARKER}\nGuide", login="ai-bot", user_id=BOT_ID, user_type="Bot")
     findings = [
         {
             "id": "F001",
@@ -496,7 +493,6 @@ def test_summary_board_render_and_state_roundtrip(env_gh):
         "head": HEAD_SHA,
         "round_total": 2,
         "budget_used": 2,
-        "guide_id": guide["id"],
         "findings": findings,
         "round_history": [
             {
@@ -533,6 +529,7 @@ def test_summary_board_render_and_state_roundtrip(env_gh):
     assert "<summary>Review History</summary>" in body
     assert "| Event | New | Resolved | Waived | Reopened | Open |" in body
     assert "[R1](https://c1)" in body
+    assert "[AI Review guide](https://docs.vllm.ai/projects/ascend/en/latest/community/ai-review.html)" in body
     assert "Should not appear on board" not in body.partition(ai.STATE_DATA_MARKER)[0]
     assert "Original text" not in body
     hidden = fake.pull_comments[findings[0]["comment_id"]]["body"].rpartition(ai.STATE_DATA_MARKER)[2]
@@ -540,7 +537,6 @@ def test_summary_board_render_and_state_roundtrip(env_gh):
 
     loaded_id, loaded, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
     assert loaded_id == sid
-    assert loaded["guide_id"] == guide["id"]
     assert loaded["findings"] == findings
     fake.pull_comments[findings[0]["comment_id"]]["user"]["id"] = 100
     with pytest.raises(ValueError, match="Missing bot review comment for F001"):
@@ -601,7 +597,6 @@ def test_authorize_ignores_closed_bot_and_unknown_events(env_gh):
     assert ai.authorize("repos/org/repo", fake.command_event("/ai-review", actor="bot", actor_type="Bot")) is None
     fake.pull["state"] = "closed"
     assert ai.authorize("repos/org/repo", fake.command_event("/ai-review")) is None
-    assert ai.authorize("repos/org/repo", fake.pr_event("labeled")) is None
 
 
 def test_authorize_synchronize_and_unlabeled(env_gh):
@@ -624,25 +619,17 @@ def test_authorize_synchronize_and_unlabeled(env_gh):
     assert fake.statuses == [(HEAD_SHA, "success")]
 
 
-def test_authorize_labeled_guide_and_quota_reset(env_gh):
+def test_label_does_not_start_review_or_reset_quota(env_gh):
     fake, _ = env_gh
     fake.set_labels(ai.AI_REVIEW_LABEL)
+    event = fake.pr_event("labeled")
+    assert ai.authorize("repos/org/repo", event) is None
+    assert not fake.issue_comments
 
-    # GitHub has already authorized the label change.
-    req = ai.authorize("repos/org/repo", fake.pr_event("labeled", actor="triager"))
-    assert req["command"] == "labeled"
-    guide_body = fake.issue_comments[req["guide_id"]]["body"]
-    assert guide_body.startswith(ai.GUIDE_MARKER)
-    assert "<details open>\n<summary>How to use AI Review</summary>" in guide_body
-    assert "`/ai-review` as a new PR comment" in guide_body
-
-    # Reapplying label on a PR with an existing summary resets budget_used without running AI.
-    sid, _ = seed_summary(fake, budget_used=15, round_total=15)
-    assert ai.authorize("repos/org/repo", fake.pr_event("labeled", actor="triager")) is None
-    _, reloaded, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
-    assert reloaded["budget_used"] == 0
-    assert reloaded["round_total"] == 15
-    assert sid in fake.issue_comments
+    seed_summary(fake, budget_used=ai.MAX_ROUNDS, round_total=ai.MAX_ROUNDS)
+    assert ai.authorize("repos/org/repo", event) is None
+    _, state, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
+    assert state["budget_used"] == ai.MAX_ROUNDS
 
 
 @pytest.mark.parametrize("actor", ["author", "triager"])
@@ -657,7 +644,9 @@ def test_authorize_review_requires_label_and_accepts_focus(env_gh, actor):
     focused = fake.command_event("/ai-review check edge case", actor=actor)
     req = ai.authorize("repos/org/repo", focused)
     assert req["command"] == "/ai-review" and req["argument"] == "check edge case"
-    assert "Queued (with focus note)" in fake.issue_comments[focused["comment"]["id"]]["body"]
+    receipt = fake.issue_comments[focused["comment"]["id"]]["body"]
+    assert "Queued (with focus note)" in receipt
+    assert f"[View run]({ai.actions_run_url()})\n\n> [!WARNING]\n" in receipt
 
 
 @pytest.mark.parametrize("command", ["/ai-review", "/ai-review-waive F001 intentional"])
@@ -686,7 +675,9 @@ def test_restart_requires_label_permission_even_for_author(env_gh):
     restart = fake.command_event("/ai-review-restart fresh look")
     req = ai.authorize("repos/org/repo", restart)
     assert req["command"] == "/ai-review-restart" and req["argument"] == "fresh look"
-    assert "Queued (restart)" in fake.issue_comments[restart["comment"]["id"]]["body"]
+    receipt = fake.issue_comments[restart["comment"]["id"]]["body"]
+    assert "Queued (restart)" in receipt
+    assert f"[View run]({ai.actions_run_url()})\n\n> [!WARNING]\n" in receipt
 
 
 def seed_open_findings(fake):
@@ -761,15 +752,14 @@ def test_unchanged_pr_preserves_history_and_quota_without_inference(tmp_path, mo
     fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
     sid, _ = seed_summary(fake, head=HEAD_SHA)
     _, before, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
-    cmd = fake.add_issue_comment("/ai-review")
-    request = {"pr": 42, "command": "/ai-review", "argument": "", "actor": "author", "comment_id": cmd["id"]}
+    request = ai.authorize("repos/org/repo", fake.command_event("/ai-review"))
     comparison = dict(strategy="unchanged", pr_head_changed=False, upstream_changed=False, pr_text_changed=False)
     monkeypatch.setattr(ai, "collect_context", lambda *a: {"comparison": comparison, "review": {"title": "PR"}})
     monkeypatch.setattr(ai, "run_agent", lambda *a, **k: pytest.fail("unexpected model call"))
     ai.review("repos/org/repo", request, {}, ws, tmp_path)
 
     assert ai.load_state("repos/org/repo", 42, BOT_ID)[:2] == (sid, before)
-    assert "Quota unchanged" in fake.issue_comments[cmd["id"]]["body"]
+    assert "Quota unchanged" in fake.issue_comments[request["comment_id"]]["body"]
     assert "Reviewing" not in fake.issue_comments[sid]["body"]
     metrics = json.loads((tmp_path / "metrics.json").read_text())
     assert metrics["tokens"]["total"] == 0 and metrics["tokens"]["complete"]
@@ -808,7 +798,12 @@ def test_authorize_clean_removes_only_ai_comments(env_gh, enabled):
     fake, _ = env_gh
     if enabled:
         fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
-    guide = fake.add_issue_comment(f"{ai.GUIDE_MARKER}\nGuide", login="ai-bot", user_id=BOT_ID, user_type="Bot")
+    welcome = fake.add_issue_comment(
+        "👋 Hi! Thank you for contributing to **vLLM Ascend**.\n\n> **✨ How to use AI Review**",
+        login="ai-bot",
+        user_id=BOT_ID,
+        user_type="Bot",
+    )
     summary_id, _ = seed_summary(fake)
     human_issue = fake.add_issue_comment("Normal PR comment", login="author")
     ai_root = fake.add_pull_comment(f"{ai.FINDING_MARKER}\nF001", login="ai-bot", user_id=BOT_ID, user_type="Bot")
@@ -820,16 +815,64 @@ def test_authorize_clean_removes_only_ai_comments(env_gh, enabled):
     assert ai.authorize("repos/org/repo", denied) is None
     assert "Permission denied" in fake.issue_comments[denied["comment"]["id"]]["body"]
 
-    # A triager can remove AI comments and the passed label while preserving human comments.
+    # A triager can remove AI comments and the passed label when ai-review is enabled,
+    # and is blocked when the ai-review label is absent.
     clean_ev = fake.command_event("/ai-review-clean", actor="triager")
     assert ai.authorize("repos/org/repo", clean_ev) is None
-    assert guide["id"] not in fake.issue_comments and summary_id not in fake.issue_comments
+    clean_body = fake.issue_comments[clean_ev["comment"]["id"]]["body"]
+    assert welcome["id"] in fake.issue_comments
+    if not enabled:
+        assert "Not enabled" in clean_body
+        assert summary_id in fake.issue_comments
+        return
+    assert summary_id not in fake.issue_comments
     assert human_issue["id"] in fake.issue_comments
     assert ai_root["id"] not in fake.pull_comments and ai_reply["id"] not in fake.pull_comments
     assert human_review["id"] in fake.pull_comments
     assert ai.AI_REVIEW_PASSED_LABEL not in fake.label_names
-    clean_body = fake.issue_comments[clean_ev["comment"]["id"]]["body"]
-    assert "Removed 2 issue comment(s) and 2 review comment(s)." in clean_body
+    assert "Removed 1 issue comment(s) and 2 review comment(s)." in clean_body
+
+
+def test_authorize_repository_dispatch_review_commands(env_gh):
+    fake, _ = env_gh
+    fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
+
+    def dispatch_event(action, body, *, actor="triager", args=""):
+        comment = fake.add_issue_comment(body, login=actor)
+        return {
+            "client_payload": {
+                "github": {
+                    "payload": {
+                        "comment": {
+                            "id": comment["id"],
+                            "body": body,
+                            "html_url": comment["html_url"],
+                            "user": {"login": actor},
+                        }
+                    }
+                },
+                "pull_request": {"number": fake.pull["number"]},
+                "slash_command": {"domain": "review", "action": action, "args": {"all": args}},
+            }
+        }
+
+    run_ev = dispatch_event("run", "/review check memory", actor="author", args="check memory")
+    req = ai.authorize("repos/org/repo", run_ev)
+    assert req is not None
+    assert req["command"] == "/review run"
+    assert req["argument"] == "check memory"
+
+    stop_denied = dispatch_event("stop", "/review stop", actor="author")
+    denied_id = stop_denied["client_payload"]["github"]["payload"]["comment"]["id"]
+    assert ai.authorize("repos/org/repo", stop_denied) is None
+    assert "Permission denied" in fake.issue_comments[denied_id]["body"]
+
+    stop_ev = dispatch_event("stop", "/review stop", actor="triager")
+    stop_id = stop_ev["client_payload"]["github"]["payload"]["comment"]["id"]
+    assert ai.authorize("repos/org/repo", stop_ev) is None
+    assert ai.AI_REVIEW_LABEL not in fake.label_names
+    assert ai.AI_REVIEW_PASSED_LABEL not in fake.label_names
+    assert "Disabled" in fake.issue_comments[stop_id]["body"]
 
 
 # --- 3. Interactions & git context collection ---
@@ -1575,7 +1618,7 @@ def test_publish_round_updates_replies_and_resolution(tmp_path, env_gh):
 def test_review_end_to_end_restart_and_quota_limit(tmp_path, monkeypatch, env_gh):
     fake, ws = env_gh
     fake.set_labels(ai.AI_REVIEW_LABEL)
-    cmd_comment = fake.add_issue_comment("/ai-review check a.py")
+    request = ai.authorize("repos/org/repo", fake.command_event("/ai-review check a.py"))
 
     def fake_collect(workspace, output, sources, pull, state, interactions):
         ctx = output / "context"
@@ -1615,21 +1658,14 @@ def test_review_end_to_end_restart_and_quota_limit(tmp_path, monkeypatch, env_gh
         },
     )
 
-    request = {
-        "pr": 42,
-        "command": "/ai-review",
-        "argument": "check a.py",
-        "actor": "author",
-        "comment_id": cmd_comment["id"],
-        "comment_url": cmd_comment["html_url"],
-    }
     for name in ("run1", "run-limit", "run-restart"):
         (tmp_path / name).mkdir()
     ai.review("repos/org/repo", request, {}, ws, tmp_path / "run1")
     assert ai.AI_REVIEW_PASSED_LABEL in fake.label_names
     assert fake.statuses == [(HEAD_SHA, "pending"), (HEAD_SHA, "success")]
-    cmd_body = fake.issue_comments[cmd_comment["id"]]["body"]
+    cmd_body = fake.issue_comments[request["comment_id"]]["body"]
     assert "**AI Review · Round 1 completed" in cmd_body
+    assert "[!WARNING]" not in cmd_body
     assert "<summary>Review focus</summary>\n\nChecking a.py." in cmd_body
     assert "<summary>Round 1 summary</summary>" in cmd_body
 
@@ -1637,28 +1673,19 @@ def test_review_end_to_end_restart_and_quota_limit(tmp_path, monkeypatch, env_gh
     sid, state, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
     state["budget_used"] = ai.MAX_ROUNDS
     ai.save_summary("repos/org/repo", 42, state, sid)
-    limit_cmd = fake.add_issue_comment("/ai-review")
-    ai.review(
-        "repos/org/repo",
-        {**request, "argument": "", "comment_id": limit_cmd["id"], "comment_url": limit_cmd["html_url"]},
-        {},
-        ws,
-        tmp_path / "run-limit",
-    )
-    assert "Round limit reached" in fake.issue_comments[limit_cmd["id"]]["body"]
+    limited = ai.authorize("repos/org/repo", fake.command_event("/ai-review"))
+    ai.review("repos/org/repo", limited, {}, ws, tmp_path / "run-limit")
+    limit_body = fake.issue_comments[limited["comment_id"]]["body"]
+    assert "Round limit reached" in limit_body
+    assert "`/review restart`" in limit_body
 
     # /ai-review-restart ignores prior state and starts fresh at Round 1
     fake.issue_comments[sid]["body"] = ai.SUMMARY_MARKER + "\nDamaged previous board"
-    restart_cmd = fake.add_issue_comment("/ai-review-restart")
-    ai.review(
-        "repos/org/repo",
-        {**request, "command": "/ai-review-restart", "argument": "", "comment_id": restart_cmd["id"]},
-        {},
-        ws,
-        tmp_path / "run-restart",
-    )
+    restart = ai.authorize("repos/org/repo", fake.command_event("/ai-review-restart", actor="triager"))
+    ai.review("repos/org/repo", restart, {}, ws, tmp_path / "run-restart")
     new_sid, restarted, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
     assert restarted["round_total"] == 1 and restarted["budget_used"] == 1
+    assert restarted["round_history"][0]["comment_url"] == restart["comment_url"]
     root = fake.pull_comments[restarted["findings"][0]["comment_id"]]["body"]
     rule_line = next(line for line in root.splitlines() if line.startswith("Rule:"))
     assert rule_line.endswith(f" · [View summary]({fake.issue_comments[new_sid]['html_url']})")
@@ -1669,7 +1696,7 @@ def test_review_discards_when_pr_changed_before_publish(tmp_path, monkeypatch, e
     fake, ws = env_gh
     fake.set_labels(ai.AI_REVIEW_LABEL)
     sid, _ = seed_summary(fake)
-    cmd = fake.add_issue_comment("/ai-review")
+    request = ai.authorize("repos/org/repo", fake.command_event("/ai-review"))
 
     def mutate_during_review(m, p, n, i, o):
         if drift == "head":
@@ -1698,12 +1725,11 @@ def test_review_discards_when_pr_changed_before_publish(tmp_path, monkeypatch, e
 
     out = tmp_path / f"run-{drift}"
     out.mkdir()
-    request = {"pr": 42, "command": "/ai-review", "argument": "", "actor": "author", "comment_id": cmd["id"]}
     ai.review("repos/org/repo", request, {}, ws, out)
 
     assert fake.statuses == [(HEAD_SHA, "pending"), (HEAD_SHA, "error")]
     assert ai.AI_REVIEW_PASSED_LABEL not in fake.label_names
-    assert "Round discarded" in fake.issue_comments[cmd["id"]]["body"]
+    assert "Round discarded" in fake.issue_comments[request["comment_id"]]["body"]
     assert "discarded" in fake.issue_comments[sid]["body"]
 
 
@@ -1723,7 +1749,7 @@ def test_review_failure_sets_error_status_and_banner(
     sid, _ = seed_summary(fake)
     if phase == "state":
         fake.issue_comments[sid]["body"] = ai.SUMMARY_MARKER
-    cmd = fake.add_issue_comment("/ai-review")
+    request = ai.authorize("repos/org/repo", fake.command_event("/ai-review"))
 
     def collect(*args):
         if phase == "context":
@@ -1745,14 +1771,13 @@ def test_review_failure_sets_error_status_and_banner(
 
     out = tmp_path / "run-fail"
     out.mkdir()
-    request = {"pr": 42, "command": "/ai-review", "argument": "", "actor": "author", "comment_id": cmd["id"]}
     with pytest.raises(exception, match=message):
         ai.review("repos/org/repo", request, {}, ws, out)
     assert fake.statuses == [(HEAD_SHA, status) for status in statuses]
     if phase != "state":
         assert "Review failed" in fake.issue_comments[sid]["body"]
     assert ai.AI_REVIEW_PASSED_LABEL not in fake.label_names
-    assert "Run failed" in fake.issue_comments[cmd["id"]]["body"]
+    assert "Run failed" in fake.issue_comments[request["comment_id"]]["body"]
 
 
 def test_main_authorize_writes_github_output(tmp_path, monkeypatch, env_gh):

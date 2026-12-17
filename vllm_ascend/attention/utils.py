@@ -470,6 +470,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
 
+    # Target verification and the initial draft pass both use index zero.
+    draft_index: int = 0
+
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
         # This only use to eagle now. It will be use to enforce_eager in future.
@@ -486,6 +489,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_reqs=num_actual_reqs,
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
+            draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
             # NOTE: keep all tokens for block_table_tensor and slot_mapping otherwise
             # there will be error about shape mismatch during reshape and cache.

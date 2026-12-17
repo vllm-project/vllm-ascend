@@ -29,6 +29,7 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm.distributed.kv_events import BlockStored
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
@@ -51,11 +52,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_conne
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend, MmcDirect
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
+    KeyHeadMode,
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
     dcp_write_layout,
     get_bulk_by_memory_location,
+    group_lookup_key_coordinates,
+    key_head_or_tp_rank,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -63,7 +67,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     LayerBatchBuilder,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-from vllm_ascend.utils import vllm_version_is
 
 
 class FakeStore:
@@ -87,6 +90,19 @@ class FakeStore:
     def get(self, keys, addrs, sizes):
         self.get_calls.append((list(keys), list(addrs), list(sizes)))
         return [0] * len(keys)
+
+
+@pytest.mark.parametrize(
+    "states,expected",
+    [([1, 0, 1, 1], [False, False, False])],
+)
+def test_review_transfer_lookup_normalizes_malformed_exists(states, expected):
+    # This entry preserves reported short-prefix hits and pads missing states;
+    # an overlong result raises internally and falls back to an all-miss list.
+    transfer = KVTransferThread.__new__(KVTransferThread)
+    transfer.m_store = SimpleNamespace(exists=lambda keys: states)
+
+    assert transfer.lookup(["a", "b", "c"]) == expected
 
 
 class FakeTokenDatabase(ChunkedTokenDatabase):
@@ -172,6 +188,102 @@ class TestLayerBatchBuilderOffsets(unittest.TestCase):
         np.testing.assert_array_equal(layer_1[0], [3600])
         np.testing.assert_array_equal(layer_1[1], [30])
         np.testing.assert_array_equal(layer_1[2], [530])
+
+
+class TestLookupKeyCoordinates(unittest.TestCase):
+    """Pin the write-side key-coordinate mapping with hand-computed pairs.
+
+    Expected lists below are derived by hand from the DCP grouping rule
+    (idx = tp_rank * pcp_size + pcp_rank, dcp_rank = idx % dcp_size), never
+    from the implementation under test, so a drift on either side fails.
+    Pairs are (head_or_tp_rank, dcp_rank), sorted by (dcp, head).
+    """
+
+    def test_mla_pairs_cover_only_dcp_shards(self):
+        # MLA (put_step == tp_size): the head field is always 0, so the set
+        # is one pair per DCP shard -- identical to the legacy cross product.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 2, 2, 4, put_step=2),
+            [(0, 0), (0, 1), (0, 2), (0, 3)],
+        )
+
+    def test_multi_head_pairs_deduplicate_put_step_replicas(self):
+        # 2 KV heads over TP4: tp ranks {0,1} share head 0, {2,3} share head 1.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 4, 1, 1, put_step=2),
+            [(0, 0), (1, 0)],
+        )
+        # head count >= TP: every rank owns a distinct head.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 2, 1, 1, put_step=1),
+            [(0, 0), (1, 0)],
+        )
+
+    def test_multi_head_pairs_with_dcp(self):
+        # put_step > 1 and dcp > 1 together (review scenario: 2 KV heads over
+        # TP4 with DCP active).
+        # TP4/PCP2/DCP2/put_step=2: idx = tp*2+pcp, dcp = idx%2; each tp pair
+        # spans both dcp shards, so the result is the full 2x2 grid -- the same
+        # set the legacy cross product produced.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 4, 2, 2, put_step=2),
+            [(0, 0), (1, 0), (0, 1), (1, 1)],
+        )
+        # TP4/PCP2/DCP8/put_step=2 (dcp == pcp * tp / 2): idx = tp*2+pcp covers
+        # dcp {0,1,2,3} for tp {0,1} (head 0) and {4,5,6,7} for tp {2,3}
+        # (head 1). The legacy cross product demanded 16 pairs, 8 of them
+        # phantom.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 4, 2, 8, put_step=2),
+            [(0, 0), (0, 1), (0, 2), (0, 3), (1, 4), (1, 5), (1, 6), (1, 7)],
+        )
+
+    def test_sharded_mamba_pairs_follow_the_write_diagonal(self):
+        # TP1/PCP2/DCP2 (minimal reproducer from PR 24102 review): the two
+        # writers publish exactly (0, 0) and (1, 1); the legacy cross product
+        # also demanded (0, 1) and (1, 0), which never exist.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 1, 2, 2),
+            [(0, 0), (1, 1)],
+        )
+        # TP2/PCP2/DCP4 (dcp == pcp * tp): four writers, four diagonal pairs.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 2, 2, 4),
+            [(0, 0), (1, 1), (2, 2), (3, 3)],
+        )
+        # TP2/PCP4/DCP4 (dcp == pcp): idx wraps around the dcp range.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 2, 4, 4),
+            [(0, 0), (4, 0), (1, 1), (5, 1), (2, 2), (6, 2), (3, 3), (7, 3)],
+        )
+        # Without DCP the set degenerates to the plain head range.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 2, 2, 1),
+            [(0, 0), (1, 0), (2, 0), (3, 0)],
+        )
+
+    def test_align_state_pairs_track_tp_rank(self):
+        # dcp == pcp: every TP column covers every shard, i.e. the full
+        # tp x dcp grid the legacy cross product produced.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_RANK, 2, 4, 4),
+            [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2), (0, 3), (1, 3)],
+        )
+        # dcp == pcp * tp: only the per-column diagonal exists; the legacy
+        # cross product asked for 8 pairs, 4 of them phantom.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_RANK, 2, 2, 4),
+            [(0, 0), (0, 1), (1, 2), (1, 3)],
+        )
+
+    def test_kvpp_pairs_use_pcp_major_index(self):
+        # kvpp_rank = pcp_rank * tp_size + tp_rank (PCP-major, unlike idx).
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.PCP_TP_IDX, 2, 2, 1),
+            [(0, 0), (1, 0), (2, 0), (3, 0)],
+        )
+        self.assertEqual(key_head_or_tp_rank(KeyHeadMode.PCP_TP_IDX, 0, 1, 2, 2), 2)
+        self.assertEqual(key_head_or_tp_rank(KeyHeadMode.TP_PCP_IDX, 0, 1, 2, 2), 1)
 
 
 class TestKVTransferThread(unittest.TestCase):
@@ -1614,6 +1726,223 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         self.assertNotIn("r1", t.stored_requests)
 
 
+# Verify the ordinary receiver preserves key/address/failure alignment for zero, shifted and wrapped ranks.
+@pytest.mark.parametrize("rank", [0, 1, 4])
+def test_receiver_rotation_for_tp_rank(rank):
+    selected_rank = rank
+    original = None
+    for rank in dict.fromkeys((0, selected_rank)):
+        store = FakeStore()
+        invalid_block_ids: set[int] = set()
+        thread = KVCacheStoreRecvingThread(
+            m_store=store,
+            token_database=FakeTokenDatabase(),
+            block_size=16,
+            tp_rank=rank,
+            ready_event=threading.Event(),
+            invalid_block_ids=invalid_block_ids,
+            invalid_block_ids_lock=threading.Lock(),
+        )
+        request = ReqMeta(
+            req_id="rotation",
+            token_len_chunk=48,
+            block_ids=[5, 7, 9],
+            block_hashes=[b"a", b"b", b"c"],
+            load_spec=LoadSpec(0, 48, True, token_len=48),
+        )
+
+        def get(keys, addresses, sizes, store=store):
+            store.get_calls.append((list(keys), list(addresses), list(sizes)))
+            return [int(key.endswith("@62")) for key in keys]
+
+        with patch.object(store, "get", side_effect=get):
+            thread.request_queue.put(request)
+            thread._handle_request(request)
+        actual = store.get_calls[0]
+        if rank == 0:
+            original = actual
+        else:
+            offset = rank % 3
+            assert original is not None
+            assert actual == tuple(values[offset:] + values[:offset] for values in original)
+        assert invalid_block_ids == {7}
+        assert thread.get_and_clear_finished_requests() == {"rotation"}
+        assert thread.request_queue.unfinished_tasks == 0
+
+
+# Execute both normal sentinel shutdown and backend-exception termination through run().
+@pytest.mark.parametrize("fail", [False, True], ids=["none-sentinel", "backend-error"])
+def test_receiving_thread_run_termination(fail):
+    store = FakeStore()
+    thread = KVCacheStoreRecvingThread(
+        m_store=store, token_database=FakeTokenDatabase(), block_size=16, tp_rank=1, ready_event=threading.Event()
+    )
+    if fail:
+        thread.request_queue.put(
+            ReqMeta(
+                req_id="failure",
+                token_len_chunk=16,
+                block_ids=[5],
+                block_hashes=[b"a"],
+                load_spec=LoadSpec(0, 16, True, token_len=16),
+            )
+        )
+    else:
+        thread.request_queue.put(None)
+    with patch.object(store, "get", side_effect=RuntimeError("backend get failed")):
+        thread.start()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert thread.ready_event.is_set()
+    assert thread.request_queue.unfinished_tasks == 0
+    if fail:
+        with pytest.raises(RuntimeError, match="asynchronous transfer"):
+            thread.raise_if_failed()
+    else:
+        thread.raise_if_failed()
+
+
+# Verify absent and per-block error results mark the correct buffers without losing queue completion.
+@pytest.mark.parametrize("result,expected", [(None, {5, 7}), ([0, 1], {7})])
+def test_receiver_backend_failed_results_preserve_block_ids(result, expected):
+    store = FakeStore()
+    invalid_block_ids: set[int] = set()
+    receiver = KVCacheStoreRecvingThread(
+        m_store=store,
+        token_database=FakeTokenDatabase(),
+        block_size=16,
+        tp_rank=0,
+        ready_event=threading.Event(),
+        invalid_block_ids=invalid_block_ids,
+    )
+    request = ReqMeta(
+        "failed-result",
+        token_len_chunk=32,
+        block_ids=[5, 7],
+        block_hashes=[b"a", b"b"],
+        load_spec=LoadSpec(0, 32, True, token_len=32),
+    )
+    with patch.object(store, "get", return_value=result):
+        receiver.request_queue.put(request)
+        receiver._handle_request(request)
+    assert invalid_block_ids == expected
+    assert receiver.get_and_clear_finished_requests() == {"failed-result"}
+    assert receiver.request_queue.unfinished_tasks == 0
+
+
+@pytest.mark.parametrize("rank", [1, 3])
+def test_layer_receiver_preserves_bytes_and_gaps_before_final_completion(rank):
+    remote: np.ndarray = np.arange(64, dtype=np.uint8).reshape(2, 2, 16)
+    caches: list[np.ndarray] = [np.full((6, 24), 253, dtype=np.uint8) for _ in range(2)]
+    database = FakeTokenDatabase()
+    database.set_group_buffers(
+        {0: [cache.ctypes.data for cache in caches]},
+        {0: [16, 16]},
+        {0: [24, 24]},
+        group_num_layers={0: 2},
+    )
+
+    def copy(gvas, addresses, sizes, direction):
+        assert direction == 1
+        for source, destination, size in zip(gvas, addresses, sizes, strict=True):
+            source, destination, size = int(source), int(destination), int(size)
+            assert remote.ctypes.data <= source < source + size <= remote.ctypes.data + remote.nbytes
+            assert any(
+                cache.ctypes.data <= destination < destination + size <= cache.ctypes.data + cache.nbytes
+                for cache in caches
+            )
+            ctypes.memmove(destination, source, size)
+        return 0
+
+    batch_copy = MagicMock(side_effect=copy)
+    receiver = KVCacheStoreLayerRecvingThread(
+        m_store=SimpleNamespace(store=SimpleNamespace(batch_copy=batch_copy)),
+        token_database=database,
+        block_size=16,
+        tp_rank=rank,
+        dcp_size=1,
+        page_size_bytes=32,
+        ready_event=threading.Event(),
+        layer_load_finished_events=[threading.Event(), threading.Event()],
+        layer_save_finished_events=[threading.Event(), threading.Event()],
+        sync_save_events=[MagicMock(), MagicMock()],
+        num_layers=2,
+    )
+    request = ReqMeta(
+        "layer-bytes",
+        block_ids_by_group=[[2, 4]],
+        block_ids_by_group_np=[np.asarray([2, 4])],
+        load_block_gvas_by_group_np=[np.asarray([remote[block].ctypes.data for block in range(2)])],
+        is_last_chunk=True,
+    )
+    for layer in range(2):
+        task = LayerTransferTask(
+            layer_id=layer,
+            layer_idx_in_group=layer,
+            block_ranges=[LayerBlockRange(request, 0, 2)],
+        )
+        load = LayerLoadTask(wait_for_save_layers=(), transfer_tasks=[task], layer_id=layer)
+        receiver.request_queue.put(load)
+        receiver._handle_request(load)
+        assert batch_copy.call_count == layer + 1
+        np.testing.assert_array_equal(batch_copy.call_args.args[0], [block[layer].ctypes.data for block in remote])
+        for cache_layer, cache in enumerate(caches):
+            expected = np.full_like(cache, 253)
+            if cache_layer <= layer:
+                expected[2, :16] = remote[0, cache_layer]
+                expected[4, :16] = remote[1, cache_layer]
+            np.testing.assert_array_equal(cache, expected)
+        assert receiver.layer_load_finished_events[layer].is_set()
+        assert receiver.get_and_clear_finished_requests() == ({"layer-bytes"} if layer == 1 else set())
+        assert receiver.request_queue.unfinished_tasks == 0
+        receiver.raise_if_failed()
+
+
+@pytest.mark.parametrize("rank,fail", [(1, False), (3, True)], ids=["none-sentinel", "backend-error"])
+def test_layer_receiving_thread_run_terminates_and_drains_current_task(rank, fail):
+    def copy(*args):
+        raise RuntimeError("layer copy failed")
+
+    receiver = KVCacheStoreLayerRecvingThread(
+        m_store=SimpleNamespace(set_device=lambda: None, store=SimpleNamespace(batch_copy=copy)),
+        token_database=FakeTokenDatabase(),
+        block_size=16,
+        tp_rank=rank,
+        dcp_size=1,
+        page_size_bytes=16,
+        ready_event=threading.Event(),
+        layer_load_finished_events=[threading.Event()],
+        layer_save_finished_events=[threading.Event()],
+        sync_save_events=[MagicMock()],
+        num_layers=1,
+    )
+    request = ReqMeta(
+        "layer-failure",
+        block_ids_by_group_np=[np.asarray([7])],
+        load_block_gvas_by_group_np=[np.asarray([100])],
+        is_last_chunk=True,
+    )
+    task = LayerTransferTask(layer_id=0, block_ranges=[LayerBlockRange(request, 0, 1)])
+    receiver.add_request(LayerLoadTask(wait_for_save_layers=(), transfer_tasks=[task], layer_id=0) if fail else None)
+    receiver.start()
+    try:
+        receiver.join(timeout=5)
+        assert not receiver.is_alive()
+        assert receiver.ready_event.is_set()
+        assert receiver.request_queue.unfinished_tasks == 0
+        assert receiver.get_and_clear_finished_requests() == set()
+        assert receiver.layer_load_finished_events[0].is_set() is fail
+        if fail:
+            with pytest.raises(RuntimeError, match="asynchronous transfer") as error:
+                receiver.raise_if_failed()
+            assert str(error.value.__cause__) == "layer copy failed"
+        else:
+            receiver.raise_if_failed()
+    finally:
+        receiver.stop()
+        receiver.join(timeout=5)
+
+
 class TestKVCacheStoreRecvingThread(unittest.TestCase):
     def test_prepare_value_exception_drains_pending_receives_and_rejects_new_loads(self):
         db = ChunkedTokenDatabase([KeyMetadata("m", 0, 0, 0, group) for group in (0, 1)], [16, 16], None)
@@ -1756,11 +2085,12 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         metadata = AscendConnectorMetadata(set(), loading_req_ids={"r1"})
         coordinator = HiSparseCoordinator.__new__(HiSparseCoordinator)
         pending_imports = {"r1": 16}
-        if vllm_version_is("0.34.0"):
+        # This test checks completion notification. No real pages need to be restored.
+        if vllm_version_is("0.35.0"):
             coordinator._pending_imports = pending_imports
+            coordinator.resident_managers = ()
         else:
             coordinator._pending_import_tokens = pending_imports
-            # This test checks completion notification. No real pages need to be restored.
             coordinator.device_managers = ()
         hisparse = HiSparseConnector.__new__(HiSparseConnector)
         hisparse.connector_scheduler = HiSparseConnectorScheduler.__new__(HiSparseConnectorScheduler)
@@ -1780,8 +2110,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.connector = multi
         scheduler.requests = {"r1": request}
-        if not vllm_version_is("0.34.0"):
-            hisparse.connector_scheduler.requests = {"r1": request}
+        hisparse.connector_scheduler.requests = {"r1": request}
         scheduler._aborted_kv_loads = set()
         scheduler._kv_transfer_req_ids = set()
         scheduler.deferred_loads = {}
@@ -1880,8 +2209,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         if abort:
             with patch.object(scheduler, "_connector_finished", return_value=(False, None)):
                 scheduler.finish_requests("r1", RequestStatus.FINISHED_ABORTED)
-            if not vllm_version_is("0.34.0"):
-                hisparse.request_finished_all_groups(request, ([2], [3]))
+            hisparse.request_finished_all_groups(request, ([2], [3]))
             assert scheduler._aborted_kv_loads == {"r1"}
             cache_manager.free.assert_not_called()
             assert pool._async_loading_req_ids == {"r1"}
@@ -1890,17 +2218,9 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         result = poll(ranks)
         assert result.finished_recving == {"r1"}
         assert result.failed_recving == ({"r1"} if any(rank_failures) else set())
-        if vllm_version_is("0.34.0"):
-            with patch.object(coordinator, "complete_host_import") as publish:
-                scheduler._update_from_kv_xfer_finished(result)
-            if any(rank_failures):
-                publish.assert_not_called()
-            else:
-                publish.assert_called_once_with("r1", 16)
-        else:
-            with patch.object(coordinator, "finish_host_import", wraps=coordinator.finish_host_import) as publish:
-                scheduler._update_from_kv_xfer_finished(result)
-            publish.assert_called_once_with("r1", failed=any(rank_failures), restore=not abort)
+        with patch.object(coordinator, "finish_host_import", wraps=coordinator.finish_host_import) as publish:
+            scheduler._update_from_kv_xfer_finished(result)
+        publish.assert_called_once_with("r1", failed=any(rank_failures), restore=not abort)
         assert not pool._async_loading_req_ids
         assert pool._failed_external_load_req_ids == ({"r1"} if any(rank_failures) and not abort else set())
         assert not pending_imports

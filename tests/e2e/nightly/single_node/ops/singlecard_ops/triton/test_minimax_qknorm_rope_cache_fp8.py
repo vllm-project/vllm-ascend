@@ -46,6 +46,60 @@ def assert_same_bytes(actual, expected):
 
 
 @pytest.mark.parametrize(
+    "tokens,split", [(4096, False), (4127, True), (8192, False), (16384, False), (32768, False), (32769, True)]
+)
+@torch.inference_mode()
+def test_mxfp4_index_tile_matches_native_quant_and_scatter(tokens, split):
+    from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import pack_mxfp4_query_and_insert_cache
+
+    require_fp8_device()
+    torch.manual_seed(193)
+    pages = (tokens + 255) // 128
+    slots = torch.randperm(pages * 128, dtype=torch.int32)[:tokens]
+    index_slots = slots.flip(0).npu()
+
+    def bf(*shape):
+        return torch.randn(shape, dtype=torch.bfloat16).npu()
+
+    def sentinel(*shape):
+        return torch.full(shape, 165, device="npu", dtype=torch.uint8)
+
+    k, v = (sentinel(pages, 128, 1, 128).view(torch.float8_e4m3fn) for _ in range(2))
+    keys, scales = sentinel(pages, 128, 64), sentinel(pages, 128, 2, 2)
+    expected_cache = keys.clone(), scales.clone()
+    args = [
+        bf(tokens, 2304 if split else 2560),
+        bf(tokens, 64),
+        torch.arange(tokens).npu(),
+        *(bf(128) for _ in range(4)),
+        k,
+        v,
+        None,
+        slots.npu(),
+        index_slots,
+        tokens,
+        16,
+        1,
+        1,
+        1e-6,
+    ]
+    extra = dict(index_packed=bf(tokens, 256) if split else None, query_fp8=True, has_prefill=True)
+    scratch = bf(2 * tokens, 128)
+    ref, _ = minimax_qknorm_rope_cache(*args, index_query_out=scratch[:tokens], index_key_out=scratch[tokens:], **extra)
+    ref_q, ref_s = pack_mxfp4_query_and_insert_cache(expected_cache, scratch, 1, index_slots)
+    ref_k, ref_v = k.clone(), v.clone()
+    k.view(torch.uint8).fill_(165)
+    v.view(torch.uint8).fill_(165)
+    args[9] = keys
+    qscale = sentinel(tokens, 1, 4)
+    q, iq = minimax_qknorm_rope_cache(*args, mxfp4_scales=(qscale, scales), **extra)
+    for actual, expected in zip(
+        (q, k, v, iq.view(tokens, 1, 64), qscale, keys, scales), (ref, ref_k, ref_v, ref_q, ref_s, *expected_cache)
+    ):
+        assert_same_bytes(actual, expected)
+
+
+@pytest.mark.parametrize(
     "tokens,q_heads,layout,index_fp8,saturation",
     [
         (0, 16, "dense", True, False),

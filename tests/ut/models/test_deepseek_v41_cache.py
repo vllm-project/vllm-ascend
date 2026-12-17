@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+
+from vllm_ascend.utils import vllm_version_is
 
 pytest.importorskip(
     "vllm.transformers_utils.configs.deepseek_v41",
@@ -66,13 +69,10 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
 )
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
 
 
 def _planner_groups(groups):
-    if vllm_version_is("0.34.0"):
-        return groups
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     return [
@@ -84,8 +84,6 @@ def _planner_groups(groups):
 
 
 def _pool_bytes_per_block(runtime, groups):
-    if vllm_version_is("0.34.0"):
-        return AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups)
     return kv_cache_planning._pool_bytes_per_block_from_builder(
         AscendKVCacheConfigBuilder(), runtime, _planner_groups(groups)
     )
@@ -232,8 +230,6 @@ def test_swa_only_reduced_backbone_uses_independent_slots(config, runtime, packe
 
     if packed_groups:
         groups = make_cache_groups(group_cache_specs(specs))
-    elif vllm_version_is("0.34.0"):
-        groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, specs)
     else:
         groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, make_layer_cache_configs(specs))
     assert is_deepseek_v41_cache(groups)
@@ -524,7 +520,10 @@ def test_upstream_entrypoint_and_admission_use_slot_reservation(runtime):
     assert _pool_bytes_per_block(runtime, groups) == page
     assert _max_memory_usage_bytes_from_groups(runtime, groups) == demand * page
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, config) == 100 / demand
-    scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    if vllm_version_is("0.35.0"):
+        scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    else:
+        scheduler_config = replace(config, kv_cache_tensors=[])
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, scheduler_config) == 100 / demand
 
 
@@ -1472,14 +1471,9 @@ def test_state_page_reuse_does_not_require_request_reset(config):
 def test_state_registers_circular_manager(runtime):
     from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
-    from vllm_ascend.core.kv_cache_compat import KVCacheSpecRegistry
-
     spec = CircularBufferSpec(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32)
-    if vllm_version_is("0.34.0"):
-        assert KVCacheSpecRegistry.get_manager_class(spec) is CircularBufferManager
-    else:
-        layer = DeepseekV41CacheLayer(runtime, "compressor.state_cache", spec)
-        assert layer.get_kv_cache_config(runtime).manager_cls is CircularBufferManager
+    layer = DeepseekV41CacheLayer(runtime, "compressor.state_cache", spec)
+    assert layer.get_kv_cache_config(runtime).manager_cls is CircularBufferManager
 
 
 @torch.inference_mode()

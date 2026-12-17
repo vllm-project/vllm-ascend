@@ -61,11 +61,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
     plan_hisparse_store_views,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
+    KeyHeadMode,
     KVCacheStoreBatch,
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
     dcp_write_layout,
+    group_lookup_key_coordinates,
+    key_head_or_tp_rank,
     record_failed_blocks,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -94,7 +97,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
 )
-from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -251,11 +253,7 @@ class BaseKVPoolWorker(ABC):
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
-        speculative_config = getattr(vllm_config, "speculative_config", None)
         self.use_eagle = False
-        if vllm_version_is("0.34.0"):
-            use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-            self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
@@ -318,14 +316,19 @@ class BaseKVPoolWorker(ABC):
 
         if self.num_kv_head < self.tp_size:
             self.put_step = self.tp_size // self.num_kv_head
-            self.head_or_tp_rank = self.tp_rank // self.put_step
         else:
-            self.head_or_tp_rank = self.tp_rank
             self.put_step = 1
         if self.use_kvpp:
             # Every owner saves all blocks of its layer shard, including its MTP replica.
-            self.head_or_tp_rank = self.kvpp_rank
             self.put_step = 1
+        self.head_or_tp_rank = key_head_or_tp_rank(
+            KeyHeadMode.PCP_TP_IDX if self.use_kvpp else KeyHeadMode.TP_STEP,
+            self.tp_rank,
+            self.pcp_rank,
+            self.tp_size,
+            self.pcp_size,
+            self.put_step,
+        )
         self.my_key_index = (
             self.pcp_rank * self.dcp_size * (self.tp_size // self.put_step)
             + self.dcp_rank * (self.tp_size // self.put_step)
@@ -421,10 +424,14 @@ class BaseKVPoolWorker(ABC):
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
             # the mamba kv_heads is not same with the full attention, can't share the cache data
-            group_tp_rank = self.tp_rank if self.group_uses_align_state[group_id] else self.head_or_tp_rank
-            if group_id in self.sharded_mamba_group_ids:
-                # Layerwise keys carry PCP coordinates in their own suffix.
-                group_tp_rank = self.tp_rank if self.use_layerwise else self.tp_rank * self.pcp_size + self.pcp_rank
+            group_tp_rank = key_head_or_tp_rank(
+                self._group_key_head_mode(group_id),
+                self.tp_rank,
+                self.pcp_rank,
+                self.tp_size,
+                self.pcp_size,
+                self.put_step,
+            )
             self.metadata.append(
                 KeyMetadata(
                     pool_key_namespace,
@@ -1241,20 +1248,45 @@ class BaseKVPoolWorker(ABC):
             value_end = len(key)
         return f"{key[:value_start]}{value}{key[value_end:]}"
 
+    def _group_key_head_mode(self, group_id: int) -> KeyHeadMode:
+        """The write-side ``head_or_tp_rank`` mapping of a cache group."""
+        if group_id in self.sharded_mamba_group_ids:
+            # Layerwise keys carry PCP coordinates in their own suffix.
+            return KeyHeadMode.TP_RANK if self.use_layerwise else KeyHeadMode.TP_PCP_IDX
+        if self.group_uses_align_state[group_id]:
+            return KeyHeadMode.TP_RANK
+        if self.use_kvpp:
+            return KeyHeadMode.PCP_TP_IDX
+        return KeyHeadMode.TP_STEP
+
     def _expand_lookup_keys_by_rank(self, keys: list[str], group_id: int) -> list[str]:
-        # PCP replicas share keys; expand only the physical KV partitions.
-        expanded: list[str] = []
-        num_head_or_tp_ranks = self.get_group_tp_size(group_id)
         # Keep each rank shard's block/layer keys contiguous to match
         # lookup_scheduler()'s [rank_shard][block] result slicing.
+        expanded: list[str] = []
         pp_ranks = self._group_pp_ranks[group_id] if self._group_pp_ranks is not None else range(self.pp_size)
+        if self.tp_mismatch:
+            # TP-mismatch peers publish with a different TP layout; keep the
+            # cross-product expansion over the effective TP size.
+            rank_pairs = [(head, dcp) for dcp in range(self.dcp_size) for head in range(self.effective_tp_size)]
+        else:
+            # Query exactly the coordinates the write side can produce (the
+            # same mapping): a head x dcp cross product invents phantom keys
+            # for groups whose two fields both derive from the flattened rank
+            # index (head-sharded Mamba/KDA under DCP), and phantom keys
+            # permanently fail the all-present hit check.
+            rank_pairs = group_lookup_key_coordinates(
+                self._group_key_head_mode(group_id),
+                self.tp_size,
+                self.pcp_size,
+                self.dcp_size,
+                self.put_step,
+            )
         for pp_rank in pp_ranks:
-            for dcp_rank in range(self.dcp_size):
-                for head_or_tp_rank in range(num_head_or_tp_ranks):
-                    for key in keys:
-                        rank_key = self._replace_key_field(key, "dcp", dcp_rank)
-                        rank_key = self._replace_key_field(rank_key, "head_or_tp_rank", head_or_tp_rank)
-                        expanded.append(self._replace_key_field(rank_key, "pp_rank", pp_rank))
+            for head_or_tp_rank, dcp_rank in rank_pairs:
+                for key in keys:
+                    rank_key = self._replace_key_field(key, "dcp", dcp_rank)
+                    rank_key = self._replace_key_field(rank_key, "head_or_tp_rank", head_or_tp_rank)
+                    expanded.append(self._replace_key_field(rank_key, "pp_rank", pp_rank))
         return expanded
 
     def _expand_lookup_key_variants(self, key: str, group_id: int, include_all_ranks: bool) -> list[str]:

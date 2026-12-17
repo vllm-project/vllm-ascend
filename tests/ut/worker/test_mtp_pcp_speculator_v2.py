@@ -47,7 +47,6 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import (
 
 @pytest.fixture(autouse=True)
 def _stub_pp_group(monkeypatch):
-    # v0.34.0's draft loader resolves the PP-safe load config via get_pp_group().
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.spec_decode.utils.get_pp_group",
         lambda: SimpleNamespace(world_size=1),
@@ -516,6 +515,9 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
     speculator = object.__new__(AscendMTPSpeculator)
     speculator.enable_adaptive_verification = False
     speculator.speculative_config = SimpleNamespace(enforce_eager=False)
+    speculator.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    )
     speculator.dp_size = 2
     speculator.pcp_manager = object() if pcp_enabled else None
     input_batch = object()
@@ -558,10 +560,12 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
     assert attn_metadata["mtp"].decode.actual_seq_lengths_q == [4, 8]
 
 
-def test_capture_follows_upstream_contract() -> None:
-    speculator = object.__new__(AscendMTPSpeculator)
+@pytest.mark.parametrize("speculator_cls", [AscendMTPSpeculator, AscendEagleSpeculator])
+def test_capture_follows_upstream_contract(speculator_cls) -> None:
+    speculator = object.__new__(speculator_cls)
     events: list[tuple[str, object]] = []
     speculator.num_speculative_steps = 3
+    speculator.supports_decode_metadata_update = False
     speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=3)
     speculator.max_num_reqs = 4
     speculator.last_token_indices = torch.full((4,), 7)
@@ -578,9 +582,13 @@ def test_capture_follows_upstream_contract() -> None:
     for hook in ("on_prefill_begin", "on_prefill_end", "on_multi_step_decode_begin", "on_multi_step_decode_end"):
         setattr(speculator, hook, lambda n, hook=hook: events.append((hook, n)))
 
+    def capture(name, fn, *args, **kwargs):
+        assert torch.all(speculator.idx_mapping == -1)
+        events.append((name, (fn, args, kwargs)))
+
     def manager(name):
         mgr = MagicMock(use_breakable_cg=False)
-        mgr.capture.side_effect = lambda fn, *args, **kwargs: events.append((name, (fn, args, kwargs)))
+        mgr.capture.side_effect = lambda fn, *args, **kwargs: capture(name, fn, *args, **kwargs)
         return mgr
 
     prefill_manager = manager("prefill")
@@ -591,7 +599,7 @@ def test_capture_follows_upstream_contract() -> None:
         speculator.capture()
 
     assert torch.all(speculator.last_token_indices == 0)
-    assert torch.all(speculator.idx_mapping == 0)
+    assert torch.all(speculator.idx_mapping == -1)
     names = [name for name, _ in events]
     assert names == [
         "on_prefill_begin",

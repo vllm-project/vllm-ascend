@@ -27,10 +27,15 @@ import yaml
 AI_REVIEW_LABEL = "ai-review"
 AI_REVIEW_PASSED_LABEL = "ai-review-passed"
 MARKER_PREFIX = "<!-- ai-review-"
-GUIDE_MARKER = "<!-- ai-review-guide -->"
 SUMMARY_MARKER = "<!-- ai-review-summary -->"
 FINDING_MARKER = "<!-- ai-review-finding -->"
 STATE_DATA_MARKER = "\n<!-- ai-review-state\n"
+REVIEW_REMINDER = (
+    "\n\n> [!WARNING]\n"
+    "> Please do not push new commits or use other `/review` commands until this review finishes.\n"
+    ">\n"
+    "> **If you push new commits, the current review round will be discarded.**"
+)
 SEVERITIES = ("MUST-FIX", "SHOULD-FIX", "NIT")
 MAX_ROUNDS = 15
 MAX_SUMMARY_CHARS = 65_000  # Leave space for the running, failed or discarded banner.
@@ -274,27 +279,20 @@ def state_block(data):
 def read_state_block(body):
     _, marker, encoded = body.rpartition(STATE_DATA_MARKER)
     if not marker or not encoded.endswith("\n-->"):
-        raise ValueError("Missing AI review state. Start a new session with /ai-review-restart.")
+        raise ValueError("Missing AI review state. Start a new session with /review restart.")
     compressed = base64.b64decode(encoded.removesuffix("\n-->"), validate=True)
     return json.loads(zlib.decompress(compressed))
 
 
 def load_state(repo, pr, bot_id):
     """Restore the latest board and its selected bot comments in a single pass over each collection."""
-    board = guide_id = None
+    board = None
     for comment in comments(repo, "issues", pr):
-        if (comment["user"] or {}).get("id") != bot_id:
-            continue
-        body = comment["body"]
-        if body.startswith(GUIDE_MARKER):
-            guide_id = comment["id"]
-        elif body.startswith(SUMMARY_MARKER):
+        if (comment["user"] or {}).get("id") == bot_id and comment["body"].startswith(SUMMARY_MARKER):
             board = comment
 
     # A restart supersedes every previous board, including an unreadable one.
     state = read_state_block(board["body"]) if board else empty_state()
-    if guide_id is not None:
-        state["guide_id"] = guide_id
 
     # Finding IDs restart at F001. Only the exact root and evidence reply on this board are authoritative.
     threads = comments(repo, "pulls", pr) if state["findings"] else []
@@ -328,7 +326,7 @@ def summary_banner(repo, summary_id, level, message):
     gh(endpoint, "--method", "PATCH", payload={"body": body})
 
 
-def summary_body(pr, state):
+def summary_body(state):
     """Keep mutable status and comment references here. The threads own all long finding text."""
     fields = (
         "id",
@@ -342,11 +340,8 @@ def summary_body(pr, state):
         "evidence_comment_id",
     )
     refs = [{k: f[k] for k in fields if k in f} for f in state["findings"]]
-    saved = {k: v for k, v in state.items() if k != "guide_id"}
-    saved["findings"] = refs
-    block = state_block(saved)
+    block = state_block({**state, "findings": refs})
     by_id = {f["id"]: f for f in state["findings"]}
-    pr_url = f"{project_url()}/pull/{pr}"
 
     def link(fid):
         url = by_id[fid].get("url")
@@ -359,7 +354,8 @@ def summary_body(pr, state):
         f"## 🤖 AI review · {status}",
         "",
         f"Round {state['round_total']} (quota {state['budget_used']}/{MAX_ROUNDS}) · Head `{state['head'][:12]}`"
-        f"{elapsed} · [View run]({actions_run_url()})",
+        f"{elapsed} · [View run]({actions_run_url()})"
+        " · [AI Review guide](https://docs.vllm.ai/projects/ascend/en/latest/community/ai-review.html)",
         "",
     ]
     if by_id:
@@ -413,8 +409,6 @@ def summary_body(pr, state):
                 cells.append(", ".join(link(fid) for fid in row[change]) or "—")
             lines.append("| " + " | ".join([*cells, str(row["open"])]) + " |")
         lines.extend(["", "</details>"])
-    if state.get("guide_id"):
-        lines.extend(["", f"<sub>[AI Review guide]({pr_url}#issuecomment-{state['guide_id']})</sub>"])
 
     def render(rows):
         return f"{SUMMARY_MARKER}\n\n" + "\n".join(rows) + block
@@ -427,7 +421,7 @@ def summary_body(pr, state):
     header.extend(["", "Compact summary. See the review threads for full details and history.", ""])
     remaining = MAX_SUMMARY_CHARS - len(render(header).encode("utf-16-le")) // 2
     if remaining < 0:
-        raise ValueError("Review state exceeds the summary limit. Start a new session with /ai-review-restart.")
+        raise ValueError("Review state exceeds the summary limit. Start a new session with /review restart.")
     for severity in SEVERITIES:
         for f in by_id.values():
             if f["status"] == "open" and f["severity"] == severity:
@@ -440,7 +434,7 @@ def summary_body(pr, state):
 
 
 def save_summary(repo, pr, state, summary_id, *, artifact=None):
-    body = summary_body(pr, state)
+    body = summary_body(state)
     if summary_id is None:
         comment = post_comment(repo, pr, body)
     else:
@@ -487,7 +481,11 @@ def publish_gate(repo, pr, state):
 
 def waiver_targets(text, findings):
     """Validate the entire batch before writing. An inline selector may have a multiline reason."""
-    args = text.removeprefix("/ai-review-waive").lstrip(" \t")
+    stripped = text.strip()
+    if stripped.startswith("/review waive"):
+        args = stripped.removeprefix("/review waive").lstrip(" \t")
+    else:
+        args = stripped.removeprefix("/ai-review-waive").lstrip(" \t")
     batch = args.startswith(("\r", "\n"))
     opened = {f["id"] for f in findings if f["status"] == "open"}
     targets = {}
@@ -501,7 +499,7 @@ def waiver_targets(text, findings):
         selector, reason = parts
         if selector == "all":
             if batch:
-                raise ValueError("Use `/ai-review-waive all <reason>` on its own.")
+                raise ValueError("Use `/review waive all <reason>` on its own.")
             targets = dict.fromkeys(opened, reason)
         elif selector not in opened or selector in targets:
             raise ValueError(f"Expected a distinct open finding ID, got `{selector}`.")
@@ -555,56 +553,29 @@ def clean_review_comments(repo, pr, labels, bot_id):
     return issue_count, len(replies) + len(roots)
 
 
-def startup_guide(pull, actor):
-    return (
-        f"{GUIDE_MARKER}\n"
-        "> [!NOTE]\n"
-        f"> **AI Review started** for @{pull['user']['login']} (enabled by `{actor}`)"
-        f" · [View run]({actions_run_url()})\n\n"
-        "<details open>\n"
-        "<summary>How to use AI Review</summary>\n\n"
-        "Round 1 runs automatically. Follow the links in the summary to review each finding, "
-        "then push a fix or reply in the thread.\n\n"
-        "**For another round, post `/ai-review` as a new PR comment** in the **Conversation** tab. "
-        "Pushes and thread replies alone won't start a review.\n\n"
-        "| Command | What it does | Who can use it |\n"
-        "| --- | --- | --- |\n"
-        "| `/ai-review [focus]` | Review changes and replies since the last round. | PR author or triage+ |\n"
-        "| `/ai-review-waive <ID> <reason>` | Waive a finding without using a round. "
-        "Use `all` for a shared reason. | PR author or triage+ |\n"
-        "| `/ai-review-restart [focus]` | Start over at Round 1 with a new summary. "
-        "Previous comments stay visible. | Triage+ only |\n"
-        "| `/ai-review-clean` | Delete AI review comments and threads, including human replies. | Triage+ only |\n\n"
-        "You can add a focus note, e.g. `/ai-review check error handling`. "
-        "The bot posts updates on your command comment.\n\n"
-        "**Waiving multiple findings with different reasons**\n\n"
-        "```text\n/ai-review-waive\nF001 The caller validates inputs.\nF004 This version is unsupported.\n```\n\n"
-        "**Triage+** means anyone who can apply labels. Once a summary exists, removing and reapplying "
-        f"`ai-review` resets the {MAX_ROUNDS}-round quota without starting a review.\n"
-        "</details>"
-    )
-
-
-def enable_review(repo, pull, actor):
-    """Handle first-time activation or reset the quota on an existing board."""
-    pr = pull["number"]
-    bot_id = gh("user")["id"]
-    summary_id, state, _ = load_state(repo, pr, bot_id)
-    if summary_id:
-        state["budget_used"] = 0
-        save_summary(repo, pr, state, summary_id)
-        return
-    guide = startup_guide(pull, actor)
-    guide_id = post_comment(repo, pr, guide)["id"]
-    return {"pr": pr, "command": "labeled", "argument": "", "actor": actor, "guide_id": guide_id}
-
-
 def authorize(repo, event):
     """Authorize events, complete lightweight actions immediately, and queue AI review runs."""
-    actor = event["sender"]["login"]
-    comment = event.get("comment")
     argument = ""
-    if comment:
+    client_payload = event.get("client_payload")
+    if client_payload:
+        comment = client_payload["github"]["payload"]["comment"]
+        pr = client_payload["pull_request"]["number"]
+        actor = comment["user"]["login"]
+        action = client_payload["slash_command"]["action"]
+        action_map = {
+            "run": "/review run",
+            "restart": "/review restart",
+            "waive": "/review waive",
+            "clean": "/review clean",
+            "stop": "/review stop",
+        }
+        if action not in action_map:
+            return
+        command = action_map[action]
+        argument = client_payload["slash_command"]["args"].get("all", "").strip()
+    elif event.get("comment"):
+        actor = event["sender"]["login"]
+        comment = event["comment"]
         pr = event["issue"]["number"]
         parts = comment["body"].strip().split(maxsplit=1)
         command = parts[0]
@@ -617,6 +588,7 @@ def authorize(repo, event):
             return
         argument = parts[1].strip() if len(parts) == 2 else ""
     else:
+        comment = None
         pr = event["pull_request"]["number"]
         command = event["action"]
 
@@ -625,17 +597,12 @@ def authorize(repo, event):
         return
     labels = {label["name"] for label in pull["labels"]}
     enabled = AI_REVIEW_LABEL in labels
-    if command in ("synchronize", "unlabeled"):
-        if command == "synchronize" or not enabled:
+    if comment is None:
+        if command == "synchronize" or (command == "unlabeled" and not enabled):
             remove_labels(repo, pr, labels, AI_REVIEW_PASSED_LABEL)
         return
 
-    if command == "labeled":
-        if enabled:
-            return enable_review(repo, pull, actor)
-        return
-
-    author_allowed = command in ("/ai-review", "/ai-review-waive")
+    author_allowed = command in ("/review run", "/review waive", "/ai-review", "/ai-review-waive")
     if not author_allowed or actor != pull["user"]["login"]:
         permissions = gh(f"{repo}/collaborators/{actor}/permission")["user"]["permissions"]
         if not permissions["triage"]:
@@ -643,7 +610,13 @@ def authorize(repo, event):
             command_feedback(repo, comment["id"], "CAUTION", "Permission denied", f"Only {who} can use this command.")
             return
 
-    if command == "/ai-review-clean":
+    if not enabled:
+        command_feedback(
+            repo, comment["id"], "WARNING", "Not enabled", "Apply the `ai-review` label first (triage access required)."
+        )
+        return
+
+    if command in ("/review clean", "/ai-review-clean"):
         bot_id = gh("user")["id"]
         issue_count, review_count = clean_review_comments(repo, pr, labels, bot_id)
         command_feedback(
@@ -655,13 +628,18 @@ def authorize(repo, event):
         )
         return
 
-    if not enabled:
+    if command == "/review stop":
+        remove_labels(repo, pr, labels, AI_REVIEW_LABEL, AI_REVIEW_PASSED_LABEL)
         command_feedback(
-            repo, comment["id"], "WARNING", "Not enabled", "Apply the `ai-review` label first (triage access required)."
+            repo,
+            comment["id"],
+            "TIP",
+            "Disabled",
+            f"Removed the `{AI_REVIEW_LABEL}` label. Existing review comments remain visible.",
         )
         return
 
-    if command == "/ai-review-waive":
+    if command in ("/review waive", "/ai-review-waive"):
         summary_id, state, _ = load_state(repo, pr, gh("user")["id"])
         try:
             targets = waiver_targets(comment["body"].strip(), state["findings"])
@@ -676,7 +654,7 @@ def authorize(repo, event):
         )
         return
 
-    if command == "/ai-review-restart":
+    if command in ("/review restart", "/ai-review-restart"):
         title = "Queued (restart)"
     else:
         title = "Queued (with focus note)" if argument else "Queued"
@@ -685,7 +663,7 @@ def authorize(repo, event):
         comment["id"],
         "NOTE",
         title,
-        f"Current head `{pull['head']['sha'][:12]}` · [View run]({actions_run_url()})",
+        f"Current head `{pull['head']['sha'][:12]}` · [View run]({actions_run_url()}){REVIEW_REMINDER}",
     )
     return {
         "pr": pr,
@@ -2666,7 +2644,7 @@ def run_stages(repo, comment_id, pr_head, run_link, manifest, interactions, outp
             comment_id,
             "NOTE",
             "Review scope planned",
-            f"Current head `{pr_head[:12]}` · {run_link}",
+            f"Current head `{pr_head[:12]}` · {run_link}{REVIEW_REMINDER}",
             focus=plan["focus_reply"],
         )
     t1 = time.monotonic()
@@ -2704,7 +2682,7 @@ def review(repo, request, event, workspace, output):
     dump_json(output / "pull.json", pull)
     pr_url = f"{project_url()}/pull/{pr}"
     run_link = f"[View run]({actions_run_url()})"
-    comment_id = request.get("comment_id") or request.get("guide_id")
+    comment_id = request["comment_id"]
     pr_head, base_ref = pull["head"]["sha"], pull["base"]["ref"]
     started = time.monotonic()
     # The runner synchronizes RUNNER_TEMP between steps. Keep source checkouts local to this container.
@@ -2713,21 +2691,19 @@ def review(repo, request, event, workspace, output):
     labels = {label["name"] for label in pull["labels"]}
     try:
         bot_id = gh("user")["id"]
-        if command == "/ai-review-restart":
+        if command in ("/review restart", "/ai-review-restart"):
             summary_id, state, threads = None, empty_state(), []
         else:
             summary_id, state, threads = load_state(repo, pr, bot_id)
         dump_json(output / "previous-state.json", state)
-        if command == "labeled":
-            state["guide_id"] = request["guide_id"]
         if state["budget_used"] >= MAX_ROUNDS:
             command_feedback(
                 repo,
                 comment_id,
                 "CAUTION",
                 "Round limit reached",
-                f"Remove and reapply `{AI_REVIEW_LABEL}` to reset the quota, or view the "
-                f"[summary]({pr_url}#issuecomment-{summary_id}).",
+                "Ask someone with triage access to start a new session with `/review restart`. "
+                f"[View summary]({pr_url}#issuecomment-{summary_id})",
             )
             return
 
@@ -2737,7 +2713,7 @@ def review(repo, request, event, workspace, output):
         remove_labels(repo, pr, labels, AI_REVIEW_PASSED_LABEL)
         commit_status(repo, pr_head, "pending")
         note = None
-        if command in ("/ai-review", "/ai-review-restart") and request["argument"]:
+        if request["argument"]:
             note = {"actor": request["actor"], "body": request["argument"], "url": request["comment_url"]}
         interactions = collect_interactions(state, threads, bot_id, note)
         manifest = collect_context(workspace, output, sources, pull, state, interactions)
@@ -2784,8 +2760,9 @@ def review(repo, request, event, workspace, output):
             return
 
         result["elapsed"] = round(time.monotonic() - started)
-        comment_url = request.get("comment_url") or f"{pr_url}#issuecomment-{comment_id}"
-        summary_id = publish_round(repo, pull, state, summary_id, comment_url, result, manifest, interactions, output)
+        summary_id = publish_round(
+            repo, pull, state, summary_id, request["comment_url"], result, manifest, interactions, output
+        )
         publish_gate(repo, pr, state)
         dump_json(output / "state.json", state)
         command_feedback(
