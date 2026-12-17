@@ -46,7 +46,7 @@ constexpr uint16_t SYNCFLAGC2V = 9;
 constexpr uint16_t SYNCFLAGV2C = 10;
 
 template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_>
+          class BlockEpilogue2_, bool TiledB>
 class DispatchFFNCombineW4A8Kernel {
 public:
     using BlockMmad = BlockMmad_;
@@ -56,6 +56,18 @@ public:
     using LayoutA = typename BlockMmad::LayoutA;
     using ElementB = typename BlockMmad::ElementB;
     using LayoutB = typename BlockMmad::LayoutB;
+
+    CATLASS_DEVICE
+    static int64_t WeightOffset(LayoutB const &layout, MatrixCoord const &offset, uint32_t k)
+    {
+        if constexpr (TiledB) {
+            // Each panel starts at column * K (in INT4 elements). Within
+            // a panel the regular nZ layout supplies the K-slice offsets.
+            return static_cast<int64_t>(offset.column()) * k + layout.GetOffset(MatrixCoord{offset.row(), 0});
+        }
+        return layout.GetOffset(offset);
+    }
+
     using ElementC = typename BlockMmad::ElementC;
     using LayoutC = typename BlockMmad::LayoutC;
     using ElementAccumulator = typename BlockMmad::ElementAccumulator;
@@ -575,9 +587,10 @@ private:
             gmB1.SetGlobalBuffer(reinterpret_cast<__gm__ AscendC::int4b_t *>(GetTensorAddr<AscendC::int4b_t>(arrayGroupIdx, reinterpret_cast<GM_ADDR>(params.ptrB1))));
             gmS.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale *>(GetTensorAddr<int64_t>(arrayGroupIdx, reinterpret_cast<GM_ADDR>(params.ptrScale1))));
 
-            if (currentM <= L1TileShape::M) {
-                gmB1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            }
+            // gmB1 is reused across experts. Rebinding its address preserves the previous hint.
+            gmB1.SetL2CacheHint(currentM <= L1TileShape::M
+                                   ? AscendC::CacheMode::CACHE_MODE_DISABLE
+                                   : AscendC::CacheMode::CACHE_MODE_NORMAL);
             GemmCoord inGroupProblemShape{currentM, params.problemShape.n(), params.problemShape.k()};
             LayoutA layoutA = params.layoutA.GetTileLayout(inGroupProblemShape.GetCoordMK());
             LayoutB layoutB1 = params.layoutB1;
@@ -605,7 +618,7 @@ private:
                 MatrixCoord offsetB{blockCoord.k() * L1TileShape::K, blockCoord.n() * L1TileShape::N};
                 MatrixCoord offsetC{blockCoord.m() * L1TileShape::M, blockCoord.n() * L1TileShape::N};
                 int64_t gmOffsetA = layoutA.GetOffset(offsetA);
-                int64_t gmOffsetB = layoutB1.GetOffset(offsetB);
+                int64_t gmOffsetB = WeightOffset(layoutB1, offsetB, inGroupProblemShape.k());
                 int64_t gmOffsetC = layoutC.GetOffset(offsetC);
                 int64_t gmOffsetS = blockCoord.n() * L1TileShape::N + (params.listLen == 1 ? groupIdx * params.problemShape.n() : 0);
                 if (currentM > 0) {
@@ -718,7 +731,7 @@ private:
                 MatrixCoord offsetC{blockCoord.m() * L1TileShape::M, blockCoord.n() * L1TileShape::N};
 
                 int64_t gmOffsetA = layoutA.GetOffset(offsetA);
-                int64_t gmOffsetB = layoutB2.GetOffset(offsetB);
+                int64_t gmOffsetB = WeightOffset(layoutB2, offsetB, inGroupProblemShape.k());
                 int64_t gmOffsetC = layoutC.GetOffset(offsetC);
                 int64_t gmOffsetS = blockCoord.n() * L1TileShape::N + (params.listLen == 1 ? groupIdx * n2 : 0);
                 if (currentM > 0) {
