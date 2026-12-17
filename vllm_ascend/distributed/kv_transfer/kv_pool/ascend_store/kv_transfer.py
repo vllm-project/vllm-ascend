@@ -462,47 +462,29 @@ class KVTransferThread(threading.Thread):
             return [False] * len(keys)
 
     def check_keys_exist(self, keys: list[str], req_id: str | None = None) -> list[int] | None:
-        """Check per-key existence for save deduplication; return None on errors.
-
-        Backends report 1 for a hit, 0 for a miss, and any other integer code
-        for SDK errors. Treat raised exceptions, malformed shapes, and any
-        per-key code outside ``(0, 1)`` as an existence-check failure so
-        callers skip optional PUTs instead of mistaking failed keys for cache
-        misses.
-        """
+        """Return validated 0/1 statuses or None to skip this save on any failed check."""
         if not keys:
             return []
-        request_label = req_id or "unknown"
-        exists_for_save = getattr(type(self.m_store), "exists_for_save", None)
-        exists_fn = (
-            self.m_store.exists_for_save
-            if callable(exists_for_save) and exists_for_save is not Backend.exists_for_save
-            else self.m_store.exists
-        )
+        req_id = req_id or "unknown"
+        store = self.m_store
+        has_save_check = callable(getattr(type(store), "exists_for_save", None))
+        exists_fn = store.exists_for_save if has_save_check else store.exists
         try:
-            raw_results = exists_fn(keys)
-        except Exception as e:
-            logger.warning(
-                "KV store existence check failed for request %s: type=%s, error=%s",
-                request_label,
-                type(e).__name__,
-                e,
-            )
+            raw = exists_fn(keys)
+        except Exception as exc:
+            error_type = type(exc).__name__
+            logger.warning("KV store existence check failed for request %s: type=%s, error=%s", req_id, error_type, exc)
             return None
         try:
-            results = require_aligned_batch_results("exists", keys, raw_results)
-        except BatchResultShapeError as e:
-            logger.warning(
-                "KV store existence check returned malformed results for request %s: %s",
-                request_label,
-                e,
-            )
+            results = require_aligned_batch_results("exists", keys, raw)
+        except BatchResultShapeError as exc:
+            logger.warning("KV store existence check returned malformed results for request %s: %s", req_id, exc)
             return None
-        failed = [result for result in results if result not in (0, 1)]
+        failed = [code for code in results if code not in (0, 1)]
         if failed:
             logger.warning(
                 "KV store existence check failed for request %s: %d/%d keys failed (codes=%s)",
-                request_label,
+                req_id,
                 len(failed),
                 len(keys),
                 sorted(set(failed)),
@@ -525,9 +507,7 @@ class KVTransferThread(threading.Thread):
         if not require_exists_check and not self.m_store.requires_exists_before_put:
             return list(range(len(keys)))
         exists_states = self.check_keys_exist(keys, req_id=req_id)
-        if exists_states is None:
-            return None
-        return [index for index, exists in enumerate(exists_states) if exists != 1]
+        return None if exists_states is None else [index for index, exists in enumerate(exists_states) if not exists]
 
     def update_kv_event(self, event: list[BlockStored]) -> None:
         with self.kv_event_lock:
@@ -682,9 +662,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         partitions = getattr(self.token_database, "partitions", None)
         if self.kv_role != "kv_consumer" or not keys or partitions is None or len(partitions) <= 1:
             results = self.check_keys_exist(keys, req_id=req_id)
-            if results is None:
-                return None
-            return [value == 1 for value in results]
+            return None if results is None else [bool(value) for value in results]
 
         empty_buffers: list[list[int]] = [[] for _ in keys]
         expanded_keys, _, _ = self._decode_adaptor_prefill_pp(
@@ -702,15 +680,14 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         if partitions_per_key == 0:
             logger.error("Prefill-PP key adaptor returned no store keys")
             return None
-        expanded_results = self.check_keys_exist(expanded_keys, req_id=req_id)
-        if expanded_results is None:
+        expanded_exists = self.check_keys_exist(expanded_keys, req_id=req_id)
+        if expanded_exists is None:
             logger.error(
                 "KV store existence check failed for %s logical (%s physical) Prefill-PP keys",
                 len(keys),
                 len(expanded_keys),
             )
             return None
-        expanded_exists = [value == 1 for value in expanded_results]
         return [
             all(expanded_exists[start : start + partitions_per_key])
             for start in range(0, len(expanded_exists), partitions_per_key)
