@@ -38,7 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
-from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
+from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, lmhead_tp_pad_rows
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import ModelWithContext
 from vllm_ascend.worker.v2.attn_utils import (
@@ -136,17 +136,9 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
         def aligned(hidden_states: torch.Tensor) -> torch.Tensor:
             num_logits = hidden_states.shape[0]
-            if num_logits > capacity:
-                raise ValueError(
-                    f"lmhead TP DSpark draft rows ({num_logits}) exceed the group-agreed "
-                    f"capacity ({capacity} = max_num_reqs * num_speculative_steps)."
-                )
             bucket = getattr(self, "_dspark_lmhead_pad_size", None)
             pad_cap = bucket if bucket is not None and num_logits <= bucket <= capacity else capacity
-            padded = hidden_states
-            if num_logits < pad_cap:
-                # Zero rows carry no draft token; they are trimmed back off.
-                padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, pad_cap - num_logits))
+            padded = lmhead_tp_pad_rows(hidden_states, pad_cap, "DSpark draft graph bucket or capacity")
             return original(padded)[:num_logits]
 
         model.compute_draft_logits = aligned

@@ -226,11 +226,12 @@ def test_dspark_lmhead_full_capture_uses_bucket_and_restores_eager_capacity(monk
 
     monkeypatch.setattr(DSparkSpeculator, "_generate_draft", sample)
     spec._generate_draft(2, 4, None, None, None)
+    spec._generate_draft(2, 4, None, None, None, mode.FULL)
     spec.query_cudagraph_manager._capture_descs[mode.PIECEWISE] = [object()]
     spec._generate_draft(2, 4, None, None, None)
     spec.model = model
     model.compute_draft_logits(hidden)
-    assert sizes == [4, 8, 8]
+    assert sizes == [4, 4, 8, 8]
 
 
 def _context_speculator(monkeypatch, group_ids=(0, 1), layer_map=(1, 0)):
