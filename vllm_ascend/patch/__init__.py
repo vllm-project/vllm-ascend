@@ -30,9 +30,10 @@
 # --------------------------------
 # * platform/patch_fastokens.py:
 #   Target: vllm.tokenizers.hf.get_cached_tokenizer.
-#   Why: ModelScope can bypass the Fastokens loader for HF subclasses and leave
+#   Why: ModelScope can bypass the Fastokens loader for Qwen tokenizers and leave
 #        a native tokenizer paired with a Fastokens streaming decoder.
-#   How: Wrap the native backend before caching when both flags are set.
+#   How: Wrap only native Qwen2Tokenizer and Qwen3_5Tokenizer backends
+#        before caching when both flags are set.
 #   Related PR: https://github.com/Zoezxb/vllm/pull/1
 #   Future plan: Remove once the minimum supported Fastokens version handles these loaders.
 #

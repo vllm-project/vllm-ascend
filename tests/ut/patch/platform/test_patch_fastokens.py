@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 from tokenizers import Tokenizer
 from tokenizers.models import BPE
-from transformers import TokenizersBackend
+from transformers import Qwen2Tokenizer, Qwen3_5Tokenizer, TokenizersBackend
 from vllm import envs
 from vllm.tokenizers import hf
 
@@ -22,26 +22,25 @@ def test_disabled(monkeypatch, modelscope, fastokens):
     assert hf.get_cached_tokenizer is original
 
 
+class DerivedQwenTokenizer(Qwen3_5Tokenizer):
+    pass
+
+
 @pytest.mark.parametrize(
-    "kind,native,expected_swaps",
+    "cls,native,expected_swaps",
     [
-        ("base", True, 1),
-        ("subclass", True, 1),
-        ("subclass", False, 0),
-        ("custom", True, 0),
-        ("custom", False, 0),
+        (Qwen2Tokenizer, True, 1),
+        (Qwen3_5Tokenizer, True, 1),
+        (DerivedQwenTokenizer, True, 1),
+        (DerivedQwenTokenizer, False, 0),
+        (TokenizersBackend, True, 0),
+        (SimpleNamespace, True, 0),
+        (SimpleNamespace, False, 0),
     ],
 )
-def test_backend_before_cache(monkeypatch, kind, native, expected_swaps):
-    class DerivedTokenizer(TokenizersBackend):
-        pass
-
-    if kind == "custom":
-        tokenizer = SimpleNamespace()
-    else:
-        cls = DerivedTokenizer if kind == "subclass" else TokenizersBackend
-        tokenizer = cls(tokenizer_object=Tokenizer(BPE()))
-
+def test_backend_before_cache(monkeypatch, cls, native, expected_swaps):
+    # Only the class and backend are relevant to the pre-cache check.
+    tokenizer = cls.__new__(cls)
     original = Tokenizer(BPE()) if native else object()
     tokenizer._tokenizer = original
     shim = object()
