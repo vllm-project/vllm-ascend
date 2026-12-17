@@ -289,11 +289,12 @@ def merge_results(links: list[Link], report: dict) -> None:
         link.status = "unverified"
         if category == "success_map" and link.code is not None and 200 <= link.code < 300:
             link.status = "passed"
-        elif category == "error_map":
-            if link.code in {404, 410}:
-                link.status = "invalid_reference" if link.verify_reference else "broken"
-            elif link.code == 429 and not link.verify_reference:
-                link.status = "warning"
+        elif category == "error_map" and link.code in {404, 410}:
+            link.status = "invalid_reference" if link.verify_reference else "broken"
+        elif not link.verify_reference and (
+            category == "timeout_map" or (category == "error_map" and link.code in {429, 500, 502, 503, 504})
+        ):
+            link.status = "warning"
         for redirect in redirects.get(normalized(link.url), []):
             parsed = httpx.URL(redirect["url"])
             if (
@@ -326,6 +327,8 @@ def check_results(directory: Path, exit_code: str, outcome: str) -> int:
     for link in links:
         if link.status == "pending":
             link.status, link.message = "unverified", "Check did not complete"
+        elif link.status == "warning":
+            print(f"[warning] {link.url} - {link.message} ({', '.join(link.sources)})")
     return write_report(directory, links, errors, baseline)
 
 

@@ -204,7 +204,7 @@ The checker extracts HTTP(S) links and images from rendered Markdown. It skips c
 
 For standard vLLM Ascend issue and pull request links, the checker queries GitHub once for the latest issue or pull request number. It accepts positive numbers up to that number without verifying existence or type. Zero fails. Higher numbers require a successful network check. A failed GitHub query blocks the check. You can use `GITHUB_TOKEN` to authenticate the query.
 
-Lychee checks the remaining targets with a 20-second timeout per request. CI skips Lychee when there are no targets. A final HTTP 429 response produces a warning unless the link is above the GitHub number limit. Missing results, timeouts, access restrictions, invalid reports and tool failures block the check.
+Lychee checks the remaining targets with a 20-second timeout per request. CI skips Lychee when there are no targets. Request timeouts and HTTP 429, 500, 502, 503 and 504 responses produce warnings in the log and report. GitHub references above the latest number still require a successful check. Missing results, access restrictions, invalid reports and tool failures block the check.
 
 Inspect `docs/_build/linkcheck/output.json` for results, source files and errors. CI uploads this file as an artifact. The `targets.html` and `lychee.json` files are intermediate results.
 
