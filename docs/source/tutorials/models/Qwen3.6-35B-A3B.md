@@ -578,16 +578,17 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 === "A3 Series"
 
     This example serves `Eco-Tech/Qwen3.6-35B-A3B-w4a8c8` with INT8 KV cache on
-    three dies of one A3 host. Prefill uses one die with TP1/DP1. Decode
-    uses two dies with TP1 and internal DP2, exposing one HTTP endpoint.
-    Decode pulls KV cache from Prefill through `MooncakeConnectorV2`.
+    two NPUs of one A3 host. Prefill uses both dies of one NPU with TP2/DP1.
+    Decode uses both dies of a second NPU with TP1 and internal DP2, exposing
+    one HTTP endpoint. Decode pulls KV cache from Prefill through
+    `MooncakeConnectorV2`.
 
     | Service | Die IDs | TP | DP | HTTP port | Mooncake base port | Graph mode |
     | ------- | ------- | -- | -- | --------- | ------------------ | ---------- |
-    | Prefill | 4 | 1 | 1 | 30060 | 55440 | `PIECEWISE` |
+    | Prefill | 4,5 | 2 | 1 | 30060 | 55440 | `PIECEWISE` |
     | Decode | 6,7 | 1 | 2 | 30050 | 56460 | `FULL_DECODE_ONLY` |
 
-    Start an A3 container with access to dies `4,6,7` using
+    Start an A3 container with access to dies `4,5,6,7` using
     [Section 4.1](#41-docker-image-installation). Use an image that supports
     the W4A8C8 checkpoint's INT8 KV cache format and prepare the A3 network
     according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md).
@@ -652,7 +653,6 @@ HTTP health checks confirm only that the processes are ready; they do not verify
       --trust-remote-code
       --quantization ascend
       --kv-cache-dtype int8
-      --tensor-parallel-size 1
       --distributed-executor-backend mp
       --max-model-len 135168
       --max-num-seqs 128
@@ -664,7 +664,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     )
 
     mooncake_config() {
-      printf '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"%s","kv_port":"%s","engine_id":"%s","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1},"decode":{"dp_size":2,"tp_size":1}}}' \
+      printf '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"%s","kv_port":"%s","engine_id":"%s","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2},"decode":{"dp_size":2,"tp_size":1}}}' \
         "$1" "$2" "$3"
     }
 
@@ -673,8 +673,8 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     }
     ```
 
-    Both launchers use the same Mooncake topology, with `prefill.dp_size: 1`
-    and `decode.dp_size: 2`. Each service has its own engine ID and port.
+    Both launchers use the same Mooncake topology. Prefill advertises TP2/DP1,
+    and Decode advertises TP1/DP2. Each service has its own engine ID and port.
 
     #### 5.3.1 Prefill Service
 
@@ -685,9 +685,10 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     set -euo pipefail
     source ./a3-pd-env.sh
 
-    export ASCEND_RT_VISIBLE_DEVICES=4
+    export ASCEND_RT_VISIBLE_DEVICES=4,5
     exec vllm serve "$MODEL" "${common_args[@]}" \
       --port 30060 \
+      --tensor-parallel-size 2 \
       --data-parallel-size 1 \
       --max-num-batched-tokens 32768 \
       --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
@@ -707,6 +708,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     export ASCEND_RT_VISIBLE_DEVICES=6,7
     exec vllm serve "$MODEL" "${common_args[@]}" \
       --port 30050 \
+      --tensor-parallel-size 1 \
       --data-parallel-size 2 \
       --data-parallel-size-local 2 \
       --data-parallel-address "$LOCAL_SERVICE_IP" \
@@ -959,7 +961,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     | Service | Die IDs | TP | DP | HTTP port | Mooncake base port | MemCache lookup |
     | ------- | ------- | -- | -- | --------- | ------------------ | --------------- |
-    | Prefill | 4 | 1 | 1 | 30060 | 55440 | Enabled |
+    | Prefill | 4,5 | 2 | 1 | 30060 | 55440 | Enabled |
     | Decode | 6,7 | 1 | 2 | 30050 | 56460 | Disabled |
 
     ##### Prepare LocalService
