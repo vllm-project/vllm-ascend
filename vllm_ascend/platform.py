@@ -876,6 +876,11 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        if getattr(vllm_config.model_config, "architecture", None) == "RavenForCausalLM":
+            from vllm_ascend.patch.platform.patch_huginn import install_huginn_validation
+
+            install_huginn_validation()
+
         _normalize_sleep_backend(vllm_config.model_config)
 
         # vLLM #61392 folds `compress_ratios` into `layer_types`/`compress_rates`.

@@ -23,6 +23,13 @@ def configure_kv_transfer(config) -> None:
 
 
 def register_model():
+    from transformers import AutoConfig
+
+    from .huginn_config import HuginnConfig
+
+    AutoConfig.register(HuginnConfig.model_type, HuginnConfig, exist_ok=True)
+    ModelRegistry.register_model("RavenForCausalLM", "vllm_ascend.models.huginn:RavenForCausalLM")
+
     # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
     # String registrations keep model imports lazy in non-worker processes.
     ModelRegistry.register_model(
