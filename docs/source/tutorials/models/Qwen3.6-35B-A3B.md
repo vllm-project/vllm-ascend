@@ -330,8 +330,6 @@ This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a
 | Prefill | 0 | 1 | 1 | 30060 | 55440 |
 | Decode | 1 | 1 | 1 | 30050 | 56460 |
 
-Set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in both services for automatic UB endpoint discovery, as described in the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration). Use the same vLLM Ascend version on both sides and keep their KV transfer topology settings consistent.
-
 Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
 
 ```bash
