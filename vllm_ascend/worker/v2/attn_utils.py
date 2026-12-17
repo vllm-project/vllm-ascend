@@ -1694,13 +1694,11 @@ def _can_use_unified_kv_cache(
         for name in group.layer_names
     ):
         return False
-    if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
-        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
-            return False
-        # FA3 lacks unified cache views. Remove this fallback when fa3_v1.AscendFABackend is retired.
-        rl_config = get_ascend_config().rl_config
-        if rl_config.enabled and rl_config.enable_training_consistency:
-            return False
+    if (
+        model_type in ("qwen3_5_text", "qwen3_5_moe_text")
+        and vllm_config.parallel_config.prefill_context_parallel_size > 1
+    ):
+        return False
     return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
 
 

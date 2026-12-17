@@ -119,7 +119,12 @@ class AscendAttentionBackend(AttentionBackend):
             raise ValueError("Attention kernel block size must divide the manager block size.")
         runtime_blocks = num_blocks * (spec.block_size // block_size)
 
-        if spec.state_content_bytes is not None and is_qfa_int8_kv_quant(get_current_vllm_config_or_none()):
+        if (
+            spec.dtype == torch.int8
+            and spec.kv_quant_mode == KVQuantMode.CUSTOM
+            and spec.head_size == spec.head_size_v
+            and spec.state_content_bytes == 2 * spec.head_size + 4  # INT8 K/V plus FP32 K descale
+        ):
             from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes
 
             # PA_NZ fixes the axes of K, K_descale and V for both pool layouts.

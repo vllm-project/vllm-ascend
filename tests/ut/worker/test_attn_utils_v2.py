@@ -1,7 +1,8 @@
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -30,7 +31,6 @@ from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
-from vllm_ascend.ascend_config import RlConfig
 from vllm_ascend.attention import attention_v1, dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.attention_c8_mxfp import (
@@ -3277,13 +3277,31 @@ def test_get_kv_cache_spec_uses_c8_mxfp_backend(monkeypatch, head_size_v):
 
 @pytest.mark.parametrize("block_size", [1, 1024])
 def test_get_kv_cache_spec_budgets_qfa_int8_descale(monkeypatch, block_size):
-    original = replace(_plain_full_attention_spec(), block_size=block_size)
+    original = replace(
+        _plain_full_attention_spec(), block_size=block_size, dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM
+    )
     config = _c8_mxfp_vllm_config("int8")
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
     assert spec.dtype == torch.int8
     assert spec.state_content_bytes == 2 * original.head_size + 4
     assert spec.page_size_bytes == original.num_kv_heads * block_size * spec.state_content_bytes
+
+
+def test_qfa_int8_runtime_views_without_current_config(monkeypatch):
+    config = _c8_mxfp_vllm_config("int8")
+    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
+    original = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
+    spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
+    cache_config, backing, groups, _ = _build_runtime_view_fixture([("attn", spec, AscendAttentionBackend)])
+
+    monkeypatch.setattr(attention_v1, "get_current_vllm_config_or_none", lambda: None)
+    key, descale, value = attn_utils.create_kv_cache_runtime_views(
+        cache_config, backing, groups, [128], {}, layout=KVCacheLayout.LBNHC
+    )["attn"]
+    assert key.shape == value.shape == (8, 2, 2, 128, 32)
+    assert descale.shape == (8, 2, 128, 1)
+    assert (key.dtype, descale.dtype, value.dtype) == (torch.int8, torch.float32, torch.int8)
 
 
 def test_qfa_int8_rejects_incompatible_packet_geometry(monkeypatch):
@@ -3330,7 +3348,6 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
 def test_main_allocator_builds_qwen_gqa_and_gdn_views(
     monkeypatch, model_type, layout, cache_dtype, backend, kernel_size, v_dim
 ):
-    monkeypatch.setattr(attn_utils, "get_ascend_config", lambda: SimpleNamespace(rl_config=RlConfig()))
     config = _c8_mxfp_vllm_config(cache_dtype)
     config.model_config.hf_text_config.model_type = model_type
     config.additional_config = {}
@@ -3340,7 +3357,12 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
     with set_current_vllm_config(config):
         gqa_spec = backend.customize_spec(
             AttentionSpec(
-                block_size=manager_size, num_kv_heads=2, head_size=256, head_size_v=v_dim, dtype=torch.bfloat16
+                block_size=manager_size,
+                num_kv_heads=2,
+                head_size=256,
+                head_size_v=v_dim,
+                dtype=torch.int8 if cache_dtype == "int8" else torch.bfloat16,
+                kv_quant_mode=KVQuantMode.CUSTOM if cache_dtype != "auto" else KVQuantMode.NONE,
             )
         )
     page_bytes = gqa_spec.page_size_bytes + 256
@@ -3427,31 +3449,32 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
 
 
 @pytest.mark.parametrize(
-    "model_type,pcp_size,dcp_size,rl_enabled,training_consistency,expected",
+    "model_type,pcp_size,dcp_size,use_fa3,expected",
     [
-        ("qwen3_5_text", 1, 1, False, False, True),
-        ("qwen3_5_text", 2, 1, False, False, False),
-        ("qwen3_5_text", 1, 2, False, False, True),
-        ("qwen3_5_text", 1, 1, True, False, True),
-        ("qwen3_5_moe_text", 1, 1, False, True, True),
-        ("qwen3_5_text", 1, 1, True, True, False),
-        ("qwen3_5_moe_text", 1, 1, True, True, False),
+        ("qwen3_5_text", 1, 1, False, True),
+        ("qwen3_5_text", 2, 1, False, False),
+        ("qwen3_5_text", 1, 2, False, True),
+        ("qwen3_5_text", 1, 1, True, False),
+        ("qwen3_5_moe_text", 1, 1, True, False),
     ],
 )
-def test_qwen_allocator_falls_back_for_pcp_or_fa3(
-    monkeypatch, model_type, pcp_size, dcp_size, rl_enabled, training_consistency, expected
-):
+def test_qwen_allocator_falls_back_for_pcp_or_fa3(monkeypatch, model_type, pcp_size, dcp_size, use_fa3, expected):
+    backend = AscendAttentionBackend
+    if use_fa3:
+        # Only the optional NPU operator is unavailable on CPU.
+        with patch.dict(sys.modules, {"flash_attn_npu_v3": SimpleNamespace(flash_attn_with_kvcache=None)}):
+            from vllm_ascend.attention.fa3_v1 import AscendFABackend
+
+        backend = AscendFABackend
     config = _c8_mxfp_vllm_config("auto")
     config.model_config.hf_text_config.model_type = model_type
     config.additional_config = {}
-    rl_config = RlConfig(enabled=rl_enabled, enable_training_consistency=training_consistency)
-    monkeypatch.setattr(attn_utils, "get_ascend_config", lambda: SimpleNamespace(rl_config=rl_config))
     config.parallel_config.prefill_context_parallel_size = pcp_size
     config.parallel_config.decode_context_parallel_size = dcp_size
     spec = _plain_full_attention_spec()
     group = KVCacheGroup({"gqa": spec}, FullAttentionManager.config(), spec.block_size, dcp_sharded=spec.dcp_sharded)
     cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[group])
-    attn_groups = [AttentionGroup(AscendAttentionBackend, ["gqa"], spec, 0)]
+    attn_groups = [AttentionGroup(backend, ["gqa"], spec, 0)]
     get_layers = MagicMock()
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", get_layers)
 
