@@ -951,9 +951,9 @@ class NPUPlatform(Platform):
 
             configure_kv_transfer(vllm_config)
 
-        # Capture the finalized model identity after quantization detection and before worker startup.
+        # Capture the pool identity after quantization detection and before worker startup.
         if prepare_identity := getattr(producer_dcp, "prepare_pool_model_identity", None):
-            prepare_identity(vllm_config.model_config)
+            prepare_identity(vllm_config)
 
     @classmethod
     def set_additional_forward_context(

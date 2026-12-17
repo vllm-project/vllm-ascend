@@ -90,10 +90,16 @@ def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
         record_kv_cache_layout(config.cache_config, layout.name)
 
 
-def prepare_pool_model_identity(model_config: ModelConfig) -> None:
+def prepare_pool_model_identity(config: VllmConfig) -> None:
     """Preserve the scheduler's pool identity across worker-local HF config changes."""
-    if not hasattr(model_config, "_ascend_cp_pool_model_hash"):
-        model_config._ascend_cp_pool_model_hash = hash_config(model_config)
+    model = config.model_config
+    if not hasattr(model, "_ascend_cp_pool_model_hash"):
+        model._ascend_cp_pool_model_hash = hash_config(model)
+
+    # DSpark normalizes the draft HF config in place, changing the speculative hash too.
+    spec = config.speculative_config
+    if spec is not None and spec.use_dspark() and not hasattr(spec, "_ascend_cp_pool_spec_hash"):
+        spec._ascend_cp_pool_spec_hash = hash_config(spec)
 
 
 def make_swa_cache_spec(
