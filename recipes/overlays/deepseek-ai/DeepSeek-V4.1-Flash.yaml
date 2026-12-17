@@ -786,13 +786,13 @@ presets:
       Prefill and Decode start KV transfer at ports 26010 and 27010,
       respectively. Check every worker's /health endpoint before starting the
       Ascend proxy. Add `--workers 4` to the generated proxy command.
-  ascend_950dt_memcache_pool: &dsv41_950dt_memcache
+  ascend_950dt_memcache_pool:
     label: Memcache 1P1D(DP8/TP1 + DP8/TP1)
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [default]
     description: One eight-NPU Prefill host and one eight-NPU Decode host, each contributing 200 GB of DRAM to the pool.
-    image: &dsv41_950dt_image quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
     select: &dsv41_memcache_selection
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -804,27 +804,27 @@ presets:
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#531-memcache-kv-cache-pool
       revision: &dsv41_pool_revision a201a3291b3fb925d58f099c480f2f969a763f9a
     router_port: 1999
-    pd_launch: &dsv41_950dt_launch
+    pd_launch:
       setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache
       hosts: [p, d]
-      proxy: &dsv41_950dt_proxy {host: p, args: [--workers, '4']}
-      model_path: &dsv41_950dt_model ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1017
-      unset_env: &dsv41_950dt_unset [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S]
+      proxy: {host: p, args: [--workers, '4']}
+      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1017
+      unset_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S]
       memcache_storage: dram
       container:
         name: deepseek-v41-950dt
         shm_size: 512g
         volumes:
-          - &dsv41_model_mount ${MODEL_ROOT}:${MODEL_ROOT}
-          - &dsv41_950dt_route /lib/route.conf:/lib/route.conf:ro
-          - &dsv41_950dt_hccl /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
-          - &dsv41_950dt_urma /usr/bin/urma_admin:/usr/bin/urma_admin:ro
-          - &dsv41_950dt_hccn /etc/hccn.conf:/etc/hccn.conf:ro
+          - ${MODEL_ROOT}:${MODEL_ROOT}
+          - /lib/route.conf:/lib/route.conf:ro
+          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
           - /usr/local/sbin:/usr/local/sbin:ro
           - /etc/hixlep:/etc/hixlep:ro
           - /var/log/npu:/usr/slog
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
-        devices: &dsv41_950dt_ub_devices [/dev/ummu, /dev/uburma]
+        devices: [/dev/ummu, /dev/uburma]
         passthrough_env: [MODEL_ROOT, MEMCACHE_CONFIG_DIR]
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
@@ -921,7 +921,7 @@ presets:
       - --renderer-num-workers
       - '4'
       - --enable-prefix-caching
-    env: &dsv41_950dt_worker_env
+    env:
       PYTHONHASHSEED: '0'
       VLLM_USE_FASTOKENS: '1'
       HCCL_IF_IP: $HOST_IP
@@ -932,7 +932,7 @@ presets:
       TP_SOCKET_IFNAME: ${NIC_NAME}
       HCCL_SOCKET_IFNAME: ${NIC_NAME}
     roles:
-      prefill: &dsv41_950dt_prefill
+      prefill:
         nodes: 1
         tp: 1
         pp: 1
@@ -968,14 +968,14 @@ presets:
           MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
         json_args:
           --speculative-config: {enforce_eager: true}
-      decode: &dsv41_950dt_decode
+      decode:
         nodes: 1
         tp: 1
         pp: 1
         parallelism: dep
         rank_arg: start_rank
         processes:
-          - &dsv41_950dt_d0
+          -
             id: d0
             host: d
             devices: [0, 1, 2, 3, 4, 5, 6, 7]
@@ -1256,18 +1256,168 @@ presets:
       `memcache_get_hits_dram_total` increases. Restore `--enable-prefix-caching` after the check.
       [Verification commands (§5.3.1.4)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5314-start-the-proxy-and-verify-pooling).
   ascend_950dt_memcache_pcp8:
-    <<: *dsv41_950dt_memcache
     label: Memcache 1P1D(DP1/PCP8, experimental + DP8/TP1)
-    description: One PCP8 Prefill rank spans eight NPUs. A second eight-NPU host runs DP8 Decode.
+    hardware: ascend_950dt
+    strategy: pd_cluster
     variants: [default]
+    description: One PCP8 Prefill rank spans eight NPUs. A second eight-NPU host runs DP8 Decode.
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: ascend_store_memcache
+      frontend: python
+      features:
+        tool_calling: true
+        reasoning: true
+        spec_decoding: true
+        encoder_parallel: false
     source:
       label: DeepSeek-V4.1-Flash · 950DT PCP Prefill with Memcache
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L855-L904
-      revision: *dsv41_pool_revision
+      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+    router_port: 1999
+    pd_launch:
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache
+      hosts: [p, d]
+      proxy:
+        host: p
+        args: [--workers, '4']
+      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1017
+      unset_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S]
+      memcache_storage: dram
+      container:
+        name: deepseek-v41-950dt
+        shm_size: 512g
+        volumes:
+          - ${MODEL_ROOT}:${MODEL_ROOT}
+          - /lib/route.conf:/lib/route.conf:ro
+          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+          - /usr/local/sbin:/usr/local/sbin:ro
+          - /etc/hixlep:/etc/hixlep:ro
+          - /var/log/npu:/usr/slog
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+        devices: [/dev/ummu, /dev/uburma]
+        passthrough_env: [MODEL_ROOT, MEMCACHE_CONFIG_DIR]
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
+        note: Prepare the 950DT host routes, HDK and kernel. Install memfabric-hybrid and memcache-hybrid (both >=1.3.0) in each container. Verify that npu-smi info lists eight NPUs and the checkpoint is readable at the mounted path. This example uses Device UB.
+      pool_config:
+        - id: meta
+          label: meta.conf
+          roles: [prefill]
+          memcache_template: false
+          path: ${MEMCACHE_CONFIG_DIR}/meta.conf
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P}:6000
+            ock.mmc.meta_service.metrics_url = http://${HOST_P}:18000
+            ock.mmc.log_level = error
+        - id: local
+          label: mmc-local.conf
+          memcache_template: false
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+          note: Each of this host's eight workers contributes 25 GB of DRAM through its embedded LocalService.
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P}:6000
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_urma
+            ock.mmc.local_service.dram.size = 25GB
+            ock.mmc.local_service.max.dram.size = 25GB
+            ock.mmc.local_service.hbm.size = 0GB
+            ock.mmc.local_service.max.hbm.size = 0GB
+            ock.mmc.local_service.storage.enabled = false
+            ock.mmc.log_level = error
+      pool_service:
+        - id: metaservice
+          label: Memcache MetaService
+          host: p
+          description: Start one MetaService on the Prefill host and keep it running in a separate terminal.
+          ready_when: Both roles can reach the MetaService and ConfigStore on ports 5000 and 6000.
+          command: |-
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+      stages:
+        - start: [p0, d0]
+          wait: http_ready
+        - start: [proxy]
+    points:
+      dram:
+        label: DRAM
+        default: true
+      ssd:
+        label: DRAM + SSD
+        pd_launch:
+          memcache_storage: ssd
+          container:
+            devices: [/dev/ummu, /dev/uburma, '${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
+            passthrough_env: [MODEL_ROOT, MEMCACHE_CONFIG_DIR, SSD_DEVICE_PATH]
+            host_prep: |
+              mkdir -p "${MEMCACHE_CONFIG_DIR}"
+              test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must name a block device" >&2; exit 1; }
+            reuse_host_prep: |
+              test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
+              test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must name a block device" >&2; exit 1; }
+          pool_config:
+            - id: meta
+              label: meta.conf
+              roles: [prefill]
+              memcache_template: false
+              path: ${MEMCACHE_CONFIG_DIR}/meta.conf
+              text: |
+                ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+                ock.mmc.meta_service.config_store_url = tcp://${HOST_P}:6000
+                ock.mmc.meta_service.metrics_url = http://${HOST_P}:18000
+                ock.mmc.log_level = error
+            - id: local
+              label: mmc-local.conf
+              memcache_template: false
+              path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+              note: Follow §5.3.1.1 on each host. Starting the workers clears the dedicated SSD on that host. Each of the eight LocalServices requires an additional 5 GiB of UBS IO memory.
+              text: |
+                ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+                ock.mmc.local_service.config_store_url = tcp://${HOST_P}:6000
+                ock.mmc.local_service.world_size = 256
+                ock.mmc.local_service.protocol = device_urma
+                ock.mmc.local_service.dram.size = 25GB
+                ock.mmc.local_service.max.dram.size = 25GB
+                ock.mmc.local_service.hbm.size = 0GB
+                ock.mmc.local_service.max.hbm.size = 0GB
+                ock.mmc.local_service.storage.enabled = true
+                ock.mmc.log_level = error
+                ubsio.disk.path = ${SSD_DEVICE_PATH}
+                ubsio.mem.size_in_gb = 5
+                ubsio.standalone.device_count = 8
+                ubsio.standalone.force_new_disk = true
+    args:
+      - --served-model-name
+      - dsv41
+      - --host
+      - $HOST_IP
+      - --data-parallel-rpc-port
+      - '12321'
+      - --renderer-num-workers
+      - '4'
+      - --enable-prefix-caching
+    env:
+      PYTHONHASHSEED: '0'
+      VLLM_USE_FASTOKENS: '1'
+      HCCL_IF_IP: $HOST_IP
+      VLLM_HOST_IP: $HOST_IP
+      HCCL_EXEC_TIMEOUT: '3600'
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      GLOO_SOCKET_IFNAME: ${NIC_NAME}
+      TP_SOCKET_IFNAME: ${NIC_NAME}
+      HCCL_SOCKET_IFNAME: ${NIC_NAME}
     roles:
       prefill:
-        <<: *dsv41_950dt_prefill
-        pcp: 8
+        nodes: 1
+        tp: 1
+        pp: 1
+        parallelism: dep
         rank_arg: rank
         processes:
           - id: p0
@@ -1277,32 +1427,227 @@ presets:
             local_dp: 1
             http_port: 7100
             args: [--data-parallel-size, '1', --max-num-batched-tokens, '16384']
+        args:
+          - --data-parallel-address
+          - $HOST_P
+          - --max-num-seqs
+          - '16'
+          - --gpu-memory-utilization
+          - '0.90'
+          - --swa-bounded-replay
+          - --enforce-eager
+          - --additional-config
+          - '{"multistream_engram_overlap":false,"multistream_overlap_shared_expert":false,"enable_fused_mc2":3}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":26010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1024'
+          MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
         json_args:
-          --speculative-config: {enforce_eager: true}
-          --additional-config: {enable_pcp_o_proj_weight_sharding: true}
-      decode: *dsv41_950dt_decode
-    runbook: >-
-      Prepare [Memcache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache)
-      on both hosts. Keep layerwise storage off for both roles. The single Prefill endpoint on 7100
-      uses all eight devices with PCP8 and a 16,384-token batch budget. Wait for Prefill and all
-      eight Decode endpoints on 7100–7107 before starting the proxy on 1999.
-      Check external prefix hits on Prefill port 7100 with repeated long prompts.
+          --speculative-config:
+            enforce_eager: true
+          --additional-config:
+            enable_pcp_o_proj_weight_sharding: true
+        pcp: 8
+      decode:
+        nodes: 1
+        tp: 1
+        pp: 1
+        parallelism: dep
+        rank_arg: start_rank
+        processes:
+          - id: d0
+            host: d
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+        args:
+          - --prefill-context-parallel-size
+          - '1'
+          - --data-parallel-address
+          - $HOST_D
+          - --max-num-batched-tokens
+          - '384'
+          - --max-num-seqs
+          - '64'
+          - --gpu-memory-utilization
+          - '0.92'
+          - --no-swa-bounded-replay
+          - --compilation-config
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - --additional-config
+          - '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":3,"combine_quant_mode":4,"scheduler_config":{"recompute_scheduler_enable":true}}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":27010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1600'
+          MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+    runbook: Prepare [Memcache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache) on both hosts. Keep layerwise storage off for both roles. The single Prefill endpoint on 7100 uses all eight devices with PCP8 and a 16,384-token batch budget. Wait for Prefill and all eight Decode endpoints on 7100–7107 before starting the proxy on 1999. Check external prefix hits on Prefill port 7100 with repeated long prompts.
   ascend_950dt_memcache_pcp8_1214:
-    <<: *dsv41_950dt_memcache
     label: Memcache 1P1D(DP1/PCP8, experimental + DP8/TP1) (1214)
-    description: One PCP8 Prefill rank spans eight NPUs. A second eight-NPU host runs DP8 Decode.
-    pd_launch:
-      <<: *dsv41_950dt_launch
-      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1214
+    hardware: ascend_950dt
+    strategy: pd_cluster
     variants: [fp8_1214]
+    description: One PCP8 Prefill rank spans eight NPUs. A second eight-NPU host runs DP8 Decode.
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: ascend_store_memcache
+      frontend: python
+      features:
+        tool_calling: true
+        reasoning: true
+        spec_decoding: true
+        encoder_parallel: false
     source:
       label: DeepSeek-V4.1-Flash · 950DT PCP Prefill with Memcache
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L855-L904
-      revision: *dsv41_pool_revision
+      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+    router_port: 1999
+    pd_launch:
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache
+      hosts: [p, d]
+      proxy:
+        host: p
+        args: [--workers, '4']
+      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1214
+      unset_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S]
+      memcache_storage: dram
+      container:
+        name: deepseek-v41-950dt
+        shm_size: 512g
+        volumes:
+          - ${MODEL_ROOT}:${MODEL_ROOT}
+          - /lib/route.conf:/lib/route.conf:ro
+          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+          - /usr/local/sbin:/usr/local/sbin:ro
+          - /etc/hixlep:/etc/hixlep:ro
+          - /var/log/npu:/usr/slog
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+        devices: [/dev/ummu, /dev/uburma]
+        passthrough_env: [MODEL_ROOT, MEMCACHE_CONFIG_DIR]
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
+        note: Prepare the 950DT host routes, HDK and kernel. Install memfabric-hybrid and memcache-hybrid (both >=1.3.0) in each container. Verify that npu-smi info lists eight NPUs and the checkpoint is readable at the mounted path. This example uses Device UB.
+      pool_config:
+        - id: meta
+          label: meta.conf
+          roles: [prefill]
+          memcache_template: false
+          path: ${MEMCACHE_CONFIG_DIR}/meta.conf
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P}:6000
+            ock.mmc.meta_service.metrics_url = http://${HOST_P}:18000
+            ock.mmc.log_level = error
+        - id: local
+          label: mmc-local.conf
+          memcache_template: false
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+          note: Each of this host's eight workers contributes 25 GB of DRAM through its embedded LocalService.
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P}:6000
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_urma
+            ock.mmc.local_service.dram.size = 25GB
+            ock.mmc.local_service.max.dram.size = 25GB
+            ock.mmc.local_service.hbm.size = 0GB
+            ock.mmc.local_service.max.hbm.size = 0GB
+            ock.mmc.local_service.storage.enabled = false
+            ock.mmc.log_level = error
+      pool_service:
+        - id: metaservice
+          label: Memcache MetaService
+          host: p
+          description: Start one MetaService on the Prefill host and keep it running in a separate terminal.
+          ready_when: Both roles can reach the MetaService and ConfigStore on ports 5000 and 6000.
+          command: |-
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+      stages:
+        - start: [p0, d0]
+          wait: http_ready
+        - start: [proxy]
+    points:
+      dram:
+        label: DRAM
+        default: true
+      ssd:
+        label: DRAM + SSD
+        pd_launch:
+          memcache_storage: ssd
+          container:
+            devices: [/dev/ummu, /dev/uburma, '${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
+            passthrough_env: [MODEL_ROOT, MEMCACHE_CONFIG_DIR, SSD_DEVICE_PATH]
+            host_prep: |
+              mkdir -p "${MEMCACHE_CONFIG_DIR}"
+              test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must name a block device" >&2; exit 1; }
+            reuse_host_prep: |
+              test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
+              test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must name a block device" >&2; exit 1; }
+          pool_config:
+            - id: meta
+              label: meta.conf
+              roles: [prefill]
+              memcache_template: false
+              path: ${MEMCACHE_CONFIG_DIR}/meta.conf
+              text: |
+                ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+                ock.mmc.meta_service.config_store_url = tcp://${HOST_P}:6000
+                ock.mmc.meta_service.metrics_url = http://${HOST_P}:18000
+                ock.mmc.log_level = error
+            - id: local
+              label: mmc-local.conf
+              memcache_template: false
+              path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+              note: Follow §5.3.1.1 on each host. Starting the workers clears the dedicated SSD on that host. Each of the eight LocalServices requires an additional 5 GiB of UBS IO memory.
+              text: |
+                ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+                ock.mmc.local_service.config_store_url = tcp://${HOST_P}:6000
+                ock.mmc.local_service.world_size = 256
+                ock.mmc.local_service.protocol = device_urma
+                ock.mmc.local_service.dram.size = 25GB
+                ock.mmc.local_service.max.dram.size = 25GB
+                ock.mmc.local_service.hbm.size = 0GB
+                ock.mmc.local_service.max.hbm.size = 0GB
+                ock.mmc.local_service.storage.enabled = true
+                ock.mmc.log_level = error
+                ubsio.disk.path = ${SSD_DEVICE_PATH}
+                ubsio.mem.size_in_gb = 5
+                ubsio.standalone.device_count = 8
+                ubsio.standalone.force_new_disk = true
+    args:
+      - --served-model-name
+      - dsv41
+      - --host
+      - $HOST_IP
+      - --data-parallel-rpc-port
+      - '12321'
+      - --renderer-num-workers
+      - '4'
+      - --enable-prefix-caching
+    env:
+      PYTHONHASHSEED: '0'
+      VLLM_USE_FASTOKENS: '1'
+      HCCL_IF_IP: $HOST_IP
+      VLLM_HOST_IP: $HOST_IP
+      HCCL_EXEC_TIMEOUT: '3600'
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      GLOO_SOCKET_IFNAME: ${NIC_NAME}
+      TP_SOCKET_IFNAME: ${NIC_NAME}
+      HCCL_SOCKET_IFNAME: ${NIC_NAME}
     roles:
       prefill:
-        <<: *dsv41_950dt_prefill
-        pcp: 8
+        nodes: 1
+        tp: 1
+        pp: 1
+        parallelism: dep
         rank_arg: rank
         processes:
           - id: p0
@@ -1312,106 +1657,574 @@ presets:
             local_dp: 1
             http_port: 7100
             args: [--data-parallel-size, '1', --max-num-batched-tokens, '16384']
+        args:
+          - --data-parallel-address
+          - $HOST_P
+          - --max-num-seqs
+          - '16'
+          - --gpu-memory-utilization
+          - '0.90'
+          - --swa-bounded-replay
+          - --enforce-eager
+          - --additional-config
+          - '{"multistream_engram_overlap":false,"multistream_overlap_shared_expert":false,"enable_fused_mc2":3}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":26010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1024'
+          MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
         json_args:
-          --speculative-config: {enforce_eager: true}
-          --additional-config: {enable_pcp_o_proj_weight_sharding: true}
-      decode: *dsv41_950dt_decode
-    runbook: >-
-      Prepare [Memcache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache)
-      on both hosts. Keep layerwise storage off for both roles. The single Prefill endpoint on 7100
-      uses all eight devices with PCP8 and a 16,384-token batch budget. Wait for Prefill and all
-      eight Decode endpoints on 7100–7107 before starting the proxy on 1999.
-      Check external prefix hits on Prefill port 7100 with repeated long prompts.
+          --speculative-config:
+            enforce_eager: true
+          --additional-config:
+            enable_pcp_o_proj_weight_sharding: true
+        pcp: 8
+      decode:
+        nodes: 1
+        tp: 1
+        pp: 1
+        parallelism: dep
+        rank_arg: start_rank
+        processes:
+          - id: d0
+            host: d
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+        args:
+          - --prefill-context-parallel-size
+          - '1'
+          - --data-parallel-address
+          - $HOST_D
+          - --max-num-batched-tokens
+          - '384'
+          - --max-num-seqs
+          - '64'
+          - --gpu-memory-utilization
+          - '0.92'
+          - --no-swa-bounded-replay
+          - --compilation-config
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - --additional-config
+          - '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":3,"combine_quant_mode":4,"scheduler_config":{"recompute_scheduler_enable":true}}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":27010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1600'
+          MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+    runbook: Prepare [Memcache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache) on both hosts. Keep layerwise storage off for both roles. The single Prefill endpoint on 7100 uses all eight devices with PCP8 and a 16,384-token batch budget. Wait for Prefill and all eight Decode endpoints on 7100–7107 before starting the proxy on 1999. Check external prefix hits on Prefill port 7100 with repeated long prompts.
   ascend_950dt_memcache_wide_ep:
-    <<: *dsv41_950dt_memcache
     label: Memcache 1P1D(DP8/TP1 + DP16/TP1)
-    description: One DP8 Prefill host and two eight-NPU Decode hosts form a three-host Memcache deployment.
+    hardware: ascend_950dt
+    strategy: pd_cluster
     variants: [default]
-    source:
-      label: DeepSeek-V4.1-Flash · 950DT wide EP Decode with Memcache
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L907-L941
-      revision: *dsv41_pool_revision
-    pd_launch:
-      <<: *dsv41_950dt_launch
-      hosts: [p, d, d1]
-      stages:
-        - {start: [p0, d0, d1], wait: http_ready}
-        - {start: [proxy]}
-    roles:
-      prefill: *dsv41_950dt_prefill
-      decode:
-        <<: *dsv41_950dt_decode
-        nodes: 2
-        processes:
-          - *dsv41_950dt_d0
-          - {<<: *dsv41_950dt_d0, id: d1, host: d1, dp_start: 8}
-    runbook: >-
-      Prepare [Memcache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache)
-      on all three hosts. Use the first Decode host (`HOST_D`) as DP master.
-      Set the local IP and interface on each host. Start both Decode servers with ranks 0–7 and 8–15
-      before checking readiness. Mooncake uses KV ports 27010–27025 across the Decode ranks.
-      Verify ports 7100–7107 on each of the three hosts before starting the proxy on 1999.
-  ascend_950dt_memcache_wide_ep_1214:
-    <<: *dsv41_950dt_memcache
-    label: Memcache 1P1D(DP8/TP1 + DP16/TP1) (1214)
     description: One DP8 Prefill host and two eight-NPU Decode hosts form a three-host Memcache deployment.
-    variants: [fp8_1214]
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: ascend_store_memcache
+      frontend: python
+      features:
+        tool_calling: true
+        reasoning: true
+        spec_decoding: true
+        encoder_parallel: false
     source:
       label: DeepSeek-V4.1-Flash · 950DT wide EP Decode with Memcache
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L907-L941
-      revision: *dsv41_pool_revision
+      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+    router_port: 1999
     pd_launch:
-      <<: *dsv41_950dt_launch
-      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1214
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache
       hosts: [p, d, d1]
+      proxy:
+        host: p
+        args: [--workers, '4']
+      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1017
+      unset_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S]
+      memcache_storage: dram
+      container:
+        name: deepseek-v41-950dt
+        shm_size: 512g
+        volumes:
+          - ${MODEL_ROOT}:${MODEL_ROOT}
+          - /lib/route.conf:/lib/route.conf:ro
+          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+          - /usr/local/sbin:/usr/local/sbin:ro
+          - /etc/hixlep:/etc/hixlep:ro
+          - /var/log/npu:/usr/slog
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+        devices: [/dev/ummu, /dev/uburma]
+        passthrough_env: [MODEL_ROOT, MEMCACHE_CONFIG_DIR]
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
+        note: Prepare the 950DT host routes, HDK and kernel. Install memfabric-hybrid and memcache-hybrid (both >=1.3.0) in each container. Verify that npu-smi info lists eight NPUs and the checkpoint is readable at the mounted path. This example uses Device UB.
+      pool_config:
+        - id: meta
+          label: meta.conf
+          roles: [prefill]
+          memcache_template: false
+          path: ${MEMCACHE_CONFIG_DIR}/meta.conf
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P}:6000
+            ock.mmc.meta_service.metrics_url = http://${HOST_P}:18000
+            ock.mmc.log_level = error
+        - id: local
+          label: mmc-local.conf
+          memcache_template: false
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+          note: Each of this host's eight workers contributes 25 GB of DRAM through its embedded LocalService.
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P}:6000
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_urma
+            ock.mmc.local_service.dram.size = 25GB
+            ock.mmc.local_service.max.dram.size = 25GB
+            ock.mmc.local_service.hbm.size = 0GB
+            ock.mmc.local_service.max.hbm.size = 0GB
+            ock.mmc.local_service.storage.enabled = false
+            ock.mmc.log_level = error
+      pool_service:
+        - id: metaservice
+          label: Memcache MetaService
+          host: p
+          description: Start one MetaService on the Prefill host and keep it running in a separate terminal.
+          ready_when: Both roles can reach the MetaService and ConfigStore on ports 5000 and 6000.
+          command: |-
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
       stages:
-        - {start: [p0, d0, d1], wait: http_ready}
-        - {start: [proxy]}
+        - start: [p0, d0, d1]
+          wait: http_ready
+        - start: [proxy]
+    points:
+      dram:
+        label: DRAM
+        default: true
+      ssd:
+        label: DRAM + SSD
+        pd_launch:
+          memcache_storage: ssd
+          container:
+            devices: [/dev/ummu, /dev/uburma, '${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
+            passthrough_env: [MODEL_ROOT, MEMCACHE_CONFIG_DIR, SSD_DEVICE_PATH]
+            host_prep: |
+              mkdir -p "${MEMCACHE_CONFIG_DIR}"
+              test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must name a block device" >&2; exit 1; }
+            reuse_host_prep: |
+              test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
+              test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must name a block device" >&2; exit 1; }
+          pool_config:
+            - id: meta
+              label: meta.conf
+              roles: [prefill]
+              memcache_template: false
+              path: ${MEMCACHE_CONFIG_DIR}/meta.conf
+              text: |
+                ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+                ock.mmc.meta_service.config_store_url = tcp://${HOST_P}:6000
+                ock.mmc.meta_service.metrics_url = http://${HOST_P}:18000
+                ock.mmc.log_level = error
+            - id: local
+              label: mmc-local.conf
+              memcache_template: false
+              path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+              note: Follow §5.3.1.1 on each host. Starting the workers clears the dedicated SSD on that host. Each of the eight LocalServices requires an additional 5 GiB of UBS IO memory.
+              text: |
+                ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+                ock.mmc.local_service.config_store_url = tcp://${HOST_P}:6000
+                ock.mmc.local_service.world_size = 256
+                ock.mmc.local_service.protocol = device_urma
+                ock.mmc.local_service.dram.size = 25GB
+                ock.mmc.local_service.max.dram.size = 25GB
+                ock.mmc.local_service.hbm.size = 0GB
+                ock.mmc.local_service.max.hbm.size = 0GB
+                ock.mmc.local_service.storage.enabled = true
+                ock.mmc.log_level = error
+                ubsio.disk.path = ${SSD_DEVICE_PATH}
+                ubsio.mem.size_in_gb = 5
+                ubsio.standalone.device_count = 8
+                ubsio.standalone.force_new_disk = true
+    args:
+      - --served-model-name
+      - dsv41
+      - --host
+      - $HOST_IP
+      - --data-parallel-rpc-port
+      - '12321'
+      - --renderer-num-workers
+      - '4'
+      - --enable-prefix-caching
+    env:
+      PYTHONHASHSEED: '0'
+      VLLM_USE_FASTOKENS: '1'
+      HCCL_IF_IP: $HOST_IP
+      VLLM_HOST_IP: $HOST_IP
+      HCCL_EXEC_TIMEOUT: '3600'
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      GLOO_SOCKET_IFNAME: ${NIC_NAME}
+      TP_SOCKET_IFNAME: ${NIC_NAME}
+      HCCL_SOCKET_IFNAME: ${NIC_NAME}
     roles:
-      prefill: *dsv41_950dt_prefill
-      decode:
-        <<: *dsv41_950dt_decode
-        nodes: 2
+      prefill:
+        nodes: 1
+        tp: 1
+        pp: 1
+        parallelism: dep
+        rank_arg: start_rank
         processes:
-          - *dsv41_950dt_d0
-          - {<<: *dsv41_950dt_d0, id: d1, host: d1, dp_start: 8}
-    runbook: >-
-      Prepare [Memcache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache)
-      on all three hosts. Use the first Decode host (`HOST_D`) as DP master.
-      Set the local IP and interface on each host. Start both Decode servers with ranks 0–7 and 8–15
-      before checking readiness. Mooncake uses KV ports 27010–27025 across the Decode ranks.
-      Verify ports 7100–7107 on each of the three hosts before starting the proxy on 1999.
+          - id: p0
+            host: p
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+            args: [--prefill-context-parallel-size, '1', --max-num-batched-tokens, '8192']
+        args:
+          - --data-parallel-address
+          - $HOST_P
+          - --max-num-seqs
+          - '16'
+          - --gpu-memory-utilization
+          - '0.90'
+          - --swa-bounded-replay
+          - --enforce-eager
+          - --additional-config
+          - '{"multistream_engram_overlap":false,"multistream_overlap_shared_expert":false,"enable_fused_mc2":3}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":26010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1024'
+          MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+        json_args:
+          --speculative-config:
+            enforce_eager: true
+      decode:
+        nodes: 2
+        tp: 1
+        pp: 1
+        parallelism: dep
+        rank_arg: start_rank
+        processes:
+          - id: d0
+            host: d
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+          - id: d1
+            host: d1
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 8
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+        args:
+          - --prefill-context-parallel-size
+          - '1'
+          - --data-parallel-address
+          - $HOST_D
+          - --max-num-batched-tokens
+          - '384'
+          - --max-num-seqs
+          - '64'
+          - --gpu-memory-utilization
+          - '0.92'
+          - --no-swa-bounded-replay
+          - --compilation-config
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - --additional-config
+          - '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":3,"combine_quant_mode":4,"scheduler_config":{"recompute_scheduler_enable":true}}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":27010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1600'
+          MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+    runbook: Prepare [Memcache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache) on all three hosts. Use the first Decode host (`HOST_D`) as DP master. Set the local IP and interface on each host. Start both Decode servers with ranks 0–7 and 8–15 before checking readiness. Mooncake uses KV ports 27010–27025 across the Decode ranks. Verify ports 7100–7107 on each of the three hosts before starting the proxy on 1999.
+  ascend_950dt_memcache_wide_ep_1214:
+    label: Memcache 1P1D(DP8/TP1 + DP16/TP1) (1214)
+    hardware: ascend_950dt
+    strategy: pd_cluster
+    variants: [fp8_1214]
+    description: One DP8 Prefill host and two eight-NPU Decode hosts form a three-host Memcache deployment.
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: ascend_store_memcache
+      frontend: python
+      features:
+        tool_calling: true
+        reasoning: true
+        spec_decoding: true
+        encoder_parallel: false
+    source:
+      label: DeepSeek-V4.1-Flash · 950DT wide EP Decode with Memcache
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L907-L941
+      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+    router_port: 1999
+    pd_launch:
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache
+      hosts: [p, d, d1]
+      proxy:
+        host: p
+        args: [--workers, '4']
+      model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1214
+      unset_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S]
+      memcache_storage: dram
+      container:
+        name: deepseek-v41-950dt
+        shm_size: 512g
+        volumes:
+          - ${MODEL_ROOT}:${MODEL_ROOT}
+          - /lib/route.conf:/lib/route.conf:ro
+          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+          - /usr/local/sbin:/usr/local/sbin:ro
+          - /etc/hixlep:/etc/hixlep:ro
+          - /var/log/npu:/usr/slog
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+        devices: [/dev/ummu, /dev/uburma]
+        passthrough_env: [MODEL_ROOT, MEMCACHE_CONFIG_DIR]
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
+        note: Prepare the 950DT host routes, HDK and kernel. Install memfabric-hybrid and memcache-hybrid (both >=1.3.0) in each container. Verify that npu-smi info lists eight NPUs and the checkpoint is readable at the mounted path. This example uses Device UB.
+      pool_config:
+        - id: meta
+          label: meta.conf
+          roles: [prefill]
+          memcache_template: false
+          path: ${MEMCACHE_CONFIG_DIR}/meta.conf
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P}:6000
+            ock.mmc.meta_service.metrics_url = http://${HOST_P}:18000
+            ock.mmc.log_level = error
+        - id: local
+          label: mmc-local.conf
+          memcache_template: false
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+          note: Each of this host's eight workers contributes 25 GB of DRAM through its embedded LocalService.
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P}:6000
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_urma
+            ock.mmc.local_service.dram.size = 25GB
+            ock.mmc.local_service.max.dram.size = 25GB
+            ock.mmc.local_service.hbm.size = 0GB
+            ock.mmc.local_service.max.hbm.size = 0GB
+            ock.mmc.local_service.storage.enabled = false
+            ock.mmc.log_level = error
+      pool_service:
+        - id: metaservice
+          label: Memcache MetaService
+          host: p
+          description: Start one MetaService on the Prefill host and keep it running in a separate terminal.
+          ready_when: Both roles can reach the MetaService and ConfigStore on ports 5000 and 6000.
+          command: |-
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+      stages:
+        - start: [p0, d0, d1]
+          wait: http_ready
+        - start: [proxy]
+    points:
+      dram:
+        label: DRAM
+        default: true
+      ssd:
+        label: DRAM + SSD
+        pd_launch:
+          memcache_storage: ssd
+          container:
+            devices: [/dev/ummu, /dev/uburma, '${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
+            passthrough_env: [MODEL_ROOT, MEMCACHE_CONFIG_DIR, SSD_DEVICE_PATH]
+            host_prep: |
+              mkdir -p "${MEMCACHE_CONFIG_DIR}"
+              test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must name a block device" >&2; exit 1; }
+            reuse_host_prep: |
+              test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
+              test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must name a block device" >&2; exit 1; }
+          pool_config:
+            - id: meta
+              label: meta.conf
+              roles: [prefill]
+              memcache_template: false
+              path: ${MEMCACHE_CONFIG_DIR}/meta.conf
+              text: |
+                ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+                ock.mmc.meta_service.config_store_url = tcp://${HOST_P}:6000
+                ock.mmc.meta_service.metrics_url = http://${HOST_P}:18000
+                ock.mmc.log_level = error
+            - id: local
+              label: mmc-local.conf
+              memcache_template: false
+              path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+              note: Follow §5.3.1.1 on each host. Starting the workers clears the dedicated SSD on that host. Each of the eight LocalServices requires an additional 5 GiB of UBS IO memory.
+              text: |
+                ock.mmc.meta_service_url = tcp://${HOST_P}:5000
+                ock.mmc.local_service.config_store_url = tcp://${HOST_P}:6000
+                ock.mmc.local_service.world_size = 256
+                ock.mmc.local_service.protocol = device_urma
+                ock.mmc.local_service.dram.size = 25GB
+                ock.mmc.local_service.max.dram.size = 25GB
+                ock.mmc.local_service.hbm.size = 0GB
+                ock.mmc.local_service.max.hbm.size = 0GB
+                ock.mmc.local_service.storage.enabled = true
+                ock.mmc.log_level = error
+                ubsio.disk.path = ${SSD_DEVICE_PATH}
+                ubsio.mem.size_in_gb = 5
+                ubsio.standalone.device_count = 8
+                ubsio.standalone.force_new_disk = true
+    args:
+      - --served-model-name
+      - dsv41
+      - --host
+      - $HOST_IP
+      - --data-parallel-rpc-port
+      - '12321'
+      - --renderer-num-workers
+      - '4'
+      - --enable-prefix-caching
+    env:
+      PYTHONHASHSEED: '0'
+      VLLM_USE_FASTOKENS: '1'
+      HCCL_IF_IP: $HOST_IP
+      VLLM_HOST_IP: $HOST_IP
+      HCCL_EXEC_TIMEOUT: '3600'
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      GLOO_SOCKET_IFNAME: ${NIC_NAME}
+      TP_SOCKET_IFNAME: ${NIC_NAME}
+      HCCL_SOCKET_IFNAME: ${NIC_NAME}
+    roles:
+      prefill:
+        nodes: 1
+        tp: 1
+        pp: 1
+        parallelism: dep
+        rank_arg: start_rank
+        processes:
+          - id: p0
+            host: p
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+            args: [--prefill-context-parallel-size, '1', --max-num-batched-tokens, '8192']
+        args:
+          - --data-parallel-address
+          - $HOST_P
+          - --max-num-seqs
+          - '16'
+          - --gpu-memory-utilization
+          - '0.90'
+          - --swa-bounded-replay
+          - --enforce-eager
+          - --additional-config
+          - '{"multistream_engram_overlap":false,"multistream_overlap_shared_expert":false,"enable_fused_mc2":3}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":26010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1024'
+          MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+        json_args:
+          --speculative-config:
+            enforce_eager: true
+      decode:
+        nodes: 2
+        tp: 1
+        pp: 1
+        parallelism: dep
+        rank_arg: start_rank
+        processes:
+          - id: d0
+            host: d
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+          - id: d1
+            host: d1
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 8
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+        args:
+          - --prefill-context-parallel-size
+          - '1'
+          - --data-parallel-address
+          - $HOST_D
+          - --max-num-batched-tokens
+          - '384'
+          - --max-num-seqs
+          - '64'
+          - --gpu-memory-utilization
+          - '0.92'
+          - --no-swa-bounded-replay
+          - --compilation-config
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - --additional-config
+          - '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":3,"combine_quant_mode":4,"scheduler_config":{"recompute_scheduler_enable":true}}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":27010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1600'
+          MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+    runbook: Prepare [Memcache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache) on all three hosts. Use the first Decode host (`HOST_D`) as DP master. Set the local IP and interface on each host. Start both Decode servers with ranks 0–7 and 8–15 before checking readiness. Mooncake uses KV ports 27010–27025 across the Decode ranks. Verify ports 7100–7107 on each of the three hosts before starting the proxy on 1999.
   ascend_950dt_mooncake_pool:
     label: Mooncake 1P1D(DP8/TP1 + DP8/TP1)
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [default]
     description: Two eight-NPU hosts with experimental layerwise Prefill reads and writes to a Mooncake DRAM pool.
-    image: *dsv41_950dt_image
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
     select:
-      <<: *dsv41_memcache_selection
+      pd_router: ascend
+      pd_connector: mooncake_ascend
       kv_offload: ascend_store_mooncake
+      frontend: python
+      features:
+        tool_calling: true
+        reasoning: true
+        spec_decoding: true
+        encoder_parallel: false
     source:
       label: DeepSeek-V4.1-Flash §5.3.4 · 950DT Mooncake
-      href: &dsv41_950dt_mooncake_url https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#deepseek-v41-950dt-mooncake-pool
-      revision: *dsv41_pool_revision
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#deepseek-v41-950dt-mooncake-pool
+      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
     router_port: 1999
     pd_launch:
-      setup_url: *dsv41_950dt_mooncake_url
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#deepseek-v41-950dt-mooncake-pool
       hosts: [p, d]
-      proxy: *dsv41_950dt_proxy
+      proxy:
+        host: p
+        args: [--workers, '4']
       model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1017
-      unset_env: *dsv41_950dt_unset
+      unset_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S]
       container:
         name: deepseek-v41-950dt
         shm_size: 512g
         volumes:
-          - *dsv41_model_mount
-          - *dsv41_950dt_route
-          - *dsv41_950dt_hccl
-          - *dsv41_950dt_urma
-          - *dsv41_950dt_hccn
-        devices: *dsv41_950dt_ub_devices
+          - ${MODEL_ROOT}:${MODEL_ROOT}
+          - /lib/route.conf:/lib/route.conf:ro
+          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+        devices: [/dev/ummu, /dev/uburma]
         passthrough_env: [MODEL_ROOT]
         note: Install the Mooncake NPU client with layerwise session and range APIs on both nodes as described in §5.3.4.
       pool_config:
@@ -1449,24 +2262,95 @@ presets:
       - '4'
       - --no-enable-prefix-caching
     env:
-      <<: *dsv41_950dt_worker_env
+      PYTHONHASHSEED: '0'
+      VLLM_USE_FASTOKENS: '1'
+      HCCL_IF_IP: $HOST_IP
+      VLLM_HOST_IP: $HOST_IP
+      HCCL_EXEC_TIMEOUT: '3600'
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      GLOO_SOCKET_IFNAME: ${NIC_NAME}
+      TP_SOCKET_IFNAME: ${NIC_NAME}
+      HCCL_SOCKET_IFNAME: ${NIC_NAME}
       MOONCAKE_CONFIG_PATH: ${MOONCAKE_CONFIG_PATH}
     roles:
       prefill:
-        <<: *dsv41_950dt_prefill
-        env: {HCCL_BUFFSIZE: '1024'}
+        nodes: 1
+        tp: 1
+        pp: 1
+        parallelism: dep
+        rank_arg: start_rank
+        processes:
+          - id: p0
+            host: p
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+            args: [--prefill-context-parallel-size, '1', --max-num-batched-tokens, '8192']
+        args:
+          - --data-parallel-address
+          - $HOST_P
+          - --max-num-seqs
+          - '16'
+          - --gpu-memory-utilization
+          - '0.90'
+          - --swa-bounded-replay
+          - --enforce-eager
+          - --additional-config
+          - '{"multistream_engram_overlap":false,"multistream_overlap_shared_expert":false,"enable_fused_mc2":3}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":26010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1024'
         json_args:
-          --speculative-config: {enforce_eager: true}
+          --speculative-config:
+            enforce_eager: true
           --kv-transfer-config:
             AscendStoreConnector:
-              kv_connector_extra_config: {backend: mooncake, use_layerwise: true}
+              kv_connector_extra_config:
+                backend: mooncake
+                use_layerwise: true
       decode:
-        <<: *dsv41_950dt_decode
-        env: {HCCL_BUFFSIZE: '1600'}
+        nodes: 1
+        tp: 1
+        pp: 1
+        parallelism: dep
+        rank_arg: start_rank
+        processes:
+          - id: d0
+            host: d
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+        args:
+          - --prefill-context-parallel-size
+          - '1'
+          - --data-parallel-address
+          - $HOST_D
+          - --max-num-batched-tokens
+          - '384'
+          - --max-num-seqs
+          - '64'
+          - --gpu-memory-utilization
+          - '0.92'
+          - --no-swa-bounded-replay
+          - --compilation-config
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - --additional-config
+          - '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":3,"combine_quant_mode":4,"scheduler_config":{"recompute_scheduler_enable":true}}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":27010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1600'
         json_args:
           --kv-transfer-config:
             AscendStoreConnector:
-              kv_connector_extra_config: {backend: mooncake, use_layerwise: false}
+              kv_connector_extra_config:
+                backend: mooncake
+                use_layerwise: false
     runbook: |
       Verify the [Mooncake NPU client requirements](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.html#constraints-and-limitations)
       and the Master's five-minute lease before starting Decode, then Prefill, then the proxy. Each model host uses one native multi-port DP launch. Check all 16 backend `/health` endpoints.
@@ -1482,31 +2366,40 @@ presets:
     strategy: pd_cluster
     variants: [fp8_1214]
     description: Two eight-NPU hosts with experimental layerwise Prefill reads and writes to a Mooncake DRAM pool.
-    image: *dsv41_950dt_image
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
     select:
-      <<: *dsv41_memcache_selection
+      pd_router: ascend
+      pd_connector: mooncake_ascend
       kv_offload: ascend_store_mooncake
+      frontend: python
+      features:
+        tool_calling: true
+        reasoning: true
+        spec_decoding: true
+        encoder_parallel: false
     source:
       label: DeepSeek-V4.1-Flash §5.3.4 · 950DT Mooncake
-      href: *dsv41_950dt_mooncake_url
-      revision: *dsv41_pool_revision
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#deepseek-v41-950dt-mooncake-pool
+      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
     router_port: 1999
     pd_launch:
-      setup_url: *dsv41_950dt_mooncake_url
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#deepseek-v41-950dt-mooncake-pool
       hosts: [p, d]
-      proxy: *dsv41_950dt_proxy
+      proxy:
+        host: p
+        args: [--workers, '4']
       model_path: ${MODEL_ROOT}/DeepSeek-V4.1-Flash-1214
-      unset_env: *dsv41_950dt_unset
+      unset_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S]
       container:
         name: deepseek-v41-950dt
         shm_size: 512g
         volumes:
-          - *dsv41_model_mount
-          - *dsv41_950dt_route
-          - *dsv41_950dt_hccl
-          - *dsv41_950dt_urma
-          - *dsv41_950dt_hccn
-        devices: *dsv41_950dt_ub_devices
+          - ${MODEL_ROOT}:${MODEL_ROOT}
+          - /lib/route.conf:/lib/route.conf:ro
+          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+        devices: [/dev/ummu, /dev/uburma]
         passthrough_env: [MODEL_ROOT]
         note: Install the Mooncake NPU client with layerwise session and range APIs on both nodes as described in §5.3.4.
       pool_config:
@@ -1544,24 +2437,95 @@ presets:
       - '4'
       - --no-enable-prefix-caching
     env:
-      <<: *dsv41_950dt_worker_env
+      PYTHONHASHSEED: '0'
+      VLLM_USE_FASTOKENS: '1'
+      HCCL_IF_IP: $HOST_IP
+      VLLM_HOST_IP: $HOST_IP
+      HCCL_EXEC_TIMEOUT: '3600'
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      GLOO_SOCKET_IFNAME: ${NIC_NAME}
+      TP_SOCKET_IFNAME: ${NIC_NAME}
+      HCCL_SOCKET_IFNAME: ${NIC_NAME}
       MOONCAKE_CONFIG_PATH: ${MOONCAKE_CONFIG_PATH}
     roles:
       prefill:
-        <<: *dsv41_950dt_prefill
-        env: {HCCL_BUFFSIZE: '1024'}
+        nodes: 1
+        tp: 1
+        pp: 1
+        parallelism: dep
+        rank_arg: start_rank
+        processes:
+          - id: p0
+            host: p
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+            args: [--prefill-context-parallel-size, '1', --max-num-batched-tokens, '8192']
+        args:
+          - --data-parallel-address
+          - $HOST_P
+          - --max-num-seqs
+          - '16'
+          - --gpu-memory-utilization
+          - '0.90'
+          - --swa-bounded-replay
+          - --enforce-eager
+          - --additional-config
+          - '{"multistream_engram_overlap":false,"multistream_overlap_shared_expert":false,"enable_fused_mc2":3}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":26010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1024'
         json_args:
-          --speculative-config: {enforce_eager: true}
+          --speculative-config:
+            enforce_eager: true
           --kv-transfer-config:
             AscendStoreConnector:
-              kv_connector_extra_config: {backend: mooncake, use_layerwise: true}
+              kv_connector_extra_config:
+                backend: mooncake
+                use_layerwise: true
       decode:
-        <<: *dsv41_950dt_decode
-        env: {HCCL_BUFFSIZE: '1600'}
+        nodes: 1
+        tp: 1
+        pp: 1
+        parallelism: dep
+        rank_arg: start_rank
+        processes:
+          - id: d0
+            host: d
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 7100
+            http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
+        args:
+          - --prefill-context-parallel-size
+          - '1'
+          - --data-parallel-address
+          - $HOST_D
+          - --max-num-batched-tokens
+          - '384'
+          - --max-num-seqs
+          - '64'
+          - --gpu-memory-utilization
+          - '0.92'
+          - --no-swa-bounded-replay
+          - --compilation-config
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - --additional-config
+          - '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":3,"combine_quant_mode":4,"scheduler_config":{"recompute_scheduler_enable":true}}'
+          - --kv-transfer-config
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[ {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":27010}, {"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
+        env:
+          HCCL_BUFFSIZE: '1600'
         json_args:
           --kv-transfer-config:
             AscendStoreConnector:
-              kv_connector_extra_config: {backend: mooncake, use_layerwise: false}
+              kv_connector_extra_config:
+                backend: mooncake
+                use_layerwise: false
     runbook: |
       Verify the [Mooncake NPU client requirements](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.html#constraints-and-limitations)
       and the Master's five-minute lease before starting Decode, then Prefill, then the proxy. Each model host uses one native multi-port DP launch. Check all 16 backend `/health` endpoints.
