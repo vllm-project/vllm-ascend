@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from .gbsa import qsa_gbsa_attention
-from .gbsa_union import qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
+from .gbsa_union import UnionC8Scales, qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
 
 
 @dataclass(frozen=True)
@@ -191,6 +191,8 @@ def dispatch_qsa_attention(
     seq_lens: torch.Tensor,
     output: torch.Tensor,
     request_plan: QSARequestPlan | None,
+    *,
+    c8: UnionC8Scales | None = None,
 ) -> torch.Tensor:
     # None is the decode-only metadata sentinel, including graph capture.
     # Device KV
@@ -224,6 +226,7 @@ def dispatch_qsa_attention(
                 output[rows],
                 request_index=batch.request_indices[0],
                 prepared=prepared,
+                c8=c8,
             )
         else:
             qsa_union_gbsa_attention_batch(
@@ -239,11 +242,18 @@ def dispatch_qsa_attention(
                 query_starts=batch.query_starts,
                 request_indices=batch.request_indices,
                 prepared=prepared,
+                c8=c8,
             )
     for start, end in request_plan.decode_spans:
         rows = slice(start, end)
+        decode_query = query[rows]
+        scales = {}
+        if c8 is not None:
+            scales = dict(k_scale=c8.k, v_scale=c8.v, p_scale=c8.p)
+            if c8.p is None:
+                decode_query, scales["q_scale"] = c8.prepare_query(decode_query)
         qsa_gbsa_attention(
-            query[rows],
+            decode_query,
             key_cache,
             value_cache,
             compact_indices[rows],
@@ -252,5 +262,6 @@ def dispatch_qsa_attention(
             logical_positions[rows],
             seq_lens,
             output[rows],
+            **scales,
         )
     return output

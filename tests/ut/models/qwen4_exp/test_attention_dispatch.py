@@ -2,6 +2,7 @@
 """QSA request planning and dispatch coverage without requiring a native NPU."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -25,13 +26,17 @@ def run_stub_batch(monkeypatch, phases, query_lengths, kv_lengths):
         out.fill_(7)
         return out
 
-    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared):
+    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared, c8=None):
+        assert c8 is None
         assert torch.all(requests == request_index)
         calls.append(("union", q.flatten().tolist()))
         out.fill_(7)
         return out
 
-    def union_batch(q, k, v, idx, table, requests, positions, lengths, out, *, query_starts, request_indices, prepared):
+    def union_batch(
+        q, k, v, idx, table, requests, positions, lengths, out, *, query_starts, request_indices, prepared, c8=None
+    ):
+        assert c8 is None
         assert query_starts[0] == 0 and query_starts[-1] == q.shape[0]
         for start, end, request in zip(query_starts, query_starts[1:], request_indices):
             assert torch.all(requests[start:end] == request)
@@ -231,3 +236,94 @@ def test_idle_attention_is_scoped_and_never_captured(builder):
     assert builder.build(0, common, is_runtime_idle_dp=True).qsa_idle_eager
     assert not getattr(builder.build(0, common, for_capture=True, is_runtime_idle_dp=True), "qsa_idle_eager", False)
     assert not builder.build(0, common).qsa_idle_eager
+
+
+@pytest.mark.parametrize("mx", [False, True], ids=["int8", "mxfp8"])
+@pytest.mark.parametrize("native", [False, True])
+def test_c8_prefill_selects_matching_physical_pages(monkeypatch, mx, native):
+    fmt = qsa.QSAKVCacheFormat.MXFP8_C8 if mx else qsa.QSAKVCacheFormat.INT8_C8
+    q = torch.empty(2, 2, 256, dtype=torch.bfloat16)
+    kv = torch.empty(4, 1, 128, 256, dtype=torch.float8_e4m3fn if mx else torch.int8)
+    scales = (
+        (torch.zeros(4, 1, 128, 8, dtype=torch.uint8), torch.zeros(4, 1, 2, 512, dtype=torch.uint8))
+        if mx
+        else (torch.ones(4, 1, 128, 1),)
+    )
+    layer = SimpleNamespace(
+        qsa_kv_format=fmt,
+        topk_indices_buffer=torch.zeros(2, 4),
+        indexer=SimpleNamespace(compress_ratio=4, token_topk=4),
+        fa_v=SimpleNamespace(scale=torch.ones(1, 256)),
+        c8_p_scale=torch.tensor([127.0]),
+    )
+    rows = torch.arange(2)
+    original = torch.tensor([[3]], dtype=torch.int32)
+    plan = attention_dispatch.build_qsa_request_plan(torch.tensor([0, 2]), 2, torch.tensor([True]))
+    meta = SimpleNamespace(num_actual_tokens=2, qsa_request_plan=plan, block_table=original, qsa_native_c8_union=native)
+    layout = SimpleNamespace(
+        block_table=torch.zeros_like(original),
+        request_plan=plan,
+        pages=rows,
+        current_destinations=rows,
+        restore_indices=None,
+    )
+    rebuild = Mock(return_value=layout)
+    restore = Mock(return_value=(kv.bfloat16(), kv.bfloat16()))
+    dispatch = Mock(return_value=q)
+    monkeypatch.setattr(qsa, "_prepare_step_union_layout", rebuild)
+    monkeypatch.setattr(qsa, "materialize_prepared_pages", restore)
+    monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
+    qsa.AscendQSAImpl._dispatch_qsa(
+        SimpleNamespace(head_size=256),
+        layer,
+        q,
+        (kv, kv, *scales),
+        meta,
+        q,
+        rows,
+        rows,
+        torch.tensor([2]),
+        current_kv=None if native else (q, q),
+    )
+    args, kw = dispatch.call_args
+    if native:
+        rebuild.assert_not_called()
+        restore.assert_not_called()
+        assert args[1].data_ptr() == kv.data_ptr() and args[4] is original
+        assert kw["c8"].k.data_ptr() == scales[0].data_ptr()
+        assert kw["c8"].k.shape == ((4, 1, 128, 4, 2) if mx else (4, 1, 128))
+        assert kw["c8"].v.data_ptr() == (scales[1] if mx else layer.fa_v.scale).data_ptr()
+        assert kw["c8"].p is (None if mx else layer.c8_p_scale)
+    else:
+        rebuild.assert_called_once()
+        restore.assert_called_once()
+        assert args[1] is restore.return_value[0] and args[4] is layout.block_table and kw["c8"] is None
+
+
+@pytest.mark.parametrize("mx", [False, True], ids=["int8", "mxfp8"])
+def test_producer_plans_native_union_without_bf16_staging(monkeypatch, mx):
+    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
+    builder.kv_cache_spec = Mock(spec=qsa.QSAMXFP8Spec if mx else qsa.QSAInt8C8Spec)
+    builder.kv_cache_spec.head_size = 256
+    builder.vllm_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    source_table = torch.tensor([[3]], dtype=torch.int32)
+    monkeypatch.setattr(
+        qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
+        "build",
+        lambda *a: SimpleNamespace(num_actual_tokens=2, slot_mapping=torch.arange(2), block_table=source_table),
+    )
+    common = SimpleNamespace(
+        pcp_context=None,
+        graph_pad_size=-1,
+        is_prefilling=torch.tensor([True]),
+        query_start_loc_cpu=torch.tensor([0, 2]),
+        num_actual_tokens=2,
+    )
+    metadata = builder.build(0, common)
+    assert metadata.qsa_native_c8_union and metadata.qsa_request_plan.union_batches
+    assert metadata.block_table is source_table
+    assert getattr(metadata, "qsa_step_union_layouts", None) is None
