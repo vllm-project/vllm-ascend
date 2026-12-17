@@ -684,7 +684,10 @@ class MooncakeBackend(Backend):
                         logger.error("Failed to register buffer via store: ptr=%s, length=%s, ret=%s", ptr, size, ret)
             except Exception:
                 if self._has_host_buffers:
-                    self.close()
+                    try:
+                        self.close()
+                    except Exception:
+                        logger.exception("Mooncake Store cleanup also failed after mixed buffer registration failure")
                 raise
         elif not self._use_fabric_mem:
             local_hostname = get_ip()

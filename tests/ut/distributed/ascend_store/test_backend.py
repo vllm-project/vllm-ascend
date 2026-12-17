@@ -1098,6 +1098,48 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             store.close.assert_called_once_with()
             self.assertIsNone(backend.store)
 
+    def test_mixed_store_preserves_registration_error_if_rollback_fails(self):
+        backend = self._make_backend()
+        backend._use_store_independent_te = True
+        backend.config.enable_ssd_offload = False
+        backend.config.enable_ssd_prefetch = False
+        store = backend.store
+        failure = RuntimeError("Host registration failed")
+        store.register_buffer.side_effect = [0, failure]
+        store.unregister_buffer.side_effect = [-1, 0]
+        store.close.return_value = 0
+        buffers = [
+            BufferDescriptor(address=100, size_bytes=8),
+            BufferDescriptor(address=200, size_bytes=16, memory_location=MemoryLocation.HOST),
+        ]
+
+        with patch(f"{self._MODULE_PATH}.logger") as logger, self.assertRaises(RuntimeError) as caught:
+            backend.register_buffer(buffers)
+        self.assertIs(caught.exception, failure)
+        logger.exception.assert_called_once()
+        store.close.assert_not_called()
+
+        backend.close()
+        self.assertEqual(store.unregister_buffer.call_args_list, [call(100), call(100)])
+        store.close.assert_called_once_with()
+
+    def test_device_only_registration_logs_failure_and_continues(self):
+        backend = self._make_backend()
+        backend._use_store_independent_te = True
+        store = backend.store
+        store.register_buffer.side_effect = [-1, 0]
+        store.unregister_buffer.return_value = 0
+        buffers = [BufferDescriptor(address=100, size_bytes=8), BufferDescriptor(address=200, size_bytes=16)]
+
+        with patch(f"{self._MODULE_PATH}.logger") as logger:
+            backend.register_buffer(buffers)
+        logger.error.assert_called_once()
+        store.unregister_buffer.assert_not_called()
+        store.close.assert_not_called()
+
+        backend.unregister_kv_caches()
+        store.unregister_buffer.assert_called_once_with(200)
+
     def test_mixed_store_requires_independent_ddr_store(self):
         backend = self._make_backend()
         buffers = [BufferDescriptor(address=100, size_bytes=8, memory_location=MemoryLocation.HOST)]
