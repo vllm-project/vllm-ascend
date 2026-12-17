@@ -1065,6 +1065,32 @@ def test_recompute_scheduler_remote_kv_restore_frees_failed_empty_load():
     assert scheduler.finished_recving_kv_req_ids == set()
 
 
+@pytest.mark.parametrize("rows", [3, 6])
+def test_worker_warns_only_when_cpu_block_counts_differ(rows):
+    # The scheduler counts three logical blocks. The worker initially counts tensor rows.
+    config = SimpleNamespace(
+        num_blocks=3,
+        kv_cache_tensors=[SimpleNamespace(size=48, layers=["attn"])],
+        kv_cache_groups=[],
+    )
+    worker = PreemptOffloadWorker(SimpleNamespace(speculative_config=None), config, cpu_capacity_bytes=48)
+    caches = {"attn": torch.empty((rows, 48 // rows), dtype=torch.uint8)}
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    with (
+        patch(f"{module}.torch.zeros"),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.logger.warning") as warning,
+    ):
+        worker.register_kv_caches(caches)
+
+    assert worker.num_cpu_blocks == 3
+    if rows == 3:
+        warning.assert_not_called()
+    else:
+        warning.assert_called_once()
+        assert warning.call_args.args[1:] == (6, 3)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("large_scale", [1, 2])
 def test_worker_registers_largest_same_pointer_view(reverse, large_scale):
