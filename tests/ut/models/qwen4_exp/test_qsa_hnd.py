@@ -285,10 +285,8 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     )
 
     key_cache, value_cache = caches[qsa_layer]
-    raw_cache = caches[raw_layer]
-    compressed_cache = caches[compressed_layer]
-    assert isinstance(raw_cache, torch.Tensor)
-    assert isinstance(compressed_cache, torch.Tensor)
+    (raw_cache,) = caches[raw_layer]
+    (compressed_cache,) = caches[compressed_layer]
     expected_pages = kv_cache_config.num_blocks * (main_spec.block_size // 128)
     assert tuple(key_cache.shape) == (expected_pages, 2, 128, main_spec.head_size)
     assert tuple(value_cache.shape) == (expected_pages, 2, 128, main_spec.head_size_v)

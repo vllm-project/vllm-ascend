@@ -633,7 +633,7 @@ def test_unified_fp8_indexer_binding_and_int8_c8_views(monkeypatch) -> None:
         assert k.shape == v.shape == (6, 2, 128, 256)
         assert ks.shape == (6, 2, 128, 1)
     for name in groups[1].layer_names:
-        assert isinstance(caches[name], torch.Tensor)
+        assert isinstance(caches[name], tuple) and len(caches[name]) == 1
     for name in groups[2].layer_names:
         fp8_k, fp8_scale = caches[name]
         assert fp8_k.dtype == torch.float8_e4m3fn and fp8_k.shape == (6, 32, 1, 128)

@@ -1926,12 +1926,28 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
         )
 
 
+class AscendQSAHiSparseDraftBackend(AscendQSABackend):
+    """Preserve BLNHC layout negotiation for dense MTP layers alongside a HiSparse target."""
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.BLNHC,)
+
+
 class AscendQSAIndexerBackend(QSAIndexerBackend):
     """Describe key-only raw rings and compressed pages for Ascend QSA."""
 
     uses_descriptor_cache_view = True
-    uses_contiguous_cache_components = True
-    unwrap_single_component_cache_view = True
+
+    @staticmethod
+    def uses_contiguous_cache_components(spec: KVCacheSpec | None = None) -> bool:
+        # Only quantized (FP8 / MXFP4) compressed indexer specs split K and
+        # K-scale into separate components that must stay contiguous across
+        # blocks; single-component raw rings and BF16 compressed pages can
+        # share cross-group layer-reuse slots via block strides.
+        return (
+            isinstance(spec, AttentionSpec) and not isinstance(spec, CircularBufferSpec) and spec.dtype == torch.uint8
+        )
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
@@ -2039,10 +2055,18 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
 
 
 class _QSAIndexerCacheBinding:
-    """Expose Ascend's indexer backend for unified cache planning and view creation."""
+    """Expose Ascend's indexer backend and unwrap single-component runtime tuples on bind."""
+
+    binds_materialized_kv_cache = True
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return AscendQSAIndexerBackend
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
+        if isinstance(kv_cache, tuple):
+            self.kv_cache = kv_cache[0] if len(kv_cache) == 1 else kv_cache
+            return
+        super().bind_kv_cache(kv_cache)  # type: ignore[misc]
 
 
 class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
@@ -2347,6 +2371,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             from .hisparse import init_qsa_hisparse
 
             init_qsa_hisparse(self, vllm_config)
+        elif vllm_config.attention_config.hisparse_config is not None and (
+            self.is_mtp_qsa
+            or getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None) == "qwen4_exp_mtp"
+        ):
+            self.attn_backend = AscendQSAHiSparseDraftBackend
 
         if (
             not hisparse
