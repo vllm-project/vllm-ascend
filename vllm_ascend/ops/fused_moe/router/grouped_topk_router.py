@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 class AscendGroupedTopKRouter(AscendEplbRouter):
     center_expert_pool: "CenterExpertPool | None" = None
+    native_only_token_range: tuple[int, int] | None = None
 
     def __init__(
         self,

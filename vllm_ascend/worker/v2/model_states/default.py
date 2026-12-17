@@ -206,7 +206,9 @@ class AscendModelState(DefaultModelState):
 
             parallel = vllm_config.parallel_config
             spec = vllm_config.speculative_config
-            if (
+            if not parallel.enable_expert_parallel and parallel.data_parallel_size > 1:
+                logger.info_once("Expert pooling is inactive because AllGather combines tokens across DP replicas")
+            elif (
                 self.num_new_sampled_tokens_per_step != 1
                 or getattr(spec, "prefill_context_kv_only", False)
                 or parallel.prefill_context_parallel_size > 1
@@ -220,7 +222,7 @@ class AscendModelState(DefaultModelState):
                     device,
                     self.max_num_tokens,
                     vllm_config.num_speculative_tokens + self.num_new_sampled_tokens_per_step,
-                    parallel.tensor_parallel_size,
+                    token_shards=parallel.tensor_parallel_size if parallel.enable_expert_parallel else 1,
                     protected_positions=offload.protected_positions,
                     suffix_experts=offload.suffix_experts,
                 )

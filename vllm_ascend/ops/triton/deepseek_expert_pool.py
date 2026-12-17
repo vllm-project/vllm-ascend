@@ -153,6 +153,18 @@ def _finish_route(
             tl.store(weights_ptr + output, native_weights, out < K)
 
 
+def _check_buffer(name, tensor, shape, dtype, device):
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.layout != torch.strided
+        or tensor.shape != shape
+        or tensor.dtype != dtype
+        or tensor.device != device
+        or not tensor.is_contiguous()
+    ):
+        raise ValueError(f"{name} must be contiguous {dtype} with shape {shape} on the logits device")
+
+
 def route_experts(
     logits: torch.Tensor,
     roles: torch.Tensor,
@@ -179,7 +191,8 @@ def route_experts(
 
     The optional ``reduce_votes`` callback combines TP-local votes before
     selection. All participating ranks must invoke it in the same order with
-    aligned INT32 vectors. Metadata checks do not synchronize the device.
+    contiguous INT32 vectors of shape (experts,) on the logits device.
+    Metadata checks do not synchronize the device.
     """
     if logits.layout != torch.strided or logits.ndim != 2 or logits.dtype != torch.float32:
         raise ValueError("logits must be a strided 2D FP32 tensor")
@@ -212,14 +225,7 @@ def route_experts(
             ("native_ids", native_ids, (rows, top_k), id_dtype),
         )
     for name, tensor, shape, dtype in buffers:
-        if (
-            tensor.layout != torch.strided
-            or tensor.shape != shape
-            or tensor.dtype != dtype
-            or tensor.device != logits.device
-            or not tensor.is_contiguous()
-        ):
-            raise ValueError(f"{name} must be contiguous {dtype} with shape {shape} on the logits device")
+        _check_buffer(name, tensor, shape, dtype, logits.device)
     if type(suffix_experts) is not int or not 0 <= suffix_experts <= top_k:
         raise ValueError(f"suffix_experts must be an integer in [0, {top_k}]")
     if type(scaling) not in (int, float) or not math.isfinite(scaling):
@@ -258,6 +264,7 @@ def route_experts(
     )
     if reduce_votes is not None:
         votes = reduce_votes(votes)
+        _check_buffer("reduce_votes result", votes, (experts,), torch.int32, logits.device)
     _finish_route[(rows,)](
         raw,
         roles,
