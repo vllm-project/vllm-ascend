@@ -21,7 +21,7 @@ from dataclasses import fields
 from inspect import signature
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
@@ -51,7 +51,11 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffe
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
+from vllm_ascend.worker.v2.spec_decode.dspine.speculator import AscendDSpineSpeculator
+from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
+from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import aclgraph as aclgraph_module
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import AutoRegressiveAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
@@ -1086,23 +1090,27 @@ def test_request_state_cpu_and_numpy_tokens_share_storage() -> None:
 
 class TestPCPSampling(TestCase):
     def test_restore_across_padding_and_draft_layouts(self):
-        for padded, draft_pcp, strided in (
-            (False, None, False),
-            (True, None, True),
-            (True, 1, False),
-            (True, 2, True),
+        for padded, speculator_cls, method, strided in (
+            (False, None, None, False),
+            (True, None, None, True),
+            (True, AscendDFlashSpeculator, "dflash", False),
+            (True, AscendDFlash2Speculator, "dflash", True),
+            (True, AscendDSparkSpeculator, "dspark", True),
+            (True, AscendDSpineSpeculator, "dflash", False),
+            (True, AscendEagleSpeculator, "eagle3", True),
+            (True, AscendMTPSpeculator, "mtp", False),
         ):
-            with self.subTest(padded=padded, draft_pcp=draft_pcp, strided=strided):
+            with self.subTest(padded=padded, speculator=speculator_cls, strided=strided):
                 config = _make_pcp_config(CUDAGraphMode.NONE, pipeline_parallel_size=2)
-                if draft_pcp:
-                    config.speculative_config = SimpleNamespace(
-                        method="eagle3" if draft_pcp == 2 else "dspark", num_speculative_tokens=3
-                    )
+                if method:
+                    config.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=3)
                 manager = _make_factory_pcp_manager(config, 0)
-                if draft_pcp:
-                    draft_config = _make_pcp_config(CUDAGraphMode.NONE)
-                    draft_config.parallel_config.prefill_context_parallel_size = draft_pcp
-                    manager.set_speculator(SimpleNamespace(draft_attn_layer_names=set(), vllm_config=draft_config))
+                if speculator_cls:
+                    # Target and draft have the same physical PCP group in every case.
+                    speculator = speculator_cls.__new__(speculator_cls)
+                    speculator.vllm_config = config
+                    speculator.draft_attn_layer_names = {"draft.attn"}
+                    manager.set_speculator(speculator)
                 batch = _make_policy_batch([1] * 6, [False] * 6)
                 batch.is_dummy = False
                 if padded:
@@ -1115,7 +1123,7 @@ class TestPCPSampling(TestCase):
                 if not strided:
                     hidden = hidden.contiguous()
                 self.assertEqual(local.num_tokens, len(hidden))
-                aux = [hidden + 1000] if draft_pcp else None
+                aux = [hidden + 1000] if method else None
 
                 def gather(value, dim, hidden=hidden):
                     self.assertTrue(value.is_contiguous())
@@ -1129,7 +1137,7 @@ class TestPCPSampling(TestCase):
                     restored, restored_aux, sampling = manager.restore_for_sampling(hidden, aux)
                 # Decode requests alternate between the two ranks.
                 expected = torch.stack([hidden, hidden + 100], dim=1).flatten(0, 1)
-                if padded and not draft_pcp:
+                if padded and not method:
                     expected = torch.cat([expected, hidden.new_zeros((2, 4))])
                 torch.testing.assert_close(restored, expected)
                 self.assertEqual(sampling.num_tokens_after_padding, len(expected))
@@ -1138,7 +1146,7 @@ class TestPCPSampling(TestCase):
                 self.assertIs(manager.global_batch, batch)
                 self.assertEqual(batch.num_tokens_after_padding, 8 if padded else 6)
                 self.assertEqual(batch.query_start_loc.tolist(), list(range(batch.num_tokens_after_padding + 1)))
-                if draft_pcp == 1:
+                if method in ("dflash", "dspark"):
                     torch.testing.assert_close(restored_aux[0], expected + 1000)
                 else:
                     self.assertIs(restored_aux, aux)
@@ -1380,18 +1388,15 @@ def test_prepare_draft_prefill_accepts_unpadded_sampling_batch(use_sampling_batc
     parent.assert_called_once_with(expected, input_ids)
 
 
-@pytest.mark.parametrize("draft_pcp_size", [1, 2], ids=["replicated", "sharded"])
-def test_is_target_attn_groups_excludes_draft_only_groups(draft_pcp_size) -> None:
+def test_is_target_attn_groups_excludes_draft_only_groups() -> None:
     manager = _hook_manager()
     group = lambda *names: SimpleNamespace(layer_names=list(names))  # noqa: E731
     # Before a speculator is set, every group is a target group.
     assert manager.is_target_attn_groups([[group("mtp.layers.0")]])
-    speculator = SimpleNamespace(
-        draft_attn_layer_names={"mtp.layers.0"},
-        vllm_config=SimpleNamespace(parallel_config=ParallelConfig(prefill_context_parallel_size=draft_pcp_size)),
-    )
+    speculator = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    speculator.draft_attn_layer_names = {"mtp.layers.0"}
+    speculator.vllm_config = manager.vllm_config
     manager.set_speculator(speculator)
-    assert manager._is_draft_prefill_sharded == (draft_pcp_size > 1)
     # Target forwards and draft prefill capture use (possibly filtered) target groups.
     assert manager.is_target_attn_groups([[group("model.layers.0", "mtp.layers.0")], [group("model.layers.1")]])
     assert manager.is_target_attn_groups([[group("model.layers.1")]])
@@ -1604,3 +1609,56 @@ def test_pcp_global_table_uses_attention_group_mapping(kernel_block_size):
         oversized = replace(context, global_block_tables=(raw.new_zeros(shape),))
         with pytest.raises(RuntimeError, match="mapping capacity"):
             oversized.for_attention_group(group)
+
+
+@pytest.mark.parametrize(
+    "mode,dummy,draft_extent",
+    [
+        (CUDAGraphMode.NONE, False, 5),
+        (CUDAGraphMode.PIECEWISE, False, 5),
+        (CUDAGraphMode.PIECEWISE, True, 8),
+        (CUDAGraphMode.FULL, True, 8),
+    ],
+)
+def test_draft_uses_own_padding_and_slots_but_keeps_global_kvpp_history(mode, dummy, draft_extent):
+    from vllm_ascend.worker.v2.model_states import default
+
+    config = _make_pcp_config(CUDAGraphMode.NONE, speculative_config=SimpleNamespace(method="dspark"))
+    config.model_config.max_model_len = 128
+    manager = _make_factory_pcp_manager(config, 0, block_tables=_cpu_block_tables())
+    draft = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    draft.draft_attn_layer_names = {"draft.attn"}
+    draft.vllm_config = config
+    manager.set_speculator(draft)
+    state = AscendModelState.__new__(AscendModelState)
+    state.vllm_config = config
+    state.model_config = config.model_config
+    state.pcp_manager = manager
+    state.decoder_replay = None
+    state.kvpp_runtime = MagicMock()
+    target = _make_policy_batch([1] * 5, [False] * 5)
+    target.is_dummy = False
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        local = _partition_batch(manager, target)
+    local.num_tokens_after_padding = 4
+    batch = _make_policy_batch([2, 3], [True, True])
+    batch.num_computed_tokens_np.fill(0)
+    batch.num_tokens_after_padding = 8
+    batch.is_dummy = dummy
+    target_slots = torch.zeros((1, 8), dtype=torch.int64)
+    draft_slots = torch.arange(draft_extent).view(1, -1)
+    with patch.object(default, "build_attn_metadata", return_value={}) as build:
+        state.prepare_attn(
+            local, CUDAGraphMode.NONE, (), target_slots, [[SimpleNamespace(layer_names=["target", "draft.attn"])]], None
+        )
+        assert build.call_args.kwargs["num_input_tokens"] == 4
+        assert build.call_args.kwargs["pcp_context"].global_batch is target
+        assert build.call_args.kwargs["slot_mappings"] is target_slots
+        state.kvpp_is_dummy_run = dummy
+        state.prepare_attn(batch, mode, (), draft_slots, [[SimpleNamespace(layer_names=["draft.attn"])]], None)
+    kwargs = build.call_args.kwargs
+    assert kwargs["pcp_context"] is state.pcp_context is None
+    assert kwargs["num_actual_tokens"] == 5
+    assert kwargs["num_input_tokens"] == draft_extent
+    assert kwargs["slot_mappings"] is draft_slots
+    assert state.kvpp_runtime.prepare_forward.call_args_list == [call(True), call(not dummy)]

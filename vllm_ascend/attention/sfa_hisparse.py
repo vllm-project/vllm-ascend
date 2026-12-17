@@ -29,6 +29,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
+from vllm_ascend.attention.utils import is_dcp_enabled
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
@@ -152,7 +153,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
-        if self.use_pcp:
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # Core PCP creates a new int64 idx_mapping per batch; the resolver
             # needs a fixed int32 input. Later draft decode uses Core's global map.
             self._pcp_request_state_indices = torch.empty(
@@ -163,13 +164,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
 
-    def _build(
-        self,
-        common_attn_metadata,
-        draft_index=None,
-        pcp_context=None,
-    ):
-        metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index, pcp_context))
+    def _build(self, common_attn_metadata, draft_index=None):
+        metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index))
         metadata.num_reqs = common_attn_metadata.num_reqs
         if draft_index not in self._request_row_buffers:
             self._request_row_buffers[draft_index] = torch.empty(
@@ -185,8 +181,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             metadata.num_input_tokens,
             metadata.num_input_tokens,
         )
-        if pcp_context is not None:
-            local_states = pcp_context.local_request_state_indices
+        if metadata.pcp_partitioned:
+            local_states = common_attn_metadata.pcp_context.local_request_state_indices
             assert local_states is not None
             write_world_size = (
                 get_pcp_group().world_size if needs_pcp_kv_gather(metadata, self.is_pcp_decode_sharded) else 1
@@ -232,8 +228,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 or self.sfa_qsfa_tile_size != 128
             ):
                 raise ValueError("HiSparse C8 requires native INT8/E4M3FN NoPE512/RoPE64 with FP32 scales")
-        parallel = self.vllm_config.parallel_config
-        if parallel.decode_context_parallel_size > 1:
+        if is_dcp_enabled(self.vllm_config):
             raise ValueError("Ascend HiSparse does not support DCP")
         builder = kwargs.get("index_group_builder")
         if builder is None:
@@ -381,7 +376,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if attn_metadata is None:
             raise ValueError("HiSparse Prolog requires current row-validity metadata")
         rows = hidden_states.shape[0]
-        if self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
+        if needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
             # Prolog writes local rows before the collective. Its cache indices
             # cannot use the rank-major global Resident write mapping yet.
             scratch, local_slots = self._pcp_prolog_workspace()
@@ -431,7 +426,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
-            if self.pcp_enabled:
+            if self.use_pcp:
                 self._pcp_prolog_workspace()
         else:
             self._workspace(hidden_states.dtype)
@@ -445,7 +440,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
-        if not self.pcp_enabled or not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
+        if not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
             return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
 
         # HiSparse PCP retains rank-major rows, including invalid duplicate

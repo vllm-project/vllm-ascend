@@ -29,6 +29,8 @@ from typing import Any
 import torch
 
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.observability.runtime_guard.paths import kv_dump_snapshot_filename, kv_dump_wave_dir
+from vllm_ascend.observability.runtime_guard.paths import kv_dump_wave_dirname as kv_dump_wave_dirname
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     dump_rank_tag,
     runner_dcp_rank,
@@ -49,13 +51,6 @@ REQUEST_FINISHED_AT_DUMP_KEY = "request_finished_at_dump"
 # Cap how far we walk toward an existing ancestor when probing free space for
 # a path that does not exist yet (mkdir happens later).
 _FREE_BYTES_MAX_PARENT_WALK = 16
-
-
-def kv_dump_wave_dirname(wave: int | None) -> str:
-    """Subdir under ``{type}/{req_id}/`` separating dumps across steps."""
-    if wave is None:
-        return "wave_unknown"
-    return f"wave_{int(wave)}"
 
 
 def parse_dump_arm_wave(wave: Any) -> int | None:
@@ -113,9 +108,7 @@ def write_kv_dump_skipped(
     """
     if not req_id:
         return None
-    out_dir = Path(dump_root) / str(incident_type or "unknown") / str(req_id) / kv_dump_wave_dirname(wave)
-    if rank_tag:
-        out_dir = out_dir / str(rank_tag)
+    out_dir = kv_dump_wave_dir(dump_root, incident_type=incident_type, req_id=req_id, wave=wave, rank_tag=rank_tag)
     path = out_dir / "dump_skipped.json"
     payload: dict[str, Any] = {
         "reason": str(reason or "unknown"),
@@ -181,7 +174,7 @@ def write_kv_dump_request_info(
         return None
     from vllm_ascend.observability.runtime_guard.report import dumps_report_json, sanitize_report_detail
 
-    out_dir = Path(dump_root) / str(incident_type or "unknown") / str(req_id) / kv_dump_wave_dirname(wave)
+    out_dir = kv_dump_wave_dir(dump_root, incident_type=incident_type, req_id=req_id, wave=wave)
     path = out_dir / "request_info.json"
     safe_detail = sanitize_report_detail(
         detail,
@@ -993,8 +986,7 @@ class KvCacheReader:
                 )
                 continue
             payload_tensor, used_ids = sliced
-            safe_layer = layer_name.replace("/", "_")
-            path = out_dir / f"{req_id}_{safe_layer}_req.pt"
+            path = out_dir / kv_dump_snapshot_filename(req_id=req_id, layer_name=layer_name)
             produced = True
             payload: dict[str, Any] = {
                 "req_id": req_id,

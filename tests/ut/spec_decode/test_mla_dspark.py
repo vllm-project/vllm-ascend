@@ -162,7 +162,6 @@ def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABac
         self.context_kv_only = False
 
     monkeypatch.setattr(DSparkSpeculator, "__init__", init)
-    monkeypatch.setattr(shared, "build_dspark_draft_config", lambda config: config)
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
         speculative_config=SimpleNamespace(

@@ -42,6 +42,7 @@ from vllm_ascend.attention.dsa_v1 import (
 )
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
+    is_dcp_enabled,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
@@ -53,7 +54,11 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.cache_config import (
+    STATE_RING_ROWS,
+    SUPPORTED_KV_CACHE_LAYOUTS,
+    uses_a5_packed_cache,
+)
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -2203,7 +2208,7 @@ class DeepseekV41CacheBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return AscendDSABackend.supported_kv_cache_layouts()
+        return SUPPORTED_KV_CACHE_LAYOUTS
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(
@@ -2256,7 +2261,7 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
     def __init__(self, vllm_config, prefix, spec):
         super().__init__()
         self.prefix = prefix
-        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        if is_dcp_enabled(vllm_config):
             self.supports_dcp = isinstance(spec, AscendMLAAttentionSpec)
             spec = replace(spec, dcp_sharded=self.supports_dcp)
         self.spec = spec
