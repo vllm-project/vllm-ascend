@@ -228,8 +228,6 @@ class HardwareCapability(Enum):
     ADD_RMS_NORM_BIAS_OP = auto()
     # Legacy implementation selector: install the standard worker patch bundle.
     STANDARD_WORKER_PATCHES = auto()
-    # Legacy implementation selector: install the standard Mamba platform patch.
-    STANDARD_MAMBA_PATCH = auto()
     # Reserved contract for the A5 SwiGLU OAI MX-quant path; it currently has no consumer.
     SWIGLU_OAI_MX_QUANT = auto()
     # Hardware support for TileLang kernels. Check package availability separately.
@@ -381,6 +379,8 @@ class HardwareProfile:
     # query length to work around native operator numerical failures. None
     # retains native dispatch; this is a stack workaround, not a silicon limit.
     gdn_fixed_spec_recurrent_fallback_min_query_len: int | None = None
+    # Attention block size floor for hybrid Mamba models on this hardware family.
+    hybrid_mamba_min_block_size: int | None = None
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
@@ -441,7 +441,6 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.SFA_NOPE_PROLOG_V3,
         HardwareCapability.SCATTER_ND_CACHE_STORE,
         HardwareCapability.SCATTER_ND_STRIDED_CACHE_STORE,
-        HardwareCapability.STANDARD_MAMBA_PATCH,
         HardwareCapability.STANDARD_WORKER_PATCHES,
         HardwareCapability.TRITON_BATCH_MEMCPY,
         HardwareCapability.TURBOQUANT_4BIT_NC_CACHE,
@@ -536,6 +535,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             device_adaptor_family=DeviceAdaptorFamily.COMPATIBILITY,
             device_addressing_mode=DeviceAddressingMode.DIRECT,
             weight_layout_policy=WeightLayoutPolicy.FORCE_NZ,
+            hybrid_mamba_min_block_size=128,
             moe_comm_policy=MoECommPolicy.ALLGATHER,
             quantization_backend_family=QuantizationBackendFamily.COMPATIBILITY,
             native_weight_formats=_STANDARD_WEIGHT_FORMATS,
@@ -621,7 +621,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.NPUGRAPH_EX,
                     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
-                    HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,
                     HardwareCapability.SWIGLU_OAI_MX_QUANT,
                     HardwareCapability.SUPPORT_TILELANG,
@@ -660,7 +659,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
-                    HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,
                 }
             ),

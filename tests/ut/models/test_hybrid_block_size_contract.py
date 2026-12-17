@@ -28,11 +28,12 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
+from pydantic import ValidationError
+from vllm.config import CacheConfig
+from vllm.model_executor.models.config import HybridAttentionMambaModelConfig, MambaModelConfig
 from vllm.model_executor.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 
 from vllm_ascend import utils
-from vllm_ascend.patch.platform import patch_mamba_config
 
 
 def _hybrid_cache_config(block_size: int) -> SimpleNamespace:
@@ -82,22 +83,19 @@ def test_refresh_block_size_hybrid_is_noop(block_size):
 
 
 @pytest.mark.parametrize("block_size", [128, 896])
-def test_generic_hybrid_patch_does_not_override_block_size(block_size, monkeypatch):
+def test_generic_hybrid_config_does_not_override_block_size(block_size, monkeypatch):
     """verify_and_update_config must not override block size for generic
     hybrid models (no sparse index-kpool). This is the contract whose
     violation in #6887 silently resolved 1536 for Qwen3.8-27B."""
     config = _hybrid_vllm_config(block_size)
-    # Stub the upstream vLLM hook so this test exercises only the
-    # Ascend-side patch logic.
+    # Stub the upstream vLLM hook so this test exercises only the model
+    # configuration path.
     monkeypatch.setattr(
-        patch_mamba_config.MambaModelConfig,
+        MambaModelConfig,
         "verify_and_update_config",
         lambda vllm_config: None,
     )
 
-    # The patch module monkeypatches vLLM's HybridAttentionMambaModelConfig
-    # at import time, so calling the bound classmethod exercises the real
-    # patched entry point.
     HybridAttentionMambaModelConfig.verify_and_update_config(config)
 
     assert config.cache_config.block_size == block_size
@@ -166,3 +164,9 @@ def test_qwen38_27b_mamba_state_page_tp_invariance_ratio():
         attn_page_per_token = 2 * 256 * (4 // tp) * 2  # kv-heads/TP x (head_dim K+V) x bf16
         per_tp_ratio.append(mamba_page / (128 * attn_page_per_token))
     assert per_tp_ratio[0] == pytest.approx(per_tp_ratio[1])
+
+
+@pytest.mark.parametrize("legacy_mode", ["none", "align", "all"])
+def test_cache_config_rejects_removed_mamba_cache_mode(legacy_mode):
+    with pytest.raises(ValidationError, match="mamba_cache_mode"):
+        CacheConfig(**{"mamba_cache_mode": legacy_mode})
