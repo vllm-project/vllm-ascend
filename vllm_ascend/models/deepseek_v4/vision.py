@@ -65,7 +65,15 @@ class DeepseekV4VisionAttention(nn.Module):
         q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in self.wqkv(x).chunk(3, dim=-1))
         q = apply_rotary(q, cos, sin)
         k = apply_rotary(k, cos, sin)
-        o = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))
+        # torch_npu's fused SDPA path requires a batch dimension. A 3D
+        # (heads, n, dim) input falls back to the naive matmul + softmax +
+        # matmul decomposition, which materializes the O(n^2) attention matrix
+        # in HBM; on A2 (910B) that is 5x-12.8x slower than the fused kernel for
+        # 256-4096 tokens. v41 already passes a batched input for the same
+        # reason (see DeepseekV41VisionAttention).
+        o = F.scaled_dot_product_attention(
+            q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0), v.transpose(0, 1).unsqueeze(0)
+        ).squeeze(0)
         return self.wo(o.transpose(0, 1).reshape(n, -1))
 
 
