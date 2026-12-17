@@ -1020,6 +1020,9 @@ class NPUModelRunner(GPUModelRunner):
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+        select_batch = getattr(getattr(self, "cudagraph_manager", None), "select_batch", None)
+        if select_batch is not None:
+            select_batch(scheduler_output.num_scheduled_tokens if not dummy_run else ())
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 
@@ -1872,7 +1875,12 @@ def graph_manager_wrapper(model_runner):
         decode_query_lens: Mapping[int, int] | None = None,
     ):
         assert decode_query_lens is not None
-        return ModelAclGraphManager(
+        manager_cls = ModelAclGraphManager
+        if getattr(vllm_config.model_config, "architecture", None) == "RavenForCausalLM":
+            from vllm_ascend.worker.v2.huginn_graph import HuginnGraphManager
+
+            manager_cls = HuginnGraphManager
+        return manager_cls(
             vllm_config,
             device,
             cudagraph_mode,

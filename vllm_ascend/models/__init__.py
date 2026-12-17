@@ -21,7 +21,13 @@ def configure_kv_transfer(config) -> None:
 
 
 def register_model():
+    from transformers import AutoConfig
     from vllm import ModelRegistry
+
+    from .huginn_config import HuginnConfig
+
+    AutoConfig.register(HuginnConfig.model_type, HuginnConfig, exist_ok=True)
+    ModelRegistry.register_model("RavenForCausalLM", "vllm_ascend.models.huginn:RavenForCausalLM")
 
     # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
     if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():

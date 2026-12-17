@@ -295,3 +295,9 @@ if(SOC_VERSION MATCHES "ascend950|ascend960")
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 endif()
+
+# Only A2 builds need the optional Huginn C220 library.
+if(SOC_VERSION MATCHES "^ascend910b")
+  add_subdirectory(csrc/huginn)
+  add_dependencies(vllm_ascend_C huginn_c220)
+endif()

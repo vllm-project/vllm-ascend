@@ -302,6 +302,10 @@ def _restore_deepseek_v4_compress_ratios(vllm_config: VllmConfig) -> None:
 def prepare_model_prerequisites(vllm_config: VllmConfig) -> None:
     """Pre-init hook: prepare model-specific config prerequisites before ``init_ascend_config``."""
     _validate_model_config(vllm_config.model_config)
+    if getattr(vllm_config.model_config, "architecture", None) == "RavenForCausalLM":
+        from vllm_ascend.patch.platform.patch_huginn import install_huginn_validation
+
+        install_huginn_validation()
     _restore_deepseek_v4_compress_ratios(vllm_config)
     _init_deepseek_v41_engram_config(vllm_config)
     _normalize_mistral_large4_kv_cache_dtype(vllm_config)
