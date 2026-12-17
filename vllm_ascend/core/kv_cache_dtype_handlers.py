@@ -104,7 +104,7 @@ class Hif8AscendHandler:
 
 @register_kv_cache_dtype(NOVA_KV_CACHE_DTYPE)
 class NovaKVAscendHandler:
-    """Packed K/V indices and scales are managed by the NOVA-KV backend."""
+    """The per-layer packed spec describes the index and scale planes."""
 
     name = NOVA_KV_CACHE_DTYPE
 

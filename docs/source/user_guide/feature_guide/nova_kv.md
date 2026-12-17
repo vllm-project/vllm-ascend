@@ -59,26 +59,19 @@ vllm serve /models/Qwen3.5 \
 ```
 
 Use `--kv-cache-dtype nova_kv_2bit` or `LLM(kv_cache_dtype="nova_kv_2bit", ...)`
-to select the backend. By default, put the v2 files under `nova_kv/` in the
-local model directory. Every worker must see the same files.
+to enable compression on the native Ascend GQA backend. Place the v2 files
+and `artifact_manifest.json` in `<local-model>/nova_kv/` on every worker.
+Remove legacy NOVA-KV additional configuration from launch scripts.
+The loader checks the model configuration and per-layer digests. Legacy BF16
+v2 artifacts without a manifest trigger a warning and still undergo per-layer
+validation.
 
-To use a separate directory, append the following option to the command above.
-
-```bash
---additional-config '{"nova_kv":{"artifact_path":"/data/nova-artifacts"}}'
-```
-
-The explicit directory takes precedence. An invalid path stops startup.
-With `artifact_manifest.json`, use a local model directory. The runtime
-checks its `config.json` and each layer file against the SHA-256 digests. A matching
-configuration alone cannot establish that the weights are identical.
-Legacy v2 directories without a manifest emit a warning and retain the
-per-layer format and tensor checks. For these artifacts, a remote model ID
-requires an explicit local artifact directory.
-
-The path alone no longer enables compression. Add the dtype to existing
-launch scripts and remove calibration, window and encoder tuning options.
-`auto` and `bfloat16` without NOVA-KV options preserve native attention.
+For ModelSlim INT8 `W8A8` or `W8A8_DYNAMIC` weights use `--quantization ascend`
+and BF16 activations. Calibrate each checkpoint independently. The manifest
+must match the weight methods, recipe SHA-256 and sampled shard fingerprint.
+This fingerprint detects accidental mix-ups and is not a full integrity check.
+Checkpoints requiring a second quantizer on the same KV cache are unsupported.
+Use native KV with the same weights for quality comparisons.
 
 ## Storage and execution
 
@@ -100,8 +93,7 @@ K/V tiles on chip and skips empty attention tiles. Negative write slots denote
 padding. MTP verification exposes only the causal prefix to each query.
 
 Prefill may consume the current input chunk directly in BF16. The history is
-read from compressed pages. The general FIA path gathers history in tiles
-and uses a temporary dense K/V buffer for one request and layer. Short chunks
-can instead merge history and current-chunk attention using log-sum-exp.
-Profile peak prefill memory at the intended context length before raising
-concurrency.
+read from compressed pages in tiles of up to 8,192 tokens. The implementation
+combines the historical and current contributions by log-sum-exp, including
+the key mean correction. Short chunks can use fused decode for the prefix.
+Profile peak memory at the intended context length and concurrency.

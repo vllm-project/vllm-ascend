@@ -7,32 +7,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.ascend_config import NovaKVConfig
 from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE, is_nova_kv
 from vllm_ascend.quantization.methods.kv_cache.nova_kv import config as nova_config
-
-
-def test_compression_configuration():
-    assert NovaKVConfig(artifact_path="/artifacts").artifact_path == "/artifacts"
-
-
-@pytest.mark.parametrize(
-    "options",
-    [
-        {},
-        {"artifact_path": "  "},
-        {"capture_path": "/capture"},
-        {"artifact_path": "/books", "capture_path": "/capture"},
-        {"artifact_path": "/books", "sample_tokens": 4096},
-        {"artifact_path": "/books", "recent_tokens": 0},
-        {"artifact_path": "/books", "sink_tokens": 0},
-        {"artifact_path": "/books", "bf16_layers": []},
-        {"artifact_path": "/books", "codec_batch_size": 256},
-    ],
-)
-def test_invalid_config(options):
-    with pytest.raises((TypeError, ValueError)):
-        NovaKVConfig(**options)
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.codebook import weight_identity
 
 
 @pytest.fixture
@@ -95,8 +72,6 @@ def test_only_dtype_enables_nova(config, dtype):
     config.model_config = None
     assert not is_nova_kv(config)
     nova_config.validate_nova_kv(config)
-    with pytest.raises(ValueError, match="--kv-cache-dtype nova_kv_2bit"):
-        nova_config.validate_nova_kv(config, NovaKVConfig(artifact_path="/artifacts"))
 
 
 def test_model_dtype_and_v2_only_runtime(config):
@@ -147,18 +122,28 @@ def test_draft_configuration(config):
         nova_config.validate_nova_kv(config)
 
 
-def test_explicit_directory_wins(config, tmp_path):
-    path = tmp_path / "P8"
-    override = NovaKVConfig(artifact_path=str(path))
-    with pytest.raises(ValueError, match="P8"):
-        nova_config.validate_nova_kv(config, override)
-    path.mkdir()
-    with pytest.raises(ValueError, match="layer_01.pt"):
-        nova_config.validate_nova_kv(config, override)
-    (path / "layer_01.pt").write_bytes(b"example")
+def test_local_directory_required(config):
     config.model_config.model = "remote/model-id"
-    nova_config.validate_nova_kv(config, override)
     with pytest.raises(ValueError, match="local model"):
+        nova_config.validate_nova_kv(config)
+
+
+@pytest.mark.parametrize("method", ["W8A8", "W8A8_DYNAMIC"])
+def test_require_matching_quantized_weights(config, tmp_path, method):
+    (tmp_path / "quant_model_description.json").write_text(json.dumps({"q_proj.weight": method}))
+    weights = tmp_path / "model.safetensors"
+    weights.write_bytes(b"quantized")
+    with pytest.raises(ValueError, match="manifest"):
+        nova_config.validate_nova_kv(config)
+    info = {
+        "model_config_sha256": hashlib.sha256(b"{}").hexdigest(),
+        "layers": {"layer_01.pt": {"sha256": hashlib.sha256(b"example").hexdigest()}},
+        "weight_identity": weight_identity(tmp_path),
+    }
+    (tmp_path / "nova_kv/artifact_manifest.json").write_text(json.dumps(info))
+    nova_config.validate_nova_kv(config)
+    weights.write_bytes(b"different")
+    with pytest.raises(ValueError, match="weight identity"):
         nova_config.validate_nova_kv(config)
 
 
@@ -180,12 +165,11 @@ def test_manifest_checks(config, tmp_path):
 
 def test_draft_cache_does_not_mutate_target(config):
     config.cache_config.kv_cache_layout = "LBNHC"
-    config.additional_config = {"nova_kv": {"artifact_path": "/artifacts"}, "enable_flashcomm1": False}
+    config.additional_config = {"enable_flashcomm1": False}
     draft = copy(config)
     nova_config.configure_nova_kv_draft(config, draft)
     assert draft.cache_config.cache_dtype == "bfloat16"
     assert draft.cache_config.kv_cache_layout == "LBNHC"
     assert draft.additional_config == {"enable_flashcomm1": False}
     assert config.cache_config.cache_dtype == NOVA_KV_CACHE_DTYPE
-    assert config.additional_config["nova_kv"]["artifact_path"] == "/artifacts"
     nova_config.validate_nova_kv(draft)

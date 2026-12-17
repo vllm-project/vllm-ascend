@@ -1,32 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Runtime constraints for the NOVA-KV attention backend."""
+"""Resolve NOVA-KV deployment constraints before allocating cache pages."""
 
-import hashlib
-import json
 from copy import copy
 from pathlib import Path
 
 import torch
-from vllm.logger import logger
 
-from vllm_ascend.ascend_config import NovaKVConfig, is_draft_config_context
+from vllm_ascend.ascend_config import is_draft_config_context
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.quantization.methods.kv_cache.nova_kv import (
     MAX_CONTEXT_TOKENS,
     MAX_DECODE_REQUESTS,
     MAX_PREFILL_TOKENS,
-    NOVA_KV_CACHE_DTYPE,
     is_nova_kv,
 )
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.codebook import validate_artifacts
 from vllm_ascend.utils import enable_sp
 
 
-def artifact_directory(model, options: NovaKVConfig | None) -> Path:
-    if options is not None:
-        return Path(options.artifact_path).expanduser()
+def artifact_directory(model) -> Path:
     model_dir = Path(model.model)
     if not model_dir.is_dir():
-        raise ValueError("NOVA-KV requires a local model directory or an explicit nova_kv.artifact_path")
+        raise ValueError("NOVA-KV requires a local model directory with nova_kv/ artifacts")
     return model_dir / "nova_kv"
 
 
@@ -35,8 +30,6 @@ def configure_nova_kv_draft(target, draft) -> None:
     if is_nova_kv(target):
         draft.cache_config = copy(draft.cache_config)
         draft.cache_config.cache_dtype = "bfloat16"
-        draft.additional_config = dict(draft.additional_config or {})
-        draft.additional_config.pop("nova_kv", None)
 
 
 def _full_attention_files(text) -> set[str]:
@@ -55,41 +48,7 @@ def _full_attention_files(text) -> set[str]:
     return {f"layer_{i:02d}.pt" for i in layers}
 
 
-def _validate_artifacts(model, directory: Path) -> None:
-    if not directory.is_dir():
-        raise ValueError(f"NOVA-KV artifact directory does not exist: {directory}")
-    expected = _full_attention_files(model.hf_text_config)
-    found = {path.name for path in directory.glob("layer_*.pt") if path.is_file()}
-    if found != expected:
-        raise ValueError(
-            f"NOVA-KV layer mismatch in {directory}: missing {sorted(expected - found)}, "
-            f"unexpected {sorted(found - expected)}"
-        )
-    manifest = directory / "artifact_manifest.json"
-    if not manifest.exists():
-        logger.warning_once(
-            "NOVA-KV: no artifact_manifest.json in %s. Loading legacy v2 files without digests.", directory
-        )
-        return
-    report = json.loads(manifest.read_text(encoding="utf-8"))
-    if not isinstance(report, dict) or not isinstance(report.get("layers"), dict) or set(report["layers"]) != expected:
-        raise ValueError(f"NOVA-KV layer mismatch in {manifest}")
-    config_path = Path(model.model) / "config.json"
-    if (
-        not config_path.is_file()
-        or report.get("model_config_sha256") != hashlib.sha256(config_path.read_bytes()).hexdigest()
-    ):
-        raise ValueError(f"NOVA-KV model config.json missing or checksum mismatch for {manifest}")
-    for name in sorted(expected):
-        info = report["layers"][name]
-        if (
-            not isinstance(info, dict)
-            or info.get("sha256") != hashlib.sha256((directory / name).read_bytes()).hexdigest()
-        ):
-            raise ValueError(f"NOVA-KV checksum mismatch for {directory / name}")
-
-
-def _validate_model(config) -> None:
+def _validate_gqa_model(config) -> None:
     model = config.model_config
     text = model.hf_text_config
     if getattr(text, "model_type", None) != "qwen3_5_text":
@@ -148,14 +107,13 @@ def _validate_runtime(config) -> None:
         raise ValueError("NOVA-KV requires synchronous scheduling and pipeline parallel size 1")
 
 
-def validate_nova_kv(config, options: NovaKVConfig | None = None) -> None:
+def validate_nova_kv(config) -> None:
     """Validate only the target once the platform has resolved graph modes."""
     if is_draft_config_context():
         return
     if not is_nova_kv(config):
-        if isinstance(options, NovaKVConfig):
-            raise ValueError(f"nova_kv.artifact_path requires --kv-cache-dtype {NOVA_KV_CACHE_DTYPE}")
         return
     _validate_runtime(config)
-    _validate_model(config)
-    _validate_artifacts(config.model_config, artifact_directory(config.model_config, options))
+    _validate_gqa_model(config)
+    model = config.model_config
+    validate_artifacts(model, artifact_directory(model), _full_attention_files(model.hf_text_config))

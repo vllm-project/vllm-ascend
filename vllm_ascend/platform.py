@@ -478,7 +478,7 @@ class NPUPlatform(Platform):
                 for flag in ("use_mla", "use_sparse", "use_compress", "use_pcp")
             ):
                 raise ValueError("NOVA-KV requires dense decoder attention without context parallelism")
-            backend = "vllm_ascend.attention.attention_nova_kv.NovaKVAttentionBackend"
+            backend = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
         else:
             backend = cls._select_attn_backend_cls(attn_selector_config)
         # Upstream rejects a dtype the selected backend cannot store from
@@ -940,7 +940,7 @@ class NPUPlatform(Platform):
         _update_compilation_modes(vllm_config, ascend_config)
         from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv
 
-        validate_nova_kv(vllm_config, getattr(ascend_config, "nova_kv", None))
+        validate_nova_kv(vllm_config)
 
         # 7.Recompute cudagraph sizes and setup compile backend (vllm_config).
         _setup_compile_backend(

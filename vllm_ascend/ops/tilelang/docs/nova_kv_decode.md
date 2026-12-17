@@ -13,8 +13,8 @@ back to the model basis. No persistent dense history is allocated.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `query` | Input | Projected queries | FP32 | Grouped or packed projection |
-| `mean` | Input | Mean contribution for unpacked queries | FP32 | Per query row, optional for packed projection |
+| `query` | Input | Projected queries | FP32 | Grouped projection |
+| `mean` | Input | Key mean contribution | FP32 | Per query row |
 | `views` | Input | Two index planes and one scale plane | UINT8, BF16 | [pages, heads, 64 or 3, page size] |
 | `books` | Input | Independent K/V center tables | FP16 | [2 × heads, 64, 256, 4] |
 | `table` | Input | Logical to physical pages | INT32 | [batch, blocks] |

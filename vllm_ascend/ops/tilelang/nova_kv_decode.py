@@ -39,31 +39,6 @@ def _build_prepare(batch_heads, groups, block_q, active_rows):
 
 
 @tilelang.jit(target="ascend")
-def _build_prepare_projection(batch, heads, groups, block_q, active_rows):
-    rows = block_q // 2
-
-    @T.prim_func
-    def main(
-        PROJECTION: T.Buffer((heads, batch, groups, 272), "float32"),
-        PADDED: T.Buffer((batch * heads, block_q, 256), "float16"),
-        PADDED_MEAN: T.Buffer((batch * heads, block_q), "float32"),
-    ):
-        with T.Kernel(batch * heads) as bh, T.SimtVF(threads=128):
-            request = bh // heads
-            head = bh % heads
-            for g, d in T.Parallel(block_q, 256):
-                source = g // rows * active_rows + g % rows
-                valid = (g % rows < active_rows) & (source < groups)
-                PADDED[bh, g, d] = T.if_then_else(valid, T.Cast("float16", PROJECTION[head, request, source, d]), 0.0)
-            for g in T.Parallel(block_q):
-                source = g // rows * active_rows + g % rows
-                valid = (g % rows < active_rows) & (source < groups)
-                PADDED_MEAN[bh, g] = T.if_then_else(valid, PROJECTION[head, request, source, 256], 0.0)
-
-    return main
-
-
-@tilelang.jit(target="ascend")
 def _build_merge(batch, heads, groups, splits, split_tokens, block_q, active_rows, valid_splits_only, reuse_weights):
     batch_heads = batch * heads
 
@@ -494,7 +469,6 @@ class NovaKVDecodeKernel:
         split_tokens=1024,
         query_tile=_QUERY_TILE,
         use_query_ends=False,
-        packed_projection=False,
         balance_mtp=True,
         skip_interior_mask=True,
         valid_splits_only=True,
@@ -530,7 +504,6 @@ class NovaKVDecodeKernel:
         self.batch, self.heads, self.groups = batch, heads, groups
         self.query_tile = query_tile
         self.use_query_ends = use_query_ends
-        self.packed_projection = packed_projection
         is_mtp3_gqa6 = use_query_ends and groups == 24 and query_tile == 32
         active_rows = 12 if is_mtp3_gqa6 and balance_mtp else query_tile // 2
         self.valid_splits_only = is_mtp3_gqa6 and valid_splits_only
@@ -563,10 +536,7 @@ class NovaKVDecodeKernel:
             stages,
             num_blocks,
         )
-        if self.packed_projection:
-            self.prepare = _build_prepare_projection(batch, heads, groups, query_tile, active_rows)
-        else:
-            self.prepare = _build_prepare(batch * heads, groups, query_tile, active_rows)
+        self.prepare = _build_prepare(batch * heads, groups, query_tile, active_rows)
         self.merge = _build_merge(
             batch,
             heads,
@@ -595,10 +565,7 @@ class NovaKVDecodeKernel:
                 raise ValueError("Grouped NOVA-KV verify requires one causal end per padded query row")
         elif query_ends is None:
             query_ends = self.query_ends
-        if self.packed_projection:
-            self.prepare(query.view(self.heads, self.batch, self.groups, 272), self.query, self.mean)
-        else:
-            self.prepare(query.reshape(-1, self.groups, 256), mean.reshape(-1, self.groups), self.query, self.mean)
+        self.prepare(query.reshape(-1, self.groups, 256), mean.reshape(-1, self.groups), self.query, self.mean)
         key, value, scales = views
         self.kernel(
             self.query,

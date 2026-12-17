@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu
@@ -68,6 +68,11 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import NovaKVGQACacheSpec
+
+if TYPE_CHECKING:
+    from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import NovaKVGQA
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
@@ -284,6 +289,8 @@ class AscendMetadata:
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
+    is_prefilling: list[bool] | None = None
+    graph_verify_query_len: int = 0
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
@@ -299,6 +306,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
     # length that will be pulled into the front of the batch.
     reorder_batch_threshold: int = 1
     metadata_cls: type[AscendMetadata] = AscendMetadata
+    _packed_nova = False
 
     def __init__(
         self,
@@ -309,6 +317,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.vllm_config = vllm_config
+        self._packed_nova = isinstance(kv_cache_spec, NovaKVGQACacheSpec)
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_size > 1
         self.model_config = vllm_config.model_config
@@ -341,6 +350,11 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         vllm_config: VllmConfig,
         kv_cache_spec: AttentionSpec,
     ) -> AttentionCGSupport:
+        if isinstance(kv_cache_spec, NovaKVGQACacheSpec):
+            spec = vllm_config.speculative_config
+            if spec is not None and spec.method == "mtp":
+                return AttentionCGSupport.UNIFORM_BATCH
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
         # Explicit override in case the underlying builder specialized this getter.
         # @override omitted only because of mypy limitation due to type variable.
         return AttentionCGSupport.ALWAYS
@@ -483,9 +497,20 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             causal=causal,
             model_runner_type=self.model_config.runner_type,
         )
+        if self._packed_nova:
+            # The graph writes through the full slot vector, including -1 padding.
+            attn_metadata.slot_mapping = common_attn_metadata.slot_mapping
+            if self.speculative_config is not None and is_prefilling is not None:
+                attn_metadata.is_prefilling = is_prefilling[: common_attn_metadata.num_reqs].tolist()
         if pcp_shard_slot_mapping is not None:
             self._finalize_pcp_metadata(attn_metadata, pcp_shard_slot_mapping)
         return attn_metadata
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        metadata = super().build_for_cudagraph_capture(common_attn_metadata)
+        if self._packed_nova and self.speculative_config is not None and (metadata.max_query_len or 1) > 1:
+            metadata.graph_verify_query_len = metadata.max_query_len
+        return metadata
 
     def _finalize_pcp_metadata(
         self,
@@ -590,6 +615,8 @@ class PAParamProvider:
 
 
 class AscendAttentionBackendImpl(AttentionImpl):
+    nova_gqa: "NovaKVGQA | None" = None
+
     def __init__(
         self,
         num_heads: int,
@@ -640,10 +667,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.is_kv_producer = (
             self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.is_kv_producer
         )
-        self._init_kv_cache_dtype(kv_cache_dtype, logits_soft_cap)
+        self.sinks = sinks
+        if kv_cache_dtype == NOVA_KV_CACHE_DTYPE:
+            from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import NovaKVGQA
+
+            self.nova_gqa = NovaKVGQA(self, logits_soft_cap)
+            self.kv_cache_dtype = torch.uint8
+            self.enable_c8_quant = False
+        else:
+            self._init_kv_cache_dtype(kv_cache_dtype, logits_soft_cap)
         self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
         self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
-        self.sinks = sinks
         self.layerIndex = 0
         # Some mixed-attention models cannot rely on the iteration order of
         # attn_metadata during graph replay. Record the captured layer name only
@@ -1316,6 +1350,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         kv_cache: list[torch.Tensor],
         slot_mapping: torch.Tensor,
     ) -> None:
+        if self.nova_gqa is not None:
+            raise NotImplementedError("NOVA-KV requires the cache update inside forward")
         if self.attn_type in (AttentionType.ENCODER_ONLY):
             return
 
@@ -1479,6 +1515,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("fused output quantization is not yet supported for AscendAttentionBackendImpl")
 
+        if self.nova_gqa is not None:
+            return self.nova_gqa.forward(layer, query, key, value, kv_cache, attn_metadata, output)
         assert layer._k_scale_float == 1.0 and layer._v_scale_float == 1.0
         num_tokens = query.shape[0]
         if attn_metadata is None:

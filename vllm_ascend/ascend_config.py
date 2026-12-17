@@ -45,17 +45,6 @@ _MEGA_MOE_SUPPORTED = None
 
 
 @config(config=ConfigDict(frozen=True, extra="forbid"))
-class NovaKVConfig:
-    """Optional artifact directory override for --kv-cache-dtype nova_kv_2bit."""
-
-    artifact_path: str
-
-    def __post_init__(self):
-        if not self.artifact_path.strip():
-            raise ValueError("NOVA-KV requires a non-empty artifact_path")
-
-
-@config(config=ConfigDict(frozen=True, extra="forbid"))
 class EngramOffloadConfig:
     """A shared MemFabric pool spanning independent prefill/decode engines.
 
@@ -834,7 +823,6 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
-    nova_kv: NovaKVConfig | None = None
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;

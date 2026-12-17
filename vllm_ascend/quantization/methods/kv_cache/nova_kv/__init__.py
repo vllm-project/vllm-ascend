@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NOVA-KV inference limits and packed cache codec."""
+"""NOVA-KV inference limits and vector quantization constants."""
 
 from vllm_ascend.quantization.quant_type import NOVA_KV_CACHE_DTYPE
+
+GROUP_SIZE = 4
+CODEBOOK_SIZE = 256
+SCALE_FLOOR = 1e-8
 
 MAX_DECODE_REQUESTS = 32
 MAX_CONTEXT_TOKENS = 262144

@@ -108,6 +108,8 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import NovaKVGQACacheSpec
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -246,13 +248,16 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         elif full_attention and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
+        # A draft can share the same backend but have a different effective dtype.
+        if full_attention and getattr(attn_module, "kv_cache_dtype", None) == NOVA_KV_CACHE_DTYPE:
+            spec = NovaKVGQACacheSpec.from_spec(spec)
         kv_cache_spec[layer_name] = spec
         is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
         if (
             isinstance(spec, AttentionSpec)
             and not is_hisparse_mla
             and getattr(attn_module, "align_kv_cache_with_mamba", True)
-            and getattr(attn_module.get_attn_backend(), "uses_nova_kv_cache", False) is not True
+            and not isinstance(spec, NovaKVGQACacheSpec)
         ):
             attention_layer_names.append(layer_name)
             continue
@@ -1627,7 +1632,7 @@ def can_use_unified_kv_cache(
     if additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
     return not any(
-        getattr(spec, "store_on_host", False)
+        getattr(spec, "store_on_host", False) or isinstance(spec, NovaKVGQACacheSpec)
         for group in kv_cache_groups
         for spec in get_group_layer_layouts(group).values()
     )
@@ -1838,12 +1843,6 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
-            if getattr(group.backend, "uses_nova_kv_cache", False):
-                kv_caches[layer_name] = group.backend.reshape_cache(
-                    kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
-                )
-                continue
-
             if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
                 kv_caches[layer_name] = _reshape_packed_attention_cache(
                     kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
