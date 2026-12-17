@@ -10,6 +10,7 @@ The revision columns identify the software used for each run. The Doc column lin
 
 | Model | Support | Supported Hardware | Verified vLLM revision | Verified vLLM Ascend revision | Validation scope | Doc |
 | --- | --- | --- | --- | --- | --- | --- |
+| `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` | Verified | One Ascend 950DT | [`c5e0ae8`](https://github.com/vllm-project/vllm/commit/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51) | [`957536a`](https://github.com/vllm-project/vllm-ascend/commit/957536a33495f1dfaced371a2a512f91324e8bf9) | BF16 eager, TP=1, per-question text decisions via `/v1/systemone` and `/v1/decisions`, with Transformers 5.23.0 | [Nemotron validation](#nemotron-35-decision-8b) |
 | `Cloudflare/clef` | Verified | One Ascend 950DT | [`24420b7`](https://github.com/vllm-project/vllm/commit/24420b7a341af37a9bc3186e6fc6062512e0aa58) | Revision not recorded | BF16 text and image decisions | [CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
 | `Cloudflare/clef-flash` | Verified | One Ascend 950DT | [`24420b7`](https://github.com/vllm-project/vllm/commit/24420b7a341af37a9bc3186e6fc6062512e0aa58) | [`ae8900c`](https://github.com/vllm-project/vllm-ascend/commit/ae8900c0dd9add859daa8dec638b6cc3847b8485) | BF16 text and image decisions with PIECEWISE graph replay | [CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
 | `Cloudflare/clef-omni` | Verified | One Ascend 950DT | [`62d4bc3c7e`](https://github.com/vllm-project/vllm/commit/62d4bc3c7e) | [`50d1866ba7`](https://github.com/vllm-project/vllm-ascend/commit/50d1866ba7) (r207 nightly) | BF16 eager, TP=1, with text, PNG image, WAV audio, and MP4 video | [CLEF-Omni validation](https://github.com/vllm-project/vllm-ascend/pull/24136) |
@@ -36,6 +37,24 @@ describes the request format, question types, and limits. The accepted media fie
 
 The optional [DiffusionGemma validation](https://github.com/vllm-project/vllm-ascend/pull/22665)
 exposes `POST /v1/systemone` for DiffusionGemma.
+
+### Nemotron 3.5 Decision 8B
+
+The BF16 checkpoint uses bidirectional encoder-only attention for each question.
+The validated mode uses one read per question. Packed reads require a FlashAttention backend and return HTTP 400 on the tested Ascend backend.
+Use an environment that supplies Transformers 5.23.0 and the vLLM revision in the table.
+
+```bash
+vllm serve nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 \
+    --revision 23d5cfcfa6df559b92b1d4be81c7d980055f829e \
+    --served-model-name nemotron-decision --dtype bfloat16 --enforce-eager \
+    --max-model-len 32768 --max-num-batched-tokens 32768 --max-num-seqs 32 \
+    --no-enable-chunked-prefill --no-enable-prefix-caching
+```
+
+The public JevBench split at `609a664e` returned 211/231 correct (91.34%), matching the aggregate published by NVIDIA for BF16 with separate question reads on RTX PRO 6000. All 231 requests completed.
+A separate comparison against the checkpoint's Transformers BF16 implementation matched the top option on 48/48 questions, with a maximum absolute option-probability difference of 0.01645.
+[NVIDIA model card](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)
 
 To serve CLEF-Omni with the validated settings, run the following command and send requests to `POST /v1/systemone`.
 
