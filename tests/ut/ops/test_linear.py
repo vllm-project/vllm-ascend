@@ -144,6 +144,61 @@ class TestAscendUnquantizedLinearMethod(TestBase):
         torch.testing.assert_close(layer.weight_fp32, weight.to(torch.float32))
         mock_format_cast.assert_not_called()
 
+    @patch("vllm_ascend.ascend_config.get_ascend_config")
+    def test_bf16_pretrans_linear_in_place_and_numeric_parity(self, mock_get_config):
+        mock_cfg = MagicMock()
+        mock_cfg.enable_bf16_pretrans_linear = True
+        mock_get_config.return_value = mock_cfg
+
+        layer = torch.nn.Module()
+        layer.prefix = "model.layers.0.linear_attn.in_proj_ba"
+        orig_w = (torch.randn(64, 2048) * 0.05).to(torch.bfloat16)
+        layer.weight = torch.nn.Parameter(orig_w.clone(), requires_grad=False)
+        layer.precast_fp32_weight = False
+        layer.skip_weight_nz_conversion = False
+
+        self.method.process_weights_after_loading(layer)
+        self.assertTrue(getattr(layer, "_ascend_weight_pretransposed", False))
+        self.assertEqual(tuple(layer.weight.shape), (2048, 64))
+
+        x = (torch.randn(4, 2048) * 0.5).to(torch.bfloat16)
+        bias = (torch.randn(64) * 0.1).to(torch.bfloat16)
+        torch.testing.assert_close(
+            linear.unquantized_gemm_pretrans(x, layer.weight, None),
+            torch.nn.functional.linear(x, orig_w, None),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        torch.testing.assert_close(
+            linear.unquantized_gemm_pretrans(x, layer.weight, bias),
+            torch.nn.functional.linear(x, orig_w, bias),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        self.assertFalse(linear._should_cast_pretrans_weight_nz(layer.weight))
+        self.assertTrue(linear._should_cast_pretrans_weight_nz(torch.empty(4096, 2048, dtype=torch.bfloat16)))
+
+    @patch("vllm_ascend.ascend_config.get_ascend_config")
+    def test_bf16_pretrans_linear_respects_skips(self, mock_get_config):
+        mock_cfg = MagicMock()
+        mock_cfg.enable_bf16_pretrans_linear = True
+        mock_get_config.return_value = mock_cfg
+
+        for prefix, dtype, skip_nz in (
+            ("model.layers.0.mlp.shared_expert.gate_up_proj", torch.bfloat16, False),
+            ("model.layers.0.linear_attn.out_proj", torch.float16, False),
+            ("model.layers.0.linear_attn.out_proj", torch.bfloat16, True),
+        ):
+            layer = torch.nn.Module()
+            layer.prefix = prefix
+            layer.weight = torch.nn.Parameter(torch.randn(64, 128, dtype=dtype), requires_grad=False)
+            layer.precast_fp32_weight = False
+            layer.skip_weight_nz_conversion = skip_nz
+            with patch("vllm_ascend.ops.linear.maybe_trans_nz", side_effect=lambda w: w):
+                self.method.process_weights_after_loading(layer)
+            self.assertFalse(getattr(layer, "_ascend_weight_pretransposed", False))
+            self.assertEqual(tuple(layer.weight.shape), (64, 128))
+
 
 class TestShouldReshapeWoATo3d(unittest.TestCase):
     """Tests for _should_reshape_wo_a_to_3d — DSV4 wo_a 3D layout decision."""

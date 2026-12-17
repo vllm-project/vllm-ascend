@@ -451,6 +451,11 @@ class RlConfig:
                 ascend_config.weight_nz_mode,
             )
         ascend_config.weight_nz_mode = 0
+        if ascend_config.enable_bf16_pretrans_linear:
+            logger.warning(
+                "RL config requires enable_bf16_pretrans_linear=False; disabling AscendConfig.enable_bf16_pretrans_linear."
+            )
+        ascend_config.enable_bf16_pretrans_linear = False
 
         from vllm_ascend.platform import _disable_expandable_segments
 
@@ -716,6 +721,7 @@ class AscendConfig:
             "torch_npu_profiler_with_stack": false,
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
+            "enable_bf16_pretrans_linear": false,
             "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
@@ -889,6 +895,10 @@ class AscendConfig:
     torch_npu_profiler_with_stack: bool = False
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
+    # Opt-in pure-BF16 in-place weight pre-transposition (N, K) -> (K, N) for
+    # AscendUnquantizedLinearMethod so matmul executes with transB=False (tNZ for
+    # large shapes, contiguous tND for smaller shapes) at zero extra HBM overhead.
+    enable_bf16_pretrans_linear: bool = False
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
     npu_op_timeout_seconds: int = Field(default=60, ge=1)
