@@ -23,6 +23,9 @@ Post a comment on the PR specifying which test paths to run:
 /ci e2e [test-path-1] [test-path-2] ...
 ```
 
+- The PR must carry one of the `ready-precise`, `ready-a5`, or `main2main` labels
+  before `/ci e2e` can run; otherwise the bot rejects the request without
+  allocating NPU runners.
 - Each path must be a valid pytest path under `tests/e2e/pull_request/<subdir>/`;
   paths from other directories (for example `tests/e2e/nightly/`) are rejected.
 - Multiple paths can be listed in a single comment, separated by spaces.

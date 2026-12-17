@@ -688,15 +688,18 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
             True,
             id="target-token-scoring",
         ),
+        pytest.param(None, True, id="return-routed-experts"),
     ],
 )
-def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, sampling_params, keeps_rows):
+def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, request, sampling_params, keeps_rows):
     monkeypatch.setattr(AscendModelState, "add_request", lambda *args: None)
     model_state = EngramModelState.__new__(EngramModelState)
     model_state.decoder_replay_state = state
     model_state._replay_start_np = np.zeros(4, dtype=np.int32)
+    if request.node.callspec.id == "return-routed-experts":
+        model_state.vllm_config = SimpleNamespace(aux_output_config=SimpleNamespace(enable_return_routed_experts=True))
     state.keeps_rows[1] = True
-    request = SimpleNamespace(replay_start=7, sampling_params=sampling_params)
-    model_state.add_request(1, request)
+    req_data = SimpleNamespace(replay_start=7, sampling_params=sampling_params)
+    model_state.add_request(1, req_data)
     assert state.keeps_rows[1] == keeps_rows
     assert model_state._replay_start_np[1] == 7

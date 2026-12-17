@@ -65,7 +65,7 @@ class LmheadTPDraftSamplingMixin:
             self._lmhead_pad_size = previous
 
     def _lmhead_tp_validate_draft_sampling(self) -> None:
-        """Fail unsupported draft sampling at construction, not first use."""
+        """Validate LM-head TP only for workers that sample drafts."""
         if not lmhead_tp_enable():
             return
         if not self._lmhead_tp_sample_draft_supported:

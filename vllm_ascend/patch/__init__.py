@@ -339,26 +339,6 @@
 #    Future Plan:
 #       1. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
 #
-# ** File: platform/patch_mega_aot.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.envs.environment_variables["VLLM_USE_MEGA_AOT_ARTIFACT"]`
-#    Why:
-#       vLLM enables Mega AOT artifacts by default on newer PyTorch releases,
-#       but AscendCompiler does not return serializable Inductor artifacts.
-#       Cached models can therefore reload with missing subgraph callables.
-#    How:
-#       Disable the existing Mega AOT getter for the lifetime of each Ascend
-#       process, before cache hashing and compilation. Keep ordinary FX-based
-#       AOT caching and graph execution enabled. This is a startup-only,
-#       idempotent registry override, with no per-request state or toggling.
-#    Related PR (if no, explain why):
-#       No upstream fix is linked; this provides the Ascend compatibility guard
-#       while compiler-aware fallback needs an upstream design.
-#    Future Plan:
-#       Add compiler capability checks and complete-artifact validation to
-#       upstream vLLM, then remove this override once supported versions use
-#       the FX-based fallback for compilers without Mega AOT serialization.
-#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
@@ -767,7 +747,9 @@
 #   `worker/patch_attn_utils.py` installs it onto
 #   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
 #   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
-#   directly.
+#   directly. Known unpackers and opted-in layers use their own hooks.
+#   Other layers use a registered `kv_cache_adapter` or receive the views
+#   by direct assignment.
 #
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
