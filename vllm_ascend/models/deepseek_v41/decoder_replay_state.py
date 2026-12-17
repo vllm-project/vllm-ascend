@@ -16,11 +16,16 @@ from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.utils import CpuGpuBuffer
-from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run
+from vllm_ascend.ascend_forward_context import (
+    get_dp_draft_vote,
+    get_mc2_mask,
+    get_mrv2_in_profile_run,
+    should_skip_dp_execution_sync,
+    should_skip_dp_replay_sync,
+)
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -348,10 +353,10 @@ class DecoderReplayState:
         if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
             return
 
-        # Compaction requires coordinated execution lengths across DP replicas.
+        # A global coordination bypass does not opt into rank-local replay.
         parallel = self.config.parallel_config
         if parallel.data_parallel_size > 1 and (
-            should_skip_allreduce_across_dp_group(self.config) or should_skip_dp_coordination()
+            should_skip_allreduce_across_dp_group(self.config) or should_skip_dp_execution_sync()
         ):
             return
 
@@ -380,7 +385,7 @@ class DecoderReplayState:
         if not any_replica_compacts:
             return
 
-        # A peer compacted its batch; only update the cross-DP token counts locally.
+        # Untrimmed peers and idle ranks only need the replay context.
         # Keep rows unset to reuse attention metadata, including dummy PCP contexts
         # that need not provide token ownership indices.
         self.layers.context_factory = self.forward_context
@@ -494,6 +499,11 @@ class DecoderReplayState:
         if dp_size == 1:
             return plan.requires_compaction, plan.skip_all_local
 
+        if should_skip_dp_replay_sync(self.config):
+            # Without a global skip vote, keep the fallback row so all EP ranks
+            # enter the decoder. Idle ranks still need to mask their dummy rows.
+            return plan.requires_compaction or plan.replay_inputs.batch.is_dummy, False
+
         dp_group = get_dp_group()
         # Each rank writes its own column; reduction shares all replicas' values.
         # Row 0 packs bit flags (compact / skip / dummy); row 1 records padded lengths.
@@ -502,9 +512,18 @@ class DecoderReplayState:
             | (_DP_FLAG_SKIP if plan.skip_all_local else 0)
             | (_DP_FLAG_DUMMY if plan.replay_inputs.batch.is_dummy else 0)
         )
-        replica_info = torch.zeros((2, dp_size), dtype=torch.int32)
-        replica_info[:, dp_group.rank_in_group] = torch.tensor([flags, plan.num_tokens], dtype=torch.int32)
+        values = [flags, plan.num_tokens]
+        metadata = get_dp_draft_vote()
+        if metadata is not None:
+            assert metadata.skip_drafts is not None
+            values.extend((metadata.skip_drafts, plan.replay_inputs.batch.num_reqs))
+        replica_info = torch.zeros((len(values), dp_size), dtype=torch.int32)
+        replica_info[:, dp_group.rank_in_group] = torch.tensor(values, dtype=torch.int32)
         dist.all_reduce(replica_info, group=dp_group.cpu_group)
+        if metadata is not None:
+            # Match MRv2 dispatch even when no rank needs compaction.
+            metadata.skip_drafts = bool(replica_info[2].all())
+            metadata.num_reqs = int(replica_info[3].max())
         self.dp_tokens = replica_info[1]
         any_compacts = bool((replica_info[0] & _DP_FLAG_COMPACT).any())
         skip_all_global = bool(

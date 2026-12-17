@@ -10,6 +10,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 
+from vllm_ascend.ascend_forward_context import skip_dp_batch_metadata
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, MooncakePushConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
@@ -38,7 +39,6 @@ def _enable_dp(state, monkeypatch, peer_flags: int, peer_tokens: int = 4):
     state.config.parallel_config.data_parallel_size, state.config.parallel_config.tensor_parallel_size = 2, 4
     state.rows = torch.zeros(256, dtype=torch.int64)
     monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda _: False)
-    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: False)
     monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=object()))
     peer = torch.tensor([peer_flags, peer_tokens], dtype=torch.int32)
     monkeypatch.setattr(replay_mod.dist, "all_reduce", lambda t, group=None: t.__setitem__((slice(None), 1), peer))
@@ -194,6 +194,16 @@ def test_dp_skip_coordination(state, monkeypatch, peer_flags, local_dummy, expec
     assert (state.num_actual_tokens, state.num_tokens, state.dp_tokens.tolist()) == (1, 4, [4, 4])
     assert state.layers.rows is not None and state.layers.rows.numel() == 4
     assert state._gather.call_args.kwargs["decoder_replay_floor"].tolist() == [199]
+
+
+def test_local_replay_keeps_fallback_row_without_global_vote(state, monkeypatch):
+    _enable_dp(state, monkeypatch, peer_flags=C | S)
+    state.config.speculative_config = SimpleNamespace(prefill_context_kv_only=True)
+    with skip_dp_batch_metadata():
+        state.prepare(_chunk(200, 200, 500), CUDAGraphMode.NONE)
+    assert not state.layers.skip_decoder and state.dp_tokens is None
+    assert state.num_actual_tokens == 1
+    state._gather.assert_called_once()
 
 
 @pytest.mark.parametrize(("q", "seq", "padded", "runs_as_decode"), [(5, 305, 8, None), (1, 301, 4, True)])

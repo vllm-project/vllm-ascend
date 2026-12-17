@@ -67,10 +67,12 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
+    get_mrv2_in_profile_run,
     override_mrv2_in_profile_run,
     select_moe_comm_method,
     set_mc2_mask,
     set_mc2_tokens_capacity,
+    skip_dp_batch_metadata,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -159,6 +161,45 @@ from vllm_ascend.worker.v2.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
+
+
+@contextmanager
+def _dp_coordination_context(runner: "NPUModelRunner", scheduler_output: SchedulerOutput, *, is_profile: bool):
+    config = runner.vllm_config
+    local_batch = (
+        not is_profile
+        and getattr(runner.model_state, "supports_local_dp_batch", False)
+        and not get_mrv2_in_profile_run()
+    )
+    # Reduced LMHead padding needs synchronized token buckets even with MC2.
+    if not should_skip_allreduce_across_dp_group(
+        config, includes_draft_vote=True, local_batch=local_batch
+    ) or requires_lmhead_dp_sync(config):
+        yield
+        return
+    if not local_batch:
+        with skip_dp_coordination():
+            yield
+        return
+
+    # Use the configured draft width because per-step scheduling can differ across ranks.
+    spec = config.speculative_config
+    needs_vote = spec is not None and spec.speculator_config.num_scheduled_spec_tokens > 0
+    skip_drafts = scheduler_output.skip_drafts if needs_vote else None
+    with skip_dp_batch_metadata(skip_drafts) as vote:
+        yield
+
+    # Replay completes the upstream DP vote before sampling.
+    state = runner.execute_model_state
+    if vote is None or state is None:
+        return
+    sync = state.dp_sync_state
+    assert sync is not None and vote.skip_drafts is not None and vote.num_reqs is not None
+    if sync.skip_drafts != vote.skip_drafts or sync.num_reqs != vote.num_reqs:
+        runner.execute_model_state = state._replace(
+            dp_sync_state=replace(sync, skip_drafts=vote.skip_drafts, num_reqs=vote.num_reqs),
+            num_spec_tokens_to_schedule=0 if vote.skip_drafts else scheduler_output.num_spec_tokens_to_schedule,
+        )
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -844,18 +885,9 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
-        # Reduced LMHead padding needs synchronized token buckets for V2,
-        # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
-        # DCP>1 retains full capacity and the original coordination policy.
-        # TODO: Merge the requires_lmhead_dp_sync interface into
-        # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
-            self.vllm_config, includes_draft_vote=True
-        ) and not requires_lmhead_dp_sync(self.vllm_config)
-        dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        with _dp_coordination_context(self, scheduler_output, is_profile=is_profile):
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None

@@ -3,9 +3,11 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, SpeculativeConfig
 
 from vllm_ascend import ascend_forward_context as afc
+from vllm_ascend import utils
+from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -283,6 +285,78 @@ def test_select_moe_comm_method_uses_deepgemm_across_mc2_threshold(monkeypatch, 
     config = _make_vllm_config()
     config.kernel_config = SimpleNamespace(moe_backend="deep_gemm_mega_moe")
     assert afc.select_moe_comm_method(tokens, config) == MoECommType.FUSED_MC2
+
+
+@pytest.fixture
+def megamoe_producer(monkeypatch):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, deepgemm_mega_moe=True)
+    config = _make_vllm_config(max_num_batched_tokens=8192)
+    config.kernel_config = SimpleNamespace(moe_backend="deep_gemm_mega_moe")
+    config.parallel_config.data_parallel_size = 8
+    config.kv_transfer_config = SimpleNamespace(is_kv_consumer=False, is_kv_producer=True)
+    config.speculative_config = None
+    ascend = SimpleNamespace(
+        get_mc2_comm_alg=lambda: "fullmesh",
+        scheduler_config=config.scheduler_config,
+        finegrained_tp_config=FinegrainedTPConfig(),
+    )
+    monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
+    monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
+    return config
+
+
+@pytest.mark.parametrize("consumer", [None, False, True], ids=["standalone", "producer", "consumer"])
+def test_local_dp_batch_role(megamoe_producer, consumer):
+    config = megamoe_producer
+    config.kv_transfer_config = None if consumer is None else SimpleNamespace(is_kv_consumer=consumer)
+    local_batch = utils.can_use_local_dp_batch(config)
+    assert local_batch is (not consumer)
+    assert utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True, local_batch=local_batch)
+    assert utils.should_skip_allreduce_across_dp_group(config) is bool(consumer)
+
+
+@pytest.mark.parametrize(
+    "section, field, value",
+    [
+        ("model_config", "enforce_eager", False),
+        ("compilation_config", "cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE),
+        ("parallel_config", "enable_expert_parallel", False),
+        ("kernel_config", "moe_backend", "auto"),
+        (None, "lora_config", SimpleNamespace()),
+    ],
+)
+def test_local_dp_batch_requires_safe_dispatch(megamoe_producer, monkeypatch, section, field, value):
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: False)
+    target = getattr(megamoe_producer, section) if section else megamoe_producer
+    setattr(target, field, value)
+    assert not utils.should_skip_allreduce_across_dp_group(
+        megamoe_producer, includes_draft_vote=True, local_batch=utils.can_use_local_dp_batch(megamoe_producer)
+    )
+
+
+@pytest.mark.parametrize("case", ["dspark", "dflash", "eagle", "standalone", "custom"])
+def test_parallel_draft_replay_vote(megamoe_producer, monkeypatch, case):
+    config = megamoe_producer
+    if case == "standalone":
+        config.kv_transfer_config = None
+    # Use upstream method resolution without loading a draft checkpoint.
+    spec = object.__new__(SpeculativeConfig)
+    spec.method = case if case in ("dflash", "eagle") else "dspark"
+    spec.custom_method = "custom" if case == "custom" else None
+    spec.draft_model_config = SimpleNamespace()
+    config.speculative_config = spec
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
+    local_batch = utils.can_use_local_dp_batch(config)
+    assert utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True, local_batch=local_batch) is (
+        case in ("dspark", "dflash")
+    )
+    assert not utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True)
+
+
+def test_local_dp_batch_requires_ep_support(megamoe_producer, monkeypatch):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, deepgemm_mega_moe=False)
+    assert not utils.can_use_local_dp_batch(megamoe_producer)
 
 
 @pytest.mark.parametrize(

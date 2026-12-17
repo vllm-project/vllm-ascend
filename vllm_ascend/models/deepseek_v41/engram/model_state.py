@@ -23,6 +23,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_dp_group
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -30,6 +31,7 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs, DecoderReplayState
+from vllm_ascend.utils import can_use_local_dp_batch
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState, ReplayAttnMetadata
 
@@ -81,6 +83,27 @@ class EngramModelState(AscendModelState):
     _engram_graph_inputs: dict[str, torch.Tensor] | None = None
     _engram_inputs: dict[str, Any] | None = None
 
+    def _check_local_dp_batch(self) -> bool:
+        config = self.vllm_config
+        if config.parallel_config.data_parallel_size == 1 or not can_use_local_dp_batch(config):
+            return False
+
+        # A requested backend can fall back per layer. Agree once after weight
+        # loading so no rank skips a collective that another rank still needs.
+        model = getattr(self.model, "language_model", self.model)
+        layers = getattr(model, "moe_layers", ())
+        engram = config.engram_config
+        supported = (
+            self.decoder_replay_state is not None
+            and not (engram and engram.embedding_across_dp)
+            and not self.model.requires_engram_dp_sync
+            and bool(layers)
+            and all(getattr(layer.moe_config, "deepgemm_mega_moe", False) for layer in layers)
+        )
+        ready = torch.tensor(int(supported), dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN, group=get_dp_group().cpu_group)
+        return bool(ready.item())
+
     def _initialize_decoder_replay(self) -> None:
         # Engram uses the model-specific replay state instead of preparing
         # a second replay batch in AscendModelState.
@@ -99,6 +122,7 @@ class EngramModelState(AscendModelState):
         self._replay_groups: tuple[int, torch.Tensor] | None = None
         layers = getattr(model, "decoder_replay_layers", None)
         self.decoder_replay_state = DecoderReplayState(vllm_config, layers, device) if layers is not None else None
+        self.supports_local_dp_batch = self._check_local_dp_batch()
         depth = model.token_lookback_depth
         self.lookback_token_ids: torch.Tensor | None = None
         self._cg_mode: CUDAGraphMode | None = None

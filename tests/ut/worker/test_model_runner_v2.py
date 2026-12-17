@@ -19,14 +19,17 @@ from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.ascend_config import FinegrainedTPConfig
-from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ascend_forward_context import MoECommType, get_dp_draft_vote, should_skip_dp_execution_sync
 from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_paged_cache_views,
     mxfp_v_scale_cache_shape,
@@ -45,7 +48,7 @@ from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner, _dp_coordination_context
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
@@ -137,9 +140,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
-    monkeypatch.setattr(
-        module + "should_skip_allreduce_across_dp_group", lambda _config, *, includes_draft_vote: base_can_skip
-    )
+    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _config, **kwargs: base_can_skip)
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
     monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))
@@ -602,31 +603,34 @@ def test_pd_recompute_preserves_decode_graph_eligible_prefill(prefill_runs_as_de
     assert uniform == expected_uniform
 
 
-def test_execute_model_skips_dp_coordination_when_safe():
-    runner = _make_runner(need_timing=False)
-    scheduler_output = SimpleNamespace(
-        disable_profiling_timing=True, total_num_scheduled_tokens=0, num_scheduled_tokens={}
-    )
-    coordination_context = MagicMock()
+@pytest.mark.parametrize("context_kv_only", [False, True])
+def test_replay_draft_vote(monkeypatch, context_kv_only):
+    runner = _make_runner()
+    runner.model_state.supports_local_dp_batch = True
+    spec = SimpleNamespace(prefill_context_kv_only=context_kv_only, num_speculative_tokens=5)
+    spec.speculator_config = SpeculatorConfig(spec)
+    runner.vllm_config.speculative_config = spec
+    module = "vllm_ascend.worker.v2.model_runner."
+    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _, **kw: kw["local_batch"])
+    monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _: False)
+    output = SimpleNamespace(skip_drafts=not context_kv_only, num_spec_tokens_to_schedule=0 if context_kv_only else 5)
+    with _dp_coordination_context(runner, output, is_profile=False):
+        assert should_skip_dp_coordination() and not should_skip_dp_execution_sync()
+        vote = get_dp_draft_vote()
+        if context_kv_only:
+            assert vote is None
+            return
+        assert vote is not None and vote.skip_drafts
+        vote.skip_drafts, vote.num_reqs = False, 3  # A peer needs drafts.
+        sync = DPSyncState(torch.tensor([1]), None, None, eager=True, num_reqs=1, skip_drafts=True)
+        fields = dict.fromkeys(ExecuteModelState._fields)
+        fields.update(dp_sync_state=sync, num_spec_tokens_to_schedule=0)
+        runner.execute_model_state = ExecuteModelState(**fields)
 
-    with (
-        patch.object(GPUModelRunner, "execute_model", return_value=None) as mock_execute_model,
-        patch(
-            "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-            return_value=True,
-        ) as mock_should_skip,
-        patch(
-            "vllm_ascend.worker.v2.model_runner.skip_dp_coordination",
-            return_value=coordination_context,
-        ) as mock_skip_context,
-    ):
-        runner.execute_model(scheduler_output)
-
-    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True)
-    mock_skip_context.assert_called_once_with()
-    coordination_context.__enter__.assert_called_once_with()
-    coordination_context.__exit__.assert_called_once()
-    mock_execute_model.assert_called_once()
+    state = runner.execute_model_state
+    assert not state.dp_sync_state.skip_drafts and state.dp_sync_state.num_reqs == 3
+    assert state.num_spec_tokens_to_schedule == 5
+    assert not should_skip_dp_coordination() and get_dp_draft_vote() is None
 
 
 def test_full_decode_only_keeps_graph_descriptor_request_count():
@@ -807,7 +811,7 @@ def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
 def stub_dp_skip_gate(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote: False,
+        lambda _config, **kwargs: False,
     )
 
 
@@ -1448,7 +1452,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote: False,
+        lambda _config, **kwargs: False,
     )
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     assert runner.execute_model(scheduler_output, dummy_run=dummy_run, is_profile=is_profile) is metadata

@@ -1,6 +1,7 @@
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
@@ -9,6 +10,7 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import logger
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination, skip_dp_coordination
 
 from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
 from vllm_ascend.device.hardware_profile import (
@@ -32,6 +34,13 @@ class MoECommType(Enum):
     FUSED_MC2 = 3
 
 
+@dataclass
+class DPDraftVote:
+    skip_drafts: bool | None
+    num_reqs: int | None = None
+
+
+_DP_BATCH_ONLY: ContextVar[DPDraftVote | None] = ContextVar("_DP_BATCH_ONLY", default=None)
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
 _MRV2_DRAFT_ROUTING_CONFIG: ContextVar[VllmConfig | None] = ContextVar("_MRV2_DRAFT_ROUTING_CONFIG", default=None)
 
@@ -64,6 +73,40 @@ def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
     # preempted KV through offload; if that fails, the request is sent back to
     # P to redo prefill instead of running prefill locally on D.
     return bool(getattr(scheduler_config, "recompute_scheduler_enable", False))
+
+
+def get_dp_draft_vote() -> DPDraftVote | None:
+    metadata = _DP_BATCH_ONLY.get()
+    return metadata if metadata is not None and metadata.skip_drafts is not None else None
+
+
+@contextmanager
+def skip_dp_batch_metadata(skip_drafts: bool | None = None):
+    """Skip MRv2 dispatch metadata while preserving model collectives."""
+    if should_skip_dp_coordination():
+        # Respect an enclosing scope that already disabled coordination.
+        yield
+        return
+
+    token = _DP_BATCH_ONLY.set(DPDraftVote(skip_drafts))
+    try:
+        with skip_dp_coordination():
+            yield get_dp_draft_vote()
+    finally:
+        _DP_BATCH_ONLY.reset(token)
+
+
+def should_skip_dp_replay_sync(vllm_config: VllmConfig) -> bool:
+    # Only the producer's context-only draft path has no cross-rank query batch.
+    batch = _DP_BATCH_ONLY.get()
+    if batch is None or batch.skip_drafts is not None:
+        return False
+    spec = vllm_config.speculative_config
+    return spec is not None and spec.prefill_context_kv_only
+
+
+def should_skip_dp_execution_sync() -> bool:
+    return should_skip_dp_coordination() and _DP_BATCH_ONLY.get() is None
 
 
 @contextmanager
@@ -104,6 +147,15 @@ def draft_megamoe_requires_mxfp() -> bool:
     """Whether the active MRV2 draft needs MXFP weights for MegaMoE."""
     return get_mrv2_draft_routing_config() is not None and get_current_hardware_profile().supports(
         HardwareCapability.CANN_MEGAMOE_MXFP
+    )
+
+
+def use_deepgemm_megamoe(vllm_config: VllmConfig) -> bool:
+    """Check both the requested backend and runtime support on this EP group."""
+    return (
+        vllm_config.parallel_config.enable_expert_parallel
+        and is_deepgemm_mega_moe_requested(vllm_config)
+        and getattr(get_ep_group(), "_deepgemm_supported", False) is True
     )
 
 
@@ -412,7 +464,7 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True:
+    if use_deepgemm_megamoe(vllm_config):
         if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
             return MoECommType.FUSED_MC2
     if get_ascend_config().enable_fused_mc2 == 1:

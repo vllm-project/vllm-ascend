@@ -300,6 +300,10 @@ class AscendDeepseekV41ForCausalLM(
         )
 
     @property
+    def requires_engram_dp_sync(self) -> bool:
+        return self.language_model.requires_engram_dp_sync
+
+    @property
     def decoder_replay_layers(self):
         return self.language_model.decoder_replay_layers
 

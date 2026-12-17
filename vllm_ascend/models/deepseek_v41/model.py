@@ -1839,6 +1839,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     def embed_input_ids(self, input_ids):
         return self.embed_tokens(input_ids)
 
+    @property
+    def requires_engram_dp_sync(self) -> bool:
+        """Collective lookups need every peer's actual token count, including idle peers."""
+        return (
+            self.engram_hash is not None
+            and self._engram_edp_buffer is None
+            and not self.engram_dp_shared_memory
+            and get_engram_dp_size() > 1
+        )
+
     def prepare_engram(
         self,
         input_ids,
@@ -1894,12 +1904,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         # still has to reach it: it participates with no valid rows and no
         # history update (upstream's dummy_hashes branch). Shared host tables
         # and one-sided DeepEP row-sharded fetches have no per-step collectives.
-        participates = hashing or (
-            self.engram_hash is not None
-            and not row_sharded
-            and not self.engram_dp_shared_memory
-            and get_engram_dp_size() > 1
-        )
+        participates = hashing or self.requires_engram_dp_sync
         # An idle DP rank can still execute a compiled gate on padded hidden
         # rows. Publish neutral packed rows and a blocked mask for that carrier.
         if direct_packed and not participates:
@@ -2807,6 +2812,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             lookback_token_ids=lookback_token_ids,
             engram_mask_ready_event=engram_mask_ready_event,
         )
+
+    @property
+    def requires_engram_dp_sync(self) -> bool:
+        return self.model.requires_engram_dp_sync
 
     @property
     def decoder_replay_layers(self):

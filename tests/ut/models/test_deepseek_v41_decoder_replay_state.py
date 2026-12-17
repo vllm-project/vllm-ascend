@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,7 +10,9 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.v1.worker.dp_utils import skip_dp_coordination
 
+from vllm_ascend.ascend_forward_context import skip_dp_batch_metadata
 from vllm_ascend.attention.utils import uses_pcp_sharded_layout
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
@@ -25,6 +27,7 @@ def state(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
         cache_config=SimpleNamespace(block_size=2),
         parallel_config=SimpleNamespace(data_parallel_size=1, tensor_parallel_size=1),
+        speculative_config=None,
     )
     layers = AscendDecoderReplayLayers(2, lambda *states: states, [])
     state = replay_mod.DecoderReplayState(config, layers, torch.device("cpu"))
@@ -487,23 +490,46 @@ def test_capture_and_profile_do_not_prepare_replay(state, monkeypatch, capture, 
     state._gather.assert_not_called()
 
 
-def test_idle_dp_rank_participates_when_peer_trims(state, monkeypatch):
-    state.config.parallel_config.data_parallel_size = 2
-    monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda config: False)
-    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: False)
-    monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=None))
+@pytest.mark.parametrize("dummy", [False, True])
+def test_local_replay_for_context_kv_only(synchronized_dp, monkeypatch, dummy):
+    state = synchronized_dp
+    state.config.speculative_config = SimpleNamespace(prefill_context_kv_only=True)
+    reduce = Mock()
+    monkeypatch.setattr(replay_mod.dist, "all_reduce", reduce)
+    with skip_dp_batch_metadata():
+        state.prepare(inputs(dummy=dummy), CUDAGraphMode.NONE)
+    reduce.assert_not_called()
+    assert state.dp_tokens is None
+    assert state.layers.context_factory is not None
+    assert state.num_actual_tokens == (0 if dummy else 5)
+    assert (state.layers.rows is None) == dummy
 
-    def agree(values, group):
-        values[:, 1] = torch.tensor([1, 2])
 
-    monkeypatch.setattr(replay_mod.dist, "all_reduce", agree)
-    state.prepare(inputs(dummy=True), CUDAGraphMode.NONE)
+@pytest.mark.parametrize("local_batch", [False, True])
+def test_idle_dp_rank_participates_when_peer_trims(synchronized_dp, local_batch):
+    state = synchronized_dp
+    with skip_dp_batch_metadata() if local_batch else nullcontext():
+        state.prepare(inputs(dummy=True), CUDAGraphMode.NONE)
     assert state.layers.rows is None
     assert state.layers.context_factory is not None
     assert state.dp_tokens.tolist() == [16, 2]
     assert state.num_actual_tokens == 0
     state._gather.assert_not_called()
     state._build_metadata.assert_not_called()
+
+
+@pytest.mark.parametrize("peer_skip", [False, True])
+def test_replay_syncs_draft_vote_without_compaction(synchronized_dp, monkeypatch, peer_skip):
+    def agree(values, group):
+        assert values[:, 0].tolist() == [replay_mod._DP_FLAG_DUMMY, 16, 1, 3]
+        values[:, 1] = torch.tensor([0, 2, peer_skip, 5])
+
+    monkeypatch.setattr(replay_mod.dist, "all_reduce", agree)
+    with skip_dp_batch_metadata(skip_drafts=True) as vote:
+        synchronized_dp.prepare(inputs(dummy=True), CUDAGraphMode.NONE)
+    assert vote.skip_drafts is peer_skip
+    assert vote.num_reqs == 5
+    assert synchronized_dp.dp_tokens.tolist() == [16, 2]
 
 
 def test_unsynchronized_dp_does_not_trim(state, monkeypatch):
@@ -518,7 +544,6 @@ def test_unsynchronized_dp_does_not_trim(state, monkeypatch):
 def synchronized_dp(state, monkeypatch):
     state.config.parallel_config.data_parallel_size = 2
     monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda config: False)
-    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: False)
     monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=None))
 
     def agree(values, group):
@@ -571,10 +596,10 @@ def test_dummy_pcp_does_not_need_ownership_indices(synchronized_dp):
 
 
 def test_skipped_dp_coordination_never_publishes_partial_counts(synchronized_dp, monkeypatch):
-    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: True)
     reduce = Mock()
     monkeypatch.setattr(replay_mod.dist, "all_reduce", reduce)
-    synchronized_dp.prepare(inputs(), CUDAGraphMode.NONE)
+    with skip_dp_coordination(), skip_dp_batch_metadata():
+        synchronized_dp.prepare(inputs(), CUDAGraphMode.NONE)
     reduce.assert_not_called()
     assert synchronized_dp.dp_tokens is None
     assert synchronized_dp.layers.context_factory is None

@@ -16,6 +16,7 @@ from vllm_ascend import ascend_config
 from vllm_ascend.device import device_config
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
+from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
 from vllm_ascend.ops.triton import engram_lookback
 
 
@@ -406,6 +407,41 @@ def make_state(model, monkeypatch):
     state.lookback_token_ids = torch.full((4, 2), -1, dtype=torch.int32)
     state._cg_mode = CUDAGraphMode.FULL
     return state
+
+
+def test_local_dp_batch_requires_replay_without_collective_lookup(monkeypatch):
+    monkeypatch.setattr(model_mod, "get_engram_dp_size", lambda: 4)
+    model = make_model()
+    model.engram_hash = object()
+    language_model = object.__new__(model_mod.AscendDeepseekV41LLMForCausalLM)
+    torch.nn.Module.__init__(language_model)
+    language_model.model = model
+    wrapper = object.__new__(AscendDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.language_model = language_model
+    state = make_state(wrapper, monkeypatch)
+    state.vllm_config.engram_config = SimpleNamespace(embedding_across_dp=False)
+    state.vllm_config.parallel_config = SimpleNamespace(data_parallel_size=2)
+    monkeypatch.setattr(state_mod, "can_use_local_dp_batch", lambda _: True)
+    monkeypatch.setattr(state_mod, "get_dp_group", lambda: SimpleNamespace(cpu_group=None))
+    reduce = Mock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    language_model.moe_layers = [SimpleNamespace(moe_config=SimpleNamespace(deepgemm_mega_moe=True))]
+    assert not state._check_local_dp_batch()
+    state.decoder_replay_state = object()
+    assert state._check_local_dp_batch()  # Shared host table.
+    model.engram_dp_shared_memory = False
+    assert not state._check_local_dp_batch()  # Collective lookup.
+    model._engram_edp_buffer = object()
+    assert state._check_local_dp_batch()  # One-sided fetch.
+    language_model.moe_layers.append(SimpleNamespace(moe_config=SimpleNamespace(deepgemm_mega_moe=False)))
+    assert not state._check_local_dp_batch()
+    language_model.moe_layers.pop()
+    state.vllm_config.engram_config.embedding_across_dp = True
+    assert not state._check_local_dp_batch()
+    state.vllm_config.engram_config.embedding_across_dp = False
+    reduce.side_effect = lambda ready, **_: ready.zero_()  # A peer fell back.
+    assert not state._check_local_dp_batch()
 
 
 def test_state_gathers_lookback_and_overlaps_engram(runtime, monkeypatch):

@@ -1604,6 +1604,38 @@ def get_potential_max_tokens() -> int:
     return _potential_max_tokens
 
 
+def can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
+    from vllm.config import CUDAGraphMode
+
+    from vllm_ascend.ascend_forward_context import use_deepgemm_megamoe
+
+    kv = vllm_config.kv_transfer_config
+    if kv is not None and kv.is_kv_consumer:
+        return False  # Consumers use the existing full coordination policy.
+    if not (
+        vllm_config.model_config.enforce_eager
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        and use_deepgemm_megamoe(vllm_config)
+    ):
+        return False
+
+    spec = vllm_config.speculative_config
+    if spec is None:
+        return True
+    if kv is None or not kv.is_kv_producer:
+        return False
+
+    # Built-in parallel drafters inherit the target's graph mode and rebuild
+    # their uniform DP batch from the maximum request count. vLLM fixes K for MoE DP.
+    parallel = vllm_config.parallel_config
+    return (
+        spec.custom_method is None
+        and spec.speculator_config.parallel_drafting
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+    )
+
+
 def is_decoder_append_prefill_scheduler(scheduler_cls: str | type | None) -> bool:
     if isinstance(scheduler_cls, type):
         scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__name__}"
@@ -1616,7 +1648,11 @@ def is_decoder_append_prefill_scheduler(scheduler_cls: str | type | None) -> boo
 
 
 def should_skip_allreduce_across_dp_group(
-    vllm_config: VllmConfig, is_draft_model: bool = False, *, includes_draft_vote: bool = False
+    vllm_config: VllmConfig,
+    is_draft_model: bool = False,
+    *,
+    includes_draft_vote: bool = False,
+    local_batch: bool = False,
 ) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
@@ -1626,10 +1662,10 @@ def should_skip_allreduce_across_dp_group(
     ``allow_skip_drafts`` vote. MRV2 target dispatch uses False and True,
     respectively: the target step decides whether all ranks can skip the
     subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
-    MC2 capacity selection and decoder replay do not carry it.
+    KV producers with eager parallel drafting can carry this vote in the replay reduction.
 
-    Apart from this vote, skipping is applicable for dense models and for MoE models only on ranks
-    that act as KV consumers. We skip the DP all-reduce when either:
+    MRv2 sets ``local_batch`` only for eligible eager MegaMoE workers. Otherwise,
+    MoE models can skip coordination only on KV consumers. Both paths require:
     - Prefill and decode both use MC2 (or FUSED_MC2) with a shared graph mode, or
     - Decode uses MC2 (or FUSED_MC2) and Recompute runs without decoder append-prefill.
 
@@ -1648,6 +1684,7 @@ def should_skip_allreduce_across_dp_group(
     # metadata reduction. Idle and busy EP peers must agree before MoE drafting.
     if (
         includes_draft_vote
+        and not local_batch
         and vllm_config.speculative_config is not None
         and vllm_config.speculative_config.draft_model_config is not None
         and vllm_config.parallel_config.data_parallel_size > 1
@@ -1676,9 +1713,8 @@ def should_skip_allreduce_across_dp_group(
     if not is_draft_model and ascend_config.finegrained_tp_config.requires_graph(vllm_config):
         return False
 
-    # Only applicable to MoE models on KV consumer ranks.
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
-    if not is_kv_consumer:
+    if not is_kv_consumer and not local_batch:
         return False
 
     # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.
