@@ -225,6 +225,7 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/engram_lookup.py](hy_v4_flash/engram_lookup.py) | Isolated mapped lookup and grouped-RMSNorm adapters; [operator contract](docs/hy4_engram_lookup.md). |
 | [hy_v4_flash/gate_dynamic_mx_quant.py](hy_v4_flash/gate_dynamic_mx_quant.py) | HY4 gate dynamic mx quant; [operator contract](docs/hy4_gate_dynamic_mx_quant.md). |
 | [hy_v4_flash/gather_paged_field.py](hy_v4_flash/gather_paged_field.py) | Paged byte/word fields, raw C8 rows and contiguous ranges through one copy kernel; [operator contract](docs/hy4_gather_paged_field.md). |
+| [hy_v4_flash/ihc.py](hy_v4_flash/ihc.py) | HY4 iHC decode gates and channel reduction; [operator contract](docs/fused_ihc_pre_tail.md). |
 | [hy_v4_flash/indexpool_cache.py](hy_v4_flash/indexpool_cache.py) | IndexPool shared addressing, history/group preparation, transferable keys and local scoring pages; [operator contract](docs/hy4_indexpool_cache.md). |
 | [hy_v4_flash/indexpool_rope.py](hy_v4_flash/indexpool_rope.py) | IndexPool phase/rotation, native input packing and output copy/cast; [operator contract](docs/hy4_indexpool_rope.md). |
 | [hy_v4_flash/indexpool_scores.py](hy_v4_flash/indexpool_scores.py) | HY4 indexpool scores; [operator contract](docs/hy4_indexpool_scores.md). |

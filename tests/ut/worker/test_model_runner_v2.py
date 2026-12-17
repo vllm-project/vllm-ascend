@@ -1311,8 +1311,12 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
         dummy = AscendInputBatch.make_dummy(num_reqs, num_tokens, runner.input_buffers)
 
     # execute_model stages dummy inputs before preparing attention metadata.
-    stage_name = "prepare_inputs_for_capture_or_profile"
-    staged = getattr(manager, stage_name)(dummy)
+    if vllm_version_is("0.35.0"):
+        staged = manager.prepare_inputs_for_capture_or_profile(dummy)
+    else:
+        assert not manager.should_partition_profile(is_profile=True)
+        staged, sync_state = manager.prepare_inputs_for_capture_or_profile(dummy)
+        assert sync_state is None
     block_tables, slots = runner.prepare_dummy_attn(staged)
 
     for name, value in captured.items():
@@ -1465,16 +1469,10 @@ def _pp_handler_with_group(group):
     device = torch.device("cpu")
     return SimpleNamespace(
         broadcasts={
-            "sampled": NcclBroadcast(group, 0, {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
-            "drafts": NcclBroadcast(group, 0, {"drafts": (torch.int64, 4)}, device),
+            "sampled": NcclBroadcast({"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
+            "drafts": NcclBroadcast({"drafts": (torch.int64, 4)}, device),
         },
     )
-
-
-def _pp_handler_groups(handler):
-    if vllm_version_is("0.35.0"):
-        return (handler.broadcast_group,)
-    return tuple(channel.group for channel in handler.broadcasts.values())
 
 
 def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=False, use_pp=False):
@@ -1615,7 +1613,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 
     def destroy_old_group(group):
         assert group is old_group
-        assert all(channel_group is new_group for channel_group in _pp_handler_groups(pp_handler))
+        assert pp_handler.broadcast_group is new_group
 
     get_backend = Mock(return_value=backend_name)
     new_subgroups = Mock(return_value=(new_group, [new_group, torch.distributed.GroupMember.NON_GROUP_MEMBER]))
@@ -1664,24 +1662,30 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.sync_spec_pp_cpu_counts is False
     assert runner.decode_query_len == 1
     broadcast.assert_not_called()
-    if backend_name == "hccl":
+    if vllm_version_is("0.35.0") and backend_name == "hccl":
         options = new_subgroups.call_args.kwargs["pg_options"]
         new_subgroups.assert_called_once_with(
             group_ranks, timeout=timeout, backend="hccl", pg_options=options, group_desc="pp_broadcast"
         )
         assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
         destroy_group.assert_called_once_with(old_group)
-        assert all(channel_group is new_group for channel_group in _pp_handler_groups(runner.pp_handler))
+        assert runner.pp_handler.broadcast_group is new_group
     else:
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        assert all(channel_group is old_group for channel_group in _pp_handler_groups(pp_handler))
-    if use_pp:
+        if vllm_version_is("0.35.0"):
+            assert pp_handler.broadcast_group is old_group
+    if use_pp and vllm_version_is("0.35.0"):
         get_backend.assert_called_once_with(old_group)
-        assert runner.pp_handler is pp_handler
     else:
         get_backend.assert_not_called()
-        assert runner.pp_handler is None
+    assert runner.pp_handler is (pp_handler if use_pp else None)
+    if use_pp and not vllm_version_is("0.35.0"):
+        coordinator = Mock(world_size=2)
+        tokens = torch.tensor([1])
+        with patch("vllm.distributed.parallel_state.get_pp_broadcast_group", return_value=coordinator):
+            runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
+        coordinator.broadcast.assert_called_once_with(tokens, src=1)
 
 
 @pytest.mark.parametrize(
@@ -1705,13 +1709,14 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     spec_pp = SimpleNamespace(needs_aux_hidden_states=True)
     speculator = SimpleNamespace()
     broadcast_group = object()
+    pp_handler = _pp_handler_with_group(broadcast_group)
 
     def parent_init(self, cfg, dev):
         _parent_init(self, cfg, dev, full_graph=True, speculative=True, use_pp=True)
         self.speculative_config.method = method
         if method == "dspark":
             self.model_config.architecture = "KimiK3ForCausalLM"
-        self.pp_handler = _pp_handler_with_group(broadcast_group)
+        self.pp_handler = pp_handler
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
@@ -1759,7 +1764,11 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     ):
         runner.postprocess_num_computed_tokens(SimpleNamespace())
     assert copy_counts.call_count == int(scheduled_tokens > 0)
-    assert all(channel_group is broadcast_group for channel_group in _pp_handler_groups(runner.pp_handler))
+    assert runner.pp_handler is pp_handler
+    if vllm_version_is("0.35.0"):
+        assert runner.pp_handler.broadcast_group is broadcast_group
+    else:
+        assert set(runner.pp_handler.broadcasts) == {"sampled", "drafts"}
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2
 
