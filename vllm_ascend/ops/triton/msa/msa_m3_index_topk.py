@@ -463,7 +463,8 @@ def _merge_index_pages_kernel(
     chosen = (scores > boundary) | ((scores == boundary) & (ids <= last))
     valid = chosen & (ids >= 0) & (ids < pages) & (needed > 0)
 
-    # Forced pages have been excluded during packing. Sort once into GBSA order.
+    # Packing excluded forced pages. The FP32 sentinel (2**24) sorts padding
+    # after all valid page IDs while preserving exact integer comparisons.
     must = tl.where(col < initial, col, recent + col - initial)
     pair = tl.join(tl.where(valid, ids, SENTINEL), tl.where(col < forced, must.to(tl.float32), SENTINEL))
     keys = tl.reshape(pair, (2 * N,))
@@ -474,8 +475,26 @@ def _merge_index_pages_kernel(
     tl.store(indices_ptr + row * K + dst, tl.where(keep, result, -1.0).to(tl.int32), dst < K)
 
 
-def merge_index_pages(gathered, seq_lens, tokens, query_len, rank, world_size, init_blocks, local_blocks):
-    """Merge contiguous TP2/4 Top16 INT32 pairs and return new ascending page IDs and valid counts."""
+def merge_index_pages(
+    gathered: torch.Tensor,
+    seq_lens: torch.Tensor,
+    tokens: int,
+    query_len: int,
+    rank: int,
+    world_size: int,
+    init_blocks: int,
+    local_blocks: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merge MiniMax M3 TopK16 candidates for the heads owned by this TP2/TP4 rank.
+
+    Both inputs are read-only, contiguous INT32 tensors. The gathered pairs
+    [world_size * heads * tokens, 16, 2] store global page IDs and FP32 score
+    bits in peer, head, token order. seq_lens [batch] holds final sequence
+    lengths, with tokens = batch * query_len > 0.
+
+    Return new INT32 tensors of ascending page IDs [local_heads, tokens, 16]
+    padded with -1 and valid counts [local_heads, tokens].
+    """
     heads = gathered.shape[0] // (world_size * tokens)
     local_heads = heads // world_size
     topk = gathered.shape[1]
@@ -483,7 +502,7 @@ def merge_index_pages(gathered, seq_lens, tokens, query_len, rank, world_size, i
     counts = gathered.new_empty((local_heads, tokens))
     _merge_index_pages_kernel[(counts.numel(),)](
         gathered,
-        seq_lens.contiguous(),
+        seq_lens,
         indices,
         counts,
         tokens,

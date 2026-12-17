@@ -12,6 +12,8 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 MAX_FUSED_TOPK = 2048
 # The native M3 local TopK has 16 entries. Other small shapes keep their route.
 BLOCK_FUSED_TOPK = tl.constexpr(16)
+# Pack 16 head-token rows per program to fill the M3 16 x 16 tile.
+TOPK16_PACK_ROWS_PER_PROGRAM = 16
 PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
@@ -61,7 +63,9 @@ def _pack_candidates(
     global_id = local + (local_block * (WORLD - 1) + RANK) * INTERLEAVE
     if page_limits_ptr is not None:
         limit = tl.load(page_limits_ptr + row % tokens)
-        valid = valid & (local < limit) & (global_id >= INIT_BLOCKS)
+        valid = valid & (local < limit)
+    if INIT_BLOCKS > 0:
+        valid = valid & (global_id >= INIT_BLOCKS)
     global_id = tl.where(valid, global_id, -1)
     score = tl.where(valid, score, -float("inf"))
     pair = tl.reshape(tl.join(global_id, score.to(tl.int32, bitcast=True)), (ROWS_PER_PROGRAM, 2 * BLOCK))
@@ -597,10 +601,9 @@ def pack_local_candidates(
         if sort_candidates:
             indices, scores = _sort_local_candidates(indices, scores, visible_lengths)
             visible_lengths = None  # Sort inputs already contain sentinels.
-        # A square Top16 tile avoids the wide, mostly masked Kimi column tile.
-        small = page_limits is not None and topk == BLOCK_FUSED_TOPK
-        block = topk if small else PACK_COL_BLOCK
-        rows_per_program = topk if small else PACK_ROWS_PER_PROGRAM
+        use_topk16_tile = page_limits is not None and topk == BLOCK_FUSED_TOPK
+        block = topk if use_topk16_tile else PACK_COL_BLOCK
+        rows_per_program = TOPK16_PACK_ROWS_PER_PROGRAM if use_topk16_tile else PACK_ROWS_PER_PROGRAM
         _pack_candidates[(triton.cdiv(rows, rows_per_program), triton.cdiv(topk, block))](
             indices,
             scores,
