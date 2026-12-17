@@ -20,10 +20,9 @@ _NUM_FINE_BLOCKS = _COARSE_BLOCK_SIZE // _FINE_BLOCK_SIZE
 # Token-level selection inside the 1K fine block: tl.cumsum lowers to a serial
 # per-lane chain on AIV (~68us for 1024 lanes, measured), so the crossing is
 # located hierarchically instead — select the 128-lane sub-block from the
-# sub-mass prefixes, then scan inside it (~8us total). Instantiated as
-# tl.constexpr so the kernels can reference them as module globals.
-_NUM_SUB_BLOCKS = tl.constexpr(8)
-_SUB_BLOCK_SIZE = tl.constexpr(_FINE_BLOCK_SIZE // _NUM_SUB_BLOCKS.value)
+# sub-mass prefixes, then scan inside it (~8us total).
+_NUM_SUB_BLOCKS = 8
+_SUB_BLOCK_SIZE = _FINE_BLOCK_SIZE // _NUM_SUB_BLOCKS
 
 # Fused single-kernel path (one launch, one alloc per call). The fused kernel
 # keeps the per-token hierarchical stats in registers instead of global
