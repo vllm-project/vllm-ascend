@@ -99,7 +99,10 @@ class NanoGDP(MistralGDPAttention):
         conv_cache.index_copy_(0, slots, history)
         state_cache.index_copy_(0, slots, state)
         output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
-        return torch.nn.functional.pad(output, (0, 0, 0, hidden_states.size(0) - num_tokens))
+        padding = hidden_states.size(0) - num_tokens
+        if padding:
+            output = torch.nn.functional.pad(output, (0, 0, 0, padding))
+        return output
 
 
 class NanoMQA(nn.Module):
@@ -117,12 +120,13 @@ class NanoMQA(nn.Module):
             bias=False,
             prefix=f"{prefix}.qkv_proj",
         )
-        self.sizes = (self.qkv_proj.num_heads * dim, dim, dim)
+        kv_size = self.qkv_proj.num_kv_heads * dim
+        self.sizes = (self.qkv_proj.num_heads * dim, kv_size, kv_size)
         self.attn = Attention(
             self.qkv_proj.num_heads,
             dim,
             dim**-0.5,
-            num_kv_heads=1,
+            num_kv_heads=self.qkv_proj.num_kv_heads,
             cache_config=vllm_config.cache_config,
             prefix=f"{prefix}.attn",
         )

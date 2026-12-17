@@ -54,20 +54,24 @@ def gdp_decode(q, k, v, log_decay, beta, state):
     return output.to(q.dtype), state
 
 
-def dequantize_expert_shard(weight, scale, projection, rank, tp_size):
-    """Shard W1 by row and W2 by whole MX groups before unpacking to GMM [K, N]."""
+def copy_expert_shard(tensor, projection, rank, tp_size):
+    """Keep only this rank's packed rows (W1) or MX groups (W2)."""
     if projection not in ("w1", "w2"):
         raise ValueError(f"Unexpected Nano expert projection {projection}")
-    if weight.dtype != torch.uint8 or scale.dtype != torch.uint8:
-        raise ValueError("Expected packed MXFP4 and E8M0 bytes")
-    if weight.ndim != 2 or scale.shape != (weight.size(0), weight.size(1) // 16) or weight.size(1) % 16:
-        raise ValueError("Invalid MXFP4 weight/scale geometry")
+    if tensor.ndim != 2 or tensor.dtype != torch.uint8:
+        raise ValueError("Expected a packed MXFP4 weight or E8M0 scale matrix")
     dim = 0 if projection == "w1" else 1
-    if scale.size(dim) % tp_size:
+    if tensor.size(dim) % tp_size:
         raise ValueError("TP split crosses an MXFP4 scale group")
-    packed = weight.chunk(tp_size, dim)[rank].contiguous().cpu()
-    scales = scale.chunk(tp_size, dim)[rank].contiguous().cpu()
-    return dequantize_mxfp4_e8m0(packed, scales, torch.bfloat16).T
+    # The checkpoint iterator may reuse its buffer before the matching tensor arrives.
+    return tensor.chunk(tp_size, dim)[rank].to("cpu", copy=True, memory_format=torch.contiguous_format)
+
+
+def dequantize_expert_shard(weight, scale):
+    """Each E8M0 scale covers 16 packed bytes. GMM consumes [K, N]."""
+    if weight.shape != (scale.size(0), scale.size(1) * 16):
+        raise ValueError("Invalid MXFP4 weight/scale geometry")
+    return dequantize_mxfp4_e8m0(weight, scale, torch.bfloat16).T
 
 
 def route_tokens(x, ids, num_experts):

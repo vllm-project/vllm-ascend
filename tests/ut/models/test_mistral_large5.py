@@ -10,6 +10,7 @@ from vllm_ascend.models.mistral_large5.gdp_metadata import NanoGDPMetadataBuilde
 from vllm_ascend.models.mistral_large5.ops import (
     batch_causal_conv,
     combine_tokens,
+    copy_expert_shard,
     dequantize_expert_shard,
     gdp_decode,
     route_tokens,
@@ -98,16 +99,21 @@ class TestMistral5Nano(unittest.TestCase):
         torch.testing.assert_close(output, readout.float())
 
     def test_tp_experts_preserve_mx_groups_in_matmul_layout(self):
-        packed = torch.full((8, 64), 0x21, dtype=torch.uint8)
+        buffer = torch.empty(8, 64, dtype=torch.uint8)
         scales = torch.arange(32, dtype=torch.uint8).view(8, 4) % 7 + 124
         # Low and high nibbles decode to 0.5 and 1.0. Each scale covers 32 values.
         values = torch.tensor([0.5, 1.0]).repeat(64)
         expected = values * torch.exp2(scales.float() - 127).repeat_interleave(32, dim=1)
         for projection, axis in (("w1", 1), ("w2", 0)):
-            shards = [dequantize_expert_shard(packed, scales, projection, rank, 4) for rank in range(4)]
+            shards = []
+            for rank in range(4):
+                weight = copy_expert_shard(buffer.fill_(0x21), projection, rank, 4)
+                # Reuse the same loader buffer for the scale tensor.
+                scale = copy_expert_shard(buffer[:, :4].copy_(scales), projection, rank, 4)
+                shards.append(dequantize_expert_shard(weight, scale))
             torch.testing.assert_close(torch.cat(shards, axis), expected.T.bfloat16(), rtol=0, atol=0)
         with self.assertRaisesRegex(ValueError, "scale group"):
-            dequantize_expert_shard(packed, scales, "w2", 0, 8)
+            copy_expert_shard(scales, "w2", 0, 8)
 
     def test_routing_restores_order_with_padding_and_unused_experts(self):
         x = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])

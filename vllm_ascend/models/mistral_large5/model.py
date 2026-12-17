@@ -27,7 +27,7 @@ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (  # type: i
 
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoFFN, NanoMoE
-from .ops import dequantize_expert_shard
+from .ops import copy_expert_shard, dequantize_expert_shard
 
 
 class NanoBlock(nn.Module):
@@ -108,7 +108,9 @@ class AscendNanoForCausalLM(MistralLarge5ForCausalLM):
         self.quant_config = None
         self.model = NanoModel(vllm_config, maybe_prefix(prefix, "model"))
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size, prefix=maybe_prefix(prefix, "lm_head"))
-        self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.logits_processor = LogitsProcessor(
+            config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
+        )
         self.make_empty_intermediate_tensors = _make_empty_wide_residual_intermediate_tensors_factory(
             config.hidden_size, config.num_residual_streams, self.model.residual_in_fp32
         )
@@ -156,9 +158,9 @@ class AscendNanoForCausalLM(MistralLarge5ForCausalLM):
                 pair = pending.setdefault(key, {})
                 if key in loaded_experts or leaf in pair or leaf not in ("weight", "weight_scale"):
                     raise ValueError(f"Unexpected or duplicate expert tensor {raw_name}")
-                pair[leaf] = tensor
+                pair[leaf] = copy_expert_shard(tensor, projection, rank, tp_size)
                 if len(pair) == 2:
-                    shard = dequantize_expert_shard(pair["weight"], pair["weight_scale"], projection, rank, tp_size)
+                    shard = dequantize_expert_shard(pair["weight"], pair["weight_scale"])
                     target = params[destination][index]
                     if target.shape != shard.shape:
                         raise ValueError(f"Unexpected shape for {raw_name}: {shard.shape}")
