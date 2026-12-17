@@ -822,13 +822,13 @@ msgstr ""
 "%}"
 
 msgid ""
-"### Container Start Fails with a GLIBC Version Error {: #docker-runtime-"
-"glibc-faq }"
-msgstr "### 容器启动失败并提示 GLIBC 版本错误 {: #docker-runtime-glibc-faq }"
-
-msgid ""
 "{% include "
 "\"getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md\" %}"
 msgstr ""
 "{% include "
 "\"getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md\" %}"
+
+msgid ""
+"### Container Start Fails with a Glibc Version Error {: #docker-runtime-"
+"glibc-faq }"
+msgstr "### 容器启动失败并出现 Glibc 版本错误 {: #docker-runtime-glibc-faq }"
