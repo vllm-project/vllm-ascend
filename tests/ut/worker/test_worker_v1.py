@@ -1487,6 +1487,7 @@ class TestNPUWorker(TestBase):
             patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
             patch("vllm_ascend.worker.worker.freeze_gc_heap"),
             patch("vllm_ascend.worker.worker.maybe_save_startup_plan") as mock_save_startup_plan,
+            patch("vllm_ascend.worker.worker.logger.info") as mock_info,
             patch("vllm_ascend.worker.worker.get_ascend_config") as mock_get_ascend_config,
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as mock_get_hardware_profile,
             patch("vllm_ascend.worker.worker.NPUWorker._warm_up_atb"),
@@ -1521,6 +1522,9 @@ class TestNPUWorker(TestBase):
             mock_save_startup_plan.assert_called_once_with(
                 worker, budget - (model_memory + peak_activation_memory + non_torch_memory)
             )
+            self.assertIn(
+                "3.5 GiB before graph capture, 3.75 GiB including NPU graph memory", mock_info.call_args.args[0]
+            )
 
             # The regular worker measured additional resident buffers before capture.
             mock_save_startup_plan.reset_mock()
@@ -1528,6 +1532,9 @@ class TestNPUWorker(TestBase):
             worker._profiled_non_kv_memory = 4 << 30
             worker.compile_or_warm_up_model()
             mock_save_startup_plan.assert_called_once_with(worker, budget - (4 << 30))
+            self.assertIn(
+                "4.0 GiB before graph capture, 4.25 GiB including NPU graph memory", mock_info.call_args.args[0]
+            )
 
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
