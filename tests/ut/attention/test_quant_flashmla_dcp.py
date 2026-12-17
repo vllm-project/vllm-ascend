@@ -64,29 +64,29 @@ def test_fast_metadata_refreshes_captured_buffer():
         "build_metadata",
         dict(torch=torch),
     )
-    impl = SimpleNamespace(config=SimpleNamespace(num_heads=12), fast_metadata_op=operation)
+    impl = SimpleNamespace(config=SimpleNamespace(num_heads=12), fast_metadata_op=operation, group_requests=True)
     lengths = torch.tensor([128], dtype=torch.int32)
     cu = torch.tensor([0, 3], dtype=torch.int32)
     used = torch.tensor([3], dtype=torch.int32)
     out = torch.empty(2, 16384, dtype=torch.int32)
     assert build(impl, lengths, cu, used, out=out) is out
-    operation.out.assert_called_once_with(lengths, cu, used, 12, out=out)
+    operation.out.assert_called_once_with(lengths, cu, used, 12, True, out=out)
 
 
 @pytest.mark.parametrize(
     "dcp,heads,pcp,transfer,on_950,expected",
     [
-        (1, 96, 1, None, True, "qmla_fast_meta"),
-        (8, 12, 1, None, True, "dcp_fast_flash_mla_meta"),
-        (1, 12, 1, None, True, None),
-        (8, 12, 2, None, True, None),
-        (8, 12, 1, SimpleNamespace(kv_connector="Other"), True, None),
-        (8, 12, 1, SimpleNamespace(kv_connector="MooncakeConnectorV2"), True, "dcp_fast_flash_mla_meta"),
-        (1, 96, 1, None, False, None),
+        (1, 96, 1, None, True, True),
+        (8, 12, 1, None, True, True),
+        (1, 12, 1, None, True, False),
+        (8, 12, 2, None, True, False),
+        (8, 12, 1, SimpleNamespace(kv_connector="Other"), True, False),
+        (8, 12, 1, SimpleNamespace(kv_connector="MooncakeConnectorV2"), True, True),
+        (1, 96, 1, None, False, False),
     ],
 )
 def test_fast_metadata_admission(monkeypatch, dcp, heads, pcp, transfer, on_950, expected):
-    ops = SimpleNamespace(qmla_fast_meta=object(), dcp_fast_flash_mla_meta=object())
+    ops = SimpleNamespace(qmla_fast_meta=object())
     monkeypatch.setattr(torch.ops, "_C_ascend", ops)
     select = load_method(
         "vllm_ascend/attention/flashmla.py",
@@ -100,4 +100,4 @@ def test_fast_metadata_admission(monkeypatch, dcp, heads, pcp, transfer, on_950,
         pcp_group=SimpleNamespace(world_size=pcp),
         vllm_config=SimpleNamespace(kv_transfer_config=transfer),
     )
-    assert select(impl, dcp) is (getattr(ops, expected) if expected else None)
+    assert select(impl, dcp) is (ops.qmla_fast_meta if expected else None)

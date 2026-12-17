@@ -3192,24 +3192,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
              &vllm_ascend::npu_fused_quant_lightning_indexer_manage);
 
 #ifndef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
-    ops.def("qmla_fast_meta(Tensor lengths, Tensor cu, Tensor? used, int heads) -> Tensor");
-    ops.def("qmla_fast_meta.out(Tensor lengths, Tensor cu, Tensor? used, int heads, *, Tensor(a!) out) -> ()");
-    ops.def("dcp_fast_flash_mla_meta(Tensor lengths, Tensor cu, Tensor? used, int heads) -> Tensor");
-    ops.def("dcp_grouped_fast_flash_mla_meta(Tensor lengths, Tensor cu, Tensor? used, int heads) -> Tensor");
-    ops.def("dcp_fast_flash_mla_meta.out(Tensor lengths, Tensor cu, Tensor? used, int heads, *, Tensor(a!) out) -> ()");
-    ops.def("dcp_grouped_fast_flash_mla_meta.out(Tensor lengths, Tensor cu, Tensor? used, int heads, *, Tensor(a!) out) -> ()");
-    ops.impl("qmla_fast_meta", torch::kPrivateUse1, &qmla_meta::buildFastMeta<false>);
-    ops.impl("qmla_fast_meta.out", torch::kPrivateUse1, &qmla_meta::buildFastMetaOut<false>);
-    ops.impl("dcp_fast_flash_mla_meta", torch::kPrivateUse1, &qmla_meta::buildFastMeta<false>);
-    ops.impl("dcp_grouped_fast_flash_mla_meta", torch::kPrivateUse1, &qmla_meta::buildFastMeta<true>);
-    ops.impl("dcp_fast_flash_mla_meta.out", torch::kPrivateUse1, &qmla_meta::buildFastMetaOut<false>);
-    ops.impl("dcp_grouped_fast_flash_mla_meta.out", torch::kPrivateUse1, &qmla_meta::buildFastMetaOut<true>);
+    ops.def("qmla_fast_meta(Tensor lengths, Tensor cu, Tensor? used, int heads, bool grouped=False) -> Tensor");
+    ops.def("qmla_fast_meta.out(Tensor lengths, Tensor cu, Tensor? used, int heads, bool grouped=False, *, Tensor(a!) out) -> ()");
+    ops.impl("qmla_fast_meta", torch::kPrivateUse1, &qmla_meta::buildFastMeta);
+    ops.impl("qmla_fast_meta.out", torch::kPrivateUse1, &qmla_meta::buildFastMetaOut);
     ops.impl("qmla_fast_meta", torch::kMeta, &qmla_meta::inferSchedule);
     ops.impl("qmla_fast_meta.out", torch::kMeta, &qmla_meta::inferScheduleOut);
-    ops.impl("dcp_fast_flash_mla_meta", torch::kMeta, &qmla_meta::inferSchedule);
-    ops.impl("dcp_grouped_fast_flash_mla_meta", torch::kMeta, &qmla_meta::inferSchedule);
-    ops.impl("dcp_fast_flash_mla_meta.out", torch::kMeta, &qmla_meta::inferScheduleOut);
-    ops.impl("dcp_grouped_fast_flash_mla_meta.out", torch::kMeta, &qmla_meta::inferScheduleOut);
 #endif
 
     ops.def(

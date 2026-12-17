@@ -79,24 +79,24 @@ def reference(lengths, active, heads, cores, grouped, query_len=1):
 
 
 @pytest.mark.parametrize(
-    "name,batch,active,heads,kv_len,with_used,query_len",
+    "grouped,batch,active,heads,kv_len,with_used,query_len",
     [
-        ("qmla_fast_meta", 1, 1, 96, 256, False, 1),
-        ("qmla_fast_meta", 12, 12, 96, 1, True, 1),
-        ("dcp_fast_flash_mla_meta", 12, 9, 12, 257, False, 1),
-        ("dcp_grouped_fast_flash_mla_meta", 8, 8, 12, 256, True, 1),
-        ("dcp_grouped_fast_flash_mla_meta", 9, 9, 12, 257, True, 1),
-        ("dcp_grouped_fast_flash_mla_meta", 64, 64, 12, 128, False, 1),
-        ("dcp_grouped_fast_flash_mla_meta", 64, 64, 96, 16896, True, 3),
-        ("dcp_grouped_fast_flash_mla_meta", 64, 63, 96, 128, True, 1),
-        ("dcp_grouped_fast_flash_mla_meta", 64, 64, 12, 131072, True, 1),
-        ("dcp_grouped_fast_flash_mla_meta", 65, 65, 12, 257, False, 1),
-        ("dcp_grouped_fast_flash_mla_meta", 12, 0, 12, 256, True, 1),
+        (False, 1, 1, 96, 256, False, 1),
+        (False, 12, 12, 96, 1, True, 1),
+        (False, 12, 9, 12, 257, False, 1),
+        (True, 8, 8, 12, 256, True, 1),
+        (True, 9, 9, 12, 257, True, 1),
+        (True, 64, 64, 12, 128, False, 1),
+        (True, 64, 64, 96, 16896, True, 3),
+        (True, 64, 63, 96, 128, True, 1),
+        (True, 64, 64, 12, 131072, True, 1),
+        (True, 65, 65, 12, 257, False, 1),
+        (True, 12, 0, 12, 256, True, 1),
     ],
 )
-def test_schedule(name, batch, active, heads, kv_len, with_used, query_len):
+def test_schedule(grouped, batch, active, heads, kv_len, with_used, query_len):
     assert enable_custom_op()
-    op = getattr(torch.ops._C_ascend, name)
+    op = torch.ops._C_ascend.qmla_fast_meta
     lengths = [0] * batch
     if kv_len <= 256 or query_len > 1:
         lengths[:active] = [max(1, kv_len - i) for i in range(active)]
@@ -106,10 +106,8 @@ def test_schedule(name, batch, active, heads, kv_len, with_used, query_len):
     qlen = torch.ones(batch, dtype=torch.int32) if with_used else live.int()
     cu = torch.cat((torch.zeros(1, dtype=torch.int32), (qlen * query_len).cumsum(0, dtype=torch.int32)))
     used = (live.int() * query_len).npu() if with_used else None
-    args = (torch.tensor(lengths, dtype=torch.int32).npu(), cu.npu(), used, heads)
-    expected = reference(
-        lengths, active, heads, torch.npu.get_device_properties(0).cube_core_num, "grouped" in name, query_len
-    )
+    args = (torch.tensor(lengths, dtype=torch.int32).npu(), cu.npu(), used, heads, grouped)
+    expected = reference(lengths, active, heads, torch.npu.get_device_properties(0).cube_core_num, grouped, query_len)
     cols = max(16384, 16 + batch * 3 * 64 * 16)
     meta_args = tuple(arg.to("meta") if isinstance(arg, torch.Tensor) else arg for arg in args)
     assert op(*meta_args).shape == (2, cols)
@@ -124,15 +122,15 @@ def test_schedule(name, batch, active, heads, kv_len, with_used, query_len):
 
 def test_grouped_out_graph_replay():
     assert enable_custom_op()
-    op = torch.ops._C_ascend.dcp_grouped_fast_flash_mla_meta
+    op = torch.ops._C_ascend.qmla_fast_meta
     batch, heads = 12, 12
     lengths = torch.zeros(batch, dtype=torch.int32, device="npu")
     cu = torch.arange(batch + 1, dtype=torch.int32, device="npu")
     used = torch.ones_like(lengths)
-    out = op(lengths, cu, used, heads)
+    out = op(lengths, cu, used, heads, True)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        op.out(lengths, cu, used, heads, out=out)
+        op.out(lengths, cu, used, heads, True, out=out)
     for active in (1, 9):
         history = [0] * batch
         history[active - 1] = 1024

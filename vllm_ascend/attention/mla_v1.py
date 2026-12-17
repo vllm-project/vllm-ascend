@@ -2076,11 +2076,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         slots: torch.Tensor,
         return_current_kv: bool = False,
     ):
-        if (
-            self._uses_strided_kv_adapter()
-            and not (self.use_quant_flashmla and kv_cache[0].ndim == 5)
-            and any(not cache.is_contiguous() for cache in kv_cache)
-        ):
+        if self._uses_strided_kv_adapter() and any(not cache.is_contiguous() for cache in kv_cache):
             current_k_pe, current_k_nope = self._exec_strided_kv_writer(kv_no_split, cos, sin, kv_cache, slots)
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
@@ -2095,7 +2091,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
             return kv_cache[1], kv_cache[0]
-        if self.use_quant_flashmla and (kv_cache[0].ndim == 5 or any(not cache.is_contiguous() for cache in kv_cache)):
+        if self._needs_quant_flashmla_writer(kv_cache):
             current_k_pe, current_k_nope = self._exec_quant_flashmla_kv_writer(
                 kv_no_split, cos, sin, kv_cache, slots, return_quantized_current=return_current_kv
             )
@@ -2283,6 +2279,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         )
         return current_rope, current_nope
 
+    def _needs_quant_flashmla_writer(self, kv_cache) -> bool:
+        # Even a contiguous single NZ page needs a layout-aware scatter.
+        return self.use_quant_flashmla and (kv_cache[0].ndim == 5 or any(not k.is_contiguous() for k in kv_cache))
+
     def _exec_quant_flashmla_kv_writer(
         self, kv_no_split, cos, sin, kv_cache, slots, *, return_bf16_kv=False, return_quantized_current=False
     ):
@@ -2335,7 +2335,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         if return_quantized_current:
             # DCP's replicated current cache must consume the same FP8 rows
             # as the persistent history cache, including rank-unowned slots.
-            return rope.flatten(0, 1)[:num_tokens], nope.flatten(0, 1)[:num_tokens]
+            return rope_rows, latent_rows
         return current_rope, current_nope
 
     def _prepare_prolog_v3_weights(self) -> dict[str, Any]:
@@ -3045,9 +3045,7 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         if not self.use_mla_rope:
             k_pe, k_nope = self._exec_kv_no_rope(kv_no_split, kv_cache, slots)
-        elif self.use_quant_flashmla and (
-            kv_cache[0].ndim == 5 or any(not cache.is_contiguous() for cache in kv_cache)
-        ):
+        elif self._needs_quant_flashmla_writer(kv_cache):
             k_pe, k_nope = self._exec_quant_flashmla_kv_writer(
                 kv_no_split, cos, sin, kv_cache, slots, return_bf16_kv=return_bf16_kv
             )

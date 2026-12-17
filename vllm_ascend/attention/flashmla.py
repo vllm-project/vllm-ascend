@@ -273,10 +273,12 @@ def _check_attention_inputs(
     if q.ndim != 3 or q.shape[0] == 0 or q.shape[1:] != (config.num_heads, FLASHMLA_QK_DIM):
         raise ValueError(f"FlashMLA q must be nonempty TND with configured heads and head dimension {FLASHMLA_QK_DIM}")
     cache_tail: tuple[int, ...] = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    layout = config.layout_kv
     if isinstance(config, QuantFlashMLAConfig) and k_cache.ndim == 5:
+        layout = "PA_NZ"
         cache_tail = (FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM // 32, FLASHMLA_BLOCK_SIZE, 32)
     if k_cache.ndim != len(cache_tail) + 1 or k_cache.shape[1:] != cache_tail or k_cache.shape[0] == 0:
-        raise ValueError(f"FlashMLA {config.layout_kv} cache must have shape (pages, {cache_tail})")
+        raise ValueError(f"FlashMLA {layout} cache must have shape (pages, {cache_tail})")
     if k_cache.dtype != q.dtype:
         raise ValueError("FlashMLA q and k_cache must have the same dtype")
     if block_table.ndim != 2 or block_table.shape[0] != batch_size or block_table.shape[1] == 0:
@@ -409,6 +411,7 @@ class QuantFlashMLAImpl:
     attention_op: Callable
     metadata_op: Callable
     fast_metadata_op: Callable | None = None
+    group_requests: bool = False
 
     @classmethod
     def load(cls, config: QuantFlashMLAConfig) -> "QuantFlashMLAImpl":
@@ -428,10 +431,10 @@ class QuantFlashMLAImpl:
         transfer = impl.vllm_config.kv_transfer_config
         if not is_950() or impl.use_pcp or (transfer is not None and transfer.kv_connector != "MooncakeConnectorV2"):
             return None
-        if (dcp_size, impl.num_heads) == (1, 96):
+        if (dcp_size, impl.num_heads) == (1, 96) or (
+            (dcp_size, impl.num_heads) == (8, 12) and impl.pcp_group.world_size == 1
+        ):
             return getattr(torch.ops._C_ascend, "qmla_fast_meta", None)
-        if (dcp_size, impl.num_heads) == (8, 12) and impl.pcp_group.world_size == 1:
-            return getattr(torch.ops._C_ascend, "dcp_fast_flash_mla_meta", None)
         return None
 
     def build_metadata(
@@ -447,12 +450,11 @@ class QuantFlashMLAImpl:
         """Build the AICPU/device tiling schedule for the current batch."""
         op = self.fast_metadata_op
         if op is not None:
-            args = (cache_seqlens, cu_seqlens_q, seqused_q, self.config.num_heads)
-            if out is not None and hasattr(op, "out"):
-                op.out(*args, out=out)
-                return out
-            schedule = op(*args)
-            return schedule if out is None else out.copy_(schedule)
+            args = (cache_seqlens, cu_seqlens_q, seqused_q, self.config.num_heads, self.group_requests)
+            if out is None:
+                return op(*args)
+            op.out(*args, out=out)
+            return out
         _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
         schedule = self.metadata_op(
             cache_seqlens,
@@ -609,18 +611,13 @@ class FlashMLAMetadataBuilder:
                 )
             )
         elif isinstance(adapter, QuantFlashMLAImpl) and device.type == "npu":
-            adapter = replace(adapter, fast_metadata_op=adapter.select_fast_metadata_op(impl, self.dcp_size))
+            spec = impl.vllm_config.speculative_config
+            adapter = replace(
+                adapter,
+                fast_metadata_op=adapter.select_fast_metadata_op(impl, self.dcp_size),
+                group_requests=self.dcp_size == 8 and spec is not None and spec.num_speculative_tokens == 3,
+            )
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
-        if (
-            isinstance(adapter, QuantFlashMLAImpl)
-            and adapter.fast_metadata_op is not None
-            and self.dcp_size == 8
-            and self.use_spec_decode
-            and impl.vllm_config.speculative_config.num_speculative_tokens == 3
-        ):
-            grouped_op = getattr(torch.ops._C_ascend, "dcp_grouped_fast_flash_mla_meta", None)
-            if grouped_op is not None:
-                adapter = replace(adapter, fast_metadata_op=grouped_op)
         self.current_adapter = adapter
         self.adapters = {True: adapter}
         self._split_window_queries = (
