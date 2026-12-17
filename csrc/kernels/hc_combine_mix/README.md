@@ -38,8 +38,12 @@ flag and restart to use the original implementation.
   rounds back to BF16 before the original RMS normalization. Its three
   outputs are the rounded residual, mixed activation and next injection.
 - The model selects this path for 2048 to 4096 rows in multiples of four
-  with dense zero-offset inputs. A full 128-row tile is split across two
-  vector sub-blocks. A partial tile still needs 32-byte scale transfers.
+  with contiguous, zero-offset inputs. The binding checks the physical
+  format of each input because FRACTAL_NZ can report contiguous strides.
+  ND tensors pass through without a copy. The binding converts other
+  formats to ND before the kernel reads the rows.
+- A full 128-row tile is split across two vector sub-blocks. A partial tile
+  still needs 32-byte scale transfers.
   Smaller batches including typical decodes, unsupported layouts and
   boundaries without injection follow the existing path.
 - Test both the entry point and end-to-end generation before deployment.

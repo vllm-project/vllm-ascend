@@ -14,6 +14,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils impo
 from vllm_ascend.models.qwen4_exp import hc_fused
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 pytest.importorskip("cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual")
 
@@ -172,11 +173,12 @@ def test_reject_incompatible_inputs():
     torch.testing.assert_close(combine_final(cpu_residual, cpu_block, None, 4), expected.flatten(1))
 
 
-@pytest.mark.parametrize("rows", [1024, 2047, 2048, 2052, 2053, 3076, 4096, 4100])
+@pytest.mark.parametrize(
+    "rows,nz_inputs",
+    [(n, False) for n in (1024, 2047, 2048, 2052, 2053, 3076, 4096, 4100)] + [(2048, True), (2052, True)],
+)
 @torch.inference_mode()
-def test_a3_combine_mix_exact(rows):
-    from vllm_ascend.models.qwen4_exp import hc_fused
-
+def test_a3_combine_mix_exact(rows, nz_inputs, request):
     if not Path(hc_fused.__file__).with_name("libhc_torch.so").exists():
         pytest.skip("Optional A3 combine/mix extension is not built")
     torch.manual_seed(26186)
@@ -201,6 +203,13 @@ def test_a3_combine_mix_exact(rows):
         module._hc_mix_cores = hc_fused._prepare_combine_mix(module)
     if not module._hc_mix_cores:
         pytest.skip("Requires A3")
+    if nz_inputs:
+        request.getfixturevalue("nz_enabled")
+        # Contiguous logical strides can hide blocked storage, even for a partial tile.
+        x, block, scale = (torch_npu.npu_format_cast(t, ACL_FORMAT_FRACTAL_NZ) for t in (x, block, scale))
+        for t in (x, block, scale):
+            assert torch_npu.get_npu_format(t) == ACL_FORMAT_FRACTAL_NZ
+            assert t.is_contiguous() and t.storage_offset() == 0
     with patch.object(module, "combine", wraps=module.combine) as reference:
         actual = module.combine_and_mix(x, block, scale)
     assert reference.call_count == int(rows not in (2048, 2052, 3076, 4096))
