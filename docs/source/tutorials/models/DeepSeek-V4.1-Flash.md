@@ -387,8 +387,6 @@ vLLM Ascend revision.
     Prefill enables EPLB with the `stair` policy and 16 redundant experts across
     the EP group. The `100`-step load window and `200`-step rearrangement interval
     suit short benchmarks.
-    When adapting either DP8 template for PCP8, wide EP Decode, or Mooncake Store
-    pooling, omit `--enable-eplb` and `--eplb-config` from Prefill.
 
     `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
     preparation (hash calculation, table lookups, and DP/TP exchanges) with
