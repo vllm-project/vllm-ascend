@@ -1879,19 +1879,31 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     This configuration pools DRAM only; SSD device parameters are not needed.
 
-    Save the configuration files under `/workspace/memcache_config` inside
-    the corresponding containers, or override the paths below. Mount the
-    configuration directory when starting the containers if the files are
+    Mount the configuration directory in each container if the files are
     on the host. Check the [Memcache backend prerequisites](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
     for host huge pages and RDMA resources before starting services.
 
+    ##### Check paths in each container
+
+    Run these commands in the Python environment used by vLLM on each
+    Prefill and Decode node. Replace the placeholders in both templates
+    with the values for that container.
+
+    ```shell
+    python3 -m pip show memcache-hybrid
+    python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'
+    ```
+
+    | Placeholder | Value to enter |
+    | --- | --- |
+    | `<MEMCACHE_ROOT>` | Append `/memcache_hybrid` to the `Location` from `pip show`. Check that the resulting directory contains `lib/`. |
+    | `<PYTHON_LIB_DIR>` | Use the `LIBDIR` printed by the second command. |
+    | `<PATH_TO_MMC_LOCAL_CONF>` | Use the absolute path to the readable `mmc-local.conf` inside the container. |
+
     ##### Prefill template with MemCache
 
-    Save `run_p_pool.sh` on P0 and P1. Set `LOCAL_IP`, `NIC_NAME` and
-    `MODEL_PATH` on each node. The library paths below use Python
-    3.12.13 as an example. Replace `MEMCACHE_ROOT` and `PYTHON_LIB_DIR`
-    with the paths in your container. Set `MMC_LOCAL_CONFIG_PATH` to
-    the local configuration file.
+    Save `run_p_pool.sh` on P0 and P1. Set the IP, interface, checkpoint
+    and MemCache paths for each Prefill container.
 
     ```shell
     #!/usr/bin/env bash
@@ -1924,11 +1936,11 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     # MemCache
     export ACL_OP_INIT_MODE=1
-    export MMC_LOCAL_CONFIG_PATH="/workspace/memcache_config/mmc-local.conf"
-    export MEMCACHE_ROOT="/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid"
-    export PYTHON_LIB_DIR="/usr/local/python3.12.13/lib"
-    export LD_LIBRARY_PATH="$MEMCACHE_ROOT/lib:$PYTHON_LIB_DIR:$LD_LIBRARY_PATH"
-    export PYTHONPATH="$PYTHON_LIB_DIR:$PYTHONPATH"
+    export MEMCACHE_ROOT="<MEMCACHE_ROOT>"
+    export PYTHON_LIB_DIR="<PYTHON_LIB_DIR>"
+    export MMC_LOCAL_CONFIG_PATH="<PATH_TO_MMC_LOCAL_CONF>"
+    export LD_LIBRARY_PATH="${MEMCACHE_ROOT}/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+    export PYTHONPATH="${PYTHON_LIB_DIR}:${PYTHONPATH:-}"
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -1994,7 +2006,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ##### Decode template with MemCache
 
     Save `run_d_pool.sh` on D0 and D1. Set the node IP, interface,
-    checkpoint and library paths for each Decode container.
+    checkpoint and MemCache paths for each Decode container.
 
     ```shell
     #!/usr/bin/env bash
@@ -2030,11 +2042,11 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     # MemCache
     export ACL_OP_INIT_MODE=1
-    export MMC_LOCAL_CONFIG_PATH="/workspace/memcache_config/mmc-local.conf"
-    export MEMCACHE_ROOT="/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid"
-    export PYTHON_LIB_DIR="/usr/local/python3.12.13/lib"
-    export LD_LIBRARY_PATH="$MEMCACHE_ROOT/lib:$PYTHON_LIB_DIR:$LD_LIBRARY_PATH"
-    export PYTHONPATH="$PYTHON_LIB_DIR:$PYTHONPATH"
+    export MEMCACHE_ROOT="<MEMCACHE_ROOT>"
+    export PYTHON_LIB_DIR="<PYTHON_LIB_DIR>"
+    export MMC_LOCAL_CONFIG_PATH="<PATH_TO_MMC_LOCAL_CONF>"
+    export LD_LIBRARY_PATH="${MEMCACHE_ROOT}/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+    export PYTHONPATH="${PYTHON_LIB_DIR}:${PYTHONPATH:-}"
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -2113,11 +2125,13 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     ##### Start and verify the pool
 
-    Start MetaService once on the metadata host. All four engine nodes
+    On the metadata host, replace `<PATH_TO_MMC_META_CONF>` with the
+    absolute path to `mmc-meta.conf` in the MetaService environment.
+    Start MetaService once. All four engine nodes
     must reach ports 5000 and 6000 and the metrics endpoint on 8009.
 
     ```shell
-    export MMC_META_CONFIG_PATH="/workspace/memcache_config/mmc-meta.conf"
+    export MMC_META_CONFIG_PATH="<PATH_TO_MMC_META_CONF>"
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
