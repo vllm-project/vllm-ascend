@@ -42,17 +42,13 @@ For example, “Register the test in CI” leaves the agent guessing which files
 2. **Link it from the root.** Add or update the relevant row in **Domain-specific instructions**. Keep the list of module guides in that table only.
 3. **Include callers.** Describe the behavior the guide covers, including changes outside the module. For example, a developer can change Triton warmup in an attention backend without touching `ops/`.
 4. **Check what moved.** Preserve conditions, exceptions, examples and validation steps. Update relative links from the new file's directory. Explain any intentional policy change in the PR.
-5. **Check ownership.** Use the directory's existing [CODEOWNERS](./pull_requests.md#codeowners-approval-gate) entry. Add a separate entry only if the guide has no owner.
+5. **Check ownership.** Every new `AGENTS.md` must have an owner in [CODEOWNERS](./pull_requests.md#codeowners-approval-gate). If the directory has no owner or the guide needs a different one, add the file under `# Agent`.
 
 ## CLAUDE.md and other clients
 
-Every `AGENTS.md` needs a sibling `CLAUDE.md` containing only this line.
+Keep a single `CLAUDE.md` at the repository root. It imports the root `AGENTS.md` with `@AGENTS.md` and tells Claude Code to read each `AGENTS.md` along the path to the file it edits or reviews.
 
-```text
-@AGENTS.md
-```
-
-Keep the rules in `AGENTS.md`. The root `GEMINI.md` and `.github/copilot-instructions.md` point to it and tell the agent to follow the relevant module guides.
+The root `GEMINI.md` and `.github/copilot-instructions.md` also direct agents to the root guide and the relevant module guides. When you add a module guide, update the task table in the root `AGENTS.md`. The client files already cover new modules.
 
 ## Skills
 
@@ -78,6 +74,7 @@ There is no fixed line limit. If the next step gets lost in background material,
 - [ ] **Right file?** Does the rule apply to the whole project or just one module?
 - [ ] **Consistent?** Did you check parent and child guides for conflicts and duplication?
 - [ ] **Easy to find?** Can the agent reach the guide from the root, even when only a caller changes?
+- [ ] **Who maintains it?** Does `.github/CODEOWNERS` cover every new `AGENTS.md` through a file or directory rule?
 - [ ] **Links working?** Did you check relative paths, heading anchors and client entry points?
 - [ ] **Tested?** In a fresh session, try the task without naming the guide. For a module guide, try it from both the root and the module directory.
 - [ ] **Unrelated tasks unaffected?** For example, a spelling fix should never trigger operator benchmarks.

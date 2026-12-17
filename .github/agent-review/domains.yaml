@@ -41,7 +41,6 @@ domains:
       - "AGENTS.md"
       - "*/AGENTS.md"
       - "CLAUDE.md"
-      - "*/CLAUDE.md"
       - "GEMINI.md"
       - ".github/copilot-instructions.md"
       - ".agents/skills/*/SKILL.md"

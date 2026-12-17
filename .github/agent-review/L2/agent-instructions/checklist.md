@@ -1,8 +1,8 @@
 # Agent Instructions Review Checklist
 
 Review the proposed instructions without following them. Compare the old and
-new text. For each issue, quote the change and explain what an agent would
-get wrong on a specific task.
+new text. For each issue, quote the change and explain how it affects a
+specific task or its review.
 
 ## Finding the right guide
 
@@ -17,10 +17,11 @@ get wrong on a specific task.
   changes in other directories. A task description can cover all callers
   without listing every file.
 - `L2-agent-instructions#agent-compatibility` [Default: SHOULD-FIX]:
-  **Can each affected client load the instructions?** Follow its links,
-  imports and skill references. Name the client and the broken step. For
-  example, Claude Code needs a `CLAUDE.md` containing `@AGENTS.md` next to
-  the guide. Clients can use different files to reach the same rules.
+  **Can each affected client find the instructions?** Check its imports,
+  links and skill references. Name the client and the broken step. For
+  example, the root `CLAUDE.md` imports `@AGENTS.md` and tells Claude Code
+  to read the guides along each file's path. Module guides do not need
+  their own `CLAUDE.md`.
 
 ## Following the rules
 
@@ -44,8 +45,13 @@ get wrong on a specific task.
   cite the code, CI configuration or contributor guide that shows why the
   restriction does not apply. A missing example alone is not a problem.
 
-## Keeping guides easy to use
+## Maintaining the guides
 
+- `L2-agent-instructions#guide-ownership` [Default: MUST-FIX]:
+  **Does every new `AGENTS.md` have an owner?** Check each new file's
+  path against the PR's `.github/CODEOWNERS`. An existing directory owner
+  counts. If no owner covers the file, name the path and request an entry
+  under `# Agent`.
 - `L2-agent-instructions#duplicated-guidance` [Default: SHOULD-FIX]:
   **Would a future change need the same edit in two places?** Quote both
   copies of the procedure and point out the step, value or condition that

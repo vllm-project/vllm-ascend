@@ -27,19 +27,6 @@
 /LICENSE @wangxiyuan
 /DCO @wangxiyuan
 
-# Agent
-/.agents/ @zhangxinyuehfad @czydyy
-/.claude/ @MrZ20
-/AGENTS.md @MrZ20
-/CLAUDE.md @MrZ20
-/GEMINI.md @MrZ20
-/.github/copilot-instructions.md @MrZ20
-# Module guides in directories without a directory-wide owner
-/vllm_ascend/AGENTS.md @wangxiyuan
-/vllm_ascend/CLAUDE.md @wangxiyuan
-/vllm_ascend/worker/AGENTS.md @wangxiyuan
-/vllm_ascend/worker/CLAUDE.md @wangxiyuan
-
 # AI review
 /.github/agent-review/ @wangxiyuan
 /.github/workflows/ai_review.yml @wangxiyuan
@@ -349,6 +336,18 @@
 # Model loader
 /vllm_ascend/model_loader @yilunh998
 /vllm_ascend/model_loader/rfork/ @yangsonglin13
+
+# Agent
+/.agents/ @zhangxinyuehfad @czydyy
+/.claude/ @MrZ20
+/AGENTS.md @MrZ20
+/CLAUDE.md @MrZ20
+/GEMINI.md @MrZ20
+/.github/copilot-instructions.md @MrZ20
+/vllm_ascend/AGENTS.md @wxsIcey
+/vllm_ascend/ops/AGENTS.md @ZT-AIA @ShyRa1n
+/vllm_ascend/patch/AGENTS.md @wxsIcey
+/vllm_ascend/worker/AGENTS.md @wangxiyuan
 
 # Files/modules not owned by any person(No need to be approved)
 # SKIP(owner): /tests/deepseek_v41_utils.py
