@@ -9,6 +9,7 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+import numpy.typing as npt
 import torch
 import torch.distributed as dist
 from vllm import envs
@@ -176,9 +177,9 @@ class PCPReplayLayout:
 
     def gathered_layout(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Compact global row for each PCP lane, its canonical writer, and the inverse gather."""
-        gather = np.zeros(len(self.segments) * self.width, dtype=np.int64)
+        gather: npt.NDArray[np.int64] = np.zeros(len(self.segments) * self.width, dtype=np.int64)
         writers = np.zeros_like(gather, dtype=np.bool_)
-        restore = np.empty(int(self.offsets[-1]), dtype=np.int64)
+        restore: npt.NDArray[np.int64] = np.empty(int(self.offsets[-1]), dtype=np.int64)
         for rank, segments in reversed(list(enumerate(self.segments))):
             for segment in segments:
                 local = segment.rank_local_batch_slice
@@ -276,7 +277,7 @@ def build_replay_exchange_plans(
     else:
         # Upload all local indices together. PCP receives into a contiguous
         # intermediate when a TP hop follows.
-        parts = [
+        parts: list[npt.NDArray[np.int64]] = [
             np.arange(r.start, r.stop, dtype=np.int64)
             for peers in (send, mid_send, recv)
             for spans in peers
@@ -853,9 +854,9 @@ class DecoderReplayState:
         if not segments:
             lengths = np.zeros(1, dtype=np.int32)
         nr = len(lengths)
-        reqs = np.zeros(nr, dtype=np.int64)
-        seq_lens_np = np.zeros(nr, dtype=np.int32)
-        lookback = np.zeros(nr, dtype=np.int32)
+        reqs: npt.NDArray[np.int64] = np.zeros(nr, dtype=np.int64)
+        seq_lens_np: npt.NDArray[np.int32] = np.zeros(nr, dtype=np.int32)
+        lookback: npt.NDArray[np.int32] = np.zeros(nr, dtype=np.int32)
         for i, segment in enumerate(segments):
             r = segment.global_batch_req_idx
             reqs[i] = r
