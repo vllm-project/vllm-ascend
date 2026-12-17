@@ -4,7 +4,8 @@ entries:
     text: >-
       Fixed DeepSeek V4 LoRA adapters for the main and indexer compressor wkv/wgate
       projections and grouped wo_a projection being silently ignored. These adapters
-      now affect their selected requests, including batches mixed with base-model requests.
+      now affect their selected requests, including batches mixed with base-model requests
+      and chunks that reuse cached compressor history.
   - category: bugfix
     text: >-
       Fixed failures during LoRA prefill graph capture on Atlas A2 and A3 when

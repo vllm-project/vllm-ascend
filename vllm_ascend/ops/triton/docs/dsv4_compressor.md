@@ -96,8 +96,9 @@ prefix-sum chunks (>256 requests), C4 prefill with 384 tokens to cover multiple
 programs per core, precomputed owner-map reuse, and ACLGraph replay after
 changing projection values and active request counts. State updates and
 untouched page padding are compared exactly. BF16 output uses `rtol=atol=2^-6`;
-FP16 output uses `rtol=atol=2^-9`. A separate C4/C128 parity case compares with
-the native compressor using distinct historical KV and gate values in page zero.
+FP16 output uses `rtol=atol=2^-9`. C4/C128 parity cases compare with the native
+compressor using distinct KV and gate values on page zero. They check both an
+explicit mapping to page zero and a nonzero mapping that must ignore it.
 
 The compressor integration test uses actual LoRA wrappers and NPU Punica,
 mixes two nonzero adapters with a base request, and checks both projections of
