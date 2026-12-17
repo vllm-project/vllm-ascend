@@ -669,15 +669,6 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
 
-        if not vllm_version_is("0.35.0"):
-            # Upstream main caches vllm.utils.torch_utils.current_stream() in
-            # GPUModelRunner.main_stream, and its CUDA path moves to a dedicated
-            # non-default stream before any work. Do the same here so graph
-            # capture never uses the cached default stream.
-            dedicated_stream = torch.npu.Stream()
-            dedicated_stream.wait_stream(torch.npu.current_stream())
-            torch.npu.set_stream(dedicated_stream)
-
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
         # A5 (12% on 950PR, 20% on 950DT) because that recipe keeps the

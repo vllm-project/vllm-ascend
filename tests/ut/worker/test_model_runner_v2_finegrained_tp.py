@@ -55,7 +55,6 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     # states inherit these hooks, so mirror them on the bare CPU double.
     runner.model_state = SimpleNamespace(
         kvpp_is_dummy_run=False,
-        select_sample_hidden_states=lambda hidden, batch: hidden[batch.logits_indices],
         compute_sample_logits=lambda hidden: runner.model.compute_logits(hidden),
         dummy_sampler_run=lambda *args, **kwargs: False,
         # vLLM main projects the sampled hidden states through the model state.
