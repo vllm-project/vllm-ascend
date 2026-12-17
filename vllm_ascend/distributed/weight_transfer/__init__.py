@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+import importlib
+
 from vllm.distributed.weight_transfer.factory import (
     WeightTransferEngineFactory,
     WeightTransferTrainerFactory,
@@ -63,8 +65,6 @@ def _register_sharded_rdt():
     Remove this registry adapter once it supports platform-specific loaders.
     Other platforms retain the original upstream loader.
     """
-    import importlib
-
     engines = (
         (WeightTransferEngineFactory, "sharded_rdt_engine", "ShardedRDTHixlWeightTransferEngine"),
         (WeightTransferTrainerFactory, "sharded_rdt_trainer", "ShardedRDTHixlTrainerWeightTransferEngine"),
