@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * \file matmul_swiglu.h
+ * \brief Fused Matmul(gate_up) + SwiGLU epilogue (Ascend 950 / dav-3510, CV).
+ *
+ * Y = silu(X @ gateW^T) * (X @ upW^T).  X:[M,K], W:[N,K] (gate;up tile-interleaved,
+ * N = 2*N_OUT).  fp32 CO1 accum, fp32 SwiGLU in UB, single fp32->bf16 Cast at Y exit.
+ * SCENARIO 2 form: L0C -> xUB direct via dualDstCtl=0b01 (M-split across the 2 AIV).
+ * Down projection is a SEPARATE aclnn MatMul by the caller (NOT fused here).
+ */
+
+#ifndef MATMUL_SWIGLU_KERNEL_H_
+#define MATMUL_SWIGLU_KERNEL_H_
+
+#include "kernel_operator.h"
+#include "utils/std/cmath.h"
+
+#include "matmul_swiglu_tiling.h"
+
+namespace kernels {
+using namespace AscendC;
+
+// Compile-time tile geometry (fixed for this port). Runtime dims (M/K/N/singleCore*)
+// come from the tiling struct; see MatmulSwigluTilingData.
+constexpr uint32_t kBaseM = 256;
+constexpr uint32_t kBaseN = 256;
+constexpr uint32_t kBaseK = 64;
+constexpr uint32_t kStepKa = 2;
+constexpr uint32_t kStepKb = 2;
+constexpr uint32_t kCubeBlock = 16;
+constexpr uint32_t kHalf = kBaseN / 2;  // 128: gate/up split inside one baseN tile
+
+// L0C -> UB Fixpipe: ROW_MAJOR, isFixPixelMerge=true (UB-direct path).
+constexpr FixpipeConfig kCfgRowMajorUb = {CO2Layout::ROW_MAJOR, true};
+
+template <typename T>
+class KernelMmadSwiglu {
+public:
+    using inT = T;
+    using outT = T;
+
+    __aicore__ inline KernelMmadSwiglu() {}
+
+    __aicore__ inline void Init(GM_ADDR xMatrix, GM_ADDR wMatrix, GM_ADDR yMatrix,
+                                const MatmulSwigluTilingData* tiling)
+    {
+        M_ = tiling->M;
+        K_ = tiling->K;
+        N_ = tiling->N;
+        N_OUT_ = N_ / 2;
+        singleCoreM_ = tiling->singleCoreM;
+        singleCoreK_ = tiling->singleCoreK;
+        singleCoreN_ = tiling->singleCoreN;
+
+        xGMOri_.SetGlobalBuffer((__gm__ inT*)xMatrix);
+        wGMOri_.SetGlobalBuffer((__gm__ inT*)wMatrix);
+        yGMOri_.SetGlobalBuffer((__gm__ outT*)yMatrix);
+
+        // AIV-side UB (single-buffered per AIV, manual offsets).
+        xUB_ = LocalTensor<float>(TPosition::VECCALC, 0, kBaseM / 2 * kBaseN);
+        swiUB_ = LocalTensor<float>(TPosition::VECCALC, kSwiUBAddr, kBaseM / 2 * kHalf);
+        tmpUB_ = LocalTensor<float>(TPosition::VECCALC, kTmpUBAddr, kHalf);
+        outUB_ = LocalTensor<outT>(TPosition::VECCALC, kOutUBAddr, kBaseM / 2 * kHalf);
+    }
+
+    __aicore__ inline void Process()
+    {
+        InitComputeParams();
+
+        uint32_t a1PingpongSize = kBaseM * kBaseK * kStepKa;
+        uint32_t b1PingpongSize = kBaseK * kBaseN * kStepKb;
+        uint32_t a2PingpongSize = kBaseM * kBaseK;
+        uint32_t b2PingpongSize = kBaseK * kBaseN;
+        uint32_t a1TotalBytes = 2 * a1PingpongSize * sizeof(inT);
+        uint32_t a2Bytes = a2PingpongSize * sizeof(inT);
+        uint32_t b2Bytes = b2PingpongSize * sizeof(inT);
+
+        LocalTensor<inT> a1LocalPing(TPosition::A1, 0, a1PingpongSize);
+        LocalTensor<inT> a1LocalPong(TPosition::A1, a1PingpongSize * sizeof(inT), a1PingpongSize);
+        LocalTensor<inT> a2LocalPing(TPosition::A2, 0, a2PingpongSize);
+        LocalTensor<inT> a2LocalPong(TPosition::A2, a2Bytes, a2PingpongSize);
+
+        LocalTensor<inT> b1LocalPing(TPosition::B1, a1TotalBytes, b1PingpongSize);
+        LocalTensor<inT> b1LocalPong(TPosition::B1, a1TotalBytes + b1PingpongSize * sizeof(inT), b1PingpongSize);
+        LocalTensor<inT> b2LocalPing(TPosition::B2, 0, b2PingpongSize);
+        LocalTensor<inT> b2LocalPong(TPosition::B2, b2Bytes, b2PingpongSize);
+        LocalTensor<float> cLocal(TPosition::CO1, 0, kBaseM * kBaseN);
+
+        if ASCEND_IS_AIC {
+            InitAicSyncFlags();
+        }
+
+        for (uint32_t nBlockIdx = 0; nBlockIdx < nLoopCount_; nBlockIdx++) {
+            for (uint32_t mBlockIdx = 0; mBlockIdx < mLoopCount_; mBlockIdx++) {
+                if ASCEND_IS_AIC {
+                    ProcessLoopAic(a1LocalPing, a1LocalPong, a2LocalPing, a2LocalPong, b1LocalPing, b1LocalPong,
+                        b2LocalPing, b2LocalPong, cLocal, mBlockIdx, nBlockIdx);
+                }
+                if ASCEND_IS_AIV {
+                    SwigluFromUB(mBlockIdx, nBlockIdx);
+                }
+            }
+        }
+
+        if ASCEND_IS_AIC {
+            WaitAicSyncFlags();
+        }
+    }
+
+private:
+    __aicore__ inline void InitAicSyncFlags()
+    {
+        SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
+        SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID2);
+        SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID3);
+        SetFlag<HardEvent::M_MTE1>(EVENT_ID0);
+        SetFlag<HardEvent::M_MTE1>(EVENT_ID1);
+    }
+
+    __aicore__ inline void WaitAicSyncFlags()
+    {
+        WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
+        WaitFlag<HardEvent::M_MTE1>(EVENT_ID1);
+        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
+        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID2);
+        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID3);
+    }
+
+    __aicore__ inline void ProcessLoopAic(
+        LocalTensor<inT>& a1LocalPing, LocalTensor<inT>& a1LocalPong,
+        LocalTensor<inT>& a2LocalPing, LocalTensor<inT>& a2LocalPong,
+        LocalTensor<inT>& b1LocalPing, LocalTensor<inT>& b1LocalPong,
+        LocalTensor<inT>& b2LocalPing, LocalTensor<inT>& b2LocalPong,
+        LocalTensor<float>& cLocal, uint32_t mBlockIdx, uint32_t nBlockIdx)
+    {
+        uint32_t a1NextKChunkIdx = 0;
+        uint32_t b1NextKChunkIdx = 0;
+        uint8_t a1CopyInIdx = 0;
+        uint8_t b1CopyInIdx = 0;
+
+        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+        DataCopyInA(a1LocalPing, a1NextKChunkIdx, mBlockIdx);
+        SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+        a1NextKChunkIdx += kStepKa;
+        a1CopyInIdx ^= 1;
+
+        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID2);
+        DataCopyInB(b1LocalPing, b1NextKChunkIdx, nBlockIdx);
+        SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
+        b1NextKChunkIdx += kStepKb;
+        b1CopyInIdx ^= 1;
+
+        for (uint32_t kBlockIdx = 0; kBlockIdx < kLoopCount_; kBlockIdx++) {
+            uint32_t a1ReadIdx = (kBlockIdx / kStepKa) % 2;
+            uint32_t b1ReadIdx = (kBlockIdx / kStepKb) % 2;
+            uint32_t kOffsetInChunkA = kBlockIdx % kStepKa;
+            uint32_t kOffsetInChunkB = kBlockIdx % kStepKb;
+
+            LocalTensor<inT> a1ReadBuf = (a1ReadIdx == 0) ? a1LocalPing : a1LocalPong;
+            LocalTensor<inT> b1ReadBuf = (b1ReadIdx == 0) ? b1LocalPing : b1LocalPong;
+
+            LocalTensor<inT> a2Local = (mte1DBFlag_ == 0) ? a2LocalPing : a2LocalPong;
+            LocalTensor<inT> b2Local = (mte1DBFlag_ == 0) ? b2LocalPing : b2LocalPong;
+
+            WaitFlag<HardEvent::M_MTE1>(mte1DBFlag_);
+
+            if (kOffsetInChunkA == 0) {
+                WaitFlag<HardEvent::MTE2_MTE1>((a1ReadIdx == 0) ? EVENT_ID0 : EVENT_ID1);
+            }
+            if (kOffsetInChunkB == 0) {
+                WaitFlag<HardEvent::MTE2_MTE1>((b1ReadIdx == 0) ? EVENT_ID2 : EVENT_ID3);
+            }
+
+            DataLoadA(a1ReadBuf, a2Local, mBlockIdx, kOffsetInChunkA);
+            DataLoadB(b1ReadBuf, b2Local, nBlockIdx, kOffsetInChunkB);
+
+            if ((kOffsetInChunkA + 1) == kStepKa) {
+                SetFlag<HardEvent::MTE1_MTE2>((a1ReadIdx == 0) ? EVENT_ID0 : EVENT_ID1);
+            }
+            if ((kOffsetInChunkB + 1) == kStepKb) {
+                SetFlag<HardEvent::MTE1_MTE2>((b1ReadIdx == 0) ? EVENT_ID2 : EVENT_ID3);
+            }
+
+            Compute(cLocal, a2Local, b2Local, kBlockIdx, mBlockIdx, nBlockIdx);
+
+            if (((kBlockIdx == 0) || ((kOffsetInChunkB + 1) == kStepKb)) && b1NextKChunkIdx < kLoopCount_) {
+                LocalTensor<inT> b1WriteBuf = (b1CopyInIdx == 0) ? b1LocalPing : b1LocalPong;
+                WaitFlag<HardEvent::MTE1_MTE2>((b1CopyInIdx == 0) ? EVENT_ID2 : EVENT_ID3);
+                DataCopyInB(b1WriteBuf, b1NextKChunkIdx, nBlockIdx);
+                SetFlag<HardEvent::MTE2_MTE1>((b1CopyInIdx == 0) ? EVENT_ID2 : EVENT_ID3);
+                b1NextKChunkIdx += kStepKb;
+                b1CopyInIdx ^= 1;
+            }
+            if (((kBlockIdx == 0) || ((kOffsetInChunkA + 1) == kStepKa)) && a1NextKChunkIdx < kLoopCount_) {
+                LocalTensor<inT> a1WriteBuf = (a1CopyInIdx == 0) ? a1LocalPing : a1LocalPong;
+                WaitFlag<HardEvent::MTE1_MTE2>((a1CopyInIdx == 0) ? EVENT_ID0 : EVENT_ID1);
+                DataCopyInA(a1WriteBuf, a1NextKChunkIdx, mBlockIdx);
+                SetFlag<HardEvent::MTE2_MTE1>((a1CopyInIdx == 0) ? EVENT_ID0 : EVENT_ID1);
+                a1NextKChunkIdx += kStepKa;
+                a1CopyInIdx ^= 1;
+            }
+        }
+
+        CopyOutAic(cLocal, mBlockIdx, nBlockIdx);
+    }
+
+    // SwiGLU on one tile already resident in xUB_ ([halfM, baseN], fp32):
+    //   gate cols [0, bw2), up cols [bw2, baseN);  out[c] = silu(gate[c]) * up[c].
+    __aicore__ inline void SwigluCompute(uint32_t halfM, uint32_t curN)
+    {
+        uint32_t bw2 = curN / 2;
+        for (uint32_t r = 0; r < halfM; ++r) {
+            LocalTensor<float> g = xUB_[r * kBaseN];
+            LocalTensor<float> u = xUB_[r * kBaseN + bw2];
+            LocalTensor<float> d = swiUB_[r * bw2];
+            Neg(tmpUB_, g, bw2);
+            Exp(tmpUB_, tmpUB_, bw2);
+            Adds(tmpUB_, tmpUB_, (float)1.0, bw2);
+            Div(d, g, tmpUB_, bw2);  // silu(gate)
+            Mul(d, d, u, bw2);       // silu(gate) * up
+            PipeBarrier<PIPE_V>();
+        }
+    }
+
+    __aicore__ inline void InitComputeParams()
+    {
+        uint32_t mIter = Std::ceil_division(M_, singleCoreM_);
+        uint32_t logicCoreId;
+        if ASCEND_IS_AIC {
+            logicCoreId = GetBlockIdx();
+        } else {
+            logicCoreId = GetBlockIdx() / 2;  // KERNEL_TYPE_MIX_AIC_1_2
+        }
+        uint32_t mIterIdx = logicCoreId % mIter;
+        uint32_t nIterIdx = logicCoreId / mIter;
+
+        uint64_t gmOffsetA = (uint64_t)mIterIdx * singleCoreM_ * K_;
+        uint64_t gmOffsetB = (uint64_t)nIterIdx * K_ * singleCoreN_;
+        uint64_t gmOffsetY = (uint64_t)mIterIdx * singleCoreM_ * N_OUT_ +
+                             (uint64_t)nIterIdx * (singleCoreN_ / 2);
+        xGM_ = xGMOri_[gmOffsetA];
+        wGM_ = wGMOri_[gmOffsetB];
+        yGM_ = yGMOri_[gmOffsetY];
+
+        actualSingleCoreM_ = M_ - mIterIdx * singleCoreM_;
+        actualSingleCoreM_ =
+            actualSingleCoreM_ < singleCoreM_ ? actualSingleCoreM_ : singleCoreM_;
+        actualSingleCoreN_ = N_ - nIterIdx * singleCoreN_;
+        actualSingleCoreN_ =
+            actualSingleCoreN_ < singleCoreN_ ? actualSingleCoreN_ : singleCoreN_;
+
+        kLoopCount_ = Std::ceil_division(singleCoreK_, kBaseK);
+        mLoopCount_ = Std::ceil_division(actualSingleCoreM_, kBaseM);
+        nLoopCount_ = Std::ceil_division(actualSingleCoreN_, kBaseN);
+
+        baseMCount_ = actualSingleCoreM_ / kBaseM;
+        tailM_ = actualSingleCoreM_ % kBaseM;
+        tailMAlign_ = Std::ceil_division(tailM_, kCubeBlock) * kCubeBlock;
+
+        baseNCount_ = actualSingleCoreN_ / kBaseN;
+        tailN_ = actualSingleCoreN_ % kBaseN;
+        tailNAlign_ = Std::ceil_division(tailN_, kCubeBlock) * kCubeBlock;
+    }
+
+    __aicore__ inline void DataCopyInA(LocalTensor<inT> a1Local, uint32_t kChunkIdx, uint32_t mBlockIdx)
+    {
+        uint32_t curM = (mBlockIdx != baseMCount_) ? kBaseM : tailM_;
+        Nd2NzParams nd2nzParams;
+        nd2nzParams.ndNum = 1;
+        nd2nzParams.nValue = curM;
+        nd2nzParams.dValue = kBaseK * kStepKa;
+        nd2nzParams.srcNdMatrixStride = 0;
+        nd2nzParams.srcDValue = K_;
+        nd2nzParams.dstNzC0Stride = kBaseM;
+        nd2nzParams.dstNzNStride = 1;
+        nd2nzParams.dstNzMatrixStride = 0;
+        DataCopy(a1Local, xGM_[kChunkIdx * kBaseK + mBlockIdx * K_ * kBaseM], nd2nzParams);
+    }
+
+    __aicore__ inline void DataCopyInB(LocalTensor<inT> b1Local, uint32_t kChunkIdx, uint32_t nBlockIdx)
+    {
+        uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
+        Nd2NzParams nd2nzParams;
+        nd2nzParams.ndNum = 1;
+        nd2nzParams.nValue = curN;
+        nd2nzParams.dValue = kBaseK * kStepKb;
+        nd2nzParams.srcNdMatrixStride = 0;
+        nd2nzParams.srcDValue = K_;
+        nd2nzParams.dstNzC0Stride = kBaseN;
+        nd2nzParams.dstNzNStride = 1;
+        nd2nzParams.dstNzMatrixStride = 0;
+        DataCopy(b1Local, wGM_[kChunkIdx * kBaseK + nBlockIdx * kBaseN * K_], nd2nzParams);
+    }
+
+    __aicore__ inline void DataLoadA(
+        LocalTensor<inT> a1Local, LocalTensor<inT> a2Local, uint32_t mBlockIdx, uint32_t kOffsetInChunkA)
+    {
+        uint32_t srcAddr = kOffsetInChunkA * kBaseK * kBaseM;
+        uint32_t curMAlign = (mBlockIdx != baseMCount_) ? kBaseM : tailMAlign_;
+        LoadData2DParamsV2 loadDataParams;
+        loadDataParams.mStartPosition = 0;
+        loadDataParams.kStartPosition = 0;
+        loadDataParams.mStep = Std::ceil_division(curMAlign, kCubeBlock);
+        loadDataParams.kStep = Std::ceil_division(kBaseK, kCubeBlock);
+        loadDataParams.srcStride = Std::ceil_division(kBaseM, kCubeBlock);
+        loadDataParams.dstStride = Std::ceil_division(curMAlign, kCubeBlock);
+        loadDataParams.sid = 0;
+        loadDataParams.ifTranspose = false;
+        LoadData(a2Local, a1Local[srcAddr], loadDataParams);
+    }
+
+    __aicore__ inline void DataLoadB(
+        LocalTensor<inT> b1Local, LocalTensor<inT> b2Local, uint32_t nBlockIdx, uint32_t kOffsetInChunkB)
+    {
+        uint32_t srcAddr = kOffsetInChunkB * kBaseK * kBaseN;
+        uint32_t curNAlign = (nBlockIdx != baseNCount_) ? kBaseN : tailNAlign_;
+        LoadData2DParamsV2 loadDataParams;
+        loadDataParams.mStartPosition = 0;
+        loadDataParams.kStartPosition = 0;
+        loadDataParams.mStep = Std::ceil_division(curNAlign, kCubeBlock);
+        loadDataParams.kStep = Std::ceil_division(kBaseK * sizeof(inT), 32);
+        loadDataParams.srcStride = Std::ceil_division(kBaseN, kCubeBlock);
+        loadDataParams.dstStride = Std::ceil_division(curNAlign, kCubeBlock);
+        loadDataParams.ifTranspose = false;
+        LoadData(b2Local, b1Local[srcAddr], loadDataParams);
+    }
+
+    __aicore__ inline void Compute(
+        LocalTensor<float> cLocal, LocalTensor<inT> a2Local, LocalTensor<inT> b2Local,
+        uint32_t kBlockIdx, uint32_t mBlockIdx, uint32_t nBlockIdx)
+    {
+        SetFlag<HardEvent::MTE1_M>(mte1DBFlag_);
+        WaitFlag<HardEvent::MTE1_M>(mte1DBFlag_);
+        uint32_t curM = (mBlockIdx != baseMCount_) ? kBaseM : tailM_;
+        uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
+        MmadParams mmadParams;
+        mmadParams.m = curM;
+        mmadParams.n = curN;
+        mmadParams.k = kBaseK;
+        mmadParams.cmatrixInitVal = (kBlockIdx == 0);
+        mmadParams.unitFlag = (kBlockIdx != kLoopCount_ - 1) ? 2 : 3;
+        Mmad(cLocal, a2Local, b2Local, mmadParams);
+        SetFlag<HardEvent::M_MTE1>(mte1DBFlag_);
+        mte1DBFlag_ ^= 1;
+    }
+
+    // UB direct: L0C -> xUB, split by M across the 2 AIV (dualDstCtl=0b01).
+    // xUB is single-buffered per AIV: wait until both AIVs consumed the previous
+    // tile (0x9) before re-fixpiping (skip the very first tile).
+    __aicore__ inline void CopyOutAic(LocalTensor<float> cLocal, uint32_t mBlockIdx, uint32_t nBlockIdx)
+    {
+        uint32_t curMAlign = (mBlockIdx != baseMCount_) ? kBaseM : tailMAlign_;
+        uint32_t curM = (mBlockIdx != baseMCount_) ? kBaseM : tailM_;
+        uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
+
+        if (fixIter_ > 0) {
+            CrossCoreWaitFlag<0x2>(0x9);
+        }
+        FixpipeParamsArch3510<CO2Layout::ROW_MAJOR> fixpipeParams;
+        fixpipeParams.mSize = Std::ceil_division(curM, 2) * 2;
+        fixpipeParams.nSize = curN;
+        fixpipeParams.srcStride = curMAlign;
+        fixpipeParams.dstStride = curN;
+        fixpipeParams.dualDstCtl = 0b01;
+        fixpipeParams.unitFlag = 3;
+        Fixpipe<float, float, kCfgRowMajorUb>(xUB_, cLocal, fixpipeParams);
+        fixIter_++;
+
+        CrossCoreSetFlag<0x2, PIPE_FIX>(0x8);
+    }
+
+    // Final Y write-out: swiUB_ holds fp32 [halfM, bw2]; round fp32->bf16 once then GM.
+    __aicore__ inline void WriteY(uint32_t halfM, uint32_t bw2, uint32_t yOffset)
+    {
+        DataCopyExtParams copyParams;
+        copyParams.blockCount = halfM;
+        copyParams.blockLen = bw2 * sizeof(outT);
+        copyParams.srcStride = 0;
+        copyParams.dstStride = (N_OUT_ - bw2) * sizeof(outT);
+        Cast<outT, float>(outUB_, swiUB_, RoundMode::CAST_RINT, (uint32_t)halfM * bw2);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopyPad<outT>(yGM_[yOffset], outUB_, copyParams);
+    }
+
+    __aicore__ inline void SwigluFromUB(uint32_t mBlockIdx, uint32_t nBlockIdx)
+    {
+        CrossCoreWaitFlag<0x2>(0x8);
+
+        uint32_t curM = (mBlockIdx != baseMCount_) ? kBaseM : tailM_;
+        uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
+        uint32_t halfM = curM / 2;
+        uint32_t bw2 = curN / 2;
+        uint32_t localSubIdx = GetSubBlockIdx() % 2;
+
+        SwigluCompute(halfM, curN);
+
+        // xUB_ fully consumed -> release for next AIC Fixpipe. Both AIVs post 0x9,
+        // merged into a single cross-core event; AIC waits it exactly once.
+        PipeBarrier<PIPE_V>();
+        CrossCoreSetFlag<0x2, PIPE_V>(0x9);
+
+        uint32_t yOffset = mBlockIdx * kBaseM * N_OUT_ + nBlockIdx * (kBaseN / 2) +
+                           localSubIdx * (kBaseM / 2) * N_OUT_;
+        WriteY(halfM, bw2, yOffset);
+    }
+
+private:
+    static constexpr uint32_t kSwiUBAddr = kBaseM / 2 * kBaseN * sizeof(float);
+    static constexpr uint32_t kTmpUBAddr = kBaseM / 2 * (kBaseN + kHalf) * sizeof(float);
+    static constexpr uint32_t kOutUBAddr = kTmpUBAddr + kHalf * sizeof(float);
+
+    // runtime dims (from tiling)
+    uint32_t M_ = 0;
+    uint32_t K_ = 0;
+    uint32_t N_ = 0;
+    uint32_t N_OUT_ = 0;
+    uint32_t singleCoreM_ = 0;
+    uint32_t singleCoreK_ = 0;
+    uint32_t singleCoreN_ = 0;
+
+    // sliced global tensors for this core
+    GlobalTensor<inT> xGM_;
+    GlobalTensor<inT> wGM_;
+    GlobalTensor<outT> yGM_;
+    GlobalTensor<inT> xGMOri_;
+    GlobalTensor<inT> wGMOri_;
+    GlobalTensor<outT> yGMOri_;
+
+    // AIV UB workspaces
+    LocalTensor<float> xUB_;
+    LocalTensor<float> swiUB_;
+    LocalTensor<float> tmpUB_;
+    LocalTensor<outT> outUB_;
+
+    uint32_t actualSingleCoreM_ = 0;
+    uint32_t actualSingleCoreN_ = 0;
+    uint32_t mLoopCount_ = 0;
+    uint32_t nLoopCount_ = 0;
+    uint32_t kLoopCount_ = 0;
+    uint32_t baseMCount_ = 0;
+    uint32_t baseNCount_ = 0;
+    uint32_t tailM_ = 0;
+    uint32_t tailN_ = 0;
+    uint32_t tailMAlign_ = 0;
+    uint32_t tailNAlign_ = 0;
+    uint8_t mte1DBFlag_ = 0;
+    uint32_t fixIter_ = 0;
+};
+
+}  // namespace kernels
+
+#endif  // MATMUL_SWIGLU_KERNEL_H_
