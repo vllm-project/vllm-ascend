@@ -18,10 +18,10 @@ msgstr ""
 "Plural-Forms: nplurals=1; plural=0;\n"
 "Generated-By: detect_po_changes.py\n"
 
-msgid "#### Verify the container environment"
+msgid "#### Verify the Container environment"
 msgstr "#### 验证容器环境"
 
 msgid ""
-"Run the following commands in the container. The container is ready when the"
+"Run the following commands in the Container. The Container is ready when the"
 " output includes `vLLM Ascend environment: OK`."
-msgstr "在容器中运行以下命令。当输出包含 `vLLM Ascend environment: OK` 时，表示容器已准备就绪。"
+msgstr "在容器中运行以下命令。当输出包含 `vLLM Ascend environment: OK` 时，容器即已就绪。"

@@ -1,0 +1,310 @@
+#
+# Copyright (c) 2026 vLLM Ascend contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+name: Handle /image Command
+
+on:
+  repository_dispatch:
+    types:
+      - image-build-command
+      - image-nightly-command
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    pr-image-${{ github.event.action }}-pr-${{ github.event.client_payload.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Validate /image request
+    runs-on: linux-amd64-cpu-1-hk
+    timeout-minutes: 10
+    outputs:
+      should_run: ${{ steps.plan.outputs.should_run }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      pr_sha: ${{ steps.plan.outputs.pr_sha }}
+      pr_base_ref: ${{ steps.plan.outputs.pr_base_ref }}
+      status_context: ${{ steps.plan.outputs.status_context }}
+    steps:
+      - name: Authorize, verify image-build label, and plan matrix
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          ACTION: ${{ github.event.action }}
+          ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
+          PR_AUTHOR: ${{ github.event.client_payload.pull_request.user.login }}
+          PR_NUMBER: ${{ github.event.client_payload.pull_request.number }}
+          COMMENT_ID: ${{ github.event.client_payload.github.payload.comment.id }}
+          REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          ARGS: ${{ github.event.client_payload.slash_command.args.all }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          actor = os.environ["ACTOR"]
+          pr_author = os.environ["PR_AUTHOR"]
+          pr_number = os.environ["PR_NUMBER"]
+          comment_id = os.environ["COMMENT_ID"]
+          action = os.environ["ACTION"]
+          args = os.environ.get("ARGS", "").strip()
+          run_url = os.environ["RUN_URL"]
+          cmd_name = "/image nightly" if action == "image-nightly-command" else "/image build"
+          status_context = "image-nightly" if action == "image-nightly-command" else "image-build"
+
+          def gh(method: str, path: str, body=None):
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(
+                  f"https://api.github.com/{path.lstrip('/')}",
+                  data=data,
+                  headers=headers,
+                  method=method,
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  raw = resp.read().decode("utf-8").strip()
+                  return json.loads(raw) if raw else None
+
+          def set_output(key: str, value: str) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={value}\n")
+
+          def format_alert(level: str, title: str, detail: str) -> str:
+              quoted = "\n".join(f"> {line}" if line else ">" for line in detail.splitlines())
+              return f"***\n> [!{level}]\n> **🤖 vLLM Ascend Bot** · {title}\n{quoted}"
+
+          def append_comment(text: str) -> None:
+              path = f"repos/{repo}/issues/comments/{comment_id}"
+              existing = gh("GET", path) or {}
+              current = (existing.get("body") or "").rstrip()
+              updated = f"{current}\n\n{text}" if current else text
+              gh("PATCH", path, {"body": updated})
+
+          def reject(reason: str, level: str = "CAUTION") -> None:
+              title = f"`{cmd_name}` blocked" if level == "WARNING" else f"`{cmd_name}` failed"
+              append_comment(format_alert(level, title, reason))
+              try:
+                  gh("POST", f"repos/{repo}/issues/comments/{comment_id}/reactions", {"content": "confused"})
+              except urllib.error.URLError:
+                  pass
+              set_output("should_run", "false")
+              print(f"::error::{reason}", file=sys.stderr)
+              sys.exit(0)
+
+          # 1. Check user authorization (PR author or triage+)
+          authorized = actor == pr_author
+          if not authorized:
+              try:
+                  perm = gh("GET", f"repos/{repo}/collaborators/{actor}/permission") or {}
+                  authorized = perm.get("role_name") in {"triage", "write", "maintain", "admin"}
+              except urllib.error.URLError:
+                  authorized = False
+          if not authorized:
+              reject(f"you do not have permission. Only the PR author or users with triage+ permission can trigger `{cmd_name}`.")
+
+          # 2. Fetch live PR state and verify image-build label
+          pr = gh("GET", f"repos/{repo}/pulls/{pr_number}")
+          if pr.get("state") != "open":
+              reject(f"pull request #{pr_number} is not open (state: {pr.get('state')}).")
+          base_ref = pr.get("base", {}).get("ref", "")
+          if base_ref != "main" and not base_ref.startswith("releases/"):
+              reject(f"base branch `{base_ref}` is not supported for image builds (expected `main` or `releases/*`).")
+          labels = {lbl.get("name", "") for lbl in pr.get("labels", [])}
+          if "image-build" not in labels:
+              reject(
+                  f"`{cmd_name}` requires the `image-build` label on this PR. Ask a maintainer to add it first, then re-comment.",
+                  level="WARNING",
+              )
+
+          # 3. Parse optional target filter (all | a2 | a3 | 310p | a5)
+          valid_targets = ("a2", "a3", "310p", "a5")
+          if not args or args.lower() == "all":
+              selected = list(valid_targets)
+          else:
+              tokens = [t.strip().lower() for t in args.replace(",", " ").split() if t.strip()]
+              invalid = [t for t in tokens if t not in valid_targets]
+              if invalid:
+                  reject(f"unknown target(s): {', '.join(invalid)}. Valid targets: `all`, `a2`, `a3`, `310p`, `a5`.")
+              selected = list(dict.fromkeys(tokens))
+
+          release_catalog = {
+              "a2": [
+                  {"name": "A2 Ubuntu", "dockerfile": "Dockerfile", "suffix": "", "soc": "910b"},
+                  {"name": "A2 openEuler", "dockerfile": "Dockerfile.openEuler", "suffix": "openeuler", "soc": "910b"},
+              ],
+              "a3": [
+                  {"name": "A3 Ubuntu", "dockerfile": "Dockerfile.a3", "suffix": "a3", "soc": "a3"},
+                  {"name": "A3 openEuler", "dockerfile": "Dockerfile.a3.openEuler", "suffix": "a3-openeuler", "soc": "a3"},
+              ],
+              "310p": [
+                  {"name": "310P Ubuntu", "dockerfile": "Dockerfile.310p", "suffix": "310p", "soc": "310p"},
+                  {"name": "310P openEuler", "dockerfile": "Dockerfile.310p.openEuler", "suffix": "310p-openeuler", "soc": "310p"},
+              ],
+              "a5": [
+                  {"name": "A5 Ubuntu", "dockerfile": "Dockerfile.a5", "suffix": "a5", "soc": "950"},
+                  {"name": "A5 openEuler", "dockerfile": "Dockerfile.a5.openEuler", "suffix": "a5-openeuler", "soc": "950"},
+              ],
+          }
+          nightly_catalog = {
+              "a2": {"name": "Nightly A2", "target": "a2", "soc": "910b"},
+              "a3": {"name": "Nightly A3", "target": "a3", "soc": "a3"},
+              "310p": {"name": "Nightly 310P", "target": "310p", "soc": "310p"},
+              "a5": {"name": "Nightly A5", "target": "a5", "soc": "950"},
+          }
+
+          if action == "image-nightly-command":
+              matrix = [nightly_catalog[t] for t in selected]
+          else:
+              matrix = [entry for t in selected for entry in release_catalog[t]]
+
+          pr_sha = pr["head"]["sha"]
+          gh(
+              "POST",
+              f"repos/{repo}/statuses/{pr_sha}",
+              {
+                  "state": "pending",
+                  "context": status_context,
+                  "description": f"{cmd_name} running ({', '.join(selected)})",
+                  "target_url": run_url,
+              },
+          )
+          append_comment(
+              format_alert(
+                  "NOTE",
+                  f"`{cmd_name}` accepted",
+                  f"- **Commit**: `{pr_sha[:7]}` · **Targets**: `{', '.join(selected)}`\n"
+                  f"- **Progress**: [View workflow run]({run_url})",
+              )
+          )
+          try:
+              gh("POST", f"repos/{repo}/issues/comments/{comment_id}/reactions", {"content": "rocket"})
+          except urllib.error.URLError:
+              pass
+
+          set_output("should_run", "true")
+          set_output("matrix", json.dumps(matrix, separators=(",", ":")))
+          set_output("pr_sha", pr_sha)
+          set_output("pr_base_ref", base_ref)
+          set_output("status_context", status_context)
+          PY
+
+  build-release:
+    name: ${{ matrix.build_meta.name }}
+    needs: prepare
+    if: >-
+      github.event.action == 'image-build-command' &&
+      needs.prepare.outputs.should_run == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        build_meta: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    uses: ./.github/workflows/_schedule_image_build.yaml
+    with:
+      dockerfile: ${{ matrix.build_meta.dockerfile }}
+      suffix: ${{ matrix.build_meta.suffix }}
+      soc: ${{ matrix.build_meta.soc }}
+      should_push: false
+      branch_ref: ${{ needs.prepare.outputs.pr_base_ref }}
+      source_ref: ${{ needs.prepare.outputs.pr_sha }}
+      schedule_tag_pattern: 'main'
+
+  build-nightly:
+    name: ${{ matrix.build_meta.name }}
+    needs: prepare
+    if: >-
+      github.event.action == 'image-nightly-command' &&
+      needs.prepare.outputs.should_run == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        build_meta: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    uses: ./.github/workflows/_nightly_image_build.yaml
+    with:
+      target: ${{ matrix.build_meta.target }}
+      vllm_ascend_branch: ${{ needs.prepare.outputs.pr_sha }}
+      base_image_branch: ${{ needs.prepare.outputs.pr_base_ref }}
+      should_push: false
+      soc: ${{ matrix.build_meta.soc }}
+
+  report-status:
+    name: Report /image status
+    needs: [prepare, build-release, build-nightly]
+    if: always() && needs.prepare.outputs.should_run == 'true'
+    runs-on: linux-amd64-cpu-1-hk
+    timeout-minutes: 5
+    steps:
+      - name: Update commit status on PR head SHA
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          PR_SHA: ${{ needs.prepare.outputs.pr_sha }}
+          STATUS_CONTEXT: ${{ needs.prepare.outputs.status_context }}
+          ACTION: ${{ github.event.action }}
+          RELEASE_RESULT: ${{ needs.build-release.result }}
+          NIGHTLY_RESULT: ${{ needs.build-nightly.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          action = os.environ["ACTION"]
+          result = (
+              os.environ["NIGHTLY_RESULT"]
+              if action == "image-nightly-command"
+              else os.environ["RELEASE_RESULT"]
+          )
+          state = "success" if result == "success" else "failure"
+          desc = f"Image verification {result}"
+          payload = {
+              "state": state,
+              "context": os.environ["STATUS_CONTEXT"],
+              "description": desc,
+              "target_url": os.environ["RUN_URL"],
+          }
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{os.environ['REPO']}/statuses/{os.environ['PR_SHA']}",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Content-Type": "application/json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=30):
+              pass
+          PY

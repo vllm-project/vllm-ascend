@@ -78,7 +78,7 @@ jobs:
         strategy:
           fail-fast: false
           matrix:
-            part: [0, 1, 2, 3, 4, 5]
+            part: [0, 1, 2, 3, 4, 5, 6, 7]
             num_npus: [1]
         container:
           image: ${{ fromJSON(needs.ensure-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
@@ -178,10 +178,11 @@ jobs:
               uv pip install --no-deps mhc==0.5.5
               uv pip install "smg-grpc-servicer==0.16.0"
 
-          - name: Install FLA NPU for A2 upstream tests
+          - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261126
+              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0.dev0
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -195,7 +196,7 @@ jobs:
               python3 ../.github/workflows/scripts/run_suite.py \
                 --suite e2e-upstream_singlecard \
                 --auto-partition-id "${{ matrix.part }}" \
-                --auto-partition-size 6 \
+                --auto-partition-size 8 \
                 --continue-on-error
 
     e2e-upstream_multicard:
@@ -289,10 +290,11 @@ jobs:
               uv pip install tblib
               uv pip install "mteb[bm25s]"
 
-          - name: Install FLA NPU for A2 upstream tests
+          - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261126
+              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0.dev0
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -399,10 +401,11 @@ jobs:
               uv pip install "runai-model-streamer[s3,gcs]"
               uv pip install timm "accelerate>=1.1.0" 
 
-          - name: Install FLA NPU for A2 upstream tests
+          - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261126
+              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0.dev0
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test

@@ -104,8 +104,8 @@ def _receive(wire):
     return value
 
 
-def _configure_socket(wire):
-    wire.settimeout(120)
+def _configure_socket(wire, timeout=120):
+    wire.settimeout(timeout)
     wire.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
@@ -243,6 +243,7 @@ class RemoteReader:
         local_comm_res=None,
         metadata=None,
         transport=None,
+        timeout_seconds=None,
     ):
         if not 0 < capacity <= MAX_ROWS:
             raise ValueError("invalid remote Engram row capacity")
@@ -256,8 +257,9 @@ class RemoteReader:
             # Sharded readers share one local checkpoint; the first reader samples it.
             metadata = transport.metadata if transport is not None else checkpoint_metadata(model)
         host, port = endpoint.rsplit(":", 1)
-        self.wire = socket.create_connection((host, int(port)), 120)
-        _configure_socket(self.wire)
+        timeout = 120 if timeout_seconds is None else timeout_seconds
+        self.wire = socket.create_connection((host, int(port)), timeout)
+        _configure_socket(self.wire, timeout)
         try:
             _send(
                 self.wire,
@@ -441,7 +443,17 @@ class ShardedRemoteReader:
 
     copy_hashes = staticmethod(RemoteReader.copy_hashes)
 
-    def __init__(self, model, endpoints, *, capacity, library_path=None, listen_port=None, local_comm_res=None):
+    def __init__(
+        self,
+        model,
+        endpoints,
+        *,
+        capacity,
+        library_path=None,
+        listen_port=None,
+        local_comm_res=None,
+        timeout_seconds=None,
+    ):
         if len(endpoints) < 2:
             raise ValueError("sharded Engram requires at least two owners")
         self.readers: list[RemoteReader] = []
@@ -459,6 +471,7 @@ class ShardedRemoteReader:
                     listen_port=listen_port,
                     local_comm_res=local_comm_res,
                     transport=self.readers[0] if self.readers else None,
+                    timeout_seconds=timeout_seconds,
                 )
                 self.readers.append(reader)
                 if reader.shard != {"index": index, "count": len(endpoints)}:

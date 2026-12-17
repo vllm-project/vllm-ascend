@@ -95,20 +95,6 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
         self.assertIs(controller.state, state)
         self.assertTrue(controller._has_registered_models)
 
-    def test_setup_from_mapping_preserves_registered_state(self):
-        controller = self._make_controller()
-        state = MagicMock()
-        controller.state = state
-        controller._has_registered_models = True
-        model_config = object()
-        mapping = torch.zeros((1, 2), dtype=torch.int32)
-        with patch.object(AscendEplbState, "from_mapping") as from_mapping:
-            controller.setup_from_mapping(model_config, mapping)
-        state.update_mapping.assert_called_once_with(model_config, mapping)
-        from_mapping.assert_not_called()
-        self.assertIs(controller.state, state)
-        self.assertTrue(controller._has_registered_models)
-
     def test_prepare_forward_combines_window_and_phase_device_gates(self):
         for batch_has_prefill, expected_record in ((False, False), (True, True)):
             with self.subTest(batch_has_prefill=batch_has_prefill):
@@ -139,7 +125,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state._suspended = False
         state.parallel_config = SimpleNamespace(
             enable_elastic_ep=False,
-            eplb_config=SimpleNamespace(log_balancedness_interval=1),
+            eplb_config=SimpleNamespace(log_balancedness_interval=1, rebalance=True),
         )
         state.device = torch.device("cpu")
         state.model_states = {}

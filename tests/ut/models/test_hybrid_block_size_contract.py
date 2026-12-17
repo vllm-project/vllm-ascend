@@ -122,6 +122,7 @@ def _qwen38_like_mamba_config(tp: int) -> SimpleNamespace:
         cache_config=SimpleNamespace(
             mamba_cache_dtype="auto",
             mamba_ssm_cache_dtype="float32",
+            use_replayssm=False,
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
         speculative_config=None,

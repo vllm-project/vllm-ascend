@@ -22,7 +22,7 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import (
@@ -45,9 +45,11 @@ if not hasattr(_cp_utils, "prepare_dcp_local_seq_lens") and hasattr(_cp_utils, "
 
 
 class _MetadataState(SimpleNamespace):
-    # Metadata-only doubles still use the real inherited entry check.
+    # Metadata-only doubles still use the real model state checks.
     _check_finegrained_tp_idle_graph_step = AscendMambaHybridModelState._check_finegrained_tp_idle_graph_step
     _uses_global_mamba_pcp = AscendMambaHybridModelState._uses_global_mamba_pcp
+    mamba_prefix_caching = AscendMambaHybridModelState.mamba_prefix_caching
+    with_idle_dp_attn_metadata = AscendMambaHybridModelState.with_idle_dp_attn_metadata
 
 
 class _FakeAttentionBackend:
@@ -124,12 +126,9 @@ def _kv_cache_config(
     )
 
 
-def _group(spec: MambaSpec):
-    return SimpleNamespace(
-        kernel_block_size=None,
-        kv_cache_group_id=0,
-        kv_cache_spec=spec,
-        layer_names=["linear_attn"],
+def _group(spec, builder=None, *, name="linear_attn", group_id=0):
+    return attn_utils.AttentionGroup(
+        _FakeAttentionBackend, [name], spec, group_id, metadata_builders=[] if builder is None else [builder]
     )
 
 
@@ -414,18 +413,23 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
     mock_build_attn_metadata.return_value = expected_metadata
     state = _MetadataState(
         vllm_config=SimpleNamespace(
-            num_speculative_tokens=num_spec,
+            # Context-KV-only can configure three drafts while scheduling none.
+            num_speculative_tokens=3,
+            num_spec_tokens_for_verification=3,
+            num_scheduled_spec_tokens=num_spec,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
         device_metadata=None,
         num_accepted_tokens_gpu=torch.tensor([2, 3], dtype=torch.int32),
         max_model_len=1024,
         recoverssm=SimpleNamespace(record_step=MagicMock()) if recover else None,
-        mamba_prefix_caching=False,
+        _align_mode=False,
+        prefix_caching=False,
     )
     input_batch = SimpleNamespace(
         num_reqs=2,
         num_reqs_after_padding=4,
+        mamba_prefill_checkpoints=None,
         num_tokens=2 * (num_spec + 1),
         num_tokens_after_padding=4 * (num_spec + 1),
         is_prefilling_np=np.array([False, False, False, False]),
@@ -483,17 +487,20 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
     state = _MetadataState(
         vllm_config=SimpleNamespace(
             num_speculative_tokens=3,
+            num_scheduled_spec_tokens=3,
             speculative_config=SimpleNamespace(enable_adaptive_verification=adaptive),
             parallel_config=SimpleNamespace(),
         ),
         num_accepted_tokens_gpu=torch.tensor([1, 2, 3], dtype=torch.int32),
         max_model_len=1024,
         recoverssm=None,
-        mamba_prefix_caching=False,
+        _align_mode=False,
+        prefix_caching=False,
     )
     input_batch = SimpleNamespace(
         num_reqs=3,
         num_reqs_after_padding=3,
+        mamba_prefill_checkpoints=None,
         num_tokens=6 + 2 * num_draft_tokens,
         num_tokens_after_padding=6 + 2 * num_draft_tokens,
         is_prefilling_np=np.array([True, True, False]),
@@ -607,10 +614,7 @@ def test_pcp_builds_metadata_in_one_device_lifecycle(graph_mode, for_capture, is
         defer_device_metadata=lambda **kwargs: nullcontext(),
         take_device_metadata_tasks=MagicMock(return_value=(task,)),
     )
-    groups = [
-        [SimpleNamespace(kv_cache_spec=object(), get_metadata_builder=lambda _: provider)],
-        [SimpleNamespace(kv_cache_spec=_mamba_spec(), get_metadata_builder=lambda _: provider)],
-    ]
+    groups = [[_group(object(), provider)], [_group(_mamba_spec(), provider, group_id=1)]]
     local_batch = SimpleNamespace(is_dummy=is_dummy)
     use_global_mamba = not is_dummy or is_decode_sharded
     context = SimpleNamespace(
@@ -675,14 +679,18 @@ def test_mamba_padding_is_independent_of_pcp_context(
     mock_build_attn_metadata, graph_mode, use_pcp_padding, has_pcp_context
 ):
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=0, parallel_config=SimpleNamespace()),
+        vllm_config=SimpleNamespace(
+            num_speculative_tokens=0, num_scheduled_spec_tokens=0, parallel_config=SimpleNamespace()
+        ),
         max_model_len=1024,
         recoverssm=None,
-        mamba_prefix_caching=False,
+        _align_mode=False,
+        prefix_caching=False,
     )
     batch = SimpleNamespace(
         num_reqs=1,
         num_reqs_after_padding=2,
+        mamba_prefill_checkpoints=None,
         num_tokens=3,
         num_tokens_after_padding=8,
         is_dummy=False,
@@ -731,7 +739,7 @@ def test_glm_kpool_pcp_builds_mamba_metadata_from_global_requests(recover, for_c
         global_slot_mappings="global_slots",
     )
     pcp_manager = SimpleNamespace(
-        is_decode_sharded=True,
+        shard_decode_requests=True,
         is_target_attn_groups=MagicMock(return_value=True),
         build_attention_context=MagicMock(return_value=pcp_context),
     )
@@ -846,7 +854,7 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
         kv_cache_config=kv_cache_config,
     )
     state_tensors = caches["linear_attn"]
-    assert isinstance(state_tensors, list)
+    assert isinstance(state_tensors, tuple)
     assert len(state_tensors) == len(spec.shapes)
 
     conv_state, ssm_state = state_tensors
@@ -960,7 +968,7 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
     key_cache, value_cache = caches["full_attn"]
     mtp_key_cache, mtp_value_cache = caches["mtp_attn"]
     mamba_states = caches["linear_attn"]
-    assert isinstance(mamba_states, list)
+    assert isinstance(mamba_states, tuple)
     conv_state, ssm_state = mamba_states
     assert conv_state.shape == (2, 2)
     assert ssm_state.shape == (2, 4)
@@ -1068,9 +1076,8 @@ def test_get_kv_cache_spec_keeps_mamba_layers(mock_get_layers):
     mamba_layer = MagicMock()
     mamba_layer.kv_sharing_target_layer_name = None
     mamba_layer.get_kv_cache_spec.return_value = spec
-    if not vllm_version_is("0.34.0"):
-        mamba_layer.is_draft_layer = False
-        mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": spec})["linear_attn"]
+    mamba_layer.is_draft_layer = False
+    mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": spec})["linear_attn"]
     mock_get_layers.return_value = {"linear_attn": mamba_layer}
 
     assert get_kv_cache_spec(_mock_vllm_config()) == {"linear_attn": spec}
@@ -1109,11 +1116,8 @@ def test_mamba_spec_follows_aligned_attention_spec(
     mamba_layer = MagicMock()
     mamba_layer.kv_sharing_target_layer_name = None
     mamba_layer.get_kv_cache_spec.return_value = mamba_spec
-    if not vllm_version_is("0.34.0"):
-        mamba_layer.is_draft_layer = False
-        mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})[
-            "linear_attn"
-        ]
+    mamba_layer.is_draft_layer = False
+    mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})["linear_attn"]
     mock_get_layers.return_value = {
         "linear_attn": mamba_layer,
         "full_attn": FakeAttention(),
@@ -1173,11 +1177,8 @@ def test_get_kv_cache_spec_pads_nondivisible_hybrid_attention_pages(
     mamba_layer = MagicMock()
     mamba_layer.kv_sharing_target_layer_name = None
     mamba_layer.get_kv_cache_spec.return_value = mamba_spec
-    if not vllm_version_is("0.34.0"):
-        mamba_layer.is_draft_layer = False
-        mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})[
-            "linear_attn"
-        ]
+    mamba_layer.is_draft_layer = False
+    mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})["linear_attn"]
     mock_get_layers.return_value = {
         "small_attn": FakeAttention(small_attention_spec),
         "linear_attn": mamba_layer,
@@ -1468,13 +1469,17 @@ def test_init_model_state_uses_override_then_default():
 def test_prepare_attn_uses_promised_varlen_capture_bound(mock_build_attn_metadata):
     """A 16x1 dummy capture must allow a real 9-token verification query."""
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=8, parallel_config=SimpleNamespace()),
+        vllm_config=SimpleNamespace(
+            num_speculative_tokens=8, num_scheduled_spec_tokens=8, parallel_config=SimpleNamespace()
+        ),
         max_model_len=32768,
-        mamba_prefix_caching=False,
+        _align_mode=False,
+        prefix_caching=False,
     )
     input_batch = SimpleNamespace(
         num_reqs=16,
         num_reqs_after_padding=16,
+        mamba_prefill_checkpoints=None,
         num_tokens=16,
         num_tokens_after_padding=16,
         is_prefilling_np=np.zeros(16, dtype=bool),
@@ -1513,13 +1518,15 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     indices = torch.arange(24 * 6 * 4, dtype=torch.int32).view(24, 6, 4)
     gather = MagicMock(return_value=indices)
     builders = [SimpleNamespace(mamba_aligned_state_indices=None) for _ in range(24)]
-    groups = [[SimpleNamespace(get_metadata_builder=lambda _, b=b: b)] for b in builders]
+    spec = _mamba_spec()
+    groups = [[_group(spec, b if i else None, group_id=i)] for i, b in enumerate(builders)]
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=3, parallel_config=None),
+        vllm_config=SimpleNamespace(num_speculative_tokens=3, num_scheduled_spec_tokens=3, parallel_config=None),
         num_accepted_tokens_gpu=torch.tensor([1, 4, 2, 3], dtype=torch.int32),
         max_model_len=1024,
         recoverssm=None,
-        mamba_prefix_caching=True,
+        _align_mode=True,
+        prefix_caching=True,
         _get_mamba_group_info=MagicMock(return_value=(list(range(24)), None)),
         _ensure_align_ctx=MagicMock(return_value=SimpleNamespace(compute_aligned_state_indices=gather)),
     )
@@ -1529,6 +1536,7 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     batch = SimpleNamespace(
         num_reqs=4,
         num_reqs_after_padding=6,
+        mamba_prefill_checkpoints=None,
         num_tokens=9,
         num_tokens_after_padding=12,
         is_prefilling_np=np.array([False, True, True, False]),
@@ -1549,7 +1557,8 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
         state, batch, CUDAGraphMode.FULL, tables, torch.empty(0), groups, MagicMock(), for_capture=for_capture
     )
     gather.assert_called_once_with(batch.seq_lens, 6)
-    for group_idx, builder in enumerate(builders):
+    assert builders[0].mamba_aligned_state_indices is None
+    for group_idx, builder in enumerate(builders[1:], start=1):
         torch.testing.assert_close(builder.mamba_aligned_state_indices, indices[group_idx])
     model_metadata = build.call_args.kwargs["model_specific_attn_metadata"]
     assert model_metadata.is_prefilling.tolist() == [False, True, False, False, False, False]
@@ -1568,20 +1577,20 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
         builder = object.__new__(cls)
         builder.supports_update_block_table = True
         builder.graph_state_updater = object()
-        return SimpleNamespace(layer_names=[name], kv_cache_spec=cache_spec, get_metadata_builder=lambda _: builder)
+        return _group(cache_spec, builder, name=name)
 
     owner = group("owner", AscendGDNAttentionMetadataBuilder, spec)
     follower = group("follower", AscendGDNAttentionMetadataBuilder, spec)
     other_spec = group("other_spec", AscendGDNAttentionMetadataBuilder, replace(spec, block_size=spec.block_size * 2))
     host = group("host", AscendGDNHostMetadataBuilder, spec)
-    groups = [[owner], [other_spec, follower], [host]]
+    groups = [[owner], [_group(spec)], [other_spec, follower], [host]]
     built, followers = mamba_hybrid_module._partition_gdn_groups(groups)
-    assert built == [[owner], [other_spec], [host]]
-    assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(1, follower, "owner")]
+    assert built == [[owner], [], [other_spec], [host]]
+    assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(2, follower, "owner")]
 
-    # A late hook consumes every layer before the common metadata build returns.
-    host.get_metadata_builder(0).prepare_step_metadata = lambda *args: None
-    assert mamba_hybrid_module._partition_gdn_groups(groups) == (groups, [])
+    # A group with its own hook must still get a full build.
+    follower.get_metadata_builder(0).prepare_step_metadata = lambda *args: None
+    assert mamba_hybrid_module._partition_gdn_groups(groups) == ([[owner], [], [other_spec, follower], [host]], [])
 
 
 def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
@@ -1688,3 +1697,92 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
     step_raw = _allocate_kv_cache(step_cfg, {}, torch.device("cpu"))
     step_caches = _reshape_kv_cache_v2(step_groups, step_raw, "auto", [128, 128], {}, step_cfg)
     assert isinstance(step_caches["model.layers.0.self_attn.sparse_summary_cache"], torch.Tensor)
+
+
+@pytest.mark.parametrize("for_capture", [False, True])
+@pytest.mark.parametrize("update_kind", ["writes", "finalizers", "empty"])
+def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update_kind):
+    spec = _mamba_spec()
+    updater = MagicMock(wraps=GDNGraphStateUpdater())
+    expected = {"gdn.0": 0, "gdn.1": 1, "gdn.2": 2, "qsa": 3}
+    follower_states = torch.full((2, 1), -1, dtype=torch.int32)
+
+    def build(_prefix, common, **kwargs):
+        return int(common.block_table_tensor[0, 0])
+
+    def update(leader, table, _slots, *, graph_state_updates):
+        assert leader == 0
+        state_id = int(table[0, 0])
+        destination = follower_states[state_id - 1 : state_id]
+        if update_kind == "writes":
+            graph_state_updates.append((table, destination, 1, 1, -1, None))
+        elif update_kind == "finalizers":
+            graph_state_updates.append(lambda: destination.copy_(table))
+        return state_id
+
+    def prepare_step(metadata, layer_names, rows, prepared_metadata_ids):
+        assert metadata == expected
+        assert layer_names == ["qsa"]
+        assert rows == 1
+        assert not prepared_metadata_ids
+        if update_kind == "empty":
+            updater.apply.assert_not_called()
+        else:
+            updater.apply.assert_called_once()
+            assert follower_states[:, 0].tolist() == [1, 2]
+
+    def make_group(group_id, name, builder):
+        builder.build = MagicMock(side_effect=build)
+        builder.build_for_cudagraph_capture = MagicMock(side_effect=lambda common: builder.build(0, common))
+        return _group(spec, builder, name=name, group_id=group_id)
+
+    gdn_builders = [object.__new__(AscendGDNAttentionMetadataBuilder) for _ in range(3)]
+    groups = []
+    for group_id, builder in enumerate(gdn_builders):
+        builder.supports_update_block_table = True
+        builder.graph_state_updater = updater
+        builder.update_block_table = MagicMock(side_effect=update)
+        groups.append([make_group(group_id, f"gdn.{group_id}", builder)])
+    qsa = SimpleNamespace(prepare_step_metadata=MagicMock(side_effect=prepare_step))
+    groups.append([make_group(3, "qsa", qsa)])
+
+    state = _MetadataState(
+        vllm_config=SimpleNamespace(num_speculative_tokens=0, num_scheduled_spec_tokens=0, parallel_config=None),
+        max_model_len=16,
+        _align_mode=False,
+        prefix_caching=False,
+    )
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        mamba_prefill_checkpoints=None,
+        num_tokens=1,
+        num_tokens_after_padding=1,
+        is_prefilling_np=np.array([False]),
+        prefill_runs_as_decode_np=None,
+        max_query_len=1,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        query_start_loc_np=np.array([0, 1], dtype=np.int32),
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        seq_lens_np=np.array([2], dtype=np.int32),
+        dcp_local_seq_lens=None,
+        positions=torch.tensor([1], dtype=torch.int64),
+        attn_state=None,
+    )
+
+    metadata = AscendMambaHybridModelState._build_attn_metadata_for_batch(
+        state,
+        batch,
+        CUDAGraphMode.FULL if for_capture else CUDAGraphMode.NONE,
+        tuple(torch.full((1, 1), i, dtype=torch.int32) for i in range(4)),
+        torch.zeros(4, 1, dtype=torch.int64),
+        groups,
+        SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec) for _ in groups]),
+        for_capture=for_capture,
+        use_pcp_padding=False,
+    )
+
+    assert metadata == expected
+    assert [builder.build.call_count for builder in gdn_builders] == [1, 0, 0]
+    assert [builder.update_block_table.call_count for builder in gdn_builders] == [0, 1, 1]
+    qsa.prepare_step_metadata.assert_called_once()

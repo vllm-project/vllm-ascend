@@ -1,6 +1,6 @@
 # User Guide
 
-This section provides comprehensive documentation for using vLLM Ascend in production environments.
+The vLLM Ascend user guide covers deployment with MindIE Motor and Volcano Kthena, the support matrix for models and features, configuration options, Runtime Guard anomaly detection, and release notes for production environments.
 
 ## Deployment Guide
 
@@ -18,7 +18,7 @@ This section provides comprehensive documentation for using vLLM Ascend in produ
 - **[Unified Output Directory](configuration/unified_output_directory.md)** — Configure paths for logs, caches, and diagnostic outputs
 - **[Environment Variables](configuration/env_vars.md)** — Configure vLLM Ascend via environment variables
 - **[Additional Configuration](configuration/additional_config.md)** — Additional configuration options
-- **[runtime_config](configuration/runtime_config.md)** — Runtime Guard JSON configuration reference
+- **[Runtime Configuration](configuration/runtime_config.md)** — Runtime Guard JSON configuration reference
 - **[MS Service Metric](ms_service_metric.md)** — Enable metrics and add vLLM Ascend metric points
 - **[Score Encoder Cache Manager](configuration/encoder_cache_manager.md)** — Configure score-based encoder caching for online and offline inference
 

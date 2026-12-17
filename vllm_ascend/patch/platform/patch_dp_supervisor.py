@@ -8,7 +8,6 @@ from vllm.entrypoints.launchers import dp_supervisor
 
 def _build_device_ids(args: Namespace, local_rank: int) -> list[int | str]:
     """Give each DP child its TP × PP × PCP slice of the visible devices."""
-    # v0.34 callers can omit PCP when using its default.
     pcp_size = getattr(args, "prefill_context_parallel_size", 1)
     devices_per_rank = args.tensor_parallel_size * args.pipeline_parallel_size * pcp_size
     start = local_rank * devices_per_rank

@@ -97,7 +97,7 @@ vllm serve Qwen/Qwen3-30B-A3B \
   --eplb-config.num_redundant_experts 16
 ```
 
-vllm-ascend uses the upstream `EPLBConfig` fields:
+vLLM Ascend uses the upstream `EPLBConfig` fields:
 
 | Parameter | Required | Value range | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -238,11 +238,11 @@ observed per-step peak-to-mean rank-load ratio without writing to disk; before
 each subsequent rearrangement, global rank 0 updates the file only when the
 active committed placement achieves a strictly lower observed peak-to-mean
 ratio (requiring at least two rearrangement intervals in calibration runs).
-Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported.
+Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported; the constraints in the section below still apply.
 
 #### EPLB Constraints
 
-vllm-ascend supports asynchronous EPLB only and normalizes `use_async=false` to
+vLLM Ascend supports asynchronous EPLB only and normalizes `use_async=false` to
 asynchronous movement. It rejects:
 
 - elastic expert parallelism,
@@ -255,21 +255,39 @@ before production use.
 
 ## Performance Ceiling Analysis (enable_force_eplb)
 
-`enable_force_eplb` is an analysis-only switch that forces a deterministic
-round-robin expert routing instead of the real MoE router output. It gives every
-expert-parallel rank a synthetic, perfectly balanced token distribution, so you can
-measure the performance upper bound (ceiling) of the expert-parallel / EPLB path
-under ideal load balance.
+`enable_force_eplb` replaces real MoE routing with deterministic synthetic
+expert IDs. Its default target of `1.0` retains round-robin routing for an
+ideal-balance baseline. Set `force_eplb_peak_to_mean` above `1.0` to send a
+larger share of routed assignments to EP rank 0 and spread the rest across the
+other ranks.
+
+```bash
+vllm serve MODEL --enable-expert-parallel --tensor-parallel-size 8 \
+  --additional-config '{"enable_force_eplb": true, "force_eplb_peak_to_mean": 1.5}'
+```
+
+For each MoE layer and step, sum received token-to-expert assignments per EP
+rank and divide the largest rank count by the mean across all EP ranks,
+including ranks with zero assignments. With EP 8 and 640 total assignments, a
+target of `1.5` means aiming for 120 assignments on the hot rank versus a
+mean of 80. Count assignments that reach the kernel after any padding masks.
+Integer quotas and small or uneven batches can make the observed ratio differ
+from the target.
+
+The number of logical experts must be divisible by the EP size. A target
+above `1.0` requires fixed linear expert placement with EPLB and mixed
+placement disabled. Each token must select distinct experts, so the largest
+target is `EP_SIZE * min(TOP_K, EXPERTS_PER_RANK) / TOP_K`. With fused MC2
+and an explicit `mega_moe_max_tokens`, size the receive capacity for the hot
+rank.
+
+Sweep the target with the same model, EP topology, prompts, concurrency, and
+graph mode. Compare throughput, TTFT, and TPOT against the `1.0` baseline.
 
 !!!WARNING
 
-    `enable_force_eplb` replaces the real routing result, so model results and
-    **accuracy are invalid**. It is **not for production** and must not be used for
-    correctness or accuracy validation.
-
-- Enable it through `additional_config`: `--additional-config '{"enable_force_eplb": true}'`.
-- It requires expert parallelism and a MoE model; `num_logical_experts` must be divisible by the expert-parallel size.
-- See [`enable_force_eplb`](../configuration/additional_config.md) for the full parameter reference.
+    Synthetic routes invalidate model outputs for accuracy evaluation.
+    Use this mode only for performance testing.
 
 ## Tuning Suggestions
 

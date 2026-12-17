@@ -4,11 +4,11 @@
 
 Sleep Mode is an API designed to offload model weights and discard KV cache from NPU memory. This functionality is essential for reinforcement learning (RL) post-training workloads, particularly in online algorithms such as PPO, GRPO, or DPO. During training, the policy model typically performs autoregressive generation using inference engines like vLLM, followed by forward and backward passes for optimization.
 
-Since the generation and training phases may employ different model parallelism strategies, it becomes crucial to free KV cache and even offload model parameters stored within vLLM during training. This ensures efficient memory utilization and avoids resource contention on the NPU.
+Since the generation and training phases may employ different model parallelism strategies, it becomes crucial to free KV cache and even offload model weights stored within vLLM during training. This ensures efficient memory utilization and avoids resource contention on the NPU.
 
 ## Getting started
 
-With `enable_sleep_mode=True`, the way we manage memory (malloc, free) in vLLM is under a specific memory pool. During model loading and KV cache initialization, we tag the memory as a map: `{"weight": data, "kv_cache": data}`.
+With `enable_sleep_mode=True`, the way we manage memory (malloc, free) in vLLM is under a specific memory pool. During model loading and KV cache initialization, we tag the memory as a map: `{"weights": data, "kv_cache": data}`.
 
 The engine (v0/v1) supports two sleep levels to manage memory during idle periods:
 
@@ -52,8 +52,8 @@ vllm serve Qwen/Qwen2.5-0.5B-Instruct \
 
 When `rl_config.sleep_mode_extra_cleanup` is enabled, `sleep()` additionally:
 
-- clears ACL graph attention workspaces and invalidates captured ACL graph caches when ACL graph is enabled;
-- resets the model runner graph manager so ACL graphs can be captured again after wakeup;
+- clears ACL graph attention workspaces and invalidates captured ACL graph caches when ACL graph is enabled.
+- resets the model runner graph manager so ACL graphs can be captured again after wakeup.
 - waits for pending pipeline-parallel send work, synchronizes the NPU, and destroys HCCL process groups.
 
 During `wake_up()`, vLLM Ascend restores the HCCL process groups, refreshes MoE dispatcher HCCL metadata, restores sleep-mode allocator memory, and recaptures ACL graphs when needed.

@@ -317,6 +317,7 @@ def test_ascend_store_saves_only_at_layer_end(block_key_hybrid, can_put, use_lay
     connector = SimpleNamespace(
         use_layerwise=use_layerwise,
         can_put=can_put,
+        shared_pool_enabled=False,
         connector_worker=worker,
         _get_connector_metadata=lambda: object(),
     )

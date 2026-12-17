@@ -109,6 +109,27 @@ def test_presampled_frames_preserve_padding_and_duplicates(processor, count, ind
     check_video(processor, 2, {"fps": 4.0}, sampled=False, frames=count, indices=indices)
 
 
+@pytest.mark.parametrize("frames", [4, 5, 6])
+def test_presampled_video_respects_token_budget(frames):
+    processor = Glm5NextVideoProcessor()
+    budget = 32
+    video = torch.zeros(frames, 3, 112, 112, dtype=torch.uint8)
+    output = processor(videos=[video], do_sample_frames=False, min_image_tokens=1, max_image_tokens=budget)
+    grid = output["video_grid_thw"][0]
+    assert int(grid[0]) == (frames + processor.temporal_patch_size - 1) // processor.temporal_patch_size
+    assert 0 < int(grid.prod()) // processor.merge_size**2 <= budget
+
+
+def test_video_patch_expand_factor_override_is_request_local():
+    processor = Glm5NextVideoProcessor(min_image_tokens=1)
+    video = torch.zeros(2, 3, 28, 28, dtype=torch.uint8)
+    expanded = processor(videos=[video], do_sample_frames=False, patch_expand_factor=2)
+    default = processor(videos=[video], do_sample_frames=False)
+
+    assert expanded["video_grid_thw"].tolist() == [[1, 4, 4]]
+    assert default["video_grid_thw"].tolist() == [[1, 2, 2]]
+
+
 def test_request_overrides_do_not_leak_between_requests(processor):
     with ThreadPoolExecutor(3) as pool:
         results = list(pool.map(lambda kwargs: check_video(processor, 2, kwargs)[1], [{"fps": 1.0}, {"fps": 4.0}, {}]))
@@ -133,7 +154,77 @@ def test_inconsistent_presampled_metadata_is_rejected(processor):
         processor.info._get_video_second_idx_glm46v({"fps": 24.0, "do_sample_frames": False, "frames_indices": [0]}, 2)
 
 
+@pytest.mark.parametrize(
+    "default_resize,overrides",
+    [(True, {"do_resize": False}), (False, {}), (False, {"do_resize": True}), (True, {})],
+)
+def test_estimated_image_patches_match_preprocessing(default_resize, overrides):
+    processor = Glm5NextImageProcessor(do_resize=default_resize)
+    image = torch.zeros(3, 28, 28, dtype=torch.uint8)
+    estimate = processor.get_number_of_image_patches(28, 28, overrides)
+    output = processor(images=[image], return_tensors="pt", **overrides)
+    assert estimate == int(output["image_grid_thw"][0].prod())
+
+
+@pytest.mark.parametrize("height,width,merge_size", [(42, 28, 2), (28, 29, 2), (28, 28, 4)])
+def test_unresized_image_requires_complete_merge_blocks(height, width, merge_size):
+    processor = Glm5NextImageProcessor()
+    kwargs = {"do_resize": False, "merge_size": merge_size}
+    expected = f"must be multiples of {processor.patch_size * merge_size}"
+    with pytest.raises(ValueError, match=expected):
+        processor.get_number_of_image_patches(height, width, kwargs)
+    image = torch.zeros(3, height, width, dtype=torch.uint8)
+    with pytest.raises(ValueError, match=expected):
+        processor(images=[image], **kwargs)
+
+
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_video_prompt_uses_supplied_timestamps(processor, metadata_only):
+    info = processor.info
+    info.get_hf_config().vision_config = SimpleNamespace(spatial_merge_size=2)
+    mm_config = SimpleNamespace(enable_mm_embeds=True, allow_missing_mm_embeddings=metadata_only)
+    info.ctx.model_config = SimpleNamespace(
+        multimodal_config=mm_config, get_multimodal_config=lambda: mm_config, get_inputs_embeds_size=lambda: 8
+    )
+    data = {"video_grid_thw": torch.tensor([[2, 2, 2]]), "timestamps": torch.tensor([[0, 3]])}
+    if not metadata_only:
+        data["video_embeds"] = torch.zeros(2, 8)
+    items = info.get_data_parser().parse_mm_data({"video": data})
+    output = {key: SimpleNamespace(data=value[0]) for key, value in data.items() if key != "video_embeds"}
+    updates = processor._get_prompt_updates(items, {}, {"video": [output]})
+    replacement = next(update for update in updates if update.modality == "video").replacement(0)
+
+    expected = processor.info._placeholder_from_timestamps([0, 3], data["video_grid_thw"][0])
+    assert replacement.full == expected
+    assert int(replacement.is_embed(replacement.full).sum()) == 2
+
+
 def test_image_prompt_update_is_unchanged(processor):
     grid = torch.tensor([1, 4, 4])
     updates = processor._get_prompt_updates({}, {}, {"image": [{"image_grid_thw": SimpleNamespace(data=grid)}]})
     assert next(update for update in updates if update.modality == "image").replacement(0) == [1] * 4
+
+
+def test_repeated_timestamp_encodings_are_local_to_each_video(processor, monkeypatch):
+    info = processor.info
+    tokenizer = info.get_tokenizer()
+    labels = ["0.0 seconds", "1.0 seconds"]
+    tokenizer.add_tokens(labels)
+    encode = tokenizer.encode
+    expected = [5]
+    for label in labels:
+        expected.extend(([3, 1, 4] + encode(label, add_special_tokens=False)) * 4)
+    expected.append(6)
+    calls = []
+
+    def counted(text, **kwargs):
+        calls.append(text)
+        return encode(text, **kwargs)
+
+    monkeypatch.setattr(tokenizer, "encode", counted)
+    video = torch.zeros(16, 3, 28, 28, dtype=torch.uint8)
+    metadata = dict(fps=8, frames_indices=list(range(len(video))), do_sample_frames=False)
+    for _ in range(2):
+        calls.clear()
+        assert info._construct_video_placeholder(video, metadata, torch.tensor([8, 2, 2])) == expected
+        assert calls == labels
