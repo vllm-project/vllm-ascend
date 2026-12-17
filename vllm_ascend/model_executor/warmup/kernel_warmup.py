@@ -129,15 +129,19 @@ def _register_minimax_m3_warmup(worker: NPUWorker) -> int:
     if not hasattr(runner, "jit_warmup_registry"):
         return 0
 
-    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
     from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseAttention
+    from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _minimax_m3_index_prefill_topk
     from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import (
+        minimax_m3_index_topk,
         register_minimax_m3_prefill_prepare_warmup,
     )
 
-    # The kernel owner lives in the triton fallback module, which serving
-    # only uses on profiles with runtime custom ops.
-    if not get_current_hardware_profile().supports(HardwareCapability.RUNTIME_CUSTOM_OPS):
+    # The owner wraps the pure-Triton topk fallback. Register it only when
+    # msa_m3_npu's runtime selection actually wires that implementation:
+    # FP8-attention-capable profiles select the AscendC operator instead, so
+    # warming the Triton kernel there would only add an unused startup
+    # compile.
+    if _minimax_m3_index_prefill_topk is not minimax_m3_index_topk:
         return 0
 
     registered = 0

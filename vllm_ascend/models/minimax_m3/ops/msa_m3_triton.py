@@ -566,7 +566,13 @@ def _mask_decode_topk_indices_kernel(
 # regular vector addresses. The invalid tail is also written with a common
 # column vector and a row mask; no per-query dynamic scatter is used.
 # ---------------------------------------------------------------------------
-@triton.jit(do_not_specialize=["score_block_count", "base_queries", "extra_programs"])
+@triton.jit(
+    do_not_specialize=["score_block_count", "base_queries", "extra_programs"],
+    # A mixed decode+prefill batch slices prefix_lens out of an int32 buffer
+    # at a four-byte-shifted offset, so this pointer legitimately arrives in
+    # both alignment classes; keep one compiled variant for both.
+    do_not_specialize_on_alignment=["prefix_lengths_ptr"],
+)
 def _prepare_prefill_topk_scores_kernel(
     score_ptr,
     query_start_offsets_ptr,
