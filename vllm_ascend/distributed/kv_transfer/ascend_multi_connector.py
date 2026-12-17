@@ -40,6 +40,24 @@ if TYPE_CHECKING:
     from vllm_ascend.hisparse.connector import HiSparseConnector
 
 
+def _supports_multinode_hisparse_store(vllm_config: "VllmConfig", children: list[dict], nnodes: int) -> bool:
+    """Only a single TP replica may span hosts. Store admission still checks the transport."""
+    store = next(child for child in children if child["kv_connector"] == "AscendStoreConnector")
+    extra = store.get("kv_connector_extra_config") or {}
+    parallel = vllm_config.parallel_config
+    return (
+        extra.get("backend") == "mooncake_memfabric"
+        and "store_tp_size" not in extra
+        and 1 < nnodes <= parallel.tensor_parallel_size
+        and parallel.tensor_parallel_size % nnodes == 0
+        and parallel.pipeline_parallel_size == 1
+        and parallel.data_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and vllm_config.speculative_config is None
+    )
+
+
 class AscendMultiConnector(MultiConnector, SupportsHMA):
     _async_restore_source: "HiSparseConnector | None" = None
 
@@ -157,7 +175,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 from vllm.distributed.parallel_state import get_node_count
 
                 nnodes = get_node_count()
-            if nnodes != 1:
+            if nnodes != 1 and not _supports_multinode_hisparse_store(vllm_config, children, nnodes):
                 raise ValueError(
                     f"HiSparse with AscendStore requires single-node colocated Prefill and Decode, got {nnodes} nodes."
                 )
