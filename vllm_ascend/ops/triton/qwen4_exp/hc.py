@@ -19,6 +19,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
@@ -1380,10 +1381,8 @@ def hc_gate_mix_quant(
     x: torch.Tensor,
     gate: torch.Tensor,
     hc_count: int,
-):
+) -> PreparedLinearInput:
     """Fuse HC gate_mix and per-token symmetric INT8 dynamic quantization."""
-    from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
-
     if x.device.type != "npu":
         mixed = _fallback_hc_gate_mix(x, gate, hc_count)
         amax = mixed.abs().float().amax(dim=-1)
