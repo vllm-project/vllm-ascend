@@ -50,7 +50,6 @@ class VerifyLayout:
 class VerifyCompileKey:
     """Only modes and strides that change the generated program belong here."""
 
-    batch: int
     packed: bool
     index_stride: int
     gate_stride: int
@@ -80,7 +79,6 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
         with torch.npu.device(layout.device):
             self._check_device()
             primitive = _make_glm_chunked_verify_kernel(
-                batch_size=key.batch,
                 window_size=layout.window,
                 num_heads=layout.heads,
                 state_row_stride=layout.state_row_stride,
@@ -201,8 +199,7 @@ class GLMParallelVerify:
         # The window-strided index view covers eager/spec metadata variants.
         self.kernel.register_warmup(
             tuple(
-                VerifyCompileKey(batch, packed, stride, self.heads * HEAD_DIM, bounded)
-                for batch in range(1, self.capacity + 1)
+                VerifyCompileKey(packed, stride, self.heads * HEAD_DIM, bounded)
                 for stride in (1, self.window)
                 for packed in (True, False)
             )
@@ -239,7 +236,7 @@ class GLMParallelVerify:
             self.kernel = kernel = VerifyKernel(layout)
         batch, tokens = indices.shape[0], q.shape[1]
         packed = q.stride(1) == VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM
-        key = VerifyCompileKey(batch, packed, indices.stride(0), raw_g.stride(1), lower_bound is not None)
+        key = VerifyCompileKey(packed, indices.stride(0), raw_g.stride(1), lower_bound is not None)
         executor = kernel.executor(key)
         if executor is None:
             return None
@@ -256,7 +253,6 @@ class GLMParallelVerify:
             k = v = q
         total_rows = (state.shape[0] - 1) * layout.state_row_stride + self.heads * HEAD_DIM
         state_flat = state.as_strided((total_rows, HEAD_DIM), (HEAD_DIM, 1))
-        cores = min(self.cube_cores, (batch * self.heads + 1) // VERIFY_SUBCORES)
         probes, projected = self._workspace()
         executor(
             q,
@@ -274,8 +270,8 @@ class GLMParallelVerify:
             normalized_key[:batch],
             starts,
             indices,
-            probes[: cores * VERIFY_SUBCORES],
-            projected[: cores * VERIFY_SUBCORES],
+            probes,
+            projected,
             lower_bound or 0.0,
             NULL_BLOCK_ID,
         )
@@ -763,7 +759,6 @@ def _source_function(name, code, parameters):
 
 
 def _make_glm_chunked_verify_kernel(
-    batch_size: int,
     window_size: int,
     num_heads: int,
     state_row_stride: int,
@@ -823,17 +818,20 @@ def _make_glm_chunked_verify_kernel(
     # Compile-time pair ranges make the Cube and both AIV credit counts agree.
     assert (
         CHUNKED_VERIFY_MIN_WINDOW <= window_size <= CHUNKED_VERIFY_MAX_WINDOW
-        and (batch_size > 0)
         and (num_heads > 0)
         and (state_row_stride >= num_heads * HEAD_DIM)
     )
     state_total_rows = T.dynamic("state_total_rows")
+    batch_size = T.dynamic("batch_size")
     total_tasks = batch_size * num_heads
     pairs_total = (total_tasks + 1) // 2
-    actual_aic = min(num_cube_cores, pairs_total)
-    base_pairs = pairs_total // actual_aic
-    rem_pairs = pairs_total % actual_aic
-    even_tasks = total_tasks % 2 == 0
+    # Launch only the cores that have work, but keep both divisors static so the
+    # per-core pair counts stay expressions over the dynamic batch.
+    actual_aic = num_cube_cores if num_heads >= 2 * num_cube_cores else T.min(num_cube_cores, pairs_total)
+    base_pairs = pairs_total // num_cube_cores
+    rem_pairs = pairs_total % num_cube_cores
+    # An even head count keeps every batch even; odd head counts use the guards.
+    even_tasks = num_heads % 2 == 0
     scalar_pitch = (num_heads + BETA_ALIGNMENT - 1) // BETA_ALIGNMENT * BETA_ALIGNMENT
     qkv_heads = 3 * num_heads if packed_qkv else num_heads
     k_head_off = num_heads if packed_qkv else 0
@@ -921,11 +919,11 @@ def _make_glm_chunked_verify_kernel(
         state_indices_ptr: T.StridedTensor((batch_size,), (index_stride,), "int32"),  # type: ignore[valid-type]
         # [core, slot, high/low half, row, dim]
         probe_workspace_ptr: T.Tensor(  # type: ignore[valid-type]
-            (actual_aic * 2, 2, 2, PROBE_ROWS, HEAD_DIM),
+            (num_cube_cores * 2, 2, 2, PROBE_ROWS, HEAD_DIM),
             "bfloat16",
         ),
         projection_workspace_ptr: T.Tensor(  # type: ignore[valid-type]
-            (actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM),
+            (num_cube_cores * 2, 2, PROBE_ROWS, HEAD_DIM),
             "float32",
         ),
         lower_bound: T.float32,
