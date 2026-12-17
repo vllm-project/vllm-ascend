@@ -663,3 +663,43 @@ def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatc
     with NoDerivedLengths():
         adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
     assert calls["li"] == 1
+
+
+def test_prepare_attention_metadata_deduplicates_shared_layer_targets(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layers = []
+    for idx in range(4):
+        layer = AscendQwen4ExpQSAAttention()
+        layer.layer_name = f"model.layers.{idx}.self_attn"
+        layers.append(layer)
+
+    adapter = adapter_cls(layers)
+    li_calls: list[str] = []
+    gbsa_calls: list[str] = []
+    monkeypatch.setattr(
+        adapter,
+        "_prepare_lightning",
+        lambda layer, *args, **kwargs: li_calls.append(layer.layer_name),
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_prepare_gbsa",
+        lambda layer, *args, **kwargs: gbsa_calls.append(layer.layer_name),
+    )
+
+    shared_main = SimpleNamespace()
+    distinct_main = SimpleNamespace()
+    raw = SimpleNamespace()
+    compressed = SimpleNamespace()
+    metadata = {
+        "model.layers.0.self_attn": shared_main,
+        "model.layers.1.self_attn": shared_main,
+        "model.layers.2.self_attn": shared_main,
+        "model.layers.3.self_attn": distinct_main,
+        "raw": raw,
+        "compressed": compressed,
+    }
+    adapter.prepare_attention_metadata(metadata, full_graph=True)
+
+    assert li_calls == ["model.layers.0.self_attn", "model.layers.3.self_attn"]
+    assert gbsa_calls == ["model.layers.0.self_attn", "model.layers.3.self_attn"]

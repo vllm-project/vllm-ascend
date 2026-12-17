@@ -242,6 +242,7 @@ class Qwen4ExpPreparedInputAdapter:
     ) -> None:
         """Attach QSA schedules to model metadata before graph replay."""
         prepared_this_step: dict[tuple[object, ...], Any] = {}
+        seen_layer_targets: set[tuple[object, ...]] = set()
         for layer in self._layers:
             main = metadata.get(layer.layer_name)
             raw = metadata.get(layer.indexer.raw_key_cache.prefix)
@@ -251,6 +252,40 @@ class Qwen4ExpPreparedInputAdapter:
             if getattr(main, "qsa_dcp_batches", None) is not None:
                 # Each gathered view uses its own request boundaries and page table.
                 continue
+            use_qli_read64 = bool(getattr(layer.indexer, "use_qli_read64", False))
+            kv_format = layer_kv_format(layer)
+            kv_cache = getattr(layer, "kv_cache", None)
+            kv_shape = (
+                tuple(kv_cache[0].shape)
+                if isinstance(kv_cache, (list, tuple)) and kv_cache and isinstance(kv_cache[0], torch.Tensor)
+                else None
+            )
+            comp_kv_rows = 0
+            if use_qli_read64:
+                ckv = getattr(layer.indexer.compressed_key_cache, "kv_cache", None)
+                if isinstance(ckv, (list, tuple)) and ckv and isinstance(ckv[0], torch.Tensor):
+                    comp_kv_rows = int(ckv[0].shape[0])
+            target_key = (
+                id(main),
+                id(raw),
+                id(compressed),
+                use_qli_read64,
+                comp_kv_rows,
+                bool(getattr(layer.indexer, "skip_topk", False)),
+                getattr(layer, "hisparse_cache", None) is not None,
+                kv_format,
+                _layer_indexer_quant_mode(layer),
+                int(layer.num_heads),
+                int(layer.head_dim),
+                int(layer.indexer.index_n_heads),
+                int(layer.indexer.index_head_dim),
+                int(layer.indexer.token_topk),
+                int(layer.indexer.compress_ratio),
+                kv_shape,
+            )
+            if target_key in seen_layer_targets:
+                continue
+            seen_layer_targets.add(target_key)
             if getattr(layer.indexer, "use_qli_read64", False):
                 compressed.qsa_qli_read_block_table = self._prepare_qli_read_table(
                     layer, main, compressed, prepared_this_step
