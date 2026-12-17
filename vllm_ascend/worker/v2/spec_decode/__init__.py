@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.v1.worker.gpu.spec_decode import init_speculator as init_vllm_speculator
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
@@ -106,21 +107,18 @@ def init_speculator(
 
     custom_method = getattr(speculative_config, "custom_method", None)
     if custom_method is not None:
-        from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+        # Ascend allows omitted states only for constructors that do not use them.
+        if req_states is None:
+            from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
-        speculator_cls = resolve_obj_by_qualname(qualname)
-        if not (isinstance(speculator_cls, type) and issubclass(speculator_cls, BaseSpeculator)):
-            raise TypeError(
-                f"speculator_class '{qualname}' of {type(speculator_config).__name__} "
-                f"must be a subclass of {BaseSpeculator.__module__}."
-                f"{BaseSpeculator.__qualname__}."
-            )
-        factory = cast(Callable[..., Any], speculator_cls)
-        if "req_states" in inspect.signature(factory).parameters:
-            if req_states is None:
+            speculator_cls = resolve_obj_by_qualname(qualname)
+            if (
+                isinstance(speculator_cls, type)
+                and issubclass(speculator_cls, BaseSpeculator)
+                and "req_states" in inspect.signature(speculator_cls).parameters
+            ):
                 raise ValueError(f"MRV2 {custom_method} speculative decoding requires request states")
-            return factory(vllm_config, device, req_states=req_states)
-        return factory(vllm_config, device)
+        return init_vllm_speculator(vllm_config, device, req_states)  # type: ignore[arg-type]
 
     raise NotImplementedError(
         f"Speculator class '{qualname}' (method='{speculative_config.method}') is not supported on Ascend MRV2 yet."

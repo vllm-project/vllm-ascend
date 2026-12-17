@@ -148,7 +148,6 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
-from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
@@ -271,33 +270,16 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
             self.update_stream = torch.npu.Stream()
 
-        # because we will override these attribute, delete these attribute to
-        # make sure it's collected by python gc immediately.
-        del self.req_states
+        # Keep vLLM's token history and multi-module MTP lookahead buffers.
+        # Ascend only needs a CPU tensor view of the same counters used by PCP.
+        self.req_states.num_computed_tokens_cpu = torch.from_numpy(self.req_states.num_computed_tokens_np)
+
         del self.input_buffers
         del self.speculator
 
         self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
         self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
-        # AscendRequestState has extra `num_computed_tokens_cpu` attribute.
-        # so reinitialize req_states here.
-        self.req_states: AscendRequestState = AscendRequestState(
-            max_num_reqs=self.max_num_reqs,
-            max_model_len=self.max_model_len,
-            max_num_batched_tokens=self.max_num_tokens,
-            num_speculative_steps=self.num_speculative_steps,
-            vocab_size=self.vocab_size,
-            device=self.device,
-            use_dense_all_token_ids=(
-                self.speculative_config is not None
-                and self.speculative_config.method in ("ngram", "ngram_gpu", "suffix")
-            ),
-        )
-        # The upstream speculator was constructed with the discarded upstream
-        # request state. This construction does not use that speculator: it
-        # binds n-gram/suffix to the new state and selects Ascend implementations for
-        # model-based methods through the Ascend factory.
         self.speculator: Any = None
         if self.speculative_config is not None and self.is_last_pp_rank:
             self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)

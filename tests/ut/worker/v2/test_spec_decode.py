@@ -473,10 +473,16 @@ def test_init_speculator_main_supports_custom_speculator(custom_speculators):
         init_speculator(cfg_invalid, device)
 
 
-def test_310p_custom_mtp_receives_request_state(monkeypatch, custom_speculators):
-    _install_310p_spec_decode_patch(monkeypatch)
-    config = _make_config("mtp", "tests.fake_custom_speculator.CustomWithReqStates", custom_method="my_custom_mtp")
+@pytest.mark.parametrize("use_310p", [False, True])
+@pytest.mark.parametrize("takes_states", [False, True])
+def test_custom_mtp_with_builtin_class_name(monkeypatch, custom_speculators, use_310p, takes_states):
+    if use_310p:
+        _install_310p_spec_decode_patch(monkeypatch)
+    cls = custom_speculators.CustomWithReqStates if takes_states else custom_speculators.CustomNoReqStates
+    custom_speculators.MTPSpeculator = cls
+    config = _make_config("mtp", "tests.fake_custom_speculator.MTPSpeculator", custom_method="my_custom_mtp")
     req_states = object()
-    draft = init_speculator(config, torch.device("cpu"), req_states)
-    assert isinstance(draft, custom_speculators.CustomWithReqStates)
-    assert draft.args[2] is req_states
+    device = torch.device("cpu")
+    draft = init_speculator(config, device, req_states)
+    assert isinstance(draft, cls)
+    assert draft.args == ((config, device, req_states) if takes_states else (config, device))

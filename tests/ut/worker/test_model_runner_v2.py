@@ -1496,7 +1496,7 @@ def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=Fal
     vllm_config.num_spec_tokens_for_verification = self.num_speculative_steps
     self.vocab_size = 16
     self.dtype = torch.float16
-    self.req_states = object()
+    self.req_states = SimpleNamespace(num_computed_tokens_np=np.zeros(self.max_num_reqs, dtype=np.int32))
     self.input_buffers = object()
     self.speculator = object()
 
@@ -1545,7 +1545,6 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
             patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", side_effect=cuda_wrapper),
             patch.object(GPUModelRunner, "__init__", parent_init),
             patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController"),
-            patch("vllm_ascend.worker.v2.model_runner.AscendRequestState"),
             patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
             patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
             patch("vllm_ascend.worker.v2.model_runner.set_mc2_mask"),
@@ -1635,7 +1634,6 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
         patch.object(GPUModelRunner, "__init__", parent_init),
         patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb"),
-        patch("vllm_ascend.worker.v2.model_runner.AscendRequestState", return_value="req"),
         patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
         patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
         patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
@@ -1654,7 +1652,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     ):
         runner = NPUModelRunner(vllm_config, torch.device("cpu"))
     assert runner.eplb == "eplb"
-    assert runner.req_states == "req"
+    assert runner.req_states.num_computed_tokens_cpu.data_ptr() == runner.req_states.num_computed_tokens_np.ctypes.data
     assert runner.input_buffers == "buf"
     assert runner.speculator is None
     assert runner.pd_dspark_aux_layer_ids == ()
@@ -1711,8 +1709,14 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     broadcast_group = object()
     pp_handler = _pp_handler_with_group(broadcast_group)
 
+    # vLLM selects both buffers before Ascend initializes its speculator.
+    history = torch.zeros((2, 32), dtype=torch.int32)
+    lookahead = torch.zeros((2 if method == "mtp" else 1, 2), dtype=torch.int32)
+
     def parent_init(self, cfg, dev):
         _parent_init(self, cfg, dev, full_graph=True, speculative=True, use_pp=True)
+        self.req_states.all_token_ids = history
+        self.req_states.next_prefill_tokens = lookahead
         self.speculative_config.method = method
         if method == "dspark":
             self.model_config.architecture = "KimiK3ForCausalLM"
@@ -1730,7 +1734,6 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
         patch("torch.distributed.get_backend", return_value="gloo"),
         patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb") as eplb_cls,
         patch("vllm_ascend.worker.v2.model_runner.init_speculator", return_value=speculator) as speculator_factory,
-        patch("vllm_ascend.worker.v2.model_runner.AscendRequestState", return_value="req") as request_state_cls,
         patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
         patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
         patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
@@ -1755,7 +1758,10 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     assert runner.pd_dspark_aux_layer_ids == ()
     assert runner._dspark_prefill_progress == {}
     speculator_factory.assert_called_once_with(vllm_config, runner.device, runner.req_states)
-    assert request_state_cls.call_args.kwargs["use_dense_all_token_ids"] is (method in ("ngram", "ngram_gpu"))
+    assert runner.req_states.all_token_ids is history
+    assert runner.req_states.next_prefill_tokens is lookahead
+    runner.req_states.num_computed_tokens_cpu[0] = 7
+    assert runner.req_states.num_computed_tokens_np[0] == 7
     assert speculator.update_stream is runner.update_stream
     assert runner.sync_spec_pp_cpu_counts is (scheduled_tokens > 0)
     with (
