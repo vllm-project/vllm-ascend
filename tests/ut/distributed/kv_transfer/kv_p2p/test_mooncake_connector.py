@@ -39,6 +39,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     MAX_REQUESTS_PER_PEER_HANDLER,
+    ExportRequest,
     GroupPull,
     GroupTransferInfo,
     KVCacheRecvingThread,
@@ -3057,6 +3058,26 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
         self.assertEqual(params["num_prompt_blocks"], 3)
         self.assertIn("req_mtp", self.scheduler._reqs_need_send)
 
+    def test_request_finished_exports_on_stopped(self):
+        """A prefill-only request that ends on EOS still owns complete prompt KV."""
+        self.scheduler.group_transfer_info = [
+            GroupTransferInfo(
+                tokens_per_block=16,
+                blocks_per_window=0,
+                is_state_group=False,
+            )
+        ]
+        request = self._make_remote_decode_request(prompt_len=33, request_id="req_stopped")
+        request.status = RequestStatus.FINISHED_STOPPED
+
+        delay_free, params = self.scheduler.request_finished(request, ([10, 11, 12, 13, 14],))
+
+        self.assertTrue(delay_free)
+        self.assertIsNotNone(params)
+        assert params is not None
+        self.assertEqual(params["remote_block_ids"], ([10, 11, 12],))
+        self.assertIn("req_stopped", self.scheduler._reqs_need_send)
+
     def test_request_finished_clips_sliding_window_blocks_in_params(self):
         self.scheduler.group_transfer_info = [
             GroupTransferInfo(
@@ -5608,6 +5629,22 @@ def test_save_kv_layer_requires_send_thread():
     )
     with pytest.raises(AssertionError):
         MooncakeConnector.save_kv_layer(connector, "layer", object(), object())
+
+
+def test_export_kv_marks_request_done():
+    """The synchronous export already handed the pages to D; release P's blocks."""
+    thread = KVCacheSendingThread.__new__(KVCacheSendingThread)
+    thread.task_tracker = KVCacheTaskTracker()
+    thread.local_engine_id = "engine"
+    thread.cache_ready = MagicMock()
+    thread.final_prefill_exporter = MagicMock()
+    thread.task_tracker.reqs_to_process.add("req1")
+    request = ExportRequest(request_id="req1", engine_id="engine", destination="127.0.0.1:18080", layers={})
+
+    thread.export_kv(request)
+
+    assert "req1" not in thread.task_tracker.reqs_to_process
+    assert "req1" in thread.task_tracker.finished_requests
 
 
 if __name__ == "__main__":

@@ -341,6 +341,10 @@ class KVCacheSendingThread(threading.Thread):
             started = time.perf_counter()
             ready.synchronize()
             self.final_prefill_exporter.export_layers(request.layers, request.destination)
+            # The export is a synchronous TE write; the decode side already owns the
+            # pages. Release the producer blocks now instead of waiting for DONE_RECVING
+            # (or the 480s abort timeout), which stalls the prefill queue on long prompts.
+            tracker.update_done_task_count(request.request_id)
             logger.info(
                 "Final-prefill export request=%s layers=%d elapsed_ms=%.2f",
                 request.request_id,
@@ -2278,7 +2282,13 @@ class MooncakeConnectorScheduler:
             params["do_remote_prefill"] = False
             return False, None
 
-        if not params.get("do_remote_decode") or request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
+        if not params.get("do_remote_decode") or request.status not in (
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_STOPPED,
+        ):
+            # A prefill request with max_tokens=1 can end on EOS. The prompt KV is
+            # complete in that case too; dropping the transfer would make the
+            # decode side recompute (or, with a strict proxy, fail).
             return False, None
 
         num_prompt_blocks = math.ceil(len(request.prompt_token_ids) / self.block_size)

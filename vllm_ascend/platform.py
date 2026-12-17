@@ -875,6 +875,22 @@ class NPUPlatform(Platform):
                         has_topk = True
 
     @classmethod
+    def _align_heterogeneous_kv_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
+        """SFA packed TQ4 does not apply the checkpoint skip-layer list.
+
+        Upstream would bump the primary block_size and set skip_page_size_padded
+        for the generic padded page. SFA builds its packed TQ4 and indexer specs
+        independently, so that bump changes the worker block size without
+        changing those specs and breaks the P/D logical-to-physical mapping.
+        """
+        if vllm_config.cache_config.cache_dtype == "turboquant_4bit_nc" and backend_cls.get_name() in (
+            "ASCEND_SFA",
+            "ASCEND_SFA_INDEXER",
+        ):
+            return
+        super()._align_heterogeneous_kv_block_size(vllm_config, backend_cls)
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # Lazy import vllm/vllm-ascend to avoid circular import
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
@@ -1151,6 +1167,36 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
     )
 
 
+_EXPORT_CONNECTORS = ("MooncakeConnectorV1",)
+
+
+def _export_child_connectors(vllm_config) -> list:
+    """Return (connector_name, extra) pairs that enable final-prefill export.
+
+    MultiConnector builds every child from its own KVTransferConfig, so the
+    export switch lives on the child while this hook only sees the parent.
+    """
+    tc = getattr(vllm_config, "kv_transfer_config", None)
+    if tc is None:
+        return []
+    extra = getattr(tc, "kv_connector_extra_config", None) or {}
+    if not isinstance(extra, dict):
+        return []
+    name = getattr(tc, "kv_connector", None)
+    if name == "MultiConnector":
+        if extra.get("final_prefill_export"):
+            raise ValueError("final_prefill_export must be set on the MooncakeConnectorV1 child, not on MultiConnector")
+        found = []
+        for child in extra.get("connectors", []) or []:
+            child_extra = child.get("kv_connector_extra_config") or {}
+            if isinstance(child_extra, dict) and child_extra.get("final_prefill_export"):
+                found.append((child.get("kv_connector", ""), child_extra))
+        return found
+    if extra.get("final_prefill_export"):
+        return [(name, extra)]
+    return []
+
+
 def _align_final_prefill_skip_layers(vllm_config) -> None:
     """final-prefill export requires identical P/D logical layouts.
 
@@ -1158,18 +1204,20 @@ def _align_final_prefill_skip_layers(vllm_config) -> None:
     native dtype) creates a mixed-dtype page pool that the export ABI cannot
     represent. When final-prefill export is enabled, reject unsupported
     connectors before touching the skip list, then clear it so the decode side
-    keeps a single dtype and layouts match the producer.
+    keeps a single dtype and layouts match the producer. The switch may live on
+    a MultiConnector child, so resolve the exporting connector(s) first.
     """
     cc = getattr(vllm_config, "cache_config", None)
-    tc = getattr(vllm_config, "kv_transfer_config", None)
-    if cc is None or tc is None:
+    if cc is None:
         return
-    extra = getattr(tc, "kv_connector_extra_config", None) or {}
-    if not isinstance(extra, dict) or not extra.get("final_prefill_export"):
+    exporters = _export_child_connectors(vllm_config)
+    if not exporters:
         return
-    connector = getattr(tc, "kv_connector", None)
-    if connector != "MooncakeConnectorV1":
-        raise ValueError(f"Final-prefill export requires MooncakeConnectorV1; got {connector!r}")
+    # Approach C: producer-side prefix/pool hits stay enabled; their pages
+    # are part of P's prompt block table and therefore exported to D.
+    unsupported = [n for n, _ in exporters if n not in _EXPORT_CONNECTORS]
+    if unsupported:
+        raise ValueError(f"Final-prefill export requires MooncakeConnectorV1; got {unsupported!r}")
     if not str(getattr(cc, "cache_dtype", "")).startswith("turboquant_"):
         return
     skip = list(getattr(cc, "kv_cache_dtype_skip_layers", None) or [])

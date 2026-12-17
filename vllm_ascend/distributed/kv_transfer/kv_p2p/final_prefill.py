@@ -79,8 +79,13 @@ def final_prefill_mode(config):
     parallel = config.parallel_config
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
         raise ValueError("Final-prefill export requires unsharded SFA KV pages (PCP=DCP=1)")
-    if config.kv_transfer_config.kv_connector != "MooncakeConnectorV1":
-        raise ValueError("Final-prefill export requires MooncakeConnectorV1")
+    if config.kv_transfer_config.kv_connector != "MooncakeConnectorV1" and (
+        parallel.pipeline_parallel_size != 1 or config.speculative_config is not None
+    ):
+        raise ValueError(
+            "PP > 1 or speculative decoding requires MooncakeConnectorV1; under MultiConnector "
+            "the exporting child must be MooncakeConnectorV1"
+        )
     if getattr(config.cache_config, "kv_cache_dtype_skip_layers", None):
         # The generic heterogeneous alignment path is intentionally not applied
         # to SFA TQ4 pages. Mixed skip-layer pools are outside this ABI; reject
@@ -271,6 +276,7 @@ class FinalPrefillExporter:
                 raise ValueError("final_prefill_chunk_tokens must fit at least one logical cache block")
             self.quantizer._initialize(self.device)
             slot_bytes = C8_SLOT_BYTES if mode == BF16_TO_C8 else TQ_SLOT_BYTES
+            self._check_staging_budget(chunk_tokens * slot_bytes, 2 if double_buffer else 1)
             # HIXL device registrations require an IPC-exportable aligned
             # address; a small allocator suballocation is not sufficient.
             size = chunk_tokens * slot_bytes
@@ -321,6 +327,25 @@ class FinalPrefillExporter:
         return pack_c8_kv(parts[0], self.quantizer)
 
     @torch.inference_mode()
+    @torch.inference_mode()
+    def _check_staging_budget(self, bytes_per_buffer: int, buffers: int) -> None:
+        """Fail fast when the staging buffers do not fit in free HBM.
+
+        Staging is allocated after the KV pool is sized, so
+        gpu_memory_utilization does not account for it.
+        """
+        required = bytes_per_buffer * buffers + TRANSFER_ALIGNMENT * buffers
+        try:
+            free, _total = torch.npu.mem_get_info()
+        except Exception:
+            return
+        if free < required:
+            raise RuntimeError(
+                f"Final-prefill export needs {required / 2**20:.1f} MiB staging but only "
+                f"{free / 2**20:.1f} MiB is free; lower final_prefill_chunk_tokens or raise "
+                "gpu_memory_utilization"
+            )
+
     def export_layers(self, layers, session):
         """Export name-mapped logical pages supplied by a bulk connector.
 
