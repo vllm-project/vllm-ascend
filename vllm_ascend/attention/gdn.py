@@ -1405,6 +1405,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 else:
                     ssm_state[prefill_state_indices] = final_state
             if split_non_spec:
+                # Decode rows precede prefill rows. Both operators produce
+                # independent outputs, so write directly to their final slices.
+                if core_attn_out.dtype == core_attn_out_decode.dtype == core_attn_out_non_spec.dtype:
+                    core_attn_out[:num_decode_tokens].copy_(core_attn_out_decode.squeeze(0))
+                    core_attn_out[num_decode_tokens:num_actual_tokens].copy_(core_attn_out_non_spec.squeeze(0))
+                    maybe_save_kv_layer_to_connector(self.prefix, [])
+                    return
                 core_attn_out_non_spec = torch.cat(
                     [core_attn_out_decode, core_attn_out_non_spec],
                     dim=1,
