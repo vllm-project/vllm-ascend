@@ -34,7 +34,7 @@ jobs:
     runs-on: linux-amd64-cpu-2-hk
     container:
       image: quay.io/ascend-ci/vllm-ascend:ai-review
-    # Lightweight actions (push, unlabel, quota reset, waive, clean) finish in authorize.
+    # The waive, clean and stop commands finish in authorize.
     # AI review runs execute one at a time per PR.
     # Keep one pending job; a later queued job replaces it without canceling the running job.
     concurrency:

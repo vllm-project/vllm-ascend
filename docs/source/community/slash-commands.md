@@ -290,29 +290,34 @@ Only merged PRs can be reverted. If the revert encounters merge conflicts (e.g. 
 
 ### /ci run
 
-Run the full PR gate (`pr_test.yaml`) on the **latest** commit of this PR. Pushing
-new commits does not start CI on its own, so use `/ci run` when the PR is ready for a
-gate run.
+Test the **latest** commit of this PR with the `PR CI` workflow. Pushing new
+commits does not start CI on its own (the commit then has no `ci-gate` status and the
+PR stays blocked), so use `/ci run` when the PR is ready.
 
 Unlike `/ci rerun`, which only retries jobs that already failed inside an existing run,
-`/ci run` starts a fresh run against the current head commit. The test scope follows the
-labels the PR currently carries (`ready-precise`, `ready-a5`,
-`main2main`); without any of them only `pre-commit` and `cpu-ut` run, which is the
-same scope a push used to get.
+`/ci run` starts a fresh suite run against the current head commit. The suite scope
+follows the labels the PR currently carries: without any of them only the lightweight
+tier (`pre-commit` + `codeql` + `unit-test`, skipped when `ci-basic` is already green on this commit)
+runs; `ready-precise` adds the precise NPU E2E; `ready-a5` additionally dispatches the A5 suite;
+`main2main` dispatches the full dual-vLLM suite instead of the precise one. Each mode writes
+its own commit status, and the `ci-gate` bot aggregates them.
 
-`/ci run` only ever starts one gate run per commit. The verdict comes from the newest
-completed E2E run on the head commit:
+`/ci run` refuses to double-start work for a commit, judged from the commit statuses
+and in-flight runs on the head commit:
 
-- If an E2E run for the head commit is already queued or in progress, `/ci run` is a no-op.
-- If that newest run **passed**, `/ci run` refuses to start another one — the commit is
-  already verified, so push a new commit if the code changed.
-- If that newest run **finished without passing**, `/ci run` refuses as well and points
-  to `/ci rerun`, which retries only the failed jobs on that same commit and is much
-  cheaper than the full matrix. A `cancelled` run is not treated as a verdict on the
-  code, so such a commit can still be tested with `/ci run`.
+- If a PR CI run for the head commit is queued or in progress (or a required status is
+  pending), `/ci run` is a no-op.
+- If every suite authorized by the PR's **current** labels already **passed**, `/ci run`
+  refuses — the commit is verified for that scope, so push a new commit if the code
+  changed, or ask for a wider label (`ready-precise` / `ready-a5` / `main2main`) and
+  comment `/ci run` again.
+- If a suite authorized by the current labels **failed** and none is pending, `/ci run`
+  refuses as well and points to `/ci rerun`, which retries only the failed jobs on that
+  same commit and is much cheaper than the full matrix. A `cancelled` run is not treated
+  as a verdict on the code, so such a commit can still be tested with `/ci run`.
 
-`/ci run` requests tests, so the CODEOWNERS approval gate is not evaluated in its
-runs; it is evaluated when reviews are submitted instead.
+The CODEOWNERS approval gate is not evaluated by `/ci run` itself; it is evaluated by
+the `ci-gate` aggregator after each suite completion and whenever a review is submitted.
 
 **Examples:**
 
@@ -346,8 +351,7 @@ Conflict resolution runs the `main2main_flow` agent under deterministic guards
 Python syntax errors survive). A failed resolution aborts and leaves the branch
 untouched. `--resolve-review` pushes a follow-up commit, replies to every item,
 resolves the human threads it fixed, and asks AI review to validate the result.
-Both actions request E2E on the new head, because `pr_test.yaml` does not run on
-`synchronize`.
+Both actions request E2E on the new head, because pushing does not run CI on its own.
 
 `--fix` runs a four-stage chain inside the shared `_main2main_pr_job.yaml`
 reusable workflow (mode `fix`): **scan** collects the
@@ -400,13 +404,13 @@ Only jobs that did not complete successfully are re-run (failed, cancelled, time
 
 ### /ci cancel
 
-Force-cancel all workflow runs on the current PR commit. This cancels runs directly triggered on the PR head commit, such as the automatic E2E CI workflow (`pr_test.yaml`). Workflows triggered by slash commands (e.g., `/ci e2e`, `/ci rerun`, `/ci download`, `/ci nightly`) or downstream nightly/weekly workflows are **not** affected, as those run on the `main` branch.
+Force-cancel all workflow runs on the current PR commit. This cancels runs directly triggered on the PR head commit, such as the automatic and `/ci run`-triggered PR CI workflows. Workflows triggered by slash commands (e.g., `/ci e2e`, `/ci rerun`, `/ci download`, `/ci nightly`) or downstream nightly/weekly workflows are **not** affected, as those run on the `main` branch.
 
 **Scope:**
 
 | Cancelled | Not cancelled |
 |---|---|
-| `pr_test.yaml` (E2E) — automatic PR CI | `/ci e2e` command runs |
+| `pr_test.yaml` (`PR CI`) — the basic mode and the `/ci run`-triggered suites | `/ci e2e` command runs |
 | `schedule_doc_getting_started_test.yaml` | `/ci rerun` command runs |
 | `schedule_doc_linkcheck.yaml` | `/ci nightly` / `/ci weekly` command runs |
 | `schedule_image_build_and_push.yaml` (if labeled) | Downstream nightly/weekly test workflows |
@@ -422,7 +426,7 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 
 ### /ci ignore-owner
 
-Waive files from the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) (the `ci-gate` job). This is a maintainer escape hatch for changes an owner approval would not add value for — for example small docs fixes a maintainer can judge directly — so use it sparingly: a waived file gets no owner review at all.
+Waive files from the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) (part of the `ci-gate` verdict). This is a maintainer escape hatch for changes an owner approval would not add value for — for example small docs fixes a maintainer can judge directly — so use it sparingly: a waived file gets no owner review at all.
 
 **Usage:**
 
@@ -453,10 +457,38 @@ Use a new top-level PR comment with the command on its first line — inline rev
 - Only users with **write** permission or above can use it. Unlike `/ci run`, the PR-author exemption does not apply: an author without write+ cannot waive their own reviewers.
 - The newest valid command replaces earlier ones. A command from a user without write+ is skipped rather than counted, so a drive-by comment can neither grant nor revoke a waiver.
 - The waiver persists for the lifetime of the PR, across pushes, and the commenter's permission is re-validated on every CI run — a waiver never outlives its author's access.
-- The handler re-runs only the gate — normally the single `ci-gate` job, never the NPU UT/E2E matrix — so a finished gate re-judges in both directions: a waiver turns a red gate green, and `/ci ignore-owner clear` or a narrower command turns a stale green gate red again. Failures caused by code or tests stay red.
+- The handler re-evaluates the gate without re-running any CI job: a waiver turns a red `ci-gate` status green, and `/ci ignore-owner clear` or a narrower command turns a stale green gate red again. Failures caused by code or tests stay red.
 - Every waived file is reported as a warning in the gate comment and the job log, so waivers stay visible. The CODEOWNERS health check (entries pointing at deleted paths) is never waivable.
 
-The authoritative decision is made by the `ci-gate` job itself (`.github/workflows/scripts/codeowner_gate.py`), which re-reads the PR comments on every run; the command handler only confirms and triggers the re-run. See the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) section of the testing guide for the full gate rules.
+The authoritative decision is made by the gate evaluator (`.github/workflows/scripts/ci_gate_status.py`, which runs `codeowner_gate.py` from the base-branch checkout), which re-reads the PR comments on every evaluation; the command handler only confirms and triggers the re-evaluation. See the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) section of the testing guide for the full gate rules.
+
+### /ci skip
+
+Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces the old `skip_ci` label triggers: adding the label alone neither starts a workflow run nor grants the waiver — a maintainer (`maintain+`) must explicitly comment `/ci skip`. The gate re-verifies all conditions live (revert title, `skip_ci` label applied by a write+ user, no protected `.github/` paths touched, and an active `maintain+` `/ci skip` comment) before writing `ci-gate` as waived.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/ci skip` | Grant the waiver. Requires the `skip_ci` label on the PR. |
+| `/ci skip revoke` | Revoke the waiver (also removes the label) and re-evaluate the gate. |
+
+**Examples:**
+
+```text
+# Grant the CI waiver for this revert PR
+/ci skip
+
+# Revoke it and go back to regular CI
+/ci skip revoke
+```
+
+Semantics:
+
+- Only users with **maintain** permission or above can use it (the `skip_ci` label itself must still be applied by a user with write access or higher).
+- An eligible revert PR is one whose title is `[Revert] ...` (or GitHub's auto-generated `Revert "..."` form), carries the `skip_ci` label, and does not touch protected `.github/` paths — a verified waiver lets the PR merge without any CI run, but a failed `/ci nightly` still blocks it.
+- The gate re-verifies every condition live before writing the `ci-gate` status: the command cannot grant a waiver the PR does not qualify for, and a later label removal or PR edit re-fails the gate on the next evaluation.
+- `/ci skip revoke` removes the `skip_ci` label and re-evaluates the gate, which then shows the regular CI requirement: comment `/ci run` to test the latest commit.
 
 ### /image build & /image nightly
 
@@ -539,6 +571,7 @@ use the general dispatcher flow:
 | `/ci presmoke` | — | ✅ | ❌ |
 | `/ci download` | — | ✅ | ❌ |
 | `/ci ignore-owner` / `/ci ignore-owner clear` | — | ✅ | ❌ |
+| `/ci skip` / `/ci skip revoke` | `skip_ci` *(for skip)* | ✅ | ❌ |
 | `/image build` | `image-build` | ✅ | ❌ |
 | `/image nightly` | `image-build` | ✅ | ❌ |
 | `/review` / `/review run` | `ai-review` | ✅ | ❌ |
@@ -564,6 +597,7 @@ use the general dispatcher flow:
 | `/ci presmoke` | Users with triage+ permission on the repository only |
 | `/ci download` | Users with triage+ permission on the repository only |
 | `/ci ignore-owner` / `/ci ignore-owner clear` | Users with write+ permission on the repository only (no PR-author exception) |
+| `/ci skip` / `/ci skip revoke` | Users with maintain+ permission on the repository only (no PR-author exception) |
 | `/image build` / `/image nightly` | PR author, or users with triage+ permission (requires `image-build` label) |
 | `/review` / `/review waive` | PR author, or users with triage+ permission (requires `ai-review` label) |
 | `/review restart` / `/review clean` / `/review stop` | Users with triage+ permission only (requires `ai-review` label) |

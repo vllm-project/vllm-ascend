@@ -143,7 +143,7 @@ def test_nope_exec_kv_trims_unused_slots_and_converts_values():
     assert torch.equal(cache, expected)
 
 
-def test_nope_exec_kv_rejects_unmergeable_pages():
+def test_nope_exec_kv_uses_write_dsa_cache_for_strided_pages():
     backing = torch.randn(3, 5, 1, 8)
     cache = backing[:, :4]
     before = backing.clone()
@@ -160,10 +160,16 @@ def test_nope_exec_kv_rejects_unmergeable_pages():
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     with (
         patch.object(sparse_mla.torch_npu, "npu_scatter_nd_update_") as scatter,
-        pytest.raises(RuntimeError, match="view size is not compatible"),
+        patch("vllm_ascend.attention.dsa_attn_kv_plan.write_dsa_cache") as write_dsa,
     ):
-        AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, None)
+        result = AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, None)
+    assert result == (None, None)
     scatter.assert_not_called()
+    write_dsa.assert_called_once()
+    call_cache, call_values, call_slots = write_dsa.call_args.args
+    assert call_cache.data_ptr() == cache.data_ptr()
+    assert torch.equal(call_values, values)
+    assert torch.equal(call_slots, slots)
     assert torch.equal(backing, before)
 
 
