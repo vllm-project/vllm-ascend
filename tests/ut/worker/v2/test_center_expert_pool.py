@@ -225,10 +225,13 @@ def test_glm_pool_wrapper_rejects_an_incomplete_native_route(operator_module):
 
 @pytest.fixture
 def routing_runtime(monkeypatch):
+    class MC2Prepare(SimpleNamespace):
+        pass
+
     comm_types = SimpleNamespace(FUSED_MC2=object(), MC2=object(), ALLTOALL=object(), ALLGATHER=object())
     graph_modes = SimpleNamespace(NONE=object(), FULL=object(), PIECEWISE=object())
     forward = SimpleNamespace(cudagraph_runtime_mode=graph_modes.NONE)
-    prepare = SimpleNamespace(tp_rank=0, replace_allreduce=False, num_tokens=8)
+    prepare = MC2Prepare(tp_rank=0, replace_allreduce=False, num_tokens=8)
     context = SimpleNamespace(
         is_draft_model=False,
         in_profile_run=False,
@@ -246,6 +249,7 @@ def routing_runtime(monkeypatch):
         num_expert_group = topk_group = 1
         routed_scaling_factor = 1.5
         center_expert_pool = None
+        native_only_token_range = None
 
         def _compute_native_routing(self, hidden_states, logits, indices_type, *, input_ids):
             shape = (logits.shape[0], self.top_k)
@@ -267,15 +271,15 @@ def routing_runtime(monkeypatch):
         return ballot
 
     modules = {
+        "vllm.triton_utils": SimpleNamespace(HAS_TRITON=True),
+        "vllm_ascend.ops.fused_moe.prepare_finalize": SimpleNamespace(PrepareAndFinalizeWithMC2=MC2Prepare),
         "vllm.config.compilation": SimpleNamespace(CUDAGraphMode=graph_modes),
         "vllm.forward_context": SimpleNamespace(get_forward_context=lambda: forward),
         "vllm.distributed": SimpleNamespace(tensor_model_parallel_all_reduce=reduce),
         "vllm_ascend.ascend_forward_context": SimpleNamespace(_EXTRA_CTX=context, MoECommType=comm_types),
         "vllm_ascend.ops.fused_moe.routed_experts": SimpleNamespace(AscendRoutedExperts=Layer),
         "vllm_ascend.ops.fused_moe.router.grouped_topk_router": SimpleNamespace(AscendGroupedTopKRouter=Router),
-        "vllm_ascend.ops.fused_moe.router.fused_topk_router": SimpleNamespace(
-            DEEPSEEK_V4_IMAGE_SENTINEL_COUNT=5, AscendFusedTopKRouter=FusedRouter
-        ),
+        "vllm_ascend.ops.fused_moe.router.fused_topk_router": SimpleNamespace(AscendFusedTopKRouter=FusedRouter),
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -315,10 +319,13 @@ def test_binding_uses_per_layer_router_capabilities(pool_module, routing_runtime
 def test_vision_rows_stay_native_while_text_rows_use_pool(monkeypatch, pool_module, routing_runtime, adaptive):
     runtime = routing_runtime
     runtime.router.scoring_func = "sqrtsoftplus"
-    runtime.router.bias_vl = torch.zeros(runtime.router.num_logical_experts)
-    runtime.router.image_sentinel_lo = 1000
-    pool = make_pool(pool_module, runtime)
+    runtime.router.native_only_token_range = (1000, 1005)
+    other = type(runtime.router)()
+    other.native_only_token_range = (1001, 1006)
+    pool = pool_module.CenterExpertPool("cpu", 32, 4, 1, protected_positions=1, suffix_experts=1)
+    assert pool.bind(SimpleNamespace(modules=lambda: [runtime.layer(runtime.router), runtime.layer(other)])) == 1
     assert runtime.router.center_expert_pool is pool
+    assert other.center_expert_pool is None
 
     request_batch = batch([0, 4, 8], [3, 3], padded=12)
     request_batch.input_ids = torch.tensor([1000, 1004, 1005, 999, 42, 1002, 7, 8])
@@ -426,6 +433,60 @@ def test_unsupported_batches_use_native_fallback(pool_module, routing_runtime, r
     assert pool.select(runtime.router, logits, logits, None) is None
 
 
+def test_replicated_tp_without_triton_uses_local_sigmoid_pool(monkeypatch, pool_module):
+    from vllm import triton_utils
+
+    from vllm_ascend import ascend_forward_context as ctx
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+    from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+
+    monkeypatch.setattr(triton_utils, "HAS_TRITON", False)
+    moe = SimpleNamespace(tp_size=8, ep_size=1, dp_size=1, pcp_size=1, is_sequence_parallel=False)
+    context = SimpleNamespace(
+        is_draft_model=False,
+        in_profile_run=False,
+        moe_comm_type=ctx.MoECommType.ALLGATHER,
+        moe_comm_method=SimpleNamespace(prepare_finalize=SimpleNamespace(moe_config=moe)),
+    )
+    monkeypatch.setattr(ctx, "_EXTRA_CTX", context)
+    routers = [AscendGroupedTopKRouter(2, 4, 1, 1, scoring_func=f) for f in ("sigmoid", "sqrtsoftplus")]
+    layers = [Mock(spec=AscendRoutedExperts, mix_placement=False, router=r) for r in routers]
+    pool = pool_module.CenterExpertPool("cpu", 4, 4, 1, protected_positions=1, suffix_experts=0)
+    assert pool.bind(SimpleNamespace(modules=lambda: layers)) == 1
+    assert not pool.triton_scratch and routers[1].center_expert_pool is None
+    pool.prepare(batch([0, 4], [3]))
+    logits = torch.tensor([[4.0, 3.0, 2.0, 1.0]] + [[1.0, 2.0, 3.0, 4.0]] * 3)
+    _, ids = routers[0]._compute_routing(logits, logits, None)
+    assert ids.sort(dim=1).values.tolist() == [[0, 1]] * 4
+    _, native_ids = routers[1]._compute_routing(logits, logits, None)
+    assert native_ids[1:].sort(dim=1).values.tolist() == [[2, 3]] * 3
+
+
+def test_deepgemm_without_mega_gate_keeps_native_routes(monkeypatch, pool_module):
+    from vllm_ascend import ascend_forward_context as ctx
+    from vllm_ascend.ops.fused_moe import moe_comm_method as comm
+    from vllm_ascend.ops.fused_moe import prepare_finalize as pf
+    from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
+
+    monkeypatch.setattr(pf, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(pf, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    monkeypatch.setattr(comm, "TokenDispatcherWithMC2", Mock)
+    backend = comm.DeepGemmFusedMC2CommImpl(SimpleNamespace())
+    context = SimpleNamespace(
+        is_draft_model=False, in_profile_run=False, moe_comm_type=ctx.MoECommType.FUSED_MC2, moe_comm_method=backend
+    )
+    monkeypatch.setattr(ctx, "_EXTRA_CTX", context)
+    router = AscendFusedTopKRouter(2, 4, scoring_func="sqrtsoftplus")
+    router.center_expert_pool = pool_module.CenterExpertPool("cpu", 2, 2, 1, protected_positions=1, suffix_experts=0)
+    router.center_expert_pool.prepare(batch([0, 2], [1]))
+    logits = torch.randn(2, 4)
+    prepared = backend.prepare(logits, logits)
+    native = (torch.ones(2, 2), torch.tensor([[0, 1], [2, 3]], dtype=torch.int32))
+    monkeypatch.setattr(router, "_compute_native_routing", lambda *args, **kwargs: native)
+    assert router._compute_routing(prepared.hidden_states, prepared.router_logits, None) is native
+
+
 def test_adaptive_roles_use_actual_admitted_drafts_without_host_copy(monkeypatch, pool_module, routing_runtime):
     monkeypatch.setitem(
         sys.modules, "vllm.utils.torch_utils", SimpleNamespace(async_tensor_h2d=lambda x, **kwargs: torch.as_tensor(x))
@@ -440,9 +501,20 @@ def test_adaptive_roles_use_actual_admitted_drafts_without_host_copy(monkeypatch
     assert pool.roles[:12].tolist() == [0, 1, 2, 2] + [0] * 8
 
 
-@pytest.mark.parametrize("offload", [False, True])
-@pytest.mark.parametrize("suffix", [None, 0, 1])
-def test_model_state_only_creates_resident_pool_for_explicit_pair_without_offload(monkeypatch, offload, suffix):
+@pytest.mark.parametrize(
+    "offload,suffix,ep,dp,capacity",
+    [
+        (True, None, True, 1, 0),
+        (True, 0, True, 1, 0),
+        (True, 1, True, 1, 0),
+        (False, None, True, 1, 0),
+        (False, 0, True, 1, 4),
+        (False, 1, True, 1, 4),
+        (False, 1, False, 1, 32),
+        (False, 1, False, 2, 0),
+    ],
+)
+def test_model_state_allocates_per_token_shard(monkeypatch, offload, suffix, ep, dp, capacity):
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
     from vllm_ascend.ascend_config import ExpertOffloadConfig
@@ -463,16 +535,22 @@ def test_model_state_only_creates_resident_pool_for_explicit_pair_without_offloa
         expert_offload_config=config, sparse_kv_offload_config=SimpleNamespace(enabled=False), enable_force_eplb=False
     )
     parallel = SimpleNamespace(
-        tensor_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1, enable_dbo=False
+        tensor_parallel_size=8,
+        enable_expert_parallel=ep,
+        data_parallel_size=dp,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_dbo=False,
     )
     vc = SimpleNamespace(parallel_config=parallel, speculative_config=SimpleNamespace(), num_speculative_tokens=3)
     monkeypatch.setattr(default, "get_ascend_config", lambda: ac)
     monkeypatch.setattr(DefaultModelState, "__init__", init_state)
     monkeypatch.setattr(CenterExpertPool, "bind", lambda self, model: 1)
     pool = default.AscendModelState(vc, torch.nn.Identity(), None, "cpu").center_expert_pool
-    if offload or suffix is None:
+    if not capacity:
         assert pool is None
     else:
+        assert pool.local_capacity == capacity
         assert (pool.protected_positions, pool.suffix_experts) == (1, suffix)
 
 

@@ -11,11 +11,13 @@ their Top-E eligible experts. The pool combines TP votes within each DP
 replica before reselecting the suffix Top-K. Protected and unrestricted
 positions keep their native IDs and weights. A suffix with too few eligible
 experts also keeps its native route. Triton supports single-group sigmoid and
-sqrtsoftplus scoring. Grouped sigmoid routers use a reference path.
+sqrtsoftplus scoring. Grouped sigmoid routers use a reference path. Without
+Triton, sigmoid uses that same path and sqrtsoftplus keeps native routing.
 
 The public `route_experts` wrapper accepts an optional keyword-only
 `reduce_votes` callable. It receives local votes after their clear/build and
-returns same-device, same-shape INT32 global votes before final selection.
+must return a contiguous INT32 vector of the same shape on the same device.
+The wrapper checks this contract before final selection.
 Without it, the existing single-device behavior is unchanged. Scratch buffers
 are mutated; logits, role and bias tensors are read-only. Calls share one
 worker's sequential execution stream; concurrent independent streams must use
@@ -24,7 +26,8 @@ separate pool instances.
 The `top_k`, `scoring_func`, and `renormalize` keyword defaults serve the
 existing expert-offload caller. Resident callers pass these settings and
 the native IDs and weights from the router. Outputs match the native dtypes.
-The reduction is omitted when the replica has one TP rank.
+Only TP ranks with distinct token shards need a vote reduction. With EP off,
+DP=1 and no sequence or context parallelism, each TP rank has the full batch.
 
 ## Configuration and batch layout
 
@@ -42,21 +45,23 @@ Set both routing fields to opt in on a MoE target with speculative decoding.
 Omitting both keeps native routing. A suffix contribution of zero is valid.
 
 Role assignment follows actual target verification boundaries and admitted
-drafts. Prefill, padding and ordinary decode do not contribute. For routers
-with DeepSeek vision bias, image sentinel rows keep native routing and do
-not vote for the text pool. The pool aligns
+drafts. Prefill, padding and ordinary decode do not contribute. Routers can
+specify a half-open token ID range that must keep native routing and never
+vote, such as DeepSeek image sentinels. The pool aligns
 roles to the selected backend's row layout, including MC2 padding and uneven
 unsharded AllToAll slices. Communication or placement that cannot preserve
-the row and logical expert mappings uses native routing.
+the row and logical expert mappings uses native routing. DeepGEMM MegaMoE
+keeps native routing with or without Mega Gate.
 
 ModelState refreshes a stable role buffer before forward or graph replay.
 The graph manager records pooling even with neutral capture roles so that real
 verification rows can use the same graph. Dummy forwards clear old roles.
 
-Scratch memory is bounded by capacity. For each logical expert width `N`, the
-worker reserves an FP32 `ceil(max_num_tokens / TP) × N` score buffer, an INT32
+For each Triton expert width `N`, the worker reserves an FP32
+`ceil(max_num_tokens / token_shards) × N` score buffer, an INT32
 vote vector and an FP32 zero-bias vector of length `N`. The worker shares a
-single globally padded INT32 role buffer across its layers.
+single globally padded INT32 role buffer across its layers. The shard count
+is the TP size with EP enabled and one with EP disabled.
 
 ## JIT specialization and validation
 
@@ -79,7 +84,13 @@ Single-NPU kernel and Graph checks against an independent global-pool reference:
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_center_expert_pool.py
 ```
 
-The latter supplies reference peer votes; it does not validate real HCCL.
+Multi-NPU eager and Graph checks with HCCL and replicated TP inputs:
+
+```bash
+torchrun --nproc-per-node=2 -m pytest --noconftest -q \
+  tests/e2e/nightly/single_node/ops/multicard_ops_a3/test_center_expert_pool_tp.py
+```
+
 Before merge, run eight-rank eager and Graph verification, role refresh across
 mixed/short requests, the native and draft fallbacks, and paired model accuracy
 and performance on the final revision. Historical experimental P1E1 evaluations

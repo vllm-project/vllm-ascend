@@ -131,6 +131,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self.tid2eid = tid2eid
         self.bias_vl = bias_vl
         self.image_sentinel_lo = image_sentinel_lo
+        if bias_vl is not None:
+            self.native_only_token_range = (image_sentinel_lo, image_sentinel_lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT)
         self._expert_pool_binding: LayerOffloadBinding | None = None
         # Model routing configuration (including capture) must be finalized before the first call.
         self._use_gating_top_k_with_map: bool | None = None

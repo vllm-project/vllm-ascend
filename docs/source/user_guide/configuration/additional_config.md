@@ -595,11 +595,15 @@ pool. E can be zero. Layers with Top-K smaller than E use native routing.
 
 The Model Runner V2 integration uses the actual target verification rows,
 including admitted drafts under adaptive verification. Compatible sigmoid
-and sqrtsoftplus routers share the two-stage Triton operator. Grouped sigmoid
-routing has a reference path. The selected MoE backend determines whether its
-token rows can be aligned to verification roles. Each DP replica builds its
-own pool, combining votes across TP ranks when the rows are split across TP.
+and sqrtsoftplus routers share the two-stage Triton operator. Without Triton,
+sigmoid routers use the PyTorch reference path and sqrtsoftplus routers keep
+native routing.
+
+Each DP replica builds its own pool. When TP ranks split the token rows, they
+combine votes across TP. With expert parallelism disabled, DP=1 and no sequence
+or context parallelism, each TP rank sees the same rows and builds the full
+pool locally without an extra collective.
 
 Unsupported layers and batch layouts use native routing. Examples include
-hash or custom routing, expert remapping, and batches whose backend gathers
-rows across DP replicas. Draft, prefill and padding rows do not contribute.
+hash or custom routing, expert remapping, DeepGEMM MegaMoE, and batches whose
+backend gathers rows across DP replicas. Draft, prefill and padding rows do not contribute.
