@@ -193,6 +193,11 @@ class AscendModelState(DefaultModelState):
         `batch_descriptor.num_tokens`. The break decision reads that descriptor
         at capture and the padded count at run time, so under PCP the two could
         disagree about breaking out.
+
+        Data parallelism is excluded too: a replay graph is captured at its
+        bucket width, while the token counts shared across DP ranks still hold
+        the unpadded replay width. Agreeing on a bucket across ranks is not
+        implemented, so DP keeps the pre-existing eager replay behavior.
         """
         from vllm_ascend.models.deepseek_v41.decoder_replay_layers import supports_replay_graph_mode
 
@@ -202,6 +207,7 @@ class AscendModelState(DefaultModelState):
             or not compilation.cudagraph_mode.has_piecewise_cudagraphs()
             or not supports_replay_graph_mode(compilation)
             or self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+            or self.vllm_config.parallel_config.data_parallel_size > 1
             or self.vllm_config.lora_config is not None
             or self.vllm_config.model_config.enable_prompt_embeds
         ):

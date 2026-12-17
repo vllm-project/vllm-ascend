@@ -431,7 +431,37 @@ def test_trim_threshold_gate_excludes_prefill_context_parallelism(pcp_size, expe
                 use_breakable_cudagraph=True,
                 decoder_replay_trim_threshold=768,
             ),
-            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=pcp_size,
+                data_parallel_size=1,
+            ),
+            lora_config=None,
+            model_config=SimpleNamespace(enable_prompt_embeds=False),
+        )
+    )
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == expected
+
+
+@pytest.mark.parametrize(("dp_size", "expected"), [(1, 768), (2, None)])
+def test_trim_threshold_gate_excludes_data_parallelism(dp_size, expected):
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_decoder_replay=True,
+                cudagraph_mode=CUDAGraphMode.PIECEWISE,
+                use_breakable_cudagraph=True,
+                decoder_replay_trim_threshold=768,
+            ),
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1,
+                data_parallel_size=dp_size,
+            ),
             lora_config=None,
             model_config=SimpleNamespace(enable_prompt_embeds=False),
         )
