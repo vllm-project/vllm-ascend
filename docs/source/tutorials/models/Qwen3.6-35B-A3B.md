@@ -50,22 +50,38 @@ Refer to [using Docker](../../getting_started/installation.md#installation-prebu
 
     ```bash
     # Download the model weight to /root/.cache in advance.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
-    export NAME=vllm-ascend
+    export IMAGE=<REPOSITORY_NAME:TAG>
+    export NAME=<DOCKER_NAME>
 
-    docker run --rm \
-      -e ASCEND_VISIBLE_DEVICES=0-7 \
-      --name $NAME \
-      --net=host \
-      --shm-size=500g \
+    docker run --runtime=runc -u root -it --name $NAME --net=host --privileged=true --shm-size=2g \
+      --device=/dev/davinci_manager --device=/dev/hisi_hdc --device=/dev/ummu --device=/dev/uburma \
+      --device=/dev/davinci0 \
+      --device=/dev/davinci1 \
+      --device=/dev/davinci2 \
+      --device=/dev/davinci3 \
+      --device=/dev/davinci4 \
+      --device=/dev/davinci5 \
+      --device=/dev/davinci6 \
+      --device=/dev/davinci7 \
+      --pid=host \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
       -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
       -v /root/host:/root/host  \
       -v /usr/local/sbin:/usr/local/sbin \
-      -v /var/log/npu:/usr/slog \
+      -v /usr/local/dcmi:/usr/local/dcmi \
+      -v /var/log/npu/:/usr/slog \
+      -v /mnt:/mnt \
+      -v /data:/data \
+      -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+      -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
+      -v /home/:/home/ \
       -v /etc/hixlep:/etc/hixlep \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
+      -v /lib/route.conf:/lib/route.conf:ro \
+      -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
       -v /root/.cache:/root/.cache \
-      -it $IMAGE bash
+      $IMAGE \
+      /bin/bash
     ```
 
 === "A3 Series"
