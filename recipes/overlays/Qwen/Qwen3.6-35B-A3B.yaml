@@ -182,6 +182,7 @@ variants:
     supported_frontends: [python]
     tp: 1
     min_vllm_version: 0.34.0
+    install: { pip: false, docker: true }
     default_modes:
       spec_decoding: mtp
     extra_args:
