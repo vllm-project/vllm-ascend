@@ -35,6 +35,7 @@ from vllm_ascend.lora.fused_moe import (
     sync_lora_context,
 )
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+from vllm_ascend.utils import vllm_version_is
 
 
 def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_experts=None, use_ep=False):
@@ -65,6 +66,8 @@ def test_ascend_fused_moe_lora_initializes_skipped_upstream_fields() -> None:
     ):
         wrapper = AscendFusedMoEWithLoRA(base_layer)
 
+    if not vllm_version_is("0.35.0"):
+        assert wrapper._enable_aux_cuda_stream is False
     assert wrapper._lora_stream is None
     assert wrapper._events is None
     assert wrapper.enable_moe_shared_loras is False
