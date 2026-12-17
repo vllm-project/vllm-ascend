@@ -181,8 +181,6 @@ calls shared normalization, activation and attention-gate operators directly.
 | [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | [Step 0 row selection](docs/qwen4_exp_mtp.md) and HyperConnection glue operators. Row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |
-| [qwen4_exp/mtp_embedding.py](qwen4_exp/mtp_embedding.py) | [Qwen4Exp vocab-parallel lookup](docs/qwen4_exp_mtp.md) |
-| [qwen4_exp/mtp_sampling.py](qwen4_exp/mtp_sampling.py) | [Qwen4Exp TP argmax packing and reduction](docs/qwen4_exp_mtp.md) |
 | [qwen4_exp/ple_lookup.py](qwen4_exp/ple_lookup.py) | BF16 PLE host lookup with shard-local and shared-table row addressing; see [operator documentation](docs/ple_lookup.md). |
 | [qwen4_exp/prepare_qli_metadata_inputs.py](qwen4_exp/prepare_qli_metadata_inputs.py) | [A2/A3 INT8 QLI-v2 per-token TND metadata input preparation](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/prepare_qli_query.py](qwen4_exp/prepare_qli_query.py) | [A2/A3 INT8 QLI-v2 query quantization and head padding](docs/qwen4_exp_c8.md) |
@@ -194,7 +192,6 @@ calls shared normalization, activation and attention-gate operators directly.
 | [rms_norm.py](rms_norm.py) | Model/attention primitive or shared utility |
 | [rope.py](rope.py) | Model/attention primitive or shared utility |
 | [sfa_indexer_store.py](sfa_indexer_store.py) | Indexer cache publication; see [operator documentation](docs/sfa_indexer_store.md). |
-| [shared_expert_gate_add.py](shared_expert_gate_add.py) | [Shared expert gating and addition](docs/shared_expert_gate_add_shard.md) before TP all-gather |
 | [sparse_index_remap.py](sparse_index_remap.py) | Model/attention primitive or shared utility |
 | [spec_decode/dspark_swa_indices.py](spec_decode/dspark_swa_indices.py) | Model attention indices |
 | [step5/fused_add_rms_norm.py](step5/fused_add_rms_norm.py) | Fused optional FP32 residual add, RMSNorm, and BF16 output cast. [Operator documentation](docs/fused_add_rms_norm_cast.md) |

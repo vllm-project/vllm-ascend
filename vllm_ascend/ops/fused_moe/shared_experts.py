@@ -22,7 +22,7 @@ from typing import TypeAlias
 import torch
 import torch.nn.functional as F
 import torch_npu
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import get_current_vllm_config
 from vllm.distributed import tensor_model_parallel_all_gather, tensor_model_parallel_reduce_scatter
 from vllm.logger import logger
 from vllm.model_executor.layers.activation import (
@@ -51,7 +51,6 @@ from vllm_ascend.ops.linear_op import (
     SharedExpertRowParallelOp,
 )
 from vllm_ascend.ops.triton.pad_rows import pad_rows
-from vllm_ascend.ops.triton.shared_expert_gate_add import shared_expert_gate_add_shard
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -1370,11 +1369,11 @@ class AscendSharedExperts:
         shared_act = self.apply_activation(gate_up)
         return self._prepare_linear_input_for_overlap(self.layer.down_proj, shared_act)
 
-    def _prepare_down_input_after_gate_up(
+    def _finish_linear_wrapped_mlp(
         self,
         submitted_gate_up: SubmittedSharedExpertGateUp,
         milestones: RoutedMoEMilestones,
-    ) -> LinearInput:
+    ) -> torch.Tensor:
         self._wait_for_routed_stage(
             milestones,
             milestones.shared_activation_overlap_start,
@@ -1392,14 +1391,6 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return down_input
-
-    def _finish_linear_wrapped_mlp(
-        self,
-        submitted_gate_up: SubmittedSharedExpertGateUp,
-        milestones: RoutedMoEMilestones,
-    ) -> torch.Tensor:
-        down_input = self._prepare_down_input_after_gate_up(submitted_gate_up, milestones)
         return self.part2(
             submitted_gate_up.hidden_states,
             down_input,
@@ -1516,20 +1507,6 @@ class AscendSharedExperts:
         # assigned inside that op is not available while its fake path traces.
         torch.npu.current_stream().wait_stream(shared_experts_calculation_stream())
 
-    @staticmethod
-    def supports_local_dp_combine(config: VllmConfig | None) -> bool:
-        """Only the unquantized Qwen4 BF16 path has been validated with one TP gather."""
-        if config is None or config.lora_config is not None:
-            return False
-        model = config.model_config
-        # Transformers normalizes released Qwen4MoE checkpoints to Qwen4Exp.
-        text_type = getattr(getattr(model, "hf_text_config", None), "model_type", None)
-        return (
-            text_type in ("qwen4_exp_text", "qwen4_exp", "qwen4_exp_mtp", "qwen4_moe_text")
-            and model.quantization is None
-            and model.dtype == torch.bfloat16
-        )
-
     def forward(
         self,
         prepared_input: PreparedSharedExpertInput,
@@ -1537,7 +1514,6 @@ class AscendSharedExperts:
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
         early_reduce_scatter: bool = False,
-        routed_shard: torch.Tensor | None = None,
         routed_output: torch.Tensor | None = None,
         routed_output_is_reduced: bool = False,
     ) -> torch.Tensor:
@@ -1588,16 +1564,7 @@ class AscendSharedExperts:
             submitted_gate_up = replace(submitted_gate_up, routed_output=(routed_output, routed_ready))
         local_dp_metadata = submitted_gate_up.local_dp_metadata
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
-            gate_logits = None
-            if routed_shard is not None:
-                assert mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
-                assert submitted_gate_up.path is SharedExpertMLPPath.LINEAR_WRAPPER
-                down_input = self._prepare_down_input_after_gate_up(submitted_gate_up, milestones)
-                shared_out, _ = self.layer.down_proj(down_input)
-                if getattr(self.layer, "expert_gate", None) is not None:
-                    gate_logits, _ = self.layer.expert_gate(submitted_gate_up.hidden_states)
-            else:
-                shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
+            shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
             if self.multistream_overlap and mode in (
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
                 SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
@@ -1621,10 +1588,6 @@ class AscendSharedExperts:
 
         if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
             assert local_dp_metadata is not None
-            if routed_shard is not None:
-                # Combine matching rows after the shared stream has finished,
-                # before the only TP all-gather.
-                shared_out = shared_expert_gate_add_shard(routed_shard, shared_out, gate_logits)
             shared_out = self._finalize_local_dp_output(shared_out, local_dp_metadata)
         elif (
             mode

@@ -876,7 +876,7 @@ Select the hardware tab below for the prefill and decode topology. Prefill and d
 
 The ordinary PD examples use Mooncake for KV transfer between Prefill and
 Decode. KV pooling is configured separately in [Section 5.1.4](#514-memcache-kv-cache-pool-deployment): all three
-hardware tabs combine Mooncake P-to-D transfer with an Ascend Store
+hardware tabs combine Mooncake P-to-D transfer with an AscendStore
 connector backed by MemCache. Follow each tab's connector version,
 layerwise setting and topology.
 
@@ -1924,7 +1924,7 @@ layerwise setting and topology.
     After the Prefill API on P0:8000 and all sixteen Decode APIs respond
     to `GET /v1/models`, start the
     [PD load-balancing proxy](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
-    from the matching checkout on a separate host that can reach all P/D
+    from the matching checkout on a separate host that can reach all PD
     API endpoints. The proxy listens on port 8000; using a separate host
     avoids a port conflict with P0:8000 and the Decode APIs on 8000-8007.
     Register P0 once and all sixteen Decode endpoints. P1 is not a separate
@@ -3595,10 +3595,10 @@ Select the tab that matches the deployment hardware and its Prefill topology.
         }'
     ```
 
-    For either mode, check P/D logs for successful KV transfer. For pooling,
+    For either mode, check PD logs for successful KV transfer. For pooling,
     also check MemCache initialization, then warm the pool with a prompt longer
     than one cache block and repeat requests with the same prefix. Inspect
-    Ascend Store/MemCache saves, lookups, loads, and hit metrics. A successful
+    AscendStore/MemCache saves, lookups, loads, and hit metrics. A successful
     response or a local prefix-cache hit alone does not demonstrate shared pool
     reuse; verify a pool load when the prefix is absent from the engine's local
     cache. These A3 references do not

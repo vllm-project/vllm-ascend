@@ -8,7 +8,6 @@ weights, and both Ascend paths produce final injection weights.
 """
 
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -108,7 +107,6 @@ class AscendTextGatedResidual(GatedResidual):
     """Preserve the upstream checkpoint and prepare both Ascend weight layouts."""
 
     _textgr_gamma: torch.Tensor | None
-    _hc_mix_cores: int = 0
     _textgr_down: torch.Tensor | None
     _textgr_up: torch.Tensor | None
     _textgr_gate: torch.Tensor | None
@@ -306,25 +304,6 @@ class AscendTextGatedResidual(GatedResidual):
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
-        if (
-            self._hc_mix_cores
-            and prev_injection is not None
-            # On A3 the extra vector work costs more than the saved launch
-            # for a single 1024-token block. Keep small tails on CANN.
-            and 2048 <= hidden_states.shape[0] <= 4096
-            and hidden_states.shape[0] % 4 == 0
-            and _can_fuse_inputs(hidden_states, prev_block_output, prev_injection)
-        ):
-            return torch.ops.ascend_hc.combine_mix(
-                hidden_states,
-                prev_block_output,
-                prev_injection,
-                self.input_mix_weight_down_block_inject.weight.detach()[:260],
-                self.input_mix_weight_up.weight.detach(),
-                self._textgr_gamma,
-                self._hc_mix_cores,
-                self.config.rms_norm_eps,
-            )
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.
@@ -351,73 +330,12 @@ class AscendTextGatedResidual(GatedResidual):
         return combine_final(hidden_states, block_output, injection, self.hc_count)
 
 
-def _can_fuse_inputs(x, block, scale) -> bool:
-    n = x.shape[0]
-    return (
-        x.device.type == "npu"
-        and x.shape == (n, 8192)
-        and block.shape == (n, 2048)
-        and scale.shape == (n, 4)
-        and all(
-            t.dtype == torch.bfloat16 and t.device == x.device and t.is_contiguous() and t.storage_offset() == 0
-            for t in (x, block, scale)
-        )
-    )
-
-
-def _prepare_combine_mix(module: AscendTextGatedResidual) -> int:
-    # Called after weight loading, outside graph capture. Keep the original
-    # implementation for decode, non-injecting boundaries and other geometries.
-    if not module._textgr_enabled or not module.use_combine or module._textgr_gamma is None:
-        return 0
-    gamma = module._textgr_gamma
-    device = gamma.device
-    if device.type != "npu" or module.hc_count != 4 or module.config.hc_lowrank != 256:
-        return 0
-    if gamma.shape != (8192,) or gamma.dtype != torch.float32 or not gamma.is_contiguous() or gamma.storage_offset():
-        return 0
-    from vllm_ascend.ascend_config import get_ascend_config
-
-    if not get_ascend_config().qwen4_exp.fused_hc_combine_mix:
-        return 0
-    from vllm_ascend.device.device_config import get_ascend_device_type
-    from vllm_ascend.device.hardware import AscendDeviceType
-
-    if get_ascend_device_type() != AscendDeviceType.A3:
-        return 0
-    down = module.input_mix_weight_down_block_inject.weight
-    up = module.input_mix_weight_up.weight
-    if down[:260].shape != (260, 8192) or up.shape != (8192, 256):
-        return 0
-    if any(
-        t.dtype != torch.bfloat16 or t.device != device or not t.is_contiguous() or t.storage_offset() != 0
-        for t in (down, up)
-    ):
-        return 0
-    cores = getattr(torch.npu.get_device_properties(device), "cube_core_num", 0)
-    if not cores or not 0 < cores <= 32:
-        raise RuntimeError("Cannot determine A3 cube count for fused HC")
-    if not hasattr(torch.ops.ascend_hc, "combine_mix"):
-        path = Path(__file__).with_name("libhc_torch.so")
-        try:
-            torch.ops.load_library(str(path))
-        except (OSError, RuntimeError) as exc:
-            raise RuntimeError(
-                f"Cannot load {path} for qwen4_exp.fused_hc_combine_mix. "
-                "Build the two libraries following csrc/kernels/hc_combine_mix/README.md "
-                "or disable fused_hc_combine_mix."
-            ) from exc
-        logger.info_once("Enabled experimental A3 HC combine and mix for eligible prefill rows")
-    return int(cores)
-
-
 def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
     nz_bytes = 0
     nz_modules = 0
     for module in model.modules():
         if isinstance(module, AscendTextGatedResidual):
             module.prepare_textgr_weights()
-            module._hc_mix_cores = _prepare_combine_mix(module)
             if module.prepare_textgr_nz_weights():
                 nz_down, nz_up = module._textgr_nz_down, module._textgr_nz_up
                 if nz_down is None or nz_up is None:

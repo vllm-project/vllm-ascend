@@ -46,6 +46,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
@@ -153,7 +154,12 @@ from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import (
     compact_cache_scatter,
 )
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, is_rl_weight_update_enabled
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    AscendDeviceType,
+    get_ascend_device_type,
+    is_rl_weight_update_enabled,
+)
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -164,6 +170,8 @@ _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS = 262144
 # token-count range; other batches stay on the plain MM + ReduceScatter path.
 _MMRS_MIN_TOKENS = 256
 _MMRS_MAX_TOKENS = 16384
+_A3_PREFILL_MAX_TOKENS = 32768
+_BF16_AGMM_MIN_LOCAL_TOKENS = 1024
 # Padded rows per rank before AllGather. A3 TP4 NZ prefill measurements
 # showed 4.16% lower projection latency at 512 rows and 22.16% at 1024.
 _AGMM_MIN_LOCAL_TOKENS = 512
@@ -848,6 +856,25 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             if activation is not None:
                 qkv = all_gather_matmul(activation.data, proj.weight, activation.scale, proj.weight_scale_fp32)
                 return qkv[:full_num_tokens], residual
+            # Large speculative decode batches can also reach the BF16 row threshold.
+            metadata = get_forward_context().attn_metadata if is_forward_context_available() else None
+            batch = metadata.get(self.layer_name) if isinstance(metadata, dict) else None
+            if (
+                batch is not None
+                and batch.num_prefills > 0
+                and batch.num_decodes == 0
+                and x.shape[0] >= _BF16_AGMM_MIN_LOCAL_TOKENS
+                and full_num_tokens == x.shape[0] * proj.tp_size <= _A3_PREFILL_MAX_TOKENS
+                and proj.weight.dtype == torch.bfloat16
+                and torch_npu.get_npu_format(proj.weight) == ACL_FORMAT_FRACTAL_ND
+            ):
+                group = get_tp_group()
+                backend = group.device_group._get_backend(torch.device("npu"))
+                hcom = backend.get_hccl_comm_name(group.rank_in_group)
+                qkv, _ = torch_npu.npu_all_gather_base_mm(
+                    normalized, proj.weight.t(), hcom, group.world_size, gather_output=True, comm_mode="aiv"
+                )
+                return qkv, residual
         else:
             normalized, residual = norm(x, residual)
 
@@ -1353,11 +1380,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # no external ReduceScatter is needed here. Without SP the
         # O-projection keeps its plain GEMM forward.
         if self.use_sequence_parallel:
+            max_tokens = _MMRS_MAX_TOKENS
+            if self.self_attn.o_proj.tp_size == 4 and get_ascend_device_type() == AscendDeviceType.A3:
+                # MMRS treats max_tokens as exclusive. Include the full 32K chunk.
+                max_tokens = _A3_PREFILL_MAX_TOKENS + 1
             self.self_attn.o_proj.custom_op = SequenceParallelMMReduceScatterOp(
                 self.self_attn.o_proj,
                 attention_layer_name=f"{prefix}.self_attn.attn",
                 min_tokens=_MMRS_MIN_TOKENS,
-                max_tokens=_MMRS_MAX_TOKENS,
+                max_tokens=max_tokens,
             )
 
         if self.is_layer_sparse:
@@ -1511,13 +1542,9 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
     def _init_m3_agmm(self, config: VllmConfig) -> None:
         """Bind AGMM only to eligible packed projections on this pipeline stage."""
-        if (
-            not config.parallel_config.use_sequence_parallel_moe
-            or config.lora_config is not None
-            or is_rl_weight_update_enabled(config)
-            or not isinstance(get_offloader(), NoopOffloader)
-            or not callable(getattr(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None))
-        ):
+        if not config.parallel_config.use_sequence_parallel_moe or config.lora_config is not None:
+            return
+        if is_rl_weight_update_enabled(config) or not isinstance(get_offloader(), NoopOffloader):
             return
 
         # Each pipeline stage starts with full tokens, before the first SP shard.

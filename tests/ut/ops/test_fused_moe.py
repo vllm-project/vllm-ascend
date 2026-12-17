@@ -271,14 +271,7 @@ def test_latent_moe_preserves_topk_event_through_route_selection(monkeypatch, ha
 
     assert result is MoECommType.MC2
     forward.assert_called_once_with(
-        hidden_states,
-        router_logits,
-        None,
-        quant_done,
-        mega_gate=None,
-        prequantized_mx=None,
-        image_token_mask=None,
-        skip_finalize=False,
+        hidden_states, router_logits, None, quant_done, mega_gate=None, prequantized_mx=None, image_token_mask=None
     )
     assert afc._EXTRA_CTX.moe_comm_type is default_comm
 
@@ -2276,41 +2269,6 @@ def test_shared_expert_parallel_mode_matches_activation_and_weight_layout(
     assert shared_experts.parallel_mode() is expected_mode
 
 
-@pytest.mark.parametrize("with_gate", [True, False])
-def test_local_dp_combines_matching_shards_before_one_gather(monkeypatch, with_gate):
-    expert = AscendSharedExperts.__new__(AscendSharedExperts)
-    expert._megamoe_shared_weights_disposed = False
-    expert.multistream_overlap = True
-    expert.parallel_mode = lambda: SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
-    tp_group = MagicMock(world_size=2, rank_in_group=0)
-    expert.moe_config = SimpleNamespace(tp_group=tp_group)
-    torch.manual_seed(7)
-    routed, shared = torch.randn(2, 5, 64, dtype=torch.bfloat16).unbind()
-    logits = torch.randn(5, 1, dtype=torch.bfloat16)
-    expert.layer = SimpleNamespace(
-        down_proj=lambda x: (x, None),
-        expert_gate=(lambda x: (logits, None)) if with_gate else None,
-    )
-    submitted = SubmittedSharedExpertGateUp(shared, shared, None, (10, 0), SharedExpertMLPPath.LINEAR_WRAPPER)
-    expert._prepare_down_input_after_gate_up = MagicMock(return_value=shared)
-    monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", MagicMock())
-    monkeypatch.setattr(shared_experts_module, "npu_stream_switch", lambda *args, **kwargs: nullcontext())
-    expert.wait_for_output = MagicMock()
-    expected = routed + (torch.sigmoid(logits) * shared if with_gate else shared)
-
-    def gather(shard, dim):
-        expert.wait_for_output.assert_called_once_with()
-        torch.testing.assert_close(shard, expected, rtol=0, atol=0)
-        return torch.cat([shard, shard], dim=dim)
-
-    tp_group.all_gather.side_effect = gather
-    result = expert.forward(
-        PreparedSharedExpertInput(shared), RoutedMoEMilestones(), submitted_gate_up=submitted, routed_shard=routed
-    )
-    tp_group.all_gather.assert_called_once()
-    torch.testing.assert_close(result, expected.repeat(2, 1), rtol=0, atol=0)
-
-
 @pytest.mark.parametrize("num_tokens,routed_rows", [(0, 0), (5, 5), (5, 6)])
 def test_local_shared_expert_dp_pads_splits_gathers_and_unpads(monkeypatch, num_tokens, routed_rows):
     expert = AscendSharedExperts.__new__(AscendSharedExperts)
@@ -2996,7 +2954,6 @@ def test_forward_impl_returns_current_runner_contract(monkeypatch, has_shared_ex
             hidden_states=hidden_states,
             router_logits=router_logits,
             input_ids=input_ids,
-            skip_finalize=False,
         )
         assert result[0] is shared_out
         assert result[1] is routed_out
@@ -3537,7 +3494,6 @@ def test_forward_impl_keeps_full_width_input_for_shared_experts(monkeypatch):
         hidden_states=routed_hidden_states,
         router_logits=router_logits,
         input_ids=None,
-        skip_finalize=False,
     )
     current_stream.wait_event.assert_not_called()
     assert milestones.routed_finalize_done is current_stream.record_event.return_value
@@ -3930,7 +3886,6 @@ def test_forward_impl_shared_experts_uses_gate_weight_fp32(monkeypatch):
         hidden_states=hidden_states,
         router_logits=recomputed_logits,
         input_ids=None,
-        skip_finalize=False,
     )
     runner.ascend_shared_experts.forward.assert_called_once_with(
         prepared_shared_input,
