@@ -32,8 +32,9 @@
   table with a different row count.
 - Inputs are read-only. A fresh output is allocated; cache storage is outside
   this operator.
-- Caller: `AscendSFAImpl` in `attention/sfa_v1.py`. Eligible Mistral decode
-  batches use this preparation automatically in FULL graph mode. Eager and
+- `custom_kv_rmsnorm_rope` in `attention/sfa_v1.py` calls
+  `DeviceOperator.mistral_mla_key_rope` for Mistral layers with RoPE.
+  The A5 adaptor selects fusion for eligible FULL decode batches. Eager and
   PIECEWISE execution retain native key RoPE because this small operator's
   Python/Triton dispatch cost can exceed the native eager path. No separate
   fusion switch is required.

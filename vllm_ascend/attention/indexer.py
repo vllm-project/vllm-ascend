@@ -59,8 +59,7 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
-from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
+from vllm_ascend.ops.rotary_embedding import apply_indexer_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
@@ -947,24 +946,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     def apply_indexer_rope(self, states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         """Apply the same rotation and output layout to indexer queries and keys."""
-        rope_dim = self.qk_rope_head_dim
-        if rope_dim == 0:
-            return states
-        if HAS_TRITON:
-            return rope_forward_triton_siso(states, cos, sin, rope_dim=rope_dim, is_neox_style=self.is_rope_neox_style)
-
-        rotary, tail = states.split([rope_dim, self.head_dim - rope_dim], dim=-1)
-        rotary = rotary.unsqueeze(2)
-        cos = cos.view(-1, 1, 1, rope_dim)
-        sin = sin.view(-1, 1, 1, rope_dim)
-        if self.is_rope_neox_style:
-            rotary = torch_npu.npu_rotary_mul(rotary, cos, sin)
-        else:
-            rotary = torch_npu.npu_interleave_rope(rotary, cos, sin)
-            # The NPU operator emits split halves. Keep the same interleaved
-            # cache layout as the Triton path.
-            rotary = torch.stack(rotary.chunk(2, dim=-1), dim=-1).flatten(-2)
-        return torch.cat([rotary.squeeze(2), tail], dim=-1)
+        return apply_indexer_rope(states, cos, sin, self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style)
 
     def _get_local_qli_inputs(
         self, indexer_metadata: AscendSFAIndexerMetadata
