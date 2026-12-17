@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -10,10 +11,12 @@ from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata,
 from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_common_attn_metadata
 from tests.ut.ops.test_kimi_kda_recoverssm import make_layer
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
     Glm5NextRecoverSSMMetadataBuilder,
 )
+from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 from vllm_ascend.ops.triton.kda import recoverssm
 
 
@@ -73,16 +76,25 @@ def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatc
         torch.testing.assert_close(table, original, atol=0, rtol=0)
 
 
-def test_glm_commit_context_tracks_cache_and_verify_record_replacements(monkeypatch):
+def test_glm_commit_context_only_visits_layers_after_rebinding(monkeypatch):
     monkeypatch.setattr(recoverssm, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(recoverssm, "is_conv_state_dim_first", lambda: True)
     device = torch.device("cpu")
-    layer = make_layer(rows=16, verify_dtype=torch.float32)
+    layers = {}
+    for name in ("layer0", "layer1"):
+        buffers = make_layer(rows=16, verify_dtype=torch.float32)
+        layer = Glm5NextLinearAttention.__new__(Glm5NextLinearAttention)
+        torch.nn.Module.__init__(layer)
+        layer.kv_cache = buffers.kv_cache
+        layer.recoverssm_records = AscendKDARecords(**vars(buffers.recoverssm_records))
+        layers[name] = layer
+    forward_context = MagicMock(spec=dict)
+    forward_context.__getitem__.side_effect = layers.__getitem__
 
-    def make_builder(spec, layers, config, device):
+    def make_builder(spec, _names, config, device):
         config.cache_config.use_kda_recoverssm = True
-        config.compilation_config.static_forward_context = {layers[0]: layer}
-        return Glm5NextRecoverSSMMetadataBuilder(spec, layers, config, device)
+        config.compilation_config.static_forward_context = forward_context
+        return Glm5NextRecoverSSMMetadataBuilder(spec, list(layers), config, device)
 
     builder = _make_builder(device=device, num_heads=2, num_speculative_tokens=3, builder_cls=make_builder)
     common = create_common_attn_metadata(BatchSpec(seq_lens=[8], query_lens=[4]), 16, device)
@@ -95,21 +107,33 @@ def test_glm_commit_context_tracks_cache_and_verify_record_replacements(monkeypa
 
     original = build_context()
     assert isinstance(original, recoverssm.KDARecoverSSMCommitContext)
+    other = _make_builder(device=device, num_heads=2, num_speculative_tokens=3, builder_cls=make_builder)
+    other._get_recoverssm_context()
+    forward_context.reset_mock()
+    layers["layer0"].kv_cache[1].zero_()
     assert build_context() is original
+    forward_context.__getitem__.assert_not_called()
 
+    layer = layers["layer1"]
     conv, checkpoint = layer.kv_cache
     layer.kv_cache = (conv, checkpoint.clone())
+    assert builder.recoverssm_context is other.recoverssm_context is None
     rebound = build_context()
     assert rebound is not original
-    assert rebound.state_base_addrs.tolist() == [layer.kv_cache[1].data_ptr()]
-    assert rebound.correction_caches[0] is original.correction_caches[0]
+    assert rebound.state_base_addrs.tolist() == [item.kv_cache[1].data_ptr() for item in layers.values()]
+    assert rebound.correction_caches[1] is original.correction_caches[1]
 
     records = layer.recoverssm_records
-    records.decay_cache = records.decay_cache.clone()
+    assert records is not None
+    new_decay = records.decay_cache.clone()
+    layer.recoverssm_records = replace(records, decay_cache=new_decay)
+    assert builder.recoverssm_context is None
     refreshed = build_context()
     assert refreshed is not rebound
-    assert refreshed.decay_base_addrs.tolist() == [records.decay_cache.data_ptr()]
+    assert refreshed.decay_base_addrs.tolist() == [original.decay_caches[0].data_ptr(), new_decay.data_ptr()]
+    forward_context.reset_mock()
     assert build_context() is refreshed
+    forward_context.__getitem__.assert_not_called()
 
 
 def test_graph_padding_is_excluded_from_sampler_commit_rows(monkeypatch):

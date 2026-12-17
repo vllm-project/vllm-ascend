@@ -26,7 +26,7 @@ def test_context_is_reused_only_while_all_layer_buffers_remain_bound(monkeypatch
     old_context = SimpleNamespace(is_bound_to=MagicMock(return_value=True))
     new_context = SimpleNamespace(is_bound_to=MagicMock(return_value=True))
     create = MagicMock(side_effect=[old_context, new_context])
-    monkeypatch.setattr("vllm_ascend.ops.triton.kda.recoverssm.KDARecoverSSMCommitContext.create", create)
+    monkeypatch.setattr("vllm_ascend.models.kimi_k3.recoverssm_metadata.KDARecoverSSMCommitContext.create", create)
 
     assert builder._get_recoverssm_context() is old_context
     create.assert_called_once_with(layers, spec_query_len=8, max_num_reqs=8)

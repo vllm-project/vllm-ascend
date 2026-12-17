@@ -42,20 +42,6 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
     """Add Ascend descriptors to the upstream KDA RecoverSSM lifecycle."""
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
-    recoverssm_context: KDARecoverSSMCommitContext | None
-
-    def _get_recoverssm_context(self) -> KDARecoverSSMCommitContext:
-        forward_context = self.vllm_config.compilation_config.static_forward_context
-        layers = [forward_context[name] for name in self.layer_names]
-        context = self.recoverssm_context
-        if context is None or not context.is_bound_to(layers):
-            context = KDARecoverSSMCommitContext.create(
-                layers,
-                spec_query_len=1 + self.vllm_config.num_speculative_tokens,
-                max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
-            )
-            self.recoverssm_context = context
-        return context
 
     def build(
         self,
@@ -210,10 +196,27 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
 
 
 class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecoverSSMMetadataBuilder):
+    recoverssm_context: KDARecoverSSMCommitContext | None
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+
+    def _get_recoverssm_context(self) -> KDARecoverSSMCommitContext:
+        if self.recoverssm_context is not None:
+            return self.recoverssm_context
+
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        layers = [forward_context[name] for name in self.layer_names]
+        for layer in layers:
+            layer.register_recoverssm_builder(self)
+        self.recoverssm_context = KDARecoverSSMCommitContext.create(
+            layers,
+            spec_query_len=1 + self.vllm_config.num_speculative_tokens,
+            max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+        )
+        return self.recoverssm_context
 
     def build(self, *args, **kwargs):
         return self._attach_pcp_permutation(super().build(*args, **kwargs))
