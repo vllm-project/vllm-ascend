@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
+from functools import partial
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -113,3 +114,26 @@ def test_checkpoint_alignment_requires_chunk32_export(device, unit, dtype, spec,
         patch("vllm_ascend.attention.gdn._get_fla_gdn_prefill_op", return_value=kernel if exports else None),
     ):
         assert _checkpoint_alignment(layer) == expected
+
+
+@pytest.mark.parametrize("device,expected", [(AscendDeviceType.A5, True), (AscendDeviceType.A3, False)])
+def test_fp32_checkpoint_requires_chunk32_overlay(device, expected):
+    def kernel(*, output_beta_eff=True, checkpoint_offsets=None, checkpoint_state=None):
+        pass
+
+    kernel.fp32_checkpoint_chunk_sizes = (32,)
+    with patch("vllm_ascend.attention.gdn.get_current_hardware_profile", return_value=get_hardware_profile(device)):
+        assert _fla_prefill_exports_checkpoints(partial(kernel, output_beta_eff=False), torch.float32) is expected
+
+
+def test_fp32_checkpoint_uses_final_state_only_at_sequence_end():
+    from vllm_ascend.ops import gdn_checkpoint
+
+    metadata = SimpleNamespace(
+        checkpoint=SimpleNamespace(checkpoint_offsets=torch.tensor([32, 48, 0])),
+        prefill_query_start_loc=torch.tensor([0, 96, 144, 208]),
+    )
+    states = torch.tensor([1.25, 2.5, 3.75]).view(3, 1, 1, 1)
+    with patch.object(gdn_checkpoint, "_write_gdn_checkpoint") as write:
+        gdn_checkpoint.export_fla_fp32_checkpoint(None, metadata, None, states, states + 4)
+    torch.testing.assert_close(write.call_args.args[3].flatten(), torch.tensor([1.25, 6.5, 3.75]))

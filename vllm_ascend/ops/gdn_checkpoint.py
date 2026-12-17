@@ -171,6 +171,19 @@ def _write_gdn_checkpoint(layer, checkpoint, raw_qkv, states, cu_seqlens) -> Non
     )
 
 
+def export_fla_fp32_checkpoint(layer, metadata, raw_qkv, states, final_state) -> None:
+    # The fused kernel stores interior chunk boundaries only. A sequence-end
+    # checkpoint is already available as final_state, including partial chunks.
+    checkpoint = metadata.checkpoint
+    starts = metadata.prefill_query_start_loc
+    offsets = getattr(checkpoint, "offsets", None)
+    lengths = getattr(checkpoint, "query_lens", None)
+    if offsets is None or lengths is None or any(o == n for o, n in zip(offsets, lengths, strict=True)):
+        is_final = checkpoint.checkpoint_offsets == starts.diff()
+        states = torch.where(is_final.view(-1, 1, 1, 1), final_state, states)
+    _write_gdn_checkpoint(layer, checkpoint, raw_qkv, states, starts)
+
+
 def export_fla_checkpoint_states(layer, metadata, raw_qkv, chunk_states, final_state) -> bool:
     """Return True when the active states were written alongside checkpoints."""
     checkpoint = metadata.checkpoint
