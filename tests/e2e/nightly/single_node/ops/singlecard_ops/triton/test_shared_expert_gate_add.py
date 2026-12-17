@@ -3,9 +3,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.triton_utils import HAS_TRITON
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add
+from vllm_ascend.ops.triton.shared_expert_gate_add import shared_expert_gate_add_shard
 
 
 def _assert_accuracy(actual, expected):
@@ -181,4 +183,17 @@ def test_strided_features_and_vector_gate(rows, width):
     gate = torch.randn(rows * 2, device="npu", dtype=shared.dtype)[::2]
     actual = shared_expert_gate_add(shared, gate, routed, 2)
     expected = torch.sigmoid(gate[:, None]) * shared + routed[2:]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
+@pytest.mark.parametrize("rows", [5, 20, 1024])
+def test_shared_expert_gate_add_shard(rows: int) -> None:
+    # Qwen4-35B TP4, MTP3, BS20: draft, target verification and prefill shards.
+    generator = torch.Generator().manual_seed(321)
+    routed, shared, gate = [
+        torch.randn(rows, width, dtype=torch.bfloat16, generator=generator).to("npu") for width in (2048, 2048, 1)
+    ]
+    expected = routed + torch.sigmoid(gate) * shared
+    actual = shared_expert_gate_add_shard(routed, shared, gate)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
