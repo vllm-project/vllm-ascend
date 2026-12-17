@@ -106,6 +106,26 @@ def is_mega_moe_supported() -> bool:
     return _MEGA_MOE_SUPPORTED
 
 
+# ModelSlim Step5/Step5-VL checkpoints fuse the routed-expert projections under
+# "moe.{gate,up,down}_proj" with no ".experts." infix (see modelslim_config.py).
+# A new MoE layout that names its experts differently must be added here.
+_STEP5_ROUTED_EXPERT_PROJECTIONS = (".moe.gate_proj.", ".moe.up_proj.", ".moe.down_proj.")
+
+
+def _is_routed_expert_param(param_name: str) -> bool:
+    """Whether a quant description key names a routed (MoE) expert weight.
+
+    Only the routed experts go through DispatchFFNCombineW4A8. Shared experts
+    are dense MLPs and must not count.
+    """
+    name = param_name.lower()
+    if "shared_expert" in name or "share_expert" in name:
+        return False
+    if "experts" in name:
+        return True
+    return any(projection in name for projection in _STEP5_ROUTED_EXPERT_PROJECTIONS)
+
+
 def validate_additional_config_bool(value: Any, path: str) -> bool:
     """Apply the same pydantic bool rules to values read before config init."""
     try:
@@ -1384,10 +1404,18 @@ class AscendConfig:
     def _has_w4a8_moe_quant(vllm_config: VllmConfig) -> bool:
         quant_config = getattr(vllm_config, "quant_config", None)
         quant_description = getattr(quant_config, "quant_description", None)
-        if isinstance(quant_description, dict) and any(
-            isinstance(value, str) and "W4A8" in value.upper() for value in quant_description.values()
-        ):
-            return True
+        # The per-layer description is authoritative when present: only the
+        # routed experts decide. A W4A8 attention projection with W8A8 experts
+        # is a valid mixed config and must not be rejected.
+        if isinstance(quant_description, dict) and quant_description:
+            return any(
+                isinstance(name, str)
+                and _is_routed_expert_param(name)
+                and isinstance(value, str)
+                and "W4A8" in value.upper()
+                for name, value in quant_description.items()
+            )
+        # No per-layer description: fall back to the model-level quant method.
         if quant_config is not None and "W4A8" in type(quant_config).__name__.upper():
             return True
         model_config = getattr(vllm_config, "model_config", None)
