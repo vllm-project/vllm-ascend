@@ -56,6 +56,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
     build_attn_metadata_wrapper,
+    uses_mla_dcp_device_lengths,
 )
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
@@ -80,6 +81,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     DSA and SFA manage their draft state in their metadata builders.
     """
 
+    use_a3_mla_sink = False
     model_state: "AscendModelState"
 
     def supports_batch_sharded_draft_logits(self) -> bool:
@@ -396,6 +398,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             # Use the first executable draft attention layer as the architecture
             # discriminator and cache it for ACL graph parameter updates.
             self.attn_backend = _get_graph_update_backend(self.attn_groups)
+            self.use_a3_mla_sink = self.use_dcp and uses_mla_dcp_device_lengths(self.attn_groups)
         from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 
         if issubclass(self.attn_backend, AscendDSABackend):
@@ -601,7 +604,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         assert self.input_batch is not None
         seq_lens_cpu = None
         is_prefilling = torch.from_numpy(self.input_batch.is_prefilling_np)
-        if self.use_dcp:
+        if self.use_dcp and not (self.use_a3_mla_sink and step > 0):
             assert self.dcp_manager is not None
             num_reqs_padded = batch_desc.num_reqs or num_reqs
             seq_lens_cpu, is_prefilling = self.dcp_manager.prepare_draft_dcp_metadata_inputs(
@@ -735,7 +738,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             return
 
         # These backends have no host-side FIA lengths to patch.
-        if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3"):
+        if self.use_a3_mla_sink or self.attn_architecture in ("DSA", "SFA", "QSA", "FA3"):
             return
 
         attn_meta = next(iter(attn_metadata.values()))
@@ -850,6 +853,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """Build MLA DCP draft decode attention parameters."""
         assert self.dcp_manager is not None
         assert not is_draft_model_prefill
+        if self.use_a3_mla_sink:
+            return []
         assert self.input_batch is not None
         parallel_config = self.draft_vllm_config.parallel_config
         num_reqs = active_draft_request_count(self)

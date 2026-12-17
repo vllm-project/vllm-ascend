@@ -250,6 +250,27 @@ def test_mtp_common_dcp_preparation(monkeypatch, architecture, padded, step):
     assert torch.equal(spec.target_input_buffers.seq_lens_cpu, original_target)
 
 
+def test_mla_dcp_mtp_skips_host_decode_lengths(monkeypatch):
+    spec, _, device_lengths = _speculator(monkeypatch, "mtp", "MLA", 1, 4, 1)
+    spec.use_a3_mla_sink = True
+    spec.attn_groups[0][0].metadata_builders[0].supports_device_lengths = True
+    spec._get_seq_lens_cpu = Mock(side_effect=AssertionError("unexpected draft host length read"))
+    supplied = _local(device_lengths.tolist())
+    with attn_utils.build_attn_metadata_wrapper():
+        result = spec._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4),
+            num_reqs=2,
+            num_query_per_req=1,
+            seq_lens_cpu_upper_bound=spec.input_batch.seq_lens_cpu_upper_bound,
+            step=1,
+            dcp_local_seq_lens=supplied,
+        )
+    common = result["draft.layer"].common
+    assert common.dcp_local_seq_lens_cpu is None
+    assert torch.equal(common.dcp_local_seq_lens, supplied)
+    assert spec.build_fia_params_dcp(4, result, False) == []
+
+
 @pytest.mark.parametrize("kind,uniform_entry", [("mtp", False), ("dspark", False), ("dspark", True)])
 @pytest.mark.parametrize("architecture", ["MLA", "SFA"])
 def test_non_dcp_uses_per_request_length_bounds(monkeypatch, kind, architecture, uniform_entry):
