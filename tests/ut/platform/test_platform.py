@@ -822,20 +822,13 @@ def _compile_backend_config(**compilation_kwargs):
     )
 
 
-def test_setup_compile_backend_lifts_decoder_replay_trim_threshold_default():
-    config = _compile_backend_config()
+@pytest.mark.parametrize("threshold", [768, 512])
+def test_setup_compile_backend_keeps_decoder_replay_trim_threshold(threshold):
+    config = _compile_backend_config(decoder_replay_trim_threshold=threshold)
 
     _setup_compile_backend(config, compile_backend="test_backend")
 
-    assert config.compilation_config.decoder_replay_trim_threshold == 2048
-
-
-def test_setup_compile_backend_keeps_explicit_decoder_replay_trim_threshold():
-    config = _compile_backend_config(decoder_replay_trim_threshold=512)
-
-    _setup_compile_backend(config, compile_backend="test_backend")
-
-    assert config.compilation_config.decoder_replay_trim_threshold == 512
+    assert config.compilation_config.decoder_replay_trim_threshold == threshold
 
 
 @pytest.mark.parametrize(

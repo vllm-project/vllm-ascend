@@ -3,8 +3,7 @@ entries:
   - category: performance
     text: >-
       DeepSeek-V4.1 replay layers now run in their own ACL graphs, and PIECEWISE
-      prefill graphs of at least `decoder_replay_trim_threshold` tokens (2048 on
-      Ascend) execute them on each request's trailing sliding window instead of
+      prefill graphs of at least `decoder_replay_trim_threshold` tokens (default 768) execute them on each request's trailing sliding window instead of
       the whole batch. Enable it with breakable ACL graph capture
       (`VLLM_USE_BREAKABLE_CUDAGRAPH=1`); it stays off under data parallelism,
       LoRA and prompt embeddings. Without breakable capture nothing changes.

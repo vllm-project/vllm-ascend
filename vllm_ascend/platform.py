@@ -1826,17 +1826,6 @@ def _setup_compile_backend(
                 compilation_config.max_cudagraph_capture_size = capture_sizes[-1]
                 update_cudagraph_capture_sizes(vllm_config, capture_sizes)
 
-    # A PIECEWISE model graph breaks out to the trimmed replay batch once its
-    # padded token count reaches the threshold. On Ascend a break costs more
-    # than trimming saves below ~2048 padded tokens (910B measurements: 512 and
-    # 1024 lose, 2048 wins), so lift upstream's 768 default unless the user set
-    # a value.
-    from vllm.config import CompilationConfig
-
-    default_threshold = CompilationConfig().decoder_replay_trim_threshold
-    if compilation_config.decoder_replay_trim_threshold == default_threshold:
-        compilation_config.decoder_replay_trim_threshold = 2048
-
     # Get custom compile backend for graph fusion
     compilation_config.oot_compiler = compile_backend
     compilation_config.use_inductor = False
