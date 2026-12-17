@@ -143,6 +143,9 @@ def _pool_projected(
         head_offsets = rows // RATIO * HEAD_DIM
         valid = positions >= 0
         current = positions >= start
+        # Keep both history bounds explicit. Triton-Ascend can miscompile
+        # valid & ~current for the masked page-table gather.
+        history = valid & (positions < start)
         width = COEFFICIENT * HEAD_DIM
         projection_rows = input_begin + tl.maximum(positions - start, 0)
         projection_offsets = projection_rows[:, None] * width + head_offsets[:, None] + columns[None, :]
@@ -155,7 +158,7 @@ def _pool_projected(
         )
         page = tl.load(
             table_ptr + request * table_stride + tl.maximum(positions, 0) // STATE_BLOCK_SIZE,
-            valid & ~current,
+            history,
             0,
         ).to(tl.int64)
         state_offsets = (
@@ -167,8 +170,8 @@ def _pool_projected(
         # The compressor state's sliding window (coff * ratio) keeps every
         # historical row read here on an allocated page in production. Reading
         # page zero mirrors the native operator for parity; writes skip page zero.
-        history_kv = tl.load(state_ptr + state_offsets, (valid & ~current)[:, None], 0)
-        history_scores = tl.load(state_ptr + state_offsets + width, (valid & ~current)[:, None], 0)
+        history_kv = tl.load(state_ptr + state_offsets, history[:, None], 0)
+        history_scores = tl.load(state_ptr + state_offsets + width, history[:, None], 0)
         kv = tl.where(current[:, None], kv, history_kv)
         scores = tl.where(current[:, None], scores + ape, history_scores)
         scores = tl.where(valid[:, None], scores, -float("inf"))

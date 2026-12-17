@@ -96,6 +96,7 @@ docstring-code-format = true
 
 [tool.pytest.ini_options]
 markers = [
+    "spec_decode(hccl_buffsize=None): use a 300s default HCCL timeout and optional buffer size (MB) for speculative decoding",
     "cpu_test: test runs on CPU (no NPU device needed)",
     "e2e_model: E2E test model identifier(s)",
     "e2e_coverage: E2E test coverage dimensions (arch, feature, parallel, deploy, hardware, quantization, graph_mode)",
