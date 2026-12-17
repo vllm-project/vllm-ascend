@@ -560,7 +560,8 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         del q_c
         query, scores = self._prepare_indexer_query(hidden_states, cos, sin, weights)
         # With weights supplied, the adaptor returns the original or packed scores.
-        return query, cast(torch.Tensor, scores)
+        assert scores is not None
+        return query, scores
 
 
 def prepare_indexer_for_ascend(indexer: nn.Module, config: Any) -> nn.Module:
