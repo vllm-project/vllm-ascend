@@ -183,6 +183,16 @@ class ParallelOProjection:
             raise RuntimeError("O-proj weight switching has not been prepared.")
         return self._weight_switch_states
 
+    @torch.inference_mode()
+    def refresh_gather_inputs(self) -> None:
+        """Update materialized all-gather inputs in place after a weight reload."""
+        for _, _, state in self._weight_switch_states or ():
+            for part in state.gather_parts.values():
+                # A non-leading gather dimension may need a contiguous copy.
+                # Reload updates the local shard, but captured collectives still read that copy.
+                if part.gather_input.data_ptr() != part.local_tensor.data_ptr():
+                    part.gather_input.copy_(part.local_tensor.movedim(part.spec.gather_dim, 0))
+
     def all_gather_weights(self) -> None:
         if not self.uses_full_weight:
             return
