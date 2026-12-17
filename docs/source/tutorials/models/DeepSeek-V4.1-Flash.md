@@ -386,9 +386,7 @@ vLLM Ascend revision.
 
     Prefill enables EPLB with the `stair` policy and 16 redundant experts across
     the EP group. The `100`-step load window and `200`-step rearrangement interval
-    suit short benchmarks. For production, use `window_size: 1000` and
-    `step_interval: 3000` as described in the
-    [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+    suit short benchmarks.
     When adapting either DP8 template for PCP8, wide EP Decode, or Mooncake Store
     pooling, omit `--enable-eplb` and `--eplb-config` from Prefill.
 
