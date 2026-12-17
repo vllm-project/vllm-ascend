@@ -1,0 +1,20 @@
+pr: 26676
+entries:
+  - category: bugfix
+    text: >-
+      Fixed intermittent garbled output on long multi-turn PD-disaggregated
+      sessions backed by the AscendStore Memcache KV pool (use_layerwise=false):
+      under heavy pool eviction pressure, generated text could lose earlier
+      context (wrong values, repetition loops) while the most recent content
+      stayed normal, self-healing after minutes. Affected sessions are long,
+      pool-heavy ones on a near-capacity pool with continuous eviction; upgrading
+      to the fixed version removes the issue and the new protection is enabled
+      by default, so no configuration is needed.
+  - category: config
+    text: >-
+      Added kv_connector_extra_config.sync_load_lease (bool, default true) for
+      the AscendStore connector: it pins pool DRAM blobs with a read lease for
+      the duration of synchronous bulk KV loads (load_async=false,
+      backend=memcache) so pool eviction cannot reallocate a blob mid-read. Set
+      sync_load_lease=false to restore the previous unprotected behavior; users
+      who do nothing get the protection enabled.
