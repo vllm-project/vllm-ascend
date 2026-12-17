@@ -120,11 +120,7 @@ vllm serve Cloudflare/clef-omni --revision 189097bdeaaaea246bd876310d4ae30f9a504
 Kanana scores candidate answers by comparing their embeddings to the question embedding. It serves text and top-level `images` on `/v1/systemone`. At the tested vLLM revision, `/v1/decisions` returns HTTP 501 for this model.
 
 ```bash
-vllm serve kakaocorp/kanana-2-v-decide-3b-2611 \
-    --revision 12820d654ed9789a0f7f48daeee1703c3483c464 \
-    --served-model-name kanana --trust-remote-code --dtype bfloat16 --enforce-eager \
-    --max-model-len 8192 --max-num-batched-tokens 8192 --max-num-seqs 32 \
-    --kv-cache-memory-bytes 6442450944
+vllm serve kakaocorp/kanana-2-v-decide-3b-2611 --trust-remote-code --max-model-len 8192
 ```
 
 The same-checkpoint Kakao Transformers BF16 SDPA reference agreed on 160/160 top options across 64 text and image requests. Maximum absolute option-probability differences were 0.00546 on AG News, 0.02596 on Typed Decisions, and 0.01612 on rendered SST-2.
