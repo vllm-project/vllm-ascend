@@ -1660,6 +1660,102 @@ std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant_meta(
     return {output, scale.view(at::ScalarType::Float8_e8m0fnu)};
 }
 
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_symm_ag_dispatch_meta(
+    const at::Tensor& x_fp8,
+    const at::Tensor& x_sf,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    at::IntArrayRef peer_ptrs,
+    int64_t rank_idx,
+    int64_t num_ranks,
+    int64_t m_pad,
+    int64_t num_experts,
+    int64_t max_m_pad,
+    int64_t num_blocks = 64)
+{
+    (void)topk_weights;
+    (void)peer_ptrs;
+    (void)rank_idx;
+    (void)max_m_pad;
+    (void)num_blocks;
+    auto hidden = x_fp8.sym_size(1);
+    auto top_k = topk_ids.sym_size(1);
+    auto sf_cols = hidden / 32;
+    c10::SymInt m_glob = c10::SymInt(num_ranks) * c10::SymInt(m_pad);
+    c10::SymInt total_pairs = m_glob * top_k;
+    at::Tensor sorted_x = at::empty_symint({total_pairs, hidden}, x_fp8.options());
+    at::Tensor dyn_scale = at::empty_symint({total_pairs, sf_cols}, x_fp8.options().dtype(at::kFloat8_e8m0fnu));
+    at::Tensor expanded_row_idx = at::empty_symint({total_pairs}, x_fp8.options().dtype(at::kInt));
+    at::Tensor expert_tokens = at::empty_symint({c10::SymInt(num_experts)}, x_fp8.options().dtype(at::kLong));
+    at::Tensor topk_weights_bf16 = at::empty_symint({m_glob, top_k}, x_fp8.options().dtype(at::kBFloat16));
+    return std::make_tuple(sorted_x, dyn_scale, expanded_row_idx, expert_tokens, topk_weights_bf16);
+}
+
+void npu_sdma_signal_flag_meta(at::Tensor& flag, const at::Tensor& src)
+{
+    (void)flag;
+    (void)src;
+}
+
+at::Tensor npu_symm_unpermute_rs_add_meta(
+    const at::Tensor& permuted_tokens,
+    const at::Tensor& sorted_indices,
+    const at::Tensor& probs,
+    const c10::optional<at::Tensor>& shared_out,
+    at::IntArrayRef peer_ptrs,
+    int64_t rank_idx,
+    int64_t num_ranks,
+    int64_t m_pad,
+    int64_t m_loc,
+    int64_t max_m_pad,
+    int64_t num_blocks = 64,
+    const c10::optional<at::Tensor>& shared_ready_flag = c10::nullopt)
+{
+    (void)sorted_indices;
+    (void)probs;
+    (void)shared_out;
+    (void)peer_ptrs;
+    (void)rank_idx;
+    (void)num_ranks;
+    (void)m_pad;
+    (void)max_m_pad;
+    (void)num_blocks;
+    (void)shared_ready_flag;
+    return at::empty_symint({c10::SymInt(m_loc), permuted_tokens.sym_size(1)},
+                            permuted_tokens.options().dtype(at::kBFloat16));
+}
+
+at::Tensor npu_tp_moe_fused_mlp_meta(
+    const at::Tensor& x,
+    const at::Tensor& x_sf,
+    const at::Tensor& expert_tokens,
+    const at::Tensor& w13,
+    const at::Tensor& w13_sf,
+    const at::Tensor& w2,
+    const at::Tensor& w2_sf,
+    at::Tensor& inter_fp8,
+    at::Tensor& inter_sf,
+    at::Tensor& meta_buf,
+    double activation_clamp = 10.0,
+    const c10::optional<at::Tensor>& out = c10::nullopt)
+{
+    (void)x_sf;
+    (void)expert_tokens;
+    (void)w13;
+    (void)w13_sf;
+    (void)w2;
+    (void)w2_sf;
+    (void)inter_fp8;
+    (void)inter_sf;
+    (void)meta_buf;
+    (void)activation_clamp;
+    if (out.has_value()) {
+        return out.value();
+    }
+    return at::empty_symint({x.sym_size(0), x.sym_size(1)}, x.options().dtype(at::kBFloat16));
+}
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1793,6 +1889,11 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("hisparse_resolve_residency", &vllm_ascend::meta::hisparse_resolve_residency_meta);
     // indexer_region_score
     ops.impl("npu_indexer_region_score.ids_out", &vllm_ascend::meta::npu_indexer_region_score_ids_out_meta);
+    // DSV4.1 Ascend 950 SHMEM DP collective + fused TP-MoE MLP kernels
+    ops.impl("npu_symm_ag_dispatch", &vllm_ascend::meta::npu_symm_ag_dispatch_meta);
+    ops.impl("npu_sdma_signal_flag", &vllm_ascend::meta::npu_sdma_signal_flag_meta);
+    ops.impl("npu_symm_unpermute_rs_add", &vllm_ascend::meta::npu_symm_unpermute_rs_add_meta);
+    ops.impl("npu_tp_moe_fused_mlp", &vllm_ascend::meta::npu_tp_moe_fused_mlp_meta);
 }
 }
 #endif

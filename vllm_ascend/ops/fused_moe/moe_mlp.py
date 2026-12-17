@@ -67,6 +67,12 @@ def apply_moe_mlp(
                 quant_method=quant_method,
             )
 
+    if getattr(mlp_compute_input.layer, "_tp_fused_mlp_cfg", None) is not None:
+        from vllm_ascend.ops.fused_moe.tp_megamoe import run_tp_fused_mlp
+
+        hidden_states = run_tp_fused_mlp(mlp_compute_input)
+        return hidden_states, maybe_record_event()
+
     if quant_method.supports_fused_activation(mlp_compute_input.activation):
         hidden_states, act_out_scale = quant_method.apply_gmm1_act_quant(mlp_compute_input)
     else:

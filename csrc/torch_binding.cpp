@@ -59,6 +59,9 @@
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant_msd/grouped_matmul_situ_quant_msd_torch_adpt.h"
+#include "moe/symm_ag_dispatch/symm_ag_dispatch_torch_adpt.h"
+#include "moe/symm_unpermute_rs_add/symm_unpermute_rs_add_torch_adpt.h"
+#include "moe/tp_moe_fused_mlp/tp_moe_fused_mlp_torch_adpt.h"
 #include <c10/core/Device.h>
 #include <c10/core/Scalar.h>
 #include <c10/util/Exception.h>
@@ -3734,5 +3737,38 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int cache_mode=1, int mask_mode=3, int sort_mode=1, *, Tensor(a!) selected_region_ids) -> ()"
     );
     ops.impl("npu_indexer_region_score.ids_out", torch::kPrivateUse1, &vllm_ascend::npu_indexer_region_score_ids_out);
+
+    ops.def(
+        "npu_symm_ag_dispatch("
+        "Tensor x_fp8, Tensor x_sf, Tensor topk_ids, Tensor topk_weights, "
+        "int[] peer_ptrs, int rank_idx, int num_ranks, int m_pad, "
+        "int num_experts, int max_m_pad, int num_blocks=64) "
+        "-> (Tensor sorted_x, Tensor dyn_scale, Tensor expanded_row_idx, "
+        "Tensor expert_tokens, Tensor topk_weights_bf16)"
+    );
+    ops.impl("npu_symm_ag_dispatch", torch::kPrivateUse1, &vllm_ascend::npu_symm_ag_dispatch);
+
+    ops.def(
+        "npu_sdma_signal_flag(Tensor(a!) flag, Tensor src) -> ()"
+    );
+    ops.impl("npu_sdma_signal_flag", torch::kPrivateUse1, &vllm_ascend::npu_sdma_signal_flag);
+
+    ops.def(
+        "npu_symm_unpermute_rs_add("
+        "Tensor permuted_tokens, Tensor sorted_indices, Tensor probs, "
+        "Tensor? shared_out, int[] peer_ptrs, int rank_idx, int num_ranks, "
+        "int m_pad, int m_loc, int max_m_pad, int num_blocks=64, "
+        "Tensor? shared_ready_flag=None) -> Tensor"
+    );
+    ops.impl("npu_symm_unpermute_rs_add", torch::kPrivateUse1, &vllm_ascend::npu_symm_unpermute_rs_add);
+
+    ops.def(
+        "npu_tp_moe_fused_mlp("
+        "Tensor x, Tensor x_sf, Tensor expert_tokens, "
+        "Tensor w13, Tensor w13_sf, Tensor w2, Tensor w2_sf, "
+        "Tensor(a!) inter_fp8, Tensor(b!) inter_sf, Tensor(c!) meta_buf, "
+        "float activation_clamp=10.0, Tensor(d!)? out=None) -> Tensor"
+    );
+    ops.impl("npu_tp_moe_fused_mlp", torch::kPrivateUse1, &vllm_ascend::npu_tp_moe_fused_mlp);
 }
 #endif

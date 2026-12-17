@@ -14,6 +14,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+import os
 from abc import ABC, abstractmethod
 
 import torch
@@ -45,6 +46,59 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_m
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
+
+_DISABLE_UNEVEN_DP_PREFILL = os.environ.get("VLLM_ASCEND_DISABLE_UNEVEN_DP_PREFILL", "0") == "1"
+_LOGGED_UNEVEN_DP_PREFILL = False
+
+
+def _uneven_dp_all_gather(x: torch.Tensor, splits: list[int], dp_group) -> torch.Tensor:
+    """Variable-length DP AllGather along dim 0 without padding idle ranks.
+
+    Uses broadcast for 1-2 heavy prefill ranks plus a tiny uniform AllGather for
+    idle ranks (<=16 tokens), which is >2x faster than HCCL uneven AllGather at
+    low concurrency; falls back to torch_npu.distributed.all_gather_into_tensor_uneven
+    for general uneven distributions.
+    """
+    dp_rank = dp_group.rank_in_group
+    total = sum(splits)
+    max_tok = max(splits)
+    out = torch.empty((total, *x.shape[1:]), dtype=x.dtype, device=x.device)
+    if total == 0:
+        return out
+
+    heavy_thresh = max(16, max_tok // 8)
+    heavy_ranks = [r for r, s in enumerate(splits) if s > heavy_thresh]
+    small_max = max((s for r, s in enumerate(splits) if r not in heavy_ranks), default=0)
+
+    if 1 <= len(heavy_ranks) <= 2 and small_max <= 16:
+        offsets: list[int] = []
+        cur = 0
+        for s in splits:
+            offsets.append(cur)
+            cur += s
+        for r in heavy_ranks:
+            s_r = splits[r]
+            dst = out[offsets[r] : offsets[r] + s_r]
+            if dp_rank == r:
+                dst.copy_(x)
+            dist.broadcast(dst, src=dp_group.ranks[r], group=dp_group.device_group)
+        if small_max > 0:
+            small_in = torch.zeros((small_max, *x.shape[1:]), dtype=x.dtype, device=x.device)
+            if dp_rank not in heavy_ranks and splits[dp_rank] > 0:
+                small_in[: splits[dp_rank]].copy_(x)
+            small_out = dp_group.all_gather(small_in, dim=0)
+            for r, s_r in enumerate(splits):
+                if r not in heavy_ranks and s_r > 0:
+                    out[offsets[r] : offsets[r] + s_r].copy_(small_out[r * small_max : r * small_max + s_r])
+        return out
+
+    torch_npu.distributed.all_gather_into_tensor_uneven(
+        out,
+        x.contiguous(),
+        output_split_sizes=splits,
+        group=dp_group.device_group,
+    )
+    return out
 
 
 class PrepareAndFinalize(ABC):
@@ -444,6 +498,45 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
     """
 
     flat_ep: bool = False
+    _uneven_dp_splits: list[int] | None = None
+    _uneven_dp_offset: int = 0
+
+    def _resolve_uneven_dp_splits(self, hidden_states: torch.Tensor) -> tuple[list[int], int] | None:
+        """Return (splits, local_offset) for DSV4.1 Eager Prefill uneven DP gather."""
+        if _DISABLE_UNEVEN_DP_PREFILL or self.flat_ep:
+            return None
+        if (
+            self.moe_config.dp_size <= 1
+            or self.moe_config.ep_size != 1
+            or self.moe_config.pcp_size > 1
+            or self.moe_config.is_sequence_parallel
+            or self.moe_config.tp_group.world_size != 1
+        ):
+            return None
+        if not is_forward_context_available():
+            return None
+        if _EXTRA_CTX.in_profile_run or _EXTRA_CTX.capturing or torch.compiler.is_compiling():
+            return None
+        from vllm_ascend.ops.triton.moe_init_routing_triton import is_dsv41_model
+
+        if not is_dsv41_model():
+            return None
+        dp_metadata = get_forward_context().dp_metadata
+        if dp_metadata is None or dp_metadata.num_tokens_across_dp_cpu is None:
+            return None
+        splits = [int(v) for v in dp_metadata.num_tokens_across_dp_cpu.tolist()]
+        dp_size = self.moe_config.dp_size
+        if len(splits) != dp_size or min(splits) < 0:
+            return None
+        max_tok = max(splits)
+        total_tok = sum(splits)
+        # Keep Decode (<=64) on SHMEM/fixed paths and balanced full-DP batches on standard AG/RS.
+        if max_tok <= 64 or total_tok <= 0 or total_tok > (max_tok * dp_size) * 3 // 4:
+            return None
+        dp_rank = self.moe_config.dp_group.rank_in_group
+        if hidden_states.shape[0] != splits[dp_rank]:
+            return None
+        return splits, sum(splits[:dp_rank])
 
     def can_use_flat_ep(self) -> bool:
         return (
@@ -462,6 +555,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Quantize and gather owner-computed routes and hidden states."""
+        self._uneven_dp_splits = None
+        self._uneven_dp_offset = 0
         self.flat_ep = True
         self.num_tokens = hidden_states.shape[0]
         pad_size = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
@@ -522,6 +617,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
     def _prepare_with_ep_group(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
     ) -> MoEPrepareOutput:
+        self._uneven_dp_splits = None
+        self._uneven_dp_offset = 0
         pertoken_scale = None
         if quant_type == QuantType.W8A8:
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
@@ -576,19 +673,37 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # Keep the hierarchical path when PCP requires additional padding or
         # LoRA owns metadata aligned with the hierarchical layout.
         # Preserve PCP pre-gather quantization for the existing 8-bit paths.
+        global _LOGGED_UNEVEN_DP_PREFILL
+        self._uneven_dp_splits = None
+        self._uneven_dp_offset = 0
         self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
         if self.moe_config.dp_size > 1:
-            max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
-
             self.num_tokens = hidden_states.shape[0]
-            pad_size = max_tokens_across_dp - self.num_tokens
-            if pad_size > 0:
-                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
-                router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+            uneven = self._resolve_uneven_dp_splits(hidden_states)
+            if uneven is not None:
+                splits, offset = uneven
+                self._uneven_dp_splits = splits
+                self._uneven_dp_offset = offset
+                dp_group = self.moe_config.dp_group
+                hidden_states = _uneven_dp_all_gather(hidden_states, splits, dp_group)
+                router_logits = _uneven_dp_all_gather(router_logits, splits, dp_group)
+                if not _LOGGED_UNEVEN_DP_PREFILL:
+                    _LOGGED_UNEVEN_DP_PREFILL = True
+                    print(
+                        f"[UNEVEN_DP_PREFILL] ENABLED rank={dp_group.rank_in_group}/{dp_group.world_size} "
+                        f"splits={splits} total={sum(splits)} padded={max(splits) * dp_group.world_size}",
+                        flush=True,
+                    )
+            else:
+                max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
+                pad_size = max_tokens_across_dp - self.num_tokens
+                if pad_size > 0:
+                    hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
+                    router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
 
-            group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
-            hidden_states = group.all_gather(hidden_states, 0)
-            router_logits = group.all_gather(router_logits, 0)
+                group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
+                hidden_states = group.all_gather(hidden_states, 0)
+                router_logits = group.all_gather(router_logits, 0)
 
         pertoken_scale = None
         if self.moe_config.pcp_size > 1 and not self.flat_ep:
@@ -641,6 +756,10 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         """
         if self._use_ep_sequence_parallel():
             return torch.ops.vllm.maybe_all_gather_and_maybe_unpad(input_ids)
+
+        if self._uneven_dp_splits is not None:
+            local_ids = input_ids[: self.num_tokens]
+            return _uneven_dp_all_gather(local_ids, self._uneven_dp_splits, self.moe_config.dp_group)
 
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
@@ -713,6 +832,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         if self.moe_config.pcp_size > 1:
             hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)
             hidden_states = hidden_states[: self.num_tokens_pcp]
+
+        if self._uneven_dp_splits is not None:
+            offset = self._uneven_dp_offset
+            self._uneven_dp_splits = None
+            self._uneven_dp_offset = 0
+            dist.all_reduce(hidden_states, op=dist.ReduceOp.SUM, group=self.moe_config.dp_group.device_group)
+            return hidden_states[offset : offset + self.num_tokens].contiguous()
 
         if self.moe_config.dp_size > 1:
             hidden_states = get_dp_group().reduce_scatter(hidden_states, 0)

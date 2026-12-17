@@ -145,6 +145,7 @@ class PreparedSharedExpertExecution:
     hidden_states: torch.Tensor
     gate_up_input: LinearInput
     local_dp_metadata: tuple[int, int] | None
+    gate_up_input_ready: torch.npu.Event | None = None
 
 
 @dataclass(frozen=True)
@@ -1088,6 +1089,8 @@ class AscendSharedExperts:
         self,
         prepared_input: PreparedSharedExpertInput,
         shared_input_ready: torch.npu.Event,
+        *,
+        record_quant_ready: bool = False,
     ) -> PreparedSharedExpertExecution | None:
         """Queue Gate-Up input preparation before the router matmul.
 
@@ -1113,10 +1116,12 @@ class AscendSharedExperts:
                 mode,
             )
             gate_up_input = self._prepare_gate_up_input(hidden_states)
+            gate_up_input_ready = torch.npu.current_stream().record_event() if record_quant_ready else None
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
             local_dp_metadata=local_dp_metadata,
+            gate_up_input_ready=gate_up_input_ready,
         )
 
     def _prepare_gate_up_input(self, hidden_states: torch.Tensor) -> LinearInput:
@@ -1499,6 +1504,39 @@ class AscendSharedExperts:
         if not has_lora(self.lora_context) and quant_type == QuantType.W8A8MXFP:
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
+
+    def enqueue_finish_after_event(
+        self,
+        submitted_gate_up: SubmittedSharedExpertGateUp,
+        start_event: torch.npu.Event | None,
+        *,
+        signal_flag: torch.Tensor | None = None,
+        signal_one: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.npu.Event | None]:
+        """Run the second half of the shared MLP right after ``start_event``.
+
+        Used by DSV4.1 CASE=M P3-1 so the auxiliary stream utilizes the ~76 us
+        idle window during routed GMM1 (Cube-dominated) instead of sitting idle
+        waiting behind SwigluGroupQuant and colliding with the 64-AIV P3-1
+        unpermute+reduce_scatter kernel. Returns ``(shared_out, ready_event)``
+        so P3-1 can fuse the shared add without a standalone Add kernel.
+        When ``signal_flag`` and ``signal_one`` are supplied, emits a 0-AIC/0-AIV
+        SDMA write right after shared down QBM so P3-1 can launch concurrently
+        and fuse ``+ shared_out`` in Phase 3 without waiting before launch.
+        """
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+            if self.multistream_overlap and start_event is not None:
+                torch.npu.current_stream().wait_event(start_event)
+            shared_out = self._finish_shared_mlp(submitted_gate_up, RoutedMoEMilestones())
+            if (
+                self.multistream_overlap
+                and signal_flag is not None
+                and signal_one is not None
+                and shared_out.shape[0] > 0
+            ):
+                torch.ops._C_ascend.npu_sdma_signal_flag(signal_flag, signal_one)
+            ready_event = torch.npu.current_stream().record_event() if self.multistream_overlap else None
+        return shared_out, ready_event
 
     def wait_for_output(self) -> None:
         """Join a deferred SP shared-output collective on the current stream."""
