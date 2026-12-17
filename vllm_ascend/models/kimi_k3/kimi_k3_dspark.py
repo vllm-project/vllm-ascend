@@ -41,7 +41,6 @@ from vllm.models.kimi_k3.nvidia.dspark_mla import (
     K3DSparkModel as UpstreamK3DSparkModel,
 )
 
-from vllm_ascend.attention.flashmla import split_flashmla_cache
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiMLAAttention,
@@ -237,6 +236,8 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
             ln = getattr(attn.impl, "kv_a_layernorm", None)
             if (
                 not getattr(attn.impl, "use_quant_flashmla", False)
+                or not attn.impl.use_mla_rope
+                or attn.impl.use_pcp
                 or proj is None
                 or ln is None
                 or not isinstance(getattr(proj, "quant_method", None), UnquantizedLinearMethod)
@@ -280,54 +281,19 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
         if context_states.numel() == 0:
             return
         cos, sin = get_cos_and_sin_mla(context_positions)
-        if context_slot_mapping is not None and not hasattr(self, "_ctx_kv_prolog_ready"):
-            self._prepare_context_kv_prolog()
-
-        # Project all layers in one GEMM. Each layer retains its own normalization and scale.
+        kv_by_layer = None
         if (
-            getattr(self, "_ctx_kv_prolog_ready", False)
+            context_slot_mapping is not None
+            and getattr(self, "_ctx_kv_prolog_ready", False)
             and context_states.dtype == torch.bfloat16
-            and context_states.dim() == 2
-            and context_slot_mapping is not None
+            and context_states.ndim == 2
         ):
-            writes = []
-            for idx, layer in enumerate(self.layers):
-                slots = (
-                    context_slot_mapping[idx]
-                    if isinstance(context_slot_mapping, (list, tuple))
-                    else context_slot_mapping
-                )
-                if slots is None:
-                    continue
-                cache = layer.self_attn.kv_cache
-                impl = layer.self_attn.impl
-                if not (
-                    isinstance(cache, torch.Tensor)
-                    and cache.dtype == torch.float8_e4m3fn
-                    and cache.shape[1:] in ((128, 1, 576), (1, 18, 128, 32))
-                    and slots.ndim == 1
-                    and slots.numel() == context_states.shape[0]
-                    and impl.use_mla_rope
-                    and not impl.use_pcp
-                    and impl._flashmla_writer_buffers is not None
-                    and impl._flashmla_writer_buffers[2].numel() >= context_states.shape[0]
-                    and impl._quant_flashmla_writer_scales is not None
-                ):
-                    break
-                writes.append((idx, impl, cache, slots))
-            else:
-                if not writes:
-                    return
-                kv_by_layer = torch.matmul(context_states, self._ctx_kv_w_kn_nz).split(576, dim=-1)
-                for idx, impl, cache, slots in writes:
-                    cache_views = split_flashmla_cache(cache, 512, quantized=True)
-                    # Keep the same FP8 writer as the per-layer path to preserve history KV numerics.
-                    impl.exec_kv_prefill(
-                        kv_by_layer[idx].contiguous(), cos, sin, cache_views, slots, return_bf16_kv=False
-                    )
+            if isinstance(context_slot_mapping, (list, tuple)) and all(s is None for s in context_slot_mapping):
                 return
+            kv_by_layer = torch.matmul(context_states, self._ctx_kv_w_kn_nz).split(576, dim=-1)
 
-        store_mla_draft_context_kv(self.layers, context_states, cos, sin, context_slot_mapping)
+        # Reuse the per-layer FP8 writer so packing changes only the projection.
+        store_mla_draft_context_kv(self.layers, context_states, cos, sin, context_slot_mapping, kv_by_layer=kv_by_layer)
 
     def forward(
         self,

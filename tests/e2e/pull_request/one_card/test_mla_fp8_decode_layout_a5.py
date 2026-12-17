@@ -479,6 +479,7 @@ def test_dspark_captured_history_kv_after_single_layer_refit(monkeypatch, reques
         proj = SimpleNamespace(weight=weight, quant_method=dspark.UnquantizedLinearMethod(), bias=None)
         cache = torch.zeros(cache_shape, device="npu", dtype=torch.int8).view(torch.float8_e4m3fn)
         impl = AscendMLAImpl.__new__(AscendMLAImpl)
+        impl.dtype, impl.fa_quant_layer = cache.dtype, True
         impl.use_quant_flashmla = impl.use_mla_rope = True
         impl.use_pcp = False
         impl.num_kv_heads, impl.kv_lora_rank, impl.qk_rope_head_dim = 1, LATENT_DIM, ROPE_DIM
