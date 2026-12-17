@@ -96,6 +96,11 @@ def gh(endpoint, *args, payload=None, recover=None):
     response.check_returncode()
 
 
+def bot_user_id():
+    """Return the Actions bot user id: the workflow token is an installation token with no user of its own."""
+    return gh("users/github-actions[bot]")["id"]
+
+
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True)
 
@@ -161,7 +166,7 @@ def post_comment(repo, pr, body, *, reply_to=None):
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     def recover():
-        bot_id = gh("user")["id"]
+        bot_id = bot_user_id()
         matches = [
             comment
             for comment in comments(repo, resource, pr)
@@ -617,7 +622,7 @@ def authorize(repo, event):
         return
 
     if command in ("/review clean", "/ai-review-clean"):
-        bot_id = gh("user")["id"]
+        bot_id = bot_user_id()
         issue_count, review_count = clean_review_comments(repo, pr, labels, bot_id)
         command_feedback(
             repo,
@@ -640,7 +645,7 @@ def authorize(repo, event):
         return
 
     if command in ("/review waive", "/ai-review-waive"):
-        summary_id, state, _ = load_state(repo, pr, gh("user")["id"])
+        summary_id, state, _ = load_state(repo, pr, bot_user_id())
         try:
             targets = waiver_targets(comment["body"].strip(), state["findings"])
         except ValueError as exc:
@@ -2690,7 +2695,7 @@ def review(repo, request, event, workspace, output):
     summary_id = None
     labels = {label["name"] for label in pull["labels"]}
     try:
-        bot_id = gh("user")["id"]
+        bot_id = bot_user_id()
         if command in ("/review restart", "/ai-review-restart"):
             summary_id, state, threads = None, empty_state(), []
         else:

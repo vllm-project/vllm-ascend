@@ -6,7 +6,7 @@ This document describes the CI workflows for `vllm-ascend`, how to add tests, an
 
 | Workflow | Trigger | What it runs |
 |----------|---------|---------------|
-| `pr_test.yaml` | PR opened/reopened, a label is added, or a `/ci run` comment | Lint + selective tests (UT + E2E) |
+| `pr_test.yaml` | PR opened/reopened (basic mode) or a `/ci run` comment (per-label suites; labels themselves trigger nothing) | Lint + selective tests (UT + E2E), one commit status per suite |
 | `_selected_tests.yaml` | Called by `pr_test.yaml` | Runs tests selected by `select_tests.py` |
 | `pr_e2e_command.yml` | PR comment `/ci e2e` | Runs specific E2E tests |
 | `schedule_nightly_test_a2.yaml` | External scheduler (`workflow_dispatch`) | Nightly E2E on A2 runners |
@@ -67,11 +67,23 @@ Pre-commit and its cache builder pull from the SWR Hong Kong mirror at
 - Release branches: `lint-releases-v*`, selected from the PR target branch or
   cache workflow branch.
 
-**Image Build Lint** publishes `lint-main` daily and when build inputs change
-on `main`. Creating a `releases/v*` branch publishes its own AMD64 lint image.
-Wait for the tag to sync to SWR before opening the first PR. To rebuild an
-image, run the workflow manually on the target branch. PRs that change build
-inputs only validate the build.
+**Image Build Lint** publishes an initial AMD64 lint image when a `releases/v*`
+branch is created. Pushes to `main` or `releases/v*` that change build inputs
+rebuild only that branch's image. The daily schedule refreshes only `lint-main`.
+PRs that change build inputs only validate the build.
+
+To rebuild an older release, run **Image Build Lint** from `main` and set
+`release_branch` to the full branch name. For example:
+
+```bash
+gh workflow run schedule_lint_image_build.yaml -R vllm-project/vllm-ascend \
+  --ref main -f release_branch=releases/v0.30.0
+```
+
+This uses the workflow from `main` and the Dockerfile, requirements and verified
+vLLM commit from `releases/v0.30.0` to publish `lint-releases-v0.30.0`. Wait for
+the tag to sync to SWR before switching the release's CI to it. Leaving
+`release_branch` blank builds the branch selected in **Run workflow**.
 
 Both image builders publish to `quay.io/atlas-ci/vllm-ascend-ci` using the
 repository variable `QUAY_ASCEND_CI_USERNAME` and secret `QUAY_ASCEND_CI_PASSWORD`.
