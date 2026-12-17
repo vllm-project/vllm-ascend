@@ -34,7 +34,7 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridMod
 
 if TYPE_CHECKING:
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
-    from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePagePointers
+    from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import GDNTreePagePointers
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
 
 
@@ -490,7 +490,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         # history, so stale tree paths cannot survive a step which did not
         # verify a tree.
         if self._tree_prev_path is not None:
-            from vllm_ascend.ops.triton.spec_decode.tree.state_commit import update_tree_acceptance_history_
+            from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import update_tree_acceptance_history_
 
             update_tree_acceptance_history_(self._tree_prev_path, self._tree_prev_num_sampled, idx_mapping)
         super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
@@ -518,7 +518,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         # Lazy imports to keep the model-state <-> attention-builder cycle
         # out of the module level (same reason as get_extra_attn_kwargs).
         from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
-        from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePageBatch, GDNTreePagePointers
+        from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import GDNTreePageBatch, GDNTreePagePointers
         from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
         from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 

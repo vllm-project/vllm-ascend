@@ -638,7 +638,7 @@ def _tree_fia_paged_cache_out(*, key, value, block_table, dense_key, dense_value
     and attention are re-recorded together, so replacing that table's storage
     cannot leave the captured gather reading stale page IDs.
     """
-    from vllm_ascend.ops.triton.spec_decode.tree.kv_transport import gather_tree_cache_rows
+    from vllm_ascend.ops.triton.spec_decode.tree.input_prep import gather_tree_cache_rows
 
     page_indices = block_table.reshape(-1, 1)
     gather_tree_cache_rows(key, page_indices, dense_key)
@@ -1461,7 +1461,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         bt = block_table[:num_decodes]
         if key.ndim == value.ndim == 3 and (not key.is_contiguous() or not value.is_contiguous()):
             # Gather only the live pages when attention and Mamba share a pool.
-            from vllm_ascend.ops.triton.spec_decode.tree.kv_transport import gather_tree_cache_rows
+            from vllm_ascend.ops.triton.spec_decode.tree.input_prep import gather_tree_cache_rows
 
             dense_key = key.new_empty((bt.numel(), *key.shape[1:]))
             dense_value = value.new_empty((bt.numel(), *value.shape[1:]))

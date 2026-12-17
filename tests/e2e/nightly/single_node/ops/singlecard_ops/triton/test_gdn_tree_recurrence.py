@@ -6,7 +6,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
-from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_topology import build_gdn_tree_state_and_conv_indices
+from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import build_gdn_tree_state_and_conv_indices
 
 
 def _reference_recurrence(query, key, value, gate, beta, initial, parents, scale):

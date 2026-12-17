@@ -101,12 +101,10 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varl
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
     RECOVERSSM_SNAPSHOT,
-    verify_block_v,
-    tree_snapshot_branches,
-)
-from vllm_ascend.ops.triton.spec_decode.tree.visit_order import (
     RECOVERSSM_VISIT_ORDER,
     _tree_visit_order_kernel,
+    tree_snapshot_branches,
+    verify_block_v,
 )
 from vllm_ascend.utils import get_mamba_cache_mode
 from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
@@ -1801,7 +1799,7 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         One launch against the graph-stable order/scratch buffers (grid = one
         program per row); the eager launch feeds FULL-graph inputs exactly
         like the parent-table refresh it runs next to.  See
-        ``visit_order.py`` for the kernel's construction.
+        ``recover_ssm.py`` for the kernel's construction.
         ``RECOVERSSM_VISIT_ORDER=0`` falls back to plain slot order.
         """
         if not RECOVERSSM_VISIT_ORDER:

@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePageBatch, GDNTreePagePointers
+from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import GDNTreePageBatch, GDNTreePagePointers
 
 
 @pytest.mark.parametrize("slots", [2, 17, 33, 129])
