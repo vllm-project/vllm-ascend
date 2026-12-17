@@ -20,7 +20,7 @@ import torch
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.activation import QuickGELU, SiluAndMul, SiluAndMulWithClamp
 
-from vllm_ascend.ops.activation import AscendSiluAndMulWithClamp
+from vllm_ascend.ops.activation import AscendGeluAndMul, AscendSiluAndMulWithClamp
 
 
 @pytest.fixture
@@ -95,3 +95,27 @@ def test_SiluAndMulWithClamp_forward(
 
     expected_out = dummy_tensor[..., : dummy_tensor.shape[-1] // 2] + 1
     assert torch.allclose(out, expected_out)
+
+
+@pytest.mark.parametrize("approximate", ["none", "tanh"])
+def test_geglu_cpu_fallback(default_vllm_config, approximate):
+    x = torch.randn(2, 32, dtype=torch.bfloat16)
+    layer = AscendGeluAndMul(approximate=approximate)
+    gate, up = x.chunk(2, dim=-1)
+    expected = torch.nn.functional.gelu(gate, approximate=approximate) * up
+    torch.testing.assert_close(layer.forward_oot(x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows,width,eligible", [(511, 21504, False), (512, 21504, True), (512, 21505, False)])
+def test_geglu_dispatch(default_vllm_config, rows, width, eligible):
+    layer = AscendGeluAndMul(approximate="tanh")
+    x = MagicMock(dtype=torch.bfloat16, ndim=2, shape=(rows, 2 * width), requires_grad=False)
+    x.device.type = "npu"
+    x.numel.return_value = rows * 2 * width
+    with (
+        patch.object(layer, "forward_native") as native,
+        patch("vllm_ascend.ops.triton.activation.geglu.geglu") as fused,
+    ):
+        result = layer.forward_oot(x)
+        assert result is (fused if eligible else native).return_value
+        (native if eligible else fused).assert_not_called()
