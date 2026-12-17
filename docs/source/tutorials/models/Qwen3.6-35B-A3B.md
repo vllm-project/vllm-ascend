@@ -996,46 +996,37 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     **Decode (`run_d.sh`)**
 
-    ```json
-    {
+    ```bash
+    --kv-transfer-config '{
       "kv_connector": "MultiConnector",
       "kv_role": "kv_consumer",
-      "kv_load_failure_policy": "fail",
-      "kv_port": "56460",
-      "engine_id": "6",
+      "kv_port": "56010",
+      "engine_id": "1",
       "kv_connector_extra_config": {
         "connectors": [
           {
             "kv_connector": "MooncakeConnectorV2",
-            "kv_buffer_device": "npu",
             "kv_role": "kv_consumer",
-            "kv_port": "56460",
-            "engine_id": "6",
+            "kv_buffer_device": "npu",
+            "kv_port": "56010",
             "kv_connector_extra_config": {
-              "ascend_local_comm_res_path": "/etc/hixlep",
-              "prefill": {
-                "dp_size": 1,
-                "tp_size": 1
-              },
-              "decode": {
-                "dp_size": 1,
-                "tp_size": 1
-              }
+              "use_ascend_direct": true,
+              "prefill": {"dp_size": 1, "tp_size": 1},
+              "decode": {"dp_size": 1, "tp_size": 1}
             }
           },
           {
             "kv_connector": "AscendStoreConnector",
             "kv_role": "kv_consumer",
             "kv_connector_extra_config": {
+              "lookup_rpc_port": "0",
               "backend": "memcache",
-              "lookup_rpc_port": "1",
-              "use_layerwise": false,
-              "enable_lookup": false
+              "use_layerwise": false
             }
           }
         ]
       }
-    }
+    }'
     ```
 
 === "A3 Series"
