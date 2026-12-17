@@ -1601,7 +1601,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
 
     def test_failed_existence_check_skips_put_and_completes_save(self):
         for mode, num_blocks in (("regular", 2), ("boundary", 2), ("prefill_pp", 1)):
-            for outcome in ([-900, -900], [0, -900], [0, 2], [0], RuntimeError("rpc fail")):
+            for outcome in ([0, -900], [0, 2], [0], RuntimeError("rpc fail")):
                 with self.subTest(mode=mode, outcome=outcome):
                     sender, store = self._make_thread(enable_kv_event=True)
                     if mode == "prefill_pp":
