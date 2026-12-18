@@ -11,6 +11,7 @@ compare D1 with a cold load and restored D0 with the initial startup state.
 
 import os
 from contextlib import contextmanager
+from copy import copy
 from datetime import timedelta
 from functools import partial
 
@@ -33,6 +34,7 @@ from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
     assert_weight_update_matches_reference,
     generation_signature,
+    reference_signature,
     weight_transfer_servers,
 )
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
@@ -56,7 +58,14 @@ GPU_MEMORY_UTILIZATION = float(os.environ.get("VLLM_RL_TEST_GPU_MEM_UTIL", "0.45
 INFERENCE_DEVICE_INDEX = int(os.environ.get("VLLM_RL_TEST_DEVICE_INDEX", "0"))
 
 
-def _ipc_trainer_peer(local_rank: int, case: WeightUpdateModelCase, packed: bool, server_url: str, rendezvous: str):
+def _ipc_trainer_peer(
+    local_rank: int,
+    case: WeightUpdateModelCase,
+    packed: bool,
+    server_url: str,
+    rendezvous: str,
+    seeds: tuple[int, ...],
+):
     from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
     from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
 
@@ -85,7 +94,8 @@ def _ipc_trainer_peer(local_rank: int, case: WeightUpdateModelCase, packed: bool
             source=source,
         )
         try:
-            for _ in range(UPDATE_ROUNDS):
+            for seed in seeds:
+                source.seed = seed
                 # Rank 0 releases this barrier after both rollout workers wake.
                 dist.barrier()
                 engine.send_weights()
@@ -103,7 +113,7 @@ def _ipc_trainer_peer(local_rank: int, case: WeightUpdateModelCase, packed: bool
 
 
 def run_npu_ipc_weight_transfer_transaction(
-    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str | None = None
+    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str | None = None, distinct_updates: bool = False
 ):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
         pytest.skip("NPU IPC weight transfer e2e test requires 2 consecutive NPUs for TP=2.")
@@ -119,15 +129,24 @@ def run_npu_ipc_weight_transfer_transaction(
     if reload_mode is not None:
         env_dict.update(VLLM_RELOAD_MODE=reload_mode, VLLM_USE_V2_MODEL_RUNNER="1")
 
-    with weight_transfer_servers(
-        source,
-        case,
-        backend="npu_ipc",
+    settings = dict(
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,
-    ) as (server, reference, dummy_signature):
+    )
+    seeds = (source.seed,) * UPDATE_ROUNDS
+    second_reference = None
+    if distinct_updates:
+        # Load B first. The shared context loads A and then starts the live server.
+        source_b = copy(source)
+        source_b.seed += 1
+        seeds = (source.seed, source_b.seed)
+        second_reference = reference_signature(
+            source_b, case, payload_seed=source_b.seed, port=get_open_port(), **settings
+        )
+
+    with weight_transfer_servers(source, case, backend="npu_ipc", **settings) as (server, reference, dummy_signature):
         client = server.get_client()
 
         from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
@@ -138,7 +157,7 @@ def run_npu_ipc_weight_transfer_transaction(
         rendezvous = f"tcp://127.0.0.1:{get_open_port()}"
         peer = mp.spawn(
             _ipc_trainer_peer,
-            args=(case, packed, server.url_root, rendezvous),
+            args=(case, packed, server.url_root, rendezvous, seeds),
             nprocs=TRAINER_WORLD_SIZE - 1,
             join=False,
         )
@@ -163,7 +182,8 @@ def run_npu_ipc_weight_transfer_transaction(
             )
 
             signatures = []
-            for _ in range(UPDATE_ROUNDS):
+            for seed in seeds:
+                source.seed = seed
                 post_control(server, "pause")
                 # Same-chip RL: hand the engine's HBM to the co-located trainer
                 # before generating the payload. Level 2 discards the weights and the
@@ -207,10 +227,7 @@ def run_npu_ipc_weight_transfer_transaction(
                 dist.destroy_process_group()
 
     assert_weight_update_matches_reference(
-        dummy_signature,
-        reference,
-        signatures,
-        case,
+        dummy_signature, reference, signatures, case, second_reference=second_reference
     )
 
 
