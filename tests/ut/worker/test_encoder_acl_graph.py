@@ -354,3 +354,80 @@ def test_replay_selects_capture_axis_graph(axis_keys):
     update.assert_called_once_with(mgr.update_stream, 128, path="default", axis_keys=axis_keys)
     assert call_order == [("wait_stream", current_stream), ("replay", None)]
     assert result is graph_meta.output_buffer
+
+
+
+def _setup_two_block_graph_params(budget: int = 2048):
+    set_encoder_graph_params([budget])
+    params = get_encoder_graph_params()
+    query = MagicMock()
+    query.shape = [8, 4, 72]
+    key = MagicMock()
+    key.shape = [8, 4, 72]
+    packed = (query, key, MagicMock(), None, None, 128, 4, 4, 0.125, MagicMock(), MagicMock())
+    graph_key = ("default", budget)
+    ev0, ev1 = MagicMock(), MagicMock()
+    params.handles[graph_key] = [1, 2]
+    params.events[graph_key] = [ev0, ev1]
+    params.attn_params[graph_key] = [packed, packed]
+    params.workspaces[graph_key] = MagicMock()
+    return params, graph_key, ev0, ev1
+
+
+def test_update_encoder_graph_params_skips_unchanged_signature():
+    _, _, ev0, ev1 = _setup_two_block_graph_params(2048)
+    ctx = get_encoder_forward_context()
+    ctx.cu_seqlens_cpu = torch.tensor([0, 4, 8], dtype=torch.int32)
+    fake_fia = SimpleNamespace(out=MagicMock())
+    update_stream = MagicMock()
+
+    with (
+        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.stream"),
+        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.graph_task_update_begin") as begin_mock,
+        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.graph_task_update_end") as end_mock,
+        patch("vllm_ascend.worker.encoder_acl_graph.torch_npu.npu_fused_infer_attention_score", fake_fia),
+    ):
+        update_encoder_graph_params(update_stream, 2048)
+        assert fake_fia.out.call_count == 2
+        assert begin_mock.call_count == 2
+        assert end_mock.call_count == 2
+        assert ev0.record.call_count == 1
+        assert ev1.record.call_count == 1
+
+        # Second replay with identical cu_seqlens skips redundant FIA task updates
+        # while still recording every ExternalEvent on update_stream.
+        update_encoder_graph_params(update_stream, 2048)
+        assert fake_fia.out.call_count == 2
+        assert begin_mock.call_count == 2
+        assert end_mock.call_count == 2
+        assert ev0.record.call_count == 2
+        assert ev1.record.call_count == 2
+
+
+def test_update_encoder_graph_params_reupdates_on_changed_signature_or_workspace():
+    _, _, ev0, ev1 = _setup_two_block_graph_params(2048)
+    ctx = get_encoder_forward_context()
+    ctx.cu_seqlens_cpu = torch.tensor([0, 4, 8], dtype=torch.int32)
+    fake_fia = SimpleNamespace(out=MagicMock())
+    update_stream = MagicMock()
+
+    with (
+        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.stream"),
+        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.graph_task_update_begin"),
+        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.graph_task_update_end"),
+        patch("vllm_ascend.worker.encoder_acl_graph.torch_npu.npu_fused_infer_attention_score", fake_fia),
+    ):
+        update_encoder_graph_params(update_stream, 2048)
+        assert fake_fia.out.call_count == 2
+
+        # Changed cu_seqlens invalidates cache and triggers a full FIA task update.
+        ctx.cu_seqlens_cpu = torch.tensor([0, 2, 8], dtype=torch.int32)
+        update_encoder_graph_params(update_stream, 2048)
+        assert fake_fia.out.call_count == 4
+
+        # Updating workspace invalidates the cached signature even when cu_seqlens is unchanged.
+        update_encoder_graph_workspace(2048, MagicMock())
+        update_encoder_graph_params(update_stream, 2048)
+        assert fake_fia.out.call_count == 6
+        assert ev0.record.call_count == 3
+        assert ev1.record.call_count == 3
