@@ -16,6 +16,27 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_attention_page_offsets_cross_int32_boundary():
+    # Keep wrapped offsets inside the allocation so a regression reads sentinels.
+    boundary = 1 << 15
+    storage = torch.empty((2 * boundary + 2, 128, 1, 512), dtype=torch.bfloat16, device="npu")
+    kv = storage[boundary:]
+    storage[0, 0].fill_(-5)
+    storage[1, 0].fill_(-6)
+    for i in range(3):
+        kv[boundary - 1 + i, 0].fill_(i + 1)
+    table = torch.tensor([[boundary - 1], [boundary], [boundary + 1]], dtype=torch.int32, device="npu")
+    ids = table.new_full((3, 1, 2048), -1)
+    ids[:, :, 0] = 0
+    out = attention(
+        query=kv.new_zeros((3, 16, 512)), query_rope=kv.new_zeros((3, 16, 64)),
+        key=kv, key_rope=kv.new_zeros((boundary + 2, 128, 1, 64)), sparse_indices=ids,
+        block_table=table, cumulative=table.new_tensor([1, 2, 3]), sequence=table.new_ones(3), scale=1.0,
+    )
+    expected = torch.tensor([1, 2, 3], dtype=kv.dtype)[:, None, None].expand_as(out.cpu())
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("counts", [(1, 1), (2, 3)], ids=["decode", "ragged-prefill"])
 def test_indexer_to_attention(counts):
     page = 256

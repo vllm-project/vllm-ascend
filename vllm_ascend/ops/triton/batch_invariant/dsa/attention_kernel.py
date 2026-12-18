@@ -50,7 +50,8 @@ def _paged_decode(Q, QR, K, R, V, I, BT, L, O, M, Z, OWNERS,
         index = tl.load(I + token * SI + offsets, mask=offsets < valid_count, other=-1)
         valid = (offsets < valid_count) & (index >= 0) & (index < length)
         logical = tl.maximum(index, 0)
-        page = tl.load(BT + table_row * SB + logical // PS, mask=valid, other=0)
+        # Page 32768 at 128 x 512 elements already exceeds signed int32 offsets.
+        page = tl.load(BT + table_row * SB + logical // PS, mask=valid, other=0).to(tl.int64)
         valid = valid & (page >= 0)
         page = tl.maximum(page, 0)
         row = logical % PS
