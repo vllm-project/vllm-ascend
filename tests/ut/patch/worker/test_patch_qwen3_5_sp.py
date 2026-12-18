@@ -124,6 +124,31 @@ def _run_layer_init(layer, vllm_config, layer_type, dense_sp: bool):
         patch_qwen3_5._qwen3_5_decoder_layer_init_with_dense_sp(layer, vllm_config, layer_type)
 
 
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({}, True),
+        ({"gqa_interleaved_layout": True}, False),
+        ({"in_proj_qkv": object()}, False),
+        ({"in_proj_qkvz": None}, False),
+        ({"in_proj_ba": None}, False),
+        ({"disable_tp_for_ba_proj": True}, False),
+        ({"out_proj": SimpleNamespace(pcp_group=object())}, False),
+    ],
+)
+def test_moe_packed_gdn_layout(overrides, expected):
+    layer = _make_layer("linear_attention", upstream_sp=True)
+    attn = layer.linear_attn
+    attn.gqa_interleaved_layout = False
+    attn.in_proj_qkvz = object()
+    attn.in_proj_ba = object()
+    attn.tp_size = 2
+    vars(attn).update(overrides)
+    config = _make_vllm_config(model_type="qwen3_5_moe_text")
+    _run_layer_init(layer, config, "linear_attention", dense_sp=False)
+    assert getattr(attn, "use_packed_gdn", False) is expected
+
+
 class TestDenseSpLayerInit:
     def test_full_attention_layer_flips_to_sequence_parallel(self):
         layer = _make_layer("full_attention")

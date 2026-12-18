@@ -339,7 +339,7 @@ def test_split_qkv_rmsnorm_mrope(
 @pytest.mark.parametrize("rows", [0, 1, 32, 129])
 @pytest.mark.parametrize("axes", [1, 3])
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("num_q_heads", [2, 12])
+@pytest.mark.parametrize("num_q_heads", [2, 12, 16])
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 @torch.inference_mode()
