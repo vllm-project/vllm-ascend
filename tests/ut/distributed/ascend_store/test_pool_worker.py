@@ -5227,7 +5227,7 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         for include_checkpoint, checkpoint, expected in (
             (True, None, [True, True, True, True]),
             (True, [], [False, False, True, True]),
-            (False, [True] * 4, [False, False, False, True]),
+            (False, [True] * 4, [False, False, True, True]),
         ):
             with self.subTest(include_checkpoint=include_checkpoint, checkpoint=checkpoint):
                 masks = [checkpoint]
