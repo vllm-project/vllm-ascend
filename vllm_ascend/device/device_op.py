@@ -1045,10 +1045,10 @@ class BaseDeviceAdaptor:
         cu_seqlens = prebuilt_meta.cu_seqlens_host
         chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
         keep_meta = prebuilt_meta.keep_meta
-        # Keep the kernel's intermediate chunk states in (V, K) layout
+        # Keep the kernel's intermediate chunk states in (K, V) layout
         # (state_v_first=False) and transpose only the boundary states.  The
-        # adaptor contract stays [N, Hv, Dk, Dv] for callers.  Advanced indexing
-        # of the transposed view returns a contiguous (V, K) tensor directly.
+        # adaptor contract stays V-first [N, Hv, Dv, Dk] for callers.  Advanced
+        # indexing of the transposed view returns a contiguous (K, V) tensor.
         if keep_meta is not None:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state.transpose(-2, -1)[keep_meta]

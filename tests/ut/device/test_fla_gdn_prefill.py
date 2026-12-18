@@ -23,8 +23,8 @@ kernel, verifying the optimized parameter contract:
 * q/k normalization is delegated to the kernel (use_qk_l2norm_in_kernel=True);
 * beta arrives already sigmoided from fused_gdn_gating, so the kernel must not
   apply it again (use_beta_sigmoid_in_kernel=False);
-* the recurrent state is passed to the kernel as [N, Hv, Dv, Dk] (state_v_first=False)
-  and returned to callers in the [N, Hv, Dk, Dv] layout;
+* the recurrent state is passed to the kernel as [N, Hv, Dk, Dv] (state_v_first=False)
+  and returned to callers in V-first [N, Hv, Dv, Dk] layout;
 * use_exp2=False, disable_recompute=False for the A2/A3 optimized path.
 """
 
@@ -158,10 +158,10 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         self.assertEqual(calls[0]["layout"], "BSND")
 
     # ------------------------------------------------------------------ #
-    # 3. Boundary states: transpose into (V, K) and back to caller layout.#
+    # 3. Boundary states: transpose into (K, V) and back to caller layout.#
     # ------------------------------------------------------------------ #
     def test_boundary_state_is_transposed_to_and_from_v_first_false(self):
-        """initial_state reaches the kernel in (V, K) and comes back in (K, V)."""
+        """initial_state reaches the kernel in (K, V) and comes back in (V, K)."""
         from vllm_ascend.device.device_op import BaseDeviceAdaptor
 
         state = torch.arange(STATE_SLOTS * HV * HEAD_DIM * HEAD_DIM).reshape(
