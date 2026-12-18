@@ -227,7 +227,6 @@
 /vllm_ascend/patch @wxsIcey @menogrey
 /vllm_ascend/patch/platform @QwertyJack
 /vllm_ascend/patch/platform/patch_replayssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
-/vllm_ascend/patch/worker/patch_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt
 /vllm_ascend/patch/platform/patch_fused_moe.py @freyfwt
 /vllm_ascend/patch/worker/patch_fused_moe.py @freyfwt
