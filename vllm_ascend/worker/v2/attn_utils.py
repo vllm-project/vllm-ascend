@@ -1625,6 +1625,31 @@ def can_use_unified_kv_cache(
     )
 
 
+def _kv_cache_memory_spans(kv_cache_config: KVCacheConfig, layout: KVCacheLayout) -> tuple[Any, dict[str, Any]]:
+    """Build Core memory spans while normalizing legacy zero layer strides.
+
+    Ascend descriptors use ``layer_stride == 0`` to overlay aliased layers (and
+    for single-layer placements). Core's span helpers reject zero fixed strides,
+    so expand those descriptors into positive-stride single-layer entries at
+    the same offset before asking Core for segments and layer spans.
+    """
+    if all(tensor.layer_stride > 0 for tensor in kv_cache_config.kv_cache_tensors):
+        return kv_cache_config.segments(layout), kv_cache_config.layer_spans(layout)
+    tensors = []
+    for tensor in kv_cache_config.kv_cache_tensors:
+        if tensor.layer_stride > 0:
+            tensors.append(tensor)
+        elif len(tensor.layers) == 1:
+            tensors.append(replace(tensor, layer_stride=tensor.block_stride))
+        else:
+            tensors.extend(
+                replace(tensor, layers=[layer_name], layer_stride=tensor.block_stride) for layer_name in tensor.layers
+            )
+    normalized = copy(kv_cache_config)
+    normalized.kv_cache_tensors = tensors
+    return normalized.segments(layout), normalized.layer_spans(layout)
+
+
 def unified_allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -1675,8 +1700,7 @@ def unified_allocate_kv_cache(
             layer_kernel_block_size(group_id, kernel_block_sizes) or group.block_size
             for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
         )
-        segments = kv_cache_config.segments(layout)
-        layer_spans = kv_cache_config.layer_spans(layout)
+        segments, layer_spans = _kv_cache_memory_spans(kv_cache_config, layout)
         memory = KVCacheMemory((buf,), ((buf,),), segments, layer_spans)
         return KVCacheViews(views, memory, group_kernel_block_sizes)
     return views
@@ -1771,8 +1795,7 @@ def allocate_kv_cache_main(
             layer_kernel_block_size(group_id, kernel_block_sizes) or group.block_size
             for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
         )
-        segments = kv_cache_config.segments(layout)
-        layer_spans = kv_cache_config.layer_spans(layout)
+        segments, layer_spans = _kv_cache_memory_spans(kv_cache_config, layout)
         pool_bases: dict[int, torch.Tensor | None] = {}
         pool_registrations: dict[int, list[torch.Tensor]] = {}
         pool_storages: dict[int, set[int]] = {}

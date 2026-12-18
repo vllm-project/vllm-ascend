@@ -1526,7 +1526,7 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
     state = AscendModelState.__new__(AscendModelState)
     state.pcp_manager = manager
     state.prepare_attn = (  # type: ignore[assignment, method-assign, misc]
-        lambda batch, _mode, tables, slots, groups, _kv, _fc, _ub=0, _meta=None: (  # type: ignore[misc]
+        lambda batch, _mode, tables, slots, groups, _kv, for_capture=False, _ub=0, _meta=None: (  # type: ignore[misc]
             manager.build_attention_context(batch, tables, slots) if manager.is_target_attn_groups(groups) else None
         )
     )

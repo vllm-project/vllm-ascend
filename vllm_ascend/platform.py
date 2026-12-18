@@ -2768,7 +2768,7 @@ def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is None:
         return
-    if not vllm_version_is("0.35.0") and spec.draft_early_exit:
+    if not vllm_version_is("0.35.0") and getattr(spec, "draft_early_exit", False):
         raise ValueError(
             "draft_early_exit is not supported on Ascend NPU: draft early exit "
             "relies on CUDA graph WHILE nodes and symmetric-memory collectives. "
