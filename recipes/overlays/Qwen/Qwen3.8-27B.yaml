@@ -323,13 +323,13 @@ presets:
   # All instances inherit the role's devices list. Pass through a separate
   # mask from each Prefill shell and pin only the single Decode instance.
   ascend_a3_3p1d:
-    label: A3 W8A8 3P1D (one host, manual Prefill devices)
+    label: A3 W8A8C8 3P1D (one host, manual Prefill devices)
     description: >-
       Use one A3 host and the same IP for all four workers. Before starting
       each Prefill, export ASCEND_RT_VISIBLE_DEVICES in a separate shell.
       Assign NPUs 8–9, 10–11 and 12–13 to Prefill and 14–15 to Decode.
     hardware: ascend_910c
-    variants: [ascend_w8a8]
+    variants: [ascend_w8a8c8]
     strategy: pd_cluster
     shared_node: false
     router_port: 8199
@@ -342,14 +342,21 @@ presets:
         pd_router: ascend
         pd_connector: mooncake_ascend
         kv_offload: 'off'
-      features: { spec_decoding: true, reasoning: false, encoder_parallel: false }
+      features: { reasoning: false, encoder_parallel: false }
     remove_args: ['--enable-prefix-caching', '--mm-processor-cache-gb', '--mm-processor-cache-type']
-    args: ['--no-enable-prefix-caching']
-    env: &pd_env
-      OMP_NUM_THREADS: '1'
-      HCCL_IF_IP: 127.0.0.1
-      ASCEND_BUFFER_POOL: '0:0'
-      NETWORK_CARD_NAME: $IFACE_NAME
+    args:
+      - '--no-enable-prefix-caching'
+      - '--distributed-executor-backend'
+      - mp
+      - '--no-disable-hybrid-kv-cache-manager'
+    env:
+      <<: &pd_env
+        OMP_NUM_THREADS: '1'
+        HCCL_IF_IP: 127.0.0.1
+        ASCEND_BUFFER_POOL: '0:0'
+        NETWORK_CARD_NAME: $IFACE_NAME
+      VLLM_KV_CACHE_LAYOUT: HND
+      HCCL_BUFFSIZE: '1024'
     roles:
       prefill:
         nodes: 1
@@ -363,6 +370,8 @@ presets:
         remove_args: ['--compilation-config']
         args: ['--max-num-batched-tokens', '66000', '--max-num-seqs', '8', '--enforce-eager']
         json_args:
+          --additional-config:
+            enable_flashcomm1: true
           --kv-transfer-config: &mooncake_v1
             kv_connector: MooncakeConnectorV1
             kv_buffer_device: npu
@@ -386,7 +395,8 @@ presets:
         env: { TASK_QUEUE_ENABLE: '1' }
         args: ['--port', '8088', '--max-num-batched-tokens', '512', '--gpu-memory-utilization', '0.90']
         json_args:
-          --additional-config: &recompute
+          --additional-config:
+            enable_flashcomm1: true
             scheduler_config: { recompute_scheduler_enable: true }
           --compilation-config:
             cudagraph_mode: FULL_DECODE_ONLY
@@ -483,7 +493,8 @@ presets:
         devices: [4]
         args: ['--port', '10000', '--max-num-seqs', '64']
         json_args:
-          --additional-config: *recompute
+          --additional-config: &recompute
+            scheduler_config: { recompute_scheduler_enable: true }
           --compilation-config:
             cudagraph_mode: FULL_DECODE_ONLY
             cudagraph_capture_sizes: [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 148, 152, 156, 160, 164, 168, 172, 176, 180, 184, 188, 192, 196, 200, 204, 208, 212, 216, 220, 224, 228, 232, 236, 240, 244, 248, 252, 256]
@@ -549,7 +560,8 @@ guide_sections:
     with TP2 and AIV on RC1. For long prompts, select **W8A8C8 INT8** and follow
     the [single-node INT8 KV cache section](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment)
     in the matching single-node preset. This option uses a later 0.34 build and
-    requires separate W8A8C8 weights. Keep A3 3P1D on W8A8.
+    requires separate W8A8C8 weights. The A3 3P1D preset uses the same
+    W8A8C8 INT8 weights.
 
     On 950DT and 950PR (single-NPU or 8x profiles), use
     [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)
