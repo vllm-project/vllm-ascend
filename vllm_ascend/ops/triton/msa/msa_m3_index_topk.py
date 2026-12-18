@@ -429,50 +429,50 @@ def _merge_index_pages_kernel(
     tokens,
     first_head,
     query_len,
-    HEADS: tl.constexpr,
-    K: tl.constexpr,
-    N: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    TOPK: tl.constexpr,
+    NUM_CANDIDATES: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
-    INIT: tl.constexpr,
-    LOCAL: tl.constexpr,
+    INIT_BLOCKS: tl.constexpr,
+    LOCAL_BLOCKS: tl.constexpr,
     SENTINEL: tl.constexpr,
 ):
     # Read this rank's heads directly from [peer, head, token, candidate, pair].
     row = tl.program_id(0)
     token = row % tokens
-    col = tl.arange(0, N)
-    offset = ((col // K * HEADS + first_head) * tokens + row) * (2 * K) + col % K * 2
+    col = tl.arange(0, NUM_CANDIDATES)
+    offset = ((col // TOPK * NUM_HEADS + first_head) * tokens + row) * (2 * TOPK) + col % TOPK * 2
     ids = tl.load(pairs_ptr + offset).to(tl.float32)
     scores = tl.load(pairs_ptr + offset + 1).to(tl.float32, bitcast=True)
 
     length = tl.load(seq_lens_ptr + token // query_len)
     visible = tl.maximum(length - query_len + token % query_len + 1, 0)
     pages = (visible + PAGE_SIZE - 1) // PAGE_SIZE
-    recent = tl.maximum(pages - LOCAL, 0)
-    initial = tl.minimum(tl.minimum(recent, INIT), K)
-    forced = initial + tl.minimum(pages - recent, K - initial)
-    needed = tl.minimum(pages, K) - forced
+    recent = tl.maximum(pages - LOCAL_BLOCKS, 0)
+    initial = tl.minimum(tl.minimum(recent, INIT_BLOCKS), TOPK)
+    forced = initial + tl.minimum(pages - recent, TOPK - initial)
+    num_needed = tl.minimum(pages, TOPK) - forced
 
     # Select by score, resolving only the cutoff tie by ascending global page ID.
     # Each better score consumes one slot before the tied pages in the second sort.
     ordered = tl.extra.cann.extension.sort(scores, dim=0, descending=True)
-    boundary = tl.max(tl.where(col == needed - 1, ordered, -float("inf")), axis=0)
-    priority = tl.where(scores > boundary, -1.0, tl.where(scores == boundary, ids, SENTINEL))
+    cutoff_score = tl.max(tl.where(col == num_needed - 1, ordered, -float("inf")), axis=0)
+    priority = tl.where(scores > cutoff_score, -1.0, tl.where(scores == cutoff_score, ids, SENTINEL))
     ties = tl.extra.cann.extension.sort(priority, dim=0, descending=False)
-    last = tl.max(tl.where(col == needed - 1, ties, -1.0), axis=0)
-    chosen = (scores > boundary) | ((scores == boundary) & (ids <= last))
-    valid = chosen & (ids >= 0) & (ids < pages) & (needed > 0)
+    cutoff_id = tl.max(tl.where(col == num_needed - 1, ties, -1.0), axis=0)
+    chosen = (scores > cutoff_score) | ((scores == cutoff_score) & (ids <= cutoff_id))
+    valid = chosen & (ids >= 0) & (ids < pages) & (num_needed > 0)
 
     # Packing excluded forced pages. The FP32 sentinel (2**24) sorts padding
     # after all valid page IDs while preserving exact integer comparisons.
-    must = tl.where(col < initial, col, recent + col - initial)
-    pair = tl.join(tl.where(valid, ids, SENTINEL), tl.where(col < forced, must.to(tl.float32), SENTINEL))
-    keys = tl.reshape(pair, (2 * N,))
+    forced_ids = tl.where(col < initial, col, recent + col - initial)
+    pair = tl.join(tl.where(valid, ids, SENTINEL), tl.where(col < forced, forced_ids.to(tl.float32), SENTINEL))
+    keys = tl.reshape(pair, (2 * NUM_CANDIDATES,))
     result = tl.extra.cann.extension.sort(keys, dim=0, descending=False)
-    dst = tl.arange(0, 2 * N)
-    keep = (dst < K) & (result < SENTINEL)
+    dst = tl.arange(0, 2 * NUM_CANDIDATES)
+    keep = (dst < TOPK) & (result < SENTINEL)
     tl.store(counts_ptr + row, tl.sum(keep.to(tl.int32), axis=0))
-    tl.store(indices_ptr + row * K + dst, tl.where(keep, result, -1.0).to(tl.int32), dst < K)
+    tl.store(indices_ptr + row * TOPK + dst, tl.where(keep, result, -1.0).to(tl.int32), dst < TOPK)
 
 
 def merge_index_pages(
@@ -508,12 +508,12 @@ def merge_index_pages(
         tokens,
         rank * local_heads,
         query_len,
-        HEADS=heads,
-        K=topk,
-        N=world_size * topk,
+        NUM_HEADS=heads,
+        TOPK=topk,
+        NUM_CANDIDATES=world_size * topk,
         PAGE_SIZE=SPARSE_BLOCK_SIZE,
-        INIT=init_blocks,
-        LOCAL=local_blocks,
+        INIT_BLOCKS=init_blocks,
+        LOCAL_BLOCKS=local_blocks,
         SENTINEL=float(FP32_INDEX_SENTINEL),
         multibuffer=False,
     )

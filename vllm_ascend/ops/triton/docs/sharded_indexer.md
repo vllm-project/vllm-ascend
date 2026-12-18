@@ -41,6 +41,20 @@
 - **Origin**: DCP candidate exchange developed for token-sharded QLI.
 - **Differences**: Exchanges exact candidates rather than token-history KV. Owner-local output removes a later remap; occupancy-based preparation and grouped merge bound work without chip-model dispatch.
 
+## MiniMax page filtering
+
+MiniMax M3 uses the shared unsorted pack with one page per stripe. Rows are
+ordered by head, then token. Each head reuses the same read-only local page
+limits. Pack drops local IDs at or above the token's limit and global IDs
+below `init_blocks` before writing the pairs. Passing either filter with
+`sort_candidates=True` raises `ValueError` so the fused sorting path cannot
+silently skip a filter.
+
+With page limits and TopK16, a 16 × 16 tile avoids padding to 256 columns.
+At 224 rows on 950DT, 16 rows per program amortized indexing and DMA setup
+better than 4 or 8 in the single-card tile sweep. Without page limits the
+shared pack keeps its existing tiling and sorting rules.
+
 ## Fused candidate sorting
 
 The radix key orders scores descending and local IDs ascending. The local-to-global ID map is strictly increasing within a rank, so mapping IDs after sorting preserves the tie order. Signed zeros share one sorting key while the original score payload is retained. Invalid candidates receive a negative-infinity score and are written with ID -1.

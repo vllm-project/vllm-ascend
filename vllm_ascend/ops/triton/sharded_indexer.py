@@ -10,8 +10,9 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 
 # Bound the paired-sort live set to the Kimi Top-K shape.
 MAX_FUSED_TOPK = 2048
-# Pack one M3 TopK16 row per tile row without padding to 256 columns.
+# Match M3 TopK16 to avoid masked work in the generic 256-column tile.
 TOPK16_PACK_COL_BLOCK = 16
+# Amortize indexing and DMA setup over multiple rows of short candidates.
 TOPK16_PACK_ROWS_PER_PROGRAM = 16
 PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
@@ -536,9 +537,13 @@ def pack_local_candidates(
     Zero denotes padding or an empty local prefix. Pack masks those rows
     before reading either candidate buffer. Positive lengths leave candidate
     filtering to the ID and score checks. Candidate inputs are read-only.
-    For unsorted head-major rows, contiguous INT32 page_limits[tokens] excludes
-    the local tail and init_blocks excludes the forced global prefix.
+    MiniMax passes head-major rows with rows = heads * tokens. Its read-only
+    contiguous INT32 page_limits[tokens] gives the exclusive local page bound
+    for each token. init_blocks excludes the forced global prefix. Both
+    filters require unsorted packing and are disabled by default.
     """
+    if sort_candidates and (page_limits is not None or init_blocks):
+        raise ValueError("Page filtering requires unsorted candidate packing")
     rows, _, topk = indices.shape
     if visible_lengths is not None and (
         visible_lengths.shape not in ((rows,), (rows, 1))
