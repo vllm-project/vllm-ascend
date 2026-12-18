@@ -11,6 +11,7 @@ import torch
 from vllm.config import ParallelConfig
 from vllm.logger import logger
 
+from vllm_ascend import envs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
@@ -99,6 +100,45 @@ def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
     return read_memcache_local_settings(_MEMCACHE_PROTOCOL_KEY, reject_duplicates=reject_duplicates).get(
         _MEMCACHE_PROTOCOL_KEY
     )
+
+
+def resolve_memcache_get_stream(
+    store: Any, *, stream: bool | None, async_get: bool | None, eligible: bool
+) -> tuple[bool, int]:
+    """Resolve the GET mode before any device waits. None means automatic."""
+    if stream is False or (stream is None and async_get is False):
+        return False, 0
+    if "stream:" not in (store.batch_copy.__doc__ or ""):
+        if stream or async_get:
+            raise RuntimeError("memcache_load_stream requires a stream-aware Memcache wheel")
+        logger.warning("Memcache lacks the stream API. Using synchronous layerwise GETs.")
+        return False, 0
+    if async_get is not False and eligible:
+        import memcache_hybrid
+
+        flag = getattr(memcache_hybrid, "MMC_GET_ASYNC_ON_STREAM", 0)
+        # Only auto-select async DMA when host registration was requested.
+        if flag and (async_get or envs.MF_PIN_HOST_SHM):
+            try:
+                protocol = _get_memcache_protocol(reject_duplicates=True)
+            except (OSError, ValueError) as exc:
+                if async_get:
+                    raise
+                logger.warning("Cannot verify Memcache protocol (%s). Using synchronous layerwise GETs.", exc)
+                return bool(stream), 0
+            if protocol == "host_shm":
+                return True, flag
+        if async_get and not flag:
+            raise RuntimeError("memcache_async_get requires MMC_GET_ASYNC_ON_STREAM")
+    if async_get:
+        raise ValueError("Async GET requires eager host_shm without KVPP or shared sources")
+    if async_get is None and eligible:
+        logger.warning(
+            "Using synchronous Memcache GETs. Automatic async GET requires host_shm, "
+            "MF_PIN_HOST_SHM=1 and MMC_GET_ASYNC_ON_STREAM."
+        )
+    # An explicitly requested stream also supports synchronous batch_copy.
+    return bool(stream), 0
 
 
 def require_hisparse_host_tcp() -> None:

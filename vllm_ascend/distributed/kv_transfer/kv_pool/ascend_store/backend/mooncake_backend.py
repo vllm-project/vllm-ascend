@@ -790,10 +790,9 @@ class MooncakeBackend(Backend):
     def batch_get_start(self, keys: list[str]) -> list[int]:
         return self._call_layerwise_batch("batch_get_session_start", keys, keys)
 
-    def validate_stream_reads(self) -> None:
+    def supports_stream_reads(self) -> bool:
         self.ensure_initialized()
-        if not callable(getattr(self.store, "batch_get_into_multi_buffer_ranges_on_stream", None)):
-            raise RuntimeError("mooncake_load_stream requires the TENT stream-aware Mooncake Store")
+        return callable(getattr(self.store, "batch_get_into_multi_buffer_ranges_on_stream", None))
 
     def batch_copy_get_on_stream(
         self,

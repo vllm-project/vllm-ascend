@@ -1250,11 +1250,17 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
         addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
         size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
-        if self.external_slot_release_waiter is not None:
-            self.external_slot_release_waiter(layer_id)
-        if self._async_get_flag:
-            if data.completion is None or self.external_slot_release_waiter is not None:
-                raise RuntimeError("Async GET requires a layer-owned completion and exclusive slot ownership")
+        # MultiConnector may install a slot owner after the receiver starts.
+        # Never submit async writes to an externally managed slot.
+        waiter = self.external_slot_release_waiter
+        stream, async_flag = self._load_stream_handle, self._async_get_flag
+        if waiter is not None:
+            waiter(layer_id)
+            if async_flag:
+                stream, async_flag = 0, 0
+        if async_flag:
+            if data.completion is None:
+                raise RuntimeError("Async GET requires a layer-owned completion")
             # Even a failed batch may already have submitted some shards.
             self._pending_get_stream = data.completion.producer_stream
         res = self._batch_copy(
@@ -1263,8 +1269,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             size_array,
             1,
             uses_scheduler_lease=data.uses_scheduler_lease,
-            stream=self._load_stream_handle,
-            async_get_flag=self._async_get_flag,
+            stream=stream,
+            async_get_flag=async_flag,
         )
         if layer_id <= 2 or res != 0:
             logger.debug(

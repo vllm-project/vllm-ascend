@@ -123,20 +123,20 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
         backend_name = extra_config.get("backend", "mooncake").lower()
-        self._mooncake_load_stream = extra_config.get("mooncake_load_stream", False)
-        if not isinstance(self._mooncake_load_stream, bool):
-            raise ValueError("mooncake_load_stream must be a boolean")
-        if self._mooncake_load_stream and (backend_name != "mooncake" or not use_layerwise):
+        # Only omitted options on the selected layerwise backend are automatic.
+        for option in ("mooncake_load_stream", "memcache_load_stream", "memcache_async_get"):
+            if option in extra_config and not isinstance(extra_config[option], bool):
+                raise ValueError(f"{option} must be a boolean")
+        mooncake = use_layerwise and backend_name == "mooncake"
+        memcache = use_layerwise and backend_name == "memcache"
+        self._mooncake_load_stream = extra_config.get("mooncake_load_stream", None if mooncake else False)
+        self._memcache_load_stream_enabled = extra_config.get("memcache_load_stream", None if memcache else False)
+        self._memcache_async_get = extra_config.get("memcache_async_get", None if memcache else False)
+        if self._mooncake_load_stream and not mooncake:
             raise ValueError("mooncake_load_stream requires layerwise Mooncake")
-        self._memcache_load_stream_enabled = extra_config.get("memcache_load_stream", False)
-        if not isinstance(self._memcache_load_stream_enabled, bool):
-            raise ValueError("memcache_load_stream must be a boolean")
-        if self._memcache_load_stream_enabled and (backend_name != "memcache" or not use_layerwise):
+        if self._memcache_load_stream_enabled and not memcache:
             raise ValueError("memcache_load_stream requires layerwise Memcache")
-        self._memcache_async_get = extra_config.get("memcache_async_get", False)
-        if not isinstance(self._memcache_async_get, bool) or (
-            self._memcache_async_get and not self._memcache_load_stream_enabled
-        ):
+        if self._memcache_async_get and self._memcache_load_stream_enabled is False:
             raise ValueError("memcache_async_get requires memcache_load_stream=true")
         self.layerwise_backend = get_backend_class(backend_name)
         self.layerwise_data_plane = (
@@ -567,6 +567,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """
         if not (self.use_layerwise_transfer or self.layerwise_offload):
             return False
+        if getattr(self, "_memcache_async_get", False):
+            raise ValueError("memcache_async_get requires exclusive slot ownership")
         self.external_slot_release_waiter = waiter
         # The receive thread snapshots the waiter at construction; if it is
         # already running, hand the waiter over directly so a late
@@ -589,46 +591,42 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         load_done_stream = torch.npu.SyncLaunchStream()
         load_stream_handle = 0
         async_flag = 0
-        if getattr(self, "_memcache_load_stream_enabled", False):
-            # The experimental pybind wheel exposes the keyword in its overload docs.
-            # Reject a legacy wheel before any consumer waits are submitted.
-            if "stream:" not in (self.m_store.store.batch_copy.__doc__ or ""):
-                raise RuntimeError("memcache_load_stream requires a stream-aware Memcache wheel")
-            # Keep the owner alive and resolve the native handle before any queued waits.
-            if self._memcache_async_get:
-                from memcache_hybrid import MMC_GET_ASYNC_ON_STREAM
+        memcache_stream = getattr(self, "_memcache_load_stream_enabled", False)
+        mooncake_stream = getattr(self, "_mooncake_load_stream", False)
+        eligible = (
+            self.vllm_config.model_config.enforce_eager
+            and not self.use_kvpp
+            and not self.has_shared_kv
+            and self.external_slot_release_waiter is None
+        )
+        if memcache_stream is not False:
+            from ..backend.memcache_backend import resolve_memcache_get_stream
 
-                from ..backend.memcache_backend import _get_memcache_protocol
+            memcache_stream, async_flag = resolve_memcache_get_stream(
+                self.m_store.store, stream=memcache_stream, async_get=self._memcache_async_get, eligible=eligible
+            )
+        elif mooncake_stream is not False:
+            eligible = eligible and not self.layerwise_offload
+            if mooncake_stream and not eligible:
+                raise ValueError("Mooncake stream reads require eager mode without reuse, KVPP or shared KV")
+            supported = eligible and self.m_store.supports_stream_reads()
+            if eligible and not supported:
+                if mooncake_stream:
+                    raise RuntimeError("mooncake_load_stream requires the TENT stream-aware Mooncake Store")
+                logger.warning("Mooncake lacks the stream API. Using synchronous layerwise GETs.")
+            self._mooncake_load_stream = mooncake_stream = supported
 
-                if (
-                    _get_memcache_protocol() != "host_shm"
-                    or self.use_kvpp
-                    or self.has_shared_kv
-                    or self.external_slot_release_waiter is not None
-                    or not self.vllm_config.model_config.enforce_eager
-                ):
-                    raise ValueError("Async GET requires eager host_shm without KVPP or shared sources")
-                async_flag = MMC_GET_ASYNC_ON_STREAM
-            # Order completion records on the same native stream as all GET shards.
+        # Resolve handles before queued waits. Async copies and completion records
+        # must share one native stream, including the Memcache fan-in.
+        if memcache_stream:
             self._memcache_load_stream = load_done_stream if async_flag else torch.npu.Stream()
             load_stream_handle = self._memcache_load_stream.npu_stream
-            if not load_stream_handle:
-                raise RuntimeError("Failed to get a dedicated Memcache load stream")
             logger.info("Memcache layer GET stream enabled, async flag=%d", async_flag)
-        mooncake_stream = getattr(self, "_mooncake_load_stream", False)
-        if mooncake_stream:
-            if (
-                self.use_kvpp
-                or self.has_shared_kv
-                or self.layerwise_offload
-                or self.external_slot_release_waiter is not None
-                or not self.vllm_config.model_config.enforce_eager
-            ):
-                raise ValueError("Mooncake stream reads require eager mode without reuse, KVPP or shared KV")
-            self.m_store.validate_stream_reads()
+        elif mooncake_stream:
             load_stream_handle = load_done_stream.npu_stream
-            if not load_stream_handle:
-                raise RuntimeError("Expected a dedicated Mooncake load stream")
+            logger.info("Mooncake layer GET stream enabled")
+        if (memcache_stream or mooncake_stream) and not load_stream_handle:
+            raise RuntimeError("Failed to get a dedicated layerwise GET stream")
         load_wait_stream = torch.npu.Stream()
         self._layer_load_completions = {
             layer_id: LayerLoadCompletion(

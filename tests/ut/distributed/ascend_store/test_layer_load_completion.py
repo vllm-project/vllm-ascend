@@ -1928,6 +1928,27 @@ def test_non_reuse_async_get_drains_before_lease_release(last_layer, copy_result
     assert receiver._pending_get_stream is None
 
 
+def test_late_slot_waiter_forces_synchronous_get_before_record():
+    receiver = make_receiver()
+    receiver._async_get_flag = 2
+    receiver._load_stream_handle = 1234
+    task = make_multi_group_load(receiver, False, (0,))
+    order = []
+    receiver.external_slot_release_waiter = lambda layer: order.append(("release", layer))
+
+    def copy(*args, **kwargs):
+        order.append(("get", kwargs["stream"], kwargs["async_get_flag"]))
+        return 0
+
+    receiver._batch_copy = copy
+    task.completion.record.side_effect = lambda: order.append(("record",))
+    receiver.request_queue.put(task)
+    with patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)):
+        receiver._handle_request(receiver.request_queue.get())
+    assert order == [("release", 0), ("get", 0, 0), ("record",)]
+    assert receiver._pending_get_stream is None
+
+
 def test_async_get_sync_failure_does_not_publish_completion():
     receiver = make_receiver()
     receiver._async_get_flag = 2

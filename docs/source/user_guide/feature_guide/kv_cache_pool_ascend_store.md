@@ -642,6 +642,17 @@ for n in 0 1 2 3; do
 done
 ```
 
+#### Layerwise Mooncake GET stream
+
+With `backend="mooncake"` and `use_layerwise=true`, AscendStore automatically
+uses a dedicated NPU stream when the Store provides
+`batch_get_into_multi_buffer_ranges_on_stream` and the worker runs in eager
+mode without buffer reuse, KVPP, shared KV or external slot management.
+Other configurations retain synchronous GETs. Set `mooncake_load_stream=false`
+in `kv_connector_extra_config` to opt out, or set it to `true` to require the
+stream API and fail startup on incompatible configurations. Individual
+transfers may still complete synchronously depending on the transport.
+
 #### Mooncake Host Segment Registration with Huge Pages (MC_STORE_USE_HUGEPAGE)
 
 > The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the FabricMem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. A5 (950PR&950DT) does not need it — A5 host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance (see the cleanup guidance above) — so it is not recommended on A5.
@@ -827,26 +838,28 @@ pip install "memfabric-hybrid>=1.3.0"
 pip install "memcache-hybrid>=1.3.0"
 ```
 
-##### Optional dedicated stream for layerwise GETs
+##### Dedicated stream for layerwise GETs
 
-The standard installation above is sufficient for the default GET path.
-The following experimental options require compatible Memcache and MemFabric
-builds that support a caller-provided NPU stream. Set them in
-`AscendStoreConnector`'s `kv_connector_extra_config` with `backend` set to
-`"memcache"` and `use_layerwise` set to `true`.
+With `backend="memcache"` and `use_layerwise=true`, omit both options in
+`kv_connector_extra_config` for automatic selection. AscendStore enables
+asynchronous GETs in eager `host_shm` mode when the Memcache binding accepts
+`stream`, exposes `MMC_GET_ASYNC_ON_STREAM`, and `MF_PIN_HOST_SHM=1` is set.
+Set this MemFabric flag before starting the service. It requests host buffer
+registration during initialization. Use a compatible MemFabric build.
+This path supports both independent and reused buffers.
+KVPP, shared KV sources and external slot management disable automatic selection.
 
 | Option | Type | Default | Behavior |
 | --- | --- | --- | --- |
-| `memcache_load_stream` | Boolean | `false` | Pass a dedicated stream to `batch_copy` for GETs. The binding must accept the `stream` keyword. |
-| `memcache_async_get` | Boolean | `false` | Allow GET submission to return before the device finishes copying. Requires `memcache_load_stream` and the `MMC_GET_ASYNC_ON_STREAM` flag in `memcache_hybrid`. |
+| `memcache_load_stream` | Boolean | Automatic | Set to `false` to disable the dedicated GET stream. Set to `true` to require a stream-aware binding. |
+| `memcache_async_get` | Boolean | Automatic | Set to `false` to keep synchronous GETs. Set to `true` to require asynchronous GETs with registered host buffers. |
 
-For asynchronous GETs, use `host_shm` and `--enforce-eager`. Ensure that
-MemFabric registers the host buffers for asynchronous DMA before use.
-The experimental MemFabric build tested here uses `MF_PIN_HOST_SHM=1`.
-Each layer waits for its own copy before reading KV. Both regular pooling
-and shared-buffer reuse are supported. Leave asynchronous GETs disabled for KVPP, shared KV
-sources and connectors that manage slot release externally. Omit both
-options to keep the default behavior. Neither option changes PUTs.
+If automatic selection is unavailable, GETs remain synchronous. To request
+a dedicated stream with synchronous GETs, set `memcache_load_stream=true`
+and `memcache_async_get=false`. The combination `memcache_load_stream=false`
+and `memcache_async_get=true` is invalid. Explicitly enabling asynchronous
+GETs assumes the host buffers are already registered for DMA, even when
+`MF_PIN_HOST_SHM` is unset. These options do not change PUTs.
 
 #### Step 3: Configure Memcache Config File
 
@@ -1064,7 +1077,7 @@ When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-S
 
     `use_layerwise` can be set to `true` to enable per-layer KV access, supported by both the Mooncake and Memcache backends. Decode nodes can use it with `save_decode_cache` to save generated KV. Set `enable_lookup: true` separately if Decode should load from the pool.
 
-    With Memcache or Mooncake and `use_layerwise=true`, the receiver prefetches layer KV in the background. Before dispatching a layer, the host waits until its GET finishes and the receiver submits the NPU completion record; the compute stream then waits on that record. This applies to eager execution and PIECEWISE graph execution; `--enforce-eager` is not required. Single and multiple KV cache groups support this path: a layer is released only after all its groups finish loading. Both independent KV buffers and cross-layer HBM buffer reuse support this path. KVPP also retains a host completion notification before broadcasting loaded KV. With independent single-group Memcache buffers, failed loads still report invalid blocks for recomputation; unexpected GET exceptions are reported before this step's transfer results are returned. With multiple groups, detected load failures and load/save-hook errors terminate the worker before it can continue with incomplete KV or state. Mooncake range-load failures also terminate the worker before releasing the affected layer's computation, and pending range GETs finish before their read sessions close. With reused buffers, the receive thread still waits for the old layer's save and computation before restoring KV into its buffer. Any PUT/GET failure detected while restoring reused buffers terminates the worker before releasing the affected layer's computation; an interrupted forward with pending reuse loads also terminates the worker. Failures in the NPU load event protocol terminate the worker to avoid leaving inference or shutdown waiting indefinitely.
+    With Memcache or Mooncake and `use_layerwise=true`, the receiver prefetches layer KV in the background. The compute stream waits for pending layer transfers through NPU events. A synchronous GET that has already finished needs no device wait. This applies to eager execution and PIECEWISE graph execution; `--enforce-eager` is not required. Single and multiple KV cache groups support this path: a layer is released only after all its groups finish loading. Both independent KV buffers and cross-layer HBM buffer reuse support this path. KVPP also retains a host completion notification before broadcasting loaded KV. With independent single-group Memcache buffers, failed loads still report invalid blocks for recomputation; unexpected GET exceptions are reported before this step's transfer results are returned. With multiple groups, detected load failures and load/save-hook errors terminate the worker before it can continue with incomplete KV or state. Mooncake range-load failures also terminate the worker before releasing the affected layer's computation, and pending range GETs finish before their read sessions close. With reused buffers, the receive thread still waits for the old layer's save and computation before restoring KV into its buffer. Any PUT/GET failure detected while restoring reused buffers terminates the worker before releasing the affected layer's computation; an interrupted forward with pending reuse loads also terminates the worker. Failures in the NPU load event protocol terminate the worker to avoid leaving inference or shutdown waiting indefinitely.
 
     At the step boundary, used load events are reset on their consumer streams, which are synchronized before those events are reused. Saves are normally submitted through `save_kv_layer()` at the layer-end boundary. For eager Memcache layerwise execution without shared KV sources, the final local non-recurrent layer can submit its save before attention to overlap the transfer with computation. The sender waits for the layer's NPU event before reading KV. With reused buffers, the receiver also waits for the old layer's save to finish before restoring the next layer into the same buffer. Pending saves finish before the next step reuses their HBM pages.
 

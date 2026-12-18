@@ -352,6 +352,87 @@ def make_worker(
     return worker
 
 
+@pytest.mark.parametrize(
+    "backend,options,expected_handle,expected_flag",
+    [
+        ("memcache", {}, 1234, 2),
+        ("memcache", {"reuse": True}, 1234, 2),
+        ("memcache", {"memcache_load_stream": False}, 0, 0),
+        ("memcache", {"memcache_async_get": True}, 1234, 2),
+        ("memcache", {"memcache_load_stream": True, "memcache_async_get": False}, 5678, 0),
+        ("memcache", {"memcache_async_get": False}, 0, 0),
+        ("memcache", {"memcache_load_stream": True, "legacy": True}, "stream-aware Memcache", 0),
+        ("memcache", {"memcache_async_get": True, "no_flag": True}, "MMC_GET_ASYNC_ON_STREAM", 0),
+        ("memcache", {"legacy": True}, 0, 0),
+        ("memcache", {"no_flag": True}, 0, 0),
+        ("memcache", {"unpinned": True}, 0, 0),
+        ("memcache", {"protocol": "host_tcp"}, 0, 0),
+        ("mooncake", {}, 1234, 0),
+        ("mooncake", {"reuse": True}, 0, 0),
+        ("mooncake", {"mooncake_load_stream": True, "legacy": True}, "stream-aware Mooncake", 0),
+        ("mooncake", {"legacy": True}, 0, 0),
+        ("mooncake", {"mooncake_load_stream": False}, 0, 0),
+    ]
+    + [
+        (backend, {guard: True}, 0, 0)
+        for backend in ("memcache", "mooncake")
+        for guard in ("graph", "kvpp", "shared", "external")
+    ],
+)
+def test_layerwise_load_stream_selection(request, monkeypatch, backend, options, expected_handle, expected_flag):
+    helper = unittest.TestCase()
+    request.addfinalizer(helper.doCleanups)
+    worker = make_worker(
+        helper,
+        kv_role="kv_consumer",
+        use_layerwise=True,
+        enforce_eager=not options.get("graph"),
+        extra_config={
+            "backend": backend,
+            **{k: v for k, v in options.items() if k.startswith(("mooncake_", "memcache_"))},
+        },
+    )
+    worker.page_size_bytes = 64
+    worker._build_group_layer_builders = MagicMock(return_value=[])
+    worker.use_kvpp = bool(options.get("kvpp"))
+    worker.has_shared_kv = bool(options.get("shared"))
+    worker.layerwise_offload = bool(options.get("reuse"))
+    worker.external_slot_release_waiter = MagicMock() if options.get("external") else None
+    worker.m_store.supports_stream_reads.return_value = not options.get("legacy")
+    worker.m_store.store.batch_copy = SimpleNamespace(__doc__="" if options.get("legacy") else "stream: int")
+    monkeypatch.setenv("MF_PIN_HOST_SHM", "0" if options.get("unpinned") else "1")
+    sdk = SimpleNamespace() if options.get("no_flag") else SimpleNamespace(MMC_GET_ASYNC_ON_STREAM=2)
+    root = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
+    with (
+        patch.dict("sys.modules", {"memcache_hybrid": sdk}),
+        patch(
+            f"{root}.backend.memcache_backend._get_memcache_protocol", return_value=options.get("protocol", "host_shm")
+        ),
+        patch(f"{root}.layerwise.pool_worker.KVCacheStoreLayerRecvingThread") as receiver,
+        patch.object(torch.npu, "SyncLaunchStream") as producer,
+        patch.object(torch.npu, "Stream") as stream,
+    ):
+        producer.return_value.npu_stream = 1234
+        stream.return_value.npu_stream = 5678
+        if isinstance(expected_handle, str):
+            with pytest.raises(RuntimeError, match=expected_handle):
+                worker._start_kv_transfer_threads()
+            receiver.assert_not_called()
+            return
+        receiver.return_value.start.side_effect = lambda: receiver.call_args.args[6].set()
+        worker._start_kv_transfer_threads()
+
+    if options.get("memcache_async_get"):
+        with pytest.raises(ValueError, match="exclusive slot ownership"):
+            worker.set_external_slot_release_waiter(MagicMock())
+        assert worker.external_slot_release_waiter is None
+    assert receiver.call_args.kwargs["load_stream_handle"] == expected_handle
+    assert receiver.call_args.kwargs["async_get_flag"] == expected_flag
+    assert worker._mooncake_load_stream is (backend == "mooncake" and expected_handle != 0)
+    for completion in worker._layer_load_completions.values():
+        assert completion._async_get is (expected_handle == 1234)
+
+
 @pytest.mark.parametrize("retention_interval", [None, 0, 4096])
 @pytest.mark.parametrize("partial_hits", [False, True])
 def test_cache_coordinator_uses_kv_cache_config_retention_interval(retention_interval, partial_hits):
