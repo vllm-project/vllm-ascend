@@ -304,7 +304,7 @@ def _clear_bincount_kernel(
     total = num_requests * row_tiles
     lo = pid * total // programs
     hi = (pid + 1) * total // programs
-    for entry in range(lo // row_tiles, tl.cdiv(hi, row_tiles)):
+    for entry in range(lo // row_tiles, tl.cdiv(hi, row_tiles)):  # type: tl.tensor
         row = tl.load(mapping_ptr + entry).to(tl.int64)
         first = tl.maximum(lo - entry * row_tiles, 0) * BLOCK
         end = tl.minimum((hi - entry * row_tiles) * BLOCK, vocab_size)
