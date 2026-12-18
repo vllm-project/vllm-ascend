@@ -168,20 +168,7 @@ class AscendPCPManager(PCPManager):
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
 
-        # vLLM #53515 made the PCP-local buffers persistent and uses them for
-        # graph capture. Preserve that ownership while providing the extra CPU
-        # and NumPy sequence-length views required by AscendInputBatch.
         if max_num_reqs is not None and max_num_tokens is not None:
-            self._input_buffers = AscendInputBuffers(
-                max_num_reqs=2 * max_num_reqs,
-                max_num_tokens=max_num_tokens,
-                device=device,
-            )
-            # The upstream PCP manager copies exactly max_num_reqs + 1
-            # offsets into the whole query_start_loc tensor. AscendInputBuffers
-            # normally reserves one additional FIA padding slot, but PCP never
-            # uses that slot; expose the exact upstream-sized view here.
-            self._input_buffers.query_start_loc = self._input_buffers.query_start_loc[:-1]
             # Global draft input rows overwritten while the rank-local draft
             # prefill inputs are staged; restore_draft_prefill copies them back.
             # Each active stash slice is copied in full before it is read.

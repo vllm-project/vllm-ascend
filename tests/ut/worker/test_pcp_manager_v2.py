@@ -281,6 +281,7 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
         patch("vllm_ascend.worker.v2.pcp_manager.update_cos_sin"),
     ):
         dummy = AscendInputBatch.make_dummy(2, 2 * query_len, manager.input_buffers, max_query_len=query_len)
+        np.testing.assert_array_equal(dummy.seq_lens_np, [query_len, query_len])
         captured = manager.build_attention_context(dummy, (), torch.empty(1, 4 * query_len, dtype=torch.int64))
         batch = AscendInputBatch.make_dummy(3, 3 * query_len, manager.global_input_buffers, max_query_len=query_len)
     batch.is_dummy = False
@@ -413,9 +414,7 @@ class TestPCPConfiguration(TestCase):
                 )
                 manager.set_runner_state(config, KVCacheConfig(0, [], []), buffers)
                 local = manager.input_buffers
-                self.assertIsInstance(local, AscendInputBuffers)
                 self.assertEqual(local.max_num_reqs, 14)
-                self.assertEqual(local.seq_lens_np.shape, (14,))
                 self.assertEqual(local.query_start_loc.shape, (15,))
                 desc = BatchExecutionDescriptor(mode, local_reqs * width, local_reqs, width)
                 self.assertEqual(manager.get_global_graph_num_reqs(desc), expected)
