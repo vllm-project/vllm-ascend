@@ -2,173 +2,41 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Single-node DP/TP sleep for drivers that cannot checkpoint a live NPU context."""
 
-import ctypes
-import hashlib
-import os
-import tempfile
+import threading
 import time
 from concurrent.futures import Future
 from copy import copy
-from pathlib import Path
+from datetime import timedelta
 
-import torch
+from vllm import envs
 from vllm.distributed.utils import create_tcp_store, get_cached_tcp_store_client
 from vllm.logger import logger
-from vllm.platforms import current_platform
 from vllm.v1.executor.abstract import SLEEP_TAGS, Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
 from vllm_ascend.ascend_config import init_ascend_config
-from vllm_ascend.model_loader.weight_state import collect_transferable_tensors
-
-
-class _HBMInfo(ctypes.Structure):
-    # dcmi_interface_api.h: struct dcmi_hbm_info. Both counters are in MiB.
-    _fields_ = [
-        ("memory_size", ctypes.c_uint64),
-        ("freq", ctypes.c_uint),
-        ("memory_usage", ctypes.c_uint64),
-        ("temp", ctypes.c_int),
-        ("bandwidth", ctypes.c_uint),
-    ]
-
-
-class _HBMMonitor:
-    """Read DCMI from the engine without opening an NPU runtime context."""
-
-    def __init__(self, device_ids: list[int]):
-        self.lib = ctypes.CDLL("libdcmi.so")
-        if self.lib.dcmi_init():
-            raise RuntimeError("Cannot initialize DCMI for NPU checkpoint")
-        self.devices = []
-        for logical in device_ids:
-            card, chip = ctypes.c_int(), ctypes.c_int()
-            if self.lib.dcmi_get_card_id_device_id_from_logicid(ctypes.byref(card), ctypes.byref(chip), logical):
-                raise RuntimeError(f"Cannot resolve DCMI device {logical}")
-            self.devices.append((card.value, chip.value))
-        self.idle = self.read()
-        logger.info("Pre-worker HBM usage (MiB) for devices %s: %s", device_ids, self.idle)
-
-    def read(self):
-        result = []
-        for card, chip in self.devices:
-            info = _HBMInfo()
-            if self.lib.dcmi_get_device_hbm_info(card, chip, ctypes.byref(info)):
-                raise RuntimeError(f"Cannot read HBM usage on card {card}, chip {chip}")
-            result.append(info.memory_usage)
-        return result
-
-    def wait_for_release(self):
-        # A3 has two chips per card. Require two consecutive low readings:
-        # the driver may briefly allocate several GiB during asynchronous teardown.
-        deadline = time.monotonic() + 30
-        stable = 0
-        while True:
-            delta = [used - idle for used, idle in zip(self.read(), self.idle)]
-            stable = stable + 1 if max(delta) <= 5 else 0
-            if stable >= 2:
-                logger.info("HBM change after worker exit (MiB): %s", delta)
-                return
-            if time.monotonic() >= deadline:
-                # Another process (e.g. the trainer) can already own this memory.
-                logger.warning("Workers exited but HBM remains above baseline (MiB): %s", delta)
-                return
-            time.sleep(0.5)
-
-
-def _index_weights(worker):
-    # Hold live references for in-place updates. Walking the model again after
-    # profiling would include KV views with gaps and graph workspaces.
-    worker._sleep_weights = sorted(collect_transferable_tensors(worker.get_model(), processed_layout=True))
-    if not worker._sleep_weights:
-        raise RuntimeError("No NPU weights found for process sleep")
-
-
-def _storage_plan(tensors):
-    """Deduplicate tied storage and check the physical layout across workers."""
-    import torch_npu
-
-    layout = []
-    storage_ids = {}
-    regions = []
-    for name, tensor in tensors:
-        storage = tensor.untyped_storage()
-        ptr = storage.data_ptr()
-        if ptr not in storage_ids:
-            storage_ids[ptr] = len(regions)
-            regions.append((ptr, storage.nbytes()))
-        layout.append(
-            (
-                name,
-                storage_ids[ptr],
-                storage.nbytes(),
-                tensor.storage_offset(),
-                tuple(tensor.shape),
-                tuple(tensor.stride()),
-                str(tensor.dtype),
-                int(torch_npu.get_npu_format(tensor)),
-            )
-        )
-    return regions, hashlib.sha256(repr(layout).encode()).hexdigest()
-
-
-def _transfer(path: Path, tensors, restore: bool):
-    """Copy physical storage, including packed NZ weights, without TransData."""
-    from acl.rt import memcpy
-
-    regions, digest = _storage_plan(tensors)
-    manifest = path.with_suffix(".sha256")
-    size = sum(length for _, length in regions)
-    if restore:
-        if manifest.read_text() != digest or path.stat().st_size != size:
-            raise RuntimeError("Sleep checkpoint tensor layout mismatch")
-    else:
-        # Reserve tmpfs space up front. An unbacked mmap can SIGBUS mid-copy.
-        with path.open("xb") as f:
-            os.posix_fallocate(f.fileno(), 0, size)
-
-    buf = torch.from_file(str(path), shared=not restore, size=size, dtype=torch.uint8, device="cpu")
-    host = buf.data_ptr()
-    for device, length in regions:
-        # aclrtMemcpyKind: host to device = 1, device to host = 2.
-        rc = memcpy(device, length, host, length, 1) if restore else memcpy(host, length, device, length, 2)
-        if rc != 0:
-            raise RuntimeError(f"Sleep checkpoint copy failed with ACL error {rc}")
-        host += length
-    if not restore:
-        manifest.write_text(digest)
-    return size
-
-
-@torch.inference_mode()
-def _checkpoint_weights(worker, directory: str, restore: bool):
-    worker.synchronize_device()
-    size = _transfer(Path(directory) / str(worker.rank), worker._sleep_weights, restore)
-    worker.synchronize_device()
-    logger.info("Rank %d %s %d bytes of model state", worker.rank, "restored" if restore else "saved", size)
-
-
-def _release_resources(worker):
-    from vllm_ascend.device_allocator.camem import CaMemAllocator
-
-    # Unmap before exit. Otherwise the driver reclaims tens of GiB
-    # asynchronously after the last worker has already disappeared.
-    worker.synchronize_device()
-    worker.sleep_wakeup_manager.sleep()
-    worker.synchronize_device()
-    CaMemAllocator.get_instance().sleep(offload_tags=())
+from vllm_ascend.device_allocator.npu_process_checkpoint import NPUProcessCheckpoint
 
 
 class NPUCheckpointExecutor(Executor):
     """Keep the engine and scheduler alive while retiring all NPU workers."""
 
-    def _init_executor(self):
+    def _validate_config(self):
+        if self.model_config.is_multimodal_model or self.model_config.runner_type != "generate":
+            raise ValueError("NPU checkpoint requires a text generation model")
+        if self.model_config.sleep_mode_backend != "camem":
+            raise ValueError("NPU checkpoint requires the camem sleep backend")
         pc = self.parallel_config
         rl = init_ascend_config(self.vllm_config).rl_config
         if not (self.model_config.enable_sleep_mode and rl.enabled and rl.sleep_mode_extra_cleanup):
             raise ValueError("NPU checkpoint requires sleep mode, rl_config.enabled and sleep_mode_extra_cleanup")
         if (
             pc.nnodes != 1
+            or pc.pipeline_parallel_size != 1
+            or pc.prefill_context_parallel_size != 1
+            or pc.decode_context_parallel_size != 1
+            or pc.enable_elastic_ep
+            or pc.enable_fault_tolerance
             or pc.data_parallel_size_local != pc.data_parallel_size
             or pc.data_parallel_backend != "mp"
             or pc.data_parallel_external_lb
@@ -192,21 +60,18 @@ class NPUCheckpointExecutor(Executor):
             or self.cache_config.enable_extensible_kv_cache
         ):
             raise ValueError("NPU checkpoint does not support LoRA, draft models, external transfer or extensible KV")
-        self._snapshot = None
-        self._layout = None
+
+    def _init_executor(self):
+        self._validate_config()
+        self._lock = threading.RLock()
+        self._checkpoint = NPUProcessCheckpoint(self.parallel_config)
+        self._pool: MultiprocExecutor | None = None
+        self._layout: tuple[str, int] | None = None
         self._kv_configs = None
         self._callback = None
+        self._closed = False
         self._rebuilding = False
-        # Match NPUWorker.init_device. EngineCore receives the device shard
-        # before the worker installs its process-local platform mapping.
-        devices = pc.assigned_physical_gpu_ids
-        if devices is None:
-            local_dp = pc.data_parallel_rank_local
-            if local_dp is None:
-                local_dp = pc.data_parallel_index
-            start = local_dp * pc.world_size
-            devices = [current_platform.device_id_to_physical_device_id(start + i) for i in range(pc.world_size)]
-        self._hbm = _HBMMonitor(devices)
+        pc = self.parallel_config
         self._dp_store = None
         self._worker_store = None
         self._generation = 0
@@ -214,13 +79,15 @@ class NPUCheckpointExecutor(Executor):
             # The launcher's coordination store only lives through startup.
             # Use it once to bootstrap an engine-owned store across DP ranks.
             host = pc.data_parallel_master_ip
+            timeout = timedelta(seconds=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)
             startup = get_cached_tcp_store_client(host, pc._coord_store_port)
             if pc.data_parallel_rank == 0:
-                self._dp_store = create_tcp_store(host, 0, is_master=True, wait_for_workers=False)
+                self._dp_store = create_tcp_store(host, 0, is_master=True, wait_for_workers=False, timeout=timeout)
                 startup.set("ascend_sleep_port", str(self._dp_store.port).encode())
             else:
                 port = int(startup.get("ascend_sleep_port"))
-                self._dp_store = create_tcp_store(host, port, is_master=False, wait_for_workers=False)
+                self._dp_store = create_tcp_store(host, port, is_master=False, wait_for_workers=False, timeout=timeout)
+
         self._pool = self._start_pool()
 
     def _worker_config(self):
@@ -242,39 +109,63 @@ class NPUCheckpointExecutor(Executor):
         logger.info("DP worker generation %d rendezvous on port %d", self._generation, pc._coord_store_port)
         return config
 
-    def _start_pool(self):
+    def _start_pool(self) -> MultiprocExecutor:
         config = self._worker_config()
-        if self._snapshot is not None:
+        if self._checkpoint.has_weights:
             # Build the destination layout without rereading the checkpoint.
             # Keep the original loader for initial startup and level 2.
             config = copy(config)
             config.load_config = copy(config.load_config)
             config.load_config.load_format = "dummy"
             config.load_config.model_loader_extra_config = {}
+
         pool = MultiprocExecutor(config)
         try:
-            pool.collective_rpc(_index_weights)
-            if self._callback is not None:
-                pool.register_failure_callback(self._callback)
-            return pool
+            self._checkpoint.on_workers_ready(pool)
+            pool.register_failure_callback(self._fail)
+            self._ensure_open()
         except BaseException:
             self._stop_pool(pool)
             raise
+        return pool
 
     @staticmethod
     def _stop_pool(pool):
         pool.shutdown()
-        # MultiprocExecutor installs a finalizer with a bound shutdown method.
-        # Retired pools must not retain queues and handles across sleep cycles.
-        pool._finalizer.detach()
+        # MultiprocExecutor registers a bound shutdown method with weakref.
+        # Release the retired pool's queues and references before the next wake.
+        finalizer = getattr(pool, "_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
+        deadline = time.monotonic() + 10
         for worker in pool.workers:
-            worker.proc.join(timeout=10)
+            worker.proc.join(timeout=max(0, deadline - time.monotonic()))
             if worker.proc.is_alive():
                 raise RuntimeError("NPU worker did not exit during sleep")
 
+    def _ensure_open(self):
+        if self._closed:
+            raise RuntimeError("NPU checkpoint executor failed or was shut down")
+
     def register_failure_callback(self, callback):
-        self._callback = callback
-        self._pool.register_failure_callback(callback)
+        with self._lock:
+            if self._closed:
+                callback()
+            else:
+                self._callback = callback
+
+    def _fail(self):
+        # A failed collective can leave a subset of ranks unmapped. Never
+        # resume a partial group, even if the other ranks replied successfully.
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self.shutdown()
+            except Exception:
+                logger.exception("Failed to clean up NPU checkpoint")
+            if self._callback is not None:
+                self._callback()
 
     def set_kv_cache_layout(self, layout_name, cp_kv_cache_interleave_size):
         self._layout = (layout_name, cp_kv_cache_interleave_size)
@@ -285,95 +176,128 @@ class NPUCheckpointExecutor(Executor):
         super().initialize_from_config(kv_cache_configs)
 
     def sleep(self, level=1):
-        if "weights" in self.sleeping_tags:
-            return
-        if level not in (1, 2) or self._layout is None or self._kv_configs is None:
-            raise ValueError("Process sleep requires initialized workers and level 1 or 2")
-        start = time.monotonic()
-        if level == 1:
-            self._snapshot = tempfile.TemporaryDirectory(prefix="vllm-sleep-", dir="/dev/shm")
+        with self._lock:
+            self._ensure_open()
+            if level not in (1, 2) or self._layout is None or self._kv_configs is None:
+                raise ValueError("Process sleep requires initialized workers and level 1 or 2")
+            if "weights" in self.sleeping_tags:
+                return
+            if self._rebuilding:
+                raise RuntimeError("Finish waking the KV cache before sleeping again")
+            if level == 2 and self.model_config.sleep_preserve_parameter_names:
+                raise ValueError("Level 2 worker restart cannot preserve individual parameters")
+            start = time.monotonic()
+            if level == 1:
+                try:
+                    self._checkpoint.reserve()
+                except OSError:
+                    # A single pool has not seen an RPC yet. DP peers may
+                    # already be tearing down their communication groups.
+                    if self.parallel_config.data_parallel_size > 1:
+                        self._fail()
+                    raise
             try:
-                self._pool.collective_rpc(_checkpoint_weights, args=(self._snapshot.name, False))
-            except BaseException:
-                self._clear_snapshot()
-                raise
-        self._pool.collective_rpc(_release_resources)
-        self._stop_pool(self._pool)
-        self._pool = None
-        self._worker_store = None
-        self.sleeping_tags.update(SLEEP_TAGS)
-        self._hbm.wait_for_release()
-        logger.info("Released NPU workers in %.3f seconds (level %d)", time.monotonic() - start, level)
-
-    def wake_up(self, tags=None):
-        if not self.is_sleeping:
-            return
-        wanted = set(tags or self.sleeping_tags)
-        if not wanted <= self.sleeping_tags:
-            raise ValueError("Requested tags are not asleep")
-        if self._pool is not None and not self._rebuilding:
-            # Ordinary KV-only discard does not retire the pool.
-            return super().wake_up(tags)
-        start = time.monotonic()
-        if self._pool is None:
-            if "weights" not in wanted:
-                raise ValueError("Restore weights before KV cache")
-            pool = self._start_pool()
-            try:
-                if self._snapshot is not None:
-                    pool.collective_rpc(_checkpoint_weights, args=(self._snapshot.name, True))
-                pool.get_kv_cache_specs()
-                pool.set_kv_cache_layout(*self._layout)
-            except BaseException:
+                self._checkpoint.suspend(self._pool)
+                pool, self._pool = self._pool, None
                 self._stop_pool(pool)
+                self._worker_store = None
+                self.sleeping_tags.update(SLEEP_TAGS)
+            except Exception:
+                self._fail()
                 raise
-            self._pool = pool
+            self._checkpoint.wait_for_release()
+            logger.info("Released NPU workers in %.3f seconds (level %d)", time.monotonic() - start, level)
+
+    def _resume(self, wanted):
+        pool = self._pool
+        if pool is None:
+            assert self._layout is not None
+            pool = self._pool = self._start_pool()
+            # Recreate worker-side layer metadata before publishing the
+            # layout selected by EngineCore. Older vLLM called these specs.
+            if hasattr(pool, "get_kv_cache_layer_configs"):
+                pool.get_kv_cache_layer_configs()
+            else:
+                pool.get_kv_cache_specs()
+            pool.set_kv_cache_layout(*self._layout)
             self._rebuilding = True
             self.sleeping_tags.remove("weights")
-            self._clear_snapshot()
         if "kv_cache" in wanted:
-            self._pool.determine_available_memory()
-            self._pool.initialize_from_config(self._kv_configs)
-            self._pool.compile_or_warm_up_model()
+            pool.determine_available_memory()
+            pool.initialize_from_config(self._kv_configs)
+            pool.compile_or_warm_up_model()
             self.sleeping_tags.remove("kv_cache")
             self._rebuilding = False
-        logger.info("Restored NPU workers for %s in %.3f seconds", wanted, time.monotonic() - start)
+
+    def wake_up(self, tags=None):
+        with self._lock:
+            self._ensure_open()
+            if not self.is_sleeping:
+                return
+            wanted = set(tags or self.sleeping_tags)
+            if not wanted <= self.sleeping_tags:
+                raise ValueError("Invalid or already awake sleep tag")
+            if self._pool is None and "weights" not in wanted:
+                raise ValueError("Restore weights before KV cache")
+            if self._pool is not None and not self._rebuilding:
+                # Ordinary KV-only discard does not retire the pool.
+                return super().wake_up(tags)
+            start = time.monotonic()
+            try:
+                self._resume(wanted)
+            except Exception:
+                self._fail()
+                raise
+            logger.info("Restored NPU workers for %s in %.3f seconds", wanted, time.monotonic() - start)
 
     def collective_rpc(self, method, timeout=None, args=(), kwargs=None, non_block=False):
+        self._ensure_open()
         if self._pool is not None:
             return self._pool.collective_rpc(method, timeout, args, kwargs, non_block)
+        # Repeated pause calls only acknowledge work done before retirement.
         if method in ("synchronize_device", "reset_mm_cache", "reset_encoder_cache") and not args and not kwargs:
             result = [None] * self.parallel_config.world_size
             if non_block:
-                future = Future()
+                future: Future[list[None]] = Future()
                 future.set_result(result)
                 return future
             return result
         raise RuntimeError("Wake NPU workers before issuing RPCs")
 
+    def _running_pool(self):
+        self._ensure_open()
+        if self.is_sleeping:
+            raise RuntimeError("Fully wake NPU workers before scheduling")
+        return self._pool
+
     def execute_model(self, scheduler_output, non_block=False):
-        return self._pool.execute_model(scheduler_output, non_block=non_block)
+        return self._running_pool().execute_model(scheduler_output, non_block=non_block)
 
     def sample_tokens(self, grammar_output, non_block=False):
-        return self._pool.sample_tokens(grammar_output, non_block=non_block)
+        return self._running_pool().sample_tokens(grammar_output, non_block=non_block)
+
+    def execute_dummy_batch(self):
+        return self._running_pool().execute_dummy_batch()
 
     @classmethod
     def supports_async_scheduling(cls):
         return True
 
     def check_health(self):
+        self._ensure_open()
         if self._pool is not None:
             self._pool.check_health()
 
-    def _clear_snapshot(self):
-        if self._snapshot is not None:
-            self._snapshot.cleanup()
-            self._snapshot = None
-
     def shutdown(self):
-        if self._pool is not None:
-            self._stop_pool(self._pool)
-            self._pool = None
-        self._clear_snapshot()
-        self._worker_store = None
-        self._dp_store = None
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self._pool is not None:
+                    self._stop_pool(self._pool)
+            finally:
+                self._pool = None
+                self._worker_store = None
+                self._dp_store = None
+                self._checkpoint.close()

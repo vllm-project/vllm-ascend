@@ -88,50 +88,61 @@ inference.
 
 ## Release NPU worker contexts during sleep
 
-On drivers without process memory snapshots, use the experimental
-`NPUCheckpointExecutor` to release the NPU runtime context as well as model
-allocations. The API server and scheduler stay up. Each wake starts a new
-set of local workers, initializes HCCL, warms up the model and captures
-graphs again. Use this mode when the trainer needs the extra HBM and the
-longer wake latency fits the training schedule.
+Use the experimental `NPUCheckpointExecutor` when a colocated trainer needs
+the HBM held by worker contexts. The API server and scheduler stay up.
+Each sleep stops the NPU workers. Each wake starts new workers, rebuilds
+communication groups, warms up the model and recaptures enabled graphs.
+Allow for this extra latency. This mode requires no driver checkpoint API.
+Omit the executor option to keep the default sleep behavior.
 
 ```bash
-vllm serve /path/to/model --tensor-parallel-size 4 \
-    --enable-sleep-mode \
+VLLM_SERVER_DEV_MODE=1 vllm serve /path/to/model --host 127.0.0.1 \
+    --tensor-parallel-size 4 --enable-sleep-mode \
     --distributed-executor-backend vllm_ascend.device_allocator.checkpoint_executor.NPUCheckpointExecutor \
     --additional-config '{"rl_config":{"enabled":true,"sleep_mode_extra_cleanup":true}}'
 ```
 
-For two data-parallel replicas on eight NPUs, add
-`--data-parallel-size 2 --api-server-count 1` to the TP4 command above.
-For MoE models such as DeepSeek-V4-Flash, also add
-`--enable-expert-parallel` when using DP. Use the built-in load balancer
-and the local multiprocessing backend. Send one sleep or wake request
-to the API server for all replicas. Each engine monitors its own devices
-and saves its local weight shards. For Level 1, provision shared memory
-for **all** ranks.
+Keep the development endpoints on a trusted, isolated host. For two local
+replicas on eight NPUs, add `--data-parallel-size 2 --api-server-count 1`
+and use the built-in load balancer. For MoE models with DP, also add
+`--enable-expert-parallel`. Send one request per transition for all replicas.
 
-- Level 1 saves the live, post-processed weight tensors for each rank in a
-  private directory under `/dev/shm`. Size shared memory for all ranks'
-  weights plus the normal vLLM queues. The directory is removed after
-  restoration or orderly shutdown. Changes to the tensors in place are
-  included. Replacing parameter objects is unsupported.
-- Level 2 skips the host copy. Waking loads the original model checkpoint.
-  To install newer weights, wake `weights` first, update them, then wake
-  `kv_cache`. A full wake also follows this order.
-- This mode supports single-node text generation with TP and local DP. It excludes
-  expert load balancing, speculative decoding, LoRA, external transfer engines
-  and extensible KV cache. Worker-local state such as random number
-  generators is recreated on wake.
+```bash
+curl -f -X POST 'http://127.0.0.1:8000/sleep?level=1'
+curl -f -X POST 'http://127.0.0.1:8000/wake_up'
+```
 
-The engine needs access to `libdcmi.so` and the device management interface.
-Start with idle devices. After the workers exit, the engine waits up to
-30 seconds for two consecutive readings within 5 MiB of the initial HBM
-usage per chip (10 MiB per dual-chip A3 card). Other processes can use HBM
-during that interval. A timeout logs a warning and leaves the engine asleep.
-Check per-process memory and the change in total HBM from the idle
-device using `npu-smi info`. Driver memory is present even on idle devices.
-Omit the executor option to keep workers alive across sleep cycles.
+- Level 1 preserves live, post-processed weights, including in-place updates.
+  Provision host RAM and `/dev/shm` for the physical weight storage of **all**
+  ranks plus the normal vLLM queues. Each replica reserves a private
+  `vllm-sleep-*` directory before copying. On wake, workers construct the
+  model with the dummy loader and verify the storage layout before restoring
+  weights. Replacing tensor objects or changing their layout is unsupported.
+  Backups are removed after restoration or orderly shutdown. An abrupt engine
+  exit can leave files behind.
+- Level 2 skips the backup. Wake reloads the original model checkpoint.
+  Keeping selected parameters across a Level 2 restart is unsupported.
+- Both levels discard KV contents and recreate worker-local state, including
+  random number generators. For staged wake, restore `weights` first, apply
+  any in-place updates, then restore `kv_cache` before generating. A KV-only
+  discard keeps the current workers.
+- If a checkpoint collective, worker restart or warm-up fails, restart the
+  engine. A partially restored group cannot safely serve requests.
+
+Use single-node text generation with the `camem` backend, TP and optional
+local multiprocessing DP. Pipeline and context parallelism, external or
+hybrid load balancing, elastic EP, expert load balancing, fault tolerance,
+speculative decoding, LoRA, external transfer engines and extensible KV
+cache are unsupported.
+
+Start on idle devices. When DCMI is available, each engine waits up to
+30 seconds after worker exit for two consecutive low HBM readings. It sums
+positive changes from its pre-worker baseline per card and budgets 5 MiB per
+monitored chip (10 MiB for both chips of an A3 card). A missing library,
+read error or timeout logs a warning and leaves the workers asleep. This
+check cannot guarantee a fixed HBM delta. Driver allocations and other
+processes affect total usage. Verify worker exit and compare against idle
+HBM with `npu-smi info`.
 
 ## Prepare model weights
 
