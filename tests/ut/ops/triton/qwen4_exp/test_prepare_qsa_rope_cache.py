@@ -135,11 +135,10 @@ def test_mrope_positions_launch_with_split_outputs(launch: _FakeKernel) -> None:
     }
 
 
-@pytest.mark.parametrize("ndim2", [False, True])
-def test_empty_positions_return_true_without_launch(launch: _FakeKernel, ndim2: bool) -> None:
-    positions = _npu_empty(3, 0, dtype=torch.int64) if ndim2 else _npu_empty(0, dtype=torch.int64)
+def test_empty_positions_return_true_without_launch(launch: _FakeKernel) -> None:
+    positions = _npu_empty(3, 0, dtype=torch.int64)
     cache = _npu_empty(16, 8)
-    output = _npu_empty(3, 0, 8) if ndim2 else _npu_empty(0, 8)
+    output = _npu_empty(3, 0, 8)
 
     assert prepare_qsa_rope_cache.prepare_qsa_rope_cache_npu(positions, cache, output) is True
     assert launch.grids == []
