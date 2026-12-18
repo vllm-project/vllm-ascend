@@ -723,7 +723,7 @@ presets:
       frontend: python
       features: { spec_decoding: true }
       kv_offload: ascend_store_memcache
-    args: ['--host', $HOST_IP, '--seed', '1024', '--trust-remote-code', '--data-parallel-size-local', '1', '--max-model-len', '262144', '--use-replayssm']
+    args: ['--host', $HOST_IP, '--seed', '1024', '--trust-remote-code', '--data-parallel-size-local', '1', '--max-model-len', '262144']
     env:
       <<: *pool_env
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
