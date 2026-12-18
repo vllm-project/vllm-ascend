@@ -239,6 +239,27 @@ class TestMooncakeHybrid(unittest.TestCase):
     def test_private_tail_is_never_hashed_or_transferred(self):
         self._roundtrip(private_tail=True)
 
+    def test_mamba_null_slot_does_not_open_a_put_session(self):
+        worker, store, _, _, _ = self.make_hybrid(private_tail=True)
+        # Both boundaries are reachable, but only the first has a recurrent state.
+        worker.token_database.store_mask.return_value[2][2] = True
+        request = ReqMeta(
+            "save",
+            token_len_chunk=64,
+            save_start_token=32,
+            block_ids_by_group=[[1, 2, 3, 4], [1, 2], [0, 0, 3, 0], [7]],
+            block_hashes=[b"h0", b"h1", b"h2", b"h3"],
+            can_save=True,
+            is_last_chunk=True,
+        )
+        meta = AscendConnectorMetadata(set())
+        meta.add_request(request)
+        worker.prepare_layerwise_step(meta)
+
+        self.assertIn(worker._make_layerwise_full_key(2, b"h2".hex()), store.objects)
+        self.assertNotIn(worker._make_layerwise_full_key(2, b"h3".hex()), store.objects)
+        self.assertIn(worker._make_layerwise_full_key(0, b"h3".hex()), store.objects)
+
     def test_mla_dedup_preserves_every_tp_rank_kda_snapshot(self):
         store = MemoryRangeStore()
         workers = []

@@ -1,0 +1,4 @@
+pr: 26432
+entries:
+  - category: bugfix
+    text: Fixed incorrect prefix reuse on hybrid Mamba models when using Mooncake with `use_layerwise=true`. A cache hit could resume generation from a missing recurrent state and produce incorrect output.
