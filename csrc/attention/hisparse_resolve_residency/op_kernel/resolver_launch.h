@@ -90,3 +90,34 @@ __aicore__ inline void launch_resolver(
         asc_vf_call<resolve_vf<false, kOverlap>>(dim3(kThreads), descriptor, scratch, block);
     }
 }
+
+// The A5 binaries share the complete argument list and launch sequence.
+// Specialize at compile time so ordinary calls pay no plan dispatch cost.
+extern "C" __global__ __aicore__ void HISPARSE_RESOLVER_ENTRY(
+    GM_ADDR logical,
+    GM_ADDR hot_table,
+    GM_ADDR requests,
+    GM_ADDR states,
+    GM_ADDR source,
+    GM_ADDR resident,
+    GM_ADDR valid_rows,
+    GM_ADDR tags,
+    GM_ADDR lru,
+    GM_ADDR physical,
+    GM_ADDR resolved,
+    GM_ADDR errors,
+    GM_ADDR attention,
+    GM_ADDR counts,
+    GM_ADDR swap_host,
+    GM_ADDR swap_device,
+    GM_ADDR swap_counts,
+    GM_ADDR miss_mask,
+    GM_ADDR stats,
+    GM_ADDR workspace, GM_ADDR tiling) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GET_TILING_DATA(tilingData, tiling);
+    (void)workspace;
+    launch_resolver<HISPARSE_EMIT_PLAN>(tilingData, logical, hot_table, requests, states, source, resident, valid_rows,
+                           tags, lru, physical, resolved, errors, attention, counts, swap_host, swap_device,
+                           swap_counts, miss_mask, stats);
+}
