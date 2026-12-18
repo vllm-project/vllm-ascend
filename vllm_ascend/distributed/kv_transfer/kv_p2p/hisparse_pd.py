@@ -43,8 +43,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
+from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.utils import get_kv_cache_tensor_layers
+
+logger = init_logger_ascend(__name__)
 
 
 class _BlockRegion(NamedTuple):
@@ -946,6 +949,30 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     """Send restored and newly computed P pages while AscendStore holds the layer slot."""
+
+    def _send_done_after_transfers(self, completions, transfers):
+        acknowledged = super()._send_done_after_transfers(completions, transfers)
+        if acknowledged:
+            try:
+                successful = all(future.result() is None for future in transfers)
+            except Exception:
+                successful = False
+            if successful:
+                for params, error in completions:
+                    tokens = params.get("num_external_tokens", 0)
+                    state = self._reqs_send_state.get(params["request_id"])
+                    destination = None if state is None else state.destinations.get(tuple(params["consumer_rank"]))
+                    layers = None if destination is None else destination.required_layers
+                    if error is None and tokens > 0 and layers:
+                        logger.info(
+                            "MemFabric Push completed request=%s producer_rank=%s consumer_rank=%s tokens=%d layers=%d",
+                            params["request_id"],
+                            params["producer_rank"],
+                            params["consumer_rank"],
+                            tokens,
+                            len(layers),
+                        )
+        return acknowledged
 
     def _compute_transfer_partition(self, layer_name, remote, rank):
         pp = remote.metadata_by_pp_rank[rank[0]]
