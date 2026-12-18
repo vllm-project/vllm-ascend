@@ -40,6 +40,12 @@ class NanoGDP(MistralGDPAttention):
 
     def _prefill(self, q, k, v, decay, beta, initial_state, step_offsets, step_chunks):
         q, k, v, decay, beta = _expand_householder_updates(q, k, v, decay, beta)
+        # The arch22 chunk_fwd_o_vllm scheduler uses V // 128 tiles, so V=64 schedules no work.
+        # Extra value channels evolve independently. Keep cache storage at V=64.
+        value_dim = v.size(-1)
+        if value_dim == 64 and k.size(-1) == 128:
+            v = torch.nn.functional.pad(v, (0, 64))
+            initial_state = torch.nn.functional.pad(initial_state, (0, 0, 0, 64))
         output, state = chunk_gated_delta_rule(
             q=q,
             k=k,
@@ -52,7 +58,8 @@ class NanoGDP(MistralGDPAttention):
             prebuilt_meta=step_chunks,
             use_qk_l2norm_in_kernel=True,
         )
-        return output[0, self.num_householder - 1 :: self.num_householder], state.transpose(-1, -2)
+        output = output[0, self.num_householder - 1 :: self.num_householder, :, :value_dim]
+        return output, state[..., :value_dim].transpose(-1, -2)
 
     def _project(self, hidden_states):
         projected, _ = self.wqkv_gate(hidden_states)
