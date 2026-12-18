@@ -2,9 +2,17 @@
 
 Moon scans 248,320 FP32 logits per row using 32 lanes. Each lane retains 32 score and ID pairs plus bounds on omitted values. The merge accepts a row only when the K cutoff beats every omitted bound and the shortlist contains a lower witness. A tie across the Top-P cutoff keeps the largest eligible token IDs. Supplying P=1 still runs the FP32 prefix calculation. Omitting P skips it.
 
+## Automatic V2 route on Ascend 910_9382
+
+For a single 910_9382 running FULL_DECODE_ONLY, the worker enables a separate device operator when the model vocabulary has 248,320 entries. It excludes speculative decoding, grammar masks, batch-invariant mode and additional ranks. Request slots must publish matching host and device metadata. The runner checks the active host indices on the owner thread. A mixed batch with a disabled K or a K outside 1 to 31 uses the stock filter. Standalone Top-P, custom fill values and unsupported layouts also keep the stock path.
+
+The operator handles 1 to 128 contiguous FP32 rows with finite maxima, no NaNs or positive infinities, and 32-byte aligned inputs. It uses int32 K and optional FP32 P. It re-reads the original row on the NPU when the 32nd score equals the Kth score. With K alone it keeps all boundary ties. With P it counts the tied entries and reconstructs the prefix before selecting IDs. All launches use the caller stream. No device status is copied to the host for dispatch.
+
+The normalization order targets CANN 9.2.2 on this device. Test other runtime versions against CANN before extending support. The timing tables below describe the earlier standalone and eager paths.
+
 ## Calling and retrying
 
-On the enabled NPU route, call `moon_or_stock(logits, k, p, apply_top_k_top_p, batch_invariant=batch_invariant)`. Pass the registered `apply_top_k_top_p` from `vllm_ascend.worker.v2.sample.apply_top_k_top_p`. Its private NPU helper does not accept `mask_value`. This experimental entry leaves default routing unchanged. The CMake extension targets A2 and A3. The 950PR measurements below use the standalone build.
+On the enabled NPU route, call `moon_or_stock(logits, k, p, apply_top_k_top_p, batch_invariant=batch_invariant)`. Pass the registered `apply_top_k_top_p` from `vllm_ascend.worker.v2.sample.apply_top_k_top_p`. Its private NPU helper does not accept `mask_value`. This helper is separate from the automatic V2 route. The CMake extension targets A2 and A3. The 950PR measurements below use the standalone build.
 
 The eager entry checks contiguous FP32 scores, int32 K, optional FP32 P, device, alignment and batch 1–128. Inputs must be finite or negative infinity. Compilation, TorchScript tracing, FX `make_fx` tracing, graph capture, custom fills, standalone Top-P, batch-invariant execution, missing extensions and unsupported metadata use stock directly.
 
@@ -29,7 +37,7 @@ CANN 9.2.2, FP32 standard normal, K=20, optional P=.95. Median wall time in micr
 | 950PR 9579 (56 AIV) | 96 | 1934.08 / 272.53 | 1932.16 / 270.38 | 1933.32 / 2201.37 |
 | 950PR 9579 (56 AIV) | 128 | 2735.20 / 363.70 | 2732.37 / 360.31 | 2731.05 / 3093.36 |
 
-A single declined row erases the measured advantage at every tested batch size. Device-side recovery and a serving benchmark are needed before considering default routing.
+A single declined row erases the measured advantage at every tested batch size. The automatic route therefore handles those rows on the device.
 
 ## Registered operator measurements
 
@@ -52,7 +60,7 @@ At B=8, after one warmup, 12 synchronized raw calls with discarded outputs incre
 
 ## Offline generation on one A3
 
-The eager wrapper in this change reduced throughput at every batch size tested. It reads device status on every sampling step, even when every row succeeds. The default sampler stays unchanged.
+The eager wrapper in this change reduced throughput at every batch size tested. It reads device status on every sampling step, even when every row succeeds. The automatic route bypasses this eager wrapper.
 
 We measured Qwen3.5-0.8B in BF16 with vLLM 0.34.0, vLLM-Ascend 0.34.0rc1, CANN 9.2.2, PyTorch 2.10.0 and torch-npu 2.10.0.post7. We loaded a separate binding with the kernel, binding source and Python wrapper from `cdd16fd`. A process-local hook at `torch_npu.npu_top_k_top_p` selected one of three paths during real generation.
 
