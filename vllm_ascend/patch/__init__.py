@@ -1124,6 +1124,13 @@
 #       enabling MoE sequence parallelism with DP=1.
 #
 
+# worker/patch_qwen3_5.py: R6 QuaRot MTP checkpoints.
+# Target: Qwen3_5MTP.load_weights and Qwen3_5MultiTokenPredictor.forward.
+# Why: MTP has its own norm but shares a head with the target norm scale folded into it.
+# How: For R6 manifests, adapt the INT8 gate and separate head input from draft feedback.
+# Related PR: No upstream equivalent for this checkpoint format.
+# Future plan: Remove when upstream supports the rotated MTP norm and shared-head scaling.
+
 # worker/patch_qwen3_5.py: GDN internal prefill checkpoints.
 # Why: Ascend replaces the upstream GDN forward/backend.
 # How: initialize the capability-gated per-layer NPU adaptation after upstream init.
