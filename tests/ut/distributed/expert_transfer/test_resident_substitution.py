@@ -89,7 +89,7 @@ def random_step(rng, rows, num_slots):
     bias = 0.05 * rng.standard_normal(NUM_EXPERTS)
     scores = (np.sqrt(np.logaddexp(0.0, logits)) + bias).astype(np.float32)
     topk_ids = np.argsort(-scores, axis=1, kind="stable")[:, :TOP_K].astype(np.int32)
-    expert_to_slot = np.full(NUM_EXPERTS, -1, dtype=np.int64)
+    expert_to_slot: np.ndarray = np.full(NUM_EXPERTS, -1, dtype=np.int64)
     expert_to_slot[rng.choice(NUM_EXPERTS, num_slots, replace=False)] = np.arange(num_slots)
     return scores, topk_ids, expert_to_slot
 
