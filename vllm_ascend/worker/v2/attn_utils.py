@@ -1700,12 +1700,9 @@ def unified_allocate_kv_cache(
             if tensor.layer_stride:
                 tensors.append(tensor)
                 continue
+            # Unified allocation only admits layer-outermost layouts.
+            stride = tensor.block_stride * kv_cache_config.num_blocks_of(tensor)
             for name in tensor.layers:
-                if layout.is_block_outermost:
-                    group = kv_cache_config.kv_cache_groups[kv_cache_config.group_id_by_layer[name]]
-                    stride = group.kv_cache_specs[name].page_size_bytes
-                else:
-                    stride = tensor.block_stride * kv_cache_config.num_blocks_of(tensor)
                 tensors.append(replace(tensor, layers=[name], layer_stride=stride))
         placement = replace(kv_cache_config, kv_cache_tensors=tensors)
     memory = KVCacheMemory((buf,), ((buf,),), placement.segments(layout), placement.layer_spans(layout))
