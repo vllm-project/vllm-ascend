@@ -23,9 +23,9 @@ def load_adapter():
     module = importlib.util.module_from_spec(spec)
     library = torch.library.Library("vllm", "FRAGMENT")
 
-    def register(op_name, op_func, fake_impl, dispatch_key):
+    def register(op_name, op_func, fake_impl, dispatch_key, mutates_args=()):
         # Use the production schema/fake with a CPU dispatch implementation.
-        library.define(op_name + torch.library.infer_schema(op_func, mutates_args=()))
+        library.define(op_name + torch.library.infer_schema(op_func, mutates_args=mutates_args))
         library.impl(op_name, op_func, "CPU")
         library._register_fake(op_name, fake_impl)
 
@@ -224,13 +224,15 @@ class TestQwenMoEAdapter(unittest.TestCase):
         )
         self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
         op = torch.ops.vllm.ascend_qwen_moe_eager
+        y, r = torch.empty_like(x), torch.empty_like(x)
+        adapter.supports_out = False
         adapter.can_run.return_value = True
-        y, r = op(x, residual, "layer")
+        op(x, residual, "layer", y, r)
         torch.testing.assert_close(y, x * 7)
         torch.testing.assert_close(r, residual * 9)
         layer.mlp.assert_not_called()
         adapter.can_run.return_value = False
-        y, r = op(x, residual, "layer")
+        op(x, residual, "layer", y, r)
         torch.testing.assert_close(y, (x + 1) * 5)
         torch.testing.assert_close(r, residual + 1)
         layer.mlp.assert_called_once()
@@ -238,24 +240,43 @@ class TestQwenMoEAdapter(unittest.TestCase):
         adapter.can_run.return_value = True
         adapter.side_effect = RuntimeError("submitted")
         with self.assertRaisesRegex(RuntimeError, "submitted"):
-            op(x, residual, "layer")
+            op(x, residual, "layer", y, r)
         self.assertEqual(layer.mlp.call_count, 1)
         # A misconfigured full capture must fail before reaching FlashInfer.
         with (
             patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: True), create=True),
             self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "outside capture"),
         ):
-            self.op.qwen_moe_eager(NS(device=NS(type="npu")), residual, "layer")
+            self.op.qwen_moe_eager(NS(device=NS(type="npu")), residual, "layer", y, r)
+
+    def test_eager_writes_to_caller_buffers(self):
+        def backend(x, r, *args, out=None, **kwargs):
+            self.assertIsNotNone(out)
+            out[0].copy_(x * 3)
+            out[1].copy_(r + 2)
+            return out
+
+        adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", backend)
+        adapter.can_run = Mock(return_value=True)
+        layer = NS(_qwen_moe_adapter=adapter)
+        self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
+        y, r = torch.empty(4, 2048), torch.empty(4, 2048)
+        for value in (1.0, 3.0):
+            x = torch.full_like(y, value)
+            torch.ops.vllm.ascend_qwen_moe_eager(x, x, "layer", y, r)
+            torch.testing.assert_close(y, x * 3)
+            torch.testing.assert_close(r, x + 2)
 
     def test_compilation_keeps_one_opaque_moe_boundary_and_rechecks_each_call(self):
         graphs = []
-        adapter = Mock(side_effect=lambda x, r: (x * 3, r + 2))
+        adapter = Mock(supports_out=False, side_effect=lambda x, r: (x * 3, r + 2))
         layer = NS(_qwen_moe_adapter=adapter)
         adapter.can_run.return_value = True
         self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
 
         def model(x, residual):
-            y, r = torch.ops.vllm.ascend_qwen_moe_eager(x + 1, residual, "layer")
+            y, r = torch.empty_like(x), torch.empty_like(x)
+            torch.ops.vllm.ascend_qwen_moe_eager(x + 1, residual, "layer", y, r)
             return y * 2, r
 
         def backend(gm, inputs):
@@ -544,7 +565,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
             patch.object(torch, "empty", wraps=torch.empty) as allocate,
         ):
             self.op.profile_qwen_moe_workspace(model, 40000)
-        self.assertEqual(allocate.call_args.args[0], 300)
+        allocate.assert_any_call(300, dtype=torch.uint8, device=first.arg_0.device)
         first.backend.assert_called_once()
         second.backend.assert_not_called()
         self.assertEqual(first.backend.call_args.args[0].shape, (32768, 2048))
