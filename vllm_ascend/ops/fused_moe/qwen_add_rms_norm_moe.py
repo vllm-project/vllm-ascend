@@ -7,6 +7,7 @@ The original GMM descriptors and parameters remain intact for fallback.
 """
 
 import hashlib
+import inspect
 import math
 import weakref
 from collections.abc import Callable
@@ -71,12 +72,37 @@ def configuration_reason(config) -> str | None:
 
 
 def qwen_moe_eager(
-    attention: torch.Tensor, residual: torch.Tensor | None, layer_name: str
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Opaque PIECEWISE split: select fusion/fallback outside graph capture."""
+    attention: torch.Tensor,
+    residual: torch.Tensor | None,
+    layer_name: str,
+    output: torch.Tensor,
+    residual_out: torch.Tensor,
+) -> None:
+    """Write into graph-owned buffers across the PIECEWISE split."""
     if attention.device.type == "npu" and torch.npu.is_current_stream_capturing():
         raise UnsupportedQwenMoE("Qwen MoE must execute outside capture; use PIECEWISE with the MoE split op")
-    return qwen_moe_capture(attention, residual, layer_name)
+    decoder = get_forward_context().no_compile_layers[layer_name]
+    adapter = decoder._qwen_moe_adapter
+    if adapter.can_run(attention, residual):
+        if adapter.supports_out:
+            adapter(attention, residual, out=(output, residual_out))
+            return
+        y, r = adapter(attention, residual)
+    else:
+        normalized, r = decoder.post_attention_layernorm(attention, residual)
+        y = decoder.mlp(normalized)
+    output.copy_(y)
+    residual_out.copy_(r)
+
+
+def qwen_moe_eager_fake(
+    attention: torch.Tensor,
+    residual: torch.Tensor | None,
+    layer_name: str,
+    output: torch.Tensor,
+    residual_out: torch.Tensor,
+) -> None:
+    pass
 
 
 def qwen_moe_capture(
@@ -97,7 +123,7 @@ def qwen_moe_capture(
     return decoder.mlp(normalized), residual_out
 
 
-def qwen_moe_eager_fake(
+def qwen_moe_capture_fake(
     attention: torch.Tensor, residual: torch.Tensor | None, layer_name: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Both paths return fresh tensors with the same shape/dtype as attention.
@@ -108,13 +134,14 @@ direct_register_custom_op(
     op_name="ascend_qwen_moe_eager",
     op_func=qwen_moe_eager,
     fake_impl=qwen_moe_eager_fake,
+    mutates_args=["output", "residual_out"],
     dispatch_key="PrivateUse1",
 )
 
 direct_register_custom_op(
     op_name="ascend_qwen_moe_capture",
     op_func=qwen_moe_capture,
-    fake_impl=qwen_moe_eager_fake,
+    fake_impl=qwen_moe_capture_fake,
     dispatch_key="PrivateUse1",
 )
 
@@ -405,6 +432,10 @@ class QwenMoEAdapter(torch.nn.Module):
         super().__init__()
         self.mode = mode
         self.backend = backend
+        try:
+            self.supports_out = "out" in inspect.signature(backend).parameters
+        except (TypeError, ValueError):
+            self.supports_out = False
         self.graph_capture_safe = getattr(backend, "graph_capture_safe", False) is True
         self._fallback_reasons: set[str] = set()
         mlp = decoder.mlp
@@ -517,9 +548,14 @@ class QwenMoEAdapter(torch.nn.Module):
         # the capture-safe op records the selected device path in the graph.
         if self.graph_capture_safe:
             return torch.ops.vllm.ascend_qwen_moe_capture(attention, residual, self.layer_name)
-        return torch.ops.vllm.ascend_qwen_moe_eager(attention, residual, self.layer_name)
+        # Allocate in the preceding graph so the next graph replays with
+        # the same two addresses even if eager allocations change order.
+        output = torch.empty_like(attention)
+        residual_out = torch.empty_like(attention)
+        torch.ops.vllm.ascend_qwen_moe_eager(attention, residual, self.layer_name, output, residual_out)
+        return output, residual_out
 
-    def forward(self, attention: torch.Tensor, residual: torch.Tensor):
+    def forward(self, attention: torch.Tensor, residual: torch.Tensor, *, out=None):
         # No exception fallback here: errors may be asynchronous after launch.
         return self.backend(
             attention,
@@ -527,6 +563,7 @@ class QwenMoEAdapter(torch.nn.Module):
             *(getattr(self, f"arg_{i}") for i in range(11)),
             top_k=self.top_k,
             epsilon=self.epsilon,
+            **({"out": out} if out is not None else {}),
         )
 
 

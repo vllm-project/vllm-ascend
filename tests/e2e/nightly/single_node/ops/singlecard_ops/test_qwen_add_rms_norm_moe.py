@@ -5,6 +5,7 @@ This does not replace real-checkpoint layer/logit acceptance. Run with the
 910C ARM64 wheel installed and TASK_QUEUE_ENABLE=0 before Python starts.
 """
 
+from functools import wraps
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -161,20 +162,22 @@ class CapturedPiece(torch.nn.Module):
 
     def forward(self, *args):
         if self.graph is None:
-            self.inputs = tuple(value.clone() for value in args)
+            # Retain the capture arguments for safety, without refreshing
+            # downstream graph inputs that changed address on replay.
+            self.inputs = args
             for _ in range(3):
                 self.piece(*self.inputs)
             torch.npu.synchronize()
             self.graph = torch.npu.NPUGraph()
             with torch.npu.graph(self.graph):
                 self.outputs = self.piece(*self.inputs)
-        for target, value in zip(self.inputs, args):
-            target.copy_(value)
+        for target, value in zip(self.inputs, args, strict=True):
+            assert target.data_ptr() == value.data_ptr()
         self.graph.replay()
         return self.outputs
 
 
-@pytest.mark.parametrize("tokens", [1, 128, 16384, 32768])
+@pytest.mark.parametrize("tokens", [1, 10, 128, 208, 16384, 32768])
 @pytest.mark.parametrize("capture_moe", [False, True])
 @torch.inference_mode()
 def test_piecewise_replay_selects_capture_or_legacy_boundary(decoder, tokens, capture_moe):
@@ -188,6 +191,7 @@ def test_piecewise_replay_selects_capture_or_legacy_boundary(decoder, tokens, ca
         pytest.skip("requires the A3 CAPTURE_SAFE FlashInfer package")
     calls = []
 
+    @wraps(backend)
     def checked_backend(*args, **kwargs):
         capturing = torch.npu.is_current_stream_capturing()
         calls.append(capturing)
@@ -222,11 +226,13 @@ def test_piecewise_replay_selects_capture_or_legacy_boundary(decoder, tokens, ca
         patch.object(integration, "get_forward_context", return_value=context),
         patch("vllm_ascend.ascend_forward_context.get_forward_context", return_value=context),
     ):
+        inputs = tuple(torch.empty((tokens, 2048), device="npu", dtype=torch.bfloat16) for _ in range(2))
         for _ in range(3):
-            inputs = tuple(
-                (torch.randint(-4, 5, (tokens, 2048), generator=generator) / 16).bfloat16().npu() for _ in range(2)
-            )
-            expected = Model()(*inputs)
+            for value in inputs:
+                value.copy_((torch.randint(-4, 5, value.shape, generator=generator) / 16).bfloat16())
+            # Independent functional call also exercises the legacy return ABI.
+            y, r = decoder._qwen_moe_adapter(inputs[0] * 2, inputs[1])
+            expected = y + 1, r + 1
             calls_before = len(calls)
             actual = split(*inputs)
             torch.npu.synchronize()
