@@ -167,6 +167,33 @@ def memory_store(monkeypatch, tmp_path, single_rank_pool_worker):
     return store
 
 
+def test_compact_key_session_roundtrip(memory_store):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import make_block_key
+
+    backend = MooncakeBackend(SimpleNamespace())
+    backend._key_codec = KVPoolKeyCodec()
+    logical_key = make_block_key("model", "ab" * 32, 0)
+    wire_key = backend._key_codec.encode(logical_key)
+    source = np.arange(64, dtype=np.uint8)
+    target = np.zeros(64, dtype=np.uint8)
+    memory_store.regions.extend([(source.ctypes.data, source.nbytes), (target.ctypes.data, target.nbytes)])
+
+    assert backend.batch_put_start([logical_key], [source.nbytes]) == [0]
+    assert backend.batch_copy_put([logical_key], [[source.ctypes.data]], [[source.nbytes]], [[0]]) == [source.nbytes]
+    assert backend.batch_commit([logical_key]) == [0]
+    assert backend.exists([logical_key]) == [1]
+    assert list(memory_store.objects) == [wire_key]
+
+    assert backend.batch_get_start([logical_key]) == [0]
+    assert backend.batch_copy_get([logical_key], [[target.ctypes.data]], [[target.nbytes]], [[0]]) == [target.nbytes]
+    assert backend.batch_get_end([logical_key]) == 0
+    np.testing.assert_array_equal(target, source)
+    assert not memory_store.open_puts
+    assert not memory_store.open_reads
+
+
 @pytest.mark.parametrize(
     "recurrent_type",
     [MambaAttentionBackendEnum.MAMBA2, MambaAttentionBackendEnum.GDN_ATTN, MambaAttentionBackendEnum.LINEAR, None],

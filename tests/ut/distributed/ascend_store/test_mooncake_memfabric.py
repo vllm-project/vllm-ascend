@@ -10,6 +10,8 @@ import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get_backend_class
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import make_block_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_memfabric import MooncakeMemFabricBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     DEVICE_BUFFER_ALIGNMENT,
@@ -65,6 +67,40 @@ def test_direct_transfer_and_release(sdk, monkeypatch):
     backend.close()
     assert sdk.unregister_buffer.call_args_list == [call(region.address) for region in reversed(regions)]
     sdk.close.assert_called_once()
+
+
+def test_compact_keys_reach_direct_transfers(sdk):
+    backend = MooncakeMemFabricBackend(MagicMock())
+    backend._key_codec = KVPoolKeyCodec()
+    key = make_block_key("model", "ab" * 32, 0)
+    expected = backend._key_codec.encode(key)
+    sdk.batch_put_from_multi_buffers.return_value = [0]
+    sdk.batch_get_into_multi_buffers.return_value = [32]
+
+    assert backend.put([key], [[PAGE + 8]], [[32]]) == [True]
+    assert backend.get([key], [[PAGE + 8]], [[32]]) == [0]
+    assert sdk.batch_put_from_multi_buffers.call_args.args[0] == [expected]
+    assert sdk.batch_get_into_multi_buffers.call_args.args[0] == [expected]
+
+
+@pytest.mark.parametrize("operation", ["put", "get"])
+def test_compact_collision_precedes_transfer_and_termination(sdk, monkeypatch, operation):
+    backend = MooncakeMemFabricBackend(MagicMock())
+    backend._key_codec = KVPoolKeyCodec()
+    key = make_block_key("model", "ab" * 32, 0)
+    terminate = MagicMock()
+    monkeypatch.setattr(os, "_exit", terminate)
+
+    def collide(_key):
+        raise ValueError("fingerprint collision")
+
+    monkeypatch.setattr(backend._key_codec, "encode", collide)
+    with pytest.raises(ValueError, match="fingerprint collision"):
+        getattr(backend, operation)([key], [[PAGE + 8]], [[32]])
+
+    sdk.batch_put_from_multi_buffers.assert_not_called()
+    sdk.batch_get_into_multi_buffers.assert_not_called()
+    terminate.assert_not_called()
 
 
 def test_rejects_device_only_layout_before_registration(sdk):

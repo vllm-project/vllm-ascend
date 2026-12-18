@@ -16,6 +16,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
     make_full_key,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import make_block_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, PoolKey
@@ -171,13 +172,14 @@ def test_concurrent_template_discovery_is_idempotent():
     assert len(codec._shards) == 1
 
 
-def test_typed_format_switch_constructs_codec_only_for_compact_v1():
+@pytest.mark.parametrize("backend_class", [MemcacheBackend, MooncakeBackend])
+def test_typed_format_switch_constructs_codec_only_for_compact_v1(backend_class):
     compact = SimpleNamespace(additional_config={"kv_pool_key_format": _COMPACT_FORMAT})
     legacy = SimpleNamespace(additional_config={"kv_pool_key_format": "legacy"})
 
-    assert isinstance(MemcacheBackend.bind_key_codec(compact), KVPoolKeyCodec)
-    assert MemcacheBackend.bind_key_codec(legacy) is None
-    assert MemcacheBackend.bind_key_codec(SimpleNamespace(additional_config={})) is None
+    assert isinstance(backend_class.bind_key_codec(compact), KVPoolKeyCodec)
+    assert backend_class.bind_key_codec(legacy) is None
+    assert backend_class.bind_key_codec(SimpleNamespace(additional_config={})) is None
 
 
 def _backend_with_codec() -> MemcacheBackend:
