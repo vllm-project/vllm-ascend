@@ -126,10 +126,8 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
 
 
 def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
-    worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
-    worker.kv_transfer_config = NS(is_kv_consumer=True)
     spec = make_full_spec()
-    worker.kv_cache_config = KVCacheConfig(
+    config = KVCacheConfig(
         num_blocks=2,
         hisparse_host_num_blocks=4,
         kv_cache_tensors=[],
@@ -138,7 +136,7 @@ def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
             KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer"),
         ],
     )
-    worker.vllm_config = NS(compilation_config=NS(static_forward_context={"indexer": NS(hisparse_block_stride=2)}))
+    worker = make_consumer_worker(config, {"indexer": NS(hisparse_block_stride=2)})
     indexer = torch.arange(16).reshape(4, 4)
     source_backing = torch.zeros(128, dtype=torch.uint8)
     source = source_backing[32:48].view(4, 4)

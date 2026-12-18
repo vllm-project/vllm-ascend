@@ -673,7 +673,7 @@ def _mla_components(
 
 
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
-    _qsa = False
+    _qsa: bool
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
