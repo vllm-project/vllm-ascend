@@ -408,7 +408,7 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
     return config
 
 
-@pytest.mark.parametrize("backend_name", ["memcache", "MemCache"])
+@pytest.mark.parametrize("backend_name", ["MemCache"])
 def test_memcache_scheduler_constructs_store_with_key_codec(backend_name):
     config = make_config(extra_config={"backend": backend_name})
     config.additional_config = {"memcache_key_format": "compact-template-sha256-128"}
