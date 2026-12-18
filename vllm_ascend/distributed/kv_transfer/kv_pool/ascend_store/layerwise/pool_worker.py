@@ -1601,6 +1601,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         self.layer_load_tasks = [[] for _ in range(self.num_layers)]
         if not requests:
+            # An empty step also breaks continuity for single-group prefix reads.
+            if self.use_block_key_layerwise and not self.block_key_hybrid and not self.layerwise_offload:
+                self._data_plane.prepare_sessions([])
             return
         # Mooncake uses the projected stage-local cache layout, including any
         # draft layers. The GVA plane retains its existing PP key count.
