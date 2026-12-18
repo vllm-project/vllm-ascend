@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """QSA backend and layer overrides for packed batch-invariant attention."""
 
+from vllm_ascend.attention.batch_invariant import validate_attention_config
 from vllm_ascend.models.qwen4_exp import lightning_indexer, qsa
-from vllm_ascend.ops.batch_invariant.attention import validate_attention_config
 from vllm_ascend.ops.batch_invariant.lightning_indexer import select_prefill
 
 

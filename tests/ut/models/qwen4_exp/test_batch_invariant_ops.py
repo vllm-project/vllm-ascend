@@ -8,9 +8,9 @@ import pytest
 import torch
 
 from vllm_ascend import batch_invariant as bi
+from vllm_ascend.attention.batch_invariant import gdn
+from vllm_ascend.attention.batch_invariant import qsa as adapter
 from vllm_ascend.device import device_config
-from vllm_ascend.ops.batch_invariant.attention import gdn
-from vllm_ascend.ops.batch_invariant.attention import qsa as adapter
 
 
 def config():

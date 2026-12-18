@@ -252,8 +252,8 @@ def init_batch_invariance():
 # generic operators must not import attention kernels during plugin discovery.
 _BI_OVERRIDES = {
     "gbsa": lambda: import_module("vllm_ascend.ops.batch_invariant.gbsa").batch_invariant_gbsa,
-    "gdn": lambda: import_module("vllm_ascend.ops.batch_invariant.attention.gdn").BatchInvariantGDN,
-    "qsa": lambda: import_module("vllm_ascend.ops.batch_invariant.attention.qsa").register_qsa_backends(),
+    "gdn": lambda: import_module("vllm_ascend.attention.batch_invariant.gdn").BatchInvariantGDN,
+    "qsa": lambda: import_module("vllm_ascend.attention.batch_invariant.qsa").register_qsa_backends(),
 }
 
 
