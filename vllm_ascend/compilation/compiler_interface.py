@@ -185,14 +185,13 @@ def npugraph_ex_compile(
         _configure_backend(
             config, ascend_compilation_config, vllm_config, process_kwargs_options=_process_kwargs_options
         )
+        import npugraph_ex.npu_fx_compiler as nfx
 
-        if cache_path:
-            import npugraph_ex.npu_fx_compiler as nfx
+        _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm
 
-            _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm
-
-            def patched_get_compiled_gm(self, graph, example_inputs):
-                compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
+        def patched_get_compiled_gm(self, graph, example_inputs):
+            compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
+            if cache_path:
                 py_code = compiled_gm.get_code()
                 if py_code:
                     # Triton kernel indices (kernel_side_table) are registered in-process
@@ -211,10 +210,9 @@ def npugraph_ex_compile(
                         with open(cache_path, "w") as f:
                             f.write(py_code)
                         logger.info("Saved compiled graph to cache: %s", cache_path)
-                return compiled_gm
+            return compiled_gm
 
-            nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
-
+        nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
         try:
             backend = nge.get_npu_backend(compiler_config=config)
             # torch.compile requires the output of the fx graph to be a tuple
@@ -223,8 +221,7 @@ def npugraph_ex_compile(
             else:
                 compiled_fn = backend(graph, example_inputs)
         finally:
-            if cache_path:
-                nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
+            nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
         return compiled_fn, (key, cache_path)
     except ImportError:
         import torchair
