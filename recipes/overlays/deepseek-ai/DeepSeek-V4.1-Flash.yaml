@@ -922,9 +922,10 @@ presets:
       href: https://github.com/vllm-project/vllm-ascend/blob/3e1dd33a014034601115fd43da0e20b85dacbec8/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1014-L1468
       revision: 3e1dd33a014034601115fd43da0e20b85dacbec8
     runbook: >-
-      The recipe uses one multi-port supervisor per host instead of the
-      tutorial's per-rank launcher. Both expose eight endpoints per role on
-      ports 7100–7107. The separate DP groups each use RPC port 12321.
+      Keep the default image entrypoint on both worker hosts to initialize
+      the CANN environment. The recipe uses one multi-port supervisor per
+      host instead of the tutorial's per-rank launcher. Both expose eight
+      endpoints per role on ports 7100–7107. Both DP groups use RPC port 12321.
       Prefill and Decode start KV transfer at ports 26010 and 27010,
       respectively. Check every worker's /health endpoint before starting the
       Ascend proxy. Add `--workers 4` to the generated proxy command.
