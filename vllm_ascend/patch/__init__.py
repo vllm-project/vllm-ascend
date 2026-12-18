@@ -28,14 +28,6 @@
 
 # What's Patched and how it works:
 # --------------------------------
-# * platform/patch_dp_supervisor.py:
-#   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
-#   Why: Multi-port external load balancing assigns too few devices to each
-#        local DP rank when prefill context parallelism is enabled.
-#   How: Size each child's device slice using TP * PP * PCP.
-#   Related PR: https://github.com/vllm-project/vllm/pull/69664
-#   Future plan: Remove once both the release and verified-main pins include the fix.
-# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
@@ -52,13 +44,6 @@
 #        Other backends and unsupported invalidation inputs use Core's methods.
 #   Future plan: Remove the wrappers when Core exposes backend extension points
 #                for slot staging and recycled-block invalidation.
-# --------------------------------
-# * worker/patch_kda_recoverssm.py:
-#   Target: Kimi KDA's KDARecoverSSMCommitContext module binding.
-#   Why: The upstream metadata builder imports its CUDA context directly.
-#   How: Replace only the context class on GLM workers with RecoverSSM enabled.
-#   Related PR: No upstream context-factory extension point exists yet.
-#   Future plan: Remove when upstream allows the backend to select the context.
 # --------------------------------
 # * platform/patch_replayssm_config.py:
 #   Target: VllmConfig.validate_mamba_cached_kernel and its Pydantic validator.

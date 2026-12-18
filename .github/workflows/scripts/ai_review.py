@@ -217,6 +217,14 @@ def review_mutation(name, fields, **values):
     return gh("graphql", payload={"query": query, "variables": {"input": values}}, recover=check)["data"][name]
 
 
+def try_resolve_thread(thread_id):
+    """Keep publishing the review or waiver if GitHub refuses to close the thread."""
+    try:
+        review_mutation("resolveReviewThread", "thread { id }", threadId=thread_id)
+    except subprocess.CalledProcessError as exc:
+        print(f"::warning::Could not resolve review thread {thread_id}: {exc}", file=sys.stderr)
+
+
 def command_feedback(repo, comment_id, level, title, detail, *, focus=None, summary_title=None, summary=None):
     """Update the receipt on a command comment, retaining the command and planning reply."""
     marker = "\n\n<!-- ai-review-receipt -->\n"
@@ -523,7 +531,7 @@ def waive_findings(repo, pr, comment_url, state, summary_id, targets, actor):
             continue
         reason = targets[f["id"]]
         reply_to_finding(repo, pr, f, f"**Waived by `{actor}`**\n\n{reason}", evidence=reason)
-        review_mutation("resolveReviewThread", "thread { id }", threadId=f["thread_id"])
+        try_resolve_thread(f["thread_id"])
         f.update(status="waived", evidence=reason, waived_by=actor)
 
     round_changes(state, before, f"Waived by {actor}", comment_url)
@@ -2604,7 +2612,7 @@ def publish_round(repo, pull, state, summary_id, comment_url, result, manifest, 
         evidence = updates_by_id[fid]["evidence"] if fid in updates_by_id else None
         dump_json(out / f"{fid}-reply.json", reply_to_finding(repo, pr, f, body, evidence=evidence))
         if f["status"] == "resolved" and previous[fid][0] != "resolved":
-            review_mutation("resolveReviewThread", "thread { id }", threadId=f["thread_id"])
+            try_resolve_thread(f["thread_id"])
 
     return save_summary(repo, pr, state, summary_id, artifact=out / "summary.json")
 
