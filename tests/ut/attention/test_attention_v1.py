@@ -283,6 +283,33 @@ class TestAscendAttentionMetadataBuilder(TestBase):
 
         self.builder.build(1, common_attn_metadata, mock_model)
 
+    @patch.object(AscendAttentionMetadataBuilder, "metadata_cls")
+    def test_build_decode_populates_max_query_len(self, mock_ascend_metadata):
+        common_attn_metadata = AscendCommonAttentionMetadata(
+            query_start_loc=torch.tensor([0, 1, 2, 3]),
+            query_start_loc_cpu=torch.tensor([0, 1, 2, 3]),
+            seq_lens_cpu=torch.tensor([4, 5, 6]),
+            num_reqs=3,
+            num_actual_tokens=3,
+            max_query_len=1,
+            decode_token_per_req=torch.tensor([1, 1, 1]),
+            block_table_tensor=torch.zeros((3, 1), dtype=torch.int32),
+            slot_mapping=torch.tensor([0, 1, 2]),
+            actual_seq_lengths_q=torch.tensor([1, 2, 3]),
+            positions=torch.tensor([0, 1, 2]),
+            attn_state=AscendAttentionState.DecodeOnly,
+            num_computed_tokens_cpu=None,
+            seq_lens=None,
+            max_seq_len=6,
+        )
+
+        self.builder.build(1, common_attn_metadata)
+
+        kwargs = mock_ascend_metadata.call_args.kwargs
+        self.assertEqual(kwargs["max_query_len"], 1)
+        self.assertEqual(kwargs["num_decodes"], 3)
+        self.assertEqual(kwargs["actual_seq_lengths_q"], [1, 2, 3])
+
 
 def test_pcp_metadata_keeps_expanded_slot_mapping() -> None:
     builder = AscendAttentionMetadataBuilder.__new__(AscendAttentionMetadataBuilder)
@@ -712,6 +739,212 @@ class TestAscendAttentionBackendImpl(TestBase):
         mock_forward.assert_not_called()
         self.impl.forward_fused_infer_attention.assert_called_once()
         self.assertIs(result, output)
+
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
+    @patch("torch_npu.npu_fused_infer_attention_score")
+    def test_decode_fia_skips_attn_mask_and_uses_sparse_mode_zero(self, mock_fia, mock_extra_ctx):
+        query = torch.randn(2, 8, 64)
+        key = torch.randn(2, 8, 64)
+        value = torch.randn(2, 8, 64)
+        output = torch.empty_like(query)
+        metadata = self.attn_metadata
+        metadata.attn_state = AscendAttentionState.DecodeOnly
+        metadata.causal = True
+        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
+        metadata.actual_seq_lengths_q = [1, 2]
+        metadata.num_decodes = 2
+        metadata.num_prefills = 0
+        metadata.seq_lens_list = [10, 20]
+        metadata.max_query_len = 1
+        mock_extra_ctx.capturing = False
+        mock_fia.return_value = (torch.empty_like(query), None)
+
+        self.impl.key_cache = torch.empty(4, 128, 8, 64)
+        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
+        self.impl.forward_fused_infer_attention(query, key, value, metadata, output)
+
+        self.assertIsNone(mock_fia.call_args.kwargs["atten_mask"])
+        self.assertEqual(mock_fia.call_args.kwargs["sparse_mode"], 0)
+
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
+    @patch("torch_npu.npu_fused_infer_attention_score")
+    def test_multi_token_batch_labeled_decode_keeps_attn_mask_and_sparse_mode_three(self, mock_fia, mock_extra_ctx):
+        # Multi-token batches labeled DecodeOnly (spec-decode draft/verify)
+        # still need the causal mask.
+        query = torch.randn(2, 8, 64)
+        key = torch.randn(2, 8, 64)
+        value = torch.randn(2, 8, 64)
+        output = torch.empty_like(query)
+        metadata = self.attn_metadata
+        metadata.attn_state = AscendAttentionState.DecodeOnly
+        metadata.causal = True
+        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
+        metadata.actual_seq_lengths_q = [2, 2]
+        metadata.num_decodes = 2
+        metadata.num_prefills = 0
+        metadata.seq_lens_list = [10, 20]
+        metadata.max_query_len = 2
+        mock_extra_ctx.capturing = False
+        mock_fia.return_value = (torch.empty_like(query), None)
+
+        self.impl.key_cache = torch.empty(4, 128, 8, 64)
+        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
+        self.impl.forward_fused_infer_attention(query, key, value, metadata, output)
+
+        self.assertIs(mock_fia.call_args.kwargs["atten_mask"], metadata.attn_mask)
+        self.assertEqual(mock_fia.call_args.kwargs["sparse_mode"], 3)
+
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
+    @patch("torch_npu.npu_fused_infer_attention_score")
+    def test_prefill_fia_keeps_attn_mask_and_sparse_mode_three(self, mock_fia, mock_extra_ctx):
+        query = torch.randn(2, 8, 64)
+        key = torch.randn(2, 8, 64)
+        value = torch.randn(2, 8, 64)
+        output = torch.empty_like(query)
+        metadata = self.attn_metadata
+        metadata.attn_state = AscendAttentionState.ChunkedPrefill
+        metadata.causal = True
+        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
+        metadata.actual_seq_lengths_q = [2]
+        metadata.num_decodes = 0
+        metadata.num_prefills = 1
+        metadata.seq_lens_list = [10]
+        mock_extra_ctx.capturing = False
+        mock_fia.return_value = (torch.empty_like(query), None)
+
+        self.impl.key_cache = torch.empty(4, 128, 8, 64)
+        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
+        self.impl.forward_fused_infer_attention(query, key, value, metadata, output)
+
+        self.assertIs(mock_fia.call_args.kwargs["atten_mask"], metadata.attn_mask)
+        self.assertEqual(mock_fia.call_args.kwargs["sparse_mode"], 3)
+
+    @patch("vllm_ascend.attention.attention_v1.register_task")
+    @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
+    def test_full_graph_fia_decode_capture_keeps_attn_mask_and_sparse_mode_three(
+        self, mock_extra_ctx, mock_get_capture_resource, mock_register_task
+    ):
+        # FULL-graph capture dummies are always DecodeOnly with one query
+        # token per request (AscendInputBatch.make_dummy), but the captured
+        # graphs also replay multi-token batches (speculative-decode and
+        # adaptive-verification batches, chunked prefill). Capture keeps a
+        # static right-aligned causal mask (sparse_mode=3), which is valid for
+        # every replay shape. FIAParamProvider.resolve may select maskless
+        # parameters for single-token replay; skipping the mask at
+        # capture would corrupt multi-token replay and spec-decode acceptance
+        # rates (test_dynamic dspark/dflash, cf. #17948).
+        query = torch.randn(2, 8, 64)
+        key = torch.randn(2, 8, 64)
+        value = torch.randn(2, 8, 64)
+        output = torch.empty_like(query)
+        metadata = self.attn_metadata
+        metadata.attn_state = AscendAttentionState.DecodeOnly
+        metadata.causal = True
+        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
+        metadata.actual_seq_lengths_q = [1, 2]
+        metadata.num_actual_tokens = 2
+        metadata.seq_lens_list = [10, 20]
+        metadata.max_query_len = 1
+        mock_extra_ctx.capturing = True
+        mock_extra_ctx.is_draft_model = False
+
+        self.impl.key_cache = torch.empty(4, 128, 8, 64)
+        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
+        self.impl.full_graph_fia(query, key, value, metadata, output)
+
+        task_kwargs = mock_register_task.call_args[0][1]
+        self.assertIs(task_kwargs["atten_mask"], metadata.attn_mask)
+        self.assertEqual(task_kwargs["sparse_mode"], 3)
+
+    @patch("vllm_ascend.attention.attention_v1.register_task")
+    @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
+    def test_full_graph_fia_spec_verify_capture_keeps_attn_mask_and_sparse_mode_three(
+        self, mock_extra_ctx, mock_get_capture_resource, mock_register_task
+    ):
+        # Spec-decode verify batches replay the same FULL graphs captured
+        # with single-token decode dummies; the multi-token queries need the
+        # right-aligned causal mask, which capture must therefore keep
+        # (cf. PR #17948).
+        query = torch.randn(4, 8, 64)
+        key = torch.randn(4, 8, 64)
+        value = torch.randn(4, 8, 64)
+        output = torch.empty_like(query)
+        metadata = self.attn_metadata
+        metadata.attn_state = AscendAttentionState.DecodeOnly
+        metadata.causal = True
+        metadata.attn_mask = torch.zeros(8, 8, dtype=torch.int8)
+        metadata.actual_seq_lengths_q = [4]
+        metadata.num_actual_tokens = 4
+        metadata.seq_lens_list = [10]
+        metadata.max_query_len = 4
+        mock_extra_ctx.capturing = True
+        mock_extra_ctx.is_draft_model = False
+
+        self.impl.key_cache = torch.empty(4, 128, 8, 64)
+        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
+        self.impl.full_graph_fia(query, key, value, metadata, output)
+
+        task_kwargs = mock_register_task.call_args[0][1]
+        self.assertIs(task_kwargs["atten_mask"], metadata.attn_mask)
+        self.assertEqual(task_kwargs["sparse_mode"], 3)
+
+    @patch("vllm_ascend.attention.attention_v1.register_task")
+    @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
+    def test_full_graph_fia_prefill_capture_keeps_attn_mask_and_sparse_mode_three(
+        self, mock_extra_ctx, mock_get_capture_resource, mock_register_task
+    ):
+        query = torch.randn(2, 8, 64)
+        key = torch.randn(2, 8, 64)
+        value = torch.randn(2, 8, 64)
+        output = torch.empty_like(query)
+        metadata = self.attn_metadata
+        metadata.attn_state = AscendAttentionState.ChunkedPrefill
+        metadata.causal = True
+        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
+        metadata.actual_seq_lengths_q = [2]
+        metadata.num_actual_tokens = 2
+        metadata.seq_lens_list = [10]
+        mock_extra_ctx.capturing = True
+        mock_extra_ctx.is_draft_model = False
+
+        self.impl.key_cache = torch.empty(4, 128, 8, 64)
+        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
+        self.impl.full_graph_fia(query, key, value, metadata, output)
+
+        task_kwargs = mock_register_task.call_args[0][1]
+        self.assertIs(task_kwargs["atten_mask"], metadata.attn_mask)
+        self.assertEqual(task_kwargs["sparse_mode"], 3)
+
+    @patch("vllm_ascend.attention.attention_v1.register_task")
+    @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
+    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
+    def test_full_graph_fia_swa_decode_capture_keeps_attn_mask_and_sparse_mode_four(
+        self, mock_extra_ctx, mock_get_capture_resource, mock_register_task
+    ):
+        query = torch.randn(2, 8, 64)
+        key = torch.randn(2, 8, 64)
+        value = torch.randn(2, 8, 64)
+        output = torch.empty_like(query)
+        metadata = self.attn_metadata
+        metadata.attn_state = AscendAttentionState.DecodeOnly
+        metadata.causal = True
+        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
+        metadata.actual_seq_lengths_q = [1, 2]
+        metadata.num_actual_tokens = 2
+        metadata.seq_lens_list = [10, 20]
+        mock_extra_ctx.capturing = True
+        mock_extra_ctx.is_draft_model = False
+
+        self.impl_swa.key_cache = torch.empty(4, 128, 8, 64)
+        self.impl_swa.value_cache = torch.empty_like(self.impl_swa.key_cache)
+        self.impl_swa.full_graph_fia(query, key, value, metadata, output)
+
+        task_kwargs = mock_register_task.call_args[0][1]
+        self.assertIs(task_kwargs["atten_mask"], metadata.attn_mask)
+        self.assertEqual(task_kwargs["sparse_mode"], 4)
 
     @patch("vllm_ascend.attention.attention_v1.using_paged_attention", return_value=True)
     def test_decode_uses_paged_attention(self, mock_using_pa):
