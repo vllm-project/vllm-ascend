@@ -167,18 +167,18 @@ def prepare_qsa_union_batches(
         boundary_words = cu_q_cpu.numel() * 2
         count_offset = ((boundary_words + 127) // 128) * 128
         cap_start = count_offset + num_rows
-        words = cap_start
         if gbsa_metadata_config is not None:
             qh, kh, dim, layout = gbsa_metadata_config
             capacity = min(8 * (candidate_slots + 1), max(1, (max_kv_length + 3) // 4))
-            cap_start = ((words + 127) // 128) * 128
+            cap_start = ((cap_start + 127) // 128) * 128
             words = cap_start + groups * kh
-        staging = torch.empty(words, dtype=torch.int32, device="cpu")
+            staging = torch.empty(words, dtype=torch.int32, device="cpu")
+            staging[cap_start:].fill_(capacity)
+        else:
+            staging = torch.empty(cap_start, dtype=torch.int32, device="cpu")
         staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
         staging[boundary_words:count_offset].zero_()
         staging[count_offset:cap_start].fill_(candidate_slots)
-        if gbsa_metadata_config is not None:
-            staging[cap_start:].fill_(capacity)
         packed = staging.to(device=seq_lens.device)
         cu_q = packed[:boundary_words].view(torch.int64)
         sparse_counts = packed[count_offset : count_offset + num_rows].view(1, num_rows)
