@@ -1,6 +1,6 @@
-# Experimental Moon filter for small Top-K
+# Moon filtering for small Top-K
 
-Moon scans 248,320 FP32 logits per row using 32 lanes. Each lane retains 32 score and ID pairs plus bounds on omitted values. The merge accepts a row only when the K cutoff beats every omitted bound and the shortlist contains a lower witness. A tie across the Top-P cutoff keeps the largest eligible token IDs. Supplying P=1 still runs the FP32 prefix calculation. Omitting P skips it.
+Moon filters 248,320 FP32 logits per row. It preserves the input and returns a fresh tensor with masked positions set to negative infinity. Top-K includes every score tied at the cutoff. When Top-P splits a tie, the highest eligible token IDs survive. Explicit P=1 still runs the FP32 prefix calculation. Omitting P skips it.
 
 ## Automatic V2 route on Ascend 910_9382
 
@@ -10,7 +10,26 @@ The operator handles 1 to 128 contiguous FP32 rows with finite maxima, no NaNs o
 
 The normalization order targets CANN 9.2.2 on this device. Test other runtime versions against CANN before extending support. The timing tables below describe the earlier standalone and eager paths.
 
-## Calling and retrying
+### Why 32 candidates suffice for K up to 31
+
+1. **Scan.** Each of 32 lanes reads interleaved stripes of 256 logits. It computes a maximum and a group index for each group of 64, then writes its best 32 pairs. A group omitted by one lane already has 32 groups ahead of it or tied with it. Merging the lane lists therefore recovers the global top 32 group maxima, up to ties.
+2. **Gather.** The Kth group maximum is a lower bound on the Kth token score. At least K distinct tokens reach that bound. The kernel gathers the retained groups that reach it, at most 2,048 scores, and ranks individual tokens. If an omitted group could still reach the token cutoff, the retained groups already supply 32 tokens at or above that cutoff. A strictly lower 32nd token rules this out.
+3. **Write or repair.** The normal path writes the output and a positive status. Otherwise a single writer publishes a packet of 32 score and ID pairs. The next kernel skips completed rows. For K alone it compares the row against the inclusive cutoff. For K+P it counts the tied scores, combines their multiplicity with the higher scores, and computes how many to retain. The final pass drops the lowest IDs first within the split tie.
+
+The device path reserves 9,248 bytes per row including status. A zero status is an internal signal to repair on the same stream. The status is not a validity flag for the final device output. The operator requires the same published K and P values on host and device. Direct callers must uphold these preconditions.
+
+### Measuring the installed operator
+
+Run the following on an idle 910_9382 with the installed wheel and its native dependencies.
+
+```bash
+TASK_QUEUE_ENABLE=1 python benchmarks/benchmark_moon.py
+TASK_QUEUE_ENABLE=1 python benchmarks/benchmark_moon.py --batches 64 --profile ./moon-traces
+```
+
+Arm A calls the stock NPU operator. Arm B calls the device operator including recovery. The script checks outputs and input preservation before timing. Each batch uses K=20, with P either absent or 0.95. It measures normal random scores, one all-equal row and an all-equal batch. The JSON reports the number of rows sent to repair, median host submission and synchronized wall time in microseconds per call, and peak allocated NPU bytes above the input baseline for one call. Each timed block queues eight calls. Optional traces use separate calls after timing. Model execution and the Python routing check are outside these operator measurements.
+
+## Explicit eager helper on A2 and A3
 
 On the enabled NPU route, call `moon_or_stock(logits, k, p, apply_top_k_top_p, batch_invariant=batch_invariant)`. Pass the registered `apply_top_k_top_p` from `vllm_ascend.worker.v2.sample.apply_top_k_top_p`. Its private NPU helper does not accept `mask_value`. This helper is separate from the automatic V2 route. The CMake extension targets A2 and A3. The 950PR measurements below use the standalone build.
 
