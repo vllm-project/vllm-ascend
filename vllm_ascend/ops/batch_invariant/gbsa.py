@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pack visible KV groups and run non-split generic block sparse attention."""
 
-from functools import wraps
-
 import torch
 
-from vllm_ascend.batch_invariant import batch_invariant_enabled
 from vllm_ascend.ops.batch_invariant.triton.gbsa_packing import pack_selected_kv
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
@@ -36,22 +33,6 @@ def _use_batch_invariant_gbsa_schedule(metadata: torch.Tensor) -> None:
     # fdTotalFlatTaskNum, fdPartialTaskNum. Retain FD_ACTUAL_BLOCK_PREFIX.
     metadata[5:11].zero_()
     metadata[8].fill_(2)
-
-
-def override_gbsa(native):
-    """Choose the unquantized packed implementation once when importing QSA."""
-    if not batch_invariant_enabled():
-        return native
-
-    @wraps(native)
-    def dispatch(*args, **kwargs):
-        # Quantization scales refer to physical KV pages. Keep all validation
-        # and dispatch for quantized layouts with the original operator.
-        if any(kwargs.get(name) is not None for name in ("q_scale", "k_scale", "v_scale", "p_scale")):
-            return native(*args, **kwargs)
-        return batch_invariant_gbsa(*args, **kwargs)
-
-    return dispatch
 
 
 def batch_invariant_gbsa(

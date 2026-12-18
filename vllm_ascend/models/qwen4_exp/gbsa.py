@@ -3,7 +3,7 @@
 
 import torch
 
-from vllm_ascend.ops.batch_invariant.gbsa import override_gbsa
+from vllm_ascend.ops.batch_invariant.overrides import override_gbsa
 from vllm_ascend.ops.gbsa import (
     GBSAQuantMode,
     generic_block_sparse_attention,

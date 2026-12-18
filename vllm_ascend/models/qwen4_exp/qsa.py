@@ -1446,7 +1446,6 @@ def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     supports_idle_dp_metadata = True
-    per_query_pages = False
 
     # A replacement table invalidates the Union plan and its physical page IDs.
     supports_update_block_table = False
@@ -1696,8 +1695,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         has_prefill = any(phases.tolist())
         metadata.qsa_qli_decode = not has_prefill
         quantized = self.uses_quantized_cache()
-        if self.per_query_pages and not quantized:
-            return metadata
         if has_prefill and (not quantized or self.uses_prefill_union()):
             metadata.qsa_request_plan = build_qsa_request_plan(
                 common_attn_metadata.query_start_loc_cpu,

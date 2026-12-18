@@ -46,7 +46,8 @@ def load_cpu_adapter(enabled):
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "pack_selected_kv": load_cpu_packing(),
     }
-    for path in ("ops/batch_invariant/gbsa.py", "models/qwen4_exp/gbsa.py"):
+    namespace["import_module"] = lambda name: SimpleNamespace(batch_invariant_gbsa=namespace["batch_invariant_gbsa"])
+    for path in ("ops/batch_invariant/overrides.py", "ops/batch_invariant/gbsa.py", "models/qwen4_exp/gbsa.py"):
         source = ROOT / "vllm_ascend" / path
         module = ast.parse(source.read_text())
         module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]

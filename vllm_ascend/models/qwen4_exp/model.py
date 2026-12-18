@@ -28,7 +28,6 @@ from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
-from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
 
 from vllm_ascend import batch_invariant as bi
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -79,7 +78,8 @@ from vllm.models.qwen4_exp.amd import model as upstream_model  # noqa: E402
 from vllm.models.qwen4_exp.amd import ple_layer as upstream_ple  # noqa: E402
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer  # noqa: E402
 
-from .qsa import AscendQwen4ExpQSAAttention, QSAIndexerBackend  # noqa: E402
+from .batch_invariant import register_backends  # noqa: E402
+from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 
 # vLLM owns Qwen4Exp PP, HC and SP control flow. Bind only the device-specific
 # collectives and operators used by that upstream implementation.
@@ -131,11 +131,7 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
-bi.declare_batch_invariance_support(QSAIndexerBackend, PleShortConvAttentionBackend)
-if bi.batch_invariant_enabled():
-    from .batch_invariant import register_qsa_backends
-
-    register_qsa_backends()
+register_backends()
 
 
 def filter_skipped_qsa_scales(

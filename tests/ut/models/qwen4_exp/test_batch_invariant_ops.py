@@ -8,9 +8,10 @@ import pytest
 import torch
 
 from vllm_ascend import batch_invariant as bi
+from vllm_ascend.attention.batch_invariant import gdn
+from vllm_ascend.attention.batch_invariant import qsa as adapter
 from vllm_ascend.device import device_config
-from vllm_ascend.models.qwen4_exp import batch_invariant as adapter
-from vllm_ascend.ops.batch_invariant import gdn
+from vllm_ascend.models.qwen4_exp import batch_invariant as model_adapter
 
 
 def config():
@@ -79,8 +80,65 @@ def test_disabled_uses_native_metadata_builders(monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
     assert adapter.qsa.AscendQSABackend.get_builder_cls() is adapter.qsa.AscendQSAMetadataBuilder
     assert adapter._PackedBackend.get_builder_cls() is adapter.PackedMetadataBuilder
-    assert adapter.PackedMetadataBuilder.per_query_pages
-    assert not adapter.qsa.AscendQSAMetadataBuilder.per_query_pages
+    assert adapter.PackedMetadataBuilder.build is not adapter.qsa.AscendQSAMetadataBuilder.build
+
+
+@pytest.mark.parametrize("path", ["quantized", "dcp", "pcp_graph", "capture", "hisparse"])
+def test_packed_builder_delegates_special_layouts(monkeypatch, path):
+    builder = object.__new__(adapter.PackedMetadataBuilder)
+    builder.vllm_config = config()
+    if path == "hisparse":
+        builder.vllm_config.attention_config.hisparse_config = object()
+    common = SimpleNamespace()
+    layout = (path == "dcp", None, path == "pcp_graph")
+    monkeypatch.setattr(adapter.qsa, "_qsa_cp_layout", lambda *_: layout)
+    monkeypatch.setattr(builder, "uses_quantized_cache", lambda: path == "quantized")
+    with patch.object(adapter.qsa.AscendQSAMetadataBuilder, "build") as native:
+        result = builder.build(7, common, True, for_capture=path == "capture", is_runtime_idle_dp=True)
+        native.assert_called_once_with(7, common, True, for_capture=path == "capture", is_runtime_idle_dp=True)
+        assert result is native.return_value
+
+
+@pytest.mark.parametrize("mode", ["prefill", "pcp", "decode", "replay", "invalid_offsets", "missing_phases"])
+def test_packed_builder_skips_union_and_preserves_scheduler_metadata(monkeypatch, mode):
+    builder = object.__new__(adapter.PackedMetadataBuilder)
+    builder.vllm_config = config()
+    builder.kv_cache_spec = None
+    replay = mode in ("replay", "invalid_offsets")
+    common = SimpleNamespace(
+        num_reqs=2,
+        query_start_loc_cpu=torch.tensor([0, 1, 4 if mode == "invalid_offsets" else 3]),
+        query_start_loc=object(),
+        is_prefilling=None if mode == "missing_phases" else torch.tensor([False, mode != "decode"]),
+        pcp_cache_group_idx=0,
+        graph_pad_size=-1,
+    )
+    if mode == "pcp":
+        common.pcp_context = SimpleNamespace(
+            local_token_indices=object(),
+            global_slot_mappings=[torch.arange(5)],
+            global_batch=SimpleNamespace(num_tokens=3),
+        )
+    meta = SimpleNamespace(block_table=torch.empty(2, 1), num_actual_tokens=3)
+    monkeypatch.setattr(adapter.qsa, "_qsa_full_graph_replay", SimpleNamespace(get=lambda: replay))
+    with (
+        patch.object(adapter.qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder, "build", return_value=meta) as base,
+        patch.object(
+            adapter.qsa.AscendQSAMetadataBuilder, "build", side_effect=AssertionError("unexpected Union plan")
+        ),
+    ):
+        if mode == "missing_phases":
+            with pytest.raises(ValueError, match="is_prefilling"):
+                builder.build(0, common)
+            return
+        result = builder.build(0, common, is_runtime_idle_dp=True)
+        base.assert_called_once_with(builder, 0, common, False)
+    assert result.qsa_request_plan is None
+    assert result.qsa_idle_eager == (not replay)
+    assert result.qsa_qli_decode == (mode == "decode")
+    assert getattr(result, "qsa_graph_query_offsets", None) is (common.query_start_loc if mode == "replay" else None)
+    if mode == "pcp":
+        torch.testing.assert_close(result.slot_mapping, torch.arange(3))
 
 
 @pytest.mark.parametrize(
@@ -167,7 +225,7 @@ def test_fixed_dispatch_only_overrides_eligible_instances(monkeypatch):
     active, native = Attention(), Attention()
     dispatch = native.impl._dispatch_qsa
     model.modules = lambda: iter((active,))
-    adapter.install(model, config())
+    model_adapter.install(model, config())
     assert active.impl._dispatch_qsa.__func__ is adapter._dispatch_fixed_gbsa
     assert native.impl._dispatch_qsa is dispatch
     output = torch.ones(3, 1, 8)
@@ -203,7 +261,7 @@ def test_unsupported_configuration_retains_native_operators(monkeypatch, field):
         cfg.parallel_config.prefill_context_parallel_size = 2
     else:
         cfg.speculative_config = object()
-    assert not adapter.supports_batch_invariance(cfg)
+    assert not model_adapter.supports_batch_invariance(cfg)
 
 
 def test_unrelated_architecture_does_not_import_adapter(monkeypatch):
