@@ -197,13 +197,17 @@ Use the startup logs (`NPU KV cache size` and `Maximum concurrency for ... token
 
 ### Experimental Qwen4 scheduling support
 
-Set `VLLM_BATCH_INVARIANT=1` before importing the model. The constructor decorator selects an adapter by checkpoint architecture. For the 40-layer Qwen4-35B-A3B BF16 model on Ascend 950, the adapter overrides Gated Delta Network (GDN) prefill and generic block sparse attention (GBSA) dispatch on eligible layer instances. Profiling and decode-only GDN batches still use the original implementation. Mixed batches update decode slots separately before restoring the prefill states. The decode recurrence and fixed-width attention tiles can increase prefill latency.
+Set `VLLM_BATCH_INVARIANT=1` before importing the model. The `bi_override` decorator resolves the operator or backend at registration time. It returns the original implementation when BI is disabled. Selection is independent of the checkpoint architecture and layer count. All users of the registered backends in a process share this setting.
+
+The Gated Delta Network (GDN) backend uses the decode recurrence during prefill on Ascend 950. Profiling and decode-only batches keep the original implementation. Mixed batches update decode slots separately before restoring the prefill states. The native QSA dispatch sends live rows to the fixed-width generic block sparse attention (GBSA) operator. These choices can increase prefill latency.
 
 The shared Qwen3.8-Flash and Qwen4 attention path selects packed attention and per-request index metadata before inference. HyperConnection mix and combine use the same decomposed implementation from layer construction, before weight layout conversion. The shared mixture-of-experts policy uses AllToAll for effective expert parallelism and AllGather otherwise. Declaring backend support alone does not enable BI.
 
 The Qwen4 path reuses the per-request prefill indexer for both small and large compressed-key pages. The packed attention operator orders selected key/value blocks logically and requires CANN GBSA v8 metadata. The last partial tile repeats a live row for padding and discards the extra outputs.
 
-Use BF16 weights and cache without speculative decoding, context parallelism, HiSparse or internal GDN prefill checkpoints. Run the four-card end-to-end tests from the repository root. Set `VLLM_TEST_QWEN4_MODEL` to a local checkpoint path if the default model ID is unavailable.
+The BI variants of QSA and GDN require unquantized BF16 weights and reject speculative decoding and context parallelism. QSA requires BF16 cache pages and indexer keys and excludes HiSparse. GDN requires the fused backend with internal prefill checkpoints disabled. Unsupported configurations raise an error. The scheduling tests below target Qwen4-35B-A3B and do not establish scheduling invariance for every model using these operators.
+
+Run the four-card end-to-end tests from the repository root. Set `VLLM_TEST_QWEN4_MODEL` to a local checkpoint path if the default model ID is unavailable.
 
 ```bash
 VLLM_BATCH_INVARIANT=1 pytest -v tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen4.py

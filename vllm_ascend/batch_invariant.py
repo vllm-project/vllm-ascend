@@ -17,7 +17,6 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
-from functools import wraps
 from importlib import import_module
 
 import torch
@@ -249,23 +248,21 @@ def init_batch_invariance():
             )
 
 
-# Match the checkpoint architecture, never a path or a served-model alias.
-_MODEL_ADAPTERS = {"Qwen4MoeForConditionalGeneration": "qwen4_exp"}
+# Resolve only the selected implementation. In particular, loading the
+# generic operators must not import attention kernels during plugin discovery.
+_BI_OVERRIDES = {
+    "gbsa": lambda: import_module("vllm_ascend.ops.batch_invariant.gbsa").batch_invariant_gbsa,
+    "gdn": lambda: import_module("vllm_ascend.attention.batch_invariant.gdn").BatchInvariantGDN,
+    "qsa": lambda: import_module("vllm_ascend.attention.batch_invariant.qsa").register_qsa_backends(),
+}
 
 
-def batch_invariant(init):
-    """Select a model's operators once, leaving native constructors intact when disabled."""
-    if not batch_invariant_enabled():
-        return init
+def bi_override(name: str):
+    """Resolve a compatible operator or class once, at its registration site."""
 
-    @wraps(init)
-    def initialize(self, *, vllm_config, **kwargs):
-        init(self, vllm_config=vllm_config, **kwargs)
-        architectures = getattr(vllm_config.model_config.hf_config, "architectures", None)
-        for arch in architectures or ():
-            adapter = _MODEL_ADAPTERS.get(arch)
-            if adapter is not None:
-                import_module(f"vllm_ascend.models.{adapter}.batch_invariant").install(self, vllm_config)
-                break
+    def select(native):
+        if not batch_invariant_enabled():
+            return native
+        return _BI_OVERRIDES[name]()
 
-    return initialize
+    return select

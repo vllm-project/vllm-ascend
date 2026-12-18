@@ -428,10 +428,13 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     for _model_cls in (Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, Qwen3NextForCausalLM):
         _patch_gdn_model_state_classmethods(_model_cls)
 
+    from vllm_ascend.batch_invariant import bi_override
+
+    _gdn_cls = bi_override("gdn")(AscendGatedDeltaNetAttention)
     _GDN_PATCH_TARGET._split_ba_for_tp = AscendGatedDeltaNetAttention._split_ba_for_tp
     _GDN_PATCH_TARGET.get_state_shape = AscendGatedDeltaNetAttention.get_state_shape
     _GDN_PATCH_TARGET.get_state_dtype = AscendGatedDeltaNetAttention.get_state_dtype
-    _GDN_PATCH_TARGET.get_attn_backend = AscendGatedDeltaNetAttention.get_attn_backend
+    _GDN_PATCH_TARGET.get_attn_backend = _gdn_cls.get_attn_backend
     # STANDARD_WORKER_PATCHES hardware never carries the 310P-only
     # GDN_COMPATIBILITY capability, so the former 310P branch of the GDN
     # wiring was dead under this guard and is gone; 310P GDN is wired by
@@ -460,5 +463,5 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward
-    _GDN_PATCH_TARGET._forward_core = AscendGatedDeltaNetAttention._forward_core
+    _GDN_PATCH_TARGET._forward_core = _gdn_cls._forward_core
     _GDN_PATCH_TARGET._warmup_prefill_kernels = AscendGatedDeltaNetAttention._warmup_prefill_kernels

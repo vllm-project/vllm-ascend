@@ -1,20 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Split GDN mixed batches without changing the native GDN forward path."""
 
-from types import MethodType
-
 import torch
 from fla_npu.ops.ascendc import recurrent_gated_delta_rule
 
 from vllm_ascend.attention import gdn
+from vllm_ascend.attention.batch_invariant import validate_attention_config
+from vllm_ascend.device import device_config
 from vllm_ascend.ops.batch_invariant.gdn import recurrent_prefill_op
-
-
-def bind_gdn(layer):
-    """Limit the recurrent prefill override to this attention instance."""
-    if getattr(layer, "_ascend_internal_checkpoint_enabled", False):
-        raise ValueError("Qwen4 batch invariance requires gdn_internal_prefill_checkpoints=False")
-    layer._forward_core = MethodType(prefill_core, layer)
 
 
 def _decode_prefix(layer, metadata, mixed, a, b, weights, fusion):
@@ -107,11 +100,15 @@ def prefill_core(
     norm_scatter_idx=None,
     norm_scatter_mask=None,
 ):
-    """Instance override for unquantized, single-engine Qwen4 prefill only."""
+    """Use the original decode kernel and recurrence for packed prefill."""
     context = gdn.get_forward_context().attn_metadata
     metadata = context.get(self.prefix) if isinstance(context, dict) else None
-    if metadata is None or not metadata.num_prefills or metadata.num_spec_decodes:
-        return type(self)._forward_core(
+    if metadata is not None and metadata.num_spec_decodes:
+        raise ValueError("GDN batch invariance does not support speculative decoding")
+    if metadata is None or not metadata.num_prefills:
+        # The worker may install this method on the upstream class. Looking
+        # it up on type(self) would recurse back into this override.
+        return gdn.AscendGatedDeltaNetAttention._forward_core(
             self,
             mixed_qkv,
             b,
@@ -166,3 +163,20 @@ def prefill_core(
             out=norm_scatter_out,
         )
     gdn.maybe_save_kv_layer_to_connector(self.prefix, [])
+
+
+class BatchInvariantGDN(gdn.AscendGatedDeltaNetAttention):
+    """Shared by the custom-op registry and the upstream worker patch."""
+
+    _forward_core = prefill_core
+
+    def get_attn_backend(self):
+        if not device_config.is_950():
+            raise ValueError("GDN batch invariance requires Ascend 950")
+        validate_attention_config(self.vllm_config, "GDN")
+        if getattr(self, "_ascend_internal_checkpoint_enabled", False):
+            raise ValueError("GDN batch invariance requires gdn_internal_prefill_checkpoints=False")
+        backend = gdn.AscendGatedDeltaNetAttention.get_attn_backend(self)
+        if backend is not gdn.AscendGDNFusedAttentionBackend:
+            raise ValueError("GDN batch invariance requires the fused GDN backend")
+        return backend

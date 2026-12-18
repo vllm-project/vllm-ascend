@@ -3,7 +3,7 @@
 
 import ast
 import runpy
-from functools import partial, wraps
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,12 +42,20 @@ def load_cpu_adapter(enabled):
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/gbsa.py")),
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_layout.py")),
         "batch_invariant_enabled": lambda: enabled,
-        "wraps": wraps,
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "pack_selected_kv": load_cpu_packing(),
     }
     namespace["import_module"] = lambda name: SimpleNamespace(batch_invariant_gbsa=namespace["batch_invariant_gbsa"])
-    for path in ("ops/batch_invariant/overrides.py", "ops/batch_invariant/gbsa.py", "models/qwen4_exp/gbsa.py"):
+    source = ROOT / "vllm_ascend/batch_invariant.py"
+    registry = ast.parse(source.read_text())
+    registry.body = [
+        node
+        for node in registry.body
+        if (isinstance(node, ast.FunctionDef) and node.name == "bi_override")
+        or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "_BI_OVERRIDES")
+    ]
+    exec(compile(registry, str(source), "exec"), namespace)
+    for path in ("ops/batch_invariant/gbsa.py", "models/qwen4_exp/gbsa.py"):
         source = ROOT / "vllm_ascend" / path
         module = ast.parse(source.read_text())
         module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
@@ -223,8 +231,8 @@ def test_adapter_routes_all_rows_and_uses_matching_metadata(mode, precomputed, r
     lengths = torch.full((rows,), 9, dtype=torch.int32)
     output = torch.full_like(query, float("nan"))
     dispatch = namespace["qsa_gbsa_attention"]
-    if mode == "fixed_packed":
-        dispatch = partial(namespace["batch_invariant_gbsa"], fixed_width=True)
+    if mode == "packed":
+        dispatch = partial(namespace["batch_invariant_gbsa"], fixed_width=False)
     result = dispatch(
         query,
         backing[:, 0],
@@ -257,8 +265,8 @@ def test_packed_prefill_keeps_each_rows_visible_tail(hnd):
 
     def attention(query, keys, values, indices, counts, block_shape, **kwargs):
         calls.append(kwargs["seqused_kv"].tolist())
-        assert kwargs["cu_seqlens_q"].tolist() == [0, 1, 2, 3]
-        assert counts.tolist() == [[0, 1, 0]]
+        assert kwargs["cu_seqlens_q"].tolist() == list(range(33))
+        assert counts.tolist() == [[0, 1] + [0] * 30]
         return query, None
 
     namespace["generic_block_sparse_attention"] = attention
@@ -279,4 +287,4 @@ def test_packed_prefill_keeps_each_rows_visible_tail(hnd):
         query_start_loc=torch.tensor([0, 2, 3]),
         max_query_len=2,
     )
-    assert calls == [[3, 4, 1]]
+    assert calls == [[3, 4] + [1] * 30]

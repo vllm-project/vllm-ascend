@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check the constructor boundary without creating weights or cache pages."""
+"""Exercise backend selection without loading a checkpoint or creating cache pages."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,14 +11,11 @@ from vllm_ascend import batch_invariant as bi
 from vllm_ascend.attention.batch_invariant import gdn
 from vllm_ascend.attention.batch_invariant import qsa as adapter
 from vllm_ascend.device import device_config
-from vllm_ascend.models.qwen4_exp import batch_invariant as model_adapter
 
 
 def config():
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["Qwen4MoeForConditionalGeneration"]),
-            hf_text_config=SimpleNamespace(num_hidden_layers=40),
             dtype=torch.bfloat16,
             quantization=None,
         ),
@@ -29,35 +26,38 @@ def config():
     )
 
 
-class Layer:
-    def _forward_core(self, *args, **kwargs):
-        return "native"
-
-
-class Model:
-    def __init__(self, *, vllm_config, prefix=""):
-        self.layers = [SimpleNamespace(linear_attn=Layer())]
-        self.start_layer, self.end_layer = 0, 1
-        self.prefix = prefix
-
-    def modules(self):
-        return iter(())
-
-
-def test_disabled_returns_original_constructor(monkeypatch):
+@pytest.mark.parametrize("name", ["gbsa", "gdn", "qsa"])
+def test_disabled_keeps_native_without_import(monkeypatch, name):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
-    assert bi.batch_invariant(Model.__init__) is Model.__init__
+    native = object()
+    with patch.object(bi, "import_module") as load:
+        assert bi.bi_override(name)(native) is native
+    load.assert_not_called()
 
 
 def test_qsa_registration_keeps_native_base_classes(monkeypatch):
+    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
     indexer, attention = SimpleNamespace(), SimpleNamespace()
     monkeypatch.setattr(adapter.qsa, "upstream_indexer", indexer)
     monkeypatch.setattr(adapter.qsa, "upstream_qsa", attention)
-    adapter.register_qsa_backends()
+    selected = bi.bi_override("qsa")(adapter.qsa.AscendQwen4ExpQSAAttention)
+    assert selected is adapter.BatchInvariantQSAAttention
     assert issubclass(indexer.QSACompressedKeyCache, adapter.qsa.AscendQSACompressedKeyCache)
     assert issubclass(attention.QSAIndexer, adapter.qsa.AscendQSAIndexer)
     assert attention.Qwen4ExpQSABackend.get_builder_cls() is adapter.PackedMetadataBuilder
     assert adapter.qsa.AscendQSABackend.get_builder_cls() is adapter.qsa.AscendQSAMetadataBuilder
+
+
+def test_qsa_constructor_does_not_require_checkpoint_identity(monkeypatch):
+    def init(layer, *, vllm_config, prefix):
+        layer.prefix = prefix
+        layer.qsa_kv_format = adapter.qsa.QSAKVCacheFormat.BF16
+        layer.indexer = SimpleNamespace(qsa_indexer_format=adapter.qsa.QSAIndexerFormat.BF16)
+
+    monkeypatch.setattr(adapter.qsa.AscendQwen4ExpQSAAttention, "__init__", init)
+    layer = object.__new__(adapter.BatchInvariantQSAAttention)
+    layer.__init__(vllm_config=config(), prefix="test")
+    assert layer.prefix == "test"
 
 
 def test_cache_backend_preserves_layout_choice(monkeypatch):
@@ -67,7 +67,6 @@ def test_cache_backend_preserves_layout_choice(monkeypatch):
     cache = object.__new__(adapter._CompressedKeyCache)
     cache.cache_config = SimpleNamespace(block_size=128)
     cache.large_indexer_pages = True
-    cache.small_page_backend = adapter._SmallPageIndexBackend
     with patch.object(qsa.AscendQSACompressedKeyCache, "get_attn_backend", return_value=qsa.QSAIndexerBackend):
         assert cache.get_attn_backend() is adapter._SmallPageIndexBackend
         assert cache.get_attn_backend().get_builder_cls() is adapter.IndexMetadataBuilder
@@ -76,69 +75,39 @@ def test_cache_backend_preserves_layout_choice(monkeypatch):
     assert cache.get_attn_backend().get_builder_cls() is adapter.IndexMetadataBuilder
 
 
-def test_disabled_uses_native_metadata_builders(monkeypatch):
-    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
-    assert adapter.qsa.AscendQSABackend.get_builder_cls() is adapter.qsa.AscendQSAMetadataBuilder
-    assert adapter._PackedBackend.get_builder_cls() is adapter.PackedMetadataBuilder
-    assert adapter.PackedMetadataBuilder.build is not adapter.qsa.AscendQSAMetadataBuilder.build
-
-
-@pytest.mark.parametrize("path", ["quantized", "dcp", "pcp_graph", "capture", "hisparse"])
-def test_packed_builder_delegates_special_layouts(monkeypatch, path):
-    builder = object.__new__(adapter.PackedMetadataBuilder)
-    builder.vllm_config = config()
-    if path == "hisparse":
-        builder.vllm_config.attention_config.hisparse_config = object()
-    common = SimpleNamespace()
-    layout = (path == "dcp", None, path == "pcp_graph")
-    monkeypatch.setattr(adapter.qsa, "_qsa_cp_layout", lambda *_: layout)
-    monkeypatch.setattr(builder, "uses_quantized_cache", lambda: path == "quantized")
-    with patch.object(adapter.qsa.AscendQSAMetadataBuilder, "build") as native:
-        result = builder.build(7, common, True, for_capture=path == "capture", is_runtime_idle_dp=True)
-        native.assert_called_once_with(7, common, True, for_capture=path == "capture", is_runtime_idle_dp=True)
-        assert result is native.return_value
-
-
-@pytest.mark.parametrize("mode", ["prefill", "pcp", "decode", "replay", "invalid_offsets", "missing_phases"])
-def test_packed_builder_skips_union_and_preserves_scheduler_metadata(monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["prefill", "decode", "replay", "capture"])
+def test_packed_builder_uses_the_same_query_layout(monkeypatch, mode):
     builder = object.__new__(adapter.PackedMetadataBuilder)
     builder.vllm_config = config()
     builder.kv_cache_spec = None
-    replay = mode in ("replay", "invalid_offsets")
-    common = SimpleNamespace(
-        num_reqs=2,
-        query_start_loc_cpu=torch.tensor([0, 1, 4 if mode == "invalid_offsets" else 3]),
-        query_start_loc=object(),
-        is_prefilling=None if mode == "missing_phases" else torch.tensor([False, mode != "decode"]),
-        pcp_cache_group_idx=0,
-        graph_pad_size=-1,
-    )
-    if mode == "pcp":
-        common.pcp_context = SimpleNamespace(
-            local_token_indices=object(),
-            global_slot_mappings=[torch.arange(5)],
-            global_batch=SimpleNamespace(num_tokens=3),
-        )
-    meta = SimpleNamespace(block_table=torch.empty(2, 1), num_actual_tokens=3)
+    replay = mode == "replay"
+    common = SimpleNamespace(is_prefilling=torch.tensor([False, mode == "prefill"]))
+    meta = SimpleNamespace(qsa_request_plan=object(), qsa_request_cu_q=object(), qsa_graph_query_offsets=object())
     monkeypatch.setattr(adapter.qsa, "_qsa_full_graph_replay", SimpleNamespace(get=lambda: replay))
     with (
         patch.object(adapter.qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder, "build", return_value=meta) as base,
-        patch.object(
-            adapter.qsa.AscendQSAMetadataBuilder, "build", side_effect=AssertionError("unexpected Union plan")
-        ),
+        patch.object(adapter.qsa.AscendQSAMetadataBuilder, "build", return_value=meta) as native,
     ):
-        if mode == "missing_phases":
-            with pytest.raises(ValueError, match="is_prefilling"):
-                builder.build(0, common)
-            return
-        result = builder.build(0, common, is_runtime_idle_dp=True)
-        base.assert_called_once_with(builder, 0, common, False)
+        result = builder.build(0, common, for_capture=mode == "capture", is_runtime_idle_dp=True)
+        if mode == "capture":
+            native.assert_called_once_with(0, common, False, for_capture=True, is_runtime_idle_dp=True)
+            base.assert_not_called()
+        else:
+            native.assert_not_called()
+            base.assert_called_once_with(builder, 0, common, False)
+            assert result.qsa_idle_eager == (not replay)
     assert result.qsa_request_plan is None
-    assert result.qsa_idle_eager == (not replay)
-    assert result.qsa_qli_decode == (mode == "decode")
-    assert getattr(result, "qsa_graph_query_offsets", None) is (common.query_start_loc if mode == "replay" else None)
-    if mode == "pcp":
-        torch.testing.assert_close(result.slot_mapping, torch.arange(3))
+    assert result.qsa_graph_query_offsets is None
+    assert result.qsa_request_cu_q is None
+    assert not result.qsa_qli_decode
+
+
+@pytest.mark.parametrize("quantized", [True, False])
+def test_packed_builder_rejects_unsupported_layouts(monkeypatch, quantized):
+    builder = object.__new__(adapter.PackedMetadataBuilder)
+    monkeypatch.setattr(builder, "uses_quantized_cache", lambda: quantized)
+    with pytest.raises(ValueError, match="BF16 cache" if quantized else "context parallelism"):
+        builder.build(0, SimpleNamespace(pcp_context=object()))
 
 
 @pytest.mark.parametrize(
@@ -172,124 +141,138 @@ def test_indexer_subclass_routes_only_unquantized_prefill(quantized):
         patch.object(adapter.qsa.AscendQSAIndexer, "_select") as native,
         patch.object(adapter, "select_prefill") as isolated,
     ):
-        result = layer._select(None, metadata, None)
         if quantized:
-            assert result is native.return_value
+            with pytest.raises(ValueError, match="indexer keys"):
+                layer._select(None, metadata, None)
             isolated.assert_not_called()
-        else:
-            assert result is isolated.return_value
-            assert isolated.call_args.args[0] == [0, 1, 3]
             native.assert_not_called()
+            return
+        assert layer._select(None, metadata, None) is isolated.return_value
+        assert isolated.call_args.args[0] == [0, 1, 3]
+        native.assert_not_called()
         assert layer._select(None, SimpleNamespace(), None) is native.return_value
 
 
-def test_override_is_instance_local_and_delegates_native_decode(monkeypatch):
+def test_gdn_registration_and_worker_patch_share_decode(monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
-    monkeypatch.setattr(device_config, "is_950", lambda: True)
-    init = bi.batch_invariant(Model.__init__)
-    model = Model.__new__(Model)
-    init(model, vllm_config=config(), prefix="target")
-    active = model.layers[0].linear_attn
-    assert model.prefix == "target"
-    assert active._forward_core.__func__ is gdn.prefill_core
-    assert Layer()._forward_core.__func__ is Layer._forward_core
-    active.prefix = "linear"
-    for metadata in (
-        None,
-        {"linear": SimpleNamespace(num_prefills=0)},
-        {"linear": SimpleNamespace(num_prefills=1, num_spec_decodes=1)},
-    ):
-        with patch.object(gdn.gdn, "get_forward_context", return_value=SimpleNamespace(attn_metadata=metadata)):
-            assert active._forward_core(None, None, None, None) == "native"
+    native = gdn.gdn.AscendGatedDeltaNetAttention
+    selected = bi.bi_override("gdn")(native)
+    assert issubclass(selected, native)
+    assert selected._forward_core is gdn.prefill_core
+    assert native._forward_core is not gdn.prefill_core
 
-    other = config()
-    other.model_config.quantization = "fp8"
-    fallback = Model.__new__(Model)
-    init(fallback, vllm_config=other)
-    assert fallback.layers[0].linear_attn._forward_core() == "native"
-    assert fallback.layers[0].linear_attn._forward_core.__func__ is Layer._forward_core
-    assert active._forward_core.__func__ is gdn.prefill_core
+    class Worker:
+        _forward_core = selected._forward_core
+        prefix = "linear"
 
-
-def test_fixed_dispatch_only_overrides_eligible_instances(monkeypatch):
-    monkeypatch.setattr(device_config, "is_950", lambda: True)
-
-    class Attention:
-        def __init__(self):
-            self.impl = SimpleNamespace(_dispatch_qsa=object())
-            self.qsa_kv_format = adapter.qsa.QSAKVCacheFormat.BF16
-            self.indexer = SimpleNamespace(raw_key_cache=SimpleNamespace(), compressed_key_cache=SimpleNamespace())
-
-    monkeypatch.setattr(adapter.qsa, "AscendQwen4ExpQSAAttention", Attention)
-    model = Model(vllm_config=config())
-    active, native = Attention(), Attention()
-    dispatch = native.impl._dispatch_qsa
-    model.modules = lambda: iter((active,))
-    model_adapter.install(model, config())
-    assert active.impl._dispatch_qsa.__func__ is adapter._dispatch_fixed_gbsa
-    assert native.impl._dispatch_qsa is dispatch
-    output = torch.ones(3, 1, 8)
-    meta = SimpleNamespace(num_actual_tokens=0)
-    active.impl._dispatch_qsa(active, None, None, meta, output, None, None, None)
-    assert torch.count_nonzero(output) == 0
-    meta.num_actual_tokens = 2
-    meta.block_table = torch.zeros(1, 1)
-    output.fill_(1)
-    data = torch.arange(3)
+    layer = Worker()
+    for metadata in (None, {"linear": SimpleNamespace(num_prefills=0, num_spec_decodes=0)}):
+        with (
+            patch.object(gdn.gdn, "get_forward_context", return_value=SimpleNamespace(attn_metadata=metadata)),
+            patch.object(native, "_forward_core") as decode,
+        ):
+            assert layer._forward_core(None, None, None, None) is decode.return_value
+            assert decode.call_args.args[0] is layer
+    metadata = {"linear": SimpleNamespace(num_prefills=1, num_spec_decodes=1)}
     with (
-        patch.object(adapter.qsa, "canonicalize_singleton_dim_strides", side_effect=lambda x: x),
-        patch.object(adapter.qsa, "_compact_qsa_indices", return_value=data[:2]),
-        patch.object(adapter, "batch_invariant_gbsa") as packed,
+        patch.object(gdn.gdn, "get_forward_context", return_value=SimpleNamespace(attn_metadata=metadata)),
+        pytest.raises(ValueError, match="speculative"),
     ):
-        active.impl._dispatch_qsa(active, output, (data, data), meta, output, data, data, data)
-        assert packed.call_args.kwargs["fixed_width"]
-        assert packed.call_args.args[0].shape[0] == 2
-        assert torch.all(output[:2] == 1) and torch.count_nonzero(output[2:]) == 0
-    assert active.indexer.compressed_key_cache.small_page_backend is adapter._SmallPageIndexBackend
-    assert not hasattr(native.indexer.compressed_key_cache, "small_page_backend")
+        layer._forward_core(None, None, None, None)
 
 
-@pytest.mark.parametrize("field", ["cache", "layers", "pcp", "speculative"])
-def test_unsupported_configuration_retains_native_operators(monkeypatch, field):
+@pytest.mark.parametrize("field", ["device", "checkpoint", "recover", "supported"])
+def test_gdn_backend_capabilities(monkeypatch, field):
+    monkeypatch.setattr(device_config, "is_950", lambda: field != "device")
+    layer = SimpleNamespace(vllm_config=config(), _ascend_internal_checkpoint_enabled=field == "checkpoint")
+    backend = object() if field == "recover" else gdn.gdn.AscendGDNFusedAttentionBackend
+    with patch.object(gdn.gdn.AscendGatedDeltaNetAttention, "get_attn_backend", return_value=backend):
+        if field == "supported":
+            assert gdn.BatchInvariantGDN.get_attn_backend(layer) is backend
+        else:
+            with pytest.raises(ValueError, match="GDN batch invariance"):
+                gdn.BatchInvariantGDN.get_attn_backend(layer)
+
+
+@pytest.mark.parametrize("field", ["cache", "quantized", "dtype", "pcp", "dcp", "speculative", "hisparse"])
+def test_unsupported_attention_configuration_fails_explicitly(monkeypatch, field):
     monkeypatch.setattr(device_config, "is_950", lambda: True)
     cfg = config()
     if field == "cache":
         cfg.cache_config.cache_dtype = "fp8"
-    elif field == "layers":
-        cfg.model_config.hf_text_config.num_hidden_layers = 8
+    elif field == "quantized":
+        cfg.model_config.quantization = "fp8"
+    elif field == "dtype":
+        cfg.model_config.dtype = torch.float16
     elif field == "pcp":
         cfg.parallel_config.prefill_context_parallel_size = 2
+    elif field == "dcp":
+        cfg.parallel_config.decode_context_parallel_size = 2
+    elif field == "hisparse":
+        cfg.attention_config.hisparse_config = object()
     else:
         cfg.speculative_config = object()
-    assert not model_adapter.supports_batch_invariance(cfg)
-
-
-def test_unrelated_architecture_does_not_import_adapter(monkeypatch):
-    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
-    cfg = config()
-    cfg.model_config.hf_config.architectures = ["OtherForCausalLM"]
-    model = Model.__new__(Model)
-    with patch.object(bi, "import_module") as load:
-        bi.batch_invariant(Model.__init__)(model, vllm_config=cfg)
-    load.assert_not_called()
-    assert model.layers[0].linear_attn._forward_core.__func__ is Layer._forward_core
+    layer = object.__new__(adapter.BatchInvariantQSAAttention)
+    with pytest.raises(ValueError, match="QSA batch invariance"):
+        layer.__init__(vllm_config=cfg)
+    if field not in ("cache", "hisparse"):
+        with pytest.raises(ValueError, match="GDN batch invariance"):
+            gdn.BatchInvariantGDN.get_attn_backend(SimpleNamespace(vllm_config=cfg))
 
 
 @pytest.mark.parametrize("capture", [False, True])
 def test_qsa_uses_one_query_per_row(capture, monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
-    from tests.ut.models.qwen4_exp.test_attention_dispatch import _common
 
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
     builder = adapter.BatchInvariantQSABackend.get_builder_cls()(None, ["main"], config, torch.device("cpu"))
-    common = _common([1, 1] if capture else [1, 33], pad_size=2 if capture else -1)
-    common.is_prefilling = torch.tensor([False, not capture])
+    count = 2 if capture else 34
+    common = SimpleNamespace(
+        num_actual_tokens=count,
+        num_reqs=2,
+        max_query_len=count - 1,
+        block_table_tensor=torch.tensor([[0], [1]], dtype=torch.int32),
+        slot_mapping=torch.arange(count),
+        query_start_loc=torch.tensor([0, 1, count]),
+        graph_pad_size=count if capture else -1,
+        is_prefilling=torch.tensor([False, not capture]),
+    )
     meta = builder.build_for_cudagraph_capture(common) if capture else builder.build(0, common)
     assert meta.block_table is common.block_table_tensor
     assert meta.qsa_request_plan is None
     assert meta.qsa_request_cu_q is None
     assert getattr(meta, "qsa_graph_query_offsets", None) is None
     assert not meta.qsa_qli_decode
+
+    # Exercise the original dispatch, including graph padding. The only
+    # replacement at this boundary is the operator selected at import.
+    owner = SimpleNamespace(
+        indexer=SimpleNamespace(token_topk=8, compress_ratio=4),
+        topk_indices_buffer=torch.zeros(count + 1, 5, dtype=torch.int32),
+        qsa_kv_format=adapter.qsa.QSAKVCacheFormat.BF16,
+    )
+    query = torch.ones(count + 1, 1, 8, dtype=torch.bfloat16)
+    output = torch.full_like(query, -1)
+    cache = torch.zeros(2, 128, 1, 8, dtype=query.dtype)
+    reqs = torch.ones(count, dtype=torch.int32)
+    reqs[0] = 0
+    with patch.object(adapter.qsa, "qsa_gbsa_attention") as packed:
+        adapter.qsa.AscendQSAImpl._dispatch_qsa(
+            SimpleNamespace(),
+            owner,
+            query,
+            (cache, cache),
+            meta,
+            output,
+            reqs,
+            torch.arange(count),
+            torch.tensor([1, count - 1]),
+        )
+    packed.assert_called_once()
+    assert packed.call_args.args[0].shape[0] == packed.call_args.args[8].shape[0] == count
+    assert "query_start_loc" not in packed.call_args.kwargs
+    assert torch.count_nonzero(output[count:]) == 0
+    assert torch.all(output[:count] == -1)

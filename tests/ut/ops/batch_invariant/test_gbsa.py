@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-from unittest.mock import patch
-
 import pytest
 import torch
 
-from vllm_ascend.ops.batch_invariant import gbsa, overrides
+from vllm_ascend import batch_invariant as bi
+from vllm_ascend.ops.batch_invariant import gbsa
 
 
 @pytest.mark.parametrize("rows", [1, 31, 32, 33, 65])
@@ -45,30 +44,15 @@ def test_batch_invariant_gbsa_keeps_logical_rows_across_tiles(rows, monkeypatch)
         pos,
         lengths,
         out,
-        fixed_width=True,
     )
     assert len(calls) == (rows + 31) // 32
     assert torch.equal(out.flatten(), pos + torch.where(pos % 2 == 0, 108, 105))
 
 
-def test_disabled_does_not_load_gbsa_kernels(monkeypatch):
-    monkeypatch.setattr(overrides, "batch_invariant_enabled", lambda: False)
-    with patch.object(overrides, "import_module") as load:
-        assert overrides.override_gbsa(torch.add) is torch.add
-    load.assert_not_called()
-
-
 @pytest.mark.parametrize("name", ["q_scale", "k_scale", "v_scale", "p_scale"])
-def test_gbsa_override_keeps_quantized_layout_native(monkeypatch, name):
-    def native(*args, **kwargs):
-        return kwargs[name]
-
-    monkeypatch.setattr(overrides, "batch_invariant_enabled", lambda: True)
-    scale = torch.ones(1)
-    with patch.object(overrides, "import_module") as load:
-        dispatch = overrides.override_gbsa(native)
-        packed = load.return_value.batch_invariant_gbsa
-        assert dispatch(**{name: scale}) is scale
-        packed.assert_not_called()
-        assert dispatch() is packed.return_value
-        load.assert_called_once_with("vllm_ascend.ops.batch_invariant.gbsa")
+def test_gbsa_rejects_quantized_pages_without_fallback(monkeypatch, name):
+    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
+    dispatch = bi.bi_override("gbsa")(torch.add)
+    assert dispatch is gbsa.batch_invariant_gbsa
+    with pytest.raises(ValueError, match="unquantized cache"):
+        dispatch(*([None] * 9), **{name: torch.ones(1)})

@@ -47,7 +47,7 @@ def batch_invariant_gbsa(
     output: torch.Tensor,
     prepared_metadata: torch.Tensor | None = None,
     *,
-    fixed_width: bool = False,
+    fixed_width: bool = True,
     query_start_loc: torch.Tensor | None = None,
     max_query_len: int | None = None,
     saved_row_lengths: bool = False,
