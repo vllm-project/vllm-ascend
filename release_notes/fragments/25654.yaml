@@ -1,0 +1,4 @@
+pr: 25654
+entries:
+  - category: config
+    text: GLM-5.3-Flash now enables breakable CUDA graphs by default.
