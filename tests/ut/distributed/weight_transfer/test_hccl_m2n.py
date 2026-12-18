@@ -394,18 +394,20 @@ def _run_concurrent(*callables):
 
 
 @requires_m2n_routes
-def test_mixed_peer_strategies_rejected_before_transfer():
+@pytest.mark.parametrize("budget", [0, 1024])
+def test_mixed_peer_strategies_rejected_before_transfer(budget):
     store = _MemoryStore()
     groups = [StatelessProcessGroup(rank=r, world_size=2, store=store) for r in range(2)]
     mesh = M2NMesh((1, 1), 1)
-    session = _TransferSession(Mock(), [], plan_agreed=False)
+    session = _TransferSession(Mock(), [], plan_agreed=False, packed_buffer_size_bytes=budget)
+    legacy = f"source:packed:{budget}" if budget else "source"
 
     def check(rank):
         with pytest.raises(M2NAgreementRejected, match="digest disagrees"):
             if rank == 0:
                 session.finalize_plan(groups[rank], [], "source", mesh, [])
             else:
-                m2n_common.check_complete_plan_agreement(groups[rank], "source", mesh, [])
+                m2n_common.check_complete_plan_agreement(groups[rank], legacy, mesh, [])
 
     _run_concurrent(lambda: check(0), lambda: check(1))
     assert not session.plan_agreed
@@ -856,6 +858,41 @@ def test_plan_batches_packs_mixed_dtypes_within_budget():
     assert plan_batches(metas, max_bytes=96) == (range(0, 3), range(3, 4), range(4, 5))
 
 
+def test_packed_slot_shares_only_identical_send_sequences(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    src = M2NLayout(M2NMesh((1, 2), 0), (-1, 0))
+    dst = M2NLayout(M2NMesh((4, 2), 2), (-1, 1))
+    plans = [plan_rank_transfers((4, 8), src, dst, r) for r in range(10)]
+    stream = cast(Any, _FakeStream())
+    slots = [_PackedSlot() for _ in plans]
+    queues = {(i, j): Queue() for i in range(2) for j in range(2, 10)}
+    for step in (0, 100):
+        weights = [torch.arange(32).reshape(4, 8) + step + i for i in (0, 50)]
+        for rank, plan in enumerate(plans):
+            send = rank < 2
+            group = Mock(wraps=_MemoryP2P(rank, queues))
+            data = [w.chunk(2)[rank] if send else torch.empty_like(w[:, :4]) for w in weights]
+            slots[rank].submit(group, stream, stream, data, [plan, plan], send=send)
+            buffers = group.batch_send_recv.call_args.args[0]
+            ptrs = {r: b.data_ptr() for r, b in buffers}
+            assert list(ptrs) == sorted(ptrs)
+            assert len(set(ptrs.values())) == 2
+            assert sum(b.nbytes for b in slots[rank].buffers.values()) == 256
+            if send:
+                assert len(ptrs) == 8
+                assert all(ptrs[r] == ptrs[2 + r % 2] for r in ptrs)
+            else:
+                assert len(ptrs) == 2
+                for got, w in zip(data, weights, strict=True):
+                    torch.testing.assert_close(got, w.chunk(2, dim=1)[rank % 2])
+
+    # Equal slices from different parameter positions must never alias.
+    group = Mock()
+    slots[0].submit(group, stream, stream, weights, [(plans[0][0],), (plans[0][2],)], send=True)
+    assert len({b.data_ptr() for _, b in group.batch_send_recv.call_args.args[0]}) == 2
+    assert len(slots[0].buffers) == 2
+
+
 def test_packed_padding_cleared_on_slot_reuse(monkeypatch):
     _patch_fake_npu(monkeypatch)
     src = M2NLayout(M2NMesh((1, 1), 0), None)
@@ -865,7 +902,7 @@ def test_packed_padding_cleared_on_slot_reuse(monkeypatch):
     stream = cast(Any, _FakeStream())
     group = Mock()
     for sentinel in (99, 77):
-        slot.buffers[1] = torch.full((32,), sentinel, dtype=torch.uint8)
+        slot.buffers[0] = torch.full((32,), sentinel, dtype=torch.uint8)
         tensors = [torch.tensor([value], dtype=torch.uint8) for value in (1, 2)]
         slot.submit(group, stream, stream, tensors, pieces, send=True)
         wire = group.batch_send_recv.call_args.args[0][0][1]

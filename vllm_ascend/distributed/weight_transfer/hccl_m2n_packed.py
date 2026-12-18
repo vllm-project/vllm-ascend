@@ -92,24 +92,37 @@ class _PackedSlot:
         self.tensors = tensors
         self.needs_sync = needs_sync
 
-        peer_views: dict[int, list[torch.Tensor]] = defaultdict(list)
-        for tensor, tensor_pieces in zip(tensors, pieces, strict=True):
+        peer_pieces: dict[int, list[tuple[int, tuple[slice, ...]]]] = defaultdict(list)
+        for index, (_, tensor_pieces) in enumerate(zip(tensors, pieces, strict=True)):
             for piece in tensor_pieces:
-                peer_views[piece.peer].append(tensor[piece.local_slice])
+                peer_pieces[piece.peer].append((index, piece.local_slice))
 
+        # The parameter index identifies a tensor within this submission only.
+        # Keep signatures local so slots retain capacity, never old batch keys.
+        shared: dict[tuple, torch.Tensor] = {}
         buffers = []
         copies = []
         # Allocate uint8 staging buffers on the first stream to access them so
         # mixed-dtype parameters can share one P2P transfer per peer and a
         # receive can proceed while the caller stream unpacks the previous slot.
         with torch.npu.stream(stream if send else comm_stream):
-            for peer, views in sorted(peer_views.items()):
+            for peer, entries in sorted(peer_pieces.items()):
+                if send:
+                    key = tuple((i, tuple((s.start, s.stop, s.step) for s in region)) for i, region in entries)
+                    if key in shared:
+                        buffers.append((peer, shared[key]))
+                        continue
+                slot_index = len(shared) if send else len(buffers)
+                views = [tensors[i][region] for i, region in entries]
                 total_bytes = sum(_aligned_nbytes(view.numel() * view.element_size()) for view in views)
-                buffer = self.buffers.get(peer)
+                buffer = self.buffers.get(slot_index)
                 if buffer is None or buffer.numel() < total_bytes:
                     buffer = torch.empty((total_bytes,), dtype=torch.uint8, device=views[0].device)
-                    self.buffers[peer] = buffer
-                buffers.append((peer, buffer[:total_bytes]))
+                    self.buffers[slot_index] = buffer
+                wire = buffer[:total_bytes]
+                if send:
+                    shared[key] = wire
+                buffers.append((peer, wire))
                 offset = 0
                 for view in views:
                     nbytes = view.numel() * view.element_size()
