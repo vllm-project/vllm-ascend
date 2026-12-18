@@ -21,17 +21,12 @@ def validate_offload_options(options: ExpertOffloadConfig) -> None:
     elif options.memfabric_pool_size_gb is not None:
         raise ValueError("memfabric_pool_size_gb requires host_allocator=memfabric")
     if options.residency_policy == "dynamic":
-        if (
-            options.host_allocator != "torch"
-            or options.num_layer_buffers != 2
-            or not options.prefetch_enabled
-            or options.verify_split
-        ):
+        if options.host_allocator != "torch" or not options.prefetch_enabled or options.verify_split:
             raise ValueError("dynamic offload requires torch pinned memory and two prefetched layer buffers")
     elif options.protected_positions is not None or options.suffix_experts is not None:
         raise ValueError("DSpark expert-pool routing requires dynamic residency")
-    if options.wrap_prefetch and (not options.prefetch_enabled or options.num_layer_buffers != 2):
-        raise ValueError("wrap_prefetch requires two prefetched layer buffers")
+    if options.wrap_prefetch and not options.prefetch_enabled:
+        raise ValueError("wrap_prefetch requires prefetch_enabled")
 
 
 def validate_expert_offload_layer(expert_offload_config: ExpertOffloadConfig, num_experts: int, top_k: int) -> None:

@@ -184,4 +184,4 @@ def native_runtime(monkeypatch):
         "vllm_ascend.distributed.expert_transfer.expert_weight_transfer.torch",
         SimpleNamespace(device=lambda _: SimpleNamespace(type="npu"), npu=npu, uint8=torch.uint8),
     )
-    return SimpleNamespace(calls=calls, allocations=allocations, stream=stream, npu=npu)
+    return SimpleNamespace(calls=calls, allocations=allocations, stream=stream, npu=npu, torch_npu=runtime)

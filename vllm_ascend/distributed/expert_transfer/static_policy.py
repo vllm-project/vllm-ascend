@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fixed EP placement. FullExpertPool owns scheduling and device buffers."""
+"""Fixed EP placement. FullExpertPool schedules the two shared VMM suffixes."""
 
 from __future__ import annotations
 
@@ -13,12 +13,8 @@ from vllm_ascend.quantization.quant_type import QuantType
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_manager import HostExpertStore, MXFPExpertAdapter
 from .expert_offload_utils import ExpertWeightView
-from .expert_weight_transfer import (
-    ACL_MEMCPY_DEVICE_TO_DEVICE,
-    ACL_MEMCPY_HOST_TO_DEVICE,
-    TorchExpertTransfer,
-    submit_acl,
-)
+from .expert_weight_transfer import TorchExpertTransfer, submit_acl
+from .vmm import VMMExpertStorage
 
 VERIFY_CHUNK_BYTES = 16 << 20
 WEIGHT_NAMES = {
@@ -34,7 +30,6 @@ WEIGHT_NAMES = {
 class _SlotState:
     copy_done: torch.npu.Event = field(default_factory=lambda: torch.npu.Event())
     slot_free: torch.npu.Event = field(default_factory=lambda: torch.npu.Event())
-    d2d_done: torch.npu.Event = field(default_factory=lambda: torch.npu.Event())
 
 
 class StaticLayerBinding:
@@ -45,6 +40,12 @@ class StaticLayerBinding:
         self.moe_instance_id = index
         self.manager = None
         self._staging_params = {}
+        self.weights: tuple[dict, ...] = ()
+        self.plans: list = []
+
+    def _check_loading(self):
+        if self.moe_instance_id not in self.static_policy._staging_modules:
+            raise RuntimeError("static expert weights cannot be reloaded in place")
 
     def create_staging(self, layer, native):
         policy = self.static_policy
@@ -62,7 +63,6 @@ class StaticLayerBinding:
         self.num_experts = num_experts
         self.num_static = policy.options.num_device_experts
         self.num_rotating = num_experts - self.num_static
-        self.slot_to_expert = tuple(range(self.num_static))
         policy.configure(self)
         # The native loader maps global ids itself. Redirect a suffix expert
         # through the global id whose local row is (local_id - S).
@@ -72,6 +72,7 @@ class StaticLayerBinding:
             raise ValueError("incomplete local expert map for static staging")
 
         def load(param, loaded_weight, weight_name, shard_id, expert_id, *args, **attrs):
+            self._check_loading()
             if policy.memfabric is not None and policy._reuse is None:
                 policy.bind_staging()
             local = local_ids[expert_id] if 0 <= expert_id < len(local_ids) else -1
@@ -81,6 +82,8 @@ class StaticLayerBinding:
             return weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, *args, **attrs)
 
         staging = torch.nn.Module()
+        # W4A4 uses moe_config.swiglu_limit to select the same fused layout on both sides.
+        staging.moe_config = moe_config
         layer._stacked_moe_weights = staging._stacked_moe_weights = policy.mega_mode
         with torch.device("cpu"):
             native.create_weights(
@@ -105,16 +108,14 @@ class StaticLayerBinding:
     def initialize_storage(self, layer):
         policy = self.static_policy
         index = self.moe_instance_id
-        if index not in policy._staging_modules:
-            raise RuntimeError("static expert weights cannot be reloaded in place")
+        self._check_loading()
         if policy.memfabric is not None and policy._reuse is None:
             raise RuntimeError("memfabric staging was never bound before checkpoint loading")
         staging = policy._staging_modules.pop(index)
         self._staging_params.clear()
-        self.adapter = MXFPExpertAdapter(layer, layer.quant_method.quant_method)
+        adapter = MXFPExpertAdapter(layer, layer.quant_method.quant_method)
         self.host_store = HostExpertStore(layer, WEIGHT_NAMES[self.quant_type])
-        self.host_store.remember_layout(staging.named_parameters())
-        for key, value in self.adapter.metadata.items():
+        for key, value in adapter.metadata.items():
             setattr(staging, key, value)
         self.native.process_weights_after_loading(layer)
         if policy.mega_mode and not self.native.quant_method.use_expert_weight_list:
@@ -128,14 +129,18 @@ class StaticLayerBinding:
             self.host_store.names += ("w13_scale_bias", "w2_scale_bias")
         # Finish the NZ casts before copying back into the original host allocations.
         torch.npu.current_stream().synchronize()
-        self.resident = self.host_store.prepare_suffix(
+        resident = self.host_store.prepare_suffix(
             layer,
             staging,
             self.num_static,
             reuse=policy._reuse.pop(index) if policy._reuse is not None else None,
             scratch=policy._verify_scratch,
         )
-        self.device = next(iter(self.resident.values())).device
+        del staging
+        self.device = next(iter(resident.values())).device
+        if policy.storage is None:
+            policy.storage = VMMExpertStorage(self.device)
+        self.weights = policy.storage.bind(layer, resident, self.num_experts)
 
     @property
     def pool(self):
@@ -157,20 +162,16 @@ class StaticLayerBinding:
         from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
         pool = self.pool
-        slot = self.moe_instance_id % len(pool.buffers)
-        if pool.owners[slot] is not self:
+        if self not in pool.owners:
             self.prefetch()
+        slot = pool.owners.index(self)
         torch.npu.current_stream(self.device).wait_event(self.static_policy.slot_states[slot].copy_done)
-        tensors = pool.buffers[slot]
+        tensors = self.weights[slot]
         if self.static_policy.mega_mode:
             # CANN takes a singleton sequence containing the full expert-major tensor.
             tensors = {**tensors, **{name + "_list": [value] for name, value in tensors.items()}}
         view = ExpertWeightView(layer, tensors, preserve_expert_map=True)
         return view, topk_ids, topk_weights, _EXTRA_CTX.moe_comm_method
-
-    def release(self):
-        states = self.static_policy.slot_states
-        states[self.moe_instance_id % len(states)].slot_free.record()
 
 
 class StaticExpertPolicy:
@@ -179,7 +180,8 @@ class StaticExpertPolicy:
     def __init__(self, ascend_config):
         self.options = ascend_config.expert_offload_config
         self.mega_mode = bool(ascend_config.enable_fused_mc2)
-        self._registered = 0
+        self.bindings: list[StaticLayerBinding] = []
+        self.storage: VMMExpertStorage | None = None
         self._staging_modules = {}
         self._verify_scratch = None
         self._reuse = None
@@ -189,9 +191,6 @@ class StaticExpertPolicy:
             from .memfabric import MemfabricPool
 
             self.memfabric = MemfabricPool(self.options.memfabric_pool_size_gb)
-        self.pool = None
-        self.d2d_stream = None
-        self.plans = {}
         self.slot_states = []
         self.acl_submit = submit_acl
 
@@ -210,8 +209,8 @@ class StaticExpertPolicy:
             moe_config.num_local_experts = count
 
     def bind_layer(self):
-        binding = StaticLayerBinding(self, self._registered)
-        self._registered += 1
+        binding = StaticLayerBinding(self, len(self.bindings))
+        self.bindings.append(binding)
         return binding
 
     def configure(self, binding):
@@ -233,80 +232,51 @@ class StaticExpertPolicy:
 
     def initialize_pool(self, pool):
         self._verify_scratch = None
-        if len(pool.bindings) != self._registered or any(
-            binding.moe_instance_id != i for i, binding in enumerate(pool.bindings)
-        ):
+        if pool.bindings != self.bindings:
             raise ValueError("missing or duplicate expert layer in the static pool")
-        self.pool = pool
-        self.slot_states = [_SlotState() for _ in pool.buffers]
-        if pool.load_stream is not None:
-            self.d2d_stream = torch.npu.Stream(device=pool.bindings[0].device)
-        for binding in pool.bindings:
-            slot = binding.moe_instance_id % len(pool.buffers)
-            host, resident = pool.expert_loads(binding)
-            records = TorchExpertTransfer._copy_parameters(
-                binding.host_store, pool.buffers[slot], host, binding.resident, resident
-            )
-            h2d = [row for row in records if row[3] == ACL_MEMCPY_HOST_TO_DEVICE]
-            d2d = [row for row in records if row[3] == ACL_MEMCPY_DEVICE_TO_DEVICE]
-            if self.memfabric is not None:
-                h2d = self.memfabric.prepare(h2d, binding.device, sparse=self.options.transfer_backend == "memfabric")
-            self.plans[binding.moe_instance_id] = (h2d, d2d)
-        # Fence slot allocation, initial NZ casts and sparse-copy descriptors.
+        self.slot_states = [_SlotState() for _ in pool.owners]
+        for binding in self.bindings:
+            host = tuple((i, i) for i in range(binding.num_static, binding.num_experts))
+            for weights in binding.weights:
+                plan = TorchExpertTransfer._copy_parameters(binding.host_store, weights, host, None, ())
+                if self.memfabric is not None:
+                    plan = self.memfabric.prepare(
+                        plan, binding.device, sparse=self.options.transfer_backend == "memfabric"
+                    )
+                binding.plans.append(plan)
+        # Fence initial NZ casts and sparse-copy descriptors.
         for state in self.slot_states:
             state.slot_free.record()
 
-    def submit(self, binding, slot_idx, stream):
-        state = self.slot_states[slot_idx]
-        h2d, d2d = self.plans[binding.moe_instance_id]
+    def submit(self, binding, slot, stream):
+        state = self.slot_states[slot]
         upload = stream if stream is not None else torch.npu.current_stream(binding.device)
-        gather = self.d2d_stream if self.d2d_stream is not None else upload
         try:
             with torch.npu.stream(upload):
                 upload.wait_event(state.slot_free)
                 if self.options.transfer_backend == "memfabric":
                     if self.memfabric is None:
                         raise RuntimeError("memfabric transfer requires an initialized pool")
-                    self.memfabric.submit(h2d, binding.device)
+                    self.memfabric.submit(binding.plans[slot], binding.device)
                 else:
-                    self.acl_submit(h2d, upload)
-            if d2d:
-                with torch.npu.stream(gather):
-                    if gather is not upload:
-                        gather.wait_event(state.slot_free)
-                    self.acl_submit(d2d, gather)
-                    if gather is not upload:
-                        state.d2d_done.record(gather)
-                if gather is not upload:
-                    upload.wait_event(state.d2d_done)
-            state.copy_done.record(upload)
+                    self.acl_submit(binding.plans[slot], upload)
+                state.copy_done.record(upload)
         except BaseException:
-            # Both streams can have accepted part of this plan. The pool
-            # invalidates the old owner before entering this method.
-            try:
-                upload.synchronize()
-            finally:
-                if gather is not upload:
-                    gather.synchronize()
+            upload.synchronize()
             raise
 
-    def drain(self):
-        try:
-            if self.pool is not None and self.pool.load_stream is not None:
-                self.pool.load_stream.synchronize()
-        finally:
-            if self.d2d_stream is not None:
-                self.d2d_stream.synchronize()
-
     def close(self):
-        self.plans.clear()
         self._staging_modules.clear()
         self._verify_scratch = None
         self._reuse = None
-        if self.pool is not None:
-            for binding in self.pool.bindings:
+        for binding in self.bindings:
+            binding.plans.clear()
+            binding.weights = ()
+            if hasattr(binding, "host_store"):
                 binding.host_store.prepared.clear()
+        self.bindings.clear()
+        self.slot_states.clear()
+        if self.storage is not None:
+            self.storage.close()
         if self.memfabric is not None:
             self.memfabric.close()
-        self.slot_states.clear()
-        self.pool = None

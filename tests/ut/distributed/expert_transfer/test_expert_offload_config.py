@@ -9,6 +9,7 @@ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
     validate_expert_offload_config,
     validate_expert_offload_layer,
+    validate_static_execution,
 )
 
 
@@ -214,12 +215,7 @@ def test_cache_tuning_is_not_public_config(field, value):
     "allocator,backend",
     [("torch", "acl"), ("memfabric", "acl"), ("memfabric", "memfabric")],
 )
-def test_static_local_capacity_and_native_ep(allocator, backend):
-    vc, ac = make_configs()
-    vc.parallel_config.enable_expert_parallel = True
-    vc.parallel_config.pipeline_parallel_size = 2
-    vc.parallel_config.prefill_context_parallel_size = 8
-    vc.load_config.load_format = "k31_full_stream"
+def test_static_allocator_and_transfer_pairs(allocator, backend):
     cfg = ExpertOffloadConfig(
         enabled=True,
         residency_policy="static",
@@ -228,6 +224,16 @@ def test_static_local_capacity_and_native_ep(allocator, backend):
         transfer_backend=backend,
         memfabric_pool_size_gb=64 if allocator == "memfabric" else None,
     )
+    assert (cfg.host_allocator, cfg.transfer_backend) == (allocator, backend)
+
+
+def test_static_local_capacity_and_native_ep():
+    vc, ac = make_configs()
+    vc.parallel_config.enable_expert_parallel = True
+    vc.parallel_config.pipeline_parallel_size = 2
+    vc.parallel_config.prefill_context_parallel_size = 8
+    vc.load_config.load_format = "k31_full_stream"
+    cfg = ExpertOffloadConfig(enabled=True, residency_policy="static", num_device_experts=1)
     validate_expert_offload_config(cfg, vc, ac)
     validate_expert_offload_layer(cfg, 112, 8)
     with pytest.raises(ValueError, match="local_num_experts"):
@@ -244,7 +250,7 @@ def test_static_local_capacity_and_native_ep(allocator, backend):
         {"host_allocator": "memfabric"},
         {"host_allocator": "memfabric", "memfabric_pool_size_gb": 0.0001},
         {"memfabric_pool_size_gb": 32},
-        {"wrap_prefetch": True, "num_layer_buffers": 4},
+        {"num_layer_buffers": 4},
         {"wrap_prefetch": True, "prefetch_enabled": False},
         {"protected_positions": 2, "suffix_experts": 0},
         {"residency_policy": "dynamic", "host_allocator": "memfabric", "memfabric_pool_size_gb": 1},
@@ -257,16 +263,11 @@ def test_reject_unsupported_placement_combinations(options):
 
 
 def test_static_rejects_incompatible_mc2_and_placement():
-    from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_static_execution
-
-    vc = SimpleNamespace(
-        parallel_config=SimpleNamespace(enable_eplb=False),
-        load_config=SimpleNamespace(load_format="k31_full_stream"),
-        lora_config=None,
-        model_config=SimpleNamespace(enforce_eager=True),
-        compilation_config=SimpleNamespace(cudagraph_mode=None),
-        additional_config={"enable_fused_mc2": 2},
-    )
+    vc, _ = make_configs()
+    vc.load_config.load_format = "k31_full_stream"
+    vc.parallel_config.enable_eplb = False
+    vc.compilation_config = SimpleNamespace(cudagraph_mode=None)
+    vc.additional_config = {"enable_fused_mc2": 2}
     validate_static_execution(vc, fused_mc2=1, megamoe_supported=True)
     for mode, eplb, supported, error in (
         (1, False, True, "K31"),
