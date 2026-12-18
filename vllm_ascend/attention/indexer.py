@@ -160,10 +160,11 @@ class QLIMetadataBuffers:
         if shared is not None:
             # Groups slice the same lengths independently. Match the views without
             # reading device values or sharing group-specific page and slot maps.
-            def view_key(tensor: torch.Tensor) -> tuple:
-                return tensor.device, tensor.dtype, tensor.data_ptr(), tensor.shape, tensor.stride()
-
-            schedule_key = (self.config, view_key(query_start_loc), view_key(seq_lens))
+            schedule_key = (
+                self.config,
+                (query_start_loc.device, query_start_loc.dtype, query_start_loc.data_ptr(), query_start_loc.shape, query_start_loc.stride()),
+                (seq_lens.device, seq_lens.dtype, seq_lens.data_ptr(), seq_lens.shape, seq_lens.stride()),
+            )
             if schedule_key in shared:
                 return shared[schedule_key]
 
