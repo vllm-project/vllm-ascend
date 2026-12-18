@@ -3,7 +3,5 @@ entries:
   - category: config
     text: >-
       Cleaned up Ascend recipe overlays by removing redundant `*_core_python`
-      default presets for DeepSeek-V4.1-Flash, GLM-5.3, GLM-5.3-Flash,
-      Qwen3.5-397B-A17B, and Qwen3.6-35B-A3B, simplifying `ascend_a2_w4a8_pd`
-      to use the documented tutorial ports (HTTP 7100, DP RPC 12321, proxy 2999),
-      and restricting `ascend_w4a8` to `supported_frontends: [python]`.
+      default presets for GLM-5.3, GLM-5.3-Flash, Qwen3.5-397B-A17B, and
+      Qwen3.6-35B-A3B.
