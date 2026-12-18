@@ -4,16 +4,22 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
+from vllm.config import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as module
+from vllm_ascend.attention import dsa_v41, dsa_v41_flashmla
+from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 @pytest.mark.parametrize("embedding_tp,lmhead_tp", [(False, False), (True, False), (False, True), (True, True)])
@@ -190,3 +196,111 @@ def test_dspark_syncs_finished_proposals_once_across_runner_versions(monkeypatch
             original_logits[batch.idx_mapping] = shared_logits
         # Noncontiguous request slots must be written back; unrelated slots stay intact.
         torch.testing.assert_close(logits_buffer, original_logits)
+
+
+@pytest.mark.parametrize("has_base_metadata", [False, True])
+@pytest.mark.parametrize("idle_dp", [False, True])
+def test_dspark_draft_metadata_preserves_base_and_marks_idle_dp(monkeypatch, has_base_metadata, idle_dp):
+    spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.pcp_manager = None
+    spec.attn_architecture = "MLA"
+    spec.use_flashmla = True
+    spec.input_buffers = SimpleNamespace(positions=torch.arange(2))
+    spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace())
+    spec.model_state = object.__new__(AscendModelState)
+    spec.model_state.is_runtime_idle_dp_run = idle_dp
+    monkeypatch.setattr(module.AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    monkeypatch.setattr(module, "lmhead_tp_enable", lambda: True)
+    sync = DPSyncState(
+        num_tokens_across_dp=torch.tensor([0, 8]), uniform_token_count=None, eager=True, num_reqs=1, max_query_len=None
+    )
+
+    swa = SimpleNamespace(num_actual_tokens=2, num_prefills=0, num_decodes=1, is_runtime_idle_dp=False)
+    builder = object.__new__(dsa_v41.AscendDSAV41MetadataBuilder)
+    monkeypatch.setattr(builder, "build_req_metadata", Mock(return_value=swa))
+    base_metadata = (
+        SimpleNamespace(
+            get_extra_common_attn_kwargs=Mock(return_value={"base_common": True}),
+            get_extra_attn_kwargs=Mock(return_value={"base_layer": True}),
+        )
+        if has_base_metadata
+        else None
+    )
+
+    def build_draft_metadata(*, model_specific_attn_metadata=None, **kwargs):
+        common = SimpleNamespace(num_reqs=1, seq_lens=torch.tensor([2]), slot_mapping=torch.full((2,), -1))
+        if not idle_dp:
+            assert model_specific_attn_metadata is base_metadata
+        if model_specific_attn_metadata is None:
+            assert not idle_dp
+            extra = {}
+        else:
+            common_extra = model_specific_attn_metadata.get_extra_common_attn_kwargs(0, 1)
+            assert common_extra == ({"base_common": True} if has_base_metadata else {})
+            extra = model_specific_attn_metadata.get_extra_attn_kwargs(builder, 1)
+        assert extra.get("base_layer", False) == has_base_metadata
+        metadata = builder.build(0, common, common_v41_batch_metadata={"batch": None, "request_counts": {}}, **extra)
+        return {"draft": metadata}
+
+    monkeypatch.setattr(attn_utils, "build_attn_metadata", build_draft_metadata)
+    monkeypatch.setattr(
+        DSparkSpeculator,
+        "_build_attn_metadata",
+        lambda self, **kwargs: attn_utils._BUILD_ATTN_METADATA_MODULE.build_attn_metadata(
+            model_specific_attn_metadata=base_metadata
+        ),
+    )
+
+    def parent(self, *args, **kwargs):
+        # A busy peer still needs the draft query pass and its synchronized inputs.
+        assert args[11] is sync
+        assert kwargs["num_speculative_tokens"] is None
+        return self._build_attn_metadata(
+            num_reqs=1,
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=2, num_reqs=1),
+            query_start_loc_np=np.array([0, 2], dtype=np.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([2], dtype=torch.int32),
+            step=2,
+        )
+
+    monkeypatch.setattr(DSparkSpeculator, "propose", parent)
+    metadata = spec.propose(
+        SimpleNamespace(num_reqs=1),
+        {},
+        {},
+        torch.empty(0),
+        None,
+        *[torch.empty(0) for _ in range(6)],
+        dp_sync_state=sync,
+        dummy_run=True,
+        num_speculative_tokens=0,
+    )
+    assert metadata["draft"].is_runtime_idle_dp is idle_dp
+    if not idle_dp:
+        return
+
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl._get_layer_metadata = Mock(return_value=SimpleNamespace(swa=metadata["draft"]))
+    impl._prepare_inputs_and_caches = Mock(return_value=(None, None))
+    impl._select_sparse_indices = Mock()
+    impl._decode = Mock()
+    monkeypatch.setattr(
+        dsa_v41_flashmla,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=metadata, cudagraph_runtime_mode=CUDAGraphMode.NONE),
+    )
+    monkeypatch.setattr(dsa_v41_flashmla, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr(dsa_v41_flashmla, "maybe_save_kv_layer_to_connector", Mock())
+    attn = SimpleNamespace(
+        v41_layer_name="draft",
+        is_native_flashmla_draft=True,
+        dsa_attn=SimpleNamespace(
+            dsa_attn=SimpleNamespace(impl=SimpleNamespace(wo_a=None)), swa_cache_layer=SimpleNamespace(kv_cache=None)
+        ),
+    )
+    output = impl.forward(attn, None, torch.ones(2, 8))
+
+    impl._prepare_inputs_and_caches.assert_called_once()
+    impl._select_sparse_indices.assert_not_called()
+    impl._decode.assert_not_called()
+    assert torch.count_nonzero(output) == 0

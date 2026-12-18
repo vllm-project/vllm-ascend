@@ -341,6 +341,9 @@ class HiSparseNPUOps:
                 raise ValueError("HiSparse attention block stride must cover a physical block")
         if rows == 0 or topk == 0:
             return
+        # Prefill staging sizes vary with context length. Pass those dimensions
+        # as runtime scalars while using constexpr geometry for the other paths.
+        is_prefill = counts is None and state is None and attention is None
         parallel_columns = min(topk, 128) if counts is not None else 0
         gather_rows_kernel[(parallel_columns, rows) if parallel_columns else (rows, topk)](
             self.host_mapping.address_of(host_cache),
@@ -352,16 +355,18 @@ class HiSparseNPUOps:
             attention if attention is not None else source,
             state if state is not None else source,
             HOST_ROWS=host_cache.size(0),
-            HOT_ROWS=hot_rows,
+            HOT_ROWS=0 if is_prefill else hot_rows,
             ROW_BYTES=row_bytes,
             HOT_BLOCK=block_size,
             HOT_STRIDE_BYTES=hot_stride,
-            TOP_K=topk,
+            TOP_K=0 if is_prefill else topk,
             ATTENTION_BLOCK=attention_block,
             HAS_ATTENTION=attention is not None,
             HAS_STATE=state is not None,
             BLOCK=min(1024, triton.next_power_of_2(row_bytes)),
             PARALLEL_COLUMNS=parallel_columns,
+            prefill_hot_rows=hot_rows if is_prefill else None,
+            prefill_plan_width=topk if is_prefill else None,
             multibuffer=False,
         )
 

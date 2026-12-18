@@ -23,7 +23,7 @@ class Store:
         self.queries = []
         self.missing_info = None
 
-    def batch_alloc(self, keys, sizes, ttl):
+    def batch_alloc(self, keys, sizes, ttl, session_ids=None):
         for key in keys:
             self.data.setdefault(key, len(self.data) + 100)
         return [self.data[key] for key in keys]
@@ -84,6 +84,8 @@ def set_rotating_window(w, spec):
 
 
 def reset(w):
+    w._scheduler_gva_read_lease = None
+    w._uses_scheduler_lease = False
     w._step_load_keys = set()
     w._masked_runs_cache = {}
     w.layer_save_tasks, w.layer_load_tasks = [[], []], [[], []]
@@ -120,8 +122,8 @@ def save(w, meta):
     w._process_save_for_layer_batch([meta], 1)
     addresses = transferred(w, True)
     # Every key being committed must have a transfer, not just an allocation.
-    assert set(w.m_store.data[k] for k in meta.save_keys) == set(addresses.values())
-    w.m_store.committed.update(meta.save_keys)
+    assert set(w.m_store.data[k] for k in meta.transfer.save_keys) == set(addresses.values())
+    w.m_store.committed.update(meta.transfer.save_keys)
     return addresses
 
 
@@ -179,6 +181,31 @@ def test_mixed_public_and_private_pages_preserve_logical_positions():
     assert w._step_load_keys == {"full:h0", private_key}
 
 
+def test_verified_gva_hit_loads_to_32_and_checks_candidate_save_keys():
+    w = worker()
+    w.grouped_block_size, w.hash_block_size, w.cache_transfer_granularity = [16], 16, 16
+    hashes = [f"h{i}" for i in range(5)]
+    keys = [f"full:{h}" for h in hashes]
+    w.m_store.batch_alloc(keys[:4], [4096] * 4, 0)
+    w.m_store.committed.update(keys[:4])
+    req = ReqMeta(
+        "resume",
+        target_token_len=80,
+        save_end_token=80,
+        can_save=True,
+        block_hashes=hashes,
+        block_ids_by_group_np=[np.array([11, 12, 13, 14, 15])],
+        load_spec=LoadSpec(0, 32, True, kvpool_store_skip_tokens=0),
+    )
+    with patch.object(w.m_store, "batch_is_exist", wraps=w.m_store.batch_is_exist) as save_probe:
+        w._data_plane.prepare_sessions([req])
+    w._process_load_for_layer_batch([req], 1)
+    assert set(w.m_store.queries) == set(keys[:2])
+    assert transferred(w, False) == {11: w.m_store.data[keys[0]], 12: w.m_store.data[keys[1]]}
+    save_probe.assert_called_once_with(keys)
+    assert req.transfer.save_keys == keys[4:]
+
+
 @pytest.mark.parametrize("owner", [True, False], ids=["writer", "replica"])
 def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(owner):
     import torch
@@ -194,7 +221,7 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
         w, SlidingWindowSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, sliding_window=9)
     )
     del w._compute_reachable_load_masks  # Exercise the worker's actual continuation path.
-    public = np.zeros(34, dtype=bool)
+    public: np.ndarray = np.zeros(34, dtype=bool)
     public[[3, 8]] = True
     ids = np.arange(1, 35)
     ids[[8, 28]] = 0
@@ -210,11 +237,11 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
     )
     w.cache_transfer_granularity = 2
     w.token_database = SimpleNamespace(store_mask=lambda *_: (public,), load_mask=lambda *_: (public,))
-    req.store_masks = w._compute_reachable_store_masks(req)
-    assert np.flatnonzero(req.store_masks[0]).tolist() == [3, *window_pages]
+    req.transfer.store_masks = w._compute_reachable_store_masks(req)
+    assert np.flatnonzero(req.transfer.store_masks[0]).tolist() == [3, *window_pages]
     w._data_plane.prepare_sessions([req])
     public_pages = {3, *(page for page in window_pages if page < num_hashes)}
-    assert {key for key in req.save_keys if key.startswith("full:")} == (
+    assert {key for key in req.transfer.save_keys if key.startswith("full:")} == (
         {f"full:h{page}" for page in public_pages} if owner else set()
     )
     w._process_save_for_layer_batch([req], 1)
@@ -309,7 +336,7 @@ class SnapshotTests(unittest.TestCase):
         w._data_plane._prepare_load_gvas([m])
         self.assertIn("full:h0", w.m_store.queries)
         save(w, m)
-        self.assertNotIn("full:h0", m.save_keys)
+        self.assertNotIn("full:h0", m.transfer.save_keys)
 
     def test_multiblock_snapshot_restores_the_previous_prefill_extent(self):
         for end in (128, 129, 256, 385):
@@ -342,7 +369,7 @@ class SnapshotTests(unittest.TestCase):
         m = step(t, 129, ["h0"])
         m.load_spec = LoadSpec(128, 128, True)
         save(w, m)
-        self.assertNotIn("full:h0", m.save_keys)
+        self.assertNotIn("full:h0", m.transfer.save_keys)
 
     def test_independent_layer_does_not_reload_local_prefix(self):
         w = worker()
@@ -369,7 +396,7 @@ class SnapshotTests(unittest.TestCase):
         sleep.assert_not_called()
         self.assertEqual(w._invalid_block_ids, {1})
         self.assertFalse(m.can_save)
-        self.assertFalse(m.load_keys)
+        self.assertFalse(m.transfer.load_keys)
 
     def test_unpublished_partial_lease_fails_without_retry(self):
         w = worker()
@@ -385,7 +412,7 @@ class SnapshotTests(unittest.TestCase):
             w._data_plane._prepare_load_gvas([m])
         lease.assert_called_once()
         self.assertEqual(w._invalid_block_ids, {1})
-        self.assertFalse(m.load_keys)
+        self.assertFalse(m.transfer.load_keys)
 
     def test_other_data_planes_keep_their_save_range(self):
         w = worker()

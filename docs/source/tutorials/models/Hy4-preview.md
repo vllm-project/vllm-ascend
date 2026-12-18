@@ -54,7 +54,7 @@ This document uses the quantized [Hy4-preview-w8a8](https://www.modelscope.cn/mo
 
 ### 3.2 Hardware and Software Preparation
 
-| Hardware | Ascend HDK | CANN version | torch_npu version | vLLM | vLLM-Ascend version |
+| Hardware | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM-Ascend version |
 | --- | --- | --- | --- | --- | --- |
 | Atlas A3 products | 25.5.0 (recommended) | CANN 9.0.1 | 2.10.0.post2 | Based on v0.23.0 | Based on v0.23.0 |
 
@@ -78,6 +78,8 @@ If you want to deploy a multi-node environment, verify multi-node communication 
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 #### Download Docker Image
 
 ```bash
@@ -94,7 +96,7 @@ The output should contain the downloaded `quay.io/ascend/vllm-ascend:hy4-a3`.
 
 #### Create Docker Container
 
-Use the following command to create the container. The Atlas 800I A3 exposes 16 DIE devices, so select all of them with `ASCEND_VISIBLE_DEVICES=0-15`. Ascend Docker Runtime mounts the device nodes, the management devices, and the driver libraries. Also mount the weight directory (this guide assumes the weights are stored on the host at `/mnt/weight` and mounted to the same path inside the container).
+Use the following command to create the container. The Atlas 800I A3 exposes 16 Die devices, so select all of them with `ASCEND_VISIBLE_DEVICES=0-15`. Ascend Docker Runtime mounts the device nodes, the management devices, and the driver libraries. Also mount the weight directory (this guide assumes the weights are stored on the host at `/mnt/weight` and mounted to the same path inside the container).
 
 ```bash
 export IMAGE=quay.io/ascend/vllm-ascend:hy4-a3
@@ -155,13 +157,15 @@ vllm serve /path/to/Hy4-preview-w8a8 \
 
 ### 5.2 Multi-Node Co-Located Deployment
 
-DP=2 cross-machine deployment with TP=16 per node extends the context to 96k. Node 1 (Node1, demo IP `192.168.1.1`) hosts DP rank 0 and the API, and Node 2 (Node2, demo IP `192.168.1.2`) is a headless worker. Both nodes must be started with `--net=host` (add this flag to the `docker run` command in Section 4.1); otherwise they do not share the host network and multi-node DP/HCCL communication will fail. Use the same command as the A3 single-node deployment, executed inside the container.
+DP=2 cross-machine deployment with TP=16 per node extends the context to 96k. Node 1 (Node1, demo IP `192.168.1.1`) hosts DP rank 0 and the API, and Node 2 (Node2, demo IP `192.168.1.2`) is a headless worker. Both nodes must be started with `--net=host`; otherwise they do not share the host network and multi-node DP/HCCL communication will fail. Run the Node 1 and Node 2 scripts below inside their respective containers; they differ from the A3 single-node command in context length, batching, and data-parallel settings.
 
 Startup order:
 
-1. First execute the following script in the container on Node 1 (rank 0, including the API);
-2. After seeing the `Started DP Coordinator process` log, execute the corresponding script in the container on Node 2;
-3. After about 10 minutes, seeing `Application startup complete` indicates that the service is ready. The startup time is related to the disk read/write speed of the weights, etc.
+1. First execute the following script in the container on Node 1 (rank 0, including the API).
+2. After seeing the `Started DP Coordinator process` log, execute the corresponding script in the container on Node 2.
+3. Wait for `Application startup complete` on Node 1 before sending requests. Startup time depends on the disk read speed and engine initialization on both nodes.
+
+Loading the 762 GB weights and initializing both engines can exceed the default 600-second readiness timeout. Both scripts below set `VLLM_ENGINE_READY_TIMEOUT_S=3600` (one hour) so the API server can wait for the engines instead of exiting before they are ready. Increase this value on both nodes if startup takes longer. A longer timeout does not resolve a missing or unreachable peer; start Node 2 as soon as the DP coordinator is ready.
 
 **Node 1 script:**
 
@@ -186,6 +190,7 @@ export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=${NIC}
 export GLOO_SOCKET_IFNAME=${NIC}
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export VLLM_ENGINE_READY_TIMEOUT_S=3600
 
 # Ensure the model path matches the directory recorded during download
 vllm serve ${MODEL} \
@@ -233,6 +238,7 @@ export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=${NIC}
 export GLOO_SOCKET_IFNAME=${NIC}
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export VLLM_ENGINE_READY_TIMEOUT_S=3600
 
 # Ensure the model path matches the directory recorded during download
 vllm serve ${MODEL} \
@@ -259,7 +265,7 @@ vllm serve ${MODEL} \
 
 > Note: `--data-parallel-address` is set to the local IP (i.e., the coordinator) on Node 1, and to the head node IP on Node 2; `--data-parallel-start-rank` is only set on the headless node.
 
-Because the weights are large, the load time is related to the disk read speed, and the first load usually takes about 10 minutes. The following logs indicate that the service has been started successfully:
+Loading the weights can take more than 10 minutes, depending on the disk read speed. The following logs indicate that the service has started successfully:
 
 ```output
 INFO:     Started server process [PID]
@@ -303,9 +309,17 @@ Refer to [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md) f
 
 Refer to [Using AISBench for performance evaluation](../../developer_guide/evaluation/using_ais_bench.md#execute-performance-evaluation) for details.
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Declaration
 
 - The current version is only for early experience, and performance optimization is still in progress.
 - The service reliability has not been fully validated, and it is not recommended for direct use in production environments.
+
+## 10 FAQ
+
+For common environment, installation, and general parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

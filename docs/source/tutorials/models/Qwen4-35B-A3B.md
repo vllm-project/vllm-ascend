@@ -33,15 +33,19 @@ The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. If the ch
 
 ### 4.1 Docker Image Installation
 
+{% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Use the dedicated Qwen4 0-day container image for your target hardware rather than an older commercial release tag. The deployments in this guide were validated with the following software stack:
 
-| Hardware | Image Tag | Ascend HDK | CANN version | torch_npu version | vLLM | vLLM-Ascend version |
+| Hardware | Image Tag | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM-Ascend version |
 | --- | --- | --- | --- | --- | --- | --- |
 | A2 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
 | A3 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
 | 950DT products | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5` | 25.6.RC3.1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
 
-Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for additional container options.
+Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for additional container options.
 
 !!! note
 
@@ -132,7 +136,7 @@ python -c "import cann_ops_transformer; from vllm_ascend.ops.gbsa import generic
 
 ### 5.1 Single-Node Online Deployment
 
-Prefill and decode run in the same service. Select the hardware tab below.
+Prefill and Decode run in the same service. Select the hardware tab below.
 
 Before starting:
 
@@ -181,13 +185,13 @@ Before starting:
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
+        --additional-config '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"enable_shared_expert_dp":true}'
     ```
 
     **Key parameters:**
 
     - TP2 × DP1 uses two devices (`0,1`) with a native `1048576`-token context length and up to `32` concurrent sequences.
-    - Enables prefix caching, `FULL_DECODE_ONLY` graph capture, three-token MTP, Engram CPU offload (`dp_shared_memory=false`), CPU binding, shared expert DP, and shared expert multistream overlap.
+    - Enables prefix caching, `FULL_DECODE_ONLY` graph capture, three-token MTP, Engram CPU offload (`dp_shared_memory=false`), CPU binding, and shared expert DP. Shared expert multistream overlap is left disabled on A2 series.
 
 === "A3 series"
 
@@ -312,7 +316,7 @@ The response should list the configured model name. After startup, use [Section 
 
 ### 5.2 Basic PD Separation Deployment
 
-Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Run Prefill and Decode commands in separate terminals, then start the proxy after both APIs are ready.
+Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md). Run Prefill and Decode commands in separate terminals, then start the proxy after both APIs are ready.
 
 === "A2 series"
 
@@ -376,7 +380,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --enable-prefix-caching \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
     ```
 
@@ -428,7 +432,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
     ```
 
@@ -475,7 +479,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | DP RPC port | 19511 | 19513 |
     | Master port | 29610 | 29630 |
     | Mooncake role / KV port | `kv_producer` / 33610 | `kv_consumer` / 33630 |
-    | Maximum context / sequences / batched tokens | 1048576 / 64 / 8192 | 1048576 / 64 / 8192 |
+    | Maximum context / sequences / batched tokens | 1048576 / 32 / 8192 | 1048576 / 32 / 8192 |
 
     Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8`. Set `local_ip` to the serving host address and `nic_name` to its network interface in each command block. Provide sufficient host memory for Engram CPU offload.
 
@@ -526,7 +530,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --master-port 29610 \
         --block-size 1024 \
         --max-model-len 1048576 \
-        --max-num-seqs 64 \
+        --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enforce-eager \
@@ -585,7 +589,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --master-port 29630 \
         --block-size 1024 \
         --max-model-len 1048576 \
-        --max-num-seqs 64 \
+        --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --no-enable-prefix-caching \
@@ -768,12 +772,12 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
 - Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
 - Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode uses `FULL_DECODE_ONLY`.
-- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
+- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, and `enable_fused_mc2=0` (shared expert multistream overlap is left disabled on A2 series), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
 - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 **A3 series key parameters:**
 
-- Prefill runs TP1 × PP2 × DP1 on devices `0,1`. Decode runs TP1 × PP1 × DP2 on devices `2,3`. Both roles use `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
+- Prefill runs TP1 × PP2 × DP1 on devices `0,1`. Decode runs TP1 × PP1 × DP2 on devices `2,3`. Both roles use `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 32`, and `--max-num-batched-tokens 8192`.
 - Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode disables prefix caching and uses `FULL_DECODE_ONLY` with `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32]`.
 - Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, and shared expert multistream overlap. Both set `enable_shared_expert_dp=true` and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
 - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
@@ -894,8 +898,8 @@ Use the configuration for your hardware. The table summarizes the deployment con
 | 950DT products | Colocated | 2 | 1 × 1 × 1 | 131072 | 8 | 8192 |
 | A2 series | Prefill (basic PD) | 0–1 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
 | A2 series | Decode (basic PD) | 2–3 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
-| A3 series | Prefill (basic PD) | 0–1 | 1 × 2 × 1 | 1048576 | 64 | 8192 |
-| A3 series | Decode (basic PD) | 2–3 | 1 × 1 × 2 | 1048576 | 64 | 8192 |
+| A3 series | Prefill (basic PD) | 0–1 | 1 × 2 × 1 | 1048576 | 32 | 8192 |
+| A3 series | Decode (basic PD) | 2–3 | 1 × 1 × 2 | 1048576 | 32 | 8192 |
 | 950DT products | Prefill (basic PD) | 2 | 1 × 1 × 1 | 1010000 | 8 | 8192 |
 | 950DT products | Decode (basic PD) | 3 | 1 × 1 × 1 | 1010000 | 8 | 8192 |
 
@@ -905,16 +909,20 @@ Refer to the [Public Performance Tuning Documentation](../../developer_guide/per
 
 **Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command for cold requests that share a long prefix and have different suffixes. Check HBM usage, since retaining more checkpoints can increase cache use.
 
-#### 9.2.1 Tool-Assisted Tuning with msmodeling
+#### 9.2.1 Tool-Assisted Tuning with msModeling
 
-MindStudio-Modeling (msmodeling) tunes serving and benchmark parameters using measured results and its knowledge base.
+MindStudio-Modeling (msModeling) tunes serving and benchmark parameters using measured results and its knowledge base.
 
 For instructions, see [Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md).
 
 ### 9.3 Model Runner V2 Decode Submission
 
-Model Runner V2 automatically reduces CPU synchronization during decode when the target and MTP attention implementations support it; no extra configuration switch is required. Exact token counts and state remain on the device. Unsupported configurations retain exact CPU synchronization; runtime compatibility checks select the behavior.
+Model Runner V2 automatically reduces CPU synchronization during decode when the target and MTP attention implementations support it; no extra configuration switch is required. Exact token counts and state remain on the device. However, unsupported configurations retain exact CPU synchronization; runtime compatibility checks select the behavior.
 
 ## 10 FAQ
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

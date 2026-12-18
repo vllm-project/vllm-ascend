@@ -71,6 +71,11 @@ def has_real_tensor(tensors: Sequence[torch.Tensor]) -> bool:
     return any(not is_dummy_tensor(t) for t in tensors)
 
 
+def as_cache_tuple(cache: Any) -> tuple[Any, ...]:
+    """One runner cache entry as a tuple of its component tensors."""
+    return tuple(cache) if isinstance(cache, (list, tuple)) else (cache,)
+
+
 def transform_weights(
     tensors: Sequence[torch.Tensor], transform: Callable[[torch.Tensor], torch.Tensor]
 ) -> list[torch.Tensor]:

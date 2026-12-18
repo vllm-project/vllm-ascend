@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
@@ -213,6 +214,32 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
             self.assertEqual(result["w13_weight_scale"].shape[2], self.hidden_size // gs)
             self.assertEqual(result["w13_weight_scale"].dtype, torch.uint8)
             self.assertEqual(result["w2_weight_scale"].dtype, torch.uint8)
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
+    def test_unfused_gmm1_uses_mxfp4_antiquant_scale(self, mock_npu):
+        tokens = 4
+        layer = self._make_moe_layer()
+        inputs = SimpleNamespace(
+            hidden_states=torch.empty(tokens, self.hidden_size, dtype=torch.float8_e4m3fn),
+            dynamic_scale=torch.empty(tokens, 2, 2, dtype=torch.uint8),
+            group_list=torch.tensor([tokens] + [0] * (self.num_experts - 1), dtype=torch.int32),
+            group_list_type=1,
+            layer=layer,
+        )
+        projected = torch.empty(tokens, layer.w13_weight.size(1), dtype=torch.bfloat16)
+        mock_npu.npu_grouped_matmul.return_value = [projected]
+
+        self.assertIs(self.scheme.apply_gmm1(inputs), projected)
+
+        mock_npu.npu_grouped_matmul.assert_called_once()
+        kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
+        self.assertIsNone(kwargs["scale"])
+        self.assertIsNone(kwargs["scale_dtype"])
+        self.assertIs(kwargs["antiquant_scale"][0], layer.w13_weight_scale)
+        self.assertIs(kwargs["per_token_scale"][0], inputs.dynamic_scale)
+        self.assertEqual(kwargs["per_token_scale_dtype"], mock_npu.float8_e8m0fnu)
+        self.assertEqual(kwargs["x_dtype"], torch.float8_e4m3fn)
+        self.assertEqual(kwargs["weight_dtype"], mock_npu.float4_e2m1fn_x2)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)

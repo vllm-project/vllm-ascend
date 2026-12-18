@@ -1,0 +1,7 @@
+pr: 25709
+entries:
+  - category: feature
+    text: >-
+      Users can opt in to POD W4A4 DeepGEMM MegaMoE on Ascend 950 with
+      `--kernel-config '{"moe_backend":"deep_gemm_mega_moe_opt"}'` and a compatible
+      `deep_gemm_pod` wheel.

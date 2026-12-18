@@ -5,11 +5,11 @@ Starting with vLLM 0.7.x, the vLLM Ascend Plugin ([vllm-project/vllm-ascend](htt
 ## vLLM Ascend Plugin versions
 
 Each vLLM Ascend release is versioned as `v[major].[minor].[micro][rcN][.postN]` (such as
-`v0.7.3rc1`, `v0.7.3`, `v0.7.3.post1`)
+`v0.7.3rc1`, `v0.7.3`, `v0.7.3.post1`).
 
 - **Final releases**: Typically scheduled every three months, with careful alignment to the vLLM upstream release cycle and the Ascend software product roadmap.
 - **Pre releases**: Typically issued **on demand**, labeled with rcN to indicate the Nth release candidate. They are intended to support early testing by users ahead of the final release.
-- **Post releases**: Typically issued **on demand** to address minor errors in a final release. Different from [PEP-440 post release note](https://peps.python.org/pep-0440/#post-releases) convention, these versions include actual bug fixes, as the final release version must strictly align with the vLLM final release format (`v[major].[minor].[micro]`). Any post version must be published as a patch version of the final release.
+- **Post releases**: Typically issued **on demand** to address minor errors in a final release. Different from [PEP 440 post release note](https://peps.python.org/pep-0440/#post-releases) convention, these versions include actual bug fixes, as the final release version must strictly align with the vLLM final release format (`v[major].[minor].[micro]`). Any post version must be published as a patch version of the final release.
 
 For example:
 
@@ -21,10 +21,11 @@ For example:
 
 The table below is the release compatibility matrix for vLLM Ascend release.
 
-| vLLM Ascend | vLLM              | Python          | Stable CANN |        PyTorch/torch_npu        |   Triton-Ascend   |    Mooncake  | memfabric-hybrid / memcache-hybrid | flash-linear-attention-npu |
+| vLLM Ascend | vLLM              | Python          | Stable CANN |        PyTorch/TorchNPU        |   Triton Ascend   |    Mooncake  | memfabric-hybrid / memcache-hybrid | flash-linear-attention-npu |
 |-------------|-------------------|-----------------|-------------|---------------------------------|-------------------|--------------|------------------------------------|----------------------------|
 | v0.34.0rc1  | v0.34.0           | >= 3.10, < 3.13 | 9.3.0_20261128161700 | 2.10.0 / 2.10.0.post7           | 3.6.0.post2       | 0.3.14.post1 | 1.3.1 / 1.3.1                      | 26.11.0.dev20261126            |
 | v0.32.0rc1  | v0.32.0           | >= 3.10, < 3.13 | 9.2.1       | 2.10.0 / 2.10.0.post7           | 3.6.0.post2       | 0.3.14.rc1  | 1.3.0 / 1.3.0                      | 26.9.1                    |
+| v0.30.0.post2 | v0.30.0           | >= 3.10, < 3.13 | 9.2.1       | 2.10.0 / 2.10.0.post7           | 3.6.0.post2       | v0.3.14-rc1  | 1.3.1 / 1.3.1                      | v26.9.1-release            |
 | v0.30.0     | v0.30.0           | >= 3.10, < 3.13 | 9.2.1       | 2.10.0 / 2.10.0.post7           | 3.6.0.post2       | v0.3.14-rc1  | 1.3.0 / 1.3.0                      | v26.9.1-release            |
 | v0.30.0rc2  | v0.30.0           | >= 3.10, < 3.13 | 9.2.0       | 2.10.0 / 2.10.0.post7           | 3.2.2             | v0.3.11.post1 | N/A                               | N/A                        |
 | v0.30.0rc1  | v0.30.0           | >= 3.10, < 3.13 | 9.2.0       | 2.10.0 / 2.10.0.post4           | 3.2.2             | v0.3.11.post1 | N/A                               | N/A                        |
@@ -73,7 +74,7 @@ The table below is the release compatibility matrix for vLLM Ascend release.
 
 For main branch of vLLM Ascend, we usually make it compatible with the latest vLLM release and a newer commit hash of vLLM. Please note that this table is usually updated. Please check it regularly.
 
-| vLLM Ascend | vLLM         | Python           | Stable CANN | PyTorch/torch_npu  | Triton Ascend |
+| vLLM Ascend | vLLM         | Python           | Stable CANN | PyTorch/TorchNPU   | Triton Ascend |
 |-------------|--------------|------------------|-------------|--------------------|---------------|
 |     main    | {{main_vllm_commit}}, {{main_vllm_tag}} | {{main_python_version}}   | {{main_cann_version}} | {{main_pytorch_version}} / {{main_torch_npu_version}} | {{main_triton_ascend_version}} |
 
@@ -95,6 +96,7 @@ Using `--no-build-isolation` can bypass build-environment resolution, so run
 
 | Date       | Event                                     |
 |------------|-------------------------------------------|
+| 2026.12.08 | v0.30.0 post release, v0.30.0.post2       |
 | 2026.12.03 | Release candidates, v0.34.0rc1            |
 | 2026.11.10 | Release candidates, v0.32.0rc1            |
 | 2026.10.29 | v0.30.0 Final release, v0.30.0            |
