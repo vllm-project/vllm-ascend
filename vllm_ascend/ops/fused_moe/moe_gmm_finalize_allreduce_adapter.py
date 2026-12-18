@@ -40,7 +40,6 @@ from vllm_ascend.quantization.quant_type import QuantType
 
 _TP_SIZE = 16
 _HIDDEN = 6144
-_ARENA_BYTES = 110592
 _WORKSPACE_WORDS = 30976
 _EXTENSION_MODULE = "vllm_ascend.moe_gmm_finalize_allreduce_C"
 
@@ -76,20 +75,27 @@ def _build_model_config(rank: int, routed_scale: float) -> tuple[int, ...]:
 def _validate_build():
     """Require the fixed B1/TopK8/K128/N6144/TP16 UB-butterfly implementation.
 
-    ABI 2 uses a three-word config: device epoch, routed-scale bits and rank.
+    ABI 3 uses HCCL-owned communication windows and a device peer-address table.
     It retains two receive banks, FP32 routing weights, optional shared Down,
     and capture-safe prepared launches.
     """
     extension = _load_extension()
-    if getattr(extension, "fused_moe_abi", None) != 2 or any(
-        not callable(getattr(extension, name, None)) for name in ("prepare", "launch", "launch_with_inputs")
+    if getattr(extension, "fused_moe_abi", None) != 3 or any(
+        not callable(getattr(extension, name, None))
+        for name in (
+            "prepare",
+            "launch",
+            "launch_with_inputs",
+            "hccl_unique_id",
+            "create_communicator",
+        )
     ):
         raise RuntimeError("Fused MoE ABI mismatch: rebuild and reinstall vllm-ascend native components")
     return extension
 
 
 class _ModelRuntime:
-    """Own the TP16 SHMEM heap for the worker lifetime, after feature admission."""
+    """Own TP16 HCCL windows for the worker lifetime, after feature admission."""
 
     def __init__(self, group, layer_count, extension, *, graph_enabled=False):
         if group.world_size != _TP_SIZE or not 0 <= group.rank_in_group < _TP_SIZE:
@@ -100,39 +106,14 @@ class _ModelRuntime:
         self.rank = group.rank_in_group
         self.device = torch.device("npu", torch.npu.current_device())
         self.extension = extension
-        self.shmem = importlib.import_module("shmem")
-        if hasattr(self.shmem, "set_conf_store_tls"):
-            self._check(self.shmem.set_conf_store_tls(False, ""), "set_conf_store_tls")
-        uid = [bytes(self.shmem.aclshmem_get_unique_id()) if self.rank == 0 else None]
-        dist.broadcast_object_list(uid, src=group.ranks[0], group=group.cpu_group)
-        # Reserve before the framework sizes its cache. SHMEM requires 2-MiB
-        # alignment, and allocations cannot grow the heap during serving.
-        page_bytes = 2 << 20
-        heap_bytes = max(128 << 20, layer_count * _ARENA_BYTES * 2 + (64 << 20))
-        heap_bytes = (heap_bytes + page_bytes - 1) // page_bytes * page_bytes
-        self._check(
-            self.shmem.aclshmem_init_using_unique_id(self.rank, _TP_SIZE, heap_bytes, uid[0]),
-            "aclshmem_init_using_unique_id",
-        )
-        if int(self.shmem.my_pe()) != self.rank or int(self.shmem.pe_count()) != _TP_SIZE:
-            raise RuntimeError("Fused MoE requires a dedicated TP16 SHMEM group")
-        self.ffts_config = int(self.shmem.get_ffts_config())
-        if not self.ffts_config:
-            raise RuntimeError("SHMEM returned an empty FFTS configuration")
+        root_info = [extension.hccl_unique_id() if self.rank == 0 else None]
+        dist.broadcast_object_list(root_info, src=group.ranks[0], group=group.cpu_group)
+        # The native owner reserves and clears all layer windows before the
+        # framework sizes its KV cache, and retains them through graph replay.
+        self.communicator = extension.create_communicator(self.rank, root_info[0], layer_count)
 
-    @staticmethod
-    def _check(result, name):
-        if result not in (None, 0):
-            raise RuntimeError(f"{name} failed: {result}")
-
-    def allocate(self, size):
-        pointer = int(self.shmem.aclshmem_align(64, size))
-        if not pointer:
-            raise RuntimeError("Fused MoE symmetric allocation failed")
-        construct = getattr(self.shmem, "construct_tensor_from_ptr", None)
-        if construct is None:
-            from shmem.construct_tensor import construct_tensor_from_ptr as construct
-        return construct(pointer, (size,), torch.uint8, self.device)
+    def allocate(self):
+        return torch.tensor(self.communicator.allocate_window(), dtype=torch.int64, device=self.device)
 
 
 class _ModelPlan:
@@ -144,8 +125,7 @@ class _ModelPlan:
         self.runtime, self.w2, self.scale = runtime, w2, scale
         self.shared_down_weight, self.shared_down_scale = shared_down_weight, shared_down_scale
         values = _build_model_config(runtime.rank, routed_scale)
-        self.arena = runtime.allocate(_ARENA_BYTES)
-        self.arena.zero_()
+        self.comm_windows = runtime.allocate()
         # The zero template and protocol flags are initialized once. The
         # framework synchronizes every rank's initialization before warmup.
         self.workspace = torch.zeros(_WORKSPACE_WORDS, dtype=torch.int64, device=runtime.device)
@@ -186,12 +166,12 @@ class _ModelPlan:
             weights,
             row_idx,
             self.workspace,
-            self.arena,
+            self.comm_windows,
             shared,
             self.output,
             self.config,
             stream_id,
-            self.runtime.ffts_config,
+            self.runtime.communicator,
             topk_ids=topk_ids,
             **shared_args,
         )
@@ -315,7 +295,7 @@ def validate_moe_runner(runner):
 
 
 def validate_shared_down(runner):
-    """Check the actual shared schemes and post-load metadata before SHMEM."""
+    """Check the actual shared schemes and post-load metadata before HCCL setup."""
     import torch_npu
 
     shared = runner.ascend_shared_experts
@@ -357,7 +337,7 @@ def validate_shared_down(runner):
 
 
 def _unsupported_runtime_reason(config, ascend_config) -> str | None:
-    """Check model-wide contracts before loading libraries or allocating SHMEM."""
+    """Check model-wide contracts before loading libraries or allocating HCCL windows."""
     parallel = config.parallel_config
     for name in ("enable_expert_parallel", "enable_eplb", "enable_dbo", "use_sequence_parallel_moe"):
         if getattr(parallel, name, False):
@@ -381,7 +361,7 @@ def _unsupported_runtime_reason(config, ascend_config) -> str | None:
     if model.dtype != torch.bfloat16:
         return "requires BF16 model activations"
     if getattr(model, "enable_sleep_mode", False):
-        return "persistent SHMEM plans do not support sleep/wake"
+        return "persistent HCCL windows do not support sleep/wake"
     if not model.enforce_eager and config.compilation_config.cudagraph_mode not in (
         CUDAGraphMode.NONE,
         CUDAGraphMode.FULL_DECODE_ONLY,
@@ -444,22 +424,6 @@ def initialize_gmm_finalize_allreduce(model):
             error = "no compatible B1/TopK8/K128/N6144/TP16 W8A8 MoE layers"
         else:
             extension = _validate_build()
-            shmem = importlib.import_module("shmem")
-            for name in (
-                "aclshmem_get_unique_id",
-                "aclshmem_init_using_unique_id",
-                "aclshmem_align",
-                "my_pe",
-                "pe_count",
-                "get_ffts_config",
-            ):
-                if not callable(getattr(shmem, name, None)):
-                    raise RuntimeError(f"SHMEM Python binding is missing {name}")
-            construct = getattr(shmem, "construct_tensor_from_ptr", None)
-            if construct is None:
-                construct = getattr(importlib.import_module("shmem.construct_tensor"), "construct_tensor_from_ptr", None)
-            if not callable(construct):
-                raise RuntimeError("SHMEM Python binding is missing construct_tensor_from_ptr")
     except Exception as exc:
         error = str(exc)
     signature = {
@@ -467,7 +431,7 @@ def initialize_gmm_finalize_allreduce(model):
         "routed_scales": [r.routed_scaling_factor for r in runners],
         "shared_down": [item[2] if item is not None else None for item in shared_down],
     }
-    # All TP ranks must select the same layers before anyone initializes SHMEM.
+    # All TP ranks must select the same layers before anyone initializes HCCL.
     # Auto-selection falls back collectively if any rank lacks a dependency.
     reports = [None] * group.world_size
     dist.all_gather_object(reports, (error, signature), group=group.cpu_group)
@@ -491,7 +455,7 @@ def initialize_gmm_finalize_allreduce(model):
         not config.model_config.enforce_eager
         and config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
     )
-    # Once SHMEM initialization starts, failures must propagate. A local
+    # Once HCCL initialization starts, failures must propagate. A local
     # fallback here could leave peers waiting inside the communication setup.
     runtime = _ModelRuntime(group, len(runners), extension, graph_enabled=graph_enabled)
     model._fused_moe_runtime = runtime
@@ -513,7 +477,7 @@ def initialize_gmm_finalize_allreduce(model):
                 **shared_options,
             )
         )
-    # Finish arena zeroing on EVERY rank before any peer can send into it.
+    # Finish window and workspace initialization on EVERY rank before sending.
     # This startup barrier is required by the double-bank inbox protocol.
     torch.npu.synchronize()
     dist.barrier(group=group.cpu_group)
@@ -554,7 +518,7 @@ class FusedMoEServingStream:
                 plan.stream_id = None
                 plan._prepared = None
                 plan._prepared_stream = None
-                # Preserve _captured_launches, epoch, arena and workspace.
+                # Preserve _captured_launches, epoch, communication windows and workspace.
         self.stream_id = stream_id
 
 

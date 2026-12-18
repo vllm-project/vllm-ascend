@@ -1,5 +1,4 @@
 #include "kernel_operator.h"
-#include "shmem.h"
 #include "moe_gmm_finalize_config.h"
 
 // Raw workspace layout for the three compute windows and ping-pong slots.
@@ -43,14 +42,22 @@ static_assert(Column(2U, kOwners - 1U) + ComputeWidth(2U) == kHidden,
 
 // Scalar epoch synchronization between the paired AIC and even AIV.
 namespace MoeWindow {
+__aicore__ inline void CleanCacheLine(__gm__ int32_t *address) {
+    AscendC::GlobalTensor<uint8_t> global;
+    global.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(address));
+    // Preserve the cache operation around repeated scalar flag accesses.
+    __asm__ __volatile__("");
+    AscendC::DataCacheCleanAndInvalid<uint8_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+        AscendC::DcciDst::CACHELINE_OUT>(global);
+    __asm__ __volatile__("");
+}
 __aicore__ inline int32_t Read(__gm__ int32_t *address) {
-    // SHMEM's DCCI wrapper supplies compiler barriers around scalar polling.
-    dcci_cacheline(reinterpret_cast<__gm__ uint8_t *>(address));
+    CleanCacheLine(address);
     return *reinterpret_cast<__gm__ volatile int32_t *>(address);
 }
 __aicore__ inline void Publish(__gm__ int32_t *address, int32_t epoch) {
     *reinterpret_cast<__gm__ volatile int32_t *>(address) = epoch;
-    dcci_cacheline(reinterpret_cast<__gm__ uint8_t *>(address));
+    CleanCacheLine(address);
 }
 __aicore__ inline void Wait(__gm__ int32_t *address, int32_t epoch) {
     while (Read(address) != epoch) {}
@@ -116,6 +123,7 @@ namespace UbButterfly {
 // Thus no open/credit handshake is needed. All ranks must drain before
 // reinitializing the instance. The even AIV owns finalize and exchange.
 struct Context {
+    __gm__ const uint64_t *windows = nullptr;
     __gm__ uint8_t *arena = nullptr;
     __gm__ bfloat16_t *output = nullptr;
     uint32_t rank = 0U, owner = 0U;
@@ -146,7 +154,8 @@ struct Context {
             const uint32_t peer = Peer(rank, round);
             AscendC::GlobalTensor<bfloat16_t> remote, inbox;
             auto *local = reinterpret_cast<__gm__ bfloat16_t *>(arena + InboxOffset(Bank(), owner, round));
-            remote.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(aclshmem_ptr(local, peer)), kElems);
+            remote.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
+                windows[peer] + InboxOffset(Bank(), owner, round)), kElems);
             inbox.SetGlobalBuffer(local, kElems);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vectorReady);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vectorReady);
@@ -157,7 +166,7 @@ struct Context {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(sent);
             AscendC::GlobalTensor<int32_t> notification;
             notification.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
-                aclshmem_ptr(ReadyFlag(round), peer)), 8U);
+                windows[peer] + ReadyOffset(Bank(), owner, round)), 8U);
             AscendC::DataCopy(notification, signal, 8U);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(sent);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(sent);
@@ -636,8 +645,8 @@ private:
 extern "C" __global__ __aicore__ void moe_gmm_finalize_allreduce(
     GM_ADDR x, GM_ADDR w2, GM_ADDR w2_scale, GM_ADDR per_token_scale,
     GM_ADDR topk_weights, GM_ADDR expanded_row_idx,
-    GM_ADDR workspace, GM_ADDR comm_window, GM_ADDR shared_output,
-    GM_ADDR output, GM_ADDR config, uint64_t ffts_config, GM_ADDR topk_ids,
+    GM_ADDR workspace, GM_ADDR comm_windows, GM_ADDR shared_output,
+    GM_ADDR output, GM_ADDR config, GM_ADDR topk_ids,
     GM_ADDR shared_x, GM_ADDR shared_w2, GM_ADDR shared_w2_scale, GM_ADDR shared_token_scale) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     if ASCEND_IS_AIC {
@@ -647,13 +656,13 @@ extern "C" __global__ __aicore__ void moe_gmm_finalize_allreduce(
         // Each even AIV finalizes and communicates for its paired AIC.
         if (AscendC::GetBlockIdx() >= kBlockDim || AscendC::GetSubBlockIdx() != 0U) return;
     }
-    shmemx_set_ffts_config(ffts_config);
     auto *cfg = reinterpret_cast<__gm__ const int64_t *>(config);
     const int32_t epoch = static_cast<int32_t>(cfg[0]);
     UbButterfly::Context exchange;
-    exchange.arena = reinterpret_cast<__gm__ uint8_t *>(comm_window);
+    exchange.windows = reinterpret_cast<__gm__ const uint64_t *>(comm_windows);
     exchange.output = reinterpret_cast<__gm__ bfloat16_t *>(output);
     exchange.rank = static_cast<uint32_t>(cfg[2]);
+    exchange.arena = reinterpret_cast<__gm__ uint8_t *>(exchange.windows[exchange.rank]);
     exchange.owner = AscendC::GetBlockIdx();
     if ASCEND_IS_AIV { exchange.owner /= 2U; }
     exchange.epoch = epoch;
