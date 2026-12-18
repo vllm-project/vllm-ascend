@@ -1377,6 +1377,15 @@ def _mtp_dense_input(tensor: torch.Tensor) -> torch.Tensor:
     return torch_npu.npu_format_cast(tensor, ACL_FORMAT_FRACTAL_ND)
 
 
+@lru_cache(maxsize=1)
+def _get_step0_tla_kernel():
+    if get_ascend_device_type() != AscendDeviceType.A3 or not hasattr(tl.extra, "tla"):
+        return None
+    from vllm_ascend.ops.triton.qwen4_exp.mtp_step0_tla import _gather_step0_kernel
+
+    return _gather_step0_kernel
+
+
 def gather_mtp_step0_rows(
     hidden_states: torch.Tensor,
     attn_out: torch.Tensor,
@@ -1425,6 +1434,22 @@ def gather_mtp_step0_rows(
         inj_block = 16
         stride_i = 0
         stride_oi = 0
+    if (
+        0 < out_rows <= 64
+        and injection is not None
+        and 0 < hidden_states.shape[0] <= 4096
+        and hidden_states.shape[1] == 8192
+        and attn_out.shape[1] == 2048
+        and injection.shape[1] == 4
+        and hidden_states.dtype == attn_out.dtype == injection.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and attn_out.is_contiguous()
+        and injection.is_contiguous()
+    ):
+        tla_kernel = _get_step0_tla_kernel()
+        if tla_kernel is not None:
+            tla_kernel[(out_rows,)](hidden_states, attn_out, injection, indices, out_hidden, out_attn, out_inj)
+            return out_hidden, out_attn, out_inj
     if out_rows > 0:
         _gather_mtp_step0_rows_kernel[(out_rows,)](
             hidden_states,

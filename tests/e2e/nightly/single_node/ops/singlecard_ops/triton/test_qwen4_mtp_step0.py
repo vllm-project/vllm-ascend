@@ -75,3 +75,26 @@ def test_qwen4_mtp_step0_nz_graph_replay(blocked):
             torch.testing.assert_close(selected.cpu(), full.index_select(0, indices.cpu()), rtol=0, atol=0)
     finally:
         torch.npu.config.allow_internal_format = previous
+
+
+@pytest.mark.parametrize("case", ["odd", "padded", "no_injection", "empty", "wide_batch"])
+def test_qwen4_mtp_step0_gather_shapes(case):
+    generator = torch.Generator().manual_seed(35)
+    reference = [torch.randn(81, width, dtype=torch.bfloat16, generator=generator) for width in (8192, 2048, 4)]
+    inputs = [t.to("npu") for t in reference]
+    if case == "padded":
+        inputs[1] = torch.nn.functional.pad(inputs[1], (0, 16))[:, :2048]
+        assert inputs[1].stride(0) > 2048
+    if case == "no_injection":
+        inputs[2] = None
+    indices = torch.tensor([80, 0, 7, 14, 7, 22, 35], dtype=torch.int32)
+    if case == "empty":
+        indices = indices[:0]
+    elif case == "wide_batch":
+        indices = torch.arange(65, dtype=torch.int32)
+    outputs = gather_mtp_step0_rows(*inputs, indices.npu())
+    for i, output in enumerate(outputs):
+        if i == 2 and case == "no_injection":
+            assert output is None
+        else:
+            torch.testing.assert_close(output.cpu(), reference[i].index_select(0, indices.long()), rtol=0, atol=0)

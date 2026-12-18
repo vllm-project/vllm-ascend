@@ -183,6 +183,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |
 | [qwen4_exp/mtp_embedding.py](qwen4_exp/mtp_embedding.py) | [Qwen4Exp vocab-parallel lookup](docs/qwen4_exp_mtp.md) |
 | [qwen4_exp/mtp_sampling.py](qwen4_exp/mtp_sampling.py) | [Qwen4Exp TP argmax packing and reduction](docs/qwen4_exp_mtp.md) |
+| [qwen4_exp/mtp_step0_tla.py](qwen4_exp/mtp_step0_tla.py) | [A3 Step 0 row selection with TLA](docs/qwen4_exp_mtp.md) |
 | [qwen4_exp/ple_lookup.py](qwen4_exp/ple_lookup.py) | BF16 PLE host lookup with shard-local and shared-table row addressing; see [operator documentation](docs/ple_lookup.md). |
 | [qwen4_exp/prepare_qli_metadata_inputs.py](qwen4_exp/prepare_qli_metadata_inputs.py) | [A2/A3 INT8 QLI-v2 per-token TND metadata input preparation](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/prepare_qli_query.py](qwen4_exp/prepare_qli_query.py) | [A2/A3 INT8 QLI-v2 query quantization and head padding](docs/qwen4_exp_c8.md) |

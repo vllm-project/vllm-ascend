@@ -39,6 +39,16 @@ range checking, offset calculation and local embedding access. The argmax
 reduction exchanges two integers per row per rank in place of full logits.
 The PyTorch implementations provide CPU references.
 
+## A3 Step 0 data movement
+
+When the installed Triton Ascend package includes TLA, the A3 path can stage
+one selected BF16 row per program in UB. It reads the source index once and
+copies three contiguous slices of widths 8192, 2048 and 4. The injection
+buffer reserves 32 bytes for DMA alignment but transfers only 8 bytes.
+The specialization covers 1 to 4096 input rows and 1 to 64 output rows,
+after internal layouts have been normalized. Other shapes, missing injection,
+other devices and packages without TLA keep the existing dispatch.
+
 ## Test Cases
 
 Run the A3 tests with `pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_mtp_step0.py`.
