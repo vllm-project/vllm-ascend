@@ -1,0 +1,7 @@
+pr: 26943
+entries:
+  - category: performance
+    text: >
+      GLM DSA with INT8 KV cache now distributes sparse attention work more
+      evenly across prefill context parallel ranks for a single uncached prompt
+      that fits in one step and splits evenly on both sides of the top-k boundary.
