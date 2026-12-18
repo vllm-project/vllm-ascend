@@ -6,7 +6,7 @@ meta:
   provider: "mistralai"
   description: "Historical Mixtral 8x7B Instruct MoE on Ascend Atlas A3 — TP4 + expert parallel BF16 verified with vLLM Ascend 0.23.0. Discontinued since vLLM Ascend v0.30.0; this recipe pins the v0.23.0-a3 image."
   date_added: "2026-11-06"
-  date_updated: "2026-12-08"
+  date_updated: "2026-12-18"
   tasks:
     - text
   performance_headline: "A3 TP4 EP BF16 GSM8K 69.37; 1319 requests, ~383.9 tok/s output throughput"
@@ -44,10 +44,10 @@ model:
     - "8010"
   base_env:
     PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
-    VLLM_USE_MODELSCOPE: "True"
 
 variants:
   default:
+    hub: modelscope
     precision: bf16
     vram_minimum_gb: 113
     description: "BF16 Mixtral-8x7B-Instruct TP=4 + expert parallel on Atlas 800 A3"
@@ -95,7 +95,6 @@ presets:
       - "0.7"
     env:
       PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
-      VLLM_USE_MODELSCOPE: "True"
     runbook: |
       Four Ascend 910C dies on one Atlas 800 A3 (`ASCEND_RT_VISIBLE_DEVICES=0,1,2,3`).
       Lab AISBench: GSM8K ACC 69.37; PERF 1319 requests, ~383.9 tok/s output throughput.
