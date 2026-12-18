@@ -1,0 +1,8 @@
+pr: 24049
+entries:
+  - category: performance
+    hardware: [A5]
+    text: >
+      Ascend 950 automatically skips redundant TopK padding copies for fully live mixed HiSparse batches
+      in eager mode with FP8 KV and indexer, PCP size 1 and speculative decoding disabled.
+      Paged attention dispatch is unchanged.

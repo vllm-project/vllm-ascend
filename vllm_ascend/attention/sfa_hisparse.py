@@ -30,6 +30,7 @@ from vllm_ascend.attention.sfa_v1 import (
     needs_pcp_kv_gather,
 )
 from vllm_ascend.attention.utils import is_dcp_enabled
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
@@ -139,19 +140,50 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     req_id_per_token: torch.Tensor | None = None
     num_reqs: int = 0
     prefill: AscendHiSparsePrefillMetadata | None = None
+    # For mixed prefill, None permits read-only TopK reuse after forward shape and execution checks.
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
+
+
+def _prefill_mask(metadata: AscendHiSparseMetadata) -> torch.Tensor:
+    starts = metadata.query_start_loc
+    assert starts is not None
+    rows = torch.arange(metadata.num_input_tokens, dtype=torch.int32, device=starts.device)
+    return rows[:, None] < starts[-1]
+
+
+def _eager_prefill() -> bool:
+    return (
+        get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+        and not torch.npu.is_current_stream_capturing()
+    )
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         metadata = cast(AscendHiSparseMetadata, super().build_for_cudagraph_capture(common_attn_metadata, **kwargs))
         metadata.hisparse_for_capture = True
+        if metadata.num_prefills and metadata.prefill_valid_token_mask is None:
+            metadata.prefill_valid_token_mask = _prefill_mask(metadata)
         return metadata
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
+        # A single metadata object is shared by all layers in this attention group.
+        self._can_reuse_topk = (
+            vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and vllm_config.speculative_config is None
+            and vllm_config.attention_config.indexer_kv_dtype == "fp8"
+            and vllm_config.compilation_config.cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY)
+            and get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+            and all(
+                isinstance(impl := vllm_config.compilation_config.static_forward_context[name].impl, AscendHiSparseImpl)
+                and impl.enable_sparse_sfa_c8
+                and impl.c8_cache_dtype == torch.float8_e4m3fn
+                for name in layer_names
+            )
+        )
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # Core PCP creates a new int64 idx_mapping per batch; the resolver
@@ -189,10 +221,22 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             )
             prepare_pcp_query_metadata(metadata, self._pcp_request_state_indices, local_states, write_world_size)
         if metadata.num_prefills:
-            # All layers in this metadata batch share the same token extent.
-            rows = torch.arange(metadata.num_input_tokens, dtype=torch.int32, device=self.device)
-            assert metadata.query_start_loc is not None
-            metadata.prefill_valid_token_mask = rows[:, None] < metadata.query_start_loc[-1]
+            # Non-speculative eager batches copy these CPU boundaries to the device.
+            # An upper bound on its own does not prove that every query row is live.
+            if not (
+                metadata.num_input_tokens == metadata.num_actual_tokens
+                and 0 < metadata.num_decode_tokens == metadata.num_decodes
+                and self._can_reuse_topk
+                and not metadata.pcp_partitioned
+                and draft_index is None
+                and not common_attn_metadata.offload_dummy
+                and common_attn_metadata.graph_pad_size == -1
+                and (starts := common_attn_metadata.query_start_loc_cpu) is not None
+                and starts.device.type == "cpu"
+                and starts.numel() > metadata.num_reqs
+                and int(starts[metadata.num_reqs]) == metadata.num_actual_tokens
+            ):
+                metadata.prefill_valid_token_mask = _prefill_mask(metadata)
             seq_lens_cpu = metadata.seq_lens_cpu
             if seq_lens_cpu is None:
                 # Capacity may use an upper bound; the staging plan receives
@@ -672,7 +716,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             block_table=block_table,
         )
 
-    def _try_c8_resident_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths):
+    def _try_c8_resident_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths, eager=None):
         if not self.enable_sparse_sfa_c8 or not self._can_use_paged_prefill(
             query, query_rope, logical_topk, metadata, query_ends, key_lengths
         ):
@@ -691,8 +735,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             or cache.block_table is None
             or state_indices is None
             or state_indices.numel() < metadata.num_reqs
-            or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
-            or torch.npu.is_current_stream_capturing()
+            or not (_eager_prefill() if eager is None else eager)
         ):
             return None
 
@@ -742,9 +785,23 @@ class AscendHiSparseImpl(AscendSFAImpl):
         logical = topk_indices.squeeze(1) if topk_indices.ndim == 3 else topk_indices
         assert metadata.req_id_per_token is not None
         assert metadata.query_start_loc is not None
+        eager = None
         if metadata.num_prefills:
-            assert metadata.prefill_valid_token_mask is not None
-            logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
+            mask = metadata.prefill_valid_token_mask
+            if mask is None:
+                # The builder cannot see the actual per-layer tensor layout or capture state.
+                eager = _eager_prefill()
+                if not (
+                    eager
+                    and not self.hisparse_cache.dummy_batch
+                    and not self.hisparse_cache.draft_layer
+                    and logical.shape == (metadata.num_actual_tokens, self.topk)
+                    and logical.stride(-1) == 1
+                    and ql_nope.shape[0] == metadata.num_actual_tokens
+                ):
+                    mask = metadata.prefill_valid_token_mask = _prefill_mask(metadata)
+            if mask is not None:
+                logical = torch.where(mask[: logical.shape[0]], logical, -1)
         # Decode's resolver already masks graph padding from this same device
         # scalar. Keep that validation at the producer of physical indices.
         self.index_group.set_logical_topk_ready(self.index_group_index)
@@ -788,7 +845,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             query_rope = q_pe[num_decode:] if q_pe is not None else None
             selected = logical[num_decode:]
             prefill_args = (query, query_rope, selected, metadata, actual_seq_lengths_query, actual_seq_lengths_key)
-            prefill_output = self._try_c8_resident_prefill(*prefill_args)
+            prefill_output = self._try_c8_resident_prefill(*prefill_args, eager)
             if prefill_output is None:
                 host = cache.runtime.host_cache
                 host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])

@@ -980,7 +980,7 @@ def test_unsupported_indexer_formats_are_rejected_before_pool_binding(indexer_sp
 
 
 def test_capture_metadata_prevents_warmup_host_mirrors(monkeypatch):
-    capture_metadata = NS(hisparse_for_capture=False)
+    capture_metadata = NS(hisparse_for_capture=False, num_prefills=0)
     monkeypatch.setattr(
         AscendSFAMetadataBuilder, "build_for_cudagraph_capture", lambda *args, **kwargs: capture_metadata
     )
@@ -998,6 +998,7 @@ def test_capture_metadata_prevents_warmup_host_mirrors(monkeypatch):
 def test_metadata_builder_registers_representative_warmup(monkeypatch):
     config = make_mock_vllm_config()
     config.compilation_config.max_cudagraph_capture_size = 0
+    config.attention_config = NS(indexer_kv_dtype="auto")
     registry = make_registry(config)
     # Isolate parent setup while exercising HiSparse's real constructor and registration.
     config.parallel_config.prefill_context_parallel_size = 1
@@ -1010,20 +1011,38 @@ def test_metadata_builder_registers_representative_warmup(monkeypatch):
 
 @pytest.fixture
 def prefill_mask_builder(monkeypatch):
-    builder = AscendHiSparseMetadataBuilder.__new__(AscendHiSparseMetadataBuilder)
-    builder.device = torch.device("cpu")
-    builder._row_capacity = 16
-    builder._request_row_buffers = {}
+    config = make_mock_vllm_config()
+    config.compilation_config.max_cudagraph_capture_size = 0
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.attention_config = NS(indexer_kv_dtype="fp8")
+    config.compilation_config.cudagraph_mode = sfa_hisparse.CUDAGraphMode.FULL_DECODE_ONLY
+    layers = config.compilation_config.static_forward_context
+    for name in ("leader", "share"):
+        impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+        impl.enable_sparse_sfa_c8 = True
+        impl.c8_cache_dtype = torch.float8_e4m3fn
+        layers[name] = NS(impl=impl)
+
+    def init(builder, *args, **kwargs):
+        builder.is_pcp_decode_sharded = False
+        builder.device = torch.device("cpu")
+
+    monkeypatch.setattr(AscendSFAMetadataBuilder, "__init__", init)
+    monkeypatch.setattr(sfa_hisparse, "get_current_hardware_profile", lambda: NS(supports=lambda cap: True))
     monkeypatch.setattr(AscendSFAMetadataBuilder, "_build", lambda self, common, *args: common.metadata)
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda query, buffer, actual, rows: buffer[:rows])
     monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", lambda *args: NS())
 
-    def build(boundaries, rows, num_decodes=0, draft_index=None):
+    def build(boundaries, rows, num_decodes=0, draft_index=None, *, mode=""):
+        layers["share"].impl.c8_cache_dtype = torch.int8 if mode == "mixed_dtype" else torch.float8_e4m3fn
+        config.speculative_config = NS(num_speculative_tokens=3) if mode == "mtp" else None
+        with make_registry(config).activate():
+            builder = AscendHiSparseMetadataBuilder(NS(block_size=128), list(layers), config, torch.device("cpu"))
         query = torch.tensor(boundaries, dtype=torch.int32)
         num_reqs = len(boundaries) - 1
         metadata = NS(
             num_input_tokens=rows,
-            num_actual_tokens=boundaries[-1],
+            num_actual_tokens=rows if mode == "overstated" else boundaries[-1],
             pcp_partitioned=False,
             query_start_loc=query,
             num_decodes=num_decodes,
@@ -1034,29 +1053,64 @@ def prefill_mask_builder(monkeypatch):
             block_table=torch.ones((num_reqs, 1), dtype=torch.int32),
             block_size=128,
             prefill_valid_token_mask=None,
+            hisparse_for_capture=False,
         )
-        common = NS(num_reqs=num_reqs, query_start_loc_cpu=query, metadata=metadata)
+        common = NS(
+            num_reqs=num_reqs,
+            query_start_loc_cpu=query,
+            metadata=metadata,
+            offload_dummy=mode == "dummy",
+            graph_pad_size=-1,
+        )
+        if mode == "capture":
+            return builder.build_for_cudagraph_capture(common)
         return builder._build(common, draft_index=draft_index)
 
     return build
 
 
-@pytest.mark.parametrize("boundaries,rows,num_decodes", [([0, 4], 4, 0), ([0, 1, 5], 8, 1)])
+@pytest.mark.parametrize(
+    "boundaries,rows,num_decodes,mode",
+    [
+        ([0, 4], 4, 0, "prefill"),
+        ([0, 1, 5], 5, 1, "mixed_dtype"),
+        ([0, 1, 5], 5, 1, "unpadded"),
+        ([0, 1, 5], 8, 1, "padded"),
+        ([0, 1, 5], 8, 1, "overstated"),
+        ([0, 1, 5], 5, 1, "capture"),
+        ([0, 1, 5], 5, 1, "draft"),
+    ],
+)
 def test_prefill_mask_is_reused_without_mutating_layer_topk(
-    prefill_mask_builder, monkeypatch, boundaries, rows, num_decodes
+    prefill_mask_builder, monkeypatch, boundaries, rows, num_decodes, mode
 ):
-    metadata = prefill_mask_builder(boundaries, rows, num_decodes)
+    metadata = prefill_mask_builder(
+        boundaries, rows, num_decodes, draft_index=0 if mode == "draft" else None, mode=mode
+    )
+    monkeypatch.setattr(
+        sfa_hisparse, "get_forward_context", lambda: NS(cudagraph_runtime_mode=sfa_hisparse.CUDAGraphMode.NONE)
+    )
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
     mask = metadata.prefill_valid_token_mask
     expected_mask = (torch.arange(rows) < boundaries[-1])[:, None]
-    torch.testing.assert_close(mask, expected_mask)
-    assert mask.dtype == torch.bool
+    if mode == "unpadded":
+        assert mask is None
+    else:
+        torch.testing.assert_close(mask, expected_mask)
+        assert mask.dtype == torch.bool
 
     observed = []
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.index_group_index = 0
-    impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
-    impl.enable_sparse_sfa_c8 = False
-    impl.hisparse_cache = NS(runtime=NS(cache_ops=NS(attention_capacity=0)))
+    ready: list[int] = []
+    impl.index_group = NS(set_logical_topk_ready=ready.append, physical_kv_cache=lambda index: None)
+    impl.enable_sparse_sfa_c8 = True
+    impl.topk = 4
+    impl.hisparse_cache = NS(
+        dummy_batch=False,
+        draft_layer=mode == "draft",
+        runtime=NS(cache_ops=NS(attention_capacity=0, attention_lengths=(torch.arange(rows + 1), None))),
+    )
     if vllm_version_is("0.35.0"):
         impl.hisparse_cache.source_block_table = metadata.block_table
         impl.hisparse_cache.swap_in = Mock(return_value=None)
@@ -1065,11 +1119,11 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
         impl.hisparse_cache.resolve_residency = Mock(return_value=None)
 
     def resident_prefill(query, query_rope, logical, *args):
-        observed.append(logical.clone())
+        observed.append(logical)
         return query
 
-    impl._try_c8_resident_prefill = resident_prefill
-    impl._attention_physical = lambda query, *args, **kwargs: query
+    monkeypatch.setattr(impl, "_try_c8_resident_prefill", resident_prefill)
+    monkeypatch.setattr(impl, "_attention_physical", lambda query, *args, **kwargs: query)
     query = torch.zeros((rows, 1, 4))
     logical = torch.arange(rows * 4, dtype=torch.int32).reshape(rows, 4)
     logical[0, 0] = -1
@@ -1084,9 +1138,18 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
         torch.testing.assert_close(result, query)
         expected = torch.where(expected_mask, layer_topk, -1)[num_decodes:]
         torch.testing.assert_close(observed[-1], expected)
+        assert (observed[-1].data_ptr() == layer_topk[num_decodes:].data_ptr()) == (mode == "unpadded")
         assert metadata.prefill_valid_token_mask is mask
+    assert ready == [0, 0]
     torch.testing.assert_close(logical, original)
-    torch.testing.assert_close(mask, expected_mask)
+    if mask is not None:
+        torch.testing.assert_close(mask, expected_mask)
+
+
+@pytest.mark.parametrize("mode", ["dummy", "mtp"])
+def test_uncertain_prefill_extent_retains_device_mask(prefill_mask_builder, mode):
+    metadata = prefill_mask_builder([0, 1, 5], 5, 1, mode=mode)
+    torch.testing.assert_close(metadata.prefill_valid_token_mask, torch.ones(5, 1, dtype=torch.bool))
 
 
 def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_builder):
