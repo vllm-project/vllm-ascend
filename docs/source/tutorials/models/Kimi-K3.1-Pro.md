@@ -822,7 +822,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | Draft KV dtype (optional DSpark) | `bfloat16` | `bfloat16` |
     | `num_speculative_tokens` (optional DSpark) | `3` | `3` |
 
-    For 1M context, change only `--max-model-len` to `1048576` on both roles and keep all other settings unchanged. See [Section 5.2](#52-long-context).
+    For 1M context, use the A3 Prefill and Decode templates in [Section 5.2](#52-long-context).
 
 === "950DT Products"
 
@@ -913,7 +913,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
 
 === "A3 series"
 
-    A3 1M deployment uses the same layout as [Section 5.1](#51-pd-deployment), with one four-node Prefill instance and one four-node Decode instance. Prefill uses DP1 / PP4 / PCP16 / TP1 / DCP16 and Decode uses DP4 / DCP16 / TP16. The basic configuration already enables DCP16 on both roles. The 1M templates set `--max-model-len` to `1048576` on both roles and retain the other basic settings.
+    A3 1M deployment uses the same layout as [Section 5.1](#51-pd-deployment), with one four-node Prefill instance and one four-node Decode instance. Prefill uses DP1 / PP4 / PCP16 / TP1 / DCP16 and Decode uses DP4 / DCP16 / TP16. The basic configuration already enables DCP16 on both roles. Both 1M templates set `--max-model-len 1048576` and `VLLM_KV_CACHE_LAYOUT=BLHNC`. Prefill omits `--num-gpu-blocks-override`, and Decode sets `--gpu-memory-utilization 0.90`.
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
@@ -958,6 +958,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export VLLM_HOST_IP="$local_ip"
         export VLLM_PP_LAYER_PARTITION="24,24,24,21"
@@ -997,7 +998,6 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --gpu-memory-utilization 0.90 \
             --block-size 768 \
             --cp-kv-cache-interleave-size 768 \
-            --num-gpu-blocks-override 246 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
             --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
@@ -1087,6 +1087,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export VLLM_HOST_IP="$local_ip"
         export FLA_STABLE_DEBUG_DESC=0
@@ -1118,7 +1119,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --max-num-batched-tokens 8192 \
             --max-num-seqs 32 \
             --trust-remote-code \
-            --gpu-memory-utilization 0.80 \
+            --gpu-memory-utilization 0.90 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
             --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
