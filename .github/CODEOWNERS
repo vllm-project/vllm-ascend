@@ -328,6 +328,7 @@
 
 # tests
 /tests/ @wenjun91
+/tests/SIT/cases/models/configs/Kimi/Kimi-K3.1-Pro-W4A8-E256-A3-1P1D.yaml @wenjun91
 # RLHF e2e tests
 /tests/e2e/common/rlhf/ @Ronald1995 @Liccol
 /tests/e2e/nightly @wenjun91
