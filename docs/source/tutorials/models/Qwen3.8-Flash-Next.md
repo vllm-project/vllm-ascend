@@ -3128,13 +3128,11 @@ Expected result: the service returns HTTP 200 OK and describes the supplied imag
 
 ### 6.3 Function Calling
 
-To enable Function Calling, use the following options in the model commands for colocated deployment ([Section 5.1](#51-single-node-online-deployment)) or basic PD separation ([Section 5.2](#52-basic-pd-separation-deployment)). For PD separation, add them to both Prefill and Decode commands:
+To enable Function Calling, use the following options in the model commands for colocated deployment ([Section 5.1](#51-single-node-online-deployment)), basic PD separation ([Section 5.2](#52-basic-pd-separation-deployment)), or MemCache three-tier pooling ([Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool)). For PD separation and pooling deployments, add them to both Prefill and Decode commands:
 
 ```text
 --enable-auto-tool-choice --tool-call-parser qwen3_xml
 ```
-
-The 950DT products pooling commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool) already enable Function Calling with `qwen3_coder`; retain that parser when verifying this deployment.
 
 Send a request containing the available tools and set `tool_choice` to `auto`:
 
