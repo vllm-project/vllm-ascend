@@ -87,27 +87,7 @@ class DeepseekV4VisionAttention(nn.Module):
         k = _fused_rotary(k, cos, sin)
         q4, k4, v4 = (t.view(1, n, self.n_heads, self.head_dim) for t in (q, k, v))
         scale = 1.0 / math.sqrt(self.head_dim)
-        y = torch.ops.npu.npu_fusion_attention_v3(
-            q4,
-            k4,
-            v4,
-            self.n_heads,
-            "BSND",
-            None,
-            None,
-            None,
-            scale,
-            1.0,
-            2147483647,
-            2147483647,
-            0,
-            None,
-            None,
-            None,
-            0,
-            True,
-            False,
-        )
+        y = torch.ops.npu.npu_fusion_attention_v3(q4, k4, v4, self.n_heads, "BSND", scale=scale)
         o = y[0].view(n, self.n_heads, self.head_dim).to(q.dtype).reshape(n, -1)
         return self.wo(o)
 

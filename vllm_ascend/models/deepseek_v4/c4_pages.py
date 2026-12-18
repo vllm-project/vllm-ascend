@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Validate C4 page IDs on the host and stabilize the decode cache layout."""
 
-from dataclasses import replace
+import torch
 
 
 def validate_cpu_pages(table, page_count):
@@ -13,8 +13,6 @@ def validate_cpu_pages(table, page_count):
 
 def canonical_pages(cache, table, checked_page_count, capacity):
     """Keep the page layout fixed across decode batch sizes for this engine."""
-    import torch
-
     assert cache.ndim == 4 and table.ndim == 2 and cache.dtype == torch.bfloat16
     assert table.dtype in (torch.int32, torch.int64) and cache.device == table.device
     assert checked_page_count == cache.shape[0]
@@ -85,20 +83,10 @@ def checked_page_count(runner, cache, table):
     return tables._vision_page_count
 
 
-def get_plan_wrapper(native_get, runner):
-    capacity = runner.scheduler_config.max_num_seqs
-
-    def get_plan():
-        plan = native_get()
-        native = plan.get_dsa_sparse_attn_op()
-
-        def core(query, **kwargs):
-            assert kwargs["layout_kv"] == "PA_ND"
-            cache, table = kwargs["cmp_kv"], kwargs["cmp_block_table"]
-            pages = checked_page_count(runner, cache, table)
-            copied, mapped = canonical_pages(cache, table, pages, capacity)
-            return native(query, **dict(kwargs, cmp_kv=copied, cmp_block_table=mapped))
-
-        return replace(plan, sparse_attn_op=core)
-
-    return get_plan
+def prepare_c4_pages(runner, kwargs):
+    """Give the native op a fixed page order without changing the prefill indices."""
+    assert kwargs["layout_kv"] == "PA_ND"
+    cache, table = kwargs["cmp_kv"], kwargs["cmp_block_table"]
+    pages = checked_page_count(runner, cache, table)
+    copied, mapped = canonical_pages(cache, table, pages, runner.scheduler_config.max_num_seqs)
+    return dict(kwargs, cmp_kv=copied, cmp_block_table=mapped)

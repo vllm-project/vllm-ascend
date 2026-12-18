@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.attention.context_parallel.common_cp import is_pcp_decode_sharding_enabled
+from vllm_ascend.distributed.utils import sync_dp_metadata_from_tp_leaders
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
 # vLLM ced6857a packs six rows per DP rank. TP peers share the batch and vote on graph mode.
@@ -38,14 +39,7 @@ class _VisionDPCollectives:
 
         tp = get_tp_group()
         dist.reduce(tensor[_GRAPH_MODE], dst=tp.ranks[0], op=dist.ReduceOp.MIN, group=tp.cpu_group)
-        if tp.rank_in_group == 0:
-            gathered = [torch.empty_like(tensor) for _ in dp.ranks] if dp.rank_in_group == 0 else None
-            dist.gather(tensor, gathered, dst=dp.ranks[0], group=dp.cpu_group)
-            if gathered is not None:
-                # Ascend's batch-invariant sum does not support out=.
-                tensor.copy_(torch.stack(gathered).sum(dim=0, dtype=tensor.dtype))
-            dist.broadcast(tensor, src=dp.ranks[0], group=dp.cpu_group)
-        dist.broadcast(tensor, src=tp.ranks[0], group=tp.cpu_group)
+        sync_dp_metadata_from_tp_leaders(tensor, tp, dp)
 
 
 def install_vision_dp_sync():

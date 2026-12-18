@@ -1164,7 +1164,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         self.model._set_aux_hidden_state_layers(layers)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        if self._restore_on_load:
+        vision_rl = getattr(self, "vision_rl", False)
+        if vision_rl and self._restore_on_load:
             from .rl_lifecycle import restore_expert_checkpoint_layout
 
             restore_expert_checkpoint_layout(self)
@@ -1247,7 +1248,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
                 continue
 
             # Bridge exports zero hash-table buffers for score-routed layers.
-            if self.vision_rl and name.endswith(".gate.tid2eid") and name not in params_dict:
+            if vision_rl and name.endswith(".gate.tid2eid") and name not in params_dict:
                 continue
 
             if "sink" in name:

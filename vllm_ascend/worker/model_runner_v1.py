@@ -172,6 +172,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
     update_sparse_kv_offload_metadata,
 )
+from vllm_ascend.distributed.utils import sync_dp_metadata_from_tp_leaders
 from vllm_ascend.eplb.adaptor.vllm_adaptor import VllmEplbAdaptor
 from vllm_ascend.eplb.core.eplb_device_transfer_loader import D2DExpertWeightLoader
 from vllm_ascend.eplb.core.eplb_worker import EplbProcess
@@ -840,7 +841,7 @@ class NPUModelRunner(GPUModelRunner):
             num_tokens_after_padding = torch.tensor([num_tokens] * self.dp_size, device="cpu", dtype=torch.int32)
             return num_tokens, num_tokens_after_padding, cudagraph_mode
 
-        sync_group = get_dp_group().cpu_group
+        dp_group = get_dp_group()
         sync_size, sync_rank = self.dp_size, self.dp_rank
         sync_tp_size = 1
         if hasattr(self, "_vision_rl") and self.parallel_config.enable_expert_parallel:
@@ -858,20 +859,9 @@ class NPUModelRunner(GPUModelRunner):
         if sync_tp_size > 1:
             # Keep all TP votes, but only TP leaders exchange them across hosts.
             dist.all_reduce(packed_tensor, group=tp_group.cpu_group)
-            if tp_group.rank_in_group == 0:
-                dp_group = get_dp_group()
-                gathered = ([torch.empty_like(packed_tensor) for _ in range(self.dp_size)]
-                            if dp_group.rank_in_group == 0 else None)
-                dist.gather(packed_tensor, gather_list=gathered,
-                            dst=dp_group.ranks[0], group=dp_group.cpu_group)
-                if gathered is not None:
-                    packed_tensor.zero_()
-                    for contribution in gathered:
-                        packed_tensor.add_(contribution)
-                dist.broadcast(packed_tensor, src=dp_group.ranks[0], group=dp_group.cpu_group)
-            dist.broadcast(packed_tensor, src=tp_group.ranks[0], group=tp_group.cpu_group)
+            sync_dp_metadata_from_tp_leaders(packed_tensor, tp_group, dp_group)
         else:
-            dist.all_reduce(packed_tensor, group=sync_group)
+            dist.all_reduce(packed_tensor, group=dp_group.cpu_group)
 
         num_tokens_across_dp = packed_tensor[0, :]
         if sync_tp_size > 1:

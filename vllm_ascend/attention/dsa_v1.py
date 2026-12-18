@@ -1656,6 +1656,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     _oproj_send_buf: torch.Tensor
     turboquant: TurboQuantLatent | None = None
     _tq_kv_plan: DsaAttnKvPlan | None = None
+    prepare_c4_pages: Callable | None = None
 
     def get_kv_plan(self) -> DsaAttnKvPlan:
         # Only TQ modules cache their fixed execution plan. Other cache modes
@@ -2445,15 +2446,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         if self.turboquant is not None:
             q = self.turboquant.forward(q)
         with attention_transfer_window():
-            result = attn_op(q, **attn_kwargs)[0]
-            if (
-                has_prefill
-                and getattr(self, "_vision_rl", False)
-                and self.compress_ratio == 4
-                and attn_kwargs.get("ori_sparse_indices") is not None
-                and attn_kwargs["layout_kv"] == "PA_ND"
-                and self.turboquant is None
-            ):
+            op_kwargs = self.prepare_c4_pages(attn_kwargs) if self.prepare_c4_pages is not None else attn_kwargs
+            result = attn_op(q, **op_kwargs)[0]
+            if has_prefill and self.prepare_c4_pages is not None and swa_req_metadata.vision_swa_indices is not None:
                 result = _dsv4_layer2_vision_context(q, result, attn_kwargs)
 
         return self.turboquant.inverse(result) if self.turboquant is not None else result

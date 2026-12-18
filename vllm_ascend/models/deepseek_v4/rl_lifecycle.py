@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Install the DeepSeek V4 Vision projection and KV-page adaptations."""
 
+from functools import partial
+
 import torch
 
 
@@ -42,8 +44,7 @@ def install(runner):
         projection.install(layer)
         if impl.compress_ratio == 4:
             assert impl.turboquant is None
-            impl._vision_rl = True
-            impl.get_kv_plan = c4_pages.get_plan_wrapper(impl.get_kv_plan, runner)
+            impl.prepare_c4_pages = partial(c4_pages.prepare_c4_pages, runner)
     if runner.vllm_config.use_v2_model_runner:
         from vllm_ascend.patch.worker.patch_v2.patch_model_runner import install_vision_dp_sync
 

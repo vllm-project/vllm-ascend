@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 from vllm.v1.worker.gpu import dp_utils
 
+from vllm_ascend.distributed import utils as dist_utils
 from vllm_ascend.patch.worker.patch_v2 import patch_model_runner as runner
 
 
@@ -25,6 +26,7 @@ def test_vision_dp_exchange(monkeypatch, tp_rank):
     comm = Mock(wraps=dist)
     comm.ReduceOp = dist.ReduceOp
     monkeypatch.setattr(runner, "dist", comm)
+    monkeypatch.setattr(dist_utils, "dist", comm)
     batch = torch.zeros(6, 2, dtype=torch.int32)
     batch[:, 0] = torch.tensor([8, 2, 1, 1, 0, 8])
     other = torch.tensor([12, 2, 1, 1, 0, 12])
