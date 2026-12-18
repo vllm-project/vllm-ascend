@@ -155,7 +155,7 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
     )
     rows_by_rank: list[list[int]] = []
     segment_starts_by_rank: list[list[tuple[int, int]]] = []
-    segments_by_rank: list[tuple[RankSegment, ...]] = []
+    segments_by_rank_list: list[tuple[RankSegment, ...]] = []
     for rank in range(world):
         rows: list[int] = []
         segment_starts: list[tuple[int, int]] = []
@@ -180,8 +180,8 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
                     local_offset += segment_len
         rows_by_rank.append(rows)
         segment_starts_by_rank.append(segment_starts)
-        segments_by_rank.append(tuple(rank_segments))
-    segments_by_rank = tuple(segments_by_rank)
+        segments_by_rank_list.append(tuple(rank_segments))
+    segments_by_rank = tuple(segments_by_rank_list)
     rank_c2_metadata, rank_rows, gathered = [], [], []
     for rank in range(world):
         rows = rows_by_rank[rank]
@@ -262,7 +262,7 @@ def test_c2_indices_follow_runtime_tail_ownership(segments):
         query_start_loc_np=np.array([0, length]),
         is_prefilling_np=np.array([True]),
     )
-    segments_by_rank = []
+    segments_by_rank_list: list[tuple[RankSegment, ...]] = []
     for chunks in segments:
         local_offset = 0
         rank_segments = []
@@ -270,8 +270,8 @@ def test_c2_indices_follow_runtime_tail_ownership(segments):
             chunk_len = end - start
             rank_segments.append(RankSegment(0, slice(start, end), slice(local_offset, local_offset + chunk_len)))
             local_offset += chunk_len
-        segments_by_rank.append(tuple(rank_segments))
-    segments_by_rank = tuple(segments_by_rank)
+        segments_by_rank_list.append(tuple(rank_segments))
+    segments_by_rank = tuple(segments_by_rank_list)
     metadata, sent = [], []
     for rank, chunks in enumerate(segments):
         rows = torch.tensor([row for start, end in chunks for row in range(start, end)], dtype=torch.long)
