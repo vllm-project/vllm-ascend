@@ -39,9 +39,7 @@ def _prepare_ple_spec_decode_kernel(
     seq_len = tl.load(seq_lens_ptr + rows * seq_lens_stride, mask=valid, other=1)
     start = tl.maximum((seq_len - 1) // BLOCK_SIZE, 0)
     state = tl.load(
-        block_table_ptr
-        + rows.to(tl.int64) * block_table_stride_0
-        + start.to(tl.int64) * block_table_stride_1,
+        block_table_ptr + rows.to(tl.int64) * block_table_stride_0 + start.to(tl.int64) * block_table_stride_1,
         mask=valid,
         other=0,
     )
@@ -115,11 +113,7 @@ def prepare_ple_spec_decode_metadata_npu(
         or masks_out.stride(0) != 1
     ):
         return False
-    if (
-        state_indices_out.dtype != torch.int32
-        or accepted_out.dtype != torch.int32
-        or masks_out.dtype != torch.bool
-    ):
+    if state_indices_out.dtype != torch.int32 or accepted_out.dtype != torch.int32 or masks_out.dtype != torch.bool:
         return False
     grid = (triton.cdiv(num_reqs, _BLOCK),)
     _prepare_ple_spec_decode_kernel[grid](

@@ -10,6 +10,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
 )
 
+import vllm_ascend.envs as envs
 from vllm_ascend.models.qwen4_exp import ple
 from vllm_ascend.ops.triton.qwen4_exp import ple_metadata
 
@@ -75,10 +76,8 @@ def fast_prepare(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
         calls.append(args)
         return True
 
-    monkeypatch.setattr(
-        ple, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor)
-    )
-    monkeypatch.setattr(ple_metadata, "prepare_ple_spec_decode_metadata_npu", prepare)
+    monkeypatch.setattr(ple, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor))
+    monkeypatch.setattr(ple, "prepare_ple_spec_decode_metadata_npu", prepare)
     return calls
 
 
@@ -135,9 +134,7 @@ def _make_builder_instance(builder_cls: type, attrs: SimpleNamespace) -> object:
 
 def test_prepare_metadata_launches_kernel_with_strides(monkeypatch: pytest.MonkeyPatch) -> None:
     kernel = _RecordingKernel()
-    monkeypatch.setattr(
-        ple_metadata, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor)
-    )
+    monkeypatch.setattr(ple_metadata, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor))
     monkeypatch.setattr(ple_metadata, "HAS_TRITON", True)
     monkeypatch.setattr(ple_metadata, "_prepare_ple_spec_decode_kernel", kernel)
     # Transposed block table: shape (2, 4), stride (1, 2).
@@ -170,9 +167,7 @@ def test_prepare_metadata_launches_kernel_with_strides(monkeypatch: pytest.Monke
 
 def test_prepare_metadata_grid_covers_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     kernel = _RecordingKernel()
-    monkeypatch.setattr(
-        ple_metadata, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor)
-    )
+    monkeypatch.setattr(ple_metadata, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor))
     monkeypatch.setattr(ple_metadata, "HAS_TRITON", True)
     monkeypatch.setattr(ple_metadata, "_prepare_ple_spec_decode_kernel", kernel)
 
@@ -189,9 +184,7 @@ def test_prepare_metadata_rejects_cpu_and_missing_triton(monkeypatch: pytest.Mon
     assert not ple_metadata.prepare_ple_spec_decode_metadata_npu(*args)
     assert kernel.calls == []
 
-    monkeypatch.setattr(
-        ple_metadata, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor)
-    )
+    monkeypatch.setattr(ple_metadata, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor))
     monkeypatch.setattr(ple_metadata, "HAS_TRITON", False)
     assert not ple_metadata.prepare_ple_spec_decode_metadata_npu(*args)
     assert kernel.calls == []
@@ -232,14 +225,10 @@ def test_prepare_metadata_rejects_cpu_and_missing_triton(monkeypatch: pytest.Mon
 )
 def test_prepare_metadata_contract_guards(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     kernel = _RecordingKernel()
-    monkeypatch.setattr(
-        ple_metadata, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor)
-    )
+    monkeypatch.setattr(ple_metadata, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor))
     monkeypatch.setattr(ple_metadata, "HAS_TRITON", True)
     monkeypatch.setattr(ple_metadata, "_prepare_ple_spec_decode_kernel", kernel)
-    block_table, seq_lens, accepted, state_out, accepted_out, masks_out, num_reqs, block_size = (
-        _valid_prepare_args()
-    )
+    block_table, seq_lens, accepted, state_out, accepted_out, masks_out, num_reqs, block_size = _valid_prepare_args()
     if case == "num_reqs_zero":
         num_reqs = 0
     elif case == "num_reqs_negative":
@@ -367,10 +356,8 @@ def test_try_fast_builds_pure_spec_metadata(fast_prepare: list[tuple]) -> None:
 
 def test_try_fast_returns_none_when_kernel_rejects(monkeypatch: pytest.MonkeyPatch) -> None:
     builder, common, accepted, drafts = _make_fast_case()
-    monkeypatch.setattr(
-        ple, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor)
-    )
-    monkeypatch.setattr(ple_metadata, "prepare_ple_spec_decode_metadata_npu", lambda *args: False)
+    monkeypatch.setattr(ple, "_is_npu_tensor", lambda tensor: isinstance(tensor, torch.Tensor))
+    monkeypatch.setattr(ple, "prepare_ple_spec_decode_metadata_npu", lambda *args: False)
 
     assert ple._try_ple_spec_metadata_fast(builder, common, accepted, drafts) is None
     assert builder.spec_query_start_loc.tolist() == [0, 0, 0, 0, 0]
@@ -418,7 +405,7 @@ def test_try_fast_rejects_ineligible_layout(
 ) -> None:
     builder, common, accepted, drafts = _make_fast_case()
     if case == "env_disabled":
-        monkeypatch.setattr(ple, "_PLE_SPEC_METADATA_FAST_DISABLED", True)
+        monkeypatch.setenv("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", "1")
     elif case == "no_full_graph":
         builder.use_full_cuda_graph = False
     elif case == "no_spec_decode":
@@ -565,7 +552,7 @@ def test_patched_build_env_disable_falls_back(
     monkeypatch: pytest.MonkeyPatch, fast_prepare: list[tuple], installed_build: tuple
 ) -> None:
     builder_cls, _, calls = installed_build
-    monkeypatch.setattr(ple, "_PLE_SPEC_METADATA_FAST_DISABLED", True)
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", "1")
     builder_spec, common, accepted, drafts = _make_fast_case()
     builder = _make_builder_instance(builder_cls, builder_spec)
 
@@ -612,20 +599,23 @@ def test_patched_build_subclasses_bypass_fast_path(
     ("value", "expected"),
     [
         ("1", True),
-        ("true", True),
-        (" TRUE ", True),
-        ("yes", True),
+        (" 1 ", True),
         ("0", False),
-        ("false", False),
-        ("no", False),
         ("", False),
     ],
 )
 def test_disable_env_flag_parsing(monkeypatch: pytest.MonkeyPatch, value: str, expected: bool) -> None:
     monkeypatch.setenv("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", value)
-    assert ple._env_flag_enabled("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST") is expected
+    assert envs.VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST is expected
 
 
 def test_disable_env_flag_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", raising=False)
-    assert ple._env_flag_enabled("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST") is False
+    assert envs.VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST is False
+
+
+@pytest.mark.parametrize("value", ["true", "yes", "2"])
+def test_disable_env_flag_rejects_invalid(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", value)
+    with pytest.raises(ValueError, match="VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST"):
+        _ = envs.VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST
