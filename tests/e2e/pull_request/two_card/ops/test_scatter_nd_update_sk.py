@@ -41,7 +41,8 @@ def test_indexer_page_scatter_replay_refreshes_metadata(dtype):
     updates = torch.ones((4, 128), device="npu").to(dtype)
     slots = torch.tensor([0, 127, 128, -1], device="npu", dtype=torch.int64)
     builder = AscendSFAIndexerMetadataBuilder.__new__(AscendSFAIndexerMetadataBuilder)
-    builder.use_pcp = False
+    # Single-rank replay keeps all four slots, including the padding slot.
+    builder.pcp_size = 1
     builder.kernel_block_size = 128
     builder._slot_capacity = 4
     builder._cache_scatter_indices_buffers = {}
