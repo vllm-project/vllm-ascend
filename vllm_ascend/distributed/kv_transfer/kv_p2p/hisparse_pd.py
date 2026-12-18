@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import partial
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -16,6 +16,7 @@ import torch
 from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
+from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, get_group_layer_layouts
@@ -785,13 +786,22 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         host_blocks = config.hisparse_host_num_blocks
         assert host_blocks is not None
         scales = list(metadata.block_size_scales)
+        indexer_page_size = None
         for index, (group_id, name) in enumerate(zip(metadata.group_indices, metadata.layer_names, strict=True)):
             if self._qsa and config.kv_cache_groups[group_id].role == "hisparse_indexer":
-                # Match the producer's transfer granularity without splitting D's physical blocks.
-                page_size = config.kv_cache_groups[config.host_group_ids[0]].block_size
-                scale, remainder = divmod(metadata.layer_block_sizes[index], page_size)
+                if indexer_page_size is None:
+                    # Repeat Core's page selection before packing. One Indexer page
+                    # can span several Host pages, even with the same P/D block size.
+                    specs = get_group_layer_layouts(config.kv_cache_groups[group_id])
+                    context = self.vllm_config.compilation_config.static_forward_context
+                    indexer_page_size = _largest_exact_kernel_block_size(
+                        config.kv_cache_groups[config.host_group_ids[0]].block_size,
+                        [context[layer].get_attn_backend() for layer in specs],
+                        [cast(MLAAttentionSpec, spec) for spec in specs.values()],
+                    )
+                scale, remainder = divmod(metadata.layer_block_sizes[index], indexer_page_size)
                 if remainder or not scale or len(scales[index]) != 1:
-                    raise ValueError("Expected QSA Indexer blocks packed from whole Source pages")
+                    raise ValueError("Expected QSA Indexer blocks packed from whole Indexer pages")
                 scales[index] = [scale]
             elif group_id in host_groups:
                 parts = as_kv_cache_tensors(self.kv_caches[name])

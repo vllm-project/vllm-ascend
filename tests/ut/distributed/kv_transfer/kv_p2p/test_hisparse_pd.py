@@ -216,19 +216,73 @@ def test_pull_coalesces_matching_descending_host_pages():
     ]
 
 
+def _qsa_indexer_spec(block_size):
+    return MLAAttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, tokens_per_state=4
+    )
+
+
+@pytest.fixture
+def indexer_layout(qsa_pd_cache):
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSACompressedKeyBackend
+
+    groups = qsa_pd_cache.kv_cache_groups
+    groups[0] = KVCacheGroupSpec(["source"], make_full_spec(128), host_resident=True, role="hisparse_source")
+    groups[1] = KVCacheGroupSpec(["indexer"], _qsa_indexer_spec(1024), role="hisparse_indexer")
+    context = {"indexer": NS(get_attn_backend=lambda: AscendQSACompressedKeyBackend)}
+    worker = make_consumer_worker(qsa_pd_cache, context, qsa=True)
+    worker.xfer_handshake_metadata = make_transfer_metadata(
+        layer_names=["indexer"], group_indices=[1], layer_block_sizes=[1024]
+    )
+    worker._set_host_handshake_layout()
+    return worker.xfer_handshake_metadata
+
+
+def test_qsa_push_maps_two_indexer_pages(indexer_layout):
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    worker._layer_indices = worker.layer_name_to_spec_index = {"indexer": 0}
+    worker.dcp_size = 1
+    worker.kv_cache_specs = [_qsa_indexer_spec(512)]
+    worker.transfer_metadata = make_transfer_metadata(layer_block_sizes=[512])
+    pp = make_pp_metadata(
+        layer_names=["indexer"],
+        layer_block_sizes=indexer_layout.layer_block_sizes,
+        block_size_scales=indexer_layout.block_size_scales,
+    )
+    state = NS(
+        metadata=NS(local_block_ids=([20, 21],), num_prompt_tokens=1024), available_layers={"indexer": (1024, None)}
+    )
+    params = dict(consumer_rank=(0, 0, 0), block_ids=([5],), num_computed_tokens=0, num_external_tokens=1024)
+    dest = NS(transfer_params=params, sent_tokens={}, block_mapping_cache={})
+    req, _ = worker._build_layer_transfer_request("req", state, dest, "indexer", make_metadata_groups(pp_metadata=pp))
+    assert req.local_block_ids.tolist() == [20, 21]
+    assert req.remote_block_ids.tolist() == [10, 11]
+
+
 @pytest.mark.parametrize(
-    "scale, cached, local, expected",
-    [(1, 16, [5, 6], ([5], [21])), (2, 0, [5], ([10, 11], [20, 21]))],
+    "host, cached, local, expected",
+    [(True, 16, [5, 6], ([5], [21])), (False, 0, [5], ([10, 11], [20, 21]))],
     ids=["host-prefix-hit", "packed-indexer"],
 )
-def test_qsa_pull_requires_all_uncached_pages(scale, cached, local, expected):
-    thread = make_thread(thread_cls=_QSAHiSparsePullThread, layer_block_sizes=[16 * scale], block_size_scales=[[scale]])
+def test_qsa_pull_requires_all_uncached_pages(host, cached, local, expected, indexer_layout):
+    thread = make_thread(thread_cls=_QSAHiSparsePullThread)
     group = thread.kv_cache_config.kv_cache_groups[0]
-    group.host_resident = scale == 1
-    group.role = "hisparse_source" if group.host_resident else "hisparse_indexer"
-    # The Host has a prefix hit and a spare block. One packed Indexer block covers both pages.
-    req = replace(make_req_meta(local=(local,)), num_computed_tokens=cached, num_external_tokens=32 - cached)
-    meta = make_metadata_groups()
+    group.host_resident = host
+    group.role = "hisparse_source" if host else "hisparse_indexer"
+    if not host:
+        thread.layer_block_sizes = indexer_layout.layer_block_sizes
+        thread.block_size_scales = indexer_layout.block_size_scales
+        thread.kv_cache_specs = [_qsa_indexer_spec(1024)]
+    # Both cases transfer two P pages, except for the Host prefix hit.
+    page_size = 16 if host else 512
+    req = replace(
+        make_req_meta(local=(local,)),
+        local_num_prompt_tokens=2 * page_size,
+        remote_num_prompt_tokens=2 * page_size,
+        num_computed_tokens=cached,
+        num_external_tokens=2 * page_size - cached,
+    )
+    meta = make_metadata_groups(pp_metadata=make_pp_metadata(layer_block_sizes=[page_size]))
     thread.remote_layer_index_pairs = {meta.engine_id: {0: [(0, 0)]}}
     thread.remote_tp_rank_groups = {meta.engine_id: {0: {(0, 0): [[0]]}}}
     thread.executor = MagicMock()
@@ -549,8 +603,11 @@ def test_qsa_pull_registers_bound_state_strides(name, spec):
 
 
 def test_qsa_pull_and_push_skip_gaps_between_packed_indexer_blocks(qsa_pd_cache):
-    spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, tokens_per_state=4)
-    consumer = make_consumer_worker(qsa_pd_cache, {}, qsa=True)
+    from vllm_ascend.models.qwen4_exp.qsa import QSAIndexerBackend
+
+    spec = _qsa_indexer_spec(16)
+    context = {"indexer": NS(get_attn_backend=lambda: QSAIndexerBackend)}
+    consumer = make_consumer_worker(qsa_pd_cache, context, qsa=True)
     consumer.xfer_handshake_metadata = make_transfer_metadata(
         layer_names=["indexer"], group_indices=[1], layer_block_sizes=[32], block_lens=[[128]], block_strides=[[512]]
     )
