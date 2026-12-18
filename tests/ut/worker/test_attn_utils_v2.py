@@ -770,6 +770,38 @@ def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
     assert not attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, blocked_spec)
 
 
+@pytest.mark.parametrize("pcp_size", [1, 8])
+def test_kimi_a3_multi_connector_allocation_checks_physical_pcp(monkeypatch, pcp_size):
+    from vllm.compilation.backends import set_model_tag
+
+    from vllm_ascend.attention import utils
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, pipeline_parallel_size=1),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31")),
+        speculative_config=SimpleNamespace(method="dspark"),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_connector_extra_config={"connectors": [{"kv_connector": "MooncakeConnectorV2"}]},
+        ),
+    )
+    layer = MLAAttention.__new__(MLAAttention)
+    torch.nn.Module.__init__(layer)
+    with set_model_tag("dspark_head"):
+        layer.impl = SimpleNamespace(use_pcp=utils.is_pcp_enabled(config), supports_strided_mla_writer=lambda: True)
+    spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+    monkeypatch.setattr(utils, "get_ascend_device_type", lambda: utils.AscendDeviceType.A3)
+    get_layers = MagicMock(return_value={"layer": layer})
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", get_layers)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _config: False)
+
+    # The replicated draft can write strided pages even if the runner allocates separate caches.
+    assert utils.supports_strided_mla_cache(config, layer, spec)
+    assert attn_utils._uses_single_raw_mla_cache(config, "layer", spec) is (pcp_size == 1)
+    if pcp_size > 1:
+        get_layers.assert_not_called()
+
+
 def test_v2_flashmla_draft_cache_uses_selected_reader_with_sparse_target(monkeypatch):
     layer_name = "draft.model.layers.0.self_attn.attn"
     target_config = SimpleNamespace(kv_transfer_config=None, sparse=True)
@@ -1279,7 +1311,7 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
             decode_context_parallel_size=2,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
-        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128, sliding_window_cache_dtype=None),
     )
     monkeypatch.setattr(
         attn_utils,

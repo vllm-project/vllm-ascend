@@ -176,7 +176,7 @@ class TestPivotTopkSelector(unittest.TestCase):
         self.assertIn("enabled", attributes)
         self.assertIn("use_sharded_dcp", attributes)
         self.assertIn("kv_gather_block_ids", names)
-        self.assertIn("is_pcp_sharded", names)
+        self.assertIn("pcp_partitioned", names)
         self.assertIsInstance(gate.body, ast.Name)
         self.assertEqual(gate.body.id, "pivot_topk_selector")
         self.assertIsInstance(gate.orelse, ast.Constant)
@@ -450,7 +450,7 @@ def _eval_gate(is_pcp_sharded, enabled=True, use_sharded_dcp=False, gather=None)
         "self": SimpleNamespace(use_sharded_dcp=use_sharded_dcp, pivot_config=PivotConfig(enabled=enabled)),
         "envs_vllm": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
         "kv_gather_block_ids": gather,
-        "is_pcp_sharded": is_pcp_sharded,
+        "pcp_partitioned": is_pcp_sharded,
         "pivot_topk_selector": sentinel,
     }
     eligibility = compile(ast.Expression(body=_pivot_enabled_gate()), "<eligibility>", "eval")

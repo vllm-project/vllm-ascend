@@ -141,7 +141,7 @@ def _get_layer_compress_ratio(
 def _get_group_spec_ratios(group: object) -> set[int | None]:
     if isinstance(group, KVCacheGroup):
         # Projected PP groups still need the whole group's physical layouts.
-        return {getattr(spec, "compress_ratio", None) for spec in group.distinct_specs}
+        return {getattr(spec, "compress_ratio", None) for spec in group.kv_cache_specs.values()}
     kv_cache_spec = getattr(group, "kv_cache_spec", None)
     if kv_cache_spec is None:
         return set()
@@ -208,6 +208,10 @@ def infer_group_block_sizes(
 
     block_sizes: list[int] = []
     for group in kv_cache_groups:
+        if isinstance(group, KVCacheGroup) and not group.kv_cache_specs:
+            # A PP stage may own no layers of this group, but still builds its lookup keys.
+            block_sizes.append(group.block_size * (dcp_size if group.dcp_sharded else 1))
+            continue
         spec = get_group_layout(group)
         if isinstance(spec, UniformTypeKVCacheSpecs):
             spec = next(iter(spec.kv_cache_specs.values()))

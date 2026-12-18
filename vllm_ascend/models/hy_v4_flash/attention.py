@@ -51,6 +51,7 @@ from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_in
 from vllm_ascend.ops.triton.hy_v4_flash import pool_norm as pool_norm_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     ACL_FORMAT_ND,
+    BATCH_VERIFY_MAX_QUERIES,
     BF16_QUERY_PROJECTION_LAYER,
     BUDGET,
     INDEX_DIM,
@@ -846,6 +847,22 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and hasattr(torch_npu, "npu_apply_rotary_pos_emb")
         )
         self.batch_verify_attention = use_a5_c8
+        self.use_flashmla_window = (
+            self.use_pd_decode
+            and self.native_decode_attention
+            and use_a5_c8
+            and self.is_window_layer
+            and self.window == 512
+            and (self.local_heads, self.latent_dim, self.rope_dim) == (64, 512, 64)
+            and vllm_config.cache_config.block_size in (64, 128)
+            and 1 <= vllm_config.uniform_decode_query_len <= BATCH_VERIFY_MAX_QUERIES
+            and not getattr(getattr(vllm_config, "scheduler_config", None), "disable_hybrid_kv_cache_manager", True)
+            and has_cann_prefill_operators("flash_mla", "flash_mla_metadata")
+        )
+        self.flashmla_cache = None
+        if self.use_flashmla_window:
+            self._flashmla_capacity = vllm_config.scheduler_config.max_num_seqs
+            self._flashmla_block_size = vllm_config.cache_config.block_size
         self.kv_storage_width = C8_ROW_BYTES if self.use_fp8_cache else self.kv_width
         # Indexer keys and position lanes remain BF16 in either layout.
         index_element_width = 2 if self.use_fp8_cache else 1
@@ -1310,7 +1327,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and self.cache_width % torch.int32.itemsize == 0
             and (
                 num_tokens <= MAX_FUSED_C8_WRITE_TOKENS
-                or (not full_graph and meta.prefill_reqs and all(meta.prefill_reqs))
+                or (not full_graph and meta.prefill_reqs and any(meta.prefill_reqs))
             )
         )
         keys = index_norm = None
@@ -1338,6 +1355,14 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 keys = (native_rms_norm(keys, norm) if is_decode_batch(meta) else norm(keys)).bfloat16()
         if use_fused_write:
             payload, scales = self._quantize_c8(kv_c[:num_tokens])
+            if (
+                full_graph
+                and getattr(self, "flashmla_cache", None) is not None
+                and meta.flashmla_request_slots is not None
+            ):
+                from .flashmla import write_cache
+
+                write_cache(self, meta, payload, k_pe[:num_tokens], scales)
             if index_norm is not None:
                 return self.ops.write_c8_rows(
                     cache,
@@ -1365,6 +1390,14 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         else:
             kv = self._pack_kv(kv_c[:num_tokens], k_pe[:num_tokens])
             write_packed_cache_rows(cache, slots, kv, keys, positions)
+            if (
+                full_graph
+                and getattr(self, "flashmla_cache", None) is not None
+                and meta.flashmla_request_slots is not None
+            ):
+                from .flashmla import write_packed
+
+                write_packed(self, meta, kv)
         return keys
 
     def _gather_attention_rows(self, cache, block_table, block_size, positions, *, mask_padding=False):
@@ -1639,6 +1672,10 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         return q_a.contiguous(), kv.contiguous()
 
     def process_weights_after_loading(self):
+        if self.use_flashmla_window and self.kv_b_proj.weight.device.type == "npu":
+            from .flashmla import initialize_cache
+
+            initialize_cache(self, self._flashmla_capacity, self._flashmla_block_size, self.kv_b_proj.weight.device)
         if self.use_eager_prefill_fusions:
             self._prefill_input_projection, self._prefill_shared_input_schemes = (
                 self._prepare_prefill_input_projection()

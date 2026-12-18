@@ -11,12 +11,13 @@ from copy import copy
 from typing import Any
 
 from vllm.config.utils import hash_config
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
+from vllm_ascend.utils import vllm_version_is
 
 
 def make_block_key(
@@ -106,17 +107,27 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     return f"mooncake_pp_v4:{digest}"
 
 
+def get_pp_group_owner_stages(kv_cache_config: Any, pp_size: int) -> dict[int, tuple[int, ...]]:
+    """Resolve the same group owners on the scheduler and every PP worker."""
+    if pp_size == 1 or kv_cache_config is None:
+        return {}
+    if vllm_version_is("0.35.0"):
+        return getattr(kv_cache_config, "pp_group_owner_stages", None) or {}
+
+    owners: dict[int, list[int]] = {}
+    for stage_id, stage in enumerate(kv_cache_config.pipeline_stages):
+        for group_id, group in enumerate(kv_cache_config.stage_groups(stage.layers)):
+            if group.layer_names:
+                owners.setdefault(group_id, []).append(stage_id)
+    return {group_id: tuple(stages) for group_id, stages in owners.items()}
+
+
 def validate_pp_groups(
     kv_cache_config: Any,
     parallel_config: Any,
     owner_stages: dict[int, tuple[int, ...]] | None = None,
 ) -> None:
-    """Fail closed when an empty projected group has no known PP owner.
-
-    ``owner_stages`` is captured from all worker configs before the scheduler
-    projection. Missing metadata is treated as no known owner so an empty
-    projected group cannot silently look up the wrong stage.
-    """
+    """Fail closed when an empty projected group has no known PP owner."""
     if parallel_config.pipeline_parallel_size == 1 or kv_cache_config is None:
         return
     owned = {group_id for group_id, stages in (owner_stages or {}).items() if stages}
@@ -181,6 +192,9 @@ def group_block_size_signature(group) -> tuple[int, ...]:
     shape to the set of block sizes it contains rather than reading a single
     representative (which depends on dict order).
     """
+    # The native group retains its block size even on stages without layers.
+    if isinstance(group, KVCacheGroup) and not group.kv_cache_specs:
+        return (group.block_size,)
     spec = get_group_layout(group)
     specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
     return tuple(sorted({int(sub.block_size) for sub in specs}))
