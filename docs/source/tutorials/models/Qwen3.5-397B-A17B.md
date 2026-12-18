@@ -37,7 +37,7 @@ Refer to the [Feature Guide](../../user_guide/feature_guide/index.md) for featur
 | `Qwen3.5-397B-A17B-w4a4-mxfp4` (quantized version)   | 1 950DT Products (96 GB x 8) node | Check KV metadata; the model name alone is insufficient | [ModelScope](https://modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4) |
 | `Qwen3.5-397B-A17B-w8a8c8-mxfp8` (quantized version) | 1 950DT Products (96 GB x 8) node | `mxfp8` for the supported C8 recipe | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8c8-mxfp8) |
 | `Qwen3.5-397B-A17B-w4a8c8-mxfp` (quantized version)  | 1 950DT Products (96 GB x 8) node | `mxfp8` for the C8 recipe in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp) |
-| `Qwen3.5-397B-A17B-w4a8c8` (quantized version)        | 2 Atlas 800I A3 (64 GB x 16) nodes | `int8` for the A3 C8 recipe in [Sections 5.4.4-5.4.6](#544-w4a8c8-mtp-prefill-service-group) and [Section 5.9.4](#594-w4a8c8-mtp-pooled-deployment-validation-only) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8) |
+| `Qwen3.5-397B-A17B-w4a8c8` (quantized version)        | 2 Atlas 800I A3 (64 GB x 16) nodes | `int8` for the A3 C8 recipe in Sections [5.4.4](#544-w4a8c8-mtp-prefill-service-group), [5.4.5](#545-w4a8c8-mtp-decode-service-group), [5.4.6](#546-w4a8c8-mtp-proxy), and [5.9.4](#594-w4a8c8-mtp-pooled-deployment-validation-only) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8) |
 
 !!! note
 
@@ -1815,7 +1815,7 @@ Send a long prompt through the proxy. After Prefill saves its prefix to the pool
 
     MemCache KV pooling is not supported for Qwen3.5-397B-A17B on A2/A3 according to the [model support matrix](../../user_guide/support_matrix/supported_models.md). Use this example only to validate the configuration.
 
-This example adds the shared MemCache DRAM pool to the two-host W4A8C8-MTP deployment in [Sections 5.4.4-5.4.6](#544-w4a8c8-mtp-prefill-service-group). Prepare MemCache as in [Section 5.9.1](#591-prepare-memcache). Prefill queries and populates the pool through AscendStore; Decode receives the current request's KV from Prefill through Mooncake.
+This example adds the shared MemCache DRAM pool to the two-host W4A8C8-MTP deployment in Sections [5.4.4](#544-w4a8c8-mtp-prefill-service-group), [5.4.5](#545-w4a8c8-mtp-decode-service-group), and [5.4.6](#546-w4a8c8-mtp-proxy). Prepare MemCache as in [Section 5.9.1](#591-prepare-memcache). Prefill queries and populates the pool through AscendStore; Decode receives the current request's KV from Prefill through Mooncake.
 
 | Role | Host | DP / TP | HTTP port | Mooncake KV port range | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
