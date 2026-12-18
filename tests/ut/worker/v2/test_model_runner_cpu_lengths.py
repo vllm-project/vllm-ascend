@@ -151,7 +151,7 @@ def test_update_seq_lens_randomized_expected_values(seed):
     NPUModelRunner._update_seq_lens_cpu(runner, scheduler_output, _make_batch_state(runner, scheduler_output, req_ids))
 
     # Only cached rows are refreshed; every other slot keeps its zero mirror.
-    expected_counts = np.zeros(num_reqs, dtype=np.int32)
+    expected_counts: np.ndarray = np.zeros(num_reqs, dtype=np.int32)
     for req_id in cached:
         expected_counts[mapping[req_id]] = d2h[mapping[req_id]]
     np.testing.assert_array_equal(runner.req_states.num_computed_tokens_cpu.numpy(), expected_counts)

@@ -1,0 +1,18 @@
+pr: 25138
+entries:
+  - category: performance
+    text: >-
+      HIXL EPLB sessions now start with the HIXL relay buffer pool disabled
+      (BufferPool=0:0), so expert-weight blocks are transferred directly and fewer
+      memory segments are registered per session. On the two-card HIXL EPLB
+      registration test with CANN 9.3.0.P253, tearing down an EPLB communicator
+      session drops from 229-440 ms to 3.9-8.5 ms.
+  - category: breaking
+    text: >-
+      HIXL EPLB transfers now require the official `hixl` Python package shipped
+      with CANN; the built-in ctypes fallback for `libcann_hixl.so` is removed. If
+      any rank cannot import `hixl`, EPLB started with
+      `--eplb-config '{"communicator": "hixl"}'` falls back to `torch_gloo` for the
+      whole group, as it already did when no HIXL binding was available. To keep
+      HIXL transfers, use a CANN release that ships the `hixl` package (verified
+      on CANN 9.3.0).
