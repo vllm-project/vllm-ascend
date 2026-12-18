@@ -22,7 +22,9 @@ from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify as _fall
 
 BETA_ALIGNMENT = 16  # BF16 MTE rows start on a 32-byte UB boundary.
 HEAD_DIM = 128
-PROBE_ROWS = 16  # A Cube projection tile holds both Q and K probes for up to eight tokens.
+PROBE_ROWS = 16
+# Verify needs at least one draft plus the target token, with one Q and one K row per token.
+SUPPORTED_VERIFY_WINDOWS = range(2, PROBE_ROWS // 2 + 1)
 SIMT_THREADS = 128
 
 VERIFY_SLOTS = 2
@@ -409,7 +411,7 @@ def prepare_kda_verify(layers: Sequence[object]) -> None:
             or not _supported_records(records.decay_cache, records.normalized_key_cache, correction.device)
             or dim != HEAD_DIM
             or not 0 < heads <= MAX_VERIFY_HEADS
-            or window not in (4, 8)
+            or window not in SUPPORTED_VERIFY_WINDOWS
         ):
             continue
         if getattr(correction, VERIFY_OWNER_ATTRIBUTE, None) is None:
@@ -820,7 +822,7 @@ def _make_kda_verify_kernel(
             for i in T.Parallel(count):
                 dst_flat[i] = 1 / (1 + T.exp(-src_flat[i]))
 
-    assert window_size in (4, 8) and num_heads > 0 and state_row_stride >= num_heads * HEAD_DIM
+    assert window_size in SUPPORTED_VERIFY_WINDOWS and num_heads > 0 and state_row_stride >= num_heads * HEAD_DIM
     state_total_rows = T.dynamic("state_total_rows")
     batch_size = T.dynamic("batch_size")
     total_tasks = batch_size * num_heads
@@ -1102,7 +1104,7 @@ def _make_kda_verify_kernel(
                     T.ascend_wait_flag("V_MTE2", 5)
                 T.copy(a_log_ptr[0:num_heads], a_all_ub[0:num_heads])
                 T.ascend_set_flag("MTE2_V", 3)
-                if window_size < 8:
+                if 2 * window_size < PROBE_ROWS:
                     _fill(P_ub, T.float32(0.0))
                 T.ascend_set_flag("V_MTE2", 0)
                 T.ascend_set_flag("V_MTE2", 2)

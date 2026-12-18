@@ -196,7 +196,10 @@ def check_replay(graph, cases):
         assert_result(case)
 
 
-@pytest.mark.parametrize("window,heads,second_batch", [(4, 96, 1), (8, 3, 2)])
+@pytest.mark.parametrize(
+    "window,heads,second_batch",
+    [(2, 12, 1), (3, 12, 2), (4, 96, 1), (5, 12, 1), (6, 12, 2), (7, 12, 1), (8, 3, 2)],
+)
 @pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_warmed_multilayer_graph_replay(window, heads, second_batch, record_dtype, worker_workspace, monkeypatch):
