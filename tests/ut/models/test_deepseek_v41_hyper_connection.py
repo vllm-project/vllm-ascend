@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E402
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import MagicMock, patch
@@ -96,7 +97,7 @@ def _cross_layer_fixture(layer_type, idx):
     layer.hc_sinkhorn_iters = 3
     layer.norm_eps = 1e-6
     layer.hc_eps = 1e-6
-    layer.prefill_context_parallel_size = 1
+    layer.use_pcp = False
     layer.use_sequence_parallel = False
     layer.input_layernorm = RMSNorm()
     layer.post_attention_layernorm = RMSNorm()
@@ -141,7 +142,7 @@ def test_cross_layer_mega_mhc_preserves_residual_and_delayed_mix(monkeypatch, dr
             deepseek_v41_module, "sp_reduce_scatter", lambda full: torch.cat((full[3:], torch.zeros_like(full[:1])))
         )
     elif layout == "pcp":
-        first.prefill_context_parallel_size = second.prefill_context_parallel_size = 2
+        first.use_pcp = second.use_pcp = not draft
         positions = torch.tensor([4, 0, 2])
         states = states[[2, 0, 1]]
     elif layout == "tp":
@@ -279,7 +280,7 @@ def test_cross_layer_mega_mhc_accepts_optional_fused_ffn_without_repeating_mlp(m
     if layout == "tp":
         first.mlp.tp_size = 2
     elif layout == "pcp":
-        first.prefill_context_parallel_size = 2
+        first.use_pcp = True
     elif layout == "sp":
         first.use_sequence_parallel = True
         monkeypatch.setattr(deepseek_v41_module, "sp_all_gather", lambda x: x)
@@ -300,6 +301,49 @@ def test_cross_layer_mega_mhc_accepts_optional_fused_ffn_without_repeating_mlp(m
     assert native.call_args.args[0] is moe_output
     assert native.call_args.args[5] is second.hc_attn_fn
     assert state.attention_inputs is not None
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_mega_mhc_ffn_uses_layer_layout_after_model_tag_exits(monkeypatch, draft):
+    from vllm.compilation.backends import set_model_tag
+
+    from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkDecoderLayer
+
+    runtime = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=8, use_sequence_parallel_moe=False),
+        cache_config=None,
+        quant_config=None,
+    )
+    config = SimpleNamespace(
+        hidden_size=1024,
+        rope_parameters={"original_max_position_embeddings": 4096},
+        rms_norm_eps=1e-6,
+        hc_mult=4,
+        hc_sinkhorn_iters=3,
+        hc_eps=1e-6,
+    )
+    layer_type = DeepseekV41DSparkDecoderLayer if draft else DeepseekV41DecoderLayer
+    mlp = MagicMock(tp_size=1)
+    monkeypatch.setattr(layer_type, "attention_cls", MagicMock())
+    monkeypatch.setattr(deepseek_v41_module, "DeepseekV41MoE", MagicMock(return_value=mlp))
+    monkeypatch.setattr(deepseek_v41_module, "RMSNorm", torch.nn.RMSNorm)
+    monkeypatch.setattr(deepseek_v41_module, "supports_deepgemm_mega_mhc", lambda: True)
+    monkeypatch.setattr(deepseek_v41_module, "_uses_masked_mc2_graph", lambda *_: False)
+    with set_model_tag("dspark_head") if draft else nullcontext():
+        layer = layer_type(runtime, "mtp.0" if draft else "layers.0", config=config, is_draft_layer=draft)
+
+    layer.bfloat16()
+    residual = torch.zeros(2, 4, 1024, dtype=torch.bfloat16)
+    x = residual[:, 0, :]
+    mixes = deepseek_v41_module.MHCMixes(torch.ones(2, 4), torch.ones(2, 4), torch.eye(4).repeat(2, 1, 1))
+    outputs = (residual, x, mixes.post, mixes.comb, mixes.pre)
+    mlp.forward_after_mega_mhc.return_value = outputs
+    fallback = MagicMock(return_value=outputs)
+    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", fallback)
+    layer._forward_ffn(x, residual, mixes, input_ids=None)
+    assert layer.prefill_context_parallel_size == 8
+    assert mlp.forward_after_mega_mhc.call_count == (1 if draft else 0)
+    assert fallback.call_count == (0 if draft else 1)
 
 
 def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
@@ -594,16 +638,18 @@ def test_v41_dspark_decoder_uses_draft_experts_instead_of_target_config():
         num_experts_per_tok=3,
     )
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(n_routed_experts=384)),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(n_routed_experts=384), dtype=torch.float16),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
-        speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(hf_text_config=draft)),
+        speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False, draft_model_config=SimpleNamespace(hf_text_config=draft)
+        ),
         quant_config=None,
     )
 
     def make_layer(*args, **kwargs):
         layer = torch.nn.Module()
         layer.mlp = SimpleNamespace(gate=SimpleNamespace(tid2eid=None, bias_vl=None))
-        layer.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=object())))
+        layer.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=MagicMock())))
         return layer
 
     factory = MagicMock(side_effect=make_layer)
