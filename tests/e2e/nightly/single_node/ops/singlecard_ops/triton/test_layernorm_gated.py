@@ -47,7 +47,7 @@ def test_packed_qkvz_gate_strides(norm_before_gate):
     x = torch.randn(tokens * heads, dim, device=DEVICE, dtype=torch.bfloat16)
     weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
     out = torch.empty_like(x)
-    result, _, _ = layer_norm_fwd_npu(
+    result, mean, rstd = layer_norm_fwd_npu(
         x,
         weight,
         None,
@@ -57,7 +57,7 @@ def test_packed_qkvz_gate_strides(norm_before_gate):
         norm_before_gate=norm_before_gate,
         is_rms_norm=True,
     )
-    reference, _, _ = layer_norm_gated_ref(
+    reference, reference_mean, reference_rstd = layer_norm_gated_ref(
         x,
         weight,
         None,
@@ -67,7 +67,9 @@ def test_packed_qkvz_gate_strides(norm_before_gate):
         norm_before_gate,
         True,
     )
-    torch.testing.assert_close(result.cpu(), reference, rtol=2e-2, atol=5e-2)
+    assert_reference_accuracy(result, reference)
+    assert_reference_accuracy(rstd, reference_rstd)
+    assert mean is reference_mean is None
     assert result.data_ptr() == out.data_ptr()
 
 
