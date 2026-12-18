@@ -270,7 +270,7 @@ class HCCLLibrary:
             return
         function = getattr(self.lib, "HcclBatchSendRecv", None)
         if function is None:
-            raise RuntimeError("hccl_m2n requires HcclBatchSendRecv in the HCCL library")
+            raise RuntimeError("HCCL library does not provide HcclBatchSendRecv")
         function.restype = hcclResult_t
         function.argtypes = [ctypes.POINTER(HcclSendRecvItem), ctypes.c_uint32, hcclComm_t, aclrtStream_t]
         self._funcs["HcclBatchSendRecv"] = function
