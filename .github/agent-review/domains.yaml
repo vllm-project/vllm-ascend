@@ -73,6 +73,9 @@ domains:
     description: RL rollout lifecycle, weight transfer, sleep and wake-up,
       batch invariance, training consistency, routing and sampling replay
     paths:
+      - "vllm_ascend/ascend_config.py"
+      - "vllm_ascend/platform.py"
+      - "vllm_ascend/triton_kernel_overrides.py"
       - "vllm_ascend/distributed/weight_transfer/**"
       - "vllm_ascend/device_allocator/sleep*.py"
       - "vllm_ascend/device_allocator/camem.py"
