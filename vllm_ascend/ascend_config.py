@@ -646,77 +646,6 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
 
 
 @config(config=ConfigDict(frozen=True))
-class GmmFinalizeAllReduceConfig:
-    """Fixed B1 W8A8 tail; shared Down follows shared-expert multistream mode."""
-
-    enabled: bool = False
-
-    def _validate_preconditions(
-        self, vllm_config: VllmConfig, ascend_config: AscendConfig, *, flashcomm_enabled: bool = False
-    ) -> None:
-        if not self.enabled:
-            return
-        if is_950():
-            raise ValueError("moe_gmm_finalize_allreduce does not support Ascend 950 (A5)")
-        parallel = vllm_config.parallel_config
-        required_sizes = {
-            "tensor_parallel_size": 16,
-            "data_parallel_size": 1,
-            "pipeline_parallel_size": 1,
-            "prefill_context_parallel_size": 1,
-            "decode_context_parallel_size": 1,
-        }
-        for name, expected in required_sizes.items():
-            if getattr(parallel, name, 1) != expected:
-                raise ValueError(f"moe_gmm_finalize_allreduce requires {name}={expected}")
-        for name in ("enable_expert_parallel", "enable_eplb", "enable_dbo", "use_sequence_parallel_moe"):
-            if getattr(parallel, name, False):
-                raise ValueError(f"moe_gmm_finalize_allreduce does not support {name}; disable it")
-        if flashcomm_enabled:
-            raise ValueError(
-                "moe_gmm_finalize_allreduce requires enable_flashcomm1=false and sequence parallelism disabled"
-            )
-        for name in ("lora_config", "speculative_config"):
-            if getattr(vllm_config, name, None) is not None:
-                raise ValueError(f"moe_gmm_finalize_allreduce does not support {name}")
-        model = vllm_config.model_config
-        if str(model.dtype) not in ("torch.bfloat16", "bfloat16"):
-            raise ValueError("moe_gmm_finalize_allreduce requires bfloat16 model activations")
-        if getattr(model, "enable_sleep_mode", False):
-            raise ValueError("moe_gmm_finalize_allreduce has no sleep/wake protocol for persistent SHMEM plans")
-        if not model.enforce_eager:
-            from vllm.config.compilation import CUDAGraphMode
-
-            if vllm_config.compilation_config.cudagraph_mode not in (
-                CUDAGraphMode.NONE,
-                CUDAGraphMode.FULL_DECODE_ONLY,
-            ):
-                raise ValueError(
-                    "moe_gmm_finalize_allreduce supports eager execution or FULL_DECODE_ONLY graphs; "
-                    "piecewise and mixed/full graphs are unsupported"
-                )
-        offload = getattr(vllm_config, "offload_config", None)
-        if (
-            getattr(getattr(offload, "uva", None), "cpu_offload_gb", 0)
-            or getattr(getattr(offload, "prefetch", None), "offload_group_size", 0)
-            or ascend_config.expert_offload_config.enabled
-        ):
-            raise ValueError(
-                "moe_gmm_finalize_allreduce requires resident weights; CPU/expert weight offload is unsupported"
-            )
-        for name in ("enable_shared_expert_dp", "enable_force_eplb", "mix_placement", "enable_fused_mc2"):
-            if getattr(ascend_config, name):
-                raise ValueError(f"moe_gmm_finalize_allreduce does not support {name}; disable it")
-        if ascend_config.rl_config.enabled:
-            raise ValueError("moe_gmm_finalize_allreduce cannot rebuild prepared plans during RL weight reloading")
-        if ascend_config.xlite_graph_config.enabled:
-            raise ValueError("moe_gmm_finalize_allreduce does not support Xlite graphs")
-        compilation = ascend_config.ascend_compilation_config
-        if compilation.enable_static_kernel or compilation.enable_super_kernel:
-            raise ValueError("moe_gmm_finalize_allreduce does not support static kernel or super kernel execution")
-
-
-@config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
     """Single-worker expert offload with optional lossy DSpark routing."""
 
@@ -770,9 +699,6 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
-            "moe_gmm_finalize_allreduce": {
-                "enabled": false
-            },
             "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
@@ -975,9 +901,6 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
-    moe_gmm_finalize_allreduce: GmmFinalizeAllReduceConfig = dataclasses.field(
-        default_factory=GmmFinalizeAllReduceConfig
-    )
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -1127,8 +1050,6 @@ class AscendConfig:
             (vc.additional_config or {}).get("enable_flashcomm1", False),
             "additional_config.enable_flashcomm1",
         ) or os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
-
-        self.moe_gmm_finalize_allreduce._validate_preconditions(vc, self, flashcomm_enabled=effective_flashcomm)
 
         # Dense Qwen3.5-family sequence parallelism: the same FlashComm switch
         # also drives SP for dense checkpoints (no MoE to shard).

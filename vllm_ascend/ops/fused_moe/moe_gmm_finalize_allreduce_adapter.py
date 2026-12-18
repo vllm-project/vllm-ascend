@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Optional fixed-shape Fused MoE tail for TP16 W8A8 MoE.
+"""Automatically selected fixed-shape Fused MoE tail for TP16 W8A8 MoE.
 
 The normal Ascend routing and GMM1 prefix produce the inputs. Fused MoE consumes the
 local shared partial or computes its Down projection from quantized activations,
@@ -19,10 +19,12 @@ import torch
 import torch.distributed as dist
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed import get_tp_group
+from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
@@ -354,48 +356,143 @@ def validate_shared_down(runner):
     return layer.down_proj.weight, layer.down_proj.weight_scale, metadata
 
 
+def _unsupported_runtime_reason(config, ascend_config) -> str | None:
+    """Check model-wide contracts before loading libraries or allocating SHMEM."""
+    parallel = config.parallel_config
+    for name in ("enable_expert_parallel", "enable_eplb", "enable_dbo", "use_sequence_parallel_moe"):
+        if getattr(parallel, name, False):
+            return f"{name} is enabled"
+    required_sizes = {
+        "tensor_parallel_size": _TP_SIZE,
+        "data_parallel_size": 1,
+        "pipeline_parallel_size": 1,
+        "prefill_context_parallel_size": 1,
+        "decode_context_parallel_size": 1,
+    }
+    for name, expected in required_sizes.items():
+        if getattr(parallel, name, 1) != expected:
+            return f"requires {name}={expected}"
+    if not get_current_hardware_profile().supports(HardwareCapability.GMM_FINALIZE_ALLREDUCE):
+        return "the device does not support the fused GMM2/finalize/AllReduce ABI"
+    for name in ("lora_config", "speculative_config"):
+        if getattr(config, name, None) is not None:
+            return f"{name} is enabled"
+    model = config.model_config
+    if model.dtype != torch.bfloat16:
+        return "requires BF16 model activations"
+    if getattr(model, "enable_sleep_mode", False):
+        return "persistent SHMEM plans do not support sleep/wake"
+    if not model.enforce_eager and config.compilation_config.cudagraph_mode not in (
+        CUDAGraphMode.NONE,
+        CUDAGraphMode.FULL_DECODE_ONLY,
+    ):
+        return "requires eager execution or FULL_DECODE_ONLY graphs"
+    offload = getattr(config, "offload_config", None)
+    if (
+        getattr(getattr(offload, "uva", None), "cpu_offload_gb", 0)
+        or getattr(getattr(offload, "prefetch", None), "offload_group_size", 0)
+        or ascend_config.expert_offload_config.enabled
+    ):
+        return "requires resident weights without CPU/expert offload"
+    for name in ("enable_shared_expert_dp", "enable_force_eplb", "mix_placement", "enable_fused_mc2"):
+        if getattr(ascend_config, name):
+            return f"{name} is enabled"
+    if ascend_config.rl_config.enabled:
+        return "prepared plans do not support RL weight reloading"
+    if ascend_config.xlite_graph_config.enabled:
+        return "Xlite graphs are unsupported"
+    compilation = ascend_config.ascend_compilation_config
+    if compilation.enable_static_kernel or compilation.enable_super_kernel:
+        return "static kernel and super kernel execution are unsupported"
+    return None
+
+
 def initialize_gmm_finalize_allreduce(model):
-    """Prepare fixed-shape layer plans after loading weights, before KV profiling."""
-    settings = get_ascend_config().moe_gmm_finalize_allreduce
-    if not settings.enabled or getattr(model, "_fused_moe_runtime", None) is not None:
+    """Admit compatible layers at startup; the custom op selects B1 at runtime."""
+    if getattr(model, "_fused_moe_runtime", None) is not None:
+        return
+    config = get_current_vllm_config()
+    group = get_tp_group()
+    reason = _unsupported_runtime_reason(config, get_ascend_config())
+    if group.world_size != _TP_SIZE:
+        logger.info("Fused MoE auto-selection: using ordinary MoE (%s)", reason or "requires a TP16 group")
         return
     from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 
-    runners = [m for m in model.modules() if isinstance(m, AscendMoERunner)]
-    group = get_tp_group()
-    schemes, shared_down = [], []
+    runners, schemes, shared_down = [], [], []
     error = None
+    try:
+        if reason is not None:
+            raise ValueError(reason)
+        for runner in model.modules():
+            if not isinstance(runner, AscendMoERunner):
+                continue
+            try:
+                scheme = validate_moe_runner(runner)
+                # Shared Down follows the effective overlap mode. Gate-Up and
+                # activation stay on the shared stream, with no user switch.
+                shared_weights = (
+                    validate_shared_down(runner) if runner.ascend_shared_experts.multistream_overlap else None
+                )
+            except ValueError as exc:
+                logger.debug("Fused MoE auto-selection: skip %s: %s", runner.layer_name, exc)
+                continue
+            runners.append(runner)
+            schemes.append(scheme)
+            shared_down.append(shared_weights)
+        if not runners:
+            error = "no compatible B1/TopK8/K128/N6144/TP16 W8A8 MoE layers"
+        else:
+            extension = _validate_build()
+            shmem = importlib.import_module("shmem")
+            for name in (
+                "aclshmem_get_unique_id",
+                "aclshmem_init_using_unique_id",
+                "aclshmem_align",
+                "my_pe",
+                "pe_count",
+                "get_ffts_config",
+            ):
+                if not callable(getattr(shmem, name, None)):
+                    raise RuntimeError(f"SHMEM Python binding is missing {name}")
+            construct = getattr(shmem, "construct_tensor_from_ptr", None)
+            if construct is None:
+                construct = getattr(importlib.import_module("shmem.construct_tensor"), "construct_tensor_from_ptr", None)
+            if not callable(construct):
+                raise RuntimeError("SHMEM Python binding is missing construct_tensor_from_ptr")
+    except Exception as exc:
+        error = str(exc)
     signature = {
         "layers": [r.layer_name for r in runners],
         "routed_scales": [r.routed_scaling_factor for r in runners],
+        "shared_down": [item[2] if item is not None else None for item in shared_down],
     }
-    try:
-        if not runners:
-            raise ValueError("Fused MoE enabled but no AscendMoERunner layers were found")
-        schemes = [validate_moe_runner(runner) for runner in runners]
-        # Follow the effective shared-expert overlap mode, without a second
-        # user switch. Gate-Up/activation stay on the shared stream; the fused
-        # kernel consumes their quantized output and performs Down itself.
-        shared_down = [
-            validate_shared_down(runner) if runner.ascend_shared_experts.multistream_overlap else None
-            for runner in runners
-        ]
-        signature["shared_down"] = [item[2] if item is not None else None for item in shared_down]
-        extension = _validate_build()
-        importlib.import_module("shmem")
-    except Exception as exc:
-        error = str(exc)
-    # Fail collectively before SHMEM init: a missing library on one rank must
-    # not leave the other ranks blocked while importing its symmetric heap.
+    # All TP ranks must select the same layers before anyone initializes SHMEM.
+    # Auto-selection falls back collectively if any rank lacks a dependency.
     reports = [None] * group.world_size
     dist.all_gather_object(reports, (error, signature), group=group.cpu_group)
-    if any(item[0] is not None or item[1] != reports[0][1] for item in reports):
-        raise RuntimeError(f"Fused MoE startup metadata/build mismatch across TP ranks: {reports}")
-    config = get_current_vllm_config()
+    errors = {rank: item[0] for rank, item in enumerate(reports) if item[0] is not None}
+    metadata_mismatch = any(item[1] != reports[0][1] for item in reports)
+    if errors or metadata_mismatch:
+        if group.rank_in_group == 0:
+            logger.info(
+                "Fused MoE auto-selection: using ordinary MoE across TP ranks; errors=%s metadata_mismatch=%s",
+                errors,
+                metadata_mismatch,
+            )
+        return
+    # The kernel uses direct MTE writes to every XOR peer; it does not have a
+    # cross-node RDMA transport. Use the framework's shared-memory node check.
+    if not all(in_the_same_node_as(group.cpu_group, 0)):
+        if group.rank_in_group == 0:
+            logger.info("Fused MoE auto-selection: using ordinary MoE (requires single-node TP16)")
+        return
     graph_enabled = (
         not config.model_config.enforce_eager
         and config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
     )
+    # Once SHMEM initialization starts, failures must propagate. A local
+    # fallback here could leave peers waiting inside the communication setup.
     runtime = _ModelRuntime(group, len(runners), extension, graph_enabled=graph_enabled)
     model._fused_moe_runtime = runtime
     plans = []
