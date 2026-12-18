@@ -3,7 +3,7 @@ meta:
   default_variant:
     ascend_910b: ascend_w8a8
     ascend_910c: ascend_w8a8
-    ascend_950pr: ascend_w8a8
+    ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
   date_updated: 2026-12-18
@@ -90,11 +90,11 @@ variants:
     min_vllm_version: '0.34.0'
     precision: int8
     label: W8A8 (Ascend)
-    description: ModelSlim W8A8 with three-token MTP on A2, A3 and 950PR.
+    description: ModelSlim W8A8 with three-token MTP on A2 and A3.
     vram_minimum_gb: 39
-    supported_hardware: [ascend_910b, ascend_910c, ascend_950pr]
+    supported_hardware: [ascend_910b, ascend_910c]
     supported_frontends: [python]
-    tp: { ascend_910b: 2, ascend_910c: 2, ascend_950pr: 1 }
+    tp: { ascend_910b: 2, ascend_910c: 2 }
     default_modes:
       spec_decoding: qwen3_5_mtp
     extra_args: &serve
@@ -138,9 +138,6 @@ variants:
         <<: *a3
         extra_env: *aiv
         extra_args: *atlas
-      ascend_950pr:
-        <<: *a5
-        extra_args: ['--gpu-memory-utilization', '0.9']
 
   # The core MTP mode has a fixed variant list. Keep MTP in the C8 and
   # MXFP8 commands and expose only toggles that can change these configurations.
@@ -148,14 +145,13 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.8-27B-w8a8c8
     min_vllm_version: '0.34.0'
-    nightly_required: true
     precision: int8
     label: W8A8C8 INT8 (A2 / A3, single node)
     description: >-
       Optional TP2 with INT8 KV cache and three-token MTP. Requires a checkpoint
       with QK_INT8_DYNAMIC_V_INT8 attention layers and a build that ships the
       matching FlashInfer Ascend wheel.
-      Use plain W8A8 for RC1, shorter prompts or A3 3P1D.
+      Use plain W8A8 for shorter prompts or A3 3P1D.
     # Use the same estimated weight budget as W8A8. KV storage is separate.
     vram_minimum_gb: 39
     supported_hardware: [ascend_910b, ascend_910c]
@@ -169,7 +165,7 @@ variants:
     hardware_overrides:
       ascend_910b:
         <<: *a2
-        docker_image: &c8_a2_image quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0
+        docker_image: &c8_a2_image quay.io/ascend/vllm-ascend:v0.34.0rc1
         install: &c8_install
           pip: false
           docker:
@@ -189,7 +185,7 @@ variants:
           - '{"method":"mtp","num_speculative_tokens":3}'
       ascend_910c:
         <<: *a3
-        docker_image: &c8_a3_image quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3
+        docker_image: &c8_a3_image quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         install: *c8_install
         extra_args: *c8_int8_args
 
@@ -198,19 +194,19 @@ variants:
     model_id: Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8
     min_vllm_version: '0.34.0'
     precision: mxfp8
-    label: W8A8C8 MXFP8 (950DT / 950PR 8x)
+    label: W8A8C8 MXFP8 (950DT / 950PR)
     description: MXFP8 KV cache for long prompts with three-token MTP.
     # 31.67 GB of ModelScope weights plus 20% estimated headroom.
     vram_minimum_gb: 39
-    supported_hardware: [ascend_950dt, ascend_950pr_8x]
+    supported_hardware: [ascend_950dt, ascend_950pr, ascend_950pr_8x]
     supported_frontends: [python]
     supported_features: [tool_calling, reasoning, encoder_parallel, text_only]
-    tp: { ascend_950dt: 1, ascend_950pr_8x: 1 }
+    tp: { ascend_950dt: 1, ascend_950pr: 1, ascend_950pr_8x: 1 }
     extra_args: *serve
     extra_env: *runtime
     hardware_overrides:
-      ascend_950dt:
-        <<: *a5_dt
+      ascend_950pr:
+        <<: *a5
         extra_args: &c8_args
           - '--gpu-memory-utilization'
           - '0.9'
@@ -218,6 +214,9 @@ variants:
           - mxfp8
           - '--speculative-config'
           - '{"method":"mtp","num_speculative_tokens":3}'
+      ascend_950dt:
+        <<: *a5_dt
+        extra_args: *c8_args
       ascend_950pr_8x:
         <<: *a5
         extra_args: *c8_args
@@ -226,17 +225,24 @@ variants:
     model_id: Eco-Tech/Qwen3.8-27B-w8a8-mxfp8-mtp
     min_vllm_version: '0.34.0'
     precision: mxfp8
-    label: W8A8 MXFP8 (950DT)
+    label: W8A8 MXFP8 (950DT / 950PR)
     description: W8A8 for shorter prompts with the default KV cache and three-token MTP.
     # 37.36 GB of ModelScope weights plus 20% estimated headroom.
     vram_minimum_gb: 45
-    supported_hardware: [ascend_950dt]
+    supported_hardware: [ascend_950dt, ascend_950pr]
     supported_frontends: [python]
     supported_features: [tool_calling, reasoning, encoder_parallel, text_only]
-    tp: { ascend_950dt: 1 }
+    tp: { ascend_950dt: 1, ascend_950pr: 1 }
     extra_args: *serve
     extra_env: *runtime
     hardware_overrides:
+      ascend_950pr:
+        <<: *a5
+        extra_args:
+          - '--gpu-memory-utilization'
+          - '0.9'
+          - '--speculative-config'
+          - '{"method":"mtp","num_speculative_tokens":3}'
       ascend_950dt:
         <<: *a5_dt
         extra_args:
@@ -294,11 +300,13 @@ presets:
       frontend: python
       features: {reasoning: true, encoder_parallel: true, tool_calling: false}
     runbook: |
-      Use a 0.34 release-branch build with the matching FlashInfer Ascend wheel.
-      RC1 predates QFA INT8 support. Check access to the tutorial checkpoint first.
-      If the ModelScope ID is unavailable, set `MODEL_PATH` to a local W8A8C8
-      directory and use the Docker mount above or pass the absolute path to
-      `vllm serve`. Check the attention quantization type is `QK_INT8_DYNAMIC_V_INT8`.
+      Use the v0.34.0rc1 image for your hardware with the matching FlashInfer
+      Ascend wheel (QFA INT8 support landed after the initial RC1 tag cut;
+      verify your image build includes it). Check access to the tutorial
+      checkpoint first. If the ModelScope ID is unavailable, set `MODEL_PATH`
+      to a local W8A8C8 directory and use the Docker mount above or pass the
+      absolute path to `vllm serve`. Check the attention quantization type is
+      `QK_INT8_DYNAMIC_V_INT8`.
 
       The FlashInfer operator vendors are registered automatically during
       vllm-ascend startup; no manual environment setup is needed. Review the
@@ -543,13 +551,13 @@ guide_sections:
     in the matching single-node preset. This option uses a later 0.34 build and
     requires separate W8A8C8 weights. Keep A3 3P1D on W8A8.
 
-    The single-NPU 950PR profile uses W8A8 with TP1.
-    On 950DT or 950PR 8x, use [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)
+    On 950DT and 950PR (single-NPU or 8x profiles), use
+    [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)
     for long prompts. With `--kv-cache-dtype mxfp8`, `--block-size` must
     be a multiple of 512 (it defaults to 512 if unset). For shorter
-    prompts on 950DT, select
+    prompts, select
     [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8-mtp)
-    to use the default KV dtype. Both 950DT commands include three-token
+    to use the default KV dtype. Both 950-series commands include three-token
     MTP. FlashComm1 requires TP greater than one. The tutorial does not
     cover the optional BF16 and native FP8 checkpoints.
 
