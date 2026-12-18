@@ -544,22 +544,19 @@ class TestDSAMetadataBuilders(TestCase):
                 indices = torch.ones((2, 1, 8), dtype=torch.int32)
                 with (
                     patch.object(dsa_v1, "split_decodes_and_prefills", return_value=(0, 1, 0, 2)),
-                    patch.object(dsa_v1, "build_vision_bidirectional_swa_indices", return_value=(indices, None)),
+                    patch.object(
+                        dsa_v1, "build_vision_bidirectional_swa_indices", return_value=(indices, None)
+                    ) as mock_vision_swa,
                 ):
                     req = builder.build(0, common, common_ratio_to_sas_metadata={}, build_query=False).req_metadata
+                    empty_req = builder.build(
+                        0, common.replace(mm_req_doc_ranges={0: []}), common_ratio_to_sas_metadata={}, build_query=False
+                    ).req_metadata
+                mock_vision_swa.assert_called_once()
                 self.assertIsNotNone(req.sas_metadata)
                 self.assertIsNotNone(req.qli_metadata)
                 self.assertIsNotNone(req.start_pos)
                 self.assertIs(req.vision_swa_indices, indices)
-                with (
-                    patch.object(dsa_v1, "split_decodes_and_prefills", return_value=(0, 1, 0, 2)),
-                    patch.object(dsa_v1, "build_vision_bidirectional_swa_indices") as mock_vision_swa,
-                ):
-                    empty_common = self.common.replace(causal=True, mm_req_doc_ranges={0: []})
-                    empty_req = builder.build(
-                        0, empty_common, common_ratio_to_sas_metadata={}, build_query=False
-                    ).req_metadata
-                mock_vision_swa.assert_not_called()
                 self.assertIsNone(empty_req.vision_swa_indices)
 
     def test_pcp_role_outputs_and_sharing_across_real_builders(self):
