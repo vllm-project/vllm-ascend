@@ -30,8 +30,8 @@ performance and used in the examples below. The 950DT examples use the
 official MXFP checkpoint.
 
 vLLM Ascend first added support for DeepSeek-V4.1-Flash in **v0.30.0rc1**.
-The DeepSeek-V4.1-Flash deployment configurations in this guide have been
-updated based on **vLLM Ascend v0.35.0rc1**.
+The deployment configurations in this guide target **vLLM Ascend v0.35.0rc1**
+on the `releases/v0.35.0rc` branch.
 
 For source builds, use the upstream vLLM revision recorded in
 `.github/vllm-main-verified.commit` at the selected vLLM Ascend commit.
@@ -54,7 +54,7 @@ The following table summarizes the hardware-specific configurations.
 | A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP2/TP8/EP16 | Two nodes (W4A8): Prefill DP2/TP1/PCP4 and Decode DP8/TP1; four nodes (W8A8): Prefill DP4/TP4 and Decode DP8/TP2; optional Memcache KV Cache Pool (W4A8). |
 | A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes: Prefill DP4/PCP4/TP1 and Decode DP16/TP1; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
 | 950DT products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional Memcache or [Mooncake pooling](#deepseek-v41-950dt-mooncake-pool). |
-| 950DT DeepInfer | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional [three-tier Memcache pooling](#deepinfer-memcache). |
+| 950DT DeepInfer | Original MXFP checkpoint; model runner V2 | - | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional [three-tier Memcache pooling](#deepinfer-memcache). |
 
 The A2 configurations in this guide also use W4A8 weights and model runner
 V2. The PD configuration uses Mooncake KV transfer, DP2/TP1/PCP4 on the
@@ -80,7 +80,7 @@ W4A8; W8A8 alternatives and their PD layouts are listed in the table.
 | `DeepSeek-V4.1-Flash-1214-w4a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 2 nodes for PD (1 Prefill + 1 Decode) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8) | Recommended for A2. For PD, use Prefill DP2/TP1/PCP4 and Decode DP8/TP1. |
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 (two nodes) and Decode DP8/TP2 (two nodes). |
 | `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
-| `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT DeepInfer (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
+| `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT DeepInfer (96 GiB × 8 per node) | 2 nodes for 1P1D | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
 
 For A2/A3, you can also use [msModelSlim](https://github.com/Ascend/msmodelslim)
 to prepare a compatible W8A8 checkpoint from the official weights.
@@ -1234,6 +1234,7 @@ that includes that change to get the optimization with the same serving flags.
 
     NIC_NAME="<NETWORK_INTERFACE>"
     LOCAL_IP="<DECODE_NODE_IP>"
+    # Replace <YOUR_MODEL_PATH> with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
 
     export VLLM_HOST_IP="$LOCAL_IP"
@@ -1327,6 +1328,7 @@ that includes that change to get the optimization with the same serving flags.
 
     NIC_NAME="<NETWORK_INTERFACE>"
     LOCAL_IP="<PREFILL_NODE_IP>"
+    # Replace <YOUR_MODEL_PATH> with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
 
     export VLLM_HOST_IP="$LOCAL_IP"
@@ -2711,7 +2713,7 @@ Select the tab for the target hardware.
 
 === "950DT DeepInfer"
 
-    #### 5.3.1a Memcache KV Cache Pool {: #deepinfer-memcache }
+    #### 5.3.5 Memcache KV Cache Pool {: #deepinfer-memcache }
 
     This example adds a three-tier KV Cache Pool (HBM, DRAM and SSD) to the
     two-server deployment in [950DT DeepInfer DP8 Prefill and DP8 Decode](#deepinfer-1p1d).
@@ -2733,7 +2735,7 @@ Select the tab for the target hardware.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
-    ##### 5.3.1a.1 Prepare Memcache
+    ##### 5.3.5.1 Prepare Memcache
 
     On both nodes, create a separate working directory for the pooled deployment:
 
@@ -2760,6 +2762,11 @@ Select the tab for the target hardware.
     ock.mmc.log_level = error
     ```
 
+    The current Memcache release does not support SSD fault recovery.
+    With `ubsio.standalone.force_new_disk = true`, **each startup reinitializes
+    the SSD cache and can erase data on the selected device**. Use only a
+    dedicated, disposable NVMe device on each host.
+
     Create `mmc-local.conf` on both Prefill and Decode nodes, using the same
     MetaService IP:
 
@@ -2776,7 +2783,7 @@ Select the tab for the target hardware.
     ubsio.disk.path = <DEDICATED_NVME_DEVICE>
     ubsio.mem.size_in_gb = 5
     ubsio.standalone.device_count = 8
-    ubsio.standalone.force_new_disk = false
+    ubsio.standalone.force_new_disk = true
     ock.mmc.log_level = error
     ```
 
@@ -2789,10 +2796,8 @@ Select the tab for the target hardware.
     `world_size` is the maximum number of LocalServices in the pool, not the DP
     size. No standalone LocalService is needed for this configuration.
 
-    Set `ubsio.disk.path` separately on Prefill and Decode. Keep
-    `ubsio.standalone.force_new_disk = false`. Setting it to `true` can
-    reinitialize the device and erase its data. The eight LocalServices
-    reserve another 40 GiB per node for disk I/O. To use only HBM and DRAM,
+    The eight LocalServices reserve another 40 GiB per node for disk I/O.
+    To use only HBM and DRAM,
     set `ock.mmc.local_service.storage.enabled = false` and comment out all
     `ubsio.*` entries on both nodes.
 
@@ -2812,7 +2817,7 @@ Select the tab for the target hardware.
     Keep MetaService running in its terminal. After MetaService is ready,
     Prefill and Decode can start concurrently in separate terminals.
 
-    ##### 5.3.1a.2 Start the Decode Node with Pooling
+    ##### 5.3.5.2 Start the Decode Node with Pooling
 
     On Decode, save the following as `~/dsv41-memcache/run_dp_template.sh`,
     beside `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
@@ -2824,6 +2829,7 @@ Select the tab for the target hardware.
 
     NIC_NAME="<NETWORK_INTERFACE>"
     LOCAL_IP="<DECODE_NODE_IP>"
+    # Replace <YOUR_MODEL_PATH> with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
     MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
 
@@ -2916,7 +2922,7 @@ Select the tab for the target hardware.
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
-    ##### 5.3.1a.3 Start the Prefill Node with Pooling
+    ##### 5.3.5.3 Start the Prefill Node with Pooling
 
     On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
     beside its own `launch_online_dp.py`. Set this node's network, model, and
@@ -2928,6 +2934,7 @@ Select the tab for the target hardware.
 
     NIC_NAME="<NETWORK_INTERFACE>"
     LOCAL_IP="<PREFILL_NODE_IP>"
+    # Replace <YOUR_MODEL_PATH> with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
     MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
 
@@ -3024,7 +3031,7 @@ Select the tab for the target hardware.
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
-    ##### 5.3.1a.4 Start the Proxy and Verify Pooling {: #deepinfer-pool-check }
+    ##### 5.3.5.4 Start the Proxy and Verify Pooling {: #deepinfer-pool-check }
 
     Each Prefill and Decode engine reports `Application startup complete.` in
     its terminal when startup is complete. Once all engines are ready, start
