@@ -321,7 +321,21 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config.kv_cache_tensors.append(replace(config.kv_cache_tensors[0], layers=draft.layer_names))
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if hisparse_enabled:
+                from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
+                from vllm_ascend.hisparse.host_pool import aligned_device_blocks, uses_hisparse_memfabric_store
+
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+                if uses_hisparse_memfabric_store(vllm_config.kv_transfer_config):
+                    blocks = aligned_device_blocks(
+                        config,
+                        DEVICE_BUFFER_ALIGNMENT,
+                        explicit=vllm_config.cache_config.num_gpu_blocks_override is not None,
+                    )
+                    if blocks != config.num_blocks:
+                        # Rebuild all layer offsets and strides together before allocation.
+                        config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, blocks)
+                        if config.num_blocks != blocks:
+                            raise ValueError("Core did not preserve the aligned HiSparse device block count")
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
             config = None

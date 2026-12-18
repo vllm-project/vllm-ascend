@@ -239,13 +239,15 @@ class MappedHostTensor:
         self.closed = True
 
 
-def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabric: bool = False) -> torch.Tensor:
+def allocate_mapped_host(
+    shape: tuple[int, ...], dtype: torch.dtype, *, memfabric: bool = False, alignment: int = mmap.PAGESIZE
+) -> torch.Tensor:
     """Allocate page-locked, aligned storage for both DMA and AIV access."""
     count = math.prod(shape)
     nbytes = count * torch.empty((), dtype=dtype).element_size()
     if nbytes <= 0:
         raise ValueError("HiSparse host allocation must be nonempty")
-    allocated_bytes = triton.cdiv(nbytes, mmap.PAGESIZE) * mmap.PAGESIZE
+    allocated_bytes = triton.cdiv(nbytes, alignment) * alignment
     if memfabric:
         from memfabric_hybrid import offload
         from vllm.utils.network_utils import get_open_port
@@ -272,7 +274,7 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
                 raise RuntimeError(f"Failed to initialize the MemFabric HiSparse Host pool: {status}")
             cleanup.callback(arena.uninitialize)
             raw = arena.empty([allocated_bytes], dtype=torch.uint8, pin_memory=True)
-            if raw.data_ptr() % mmap.PAGESIZE:
+            if raw.data_ptr() % alignment:
                 raise RuntimeError("MemFabric HiSparse Host allocation is not page aligned")
             device_ptr = arena.get_dva(raw.data_ptr())
             if not device_ptr:
@@ -281,8 +283,8 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
             mapping._memfabric_cleanup = cleanup.pop_all()
     else:
         # Align a view of PTA's pinned allocation without creating a second pool.
-        owner = torch.empty(allocated_bytes + mmap.PAGESIZE - 1, dtype=torch.uint8, pin_memory=True)
-        offset = (-owner.data_ptr()) % mmap.PAGESIZE
+        owner = torch.empty(allocated_bytes + alignment - 1, dtype=torch.uint8, pin_memory=True)
+        offset = (-owner.data_ptr()) % alignment
         raw = owner[offset : offset + allocated_bytes]
         mapping = MappedHostTensor(raw)
     tensor = raw[:nbytes].view(dtype).view(shape)
@@ -305,6 +307,37 @@ def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
         and (connector.get("kv_connector_extra_config") or {}).get("transfer_backend") == "memfabric"
         for connector in connectors
     )
+
+
+def uses_hisparse_memfabric_store(transfer: KVTransferConfig | None) -> bool:
+    if transfer is None or transfer.kv_connector != "MultiConnector":
+        return False
+    children = (transfer.kv_connector_extra_config or {}).get("connectors", [])
+    return any(child.get("kv_connector") == "HiSparseConnector" for child in children) and any(
+        child.get("kv_connector") == "AscendStoreConnector"
+        and (child.get("kv_connector_extra_config") or {}).get("backend") == "mooncake_memfabric"
+        for child in children
+    )
+
+
+def aligned_device_blocks(config, alignment: int, *, explicit: bool) -> int:
+    """Keep the complete registration envelope inside the original device slab."""
+    count = config.num_blocks
+    sizes = {t.size for t in config.kv_cache_tensors if not t.host_resident}
+    if not sizes:
+        return count
+    if len(sizes) != 1 or count <= 0:
+        raise ValueError("HiSparse MemFabric Store requires a single nonempty device slab")
+    size = sizes.pop()
+    if size <= 0 or size % count:
+        raise ValueError("Invalid HiSparse device slab geometry")
+    # A multiple of this many blocks ends on a registration page. Core
+    # already reserves the leading alignment gap for the shared slab.
+    step = alignment // math.gcd(size // count, alignment)
+    aligned = count - count % step
+    if not aligned or (explicit and aligned != count):
+        raise ValueError(f"HiSparse MemFabric Store requires a positive multiple of {step} device blocks")
+    return aligned
 
 
 def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
@@ -370,7 +403,21 @@ def install() -> None:
         if isinstance(backend, AscendHiSparseBackend):
             config = get_current_vllm_config_or_none() or ascend_config._INIT_VLLM_CONFIG
             transfer = config.kv_transfer_config if config is not None else None
-            payload = allocate_mapped_host((size,), torch.int8, memfabric=_uses_memfabric(transfer))
+            if uses_hisparse_memfabric_store(transfer):
+                from vllm.v1.hisparse.layout import get_hisparse_host_pool_bytes
+
+                from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
+
+                alignment = DEVICE_BUFFER_ALIGNMENT
+                memfabric = _uses_memfabric(transfer)
+                required = triton.cdiv(size, alignment) * alignment
+                if not memfabric:
+                    required += alignment - 1
+                if required > get_hisparse_host_pool_bytes(config):
+                    raise ValueError("Aligned HiSparse Host registration would exceed host_pool_gib")
+                payload = allocate_mapped_host((size,), torch.int8, memfabric=memfabric, alignment=alignment)
+            else:
+                payload = allocate_mapped_host((size,), torch.int8, memfabric=_uses_memfabric(transfer))
             registration = payload._hisparse_registration
             registered = registration.tensor.view(torch.int8)
             registered._hisparse_registration = registration
