@@ -988,7 +988,7 @@ vllm serve "${MODEL_PATH}" \
   --enable-expert-parallel \
   --seed 1024 \
   --served-model-name qwen3.5 \
-  --max-model-len 133120 \
+  --max-model-len 262144 \
   --max-num-batched-tokens 20480 \
   --max-num-seqs 64 \
   --enforce-eager \
@@ -1098,7 +1098,7 @@ vllm serve "${MODEL_PATH}" \
   --enable-expert-parallel \
   --seed 1024 \
   --served-model-name qwen3.5 \
-  --max-model-len 133120 \
+  --max-model-len 262144 \
   --max-num-batched-tokens 300 \
   --max-num-seqs 100 \
   --trust-remote-code \
@@ -2066,8 +2066,8 @@ The table summarizes the deployment examples in [Section 5](#5-online-service-de
 | [5.4 A3 PD](#54-prefill-decode-disaggregation-a3) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
 | [5.4 A3 W4A8C8-MTP PD](#544-w4a8c8-mtp-prefill-service-group) | Prefill | 16 | 16 | 1/1 | 262144 | 256 | 32768 | 3 | On |
 | [5.4 A3 W4A8C8-MTP PD](#545-w4a8c8-mtp-decode-service-group) | Decode | 16 | 2 | 8/8 | 262144 | 256 per DP | 4096 per DP | 3 | Off |
-| [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
-| [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
+| [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 262144 | 64 | 20480 | 3 | On |
+| [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 262144 | 100 per DP | 300 per DP | 3 | On |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 16384 | 3 | On |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Decode | 8 | 8 | 1/1 | 133120 | 200 | 300 | 3 | On |
 | [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) (validation only) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
