@@ -1,0 +1,5 @@
+pr: 24380
+entries:
+  - category: bugfix
+    text: Fixed shared host memory and CANN registration leaks when a worker disconnects during Qwen PLE or DeepSeek Engram initialization.
+    hardware: [A2, A3]
