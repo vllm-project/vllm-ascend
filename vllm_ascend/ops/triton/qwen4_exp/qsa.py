@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
@@ -1882,3 +1883,493 @@ __all__ = [
     "quantize_qsa_indexer_rows",
     "store_qsa_mxfp8_kv",
 ]
+
+
+if os.environ.get("QWEN4_RL_ALIGNMENT") == "1":
+    import torch.nn.functional as F
+
+    @triton.jit
+    def _qwen4_virtual(
+        slots,
+        positions,
+        pages,
+        indices,
+        counts,
+        rows,
+        stride,
+        B: tl.constexpr,
+        TOKEN_IDS: tl.constexpr,
+        COLUMNS: tl.constexpr,
+        WIDTH: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        pos = tl.load(positions + row * stride, mask=row < rows, other=-1)
+        col = tl.arange(0, 1024)
+        addr = tl.load(slots + row * 515 + col, mask=(pos >= 2048) & (col < COLUMNS), other=-1)
+        tl.store(pages + row * COLUMNS + col, tl.maximum(addr, 0) // 128, mask=col < COLUMNS)
+        if TOKEN_IDS:
+            j = tl.arange(0, 4096)
+            g = tl.where(j < 2048, j // 4, 512 + j - 2048)
+            a = tl.load(slots + row * 515 + g, mask=(pos >= 2048) & (j < WIDTH), other=-1)
+            valid = (j < WIDTH) & (a >= 0)
+            # Each logical group has a virtual page pointing to its original physical page.
+            key = g * 128 + tl.maximum(a, 0) % 128 + tl.where(j < 2048, j % 4, 0)
+        else:
+            j = tl.arange(0, 512)
+            a = tl.load(slots + row * 515 + j, mask=pos >= 2048, other=-1)
+            valid = a >= 0
+            key = j * 32 + tl.maximum(a, 0) % 128 // 4
+        count = tl.sum(valid.to(tl.int32), 0)
+        prefix = tl.cumsum(valid.to(tl.int32), 0)
+        dest = tl.where(valid, prefix - 1, count + j - prefix)
+        value = tl.where(valid, key, tl.where((count == 0) & (j == 0), 0, -1))
+        tl.store(indices + row * WIDTH + dest, value, mask=j < WIDTH)
+        tl.store(counts + row, tl.maximum(count, 1))
+
+    @triton.jit
+    def _qwen4_append_tail(
+        q,
+        k,
+        v,
+        slots,
+        prefix,
+        lse,
+        pos,
+        dest,
+        rows,
+        stride,
+        qr,
+        qh,
+        qd,
+        kp,
+        kt,
+        kh,
+        kd,
+        vp,
+        vt,
+        vh,
+        vd,
+        yr,
+        yh,
+        yd,
+        HEADS: tl.constexpr,
+        D: tl.constexpr,
+    ):
+        row, h = tl.program_id(0), tl.program_id(1)
+        p = tl.load(pos + row * stride)
+        if p >= 2048:
+            j = tl.arange(0, 4)
+            d = tl.arange(0, D)
+            a = tl.load(slots + row * 515 + 512 + j, mask=j < 3, other=-1)
+            valid = a >= 0
+            pg, off = (tl.maximum(a, 0) // 128).to(tl.int64), (tl.maximum(a, 0) % 128).to(tl.int64)
+            query = tl.load(q + row * qr + h * qh + d * qd).to(tl.float32)
+            keys = tl.load(
+                k + (pg * kp + off * kt)[:, None] + d[None, :] * kd, mask=valid[:, None], other=0
+            ).to(tl.float32)
+            scores = tl.where(valid, tl.sum(keys * query[None, :], 1) * 0.0625, -float("inf"))
+            has_prefix = tl.load(slots + row * 515) >= 0
+            prefix_lse = tl.where(has_prefix, tl.load(lse + row * HEADS + h), -float("inf"))
+            peak = tl.maximum(prefix_lse, tl.max(scores, 0))
+            peak = tl.where(peak == -float("inf"), 0.0, peak)
+            w0 = tl.exp(prefix_lse - peak)
+            wt = tl.where(valid, tl.exp(scores - peak), 0.0)
+            values = tl.load(
+                v + (pg * vp + off * vt)[:, None] + d[None, :] * vd, mask=valid[:, None], other=0
+            ).to(tl.float32)
+            py = tl.load(prefix + (row * HEADS + h) * D + d).to(tl.float32)
+            den = w0 + tl.sum(wt, 0)
+            y = (w0 * py + tl.sum(wt[:, None] * values, 0)) / tl.where(den > 0.0, den, 1.0)
+            tl.store(dest + row * yr + h * yh + d * yd, y)
+
+    def qwen4_virtual_sparse(
+        query, k, v, ids, table, req, pos, lengths, output, compact=False, token_ids=True, batch=32
+    ):
+        from vllm_ascend.models.qwen4_exp.gbsa import qwen4_whole_rows
+        from vllm_ascend.ops.gbsa import (
+            generic_block_sparse_attention,
+            generic_block_sparse_attention_metadata,
+        )
+
+        n, heads, dim = query.shape
+        assert dim == 256 and heads == 4 and k.shape[1:3] == (128, 1)
+        assert batch in (32, 128, 256)
+        width, cols, block = (2051, 515, 1) if token_ids else (512, 512, 4)
+        device = query.device
+        cu = torch.arange(batch + 1, device=device, dtype=torch.int64)
+        visible = torch.full((batch,), cols * 128, device=device, dtype=torch.int32)
+        common = dict(
+            cu_seqlens_q=cu,
+            seqused_kv=visible,
+            mask_mode=0,
+            softmax_precision=0,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            layout_sparse_pattern=4,
+            residual_block_mode=0,
+        )
+        for start in range(0, n, batch):
+            cut = slice(start, min(start + batch, n))
+            q, idx, r, p, dst = (t[cut] for t in (query, ids, req, pos, output))
+            rows = len(q)
+            slots = torch.empty((batch, 515), device=device, dtype=torch.int32)
+            _qwen4_slots[(rows,)](
+                idx,
+                table,
+                r,
+                p,
+                lengths,
+                slots,
+                *idx.stride(),
+                *table.stride(),
+                r.stride(0),
+                p.stride(0),
+                lengths.stride(0),
+                len(lengths),
+                table.shape[1],
+                512,
+                515,
+            )
+            page = torch.empty((batch, cols), device=device, dtype=torch.int32)
+            selected = torch.empty((1, batch, width), device=device, dtype=torch.int32)
+            count = torch.empty((1, batch), device=device, dtype=torch.int32)
+            _qwen4_virtual[(batch,)](
+                slots, p, page, selected, count, rows, p.stride(0), batch, token_ids, cols, width
+            )
+            metadata = generic_block_sparse_attention_metadata(
+                selected, count, heads, 1, dim, [1, block], max_seqlen_q=1, max_seqlen_kv=cols * 128, **common
+            )
+            padded = F.pad(q, (0, 0, 0, 0, 0, batch - rows)).contiguous()
+            value = torch.empty_like(padded)
+            _, lse = generic_block_sparse_attention(
+                padded,
+                k,
+                v,
+                selected,
+                count,
+                [1, block],
+                metadata=qwen4_whole_rows(metadata),
+                block_table=page,
+                softmax_scale=0.0625,
+                return_softmax_lse=not token_ids,
+                out=value,
+                **common,
+            )
+            if token_ids:
+                dst.copy_(torch.where(p[:, None, None] >= 2048, value[:rows], dst))
+            else:
+                if lse.numel() != batch * heads or lse.shape[:2] != (batch, heads):
+                    raise ValueError(f"Unexpected native log-sum-exp layout: {lse.shape}")
+                _qwen4_append_tail[(rows, heads)](
+                    q,
+                    k,
+                    v,
+                    slots,
+                    value,
+                    lse.contiguous(),
+                    p,
+                    dst,
+                    rows,
+                    p.stride(0),
+                    *q.stride(),
+                    *k.stride(),
+                    *v.stride(),
+                    *dst.stride(),
+                    heads,
+                    dim,
+                )
+        return output
+
+    @triton.jit
+    def _qwen4_slots(
+        indices,
+        table,
+        requests,
+        positions,
+        lengths,
+        slots,
+        s_ir,
+        s_ic,
+        s_tr,
+        s_tc,
+        s_req,
+        s_pos,
+        s_len,
+        nreq,
+        pages,
+        GROUPS: tl.constexpr,
+        WIDTH: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        pos = tl.load(positions + row * s_pos)
+        if pos >= 2048:
+            req = tl.load(requests + row * s_req)
+            req = tl.where(req < 0, req + nreq, req)
+            visible = tl.minimum(pos + 1, tl.load(lengths + req * s_len))
+            g = tl.arange(0, GROUPS)
+            group = tl.load(indices + row * s_ir + g * s_ic)
+            valid = (group >= 0) & (group < visible // 4)
+            bits = tl.where(valid, group + 0x00800000, 0x7F000000)
+            ordered = tl.extra.cann.extension.sort(
+                bits.to(tl.float32, bitcast=True)[None, :], dim=1, descending=False
+            )
+            group = ordered.reshape((GROUPS,)).to(tl.int32, bitcast=True) - 0x00800000
+            valid = (group >= 0) & (group < visible // 4)
+            col = group // 32
+            physical = tl.load(table + req * s_tr + col * s_tc, mask=valid & (col < pages), other=-1)
+            tl.store(slots + row * WIDTH + g, tl.where(physical >= 0, physical * 128 + (group % 32) * 4, -1))
+            i = tl.arange(0, 4)
+            tail = tl.load(indices + row * s_ir + (GROUPS + i) * s_ic, mask=i < 3, other=-1)
+            valid = (tail >= 0) & (tail < visible)
+            col = tail // 128
+            physical = tl.load(table + req * s_tr + col * s_tc, mask=valid & (col < pages), other=-1)
+            tl.store(
+                slots + row * WIDTH + GROUPS + i,
+                tl.where(physical >= 0, physical * 128 + tail % 128, -1),
+                mask=i < 3,
+            )
+
+    @triton.jit
+    def _qwen4_partial(
+        q,
+        kc,
+        vc,
+        slots,
+        positions,
+        partial,
+        plan,
+        s_qr,
+        s_qh,
+        s_qd,
+        s_kp,
+        s_kt,
+        s_kh,
+        s_kd,
+        s_vp,
+        s_vt,
+        s_vh,
+        s_vd,
+        s_pos,
+        HEADS: tl.constexpr,
+        PER_KV: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK: tl.constexpr,
+        CHUNKS: tl.constexpr,
+        WIDTH: tl.constexpr,
+        COMPACT: tl.constexpr,
+    ):
+        task = tl.program_id(0)
+        if COMPACT:
+            end = tl.load(plan) * HEADS * CHUNKS
+        else:
+            ri = tl.program_id(0)
+            end = task + (tl.load(positions + ri * s_pos) >= 2048).to(tl.int32)
+        while task < end:
+            if COMPACT:
+                row = tl.load(plan + 1 + task // (HEADS * CHUNKS))
+                h, tile = (task // CHUNKS) % HEADS, task % CHUNKS
+            else:
+                row, h, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+            j = tile * BLOCK + tl.arange(0, BLOCK)
+            d = tl.arange(0, D)
+            col = tl.where(j < 2048, j // 4, 512 + j - 2048)
+            base = tl.load(slots + row * WIDTH + col, mask=j < 2051, other=-1)
+            valid = base >= 0
+            tok = tl.maximum(base, 0) + tl.where(j < 2048, j % 4, 0)
+            # A physical page can have stride gaps. Its base and token stride are independent.
+            pg = (tok // 128).to(tl.int64)
+            offset = (tok % 128).to(tl.int64)
+            k_base = pg * s_kp + offset * s_kt + (h // PER_KV) * s_kh
+            v_base = pg * s_vp + offset * s_vt + (h // PER_KV) * s_vh
+            query = tl.load(q + row * s_qr + h * s_qh + d * s_qd).to(tl.float32)
+            keys = tl.load(kc + k_base[:, None] + d[None, :] * s_kd, mask=valid[:, None], other=0).to(
+                tl.float32
+            )
+            scores = tl.where(valid, tl.sum(keys * query[None, :], axis=1) * 0.0625, -float("inf"))
+            peak = tl.max(scores, axis=0)
+            safe_peak = tl.where(peak == -float("inf"), 0.0, peak)
+            weights = tl.where(valid, tl.exp(scores - safe_peak), 0.0)
+            values = tl.load(vc + v_base[:, None] + d[None, :] * s_vd, mask=valid[:, None], other=0).to(
+                tl.float32
+            )
+            numer = tl.sum(weights[:, None] * values, axis=0)
+            ptr = partial + ((row * HEADS + h) * CHUNKS + tile) * (D + 2)
+            tl.store(ptr + d, numer)
+            tl.store(ptr + D, peak)
+            tl.store(ptr + D + 1, tl.sum(weights, axis=0))
+            task += tl.num_programs(0)
+
+    @triton.jit
+    def _qwen4_finish(
+        partial,
+        positions,
+        output,
+        plan,
+        s_pos,
+        s_or,
+        s_oh,
+        s_od,
+        HEADS: tl.constexpr,
+        D: tl.constexpr,
+        CHUNKS: tl.constexpr,
+        TILES: tl.constexpr,
+        OUT_D: tl.constexpr,
+        COMPACT: tl.constexpr,
+    ):
+        task = tl.program_id(0)
+        splits: tl.constexpr = D // OUT_D
+        if COMPACT:
+            end = tl.load(plan) * HEADS * splits
+        else:
+            ri = tl.program_id(0)
+            end = task + (tl.load(positions + ri * s_pos) >= 2048).to(tl.int32)
+        while task < end:
+            if COMPACT:
+                row = tl.load(plan + 1 + task // (HEADS * splits))
+                head, split = (task // splits) % HEADS, task % splits
+            else:
+                row, head, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+            t = tl.arange(0, TILES)
+            d = split * OUT_D + tl.arange(0, OUT_D)
+            base = partial + ((row * HEADS + head) * CHUNKS + t) * (D + 2)
+            peaks = tl.load(base + D, mask=t < CHUNKS, other=-float("inf"))
+            peak = tl.max(peaks, axis=0)
+            factors = tl.where(
+                peaks == -float("inf"), 0.0, tl.exp(peaks - tl.where(peak == -float("inf"), 0.0, peak))
+            )
+            den = tl.sum(tl.load(base + D + 1, mask=t < CHUNKS, other=0.0) * factors, axis=0)
+            chunks = tl.load(base[:, None] + d[None, :], mask=t[:, None] < CHUNKS, other=0.0)
+            acc = tl.sum(chunks * factors[:, None], axis=0) / tl.where(den > 0.0, den, 1.0)
+            tl.store(output + row * s_or + head * s_oh + d * s_od, acc)
+            task += tl.num_programs(0)
+
+    @triton.jit
+    def _qwen4_row_plan(positions, plan, stride, rows, BLOCK: tl.constexpr):
+        r = tl.arange(0, BLOCK)
+        valid = (r < rows) & (tl.load(positions + r * stride, mask=r < rows, other=-1) >= 2048)
+        packed = tl.cumsum(valid.to(tl.int32), 0) - 1
+        tl.store(plan + 1 + packed, r, mask=valid)
+        tl.store(plan, tl.sum(valid.to(tl.int32), 0))
+
+    def _qwen4_vector_sparse_rows(
+        query, key_cache, value_cache, indices, table, requests, positions, lengths, output, compact=False
+    ):
+        rows, heads, dim = query.shape
+        assert dim == 256 and indices.shape == (rows, 515) and key_cache.shape[1] == 128
+        assert (
+            key_cache.shape == value_cache.shape
+            and heads % key_cache.shape[2] == 0
+            and output.shape == query.shape
+        )
+        if not rows:
+            return output
+        block = 32
+        chunks = triton.cdiv(2051, block)
+        slots = torch.empty((rows, 515), dtype=torch.int32, device=query.device)
+        partial = torch.empty((rows, heads, chunks, dim + 2), dtype=torch.float32, device=query.device)
+        _qwen4_slots[(rows,)](
+            indices,
+            table,
+            requests,
+            positions,
+            lengths,
+            slots,
+            *indices.stride(),
+            *table.stride(),
+            requests.stride(0),
+            positions.stride(0),
+            lengths.stride(0),
+            len(lengths),
+            table.shape[1],
+            512,
+            515,
+        )
+        plan = positions
+        if compact:
+            plan = torch.empty(rows + 1, dtype=torch.int32, device=query.device)
+            _qwen4_row_plan[(1,)](positions, plan, positions.stride(0), rows, triton.next_power_of_2(rows))
+        partial_grid = (72,) if compact else (rows, heads, chunks)
+        final_grid = (72,) if compact else (rows, heads, dim // 32)
+        _qwen4_partial[partial_grid](
+            query,
+            key_cache,
+            value_cache,
+            slots,
+            positions,
+            partial,
+            plan,
+            *query.stride(),
+            *key_cache.stride(),
+            *value_cache.stride(),
+            positions.stride(0),
+            heads,
+            heads // key_cache.shape[2],
+            dim,
+            block,
+            chunks,
+            515,
+            compact,
+        )
+        _qwen4_finish[final_grid](
+            partial,
+            positions,
+            output,
+            plan,
+            positions.stride(0),
+            *output.stride(),
+            heads,
+            dim,
+            chunks,
+            triton.next_power_of_2(chunks),
+            32,
+            compact,
+        )
+        return output
+
+    def qwen4_sparse_rows(
+        query,
+        key_cache,
+        value_cache,
+        indices,
+        table,
+        requests,
+        positions,
+        lengths,
+        output,
+        compact=False,
+        *,
+        long_only=False,
+    ):
+        if query.dtype != torch.bfloat16 or query.shape[1] != 4 * key_cache.shape[2]:
+            if long_only:
+                output.zero_()
+            return _qwen4_vector_sparse_rows(
+                query, key_cache, value_cache, indices, table, requests, positions, lengths, output, compact
+            )
+        if (
+            len(query)
+            and query.shape[1:] == (4, 256)
+            and key_cache.shape[1:3] == (128, 1)
+            and indices.shape[1] == 515
+        ):
+            from vllm_ascend.models.qwen4_exp.gbsa_union import qwen4_response
+
+            return qwen4_response(
+                query,
+                key_cache,
+                value_cache,
+                indices,
+                table,
+                requests,
+                positions,
+                lengths,
+                output,
+                all_sparse=long_only,
+            )
+        if long_only:
+            output.zero_()
+
+        tile = 256 if len(query) >= 256 else 32
+        return qwen4_virtual_sparse(
+            query, key_cache, value_cache, indices, table, requests, positions, lengths, output, batch=tile
+        )

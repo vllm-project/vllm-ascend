@@ -414,10 +414,10 @@ def qsa_select_paged_tokens_lightning_v2(
     requests = attn_metadata.seq_lens.shape[0]
     lengths = attn_metadata.seq_lens[:requests]
     if _QWEN4_RL_ALIGNMENT:
-        from vllm_ascend.qwen4_alignment.q4_decode_classes import dense_capture
-        if dense_capture.get() and compress_ratio == 4 and token_topk == 2048 and not quant_mode:
-            from vllm_ascend.qwen4_alignment.q4_dense_decode import decode_scope
-            bank = decode_scope.get()
+        from vllm_ascend.ascend_forward_context import qwen4_dense_capture
+        if qwen4_dense_capture.get() and compress_ratio == 4 and token_topk == 2048 and not quant_mode:
+            from vllm_ascend.models.qwen4_exp.gbsa import qwen4_decode_scope
+            bank = qwen4_decode_scope.get()
             key = ("dense_groups", query.device)
             if bank is None or key not in bank:
                 groups = torch.arange(512, device=query.device, dtype=torch.int32).view(1, 1, -1)

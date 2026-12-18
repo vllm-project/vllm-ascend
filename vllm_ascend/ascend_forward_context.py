@@ -1,3 +1,4 @@
+import os
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -624,3 +625,35 @@ class _ExtraForwardContextProxy:
 
 # usage: from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 _EXTRA_CTX = _ExtraForwardContextProxy()
+
+
+if os.environ.get("QWEN4_RL_ALIGNMENT") == "1":
+    import vllm.forward_context as _forward_context
+
+    # The scheduler sets these variables during graph capture and prefill.
+    # Allow a standalone backend installation with an unmodified vLLM.
+
+    if hasattr(_forward_context, "qwen4_scheduler_spans"):
+        qwen4_long_capture = _forward_context.qwen4_long_capture
+        qwen4_dense_capture = _forward_context.qwen4_dense_capture
+        qwen4_dense_replay_metadata = _forward_context.qwen4_dense_replay_metadata
+        qwen4_capture_key = _forward_context.qwen4_capture_key
+        qwen4_replay_key = _forward_context.qwen4_replay_key
+        qwen4_captured_geometry = _forward_context.qwen4_captured_geometry
+        qwen4_eager_bound = _forward_context.qwen4_eager_bound
+        qwen4_scheduler_spans = _forward_context.qwen4_scheduler_spans
+        qwen4_prompt_spans = _forward_context.qwen4_prompt_spans
+        qwen4_scheduled_rows = _forward_context.qwen4_scheduled_rows
+    else:
+        from contextvars import ContextVar
+
+        qwen4_long_capture = ContextVar("q4_long_capture", default=False)
+        qwen4_dense_capture = ContextVar("q4_dense_capture", default=False)
+        qwen4_dense_replay_metadata = ContextVar("q4_dense_replay_metadata", default=False)
+        qwen4_capture_key = ContextVar("q4_capture_key", default=None)
+        qwen4_replay_key = ContextVar("q4_replay_key", default=None)
+        qwen4_captured_geometry = set()
+        qwen4_eager_bound = ContextVar("q4_eager_length_bound", default=None)
+        qwen4_scheduler_spans = ContextVar("q4_scheduler_prompt_spans", default=None)
+        qwen4_prompt_spans = ContextVar("q4_attention_prompt_spans", default=None)
+        qwen4_scheduled_rows = ContextVar("q4_textgr_scheduled_rows", default=None)

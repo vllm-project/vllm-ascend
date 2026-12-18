@@ -244,12 +244,12 @@ class ModelWithContext(nn.Module):
             try:
                 if self.device_metadata is not None:
                     self.device_metadata.begin_forward()
-                from vllm_ascend.qwen4_alignment.q4_dense_decode import decode_scope
-                token = decode_scope.set({})
+                from vllm_ascend.models.qwen4_exp.gbsa import qwen4_decode_scope
+                token = qwen4_decode_scope.set({})
                 try:
                     return self.original_model(*args, **kwargs)
                 finally:
-                    decode_scope.reset(token)
+                    qwen4_decode_scope.reset(token)
             finally:
                 # Breakable PIECEWISE records metadata events before capture.
                 # run_pw_graph retires unused producers after the last segment closes.

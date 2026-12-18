@@ -254,12 +254,10 @@ class Qwen4ExpPreparedInputAdapter:
                 if getattr(main, "qsa_dcp_batches", None) is not None:
                     # Each gathered view uses its own request boundaries and page table.
                     continue
-                # Skip replay preparation only when this exact graph and layer
-                # were observed using the private geometry during capture.
-                from vllm_ascend.qwen4_alignment.q4_decode_classes import captured_geometry, replay_key, dense_replay_metadata
-                active = replay_key.get()
-                private = active is not None and (active, id(layer)) in captured_geometry
-                if private and dense_replay_metadata.get() and not _layer_indexer_quant_mode(layer):
+                from vllm_ascend.ascend_forward_context import qwen4_captured_geometry, qwen4_replay_key, qwen4_dense_replay_metadata
+                active = qwen4_replay_key.get()
+                private = active is not None and (active, id(layer)) in qwen4_captured_geometry
+                if private and qwen4_dense_replay_metadata.get() and not _layer_indexer_quant_mode(layer):
                     continue
                 if getattr(layer.indexer, "use_qli_read64", False):
                     compressed.qsa_qli_read_block_table = self._prepare_qli_read_table(

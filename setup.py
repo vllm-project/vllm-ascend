@@ -496,7 +496,7 @@ setup(
     ],
     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
     package_data={
-        "vllm_ascend.qwen4_alignment": ["textgr_chunks.cpp"],
+        "vllm_ascend.models.qwen4_exp": ["textgr_chunks.cpp"],
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
     },
     python_requires=">=3.10",
