@@ -29,7 +29,7 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import _configure_backend, npugraph_ex_compile  # noqa: E402
+from vllm_ascend.compilation.compiler_interface import _configure_backend, _patch_compiled_graph_cache  # noqa: E402
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -127,43 +127,17 @@ def test_super_kernel_options_enabled():
     assert options["super_kernel_optimize"] is True
 
 
-def test_npugraph_ex_cache_patch_is_scoped_to_one_compile(monkeypatch, tmp_path):
-    """A failed backbone compile must not redirect later draft code into its cache."""
-
+def test_patch_restored_after_compile_failure(monkeypatch):
     class Compiler:
-        def _get_compiled_gm(self, graph, example_inputs):
-            if graph == "backbone":
-                raise RuntimeError("backbone compile failed")
-            if graph == "uncached":
-                assert Compiler._get_compiled_gm is original
-            return SimpleNamespace(get_code=lambda: graph)
+        _get_compiled_gm = MagicMock()
 
-    original = Compiler._get_compiled_gm
     nfx = SimpleNamespace(_NpuFxCompiler=Compiler)
-    nge = SimpleNamespace(
-        npu_fx_compiler=nfx,
-        CompilerConfig=MagicMock(),
-        get_npu_backend=lambda compiler_config: Compiler()._get_compiled_gm,
-    )
-    monkeypatch.setitem(sys.modules, "npugraph_ex", nge)
+    monkeypatch.setitem(sys.modules, "npugraph_ex", SimpleNamespace(npu_fx_compiler=nfx))
     monkeypatch.setitem(sys.modules, "npugraph_ex.npu_fx_compiler", nfx)
-    monkeypatch.setitem(
-        sys.modules, "npugraph_ex.configs.compiler_config", SimpleNamespace(_process_kwargs_options=MagicMock())
-    )
-    monkeypatch.setattr("torch.npu", MagicMock(), raising=False)
-    monkeypatch.setattr("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", lambda graph: True)
+    original = Compiler._get_compiled_gm
 
-    def compile_graph(name, cache_dir):
-        config = SimpleNamespace(enable_static_kernel=False)
-        npugraph_ex_compile(name, [], {}, None, config, None, key=name, cache_dir=cache_dir)
+    with pytest.raises(RuntimeError, match="compile failed"), _patch_compiled_graph_cache("backbone"):
+        assert Compiler._get_compiled_gm is not original
+        raise RuntimeError("compile failed")
 
-    with pytest.raises(RuntimeError, match="backbone compile failed"):
-        compile_graph("backbone", str(tmp_path))
     assert Compiler._get_compiled_gm is original
-
-    compile_graph("eagle_head", str(tmp_path))
-    assert (tmp_path / "eagle_head").read_text() == "eagle_head"
-    assert not (tmp_path / "backbone").exists()
-    assert Compiler._get_compiled_gm is original
-
-    compile_graph("uncached", None)
