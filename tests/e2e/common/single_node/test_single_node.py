@@ -923,6 +923,8 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
                     vllm_serve_args=pd_cmds,
                     env_dict=pd_env_dict,
                     env_dicts=config.pd_server_envs or None,
+                    # Cold static-kernel compilation on A5 can exceed the default 2800s.
+                    max_wait_seconds=5400 if config.name == "Qwen4-35B-A3B-W4A8C8-A5-PD" else None,
                 )
             )
             proxy = pd_stack.enter_context(
