@@ -425,9 +425,7 @@ def _gdn_fused_inproj_eligible(attn: nn.Module, qkvz: nn.Module, ba: nn.Module, 
         return False
     if not isinstance(getattr(qkvz, "quant_method", None), quant_method_cls):
         return False
-    if not isinstance(getattr(ba, "quant_method", None), quant_method_cls):
-        return False
-    return True
+    return isinstance(getattr(ba, "quant_method", None), quant_method_cls)
 
 
 def _gdn_weight_is_nd_contiguous_bf16(weight: torch.Tensor) -> bool:
@@ -492,15 +490,9 @@ def fuse_gdn_input_projections(model: nn.Module) -> int:
             continue
         qkvz_weight = getattr(qkvz, "weight", None)
         ba_weight = getattr(ba, "weight", None)
-        if not (
-            _gdn_weight_is_nd_contiguous_bf16(qkvz_weight)
-            and _gdn_weight_is_nd_contiguous_bf16(ba_weight)
-        ):
+        if not (_gdn_weight_is_nd_contiguous_bf16(qkvz_weight) and _gdn_weight_is_nd_contiguous_bf16(ba_weight)):
             continue
-        if (
-            qkvz_weight.shape[1] != ba_weight.shape[1]
-            or qkvz_weight.device != ba_weight.device
-        ):
+        if qkvz_weight.shape[1] != ba_weight.shape[1] or qkvz_weight.device != ba_weight.device:
             continue
         split = int(qkvz_weight.shape[0])
         fused = getattr(attn, "_gdn_fused_in_proj_weight", None)

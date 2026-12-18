@@ -255,9 +255,11 @@ def test_fuse_gdn_input_projections_respects_guards(monkeypatch):
     assert_skipped(lambda attn: setattr(attn.in_proj_qkvz, "base_layer", nn.Module()))
     assert_skipped(lambda attn: setattr(attn.in_proj_ba, "bias", nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))))
     assert_skipped(lambda attn: setattr(attn.in_proj_qkvz, "quant_method", object()))
-    assert_skipped(lambda attn: setattr(attn.in_proj_qkvz, "weight", nn.Parameter(
-        attn.in_proj_qkvz.weight.detach().to(torch.float16)
-    )))
+    assert_skipped(
+        lambda attn: setattr(
+            attn.in_proj_qkvz, "weight", nn.Parameter(attn.in_proj_qkvz.weight.detach().to(torch.float16))
+        )
+    )
     assert_skipped(lambda attn: None, env="1")
     assert_skipped(lambda attn: None, pcp_world=2)
 
