@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 import math
 from collections.abc import Callable
@@ -127,9 +129,10 @@ def capture_baseline(
 
 def acceptance_rates_per_pos(accepted_per_pos: list[int], drafted_per_pos: list[int]) -> list[float]:
     """Return acceptance conditional on a draft reaching each position."""
+    if len(accepted_per_pos) != len(drafted_per_pos):
+        raise ValueError("Accepted and drafted counters must cover the same positions")
     return [
-        accepted / drafted if drafted > 0 else math.nan
-        for accepted, drafted in zip(accepted_per_pos, drafted_per_pos, strict=True)
+        accepted / drafted if drafted > 0 else math.nan for accepted, drafted in zip(accepted_per_pos, drafted_per_pos)
     ]
 
 
@@ -163,7 +166,9 @@ def measure_acceptance_rate(
         elif before is None:
             drafted_delta = snapshot.drafted_per_pos
         else:
-            drafted_delta = [end - start for end, start in zip(snapshot.drafted_per_pos, before, strict=True)]
+            if len(snapshot.drafted_per_pos) != len(before):
+                raise ValueError(f"Draft position count changed on {snapshot.endpoint} during sampling")
+            drafted_delta = [end - start for end, start in zip(snapshot.drafted_per_pos, before)]
         accepted_delta = []
         for position in range(num_speculative_tokens):
             value = snapshot.accepted_per_pos[position]

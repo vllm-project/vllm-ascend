@@ -19,6 +19,17 @@ def _scrape(rounds, accepted, drafted=None, verified=None):
 
 
 class TestSpecDecodeMetrics(unittest.TestCase):
+    def test_mismatched_position_counts_are_not_truncated(self):
+        with self.assertRaisesRegex(ValueError, "same positions"):
+            metrics.acceptance_rates_per_pos([3, 1], [5])
+
+        server = metrics.MetricsEndpoint("a", 8000)
+        samples = [_scrape(2, [1, 0], [2, 1]), _scrape(5, [3], [5])]
+        with patch.object(metrics, "fetch_metrics", side_effect=samples):
+            baseline = metrics.capture_baseline(server, 2)
+            with self.assertRaisesRegex(ValueError, "position count changed on a:8000"):
+                metrics.measure_acceptance_rate(server, 1, baseline)
+
     def test_warmup_excluded_before_aggregating_mixed_draft_lengths(self):
         a, b = metrics.MetricsEndpoint("a", 8000), metrics.MetricsEndpoint("b", 8000)
         samples = {
