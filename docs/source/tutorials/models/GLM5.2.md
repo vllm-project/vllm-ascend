@@ -2454,6 +2454,7 @@ layerwise setting and topology.
       --trust-remote-code \
       --quantization ascend \
       --kv-cache-dtype int8 \
+      --attention_config.indexer_kv_dtype int8 \
       --max-model-len 200000 \
       --max-num-seqs 64 \
       --max-num-batched-tokens 8192 \
@@ -2560,6 +2561,7 @@ layerwise setting and topology.
       --trust-remote-code \
       --quantization ascend \
       --kv-cache-dtype int8 \
+      --attention_config.indexer_kv_dtype int8 \
       --max-model-len 200000 \
       --max-num-seqs 48 \
       --max-num-batched-tokens 320 \
@@ -4291,6 +4293,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       --trust-remote-code \
       --quantization ascend \
       --kv-cache-dtype int8 \
+      --attention_config.indexer_kv_dtype int8 \
       --max-model-len 200000 \
       --max-num-seqs 64 \
       --max-num-batched-tokens 8192 \
@@ -4404,6 +4407,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       --trust-remote-code \
       --quantization ascend \
       --kv-cache-dtype int8 \
+      --attention_config.indexer_kv_dtype int8 \
       --max-model-len 200000 \
       --max-num-seqs 48 \
       --max-num-batched-tokens 320 \
@@ -6319,6 +6323,7 @@ Select the tab that matches your deployment hardware.
       --trust-remote-code \
       --quantization ascend \
       --kv-cache-dtype int8 \
+      --attention_config.indexer_kv_dtype int8 \
       --max-model-len 1048576 \
       --max-num-seqs 64 \
       --max-num-batched-tokens 8192 \
@@ -6429,6 +6434,7 @@ Select the tab that matches your deployment hardware.
       --trust-remote-code \
       --quantization ascend \
       --kv-cache-dtype int8 \
+      --attention_config.indexer_kv_dtype int8 \
       --max-model-len 1048576 \
       --max-num-seqs 48 \
       --max-num-batched-tokens 320 \
