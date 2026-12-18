@@ -1,0 +1,9 @@
+pr: 27094
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-27B on Ascend 950 can use TileLang for GDN state recovery with
+      `--use-replayssm` and one to three MTP draft tokens. With TileLang for
+      Ascend installed, compatible BF16 states use TileLang for verification
+      and updates. FP32 states use Triton for verification and can use
+      TileLang for updates with three draft tokens.
