@@ -3302,7 +3302,7 @@ Use the configuration for your hardware and deployment mode. The table summarize
 
 Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY`; static kernels are enabled on basic PD and A3 pooling Decode, and disabled by default (`enable_static_kernel: false`) on 950DT pooling Decode.
 
-For MemCache KV cache pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products pooling roles in Section 5.5 use `HCCL_BUFFSIZE=8192` (in Section 5.2 basic PD, 950DT W4A8C8 uses `1024` and W4A8-MXFP uses `8192`, while Section 5.3 long-context uses `512`). Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
+For MemCache KV cache pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products pooling roles in Section 5.5 use `HCCL_BUFFSIZE=8192` (in Section 5.2 basic PD, 950DT W4A8C8 uses `1024` and W4A8-MXFP uses `8192`; Section 5.3 image-and-text 10k uses `512`; Section 5.4 long-context uses `8192`). Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
 
 ### 9.2 Tuning Guidelines
 
