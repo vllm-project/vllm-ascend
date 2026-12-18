@@ -177,6 +177,7 @@ jobs:
               uv pip install msguard openpyxl
               uv pip install --no-deps mhc==0.5.5
               uv pip install "smg-grpc-servicer==0.16.0"
+              uv pip install --no-deps botocore boto3 s3transfer
 
           - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
