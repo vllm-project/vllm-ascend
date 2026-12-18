@@ -6,7 +6,7 @@ vLLM Ascend supports slash commands in pull request and issue comments to trigge
 
 ### /ci e2e
 
-Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the test path. Requires one of the `ready-precise`, `ready-a5`, or `main2main` labels on the PR.
+Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the test path. Requires one of the `ready-precise` or `main2main` labels on the PR.
 
 **Examples:**
 
@@ -298,7 +298,7 @@ Unlike `/ci rerun`, which only retries jobs that already failed inside an existi
 `/ci run` starts a fresh suite run against the current head commit. The suite scope
 follows the labels the PR currently carries: without any of them only the lightweight
 tier (`pre-commit` + `unit-test`, plus advisory `codeql`, skipped when `ci-basic` is already green on this commit)
-runs; `ready-precise` adds the precise NPU E2E; `ready-a5` additionally dispatches the A5 suite;
+runs; `ready-precise` adds the precise NPU E2E;
 `main2main` dispatches the full dual-vLLM suite instead of the precise one. Each mode writes
 its own commit status, and the `ci-gate` bot aggregates them.
 
@@ -309,7 +309,7 @@ and in-flight runs on the head commit:
   pending), `/ci run` is a no-op.
 - If every suite authorized by the PR's **current** labels already **passed**, `/ci run`
   refuses — the commit is verified for that scope, so push a new commit if the code
-  changed, or ask for a wider label (`ready-precise` / `ready-a5` / `main2main`) and
+  changed, or ask for a wider label (`ready-precise` / `main2main`) and
   comment `/ci run` again.
 - If a suite authorized by the current labels **failed** and none is pending, `/ci run`
   refuses as well and points to `/ci rerun`, which retries only the failed jobs on that
@@ -563,10 +563,10 @@ use the general dispatcher flow:
 
 | Command | Required Label | PR comments | Issue comments |
 |---|---|---|---|
-| `/ci run` | `ready-precise` / `ready-a5` / `main2main` *(for NPU E2E)* | ✅ | ❌ |
+| `/ci run` | `ready-precise` / `main2main` *(for NPU E2E)* | ✅ | ❌ |
 | `/ci rerun` | — | ✅ | ❌ |
 | `/ci cancel` | — | ✅ | ❌ |
-| `/ci e2e` | `ready-precise` / `ready-a5` / `main2main` | ✅ | ❌ |
+| `/ci e2e` | `ready-precise` / `main2main` | ✅ | ❌ |
 | `/ci nightly` | — | ✅ | ❌ |
 | `/ci weekly` | — | ✅ | ❌ |
 | `/ci presmoke` | — | ✅ | ❌ |
@@ -592,7 +592,7 @@ use the general dispatcher flow:
 | `/ci run` | PR author, or users with triage+ permission on the repository |
 | `/ci rerun` | PR author, or users with triage+ permission on the repository |
 | `/ci cancel` | PR author, or users with triage+ permission on the repository |
-| `/ci e2e` | PR author, or users with triage+ permission (requires `ready-precise` / `ready-a5` / `main2main` label) |
+| `/ci e2e` | PR author, or users with triage+ permission (requires `ready-precise` / `main2main` label) |
 | `/ci nightly` | Users with triage+ permission on the repository only |
 | `/ci weekly` | Users with triage+ permission on the repository only |
 | `/ci presmoke` | Users with triage+ permission on the repository only |
