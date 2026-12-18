@@ -1,4 +1,6 @@
-# Weekly test matrix. Weekly-A5 selects only the Qwen4 GPQA case.
+# Single source of truth for the Weekly-A2 / Weekly-A3 test matrix.
+# Mirrors nightly_config.yaml's layout but only contains the sections
+# exercised by schedule_weekly_test_a2.yaml and schedule_weekly_test_a3.yaml.
 # Adding a new weekly test case is just appending a `- name: ...` entry
 # under the matching section.
 # Add `/weekly <name> --a3-560t` cases under the dedicated `a3-560t` section.
