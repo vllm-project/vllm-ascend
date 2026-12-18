@@ -49,15 +49,19 @@ strategy_hardware:
     ascend_910b: supported
 features:
   spec_decoding:
-    # DSpark draft shipped in the checkpoint: seven draft tokens, eager draft
-    # model, BF16 draft KV cache on both Ascend builds. Unlike the NVIDIA/AMD
-    # overrides there is no draft attention-backend field: the tutorial's
-    # validated command does not pass one.
+    # The tutorial uses the built-in DSpark draft with seven tokens, eager
+    # execution and no explicit draft attention backend.
     hardware_overrides:
       npu:
         args:
           - '--speculative-config'
           - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}'
+      # A2 colocation leaves the draft KV dtype unset. The six-host PD preset
+      # adds BF16 via json_args only when the feature emits this flag.
+      ascend_910b:
+        args:
+          - '--speculative-config'
+          - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}'
 hardware_overrides:
   npu:
     extra_args:
@@ -163,13 +167,10 @@ variants:
     model_id: vllm-ascend/MiniMax-M3.1-Flash-W4A8
     label: W4A8 (ASCEND A2)
     precision: int4
-    # spec_decoding is not listed: DSpark ships inside the checkpoint and this
-    # variant's extra_args carry the tutorial's --speculative-config, so the
-    # feature pill is removed (isFeatureAllowedForVariant). The two A2 lanes
-    # differ in draft KV dtype, which the six-host PD preset adds via json_args.
     supported_features:
       - tool_calling
       - reasoning
+      - spec_decoding
       - text_only
     # The Rust frontend is not qualified on this lane; the tutorial commands
     # run the Python frontend.
@@ -198,12 +199,6 @@ variants:
       - '--max-model-len'
       - '133000'
       - '--enable-prefix-caching'
-      # DSpark is carried in extra_args rather than through features.spec_decoding
-      # because the shared Ascend override sets a BF16 draft KV cache, while the
-      # tutorial's A2 commands pass neither kv_cache_dtype nor an attention
-      # backend. Enabling the feature would emit a second --speculative-config.
-      - '--speculative-config'
-      - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}'
     extra_env:
       HCCL_OP_EXPANSION_MODE: AIV
     install:
@@ -1067,11 +1062,12 @@ guide_sections:
     8000-8001 on all four A2 decode hosts); a single decode endpoint per host
     leaves the other local ranks idle.
 
-    **Features.** DSpark speculative decoding (seven tokens, eager draft, BF16
-    draft KV) is on in every lane. Tool calling is on for the A3 single-node,
-    950DT PD, and A2 colocation lanes and off for the A3 PD, 950DT single-node,
-    and A2 PD lanes, exactly as in the tutorial; the MiniMax reasoning parser is
-    on everywhere. All PD lanes load text only (`--language-model-only`). The A3
+    **Features.** Every preset enables DSpark speculative decoding by default
+    with seven tokens and an eager draft. A2 colocation leaves the draft KV
+    dtype unset. All other presets specify BF16. Tool calling is on for the
+    A3 single-node, 950DT PD, and A2 colocation lanes and off for the A3 PD,
+    950DT single-node, and A2 PD lanes. The MiniMax reasoning parser is on
+    everywhere. All PD lanes load text only (`--language-model-only`). The A3
     and A2 PD presets pass `--hf-overrides` with the sparse architecture their
     scripts use; the 950DT PD scripts do not pass it, so that preset does not
     either. Every A2 container needs `cann_ops_transformer` because both A2
