@@ -7,7 +7,7 @@ Push 到启用 HiSparse 的 Decode 实例时，代码的原有行为、改动设
 本文范围是 `MooncakeConnectorV2` 通过 `use_layerwise: true` 和 MemFabric
 传输选择的 layerwise Push 路径。Pull 有独立的实现和配置。
 
-本文以 HiSparse 重构提交 `eb1a89cce` 为基线。该版本的 main KV 和 Indexer
+本文以 HiSparse 重构 PR #26137 为基线。该版本的 main KV 和 Indexer
 已经共用同一套页遍历逻辑。
 
 部署步骤见
@@ -118,28 +118,40 @@ GVA 分配大小和 layer offset 原本按 standalone DCP 的布局计算。在�
 
 ## 设计
 
-### 记录全局边界 block 的所有权
+### 握手期预构建写入计划并按 DCP stripe 裁剪边界页
 
-`map_push_blocks` 现在返回四个值，包括本地 block ID、远端 block ID，以及当前 P/D
-worker 对是否持有全局请求区间的首尾 kernel block。边界所有权会在 DCP 过滤移除未持有
-block 之前计算。
+通用 Mooncake Push worker（`push_worker.py`）保持不变：它按整块传输，无需在
+`LayerTransferRequest` 上新增 HiSparse 专用的行裁剪字段。
 
-`LayerTransferRequest` 保存映射后的 block ID 和两个内部所有权标志。全局 token 区间
-仍用于跟踪分块进度和判断请求是否完成。设每个 kernel block 容纳 `B` 个 token。
-对于非空映射，`get_push_page_bounds(B)` 按下表计算页内行范围。
+相应地，`_MemFabricPushWorker._get_remote_metadata` 在每个 Decode 实例首次握手时，
+一次性校验所有 HiSparse Host Source 和 Indexer 层的布局，并按 `(remote_rank, layer_name)`
+缓存不可变的写入计划（`_PageWritePlan` 与 `_ComponentMajorMLAWritePlan`），随远端元数据
+快照原子替换。每个计划保存静态几何、目标地址区域，以及在 `local_dcp_size > 1` 时
+保存 `_PushDcpStripe(dcp_size, dcp_rank, interleave_tokens)`（Decode 端强制 `DCP = 1`）。
 
-| 行边界 | 当前 P/D worker 对持有对应的全局边界页 | 未持有 |
+在 KV 传输热路径上，`_build_attention_transfer_arrays` 只需一次 O(1) 查表取出预构建计划，
+避免每层每步重复校验布局和构造区域对象。对携带 `_PushDcpStripe` 的非空请求，
+`page_row_bounds(req, B)` 通过两次整除取模判断当前 rank 是否持有全局首尾 stripe：
+
+- `owns_first = (start_token // interleave_tokens) % dcp_size == dcp_rank`
+- `owns_last = ((end_token - 1) // interleave_tokens) % dcp_size == dcp_rank`
+
+| 行边界 | 当前 rank 持有对应的全局边界 stripe | 未持有 |
 | --- | --- | --- |
 | 映射首页的起始行 | `start_token % B` | `0` |
 | 映射末页的结束行（右开） | `(end_token - 1) % B + 1` | `B` |
 
 `_append_push_pages` 跳过空映射。仅有一页时，两个边界作用在同一页上。多页时，
-依次处理不完整的首页、完整页和不完整的末页。Token-fused MLA 和 Indexer 可以合并
-相邻完整页的写入。Component-major MLA 按相同的有效行范围，将 NoPE 和 RoPE
-逐行写入 Decode 的 Host Source。
+依次处理不完整的首页、完整页和不完整的末页。Token-fused MLA 和 Indexer 共用
+`_PageWritePlan` 并合并相邻完整页的写入。Component-major MLA 通过
+`_ComponentMajorMLAWritePlan` 按相同的有效行范围，将 NoPE 和 RoPE 逐行写入 Decode
+的 Host Source。
 
-全局区间和 DCP mask 在 block 映射阶段同时可用，因此在这里确定边界所有权。后续字节
-地址构造逻辑无需根据物理 block ID 推测它们对应的全局页位置。
+由于握手期已校验 `local_interleave` 是 kernel block size `B` 的正整数倍，
+`(token // interleave_tokens) % dcp_size` 与 `map_push_blocks` 中的
+`((token // B) // (interleave_tokens // B)) % dcp_size` 数学上完全等价。将行裁剪
+归属判定收敛在 `hisparse_pd.py` 内部，既避免向通用 Mooncake Push 泄漏 HiSparse 细节，
+又把静态布局校验从热路径挪到了低频握手期。
 
 ### 允许 Prefill DCP 并保留 Decode 约束
 
@@ -183,8 +195,10 @@ Prefill 源地址属于复用缓冲区。MemFabric 还在读取源数据时，�
 这些改动修复了原有假设在端到端数据路径中失效的位置：
 
 - 移除 Prefill DCP 限制以开放目标拓扑，由通用 mapper 决定每个发送端负责哪些页面。
-- 将边界所有权随 block 映射传递，在保留全局进度的同时，让 HiSparse 地址构造逻辑能够
-  只写有效 token 行。
+- 在元数据握手期预校验并缓存 HiSparse 写入计划，将静态 MLA、Indexer 和 DCP interleave
+  检查移出传输热路径并尽早暴露配置错误。
+- 在 `hisparse_pd.py` 内部按 DCP stripe 计算边界行范围，保留全局进度并只写有效 token 行，
+  同时不修改通用 Mooncake 的 `LayerTransferRequest`。
 - 让 main KV 和 Indexer plane 使用同一套页边界规则，确保 Decode 两种数据布局对应相同
   请求范围。
 - 为每个叠加的 DCP 分片分配独立缓存 key，避免一个分片的提交提前发布不完整对象。
@@ -199,8 +213,8 @@ scale 遇到相同的问题。只修复写入者选举仍会让 DCP 分片共用
 
 相关单测使用合成内存区域检查 block 映射和实际字节写入。HiSparse Push 测试覆盖 PCP、
 TP、DCP 组合布局、Indexer KV 复制、打包和拆分的 main KV、前缀和 replay 部分区间、空
-stripe，以及写入完成后复用缓冲区。block mapping 测试将边界所有权与标量 DCP 映射进行
-核对。AscendStore 测试检查叠加 DCP 的 key 隔离和每个分片的唯一写入者。
+stripe、写入完成后复用缓冲区、握手期写入计划缓存与 fail-fast 校验，以及 DCP 边界 stripe
+行裁剪。AscendStore 测试检查叠加 DCP 的 key 隔离和每个分片的唯一写入者。
 
 对于上面的 `[1, 21)` 示例，`test_push_offloaded_dcp_to_hisparse` 逐字节检查目标
 区域，包括应保持原样的行，并核对写入的总字节数。即使重复写入相同数据，字节数检查也能
@@ -208,10 +222,9 @@ stripe，以及写入完成后复用缓冲区。block mapping 测试将边界所
 
 ## 相关实现和测试
 
-- `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/push_worker.py`
-  负责 DCP block 映射和全局边界所有权记录。
 - `vllm_ascend/distributed/kv_transfer/kv_p2p/hisparse_pd.py`
-  负责验证 HiSparse 目标布局，并构造 Host Source 和 Indexer 写入地址。
+  负责验证 HiSparse 目标布局、握手期预构建写入计划、计算 DCP 边界 stripe 行范围，并构造
+  Host Source 和 Indexer 写入地址。
 - `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/memcache_backend.py`
   负责叠加 DCP 分片的 MemCache key。
 - `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py`
@@ -219,9 +232,7 @@ stripe，以及写入完成后复用缓冲区。block mapping 测试将边界所
 - `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/layerwise/pool_worker.py`
   负责 layer 偏移和保存写入者选举。
 - `tests/ut/distributed/kv_transfer/kv_p2p/test_hisparse_pd.py`
-  检查 HiSparse Push 的数据内容。
-- `tests/ut/distributed/kv_transfer/kv_p2p/mooncake/test_push_sending.py`
-  检查 DCP block 映射和边界所有权。
+  检查 HiSparse Push 的数据内容、握手期计划缓存与 fail-fast 校验及 DCP 边界行裁剪。
 - `tests/ut/distributed/ascend_store/test_memcache_pcp_dcp_cpu.py` 和
   `tests/ut/distributed/ascend_store/test_layerwise_dcp_sharding.py`
   检查叠加 DCP 的 key 隔离和写入者选举。

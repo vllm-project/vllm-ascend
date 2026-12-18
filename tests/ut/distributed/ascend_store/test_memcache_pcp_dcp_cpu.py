@@ -216,7 +216,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
                 builder = self.production["_build_group_layer_builders"](worker)[0]
                 self.assertEqual(builder.page_size_bytes, shard_bytes)
                 self.assertEqual(builder.layer_byte_offset, 0)
-                pcp_rank = rank // (8 // pcp)
+                pcp_rank = rank % pcp
                 key = keys.make_full_key(0, "hash", 0, stage, pcp_rank, rank)
                 if key not in pool:
                     pool[key] = np.full(shard_bytes + 2 * guard, 255, dtype=np.uint8)

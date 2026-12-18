@@ -9,7 +9,7 @@ The document follows the layerwise Push path selected by `MooncakeConnectorV2`
 with `use_layerwise: true` and the MemFabric transport. Pull has a separately
 defined implementation and configuration.
 
-The baseline is the HiSparse refactor in `eb1a89cce`. Main KV and Indexer
+The baseline is the HiSparse refactor in PR #26137. Main KV and Indexer
 writes already share the same page traversal in that version.
 
 中文版见[Prefill PCP 和 DCP Push 到 Decode HiSparse 的设计](push_pcp_dcp_hisparse_zh.md)。
@@ -140,19 +140,30 @@ payload away from the start of its own allocation.
 
 ## Design
 
-### Track ownership of global boundary blocks
+### Prevalidate write plans at handshake and clip boundary blocks per DCP stripe
 
-`map_push_blocks` now returns the local block IDs, remote block IDs, and
-two flags indicating whether the P/D pair owns the first and last kernel blocks in
-the global request interval. Ownership is recorded before DCP filtering removes
-unowned blocks.
+The generic Mooncake Push worker (`push_worker.py`) stays untouched: it
+transfers whole blocks and does not need HiSparse-specific row-clipping fields
+on `LayerTransferRequest`.
 
-`LayerTransferRequest` stores the mapped block IDs and two ownership flags.
-The global token interval still tracks chunk progress and completion.
-For a kernel block of `B` tokens, `get_push_page_bounds(B)` computes the
-following row bounds for a nonempty mapping.
+Instead, `_MemFabricPushWorker._get_remote_metadata` validates every HiSparse
+Host Source and Indexer layer once per Decode instance during metadata
+handshake and caches immutable write plans (`_PageWritePlan` and
+`_ComponentMajorMLAWritePlan`) keyed by `(remote_rank, layer_name)` under the
+remote metadata snapshot. Each plan captures the static geometry, target
+regions, and an optional `_PushDcpStripe(dcp_size, dcp_rank, interleave_tokens)`
+when `local_dcp_size > 1` (while Decode is enforced to have `DCP = 1`).
 
-| Row bound | Pair owns the corresponding global block | Otherwise |
+On the transfer hot path, `_build_attention_transfer_arrays` performs an O(1)
+plan lookup and avoids repeating layout validation or region construction. For
+each nonempty request with a `_PushDcpStripe`, `page_row_bounds(req, B)` checks
+whether the current rank owns the first and last global stripes via integer
+division:
+
+- `owns_first = (start_token // interleave_tokens) % dcp_size == dcp_rank`
+- `owns_last = ((end_token - 1) // interleave_tokens) % dcp_size == dcp_rank`
+
+| Row bound | Rank owns the corresponding global boundary stripe | Otherwise |
 | --- | --- | --- |
 | Start of first mapped page | `start_token % B` | `0` |
 | Exclusive stop of last mapped page | `(end_token - 1) % B + 1` | `B` |
@@ -160,12 +171,16 @@ following row bounds for a nonempty mapping.
 `_append_push_pages` skips empty mappings and applies both bounds to the
 same page for a one-page mapping. For longer mappings it handles the partial
 first page, full pages, and partial last page. Token-fused MLA and Indexer
-writes can coalesce adjacent full pages. Component-major MLA uses the same
-row bounds to copy NoPE and RoPE into each Decode Host Source row.
+writes share `_PageWritePlan` and coalesce adjacent full pages. Component-major
+MLA uses `_ComponentMajorMLAWritePlan` with the same row bounds to copy NoPE
+and RoPE into each Decode Host Source row.
 
-This keeps ownership decisions at the block-mapping boundary, where the
-global interval and DCP mask are both available. The byte-address builders do
-not infer global page positions from physical block IDs.
+Because `local_interleave` is validated at handshake to be a positive multiple
+of the kernel block size `B`, `(token // interleave_tokens) % dcp_size` is
+algebraically identical to `((token // B) // (interleave_tokens // B)) % dcp_size`
+in `map_push_blocks`. Keeping row-clipping ownership inside `hisparse_pd.py`
+avoids leaking HiSparse details into generic Mooncake Push while moving static
+geometry checks off the per-layer hot path.
 
 ### Allow Prefill DCP while preserving Decode constraints
 
@@ -221,9 +236,12 @@ stopped holding:
 
 - Removing the Prefill DCP guard enables the topology, while the generic
   mapper decides which pages each sender owns.
-- Carrying boundary ownership with the mapping keeps global progress intact
-  and gives the HiSparse address builders enough information to copy only the
-  valid rows.
+- Prevalidating HiSparse write plans at handshake moves static MLA, Indexer,
+  and DCP interleave checks off the transfer hot path and fails fast on
+  incompatible peers.
+- Computing boundary-stripe ownership inside `hisparse_pd.py` keeps global
+  progress intact and copies only valid rows without adding HiSparse fields to
+  generic Mooncake `LayerTransferRequest`.
 - Applying the same page helper to main KV and Indexer planes keeps the two
   Decode data structures aligned to the same request range.
 - Giving every stacked DCP shard its own cache key prevents one shard's commit
@@ -243,11 +261,12 @@ through both byte writes and persistent cache layout.
 ## Validation
 
 The unit tests exercise the mapping and byte writes with synthetic memory
-regions. The HiSparse Push test covers combined PCP, TP, and DCP layouts,
+regions. The HiSparse Push tests cover combined PCP, TP, and DCP layouts,
 replicated Indexer KV, packed and split main KV, partial prefix and replay
-ranges, empty stripes, and buffer reuse after writes finish. The block-mapping
-test checks boundary ownership against a scalar DCP mapping. AscendStore tests
-check separate stacked DCP objects and one save leader per shard.
+ranges, empty stripes, buffer reuse after writes finish, handshake write-plan
+caching and fail-fast validation, and DCP boundary-stripe row clipping.
+AscendStore tests check separate stacked DCP objects and one save leader per
+shard.
 
 For the `[1, 21)` example, `test_push_offloaded_dcp_to_hisparse` checks the
 destination bytes, including untouched rows, and the total number of bytes
@@ -257,10 +276,9 @@ is still needed to verify the hardware path.
 
 ## Related implementation and tests
 
-- `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/push_worker.py`
-  maps DCP blocks and records global boundary ownership.
 - `vllm_ascend/distributed/kv_transfer/kv_p2p/hisparse_pd.py` validates the
-  HiSparse endpoint and builds Host Source and Indexer writes.
+  HiSparse endpoint, prebuilds cached write plans at handshake, computes DCP
+  boundary-stripe row bounds, and builds Host Source and Indexer writes.
 - `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/memcache_backend.py`
   builds the MemCache keys for stacked DCP shards.
 - `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py`
@@ -268,9 +286,8 @@ is still needed to verify the hardware path.
 - `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/layerwise/pool_worker.py`
   builds layer offsets and elects the save leader.
 - `tests/ut/distributed/kv_transfer/kv_p2p/test_hisparse_pd.py`
-  checks HiSparse Push data contents.
-- `tests/ut/distributed/kv_transfer/kv_p2p/mooncake/test_push_sending.py`
-  checks DCP block mapping and boundary ownership.
+  checks HiSparse Push data contents, handshake plan caching, fail-fast layout
+  checks, and DCP boundary-stripe row bounds.
 - `tests/ut/distributed/ascend_store/test_memcache_pcp_dcp_cpu.py` and
   `tests/ut/distributed/ascend_store/test_layerwise_dcp_sharding.py` check
   stacked DCP key separation and writer selection.

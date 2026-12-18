@@ -19,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePullThread,
     _MemFabricPushWorker,
     _MLAComponent,
+    _PushDcpStripe,
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
@@ -177,6 +178,159 @@ def test_push_offloaded_dcp_to_hisparse(push_worker, monkeypatch, pcp, tp, dcp, 
             expected[key], expected[key + 4] = token + 64, token + 96
     np.testing.assert_array_equal(destination, expected)
     assert sum(writes) == np.count_nonzero(expected != 255)
+
+
+@pytest.mark.parametrize(
+    "dcp_size,dcp_rank,interleave,start_token,end_token,expected",
+    [
+        (2, 0, 4, 1, 21, (1, 4)),  # Owns global first page [1, 4), interior last page full
+        (2, 1, 4, 1, 21, (0, 1)),  # Interior first page full, owns global last page [0, 1)
+        (4, 1, 4, 1, 21, (0, 1)),  # Global block 5 -> rank 1 owns global last page [0, 1)
+        (4, 2, 4, 1, 21, (0, 4)),  # Owns neither global boundary page (only block 2)
+        (4, 0, 4, 1, 3, (1, 3)),  # Single global page owned by rank 0
+        (2, 0, 8, 1, 21, (1, 1)),  # Multi-block stripe: rank 0 owns both block 0 and block 5
+        (2, 1, 8, 1, 21, (0, 4)),  # Multi-block stripe: rank 1 owns only interior blocks 2, 3
+        (2, 0, 4, 0, 16, (0, 4)),  # Block-aligned boundaries
+    ],
+)
+def test_push_dcp_stripe_page_row_bounds(
+    dcp_size: int,
+    dcp_rank: int,
+    interleave: int,
+    start_token: int,
+    end_token: int,
+    expected: tuple[int, int],
+) -> None:
+    stripe = _PushDcpStripe(dcp_size=dcp_size, dcp_rank=dcp_rank, interleave_tokens=interleave)
+    req = _push_request((0,), (0,), start_token, end_token)
+    assert stripe.page_row_bounds(req, kernel_block_size=4) == expected
+
+
+def test_push_handshake_prebuilds_and_reuses_hisparse_write_plans(monkeypatch) -> None:
+    main, indexer = "model.layers.0.attn", "model.layers.0.indexer"
+    main_spec = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=2, dtype=torch.uint8)
+    index_spec = replace(make_sfa_indexer_spec(4, 1), head_size=1, dtype=torch.uint8, scale_dim=1)
+    src_main = ctypes.create_string_buffer(bytes(range(32)))
+    src_key = ctypes.create_string_buffer(bytes(range(32, 64)))
+    src_scale = ctypes.create_string_buffer(bytes(range(64, 96)))
+    dst_main = ctypes.create_string_buffer(bytes([255]) * 32)
+    dst_index_r0 = ctypes.create_string_buffer(bytes([255]) * 32)
+    dst_index_r1 = ctypes.create_string_buffer(bytes([255]) * 32)
+
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    worker.tp_size, worker.pcp_size, worker.pp_size, worker.dcp_size = 2, 2, 1, 2
+    worker.tp_rank, worker.pcp_rank, worker.dcp_rank = 0, 0, 0
+    worker._layer_indices = {main: 0, indexer: 1}
+    worker.layer_name_to_spec_index = {main: 0, indexer: 1}
+    worker.kv_cache_specs = [main_spec, index_spec]
+    worker.vllm_config = NS(model_config=NS())
+    worker.transfer_metadata = replace(
+        make_transfer_metadata(
+            layer_names=[main, indexer],
+            layer_block_sizes=[4, 4],
+            block_size_scales=[[1], [1, 1]],
+            block_shapes=[[(4, 2)], [(4, 1), (4, 1)]],
+            base_addrs=[[ctypes.addressof(src_main)], [ctypes.addressof(src_key), ctypes.addressof(src_scale)]],
+            block_lens=[[8], [4, 4]],
+            block_strides=[[8], [4, 4]],
+        ),
+        cp_kv_cache_interleave_size=4,
+    )
+    pp = replace(
+        make_pp_metadata(
+            layer_names=[main, indexer],
+            layer_block_sizes=[4, 4],
+            block_lens=[[8], [8]],
+            block_strides=[[8], [8]],
+            tp_base_addrs={
+                0: [[ctypes.addressof(dst_main)], [ctypes.addressof(dst_index_r0)]],
+                1: [[], [ctypes.addressof(dst_index_r1)]],
+            },
+            tp_layer_indices={0: [0, 1], 1: [1]},
+        ),
+        hisparse_host_layers=(main,),
+    )
+    remote = make_metadata_groups(engine_id="d", tp_size=2, pp_metadata=pp)
+    monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
+
+    assert worker._get_remote_metadata({}) is remote
+    cached_remote, cached_plans = worker._hisparse_write_plans["d"]
+    assert cached_remote is remote
+    assert set(cached_plans) == {((0, 0, 0), main), ((0, 0, 0), indexer), ((0, 0, 1), indexer)}
+
+    # Hot path must reuse cached plans without rebuilding or revalidating layer geometry.
+    peer0 = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    req = _push_request((0, 1), (0, 2), 1, 13)
+    batch = LayerTransferBatch(
+        layer_name=main,
+        remote_rank=(0, 0, 0),
+        remote_metadata=remote,
+        requests=(req,),
+        event=None,
+        partition=(0, 0, 1),
+    )
+    with patch.object(worker, "_build_hisparse_write_plan", side_effect=AssertionError("unexpected hot-path rebuild")):
+        _, _, lengths = worker._build_attention_transfer_arrays(batch, 0, 0, pp, peer0, main_spec)
+    # DCP rank 0 owns global block 0 ([1, 4) -> 6B) and full block 2 ([0, 4) -> 8B), not global last block 3.
+    assert lengths.tolist() == [6, 8]
+
+    # A new remote metadata snapshot for the same engine refreshes the cache without breaking in-flight batches.
+    refreshed_remote = replace(remote)
+    monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: refreshed_remote)
+    assert worker._get_remote_metadata({}) is refreshed_remote
+    assert worker._hisparse_write_plans["d"][0] is refreshed_remote
+    # In-flight batch holding the previous remote snapshot falls back safely.
+    _, _, fallback_lengths = worker._build_attention_transfer_arrays(batch, 0, 0, pp, peer0, main_spec)
+    assert fallback_lengths.tolist() == [6, 8]
+
+
+@pytest.mark.parametrize(
+    "bad_interleave,bad_host_len,error",
+    [
+        (2, 8, "HiSparse Push DCP interleave 2 must align"),
+        (8, 8, "HiSparse Push DCP interleave 8 must align"),
+        (4, 16, "Host Source page size is 16 bytes"),
+    ],
+)
+def test_push_handshake_fails_fast_on_invalid_hisparse_layout(
+    monkeypatch, bad_interleave: int, bad_host_len: int, error: str
+) -> None:
+    main = "model.layers.0.attn"
+    main_spec = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=2, dtype=torch.uint8)
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    worker.tp_size, worker.pcp_size, worker.pp_size, worker.dcp_size = 2, 2, 1, 2
+    worker.tp_rank, worker.pcp_rank, worker.dcp_rank = 0, 0, 0
+    worker._layer_indices = {main: 0}
+    worker.layer_name_to_spec_index = {main: 0}
+    worker.kv_cache_specs = [main_spec]
+    worker.vllm_config = NS(model_config=NS())
+    worker.transfer_metadata = replace(
+        make_transfer_metadata(
+            layer_names=[main],
+            layer_block_sizes=[4],
+            block_size_scales=[[1]],
+            block_shapes=[[(4, 2)]],
+            base_addrs=[[1000]],
+            block_lens=[[8]],
+            block_strides=[[8]],
+        ),
+        cp_kv_cache_interleave_size=bad_interleave,
+    )
+    pp = replace(
+        make_pp_metadata(
+            layer_names=[main],
+            layer_block_sizes=[4],
+            block_lens=[[bad_host_len]],
+            block_strides=[[bad_host_len]],
+            tp_base_addrs={0: [[2000]]},
+        ),
+        hisparse_host_layers=(main,),
+    )
+    remote = make_metadata_groups(engine_id="d", tp_size=1, pp_metadata=pp)
+    monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
+
+    with pytest.raises(ValueError, match=error):
+        worker._get_remote_metadata({})
 
 
 def _flatten_chunks(

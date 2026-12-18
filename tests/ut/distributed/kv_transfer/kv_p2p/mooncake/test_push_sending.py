@@ -1860,7 +1860,6 @@ def test_push_block_mapping_matches_scalar(worker, p_scale, d_scale, p_dcp, d_dc
         for d_rank in range(d_dcp):
             for first, last in ((0, 1), (3, 19), (17, 63)):
                 expected: list[list[int]] = [[], []]
-                selected = []
                 for index in range(first, last):
                     pair = []
                     for size, rank, interleave, scale, blocks in (
@@ -1874,7 +1873,6 @@ def test_push_block_mapping_matches_scalar(worker, p_scale, d_scale, p_dcp, d_dc
                         page, inner = divmod(kernel, scale)
                         pair.append(blocks[page] * scale + inner)
                     if len(pair) == 2:
-                        selected.append(index)
                         expected[0].append(pair[0])
                         expected[1].append(pair[1])
                 actual = worker.map_push_blocks(
@@ -1889,7 +1887,6 @@ def test_push_block_mapping_matches_scalar(worker, p_scale, d_scale, p_dcp, d_dc
                 )
                 assert actual[0].tolist() == expected[0]
                 assert actual[1].tolist() == expected[1]
-                assert actual[2:] == (first in selected, last - 1 in selected)
                 assert not actual[0].flags.writeable
 
 
