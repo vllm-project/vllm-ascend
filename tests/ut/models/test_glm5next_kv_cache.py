@@ -183,7 +183,9 @@ def test_tail_manager_retains_one_private_block_until_free():
         assert manager.cache_blocks(request, 131072) == ([], 0)
         assert manager.cache_blocks(request, 131072, replay_boundary=16) == ([], 0)
     else:
-        assert manager.cache_blocks(request, 131072, replay_boundaries=()) == ([], 0)
+        assert manager.cache_blocks(request, 131072, replay_boundaries=()) is None
+        assert manager.cache_blocks(request, 131072, replay_boundaries=[16]) is None
+    if vllm_version_is("0.34.0"):
     assert manager.cache_blocks(request, 131072, replay_boundaries=[16]) == ([], 0)
     assert a[0].block_hash is None
     if vllm_version_is("0.34.0"):

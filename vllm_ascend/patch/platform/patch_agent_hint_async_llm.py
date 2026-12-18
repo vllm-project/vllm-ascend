@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: F821
-"""Copied AsyncLLM._run_output_handler for Agent Hint output filtering."""
+"""vLLM v0.35.0 AsyncLLM output handler with Agent Hint filtering."""
 
 from __future__ import annotations
 
@@ -43,7 +43,9 @@ def ascend_agent_hint_run_output_handler(self):
                 outputs = await engine_core.get_output_async()
                 num_outputs = len(outputs.outputs)
 
-                iteration_stats = IterationStats() if (collect_stats and num_outputs) else None
+                iteration_stats = (
+                    IterationStats() if (collect_stats and num_outputs) else None
+                )
 
                 # Split outputs into chunks of at most
                 # VLLM_V1_OUTPUT_PROC_CHUNK_SIZE, so that we don't block the
@@ -54,7 +56,9 @@ def ascend_agent_hint_run_output_handler(self):
                     outputs_slice = engine_core_outputs[start:end]
                     if mm_processor_cache is not None:
                         missing_hashes = [
-                            mm_hash for eco in outputs_slice for mm_hash in eco.mm_cache_miss_hashes or ()
+                            mm_hash
+                            for eco in outputs_slice
+                            for mm_hash in eco.mm_cache_miss_hashes or ()
                         ]
                         # Mark before publishing errors so even queued
                         # renders invalidate before their next cache lookup.
@@ -66,8 +70,6 @@ def ascend_agent_hint_run_output_handler(self):
                         outputs.timestamp,
                         iteration_stats,
                         weight_version=outputs.weight_version,
-                        packed_logprobs=outputs.packed_logprobs,
-                        first_output_idx=start,
                     )
                     # NOTE: RequestOutputs are pushed to their queues.
                     assert not processed_outputs.request_outputs
@@ -78,10 +80,13 @@ def ascend_agent_hint_run_output_handler(self):
 
                     # 3) Abort any reqs that finished due to stop strings.
                     if processed_outputs.reqs_to_abort:
-                        await engine_core.abort_requests_async(processed_outputs.reqs_to_abort)
+                        await engine_core.abort_requests_async(
+                            processed_outputs.reqs_to_abort
+                        )
 
                 output_processor.update_scheduler_stats(outputs.scheduler_stats)
 
+                # Agent Hint management responses do not represent model steps.
                 if num_outputs > 0 and outputs.have_agent_hint_outputs():
                     continue
 
@@ -99,9 +104,13 @@ def ascend_agent_hint_run_output_handler(self):
             if not isinstance(e, EngineDeadError):
                 logger.exception("AsyncLLM output_handler failed.")
             elif get_elastic_ep_rank_retired():
-                logger.info("[Elastic EP] Retired rank stopped receiving EngineCore outputs")
+                logger.info(
+                    "[Elastic EP] Retired rank stopped receiving EngineCore outputs"
+                )
             elif engine_core.resources.stop_requested:
-                logger.info("Engine core gone during shutdown; output handler exiting")
+                logger.info(
+                    "Engine core gone during shutdown; output handler exiting"
+                )
             else:
                 logger.exception("AsyncLLM output_handler failed.")
             output_processor.propagate_error(e)

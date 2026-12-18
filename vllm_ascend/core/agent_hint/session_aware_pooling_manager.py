@@ -45,6 +45,7 @@ class PrefetchRequest:
     created_at: float  # 创建时间
     dest_block_ids: tuple[list[int], ...] | list[int] | list[list[int]] | None  # 待搬入block ids
     priority: int = 0  # 优先级（0=最高，由 manage_request 触发）
+    vllm_cache_tokens: int = 0  # 本地已命中、无需从 KV pool 拉取的 token 数
 
 
 class PoolingCacheController:
@@ -416,7 +417,15 @@ class SessionAwarePoolingManager(SessionEventListener):
         while cur_ext > 0:
             deg_block_num = int(cur_ext / hash_block_size)
             deg_hashes = local_hit_block_hashes + ext_block_hashes[:deg_block_num]
-            req = self._build_prefetch_req(prefetch_req, cur_ext + local_computed_tokens, deg_hashes)
+            required_tokens = cur_ext + local_computed_tokens
+            matched_tokens = self._lookup_remote_cache(
+                block_hashes=deg_hashes,
+                token_len=len(deg_hashes) * hash_block_size,
+            )
+            if matched_tokens < required_tokens:
+                cur_ext -= chunk
+                continue
+            req = self._build_prefetch_req(prefetch_req, required_tokens, deg_hashes)
             blocks = self._try_allocate(req, cur_ext, local_computed_tokens, local_blocks)
             if blocks:
                 logger.info(
@@ -425,7 +434,7 @@ class SessionAwarePoolingManager(SessionEventListener):
                 )
                 return cur_ext, deg_hashes, req, blocks
             cur_ext -= chunk
-        logger.warning(f"PREFETCH abort session={prefetch_req.session_id} reason=no_capacity")
+        logger.warning(f"PREFETCH abort session={prefetch_req.session_id} reason=no_capacity_or_remote_hit")
         return 0, [], None, None
 
     def process_prefetch_req(self, num_unfinished_requests: int) -> list[tuple[str, list[BlockHash]]]:

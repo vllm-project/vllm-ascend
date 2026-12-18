@@ -200,6 +200,10 @@ def _patch_engine_types() -> None:
         _ascend_agent_hint_subclass = True
         agent_hint_response: dict | None = None
 
+    # With postponed annotations, msgspec resolves the output item type in
+    # this module's globals rather than in this function's local scope.
+    globals()["AgentHintEngineCoreOutput"] = AgentHintEngineCoreOutput
+
     class AgentHintEngineCoreOutputs(EngineCoreOutputs):
         """Stock engine output batch with Agent Hint response detection."""
 
@@ -395,6 +399,7 @@ def _patch_kv_cache_manager() -> None:
 
 
 def _patch_scheduler() -> None:
+    from vllm.config import set_current_vllm_config
     from vllm.v1.core.sched.scheduler import Scheduler
 
     from vllm_ascend.patch.platform.patch_agent_hint_scheduler import ascend_agent_hint_schedule
@@ -406,17 +411,24 @@ def _patch_scheduler() -> None:
     original_shutdown = Scheduler.shutdown
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        original_init(self, *args, **kwargs)
-        self.agent_hint_manager = create_agent_hint_manager(
-            AgentHintManagerContext(
-                vllm_config=self.vllm_config,
-                kv_cache_manager=self.kv_cache_manager,
-                connector=self.connector,
-                add_request=self.add_request,
-                block_size=self.block_size,
-                hash_block_size=self.hash_block_size,
+        # v0.35.0 constructs the scheduler without an ambient current-config
+        # context.  Agent Hint backend discovery and BlockPool customization
+        # both need this explicit configuration to distinguish ON from OFF.
+        vllm_config = args[0] if args else kwargs.get("vllm_config")
+        if vllm_config is None:
+            raise TypeError("Scheduler initialization requires vllm_config")
+        with set_current_vllm_config(vllm_config):
+            original_init(self, *args, **kwargs)
+            self.agent_hint_manager = create_agent_hint_manager(
+                AgentHintManagerContext(
+                    vllm_config=self.vllm_config,
+                    kv_cache_manager=self.kv_cache_manager,
+                    connector=self.connector,
+                    add_request=self.add_request,
+                    block_size=self.block_size,
+                    hash_block_size=self.hash_block_size,
+                )
             )
-        )
 
     def add_request(self, request: Request, *args: Any, **kwargs: Any) -> Any:
         result = original_add_request(self, request, *args, **kwargs)
@@ -440,7 +452,15 @@ def _patch_scheduler() -> None:
     def register_agent_hint_management_request(self, request: Request) -> dict | None:
         return self.agent_hint_manager.register_kvc_management_request(request)
 
-    Scheduler.schedule = ascend_agent_hint_schedule  # type: ignore[method-assign]
+    # patch_balance_schedule replaces the module-level Scheduler with its
+    # subclass before this patch is imported.  Install the stock-v0.35.0
+    # implementation on the native base class, not on BalanceScheduler itself:
+    # BalanceScheduler.schedule already contains the same Agent Hint hooks and
+    # delegates to the base implementation when balancing is disabled.
+    schedule_target = Scheduler
+    if Scheduler.__name__ == "BalanceScheduler":
+        schedule_target = Scheduler.__mro__[1]
+    schedule_target.schedule = ascend_agent_hint_schedule  # type: ignore[method-assign]
 
     Scheduler.__init__ = __init__  # type: ignore[method-assign]
     Scheduler.add_request = add_request  # type: ignore[method-assign]
@@ -518,7 +538,7 @@ def _patch_async_llm() -> None:
 def _patch_engine_core() -> None:
     from vllm.v1.engine.core import EngineCoreProc
 
-    original_handle_client_request = EngineCoreProc._handle_client_request.__func__
+    original_handle_client_request = EngineCoreProc._handle_client_request
 
     def _handle_client_request(self, request_type: Any, request: Any) -> None:
         from vllm.v1.engine import (
@@ -650,7 +670,7 @@ def _patch_online_renderer() -> None:
     """Mirror the v0.26 change to OnlineRenderer.preprocess_chat."""
     from vllm.renderers.online_renderer import OnlineRenderer
 
-    original_preprocess_chat = OnlineRenderer.preprocess_chat.__func__
+    original_preprocess_chat = OnlineRenderer.preprocess_chat
 
     async def preprocess_chat(self, *args: Any, **kwargs: Any) -> Any:
         result = await original_preprocess_chat(self, *args, **kwargs)
@@ -669,7 +689,7 @@ def _patch_openai_chat_serving() -> None:
     """Propagate the Agent Hint management response to the chat response."""
     from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 
-    original_full_generator = OpenAIServingChat.chat_completion_full_generator.__func__
+    original_full_generator = OpenAIServingChat.chat_completion_full_generator
 
     async def chat_completion_full_generator(self, *args: Any, **kwargs: Any) -> Any:
         args = list(args)

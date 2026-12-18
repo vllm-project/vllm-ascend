@@ -28,6 +28,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import torch
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import RESP_OK
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -93,6 +94,7 @@ def _mock_scheduler_clients():
 
 def test_layerwise_metadata_preserves_request_tables_and_skips_bulk_checkpoints():
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler._prefetch_req_metas = []
     scheduler.use_scheduler_lookup = False
     scheduler._newly_allocated_req_ids = set()
     scheduler.use_block_key_layerwise = False
@@ -1555,6 +1557,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 )
 def test_connector_metadata_preserves_unscheduled_request_order(unfinished_ids, new_ids, cached_ids, expected_ids):
     scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+    scheduler._prefetch_req_metas = []
     scheduler.enable_partial_hash_hits = False
     scheduler.use_layerwise = False
     scheduler.num_mamba_speculative_blocks_by_group = {}
@@ -1592,6 +1595,7 @@ def test_connector_metadata_without_pending_requests_does_not_scan_cached_ids(cl
             raise AssertionError("No cached-ID scan is needed without unfinished requests")
 
     scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+    scheduler._prefetch_req_metas = []
     scheduler.enable_partial_hash_hits = False
     scheduler.use_layerwise = False
     scheduler.num_mamba_speculative_blocks_by_group = {}
@@ -1639,6 +1643,7 @@ def test_connector_metadata_filter_has_linear_key_lookup_work():
     cached_ids = [CountedRequestId(f"request-{index}") for index in range(count)]
     pending_ids = ["pending-b", "pending-a"]
     scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+    scheduler._prefetch_req_metas = []
     scheduler.enable_partial_hash_hits = False
     scheduler.use_layerwise = False
     scheduler.num_mamba_speculative_blocks_by_group = {}
@@ -1731,8 +1736,8 @@ class TestLookupKeyClient(unittest.TestCase):
 
         mock_socket = MagicMock()
         mock_make_socket.return_value = mock_socket
-        mock_socket.recv_multipart.return_value = [b"ok"]
-        mock_encoder_cls.return_value.encode.side_effect = [[b"groups"], [b"lazy-and-hashes"]]
+        mock_socket.recv_multipart.return_value = [RESP_OK]
+        mock_encoder_cls.return_value.encode.side_effect = [[b"lazy-and-hashes"], [b"groups"]]
 
         client = LookupKeyClient(config, rpc_port_bias=2)
         self.assertTrue(client.remove(64, [b"\xaa\xbb"], kv_cache_group_ids=[1], lazy=True))
@@ -2060,6 +2065,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     store.load_specs["req"] = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=False)
 
     core = Scheduler.__new__(Scheduler)
+    core.agent_hint_manager = MagicMock()
     core.connector = store
     core.requests = {"req": request}
     core.deferred_loads = {"req": (2, 16, 0, 0)}
