@@ -567,7 +567,15 @@ def test_hisparse_resolve_residency_a5_all_resident_fast_path(
     # Reference sees resident padded to src_pages with null blocks so out-of-res_cols pages resolve cold.
     ref_resident = torch.cat((resident, torch.full((1, src_pages - res_pages), -1, dtype=torch.int32)), dim=1)
     expected = reference(
-        logical, requests, states, source, ref_resident, hot_table, dgi, lru, block,
+        logical,
+        requests,
+        states,
+        source,
+        ref_resident,
+        hot_table,
+        dgi,
+        lru,
+        block,
         resident_null_block=resident_null_block,
     )
 
