@@ -302,3 +302,16 @@ benchmarks:
     case_type: curl_cmd
     cmds:
       - 'python3 -m tools.kimi31_nightly_helper snapshot s5_r1 after'
+  acc_gsm8k:
+    case_type: accuracy
+    dataset_path: /root/.cache/modelscope/hub/datasets/Ares8364/gsm8k
+    request_conf: vllm_api_general_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_chat_prompt
+    max_out_len: 4096
+    batch_size: 60
+    thinking: true
+    temperature: 0
+    top_p: 0.95
+    baseline: 60
+    threshold: 10
+    num_prompts: 300
