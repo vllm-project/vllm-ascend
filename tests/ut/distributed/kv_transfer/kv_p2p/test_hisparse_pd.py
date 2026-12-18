@@ -64,8 +64,7 @@ def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers, decod
     if decode_pp == 2:
         remote.pp_size = 2
         remote.metadata_by_pp_rank = {
-            i: NS(hisparse_host_layers=(name,), layer_names=(name,))
-            for i, name in enumerate(("layer0", "layer1"))
+            i: NS(hisparse_host_layers=(name,), layer_names=(name,)) for i, name in enumerate(("layer0", "layer1"))
         }
     monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
     assert worker._get_remote_metadata({}) is remote
