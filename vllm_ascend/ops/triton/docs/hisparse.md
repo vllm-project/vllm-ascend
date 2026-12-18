@@ -104,6 +104,31 @@ repeated per-program `counts` prefix scans. `32` is a scheduling target rather
 than a hardware core count or global optimum claim; for `topk = 2048` and
 `block = 128`, `rows = 1, 4, 32, 128` yield `grid = 16, 32, 32, 128`.
 
+#### URMA descriptor JIT specialization
+
+During FULL graph capture, `prefetch_followers` calls
+`build_urma_descriptors` once for each participating group. Groups can reuse
+a compiled kernel when their specialization keys match.
+
+- `ROWS`, `TOPK`, `BLOCK` and `LANES` determine the plan dimensions and
+  tiling. The prefix scan width (`R`), packet offsets, batch count (`BINS`)
+  and count vector width (`B`) follow from the plan shape and the fixed
+  `MAX_BATCH_SIZE`. The two packet strides (`STRIDE64` and `STRIDE32`)
+  express the same allocated bank stride in different element units.
+- Each of the three followers contributes five compile-time values
+  (Host rows, Hot rows, row bytes, page rows and page stride in bytes).
+  A change in any of these values can produce a distinct specialization.
+- The six Host and Hot base addresses and the shared zero-row address use
+  `do_not_specialize`. Their scalar types still matter. Tensor pointer types
+  and alignment classes, the target and effective compiler options can also
+  affect reuse. Changing only plan contents or the launch grid does not add
+  a specialization.
+
+Replaying an existing graph executes its captured kernel. Capturing another
+bucket may require a different variant. For measurements, distinguish a
+compiler invocation from loading a cached artifact in a fresh process and
+from replaying an already captured graph.
+
 ### `gather_rows_kernel`
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
