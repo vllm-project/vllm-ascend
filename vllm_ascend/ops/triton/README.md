@@ -128,9 +128,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [gdn/gdn_recoverssm_commit.py](gdn/gdn_recoverssm_commit.py) | GDN RecoverSSM commit. [Operator documentation](docs/gdn_recoverssm_commit.md) |
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
 | [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | Model/attention primitive or shared utility |
-| [glm5_next_kpool_tail_compress.py](glm5_next_kpool_tail_compress.py) | Model/attention primitive or shared utility |
 | [pad_rows.py](pad_rows.py) | [Row padding and cropping](docs/pad_rows.md) |
-| [glm5_next_lightning_indexer.py](glm5_next_lightning_indexer.py) | Model/attention primitive or shared utility |
 | [kda/chunk_delta_h.py](kda/chunk_delta_h.py) | KDA computation |
 | [kda/chunked_verify.py](kda/chunked_verify.py) | GLM KDA RecoverSSM chunked verification. [Operator documentation](docs/kda_chunked_verify.md) |
 | [kda/conv_state.py](kda/conv_state.py) | KDA computation |

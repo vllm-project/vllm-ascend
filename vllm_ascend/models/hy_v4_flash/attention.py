@@ -862,7 +862,6 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         self.flashmla_cache = None
         if self.use_flashmla_window:
             self._flashmla_capacity = vllm_config.scheduler_config.max_num_seqs
-            self._flashmla_block_size = vllm_config.cache_config.block_size
         self.kv_storage_width = C8_ROW_BYTES if self.use_fp8_cache else self.kv_width
         # Indexer keys and position lanes remain BF16 in either layout.
         index_element_width = 2 if self.use_fp8_cache else 1
@@ -1675,7 +1674,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         if self.use_flashmla_window and self.kv_b_proj.weight.device.type == "npu":
             from .flashmla import initialize_cache
 
-            initialize_cache(self, self._flashmla_capacity, self._flashmla_block_size, self.kv_b_proj.weight.device)
+            initialize_cache(self, self._flashmla_capacity, self.kv_b_proj.weight.device)
         if self.use_eager_prefill_fusions:
             self._prefill_input_projection, self._prefill_shared_input_schemes = (
                 self._prepare_prefill_input_projection()

@@ -28,14 +28,6 @@
 
 # What's Patched and how it works:
 # --------------------------------
-# * platform/patch_dp_supervisor.py:
-#   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
-#   Why: Multi-port external load balancing assigns too few devices to each
-#        local DP rank when prefill context parallelism is enabled.
-#   How: Size each child's device slice using TP * PP * PCP.
-#   Related PR: https://github.com/vllm-project/vllm/pull/69664
-#   Future plan: Remove once both the release and verified-main pins include the fix.
-# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
@@ -52,13 +44,6 @@
 #        Other backends and unsupported invalidation inputs use Core's methods.
 #   Future plan: Remove the wrappers when Core exposes backend extension points
 #                for slot staging and recycled-block invalidation.
-# --------------------------------
-# * worker/patch_kda_recoverssm.py:
-#   Target: Kimi KDA's KDARecoverSSMCommitContext module binding.
-#   Why: The upstream metadata builder imports its CUDA context directly.
-#   How: Replace only the context class on GLM workers with RecoverSSM enabled.
-#   Related PR: No upstream context-factory extension point exists yet.
-#   Future plan: Remove when upstream allows the backend to select the context.
 # --------------------------------
 # * platform/patch_replayssm_config.py:
 #   Target: VllmConfig.validate_mamba_cached_kernel and its Pydantic validator.
@@ -805,15 +790,15 @@
 #
 # ** 22. File: worker/patch_attn_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.worker.gpu.attn_utils.get_kv_cache_spec`
+#   1. `vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs`
 #    Why:
-#       The current v2 worker still goes through the shared upstream v1 helper
-#       to build KV cache specs. For Ascend MLA layers that helper returns the
+#       The current v2 worker goes through the shared upstream helper to build
+#       KV cache layer configs. For Ascend MLA layers that helper returns the
 #       generic `MLAAttentionSpec`, but NPU-side cache allocation and reshape
 #       logic expects `AscendMLAAttentionSpec`.
 #    How：
-#       Monkey-patch `get_kv_cache_spec` so regular attention layers keep the
-#       upstream behavior while MLA layers are rewritten to
+#       Monkey-patch `get_kv_cache_layer_configs` so regular attention layers
+#       keep the upstream behavior while MLA layers are rewritten to
 #       `AscendMLAAttentionSpec`, including the FA-quant head-size adjustment.
 #    Related PR (if no, explain why):
 #       No. This is a plugin-side compatibility patch for the current upstream

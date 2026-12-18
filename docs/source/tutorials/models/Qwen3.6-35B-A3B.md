@@ -12,7 +12,7 @@ Qwen3.6-35B-A3B is a sparse MoE model in the Qwen3.6 family, with 35B total para
 
 This document describes the main validation steps for the model, including supported features, prerequisites, installation, single-node online deployment, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-The `Qwen3.6-35B-A3B` model has been supported since vLLM Ascend `v0.18.0rc1`. For 950DT Products, use `v0.30.0` or later. This guide's deployment examples target vLLM Ascend `v0.30.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
+The `Qwen3.6-35B-A3B` model has been supported since vLLM Ascend `v0.18.0rc1`. For 950DT Products, use `v0.30.0` or later. This guide's deployment examples target vLLM Ascend `v0.34.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
 
 ## 2 Supported Features
 
@@ -53,19 +53,36 @@ Refer to [using Docker](../../getting_started/installation.md#installation-prebu
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
     export NAME=vllm-ascend
 
-    docker run --rm \
-      -e ASCEND_VISIBLE_DEVICES=0-7 \
-      --name $NAME \
-      --net=host \
-      --shm-size=500g \
+    docker run --runtime=runc -u root -it --name $NAME --net=host --privileged=true --shm-size=2g \
+      --device=/dev/davinci_manager --device=/dev/hisi_hdc --device=/dev/ummu --device=/dev/uburma \
+      --device=/dev/davinci0 \
+      --device=/dev/davinci1 \
+      --device=/dev/davinci2 \
+      --device=/dev/davinci3 \
+      --device=/dev/davinci4 \
+      --device=/dev/davinci5 \
+      --device=/dev/davinci6 \
+      --device=/dev/davinci7 \
+      --pid=host \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
       -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
       -v /root/host:/root/host  \
       -v /usr/local/sbin:/usr/local/sbin \
-      -v /var/log/npu:/usr/slog \
+      -v /usr/local/dcmi:/usr/local/dcmi \
+      -v /var/log/npu/:/usr/slog \
+      -v /mnt:/mnt \
+      -v /data:/data \
+      -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+      -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
+      -v /home/:/home/ \
       -v /etc/hixlep:/etc/hixlep \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
+      -v /etc/hccn.conf:/etc/hccn.conf \
+      -v /lib/route.conf:/lib/route.conf:ro \
+      -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
       -v /root/.cache:/root/.cache \
-      -it $IMAGE bash
+      $IMAGE \
+      /bin/bash
     ```
 
 === "A3 Series"
@@ -330,19 +347,17 @@ This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a
 | Prefill | 0 | 1 | 1 | 30060 | 55440 |
 | Decode | 1 | 1 | 1 | 30050 | 56460 |
 
-The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM Ascend version on both sides and keep their KV transfer topology settings consistent.
+Start two 950DT containers that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). Run the `docker run` command once for each container with a different `NAME`.
 
-Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
+The P and D scripts below use `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` for automatic UB endpoint discovery. This requires HIXL 9.1.0 or later and supports the default UB super plane and supported UBG/UBoE fabrics. See the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) for the CANN prerequisites and protocol configuration.
 
-```bash
--v /path/to/vllm-ascend:/workspace/vllm-ascend \
-```
+For Host RoCE, or if HIXL cannot discover the hardware topology, use the manual configuration in that guide instead. Prepare `/etc/hixlep/ub_endpoint_npu_0.json` and `/etc/hixlep/ub_endpoint_npu_1.json` on the host for physical devices 0 and 1. The Section 4.1 Docker command mounts `/etc/hixlep` into both containers. Remove the `ASCEND_LOCAL_COMM_RES` export from both scripts and add `"ascend_local_comm_res_path": "/etc/hixlep"` to the existing `kv_connector_extra_config` object in each `--kv-transfer-config`, alongside the `prefill` and `decode` topology settings. For Host RoCE, also follow the guide's container device and library requirements.
 
-Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` model; their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name` and `local_ip` to values for the host. The scripts load the model from ModelScope and use Model Runner V2.
+Run P and D in separate terminals inside the two containers. Both services use the same service NIC, service IP, and `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` model. If using the C8 quantized weights `Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8` instead, replace the model ID in both launch commands, add `--kv-cache-dtype mxfp8`, and use the recommended `MooncakeConnectorV2`. Their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name` and `local_ip` to values for the host. The scripts load the model from ModelScope and use Model Runner V2.
 
 #### 5.2.1 Prefill Service
 
-Create `run_p.sh` inside the 950DT container and set its NIC and IP. This service uses device 0, TP=1, DP=1, and HTTP port `30060`.
+Create `run_p.sh` inside the Prefill container and set its NIC and IP. This service uses device 0, TP=1, DP=1, and HTTP port `30060`.
 
 ```bash
 #!/usr/bin/env bash
@@ -353,6 +368,7 @@ local_ip="<LOCAL_SERVICE_IP>"
 
 export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -390,18 +406,19 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --tensor-parallel-size 1 \
   --data-parallel-size 1 \
   --data-parallel-size-local 1 \
-  --max-model-len 135168 \
+  --max-model-len 262144 \
   --max-num-seqs 128 \
   --max-num-batched-tokens 65535 \
   --gpu-memory-utilization 0.90 \
   --seed 1024 \
+  --use-replayssm \
   --enable-prefix-caching \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
-  --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
+  --compilation-config '{"mode":3,"cudagraph_mode":"PIECEWISE"}' \
   --additional-config '{
     "enable_cpu_binding": true,
     "ascend_compilation_config": {
-      "enable_npugraph_ex": false,
+      "enable_npugraph_ex": true,
       "enable_static_kernel": false,
       "enable_super_kernel": false
     }
@@ -413,7 +430,6 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
     "kv_port": "55440",
     "engine_id": "4",
     "kv_connector_extra_config": {
-      "ascend_local_comm_res_path": "/etc/hixlep",
       "prefill": {"dp_size": 1, "tp_size": 1},
       "decode": {"dp_size": 1, "tp_size": 1}
     }
@@ -434,11 +450,9 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
-If P does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30060`, Mooncake port `55440`, and the `/etc/hixlep` resources.
-
 #### 5.2.2 Decode Service
 
-Create `run_d.sh` inside the same 950DT container. Set the same NIC and IP as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
+Create `run_d.sh` inside the Decode container. Set the same NIC and IP as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
 
 ```bash
 #!/usr/bin/env bash
@@ -449,6 +463,7 @@ local_ip="<LOCAL_SERVICE_IP>"
 
 export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=1
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -486,11 +501,12 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --tensor-parallel-size 1 \
   --data-parallel-size 1 \
   --data-parallel-size-local 1 \
-  --max-model-len 135168 \
+  --max-model-len 262144 \
   --max-num-seqs 128 \
   --max-num-batched-tokens 300 \
   --gpu-memory-utilization 0.90 \
   --seed 1024 \
+  --use-replayssm \
   --enable-prefix-caching \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -500,7 +516,8 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
       "enable_npugraph_ex": true,
       "enable_static_kernel": false,
       "enable_super_kernel": false
-    }
+    },
+    "scheduler_config": {"recompute_scheduler_enable": true}
   }' \
   --kv-transfer-config '{
     "kv_connector": "MooncakeConnectorV2",
@@ -509,7 +526,6 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
     "kv_port": "56460",
     "engine_id": "6",
     "kv_connector_extra_config": {
-      "ascend_local_comm_res_path": "/etc/hixlep",
       "prefill": {"dp_size": 1, "tp_size": 1},
       "decode": {"dp_size": 1, "tp_size": 1}
     }
@@ -530,14 +546,14 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
-If D does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30050`, Mooncake port `56460`, and the `/etc/hixlep` resources.
-
 #### 5.2.3 Proxy and Functional Verification
 
-After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in a third terminal in the container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. With the bind mount above, enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
+After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in another terminal in the Prefill container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. Enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
 
 ```bash
-cd /workspace/vllm-ascend/examples/disaggregated_prefill_v1
+#!/usr/bin/env bash
+set -euo pipefail
+cd /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1
 LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
 
 python3 load_balance_proxy_server_example.py \
@@ -570,7 +586,8 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 - Both services use `--served-model-name qwen3.6` and MTP with three speculative tokens.
 - P and D each use DP=1 and TP=1, so both `kv_connector_extra_config` blocks specify `prefill: DP1/TP1` and `decode: DP1/TP1`. P is the `kv_producer`; D is the `kv_consumer`.
 - P sets `--max-num-batched-tokens 65535` and D sets `300`. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
-- Both use Model Runner V2 and MTP. P uses `PIECEWISE` with `npugraph_ex` disabled; D uses `FULL_DECODE_ONLY` with `npugraph_ex` enabled.
+- Both set `--max-model-len 262144` and enable `--use-replayssm`.
+- Both use Model Runner V2 and MTP. P uses `PIECEWISE`; D uses `FULL_DECODE_ONLY`.
 
 ### 5.3 Prefill-Decode Disaggregation
 
@@ -855,10 +872,6 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
 ### 5.4 Pooled Prefill-Decode Disaggregation
 
-!!! warning "Validation only"
-
-    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists non-layerwise MemCache KV pooling as unsupported for Qwen3.6-35B-A3B on A3 and 950DT. Use the examples in this section to validate the configurations.
-
 Add a shared MemCache DRAM KV cache pool to the ordinary PD deployment for your hardware. Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV from P through `MooncakeConnectorV2`.
 
 #### 5.4.1 Prepare MemCache
@@ -929,7 +942,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     ##### Prepare LocalService
 
-    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides. Prepare and mount the HIXL endpoint resources at `/etc/hixlep` for physical NPUs `0` and `1`.
+    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides.
 
     This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend). These include exposing `/dev/ummu` and `/dev/uburma` and mounting `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`.
 
@@ -950,7 +963,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     ##### Update the P and D launchers
 
-    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
+    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. Remove `--use-replayssm` from both scripts before replacing `--kv-transfer-config` with `MultiConnector`. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
 
     ```bash
     source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
@@ -958,7 +971,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     ```
 
-    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. Both sides use non-layerwise MemCache operation. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
+    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
 
     **Prefill (`run_p.sh`)**
 
@@ -966,7 +979,6 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     {
       "kv_connector": "MultiConnector",
       "kv_role": "kv_producer",
-      "kv_load_failure_policy": "fail",
       "kv_port": "55440",
       "engine_id": "4",
       "kv_connector_extra_config": {
@@ -976,9 +988,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
             "kv_buffer_device": "npu",
             "kv_role": "kv_producer",
             "kv_port": "55440",
-            "engine_id": "4",
             "kv_connector_extra_config": {
-              "ascend_local_comm_res_path": "/etc/hixlep",
               "prefill": {
                 "dp_size": 1,
                 "tp_size": 1
@@ -995,8 +1005,8 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
             "kv_connector_extra_config": {
               "backend": "memcache",
               "lookup_rpc_port": "0",
-              "use_layerwise": false,
-              "enable_lookup": true
+              "use_layerwise": true,
+              "layerwise_prefetch_layers": 3
             }
           }
         ]
@@ -1010,7 +1020,6 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     {
       "kv_connector": "MultiConnector",
       "kv_role": "kv_consumer",
-      "kv_load_failure_policy": "fail",
       "kv_port": "56460",
       "engine_id": "6",
       "kv_connector_extra_config": {
@@ -1020,9 +1029,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
             "kv_buffer_device": "npu",
             "kv_role": "kv_consumer",
             "kv_port": "56460",
-            "engine_id": "6",
             "kv_connector_extra_config": {
-              "ascend_local_comm_res_path": "/etc/hixlep",
               "prefill": {
                 "dp_size": 1,
                 "tp_size": 1
@@ -1039,8 +1046,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
             "kv_connector_extra_config": {
               "backend": "memcache",
               "lookup_rpc_port": "1",
-              "use_layerwise": false,
-              "enable_lookup": false
+              "use_layerwise": false
             }
           }
         ]

@@ -100,8 +100,7 @@ class TestNovaKVAllocation(unittest.TestCase):
                 )
                 cache = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[group])
                 groups = [AttentionGroup(AscendAttentionBackend, ["gqa"], spec, 0)]
-                with patch.object(attn_utils, "_UNIFIED_KV_CACHE_MODEL_TYPES", ("qwen3_5_text",)):
-                    unified = attn_utils._can_use_unified_kv_cache(config, cache, KVCacheLayout.LBNHC, groups)
+                unified = attn_utils._can_use_unified_kv_cache(config, cache, KVCacheLayout.LBNHC, groups)
                 self.assertEqual(unified, allowed)
 
     def test_incompatible_spec_is_not_silently_kept(self):
