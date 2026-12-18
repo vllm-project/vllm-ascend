@@ -57,7 +57,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
+from vllm.v1.worker.utils import AttentionGroup, layer_kernel_block_size, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
@@ -108,6 +108,7 @@ from vllm_ascend.utils import (
     is_hidden_state_cache_spec,
     is_qfa_int8_kv_quant,
     kv_cache_spec_uses_packed_sfa_main_cache,
+    vllm_version_is,
 )
 from vllm_ascend.worker.kvpp_cache import allocate_kvpp_cache
 from vllm_ascend.worker.utils import (
@@ -371,6 +372,7 @@ def build_attn_metadata(
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
+    pcp_partitioned: bool = False,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     # Keep cache-group indices aligned with block_tables and slot_mappings.
@@ -525,6 +527,7 @@ def build_attn_metadata(
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
             pcp_cache_group_idx=i if pcp_context is not None else None,
+            pcp_partitioned=pcp_partitioned,
             **common_attn_metadata_extra_kwargs,
         )
         if common_metadata_callback is not None:
@@ -1637,6 +1640,15 @@ def unified_allocate_kv_cache(
     allocation and component construction do not use the legacy reshape path.
     """
     if not kv_cache_config.kv_cache_tensors:
+        if not vllm_version_is("0.35.0"):
+            from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews  # type: ignore[import-not-found]
+
+            group_kernel_block_sizes = tuple(
+                layer_kernel_block_size(group_id, kernel_block_sizes) or group.block_size
+                for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            )
+            memory = KVCacheMemory((), (), (), {})
+            return KVCacheViews({}, memory, group_kernel_block_sizes)
         return {}
     sizes = {descriptor.size for descriptor in kv_cache_config.kv_cache_tensors}
     if len(sizes) != 1:
@@ -1648,7 +1660,7 @@ def unified_allocate_kv_cache(
     # Preserve the existing 2 MiB base-address alignment for KV transfer.
     logger.info("Allocating unified KV cache: %d bytes", backing_size)
     buf = _allocate_int8_cache_tensor(backing_size, KV_CACHE_BUFFER_ALIGNMENT, device)
-    return create_kv_cache_runtime_views(
+    views = create_kv_cache_runtime_views(
         kv_cache_config,
         buf,
         attn_groups,
@@ -1656,6 +1668,18 @@ def unified_allocate_kv_cache(
         shared_layers,
         layout,
     )
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews  # type: ignore[import-not-found]
+
+        group_kernel_block_sizes = tuple(
+            layer_kernel_block_size(group_id, kernel_block_sizes) or group.block_size
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        )
+        segments = kv_cache_config.segments(layout)
+        layer_spans = kv_cache_config.layer_spans(layout)
+        memory = KVCacheMemory((buf,), ((buf,),), segments, layer_spans)
+        return KVCacheViews(views, memory, group_kernel_block_sizes)
+    return views
 
 
 _UNIFIED_KV_CACHE_MODEL_TYPES = (
@@ -1732,7 +1756,7 @@ def allocate_kv_cache_main(
         device=device,
     )
 
-    return _reshape_kv_cache_v2(
+    views = _reshape_kv_cache_v2(
         attn_groups=attn_groups,
         kv_cache_raw_tensors=raw_tensors,
         cache_dtype=vllm_config.cache_config.cache_dtype,
@@ -1740,6 +1764,49 @@ def allocate_kv_cache_main(
         shared_kv_cache_layers=shared_layers,
         kv_cache_config=kv_cache_config,
     )
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews  # type: ignore[import-not-found]
+
+        group_kernel_block_sizes = tuple(
+            layer_kernel_block_size(group_id, kernel_block_sizes) or group.block_size
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        )
+        segments = kv_cache_config.segments(layout)
+        layer_spans = kv_cache_config.layer_spans(layout)
+        pool_bases: dict[int, torch.Tensor | None] = {}
+        pool_registrations: dict[int, list[torch.Tensor]] = {}
+        pool_storages: dict[int, set[int]] = {}
+        for descriptor in kv_cache_config.kv_cache_tensors:
+            pool_id = int(descriptor.host_resident)
+            pool_bases.setdefault(pool_id, None)
+            pool_registrations.setdefault(pool_id, [])
+            seen_storages = pool_storages.setdefault(pool_id, set())
+            for layer_name in get_kv_cache_tensor_layers(descriptor):
+                raw_tensor = raw_tensors.get(layer_name)
+                if raw_tensor is None:
+                    continue
+                raw_parts = raw_tensor if isinstance(raw_tensor, (tuple, list)) else (raw_tensor,)
+                for part in raw_parts:
+                    if not isinstance(part, torch.Tensor):
+                        continue
+                    storage = part.untyped_storage()
+                    storage_ptr = storage.data_ptr()
+                    if storage_ptr in seen_storages:
+                        continue
+                    seen_storages.add(storage_ptr)
+                    base = torch.empty(0, dtype=torch.int8, device=part.device).set_(storage)
+                    if pool_bases[pool_id] is None:
+                        pool_bases[pool_id] = base
+                    pool_registrations[pool_id].append(base)
+        pool_count = max(pool_bases) + 1 if pool_bases else 0
+        empty_base = torch.empty(0, dtype=torch.int8, device=device)
+        base_tensors = tuple(
+            base if (base := pool_bases.get(pool_id)) is not None else empty_base for pool_id in range(pool_count)
+        )
+        registration_tensors = tuple(tuple(pool_registrations.get(pool_id, [])) for pool_id in range(pool_count))
+        memory = KVCacheMemory(base_tensors, registration_tensors, segments, layer_spans)
+        return KVCacheViews(views, memory, group_kernel_block_sizes)
+    return views
 
 
 def _reshape_mamba_kv_cache(

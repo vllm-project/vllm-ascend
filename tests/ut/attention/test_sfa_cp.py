@@ -104,11 +104,11 @@ def test_dcp_hooks_preserve_sharded_indexer_route(sharded_indexer, prefill, pcp)
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.num_prefills = int(prefill)
     metadata.pcp_has_global_prefill = False
-    metadata.dcp_context = SimpleNamespace(
+    metadata.dcp_context = SimpleNamespace(  # type: ignore[assignment]
         gather_context=None, kv_gather_block_ids=torch.arange(2) if prefill and (pcp or not sharded_indexer) else None
     )
-    impl._start_dcp_query_gather = Mock(return_value=object())
-    impl._record_dcp_kv_gather_context = Mock()
+    impl._start_dcp_query_gather = Mock(return_value=object())  # type: ignore[method-assign]
+    impl._record_dcp_kv_gather_context = Mock()  # type: ignore[method-assign]
     impl._on_query_ready(query, None, metadata)
     impl._on_kv_cache_written(cache, metadata)
     if not prefill or (sharded_indexer and not pcp):
@@ -121,7 +121,7 @@ def test_dcp_hooks_preserve_sharded_indexer_route(sharded_indexer, prefill, pcp)
 
 def _make_pcp_sfa_impl(dcp_enabled=False):
     impl_cls = AscendSFADCPImpl if dcp_enabled else AscendSFAImpl
-    impl = impl_cls.__new__(impl_cls)
+    impl = impl_cls.__new__(impl_cls)  # type: ignore[call-overload]
     impl._sharded_indexer = False
     impl._local_topk = False
     impl.use_pcp = True
@@ -175,7 +175,7 @@ def test_sfa_pcp_dcp_compact_kv_selects_only_allocated_blocks(first_block_id):
         patch.object(builder, "_build", return_value=metadata) as build,
         patch("vllm_ascend.attention.context_parallel.sfa_cp.get_pcp_group", return_value=group),
     ):
-        assert builder.build(0, common_metadata) is metadata
+        assert builder.build(0, common_metadata) is metadata  # type: ignore[arg-type]
 
     build.assert_called_once_with(common_metadata)
     torch.testing.assert_close(metadata.pcp_prolog_local_slots, torch.tensor([0, 2], dtype=torch.int32))
@@ -214,7 +214,7 @@ def test_sfa_dcp_replicated_slots_exclude_input_padding(num_input_tokens):
         positions=torch.tensor([0, 1, 4, 5, 2, 3, 6, 7, 0, 3, 4, 7] + [9999] * 4),
     )
     block_table = torch.tensor([[10, 11], [20, 21], [30, 31]], dtype=torch.int32)
-    slots = builder._build_slot_mapping_replicated_view(metadata, block_table)
+    slots = builder._build_slot_mapping_replicated_view(metadata, block_table)  # type: ignore[arg-type]
     expected = torch.tensor(
         [40, 41, 44, 45, 82, 83, 86, 87, 120, 123, 124, 127] + [-1] * (num_input_tokens - 12),
         dtype=torch.int32,
@@ -484,8 +484,8 @@ def test_sfa_pcp_weight_switch_uses_config_for_target_and_mtp(enabled, is_mtp_la
     ):
         impl._initialize_pcp_o_proj()
 
-    assert impl._parallel_o_proj.config.group is pcp_group
-    assert not impl._parallel_o_proj._load_prepared
+    assert impl._parallel_o_proj.config.group is pcp_group  # type: ignore[union-attr]
+    assert not impl._parallel_o_proj._load_prepared  # type: ignore[union-attr]
     assert impl.o_proj.input_size_per_partition == 4
     if enabled:
         prepare_load.assert_called_once_with(impl.vllm_config)
@@ -537,9 +537,11 @@ def test_sfa_pcp_dcp_builds_pcp_ordered_indexer_slots_with_receiver_local_blocks
     local_block_table = torch.tensor([[11, 12]], dtype=torch.int32)
     replicated_block_table = torch.tensor([[22, 23, 24, 25]], dtype=torch.int32)
     global_slot_mapping = torch.tensor([100, 101, 102], dtype=torch.int32)
-    builder._get_dcp_local_block_table = Mock(return_value=local_block_table)
-    builder._build_block_table_replicated_view = Mock(return_value=replicated_block_table)
-    builder._build_slot_mapping_replicated_view = Mock(return_value=global_slot_mapping)
+    builder._get_dcp_local_block_table = Mock(return_value=local_block_table)  # type: ignore[method-assign]
+    builder._build_block_table_replicated_view = Mock(  # type: ignore[method-assign]
+        return_value=replicated_block_table
+    )
+    builder._build_slot_mapping_replicated_view = Mock(return_value=global_slot_mapping)  # type: ignore[method-assign]
     global_batch = SimpleNamespace(
         num_reqs=1,
         num_tokens=3,
@@ -561,7 +563,7 @@ def test_sfa_pcp_dcp_builds_pcp_ordered_indexer_slots_with_receiver_local_blocks
         pcp_cache_group_idx=0,
     )
 
-    result = builder._build_pcp_ordered_indexer_slot_mapping(common_attn_metadata)
+    result = builder._build_pcp_ordered_indexer_slot_mapping(common_attn_metadata)  # type: ignore[arg-type]
 
     torch.testing.assert_close(
         result,
@@ -672,7 +674,7 @@ def test_sfa_pcp_dcp_builder_allows_decode_graph_metadata_without_pcp_context() 
         autospec=True,
         return_value=expected,
     ) as dcp_build:
-        result = builder.build(0, common_attn_metadata)
+        result = builder.build(0, common_attn_metadata)  # type: ignore[arg-type]
 
     assert result is expected
     dcp_build.assert_called_once_with(builder, 0, common_attn_metadata, False)
@@ -697,10 +699,14 @@ def test_sfa_pcp_dcp_empty_local_prefill_uses_global_kv_view(global_has_prefill:
     block_counts = torch.tensor([1, 1], dtype=torch.int32)
     compact_ids = torch.tensor([7, 9], dtype=torch.int32)
     compact_table = torch.tensor([[0, 2]], dtype=torch.int32)
-    builder._get_dcp_local_block_table = Mock(return_value=local_block_table)
-    builder._build_block_table_replicated_view = Mock(return_value=local_block_table)
-    builder._build_slot_mapping_replicated_view = Mock(return_value=torch.tensor([0, -1]))
-    builder._build_compact_kv_gather_metadata = Mock(return_value=(compact_ids, compact_table))
+    builder._get_dcp_local_block_table = Mock(return_value=local_block_table)  # type: ignore[method-assign]
+    builder._build_block_table_replicated_view = Mock(return_value=local_block_table)  # type: ignore[method-assign]
+    builder._build_slot_mapping_replicated_view = Mock(  # type: ignore[method-assign]
+        return_value=torch.tensor([0, -1])
+    )
+    builder._build_compact_kv_gather_metadata = Mock(  # type: ignore[method-assign]
+        return_value=(compact_ids, compact_table)
+    )
     original_slots = torch.tensor([0, -1], dtype=torch.int32)
     original_blocks = torch.tensor([[7]], dtype=torch.int32)
     common = SimpleNamespace(
@@ -721,7 +727,7 @@ def test_sfa_pcp_dcp_empty_local_prefill_uses_global_kv_view(global_has_prefill:
         return_value=(1, 0, 1, 0),
     ):
         result = builder._build_with_metadata_view(
-            common,
+            common,  # type: ignore[arg-type]
             lambda: metadata,
             global_dcp_block_table=global_block_table,
             global_dcp_num_blocks=block_counts,
@@ -739,12 +745,12 @@ def test_sfa_pcp_dcp_empty_local_prefill_uses_global_kv_view(global_has_prefill:
             global_dcp_block_table=global_block_table,
             global_dcp_num_blocks=block_counts,
         )
-        assert metadata.dcp_context.kv_gather_block_ids is compact_ids
-        assert metadata.dcp_context.kv_gather_block_table is compact_table
+        assert metadata.dcp_context.kv_gather_block_ids is compact_ids  # type: ignore[union-attr]
+        assert metadata.dcp_context.kv_gather_block_table is compact_table  # type: ignore[union-attr]
     else:
         builder._build_compact_kv_gather_metadata.assert_not_called()
-        assert metadata.dcp_context.kv_gather_block_ids is None
-        assert metadata.dcp_context.kv_gather_block_table is None
+        assert metadata.dcp_context.kv_gather_block_ids is None  # type: ignore[union-attr]
+        assert metadata.dcp_context.kv_gather_block_table is None  # type: ignore[union-attr]
 
 
 def test_sfa_pcp_dcp_empty_local_prefill_joins_dcp_kv_gather() -> None:
@@ -758,13 +764,15 @@ def test_sfa_pcp_dcp_empty_local_prefill_joins_dcp_kv_gather() -> None:
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False
     handle = Mock()
-    impl._start_dcp_gather = Mock(return_value=DCPGatherContext(torch.empty(0), handle, None, (4,)))
+    impl._start_dcp_gather = Mock(  # type: ignore[method-assign]
+        return_value=DCPGatherContext(torch.empty(0), handle, None, (4,))
+    )
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.pcp_partitioned = True
     metadata.num_actual_tokens = 0
     metadata.num_prefills = 0
     metadata.pcp_has_global_prefill = True
-    metadata.dcp_context = SimpleNamespace(
+    metadata.dcp_context = SimpleNamespace(  # type: ignore[assignment]
         kv_gather_block_ids=torch.tensor([0, 2]),
         kv_gather_block_table=torch.tensor([[0, 1]]),
         gather_context=None,
@@ -777,7 +785,7 @@ def test_sfa_pcp_dcp_empty_local_prefill_joins_dcp_kv_gather() -> None:
     torch.testing.assert_close(gather_input, kv_cache[0][[0, 2]])
     assert impl._start_dcp_gather.call_args.kwargs == {"dim": 0, "split_sizes": (4,)}
     handle.wait.assert_called_once()
-    assert metadata.dcp_context.gather_context is None
+    assert metadata.dcp_context.gather_context is None  # type: ignore[union-attr]
 
 
 def test_sfa_pcp_dcp_native_cache_write_uses_full_dcp_slots():
@@ -793,7 +801,7 @@ def test_sfa_pcp_dcp_native_cache_write_uses_full_dcp_slots():
     metadata.pcp_partitioned = True
     metadata.num_prefills, metadata.num_decode_tokens, metadata.num_input_tokens = 1, 0, 2
     main_slots = torch.tensor([10, 11, 12, 13], dtype=torch.int64)
-    metadata.dcp_context = SimpleNamespace(slot_mapping=main_slots)
+    metadata.dcp_context = SimpleNamespace(slot_mapping=main_slots)  # type: ignore[assignment]
     kv, rope = torch.zeros(2, 3), torch.zeros(2, 1)
     cache = (torch.empty(1), torch.empty(1))
     group = SimpleNamespace(world_size=2)
@@ -860,7 +868,7 @@ def test_sfa_gathers_main_kv_only_when_pcp_enabled(
         ) as gather,
         patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_kv_rmsnorm_rope_cache", create=True) as write,
     ):
-        assert impl.exec_kv(kv, cos, sin, cache, slots, metadata) == (None, None)
+        assert impl.exec_kv(kv, cos, sin, cache, slots, metadata) == (None, None)  # type: ignore[type-var]
     torch.testing.assert_close(write.call_args.args[0].flatten(1), expected_values[0])
     torch.testing.assert_close(write.call_args.args[2], expected_values[1])
     torch.testing.assert_close(write.call_args.args[3], expected_values[2])
@@ -1048,7 +1056,7 @@ def _build_pcp_dcp_slot_metadata(metadata, group):
         patch.object(builder, "_build_with_metadata_view", return_value=metadata),
         patch("vllm_ascend.attention.context_parallel.sfa_cp.get_pcp_group", return_value=group),
     ):
-        return builder.build(0, common)
+        return builder.build(0, common)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -1081,7 +1089,7 @@ def test_sfa_pcp_dcp_builder_slots_match_kv_gather(rank, num_decode_tokens, num_
     metadata.pcp_has_global_prefill = global_prefill
     metadata.slot_mapping = expanded_slots[:num_tokens]
     metadata.pcp_slot_mapping = expanded_slots.flip(0)
-    metadata.dcp_context = SimpleNamespace(
+    metadata.dcp_context = SimpleNamespace(  # type: ignore[assignment]
         slot_mapping=expanded_slots,
         kv_gather_block_ids=torch.arange(2) if metadata.pcp_has_global_prefill else None,
         gather_context=None,
@@ -1099,7 +1107,7 @@ def test_sfa_pcp_dcp_builder_slots_match_kv_gather(rank, num_decode_tokens, num_
     with patch("vllm.v1.attention.ops.pcp.get_pcp_group", return_value=group):
         _, gathered_slots = _gather_prefill_cache_inputs((kv[rank],), expanded_slots, num_decode_tokens)
     torch.testing.assert_close(metadata.slot_mapping, gathered_slots)
-    assert metadata.dcp_context.slot_mapping is expanded_slots
+    assert metadata.dcp_context.slot_mapping is expanded_slots  # type: ignore[union-attr]
     assert metadata.pcp_slot_mapping is indexer_slots
     torch.testing.assert_close(expanded_slots, original_slots)
 
@@ -1151,7 +1159,7 @@ def test_native_pcp_dcp_packed_kv_preserves_gathered_payload_addresses(
     metadata.pcp_slot_mapping = expanded_slots
     metadata.cos = metadata.sin = torch.empty(len(local), rope_dim) if rope_dim else None
     metadata.attn_state = AscendAttentionState.ChunkedPrefill
-    metadata.dcp_context = SimpleNamespace(
+    metadata.dcp_context = SimpleNamespace(  # type: ignore[assignment]
         slot_mapping=expanded_slots,
         kv_gather_block_ids=torch.arange(2) if metadata.pcp_has_global_prefill else None,
         gather_context=None,
@@ -1232,7 +1240,7 @@ def test_native_pcp_dcp_packed_kv_preserves_gathered_payload_addresses(
             AscendSFAImpl.forward(impl, "layer", hidden, (cache,), metadata, torch.empty_like(hidden))
             torch.testing.assert_close(cache.view(-1, 4 + rope_dim), expected, rtol=0, atol=0)
             assert metadata.slot_mapping is write_slots
-            assert metadata.dcp_context.slot_mapping is expanded_slots
+            assert metadata.dcp_context.slot_mapping is expanded_slots  # type: ignore[union-attr]
             torch.testing.assert_close(expanded_slots, original_slots, rtol=0, atol=0)
 
 
@@ -1593,7 +1601,8 @@ def test_sfa_dcp_prefill_gathers_only_live_kernel_pages(rank, seq_len, live_page
     )
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.seq_lens = common.seq_lens
-    context = builder._build_with_metadata_view(common, lambda: metadata).dcp_context
+    metadata_view = builder._build_with_metadata_view(common, lambda: metadata)  # type: ignore[arg-type]
+    context = metadata_view.dcp_context  # type: ignore[attr-defined]
     assert context.kv_gather_block_ids.tolist() == list(range(9, 9 + live_pages))
     assert context.kv_gather_block_table[0, (seq_len - 1) // 128].item() == live_pages - 1
     if seq_len == 8 * 1152 + 1:
@@ -1670,14 +1679,14 @@ def test_sfa_dcp_metadata_keeps_standalone_kpool_addresses_local(has_kpool, use_
         patch.object(builder, "_build_block_table_replicated_view", return_value=replicated_table) as build_table,
         patch.object(builder, "_build_slot_mapping_replicated_view", return_value=replicated_slots) as build_slots,
     ):
-        metadata = builder._build_with_metadata_view(common, build_metadata)
+        metadata = builder._build_with_metadata_view(common, build_metadata)  # type: ignore[arg-type]
 
     assert metadata.block_table is (replicated_table if expect_replicated else local_table)
     assert metadata.slot_mapping is (replicated_slots if expect_replicated else slots)
     assert build_table.call_count == build_slots.call_count == int(expect_replicated)
-    assert metadata.dcp_context.block_table is local_table
-    assert metadata.dcp_context.slot_mapping is slots
-    torch.testing.assert_close(metadata.dcp_context.seq_lens, common.dcp_local_seq_lens)
+    assert metadata.dcp_context.block_table is local_table  # type: ignore[attr-defined]
+    assert metadata.dcp_context.slot_mapping is slots  # type: ignore[attr-defined]
+    torch.testing.assert_close(metadata.dcp_context.seq_lens, common.dcp_local_seq_lens)  # type: ignore[attr-defined]
     assert common.block_table_tensor is original_table
     assert common.slot_mapping is slots
 
@@ -1730,7 +1739,7 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
         patch.object(builder, "_build_slot_mapping_replicated_view", return_value=slots),
         patch.object(builder, "_build_compact_kv_gather_metadata", return_value=(torch.arange(4), blocks)) as gather,
     ):
-        result = builder._build_with_metadata_view(common, lambda: metadata)
+        result = builder._build_with_metadata_view(common, lambda: metadata)  # type: ignore[arg-type]
     num_decodes = sum(q <= 3 for q in query_lens) if is_consumer and not is_producer and recompute else 0
     assert result.num_decodes == num_decodes
     assert result.num_prefills == 2 - num_decodes
@@ -1793,7 +1802,7 @@ def test_sfa_dcp_slot_mapping_matches_parallel_layout(pcp_enabled, local_prefill
     metadata.num_prefills = int(local_prefill)
     metadata.pcp_has_global_prefill = global_prefill
     full_slots = torch.tensor([3200, -1, 3201, -1], dtype=torch.int32)
-    metadata.dcp_context = SimpleNamespace(slot_mapping=full_slots)
+    metadata.dcp_context = SimpleNamespace(slot_mapping=full_slots)  # type: ignore[assignment]
     metadata.slot_mapping = torch.tensor([3200, 3201, -1], dtype=torch.int32)
 
     result = impl._get_sfa_kv_slot_mapping(metadata)
@@ -1896,8 +1905,8 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
     ):
         _run_fused_forward(impl, hidden, cache, slots.flatten(), metadata)
     assert preprocess.call_args.kwargs["hidden_states"].data_ptr() == hidden.data_ptr()
-    assert impl._execute_sparse_flash_attention_process.call_args.args[0] is output[1]
-    assert impl._execute_sparse_flash_attention_process.call_args.args[1] is output[2]
+    assert impl._execute_sparse_flash_attention_process.call_args.args[0] is output[1]  # type: ignore[attr-defined]
+    assert impl._execute_sparse_flash_attention_process.call_args.args[1] is output[2]  # type: ignore[attr-defined]
     # Upstream masks replicated decode copies outside rank 0, but each
     # rank must still write its locally computed decode KV to its own cache.
     torch.testing.assert_close(preprocess.call_args.kwargs["slot_mapping"], expected_local_slots)
@@ -1937,7 +1946,7 @@ def _make_sfa_split_builder(threshold: int = 1) -> AscendSFAMetadataBuilder:
     builder.kernel_block_size = 128
     builder.metadata_cls = AscendSFAMetadata
     builder.model_config = SimpleNamespace(get_head_size=lambda: 64)
-    builder.attn_mask_builder = SimpleNamespace(get_attention_mask=lambda *_: None)
+    builder.attn_mask_builder = SimpleNamespace(get_attention_mask=lambda *_: None)  # type: ignore[assignment]
     return builder
 
 
@@ -1991,6 +2000,7 @@ def test_sfa_split_counts_with_and_without_pcp(
         common.pcp_context = SimpleNamespace(
             global_batch=SimpleNamespace(is_prefilling_np=torch.tensor(flags, dtype=torch.bool))
         )
+        common.pcp_partitioned = True
         common.slot_mapping = torch.cat((local_slots, local_slots))
     with (
         patch("vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled", return_value=False),
@@ -2009,6 +2019,7 @@ def test_sfa_split_counts_with_and_without_pcp(
     )
     if use_pcp and not capture:
         common.pcp_context = None
+        common.pcp_partitioned = False
         common.slot_mapping = local_slots
         with (
             patch("vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled", return_value=False),
@@ -2039,6 +2050,7 @@ def test_sfa_pcp_metadata_keeps_global_prefill_when_local_rank_is_empty(global_h
         patch("vllm_ascend.attention.sfa_v1.get_pcp_group", return_value=group),
     ):
         common.pcp_context = context
+        common.pcp_partitioned = True
         metadata = builder.build(0, common)
         draft_metadata = builder.build_for_drafting(common, draft_index=0)
     assert metadata.num_prefills == 0
@@ -2069,6 +2081,7 @@ def test_sfa_pcp_builder_prepares_local_prolog_slots():
         patch("vllm_ascend.attention.sfa_v1.get_pcp_group", return_value=group),
     ):
         common.pcp_context = context
+        common.pcp_partitioned = True
         metadata = builder.build(0, common)
     assert metadata.num_decode_tokens == 1
     torch.testing.assert_close(metadata.pcp_prolog_local_slots, torch.tensor([0, -1, 3, -1]))
@@ -2193,7 +2206,7 @@ def test_sfa_pcp_dcp_builder_preserves_causal_multi_token_support(dcp_size):
 @pytest.mark.parametrize("mode", ["prefill", "mixed", "sharded_decode", "replicated_decode"])
 def test_sfa_pcp_nope_gathers_latent_kv_without_rope(dcp_enabled, mode):
     impl_cls = AscendSFADCPImpl if dcp_enabled else AscendSFAImpl
-    impl = impl_cls.__new__(impl_cls)
+    impl = impl_cls.__new__(impl_cls)  # type: ignore[call-overload]
     impl._sharded_indexer = False
     impl._local_topk = False
     impl.use_pcp = True
@@ -2215,7 +2228,7 @@ def test_sfa_pcp_nope_gathers_latent_kv_without_rope(dcp_enabled, mode):
     metadata.num_decode_tokens = num_decodes
     metadata.num_prefills = int(has_prefill)
     metadata.pcp_has_global_prefill = has_prefill
-    metadata.dcp_context = SimpleNamespace(slot_mapping=slots)
+    metadata.dcp_context = SimpleNamespace(slot_mapping=slots)  # type: ignore[assignment]
     group = SimpleNamespace(all_gather=Mock(side_effect=lambda values, dim: torch.cat((values, values + 10), dim)))
     group.world_size = 2
     cache = torch.full((1, 5, 1, 2), -99.0)
@@ -2398,7 +2411,10 @@ def test_sfa_replicated_draft_does_not_initialize_pcp_from_physical_group(tag):
         impl, loader_calls, group_calls = _make_initialized_sfa_impl(2, 1)
     assert not impl.use_pcp
     assert impl.is_pcp_decode_sharded
-    assert not sparse_mla.needs_pcp_kv_gather(SimpleNamespace(pcp_partitioned=False), impl.is_pcp_decode_sharded)
+    assert not sparse_mla.needs_pcp_kv_gather(
+        SimpleNamespace(pcp_partitioned=False),  # type: ignore[arg-type]
+        impl.is_pcp_decode_sharded,
+    )
     assert loader_calls == group_calls == 0
     assert impl._parallel_o_proj is None
 
@@ -2530,7 +2546,9 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     )
     impl._compose_sfa_kv_cache = Mock(return_value=cache)
     impl._get_indexer_attn_metadata = Mock(
-        return_value=SimpleNamespace(kv_gather_block_ids=metadata.dcp_context.kv_gather_block_ids)
+        return_value=SimpleNamespace(  # type: ignore[union-attr]
+            kv_gather_block_ids=metadata.dcp_context.kv_gather_block_ids,  # type: ignore[union-attr]
+        )
     )
     impl.fused_qkv_a_proj = lambda value: (torch.ones(value.shape[0], 3),)
     impl.q_a_layernorm = lambda value: value
@@ -2614,5 +2632,5 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     if pcp_enabled:
         expected.append(OProjectionMode.FULL_WEIGHT if has_prefill else OProjectionMode.LOCAL_WEIGHT)
     assert events == expected
-    assert metadata.dcp_context.gather_context is None
+    assert metadata.dcp_context.gather_context is None  # type: ignore[union-attr]
     torch.testing.assert_close(output, torch.full((2, 1), 3.0 if num_actual_tokens else 0.0))

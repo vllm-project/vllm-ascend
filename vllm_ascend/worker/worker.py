@@ -582,6 +582,9 @@ class NPUWorker(GPUWorker):
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.shutdown()
 
+        if not vllm_version_is("0.35.0"):
+            if (staging_executor := self._staging_executor) is not None:
+                staging_executor.shutdown(wait=False, cancel_futures=True)
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
