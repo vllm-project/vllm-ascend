@@ -161,7 +161,7 @@ def test_spawn_target_installs_patches_before_plugins(monkeypatch):
     import vllm_ascend
     from vllm_ascend.patch.platform import patch_preload
 
-    order = []
+    order: list[str | tuple[str, tuple, dict]] = []
     monkeypatch.setattr(vllm_ascend, "_ensure_global_patch", lambda: order.append("global patches"))
     monkeypatch.setattr(patch_preload, "apply_preload_patch", lambda: order.append("device adapters"))
     monkeypatch.setattr(vllm.plugins, "load_general_plugins", lambda: order.append("plugins"))
