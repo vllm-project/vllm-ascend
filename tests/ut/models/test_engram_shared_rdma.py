@@ -856,6 +856,7 @@ def test_worker_continues_cleanup_when_reader_close_fails(rdma):
 
     namespace: dict[str, Any] = {
         "vllm_version_is": vllm_version_is,
+        "torch": torch,
         "AscendEplbState": type("AscendEplbState", (), {}),
         "ensure_kv_transfer_shutdown": lambda: events.append("kv"),
         "ensure_ec_transfer_shutdown": lambda: events.append("ec"),
