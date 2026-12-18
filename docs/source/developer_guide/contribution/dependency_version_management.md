@@ -12,7 +12,7 @@ is installed from. The example versions below follow the pins on the development
 | torch-npu | 2.13.0.post1+dev20261216 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
 | torchvision / torchaudio | 0.28.0 / 2.11.0 | `requirements.txt` | PyTorch CPU index (images), PyPI (CI) |
 | triton-ascend | 3.6.0+dev20261215 | `requirements.txt`<br>`pyproject.toml` `[build-system]`<br>`.github/workflows/_selected_tests.yaml`<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
-| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261213 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
+| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261218 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
 | mindie-motor-coord | 3.3.0.dev20261207 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
 | flash-linear-attention-npu (FLA) | 26.11.0.dev20261210 | Image build —<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`<br>PR —<br>`.github/workflows/_selected_tests.yaml`<br>`_selected_tests_upstream.yaml`<br>`schedule_e2e_upstream_test.yaml`<br>main2main —<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly>; the nightly build is published as `26.11.0.dev20261210+<commit>` for both x86_64 and aarch64; pin with `==26.11.0.dev20261210` (PEP 440 ignores the local version; `===` would require the full `+<commit>` string), and pip selects the matching wheel |
 | flashinfer-ascend-a2, flashinfer-ascend-a3 | 0.1.0b3 | `ARG FLASHINFER_ASCEND_VERSION` in `Dockerfile`, `Dockerfile.openEuler`, `Dockerfile.a3`, `Dockerfile.a3.openEuler`<br>`.github/workflows/_selected_tests.yaml`, `_selected_tests_upstream.yaml`, `schedule_e2e_upstream_test.yaml`, `schedule_main2main.yaml` | Ascend nightly index <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> (Linux aarch64 and x86_64 wheels) |
@@ -39,8 +39,8 @@ file. The `-` lines use the example versions from the table; replace
 -torchvision==0.28.0
 -torchaudio==2.11.0
 -triton-ascend===3.6.0+dev20261215
--memfabric-hybrid===1.5.0.dev20261213
--memcache-hybrid===1.5.0.dev20261213
+-memfabric-hybrid===1.5.0.dev20261218
+-memcache-hybrid===1.5.0.dev20261218
 +torch==<new-version>
 +torch-npu==<new-version>
 +torchvision==<compatible-torchvision-version>
@@ -55,8 +55,8 @@ file. The `-` lines use the example versions from the table; replace
 ```diff
 -    "torch-npu==2.13.0.post1+dev20261216",
 -    "torch==2.13.0+cpu",
--    "memfabric-hybrid===1.5.0.dev20261213",
--    "memcache-hybrid===1.5.0.dev20261213",
+-    "memfabric-hybrid===1.5.0.dev20261218",
+-    "memcache-hybrid===1.5.0.dev20261218",
 -    "triton-ascend===3.6.0+dev20261215"
 +    "torch-npu==<new-version>",
 +    "torch==<new-version>",
