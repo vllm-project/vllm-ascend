@@ -17,7 +17,13 @@ import torch_npu
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.step5.ops.generic_block_sparse_attention import (
+    gbsa_expected_counts,
+    gbsa_sparse_attention,
+    gbsa_sparse_attention_metadata,
+)
 from vllm_ascend.models.step5.ops.indexer_region_score import indexer_score_topk
+from vllm_ascend.models.step5.summary_cache import bind_int8_summary_cache
 from vllm_ascend.ops.triton.step5.indexer_qkz_norm_rope import fused_indexer_qkz_norm_rope
 from vllm_ascend.ops.triton.step5.quantization import quantize_step5_indexer_query
 from vllm_ascend.ops.triton.step5.summary_update import (
@@ -38,10 +44,6 @@ CAPACITY = 16
 
 
 def _quantize_reference(values):
-    if not values.numel():
-        return torch.empty_like(values, dtype=torch.int8, device="cpu"), torch.empty(
-            values.shape[:-1], dtype=torch.float16
-        )
     vector = values.ndim == 1
     source = values.unsqueeze(0) if vector else values
     quantized, scale = torch_npu.npu_dynamic_quant(source.contiguous().npu(), dst_type=torch.int8)
@@ -49,15 +51,20 @@ def _quantize_reference(values):
     return (quantized[0], scale[0]) if vector else (quantized, scale)
 
 
-@pytest.mark.parametrize("shape", [(0, 4, PROXY), (1, 1, PROXY), (1, 17, PROXY), (129, 4, PROXY)])
+def test_empty_query():
+    codes, scales = quantize_step5_indexer_query(torch.empty((0, 4, PROXY), dtype=torch.bfloat16, device="npu"))
+    assert codes.shape == (0, 4, PROXY) and codes.dtype == torch.int8
+    assert scales.shape == (0, 4) and scales.dtype == torch.float16
+
+
+@pytest.mark.parametrize("shape", [(1, 1, PROXY), (1, 17, PROXY), (129, 4, PROXY)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_query_dynamic_quant(shape, dtype):
     generator = torch.Generator().manual_seed(27)
     # Noncontiguous final-dimensional view exercises the wrapper copy.
     backing = torch.randn((*shape[:-1], 2 * PROXY), generator=generator).to(dtype)
     query = backing[..., ::2]
-    if query.numel():
-        query.reshape(-1, PROXY)[0].zero_()
+    query.reshape(-1, PROXY)[0].zero_()
     expected, expected_scale = _quantize_reference(query)
     actual, actual_scale = quantize_step5_indexer_query(backing.npu()[..., ::2])
     assert actual.dtype == torch.int8 and actual_scale.dtype == torch.float16
@@ -189,6 +196,12 @@ def _bf16_norm_rope_reference(q, k, z, qw, kw, kb, cache, positions, heads):
     return rope(qn), rope(kn), z
 
 
+def _rope_cache(dtype):
+    inv_freq = 1 / (1e7 ** (torch.arange(0, 32, 2).float() / 32))
+    angles = torch.arange(64).float()[:, None] * inv_freq[None, :]
+    return torch.cat((angles.cos(), angles.sin()), dim=-1).to(dtype)
+
+
 @pytest.mark.parametrize("heads", [1, 4, 16])
 @pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -199,9 +212,7 @@ def test_indexer_input_precision_output_before_int8(heads, position_dtype, dtype
     qw = (torch.randn(PROXY, generator=generator) * 0.1).to(dtype)
     kw = (torch.randn(PROXY, generator=generator) * 0.1 + 1).to(dtype)
     kb = (torch.randn(PROXY, generator=generator) * 0.1).to(dtype)
-    inv_freq = 1 / (1e7 ** (torch.arange(0, 32, 2).float() / 32))
-    angles = torch.arange(64).float()[:, None] * inv_freq[None, :]
-    cache = torch.cat((angles.cos(), angles.sin()), dim=-1).to(dtype)
+    cache = _rope_cache(dtype)
     positions = torch.arange(7, 7 + tokens, dtype=position_dtype)
 
     def split(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -235,6 +246,156 @@ def test_indexer_input_precision_output_before_int8(heads, position_dtype, dtype
         assert difference.max() <= maximum
     torch.testing.assert_close(actual[2].cpu(), expected[2], rtol=0, atol=0)
     torch.testing.assert_close(positions_npu.cpu(), positions, rtol=0, atol=0)
+
+
+def _make_verify_attention(positions, table, starts, lengths):
+    """Schedule the two-token GBSA step once outside capture, as the metadata builder does."""
+    heads, dim = 8, 192
+    cu_q = starts.long()
+    counts = gbsa_expected_counts(positions, groups=1, region_size=REGION, topk=1)
+    metadata = gbsa_sparse_attention_metadata(
+        counts,
+        num_heads=heads,
+        num_kv_groups=1,
+        head_dim=dim,
+        region_size=REGION,
+        topk=1,
+        cu_seqlens_q=cu_q,
+        seqused_kv=lengths,
+        max_query_len=2,
+        max_pages=1,
+        page_size=PAGE_TOKENS,
+    )
+    # Equal logits make GBSA average the selected eight values and one zero at position 16.
+    query = torch.zeros((2, heads, dim), dtype=torch.bfloat16, device="npu")
+    keys = query.new_zeros((1, PAGE_TOKENS, 1, dim))
+    values = torch.zeros_like(keys)
+    values[:, :REGION] = -1
+    values[:, REGION : 2 * REGION] = 1
+
+    def attend(ids):
+        return gbsa_sparse_attention(
+            query,
+            keys,
+            values,
+            ids,
+            positions,
+            table,
+            cu_q,
+            lengths,
+            metadata,
+            num_kv_groups=1,
+            region_size=REGION,
+            softmax_scale=dim**-0.5,
+        )
+
+    return attend
+
+
+@torch.inference_mode()
+def test_step5_int8_verify_graph_replays_summary_and_attention():
+    """Position 15 closes region 1, which first competes with region 0 at position 16."""
+    dtype = torch.bfloat16
+    positions = torch.tensor([15, 16], dtype=torch.int64, device="npu")
+    starts = torch.tensor([0, 2], dtype=torch.int32, device="npu")
+    lengths = torch.tensor([17], dtype=torch.int32, device="npu")
+    table = torch.tensor([[0]], dtype=torch.int32, device="npu")
+    bases = torch.zeros_like(positions)
+    attend = _make_verify_attention(positions, table, starts, lengths)
+    backing = torch.zeros((1, 1, REGIONS_PER_PAGE, REGION_BYTES), dtype=torch.uint8, device="npu")
+    summary = bind_int8_summary_cache(backing)
+    summary.mean[0, 0, 32:34] = 1
+    summary.scale[0, 0] = 1
+    ring = torch.zeros((CAPACITY, 2 * PROXY), dtype=dtype, device="npu")
+
+    # Four nonzero entries give mean 0 and variance 1. K has a large gain on
+    # channel 32 and a tiny bias on 33. Seven zero ring rows divide it by 8.
+    raw = torch.zeros((2, 5, PROXY), dtype=dtype, device="npu")
+    raw[:, :4, 0] = 8
+    raw[:, :4, 1:3] = -8
+    zeros = torch.zeros(PROXY, dtype=dtype, device="npu")
+    kw, kb = torch.zeros_like(zeros), torch.zeros_like(zeros)
+    kw[32], kb[33] = 2.0**24, 2.0**-16
+    qkz = raw[:, :4].view(2, 4 * PROXY), raw[:, 4], raw.new_zeros((2, PROXY))
+    rope = _rope_cache(dtype).npu()
+
+    def prepare(channel):
+        raw[:, :4, 32:34].zero_()
+        raw[:, :4, channel] = 8
+        if channel == 32:
+            raw[:, 4].copy_(raw[:, 0])
+        else:
+            raw[:, 4].zero_()
+        backing[0, 0, 1].fill_(0xA5)  # Each replay must rewrite the full summary row.
+
+    def run():
+        q, k, logits = fused_indexer_qkz_norm_rope(
+            *qkz,
+            zeros,
+            kw,
+            rope,
+            positions,
+            kb,
+            head_dim=PROXY,
+            num_q_heads=4,
+            num_k_heads=1,
+            rotary_dim=32,
+            q_output_dtype=dtype,
+        )
+        codes, scales = quantize_step5_indexer_query(q.view(2, 4, PROXY))
+        update_verify(
+            k.unsqueeze(1),
+            logits.unsqueeze(1),
+            positions,
+            starts,
+            lengths,
+            bases,
+            summary.mean,
+            ring,
+            CAPACITY,
+            mean_scale=summary.scale,
+        )
+        ids = indexer_score_topk(
+            codes.unsqueeze(1),
+            scales.float().unsqueeze(1) * 0.5,
+            summary.mean.unsqueeze(2),
+            table,
+            starts,
+            lengths,
+            max_region_len=REGIONS_PER_PAGE,
+            topk=1,
+            summary_scale=summary.scale,
+        )
+        return codes, scales, backing, ids, attend(ids)
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.stream(stream):
+            expected = {}
+            for channel, code, scale, winner in ((32, 127, 65504.0, 1), (33, 32, 2**-24, 0)):
+                prepare(channel)
+                expected[channel] = tuple(t.cpu() for t in run())
+                *_, ids, output = expected[channel]
+                assert summary.mean[0, 1, channel].cpu().item() == code
+                assert summary.scale[0, 1, 0].cpu().item() == scale
+                assert ids.tolist() == [[0], [winner]]
+                value = 8 / 9 if winner else -8 / 9
+                assert (output[1].float() - value).abs().max() < 0.01
+            prepare(32)
+        torch.npu.synchronize()
+        with torch.npu.graph(graph, stream=stream):
+            captured = run()
+        for channel in (32, 33, 32):
+            prepare(channel)
+            torch.npu.synchronize()
+            graph.replay()
+            torch.npu.synchronize()
+            torch.testing.assert_close(tuple(t.cpu() for t in captured), expected[channel], rtol=0, atol=0)
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
 
 
 def _summary_fixture(operation, weighted):

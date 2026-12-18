@@ -32,7 +32,9 @@ def bind_int8_summary_cache(cache: torch.Tensor) -> Int8Step5SummaryCache:
         raise ValueError("INT8 Step5 summary pages must have shape [pages, 1, regions, 288].")
     if cache.stride(-1) != 1 or cache.stride(-2) != INT8_SUMMARY_ROW_BYTES:
         raise ValueError("INT8 summary rows must be contiguous within each managed page.")
-    if cache.stride(0) % SCALE_STORAGE_BYTES or cache.storage_offset() % SCALE_STORAGE_BYTES:
+    if cache.stride(0) < cache.shape[2] * INT8_SUMMARY_ROW_BYTES:
+        raise ValueError("INT8 summary pages must not overlap.")
+    if cache.stride(0) % SCALE_STORAGE_BYTES or cache.data_ptr() % SCALE_STORAGE_BYTES:
         raise ValueError("INT8 summary pages must be aligned to 32-byte store blocks.")
     rows = cache[:, 0]
     mean = rows[..., :SUMMARY_DIM].view(torch.int8)

@@ -58,8 +58,9 @@ scale store block. Both views alias the same KV allocation, including the
 physical page ID, prefix-cache lifetime, copy/transfer and recycling.
 
 For 128 tokens per page and 8 tokens per region, a summary page grows from
-4096 to 4608 bytes. The planner uses the modified `FullAttentionSpec` and
-accounts for those bytes. Main attention KV and ring geometry are unchanged.
+4096 to 4608 bytes. The summary layer's `get_kv_cache_config` retains the
+upstream manager and sets the A3 row width before the worker plans the
+allocation. Main attention KV and ring geometry are unchanged.
 The data and scale views must not be repacked independently after binding.
 
 ## Decomposed Indexer
@@ -82,8 +83,8 @@ With positive query and summary scales, the score formula is
 This preserves the intended signed-weight/ReLU ordering. FP32 multiplication
 and reduction order can differ from the original fused implementation.
 
-Working tiles are at most 32 queries by 4096 regions. No full
-`tokens * heads * all_regions * proxy_dim` intermediate is materialized.
+Working tiles are at most 32 queries by 4096 regions. All tiles in one
+call reuse the token indices, region offsets and unit matmul scale.
 The output remains INT32 `[groups * tokens, topk]`, with ascending logical
 region IDs and `-1` tail padding. A token's current region is excluded.
 Equal scores select the smaller logical ID, without perturbing scores by
@@ -94,9 +95,14 @@ on the host. Graph replay uses a static bound and device-side masking.
 
 ## Validation
 
-The single-card tests compare in-range quantization with CANN DynamicQuant,
-check extreme rows against explicit codes and scales, and feed completed
-summaries to TopK. They also cover graph replay with changed inputs. Run on A3 with:
+The CPU regression in `tests/ut/models/test_step5_kv_cache_binding.py` checks
+the worker's layer configuration, allocation and binding for A3 and A5.
+
+The single-card tests compare in-range quantization with CANN DynamicQuant
+and check extreme rows against explicit codes and scales. The two-token
+verify test captures norm/RoPE, query quantization, a summary write, TopK
+and GBSA. It compares A/B/A graph replays with eager execution as the
+winning region changes. Run on A3 with GBSA available.
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_step5_int8_quantization.py

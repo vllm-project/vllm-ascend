@@ -7,7 +7,6 @@ Run standalone with --confcutdir=tests/ut/models on a CPU-only machine.
 """
 
 import ast
-from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -70,7 +69,7 @@ def test_whole_page_copy_and_recycle_include_scale():
     assert torch.all(cache.mean[1] == 17) and torch.all(cache.scale[1] == 0.25)
 
 
-@pytest.mark.parametrize("kind", ["dtype", "width", "row_stride", "page_stride", "offset"])
+@pytest.mark.parametrize("kind", ["dtype", "width", "row_stride", "page_stride", "overlap", "offset"])
 def test_reject_unsafe_summary_backing(kind):
     raw = torch.zeros(20000, dtype=torch.uint8)
     pages = raw[:9216].view(2, 1, 16, 288)
@@ -82,64 +81,12 @@ def test_reject_unsafe_summary_backing(kind):
         pages = torch.as_strided(raw, (2, 1, 16, 288), (6000, 4800, 300, 1))
     elif kind == "page_stride":
         pages = torch.as_strided(raw, (2, 1, 16, 288), (4609, 4608, 288, 1))
+    elif kind == "overlap":
+        pages = torch.as_strided(raw, (2, 1, 16, 288), (4576, 4608, 288, 1))
     else:
         pages = torch.as_strided(raw, (2, 1, 16, 288), (4608, 4608, 288, 1), storage_offset=1)
     with pytest.raises((TypeError, ValueError)):
         cache_scope()["bind_int8_summary_cache"](pages)
-
-
-@dataclass(frozen=True)
-class Spec:
-    block_size: int = 128
-    head_size: int = 256
-    num_kv_heads: int = 1
-    head_size_v: int = 0
-    dtype: torch.dtype = torch.uint8
-    tokens_per_state: int = 8
-
-    @property
-    def page_size_bytes(self):
-        return self.block_size // self.tokens_per_state * self.head_size
-
-
-class BaseSummaryLayer:
-    def __init__(self, *, prefix, target_impl, static_forward_context):
-        self.layer_name = prefix
-        self._target_impl = target_impl
-
-    def get_kv_cache_spec(self, config):
-        return Spec()
-
-    def bind_kv_cache(self, cache):
-        self.kv_cache = cache
-        self._target_impl.summary_cache = SimpleNamespace(mean=cache[:, 0])
-
-
-@pytest.mark.parametrize("dtype, row_bytes", [("int8", 288), ("fp8", 256)])
-def test_production_layer_spec_and_bind(dtype, row_bytes):
-    scope = cache_scope()
-    scope.update(
-        Step5SparseSummaryCacheLayer=BaseSummaryLayer,
-        replace=replace,
-        get_current_hardware_profile=lambda: SimpleNamespace(step5_indexer_dtype=dtype),
-    )
-    cls = load_node(SOURCES / "sparse_attention.py", "AscendStep5SparseSummaryCacheLayer", scope)
-    target = SimpleNamespace()
-    layer = cls(prefix="model.layer.sparse_summary_cache", target_impl=target, static_forward_context={})
-    spec = layer.get_kv_cache_spec(None)
-    assert spec == replace(Spec(), head_size=row_bytes)
-    assert spec.page_size_bytes == 16 * row_bytes
-    backing = torch.zeros((2, 1, 16, row_bytes), dtype=torch.uint8)
-    layer.bind_kv_cache(backing)
-    assert layer.kv_cache is backing
-    assert target.summary_layer_name == layer.layer_name
-    if dtype == "int8":
-        assert target.summary_cache.mean.dtype == torch.int8
-        assert target.summary_cache.scale.dtype == torch.float16
-        assert target.summary_cache.scale.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
-    else:
-        assert target.summary_cache.mean.dtype == torch.uint8
-        assert not hasattr(target.summary_cache, "scale")
 
 
 @pytest.mark.parametrize("dtype", ["int8", "fp8"])

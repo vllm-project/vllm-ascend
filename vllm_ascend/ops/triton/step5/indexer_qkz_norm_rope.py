@@ -21,12 +21,9 @@ Numerical contract:
   pairs (pair layout: dims i and i + rotary_dim // 2), angles read from the
   a single caller-provided ``[cos | sin]`` cache (``cos_sin_cache``),
   rows indexed by ``positions``.
-- index_q is stored as float8_e4m3fn: its only consumer (the fused indexer
-  scoring, ``indexer_score_topk``) wants fp8, so the quantization rides
-  along with the norm+rope store instead of a separate cast at the scoring
-  entry. The
-  store rounds through the input precision first (bf16 -> e4m3), which
-  reproduces the unfused pipeline's bits up to one e4m3 ULP.
+- index_q is rounded to the input precision. A5 casts that result to
+  float8_e4m3fn at the store. A3 keeps the rounded value for the subsequent
+  per-head INT8 quantization.
 - index_k / index_z keep the input dtype (Z is a bit-exact passthrough).
 
 ``rotary_dim`` follows the module convention (the number of rotated dims at
@@ -545,9 +542,6 @@ def fused_indexer_qkz_norm_rope(
         # A3 gather lowering accepts INT32 positions. Preserve caller metadata
         # and keep this conversion on device; valid cache indices fit INT32.
         positions = positions.to(torch.int32)
-    # index_q comes out pre-quantized to e4m3: its only consumer (the fused
-    # indexer scoring) wants fp8, so the quantization rides along with the
-    # norm+rope store instead of a separate cast at the scoring entry.
 
     grid = lambda meta: (
         min(

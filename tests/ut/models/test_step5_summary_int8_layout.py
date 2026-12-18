@@ -46,22 +46,46 @@ def host_functions():
     return scope
 
 
-def _padded_cache():
-    backing = torch.zeros((2, 16, 288), dtype=torch.uint8)
+def _padded_cache(page_rows=16):
+    backing = torch.zeros((2, page_rows, 288), dtype=torch.uint8)[:, :16]
     mean = backing[..., :256].view(torch.int8)
     scale = backing[..., 256:].view(torch.float16)[..., :1]
     return backing, mean, scale
 
 
-def test_interleaved_288_byte_cache(host_functions):
-    _, mean, scale = _padded_cache()
+@pytest.mark.parametrize("page_rows", [16, 19])
+def test_interleaved_288_byte_cache(host_functions, page_rows):
+    _, mean, scale = _padded_cache(page_rows)
     result = host_functions["_summary_quantization_layout"](mean, scale)
     assert result[0] is scale
-    assert result[1:] == (288, 2304, 144, True)
-    assert host_functions["summary_layout"](mean) == (4608, 128)
+    assert result[1:] == (288, page_rows * 144, 144, True)
+    assert host_functions["summary_layout"](mean) == (page_rows * 288, 128)
 
 
-@pytest.mark.parametrize("bad_layout", ["missing", "compact", "unaligned", "short_tail"])
+def test_separate_padded_scale_plane(host_functions):
+    # Adjacent, non-overlapping planes may share one allocation.
+    backing = torch.empty(2 * 16 * 288, dtype=torch.int8)
+    mean = backing[:8192].view(2, 16, 256)
+    scale = backing[8192:].view(torch.float16).view(2, 16, 16)[..., :1]
+    result = host_functions["_summary_quantization_layout"](mean, scale)
+    assert result[1:] == (256, 256, 16, True)
+
+
+@pytest.mark.parametrize(
+    "offset, row_bytes, page_bytes", [(0, 288, 4640), (224, 288, 4640), (256, 256, 4640), (256, 288, 4608)]
+)
+def test_scale_store_overlaps_int8_data(host_functions, offset, row_bytes, page_bytes):
+    # The first scale can fit even when a later row or page hits an INT8 vector.
+    backing = torch.empty(2 * 4640, dtype=torch.int8)
+    mean = backing.as_strided((2, 16, 256), (4640, 288, 1))
+    scale = backing[offset:].view(torch.float16).as_strided((2, 16, 1), (page_bytes // 2, row_bytes // 2, 1))
+    with pytest.raises(ValueError, match="overlap"):
+        host_functions["_summary_quantization_layout"](mean, scale)
+
+
+@pytest.mark.parametrize(
+    "bad_layout", ["missing", "compact", "unaligned", "short_tail", "mean_row", "mean_page", "scale_page"]
+)
 def test_invalid_int8_scale_layout_rejected(host_functions, bad_layout):
     _, mean, scale = _padded_cache()
     if bad_layout == "missing":
@@ -71,8 +95,13 @@ def test_invalid_int8_scale_layout_rejected(host_functions, bad_layout):
     elif bad_layout == "unaligned":
         backing = torch.empty(2 * 16 * 16 + 1, dtype=torch.float16)
         scale = backing[1:].as_strided((2, 16, 1), (256, 16, 1))
-    else:
+    elif bad_layout == "short_tail":
         scale = torch.empty_strided((2, 16, 1), (256, 16, 1), dtype=torch.float16)
+    elif bad_layout == "scale_page":
+        scale = torch.empty(512, dtype=torch.float16).as_strided((2, 16, 1), (240, 16, 1))
+    else:
+        strides = (4096, 224, 1) if bad_layout == "mean_row" else (4064, 256, 1)
+        mean = torch.empty_strided((2, 16, 256), strides, dtype=torch.int8)
     with pytest.raises(ValueError):
         host_functions["_summary_quantization_layout"](mean, scale)
 

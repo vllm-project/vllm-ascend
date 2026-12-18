@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU semantic checks for the decomposed NPU INT8 region selector.
 
-Only the NPU matmul primitive is replaced by an exact integer CPU oracle.
-Production always calls torch_npu; this test does not add a CPU fallback.
+An exact integer CPU oracle replaces the NPU matmul primitive in tests.
 """
 
 import importlib.util
@@ -10,6 +9,7 @@ import math
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -26,6 +26,7 @@ def adapter(monkeypatch):
     def quant_matmul(left, right, scale, *, output_dtype):
         assert left.dtype == right.dtype == torch.int8
         assert output_dtype == torch.int32
+        assert scale.shape == (right.shape[-1],)
         assert scale.dtype == torch.float32 and torch.equal(scale, torch.ones_like(scale))
         assert left.shape[0] <= 32 and right.shape[-1] <= module._REGION_CHUNK
         calls.append((tuple(left.shape), tuple(right.shape)))
@@ -136,10 +137,20 @@ def test_cross_chunk_ties_prefer_small_logical_ids(adapter, monkeypatch):
 def test_query_and_region_chunks_match_full_reference(adapter, monkeypatch):
     module, calls = adapter
     monkeypatch.setattr(module, "_REGION_CHUNK", 256)
-    case = make_case((17, 0, 18), (4097, 0, 4100), regions=515, topk=33)
-    actual = module.indexer_score_topk(**case)
+    case = make_case((17, 0, 18), (4200, 0, 4201), regions=525, topk=33)
+    with monkeypatch.context() as patch:
+        arange = Mock(wraps=torch.arange)
+        ones = Mock(wraps=torch.ones)
+        patch.setattr(torch, "arange", arange)
+        patch.setattr(torch, "ones", ones)
+        actual = module.indexer_score_topk(**case)
     torch.testing.assert_close(actual, golden(case), rtol=0, atol=0)
+    assert (actual >= 512).any(), "The final partial tile must contribute selected IDs"
     assert len(calls) == 6
+    # Two query tiles and three region tiles, including both partial tails,
+    # share a single pair of index ranges and a single matmul scale.
+    assert arange.call_count == 2
+    assert ones.call_count == 1
 
 
 def test_invalid_pages_score_zero_and_future_regions_are_excluded(adapter):

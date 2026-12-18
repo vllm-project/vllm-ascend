@@ -302,8 +302,9 @@ def _summary_quantization_layout(mean: torch.Tensor, mean_scale: torch.Tensor | 
     """Validate cache metadata without reading device values.
 
     INT8 summaries own one 32-byte FP16 scale block per region, including its
-    padding. Only the first scale is exposed; the other fifteen are written as
-    zeros on a close. FP8 callers keep their original cache layout and ABI.
+    padding. The block must follow the INT8 vector in each row or live in
+    a disjoint scale buffer. Only the first scale is exposed; the remaining
+    lanes are zeroed on a close. FP8 callers keep their original layout.
     """
     if mean.ndim != 3 or mean.shape[-1] != PROXY_DIM or mean.stride(-1) != 1:
         raise ValueError("Step5 summary cache must be [pages, regions, 256] with contiguous rows")
@@ -317,23 +318,37 @@ def _summary_quantization_layout(mean: torch.Tensor, mean_scale: torch.Tensor | 
         raise ValueError("INT8 summary cache requires an FP16 mean_scale cache")
     if mean_scale.shape != (*mean.shape[:2], 1) or mean_scale.device != mean.device:
         raise ValueError("mean_scale must be [pages, regions, 1] on the summary device")
-    if mean_scale.stride(-1) != 1 or mean_scale.stride(1) < 16:
+    pages, regions, _ = mean.shape
+    page, row, _ = mean.stride()
+    scale_page, scale_row, scale_lane = mean_scale.stride()
+    mean_ptr, scale_ptr = mean.data_ptr(), mean_scale.data_ptr()
+    if scale_lane != 1 or scale_row < 16:
         raise ValueError("Each summary region must own at least 16 contiguous FP16 scale elements")
-    if mean_scale.data_ptr() % 32 or any(stride % 16 for stride in mean_scale.stride()[:2]):
+    if scale_ptr % 32 or scale_page % 16 or scale_row % 16:
         raise ValueError("Summary scale blocks and page/region strides must be 32-byte aligned")
-    if mean.data_ptr() % 32 or any(stride % 32 for stride in mean.stride()[:2]):
+    if mean_ptr % 32 or page % 32 or row % 32:
         raise ValueError("INT8 summary rows and page/region strides must be 32-byte aligned")
-    if mean.stride(1) < PROXY_DIM or mean.stride(0) < mean.shape[1] * mean.stride(1):
+    if row < PROXY_DIM or page < regions * row:
         raise ValueError("INT8 summary pages and rows must not overlap")
-    if mean_scale.stride(0) < mean_scale.shape[1] * mean_scale.stride(1):
+    if scale_page < regions * scale_row:
         raise ValueError("Summary scale pages must not overlap")
-    if mean_scale.numel():
-        last_block_end = (mean_scale.shape[0] - 1) * mean_scale.stride(0)
-        last_block_end += (mean_scale.shape[1] - 1) * mean_scale.stride(1) + 16
-        storage_elements = mean_scale.untyped_storage().nbytes() // mean_scale.element_size()
-        if mean_scale.storage_offset() + last_block_end > storage_elements:
+    if pages and regions:
+        itemsize = mean_scale.element_size()
+        scale_end = (pages - 1) * scale_page + (regions - 1) * scale_row + 16
+        if (mean_scale.storage_offset() + scale_end) * itemsize > mean_scale.untyped_storage().nbytes():
             raise ValueError("mean_scale storage must include the final region's complete 32-byte scale block")
-    return mean_scale, mean.stride(1), mean_scale.stride(0), mean_scale.stride(1), True
+        # A shared row is safe only when both views advance together in bytes
+        # and the entire scale store fits after the INT8 vector on every row.
+        interleaved = (
+            scale_page * itemsize == page
+            and scale_row * itemsize == row
+            and PROXY_DIM <= scale_ptr - mean_ptr <= row - 32
+        )
+        if not interleaved:
+            mean_end = (pages - 1) * page + (regions - 1) * row + PROXY_DIM
+            if scale_ptr < mean_ptr + mean_end and mean_ptr < scale_ptr + scale_end * itemsize:
+                raise ValueError("Summary scale stores must not overlap INT8 data")
+    return mean_scale, row, scale_page, scale_row, True
 
 
 def update_decode(key, z, slots, positions, ring_base, mean, ring, capacity, *, mean_scale=None):

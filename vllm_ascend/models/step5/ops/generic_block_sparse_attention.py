@@ -9,7 +9,7 @@ Contract parity with the previous pack + Triton chain:
 
 - ``ids`` is the ``indexer_score_topk`` output: ``[G*T, topk]`` int32 logical
   region ids, ascending, ``-1`` tail padding, current region NOT included
-  (the fused indexer's mask3 bound keeps it out of the top-k pool).
+  (both indexers exclude it from the causal history).
 - The current region ``floor(position / region_size)`` is appended here into
   a ``topk + 1`` wide tensor at slot ``count`` -- the same slot the Triton
   pack kernels (``decode_pack_from_ids`` / ``prefill_pack_from_ids``) used
@@ -74,9 +74,9 @@ def gbsa_expected_counts(
     region_size: int,
     topk: int,
 ) -> torch.Tensor:
-    """Live block counts the fused path yields for these positions.
+    """Live block counts for these positions on both indexer paths.
 
-    The fused indexer fills exactly ``min(top_k, floor(pos / region_size))``
+    The indexer fills exactly ``min(top_k, floor(pos / region_size))``
     slots per row (its mask3 pool is the regions strictly below the current
     one) and the current-region append adds one more, so the per-row count is
     ``min(topk, floor(pos / region_size)) + 1`` -- a function of the position

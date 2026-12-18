@@ -444,10 +444,8 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
             self.rope_cos = None
             self.rope_sin = None
 
-        # Upstream ring/summary layers, reused verbatim: the summary page
-        # (one FP8 summary per closed region, sharing this layer's block
-        # ids) and the per-request CSA tail ring (deterministic slot
-        # addressing derived from the block table).
+        # The summary layer owns one row per closed region, including the
+        # scale on A3. The per-request ring keeps the open region's K/Z rows.
         self.sparse_summary_cache = AscendStep5SparseSummaryCacheLayer(
             prefix=f"{prefix}.attn.sparse_summary_cache",
             target_impl=self.impl,

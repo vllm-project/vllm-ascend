@@ -5,21 +5,9 @@ The INT8 path uses bounded NPU matmul/gather/reduction/selection operations.
 Its FP16 summary scales travel with the paged summary; query scales have
 already been folded into the signed FP32 head weights by the producer.
 
-Wraps ``indexer_region_score`` from ops-transformer, which fuses region
-scoring, causal masking (mask_mode=3) and TopK selection with ascending
-logical-id sort (``top_k`` + ``sort_mode=1``) into a single operator call.
-
-The operator returns ``(scores [G,T,R], ids [G,T,top_k])`` and allocates
-the INT32 id output itself (ascending logical region ids, ``-1`` padded).
-With ``top_k > 0`` the causal path prunes K macros per request -- regions
-beyond a row's visible range are neither fetched nor scored nor written --
-so the masked score columns and the ``[max_region_len, R_out)`` tail are
-**unspecified**; only the visible candidates' scores are guaranteed and
-must be the only columns consumed as scores. The operator performs **no**
-physical-page mapping, current-region append or metadata packing — those
-stay in the Triton pack kernels (``_decode_pack_kernel`` /
-``_append_current_region_kernel``), whose ``ids [rows, topk]`` input
-contract is satisfied by a zero-copy reshape of the operator output.
+The FP8 path calls the fused ``npu_indexer_region_score.ids_out`` operator.
+Both paths select only visible history and return ascending logical region
+IDs with ``-1`` padding. GBSA appends the current region before attention.
 """
 
 from __future__ import annotations
@@ -122,10 +110,19 @@ def _indexer_score_topk_int8(
     if tokens == 0 or requests == 0 or max_region_len == 0 or topk == 0:
         return output.permute(1, 0, 2).reshape(groups * tokens, topk)
     scales = summary_scale.reshape(pages, summaries_per_page)
+    # Reuse token slices and one region tile across all query chunks. Keep
+    # the base offsets immutable so each query chunk starts at region zero.
+    all_token_ids = torch.arange(tokens, device=index_q.device, dtype=torch.int64)
+    tile_size = min(max_region_len, _REGION_CHUNK)
+    region_offsets = torch.arange(tile_size, device=index_q.device, dtype=torch.int64)
+    region_buffer = torch.empty_like(region_offsets) if max_region_len > tile_size else None
+    matmul_scale = (
+        torch.ones(tile_size, dtype=torch.float32, device=index_q.device) if pages > 0 and columns > 0 else None
+    )
     for query_start in range(0, tokens, _QUERY_CHUNK):
         query_end = min(query_start + _QUERY_CHUNK, tokens)
         count = query_end - query_start
-        token_ids = torch.arange(query_start, query_end, device=index_q.device, dtype=torch.int64)
+        token_ids = all_token_ids[query_start:query_end]
         # Right-boundary ownership skips zero-length requests without reading
         # cu_seq_lens on the host. This temporary is bounded by 32 x N.
         owners = (token_ids[:, None] >= cu_seq_lens[None, 1:]).sum(dim=-1)
@@ -141,12 +138,15 @@ def _indexer_score_topk_int8(
         carry_scores = torch.full((count, groups, topk), -float("inf"), dtype=torch.float32, device=index_q.device)
         carry_ids = torch.full((count, groups, topk), -1, dtype=torch.int32, device=index_q.device)
         for region_start in range(0, max_region_len, _REGION_CHUNK):
-            region_end = min(region_start + _REGION_CHUNK, max_region_len)
-            regions = torch.arange(region_start, region_end, device=index_q.device, dtype=torch.int64)
+            width = min(_REGION_CHUNK, max_region_len - region_start)
+            regions = region_offsets[:width]
+            if region_start:
+                assert region_buffer is not None
+                regions = torch.add(regions, region_start, out=region_buffer[:width])
             causal = regions[None, :] < visible[:, None]
             logical_pages = torch.div(regions, summaries_per_page, rounding_mode="floor")
             offsets = regions % summaries_per_page
-            if pages > 0 and columns > 0:
+            if matmul_scale is not None:
                 physical = block_table[safe_owners[:, None], logical_pages.clamp(max=columns - 1)[None, :]]
                 mapped = (logical_pages[None, :] < columns) & (physical >= 0) & (physical < pages)
                 mapped = mapped & causal
@@ -161,19 +161,17 @@ def _indexer_score_topk_int8(
                 dot = torch_npu.npu_quant_matmul(
                     query,
                     keys.transpose(-1, -2).contiguous(),
-                    torch.ones(region_end - region_start, dtype=torch.float32, device=index_q.device),
+                    matmul_scale[:width],
                     output_dtype=torch.int32,
                 )
-                dot = dot.reshape(count, groups, heads, region_end - region_start).to(torch.float32)
+                dot = dot.reshape(count, groups, heads, width).to(torch.float32)
                 scores = (dot.relu() * head_weights * head_scale).sum(dim=2)
                 scores = scores * key_scales[:, None, :]
                 # Unmapped visible pages have score zero, matching the fused
                 # operator; they remain eligible history candidates.
                 scores = torch.where(mapped[:, None, :], scores, 0.0)
             else:
-                scores = torch.zeros(
-                    (count, groups, region_end - region_start), dtype=torch.float32, device=index_q.device
-                )
+                scores = torch.zeros((count, groups, width), dtype=torch.float32, device=index_q.device)
             scores = torch.where(causal[:, None, :], scores, -float("inf"))
             new_ids = torch.where(causal, regions[None, :], -1).to(torch.int32)
             new_ids = new_ids[:, None, :].expand(-1, groups, -1)
@@ -212,13 +210,10 @@ def indexer_score_topk(
         mean_cache: [P,S,1,D] INT8 or E4M3FN paged summary cache.
         block_table: [N, C] int32 — logical-to-physical page map.
         cu_seq_lens: [N+1] int32 — cumulative packed query lengths.
-        actual_kv_lengths: [N] int32 — effective KV sequence length of
-            each request including the current queries (``seq_len``;
-            mask_mode=3 causal input). The operator restores the first
-            query position as ``actual_kv_lengths[n] - q_len`` (``q_len``
-            from ``cu_seq_lens``) and selects only from regions strictly
-            below ``floor((ctx + j) / region_size)``, i.e. the current
-            region never competes for a slot.
+        actual_kv_lengths: [N] int32 — effective KV sequence lengths
+            including the current queries. Given the first query position
+            ``ctx = actual_kv_lengths[n] - q_len``, query ``j`` selects only
+            regions below ``floor((ctx + j) / region_size)``.
         max_region_len: number of logical regions to score.
         topk: history candidate count.
         region_size: tokens per region (8).
@@ -226,12 +221,8 @@ def indexer_score_topk(
             scales; query and cache must both be INT8 when supplied.
 
     Returns:
-        (ids [G*T, topk] int32) — ``ids`` rows hold logical region ids in
-        ascending order with ``-1`` tail padding, the exact contract of
-        ``region_topk_ids`` / ``topk_select_new`` outputs. With ``top_k > 0``
-        only the causally visible score columns are defined (the operator
-        skips fetching/scoring/writing masked macros); masked and tail
-        columns must not be consumed as scores.
+        INT32 ``[G*T, topk]`` logical region IDs in ascending order with
+        ``-1`` tail padding. Both paths exclude the current region.
     """
     if index_q.dtype == torch.int8 or mean_cache.dtype == torch.int8:
         if summary_scale is None:
