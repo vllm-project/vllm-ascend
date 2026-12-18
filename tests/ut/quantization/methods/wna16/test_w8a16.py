@@ -113,6 +113,34 @@ class TestAscendW8A16LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.data.shape, (128,))
         self.assertEqual(layer.weight_offset.data.shape, (128,))
 
+    @patch("vllm_ascend.utils.get_ascend_config")
+    @patch("torch_npu.npu_format_cast")
+    def test_process_stacked_packed_weights_after_loading(self, mock_npu_format_cast, mock_get_config):
+        mock_config = MagicMock()
+        mock_config.weight_nz_mode = 1
+        mock_get_config.return_value = mock_config
+        mock_npu_format_cast.side_effect = identity
+
+        # gate_proj and up_proj each report [128, 128]; the fused gate_up_proj
+        # unpacks to [256, 128] while weight_shape keeps one source shape.
+        unpacked_weight = torch.randint(-128, 127, (256, 128), dtype=torch.int8)
+        layer = torch.nn.Module()
+        layer.output_size_per_partition = 256
+        layer.input_size_per_partition = 128
+        layer.weight_packed = torch.nn.Parameter(
+            pack_to_int32(unpacked_weight, 8),
+            requires_grad=False,
+        )
+        layer.weight_shape = torch.nn.Parameter(torch.tensor((128, 128)), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(torch.randn(256, 1), requires_grad=False)
+        layer.weight_offset = torch.nn.Parameter(torch.zeros(256, 1), requires_grad=False)
+
+        self.method.process_weights_after_loading(layer)
+
+        self.assertTrue(torch.equal(layer.weight_packed.data, unpacked_weight.T))
+        self.assertEqual(layer.weight_scale.data.shape, (256,))
+        self.assertEqual(layer.weight_offset.data.shape, (256,))
+
     def test_packed_weight_shape_accepts_stacked_and_tensor_parallel_partitions(self):
         stacked_layer = torch.nn.Module()
         self.assertTrue(_packed_weight_shape_is_compatible(stacked_layer, (256, 128), (128, 128)))
