@@ -871,12 +871,11 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:25581
     ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:25582
     ock.mmc.log_level = info
-    # Uncomment only when experimenting with third-tier SSD eviction:
-    # ock.mmc.evict_threshold_high = 70
-    # ock.mmc.evict_threshold_low = 60
+    ock.mmc.evict_threshold_high = 70
+    ock.mmc.evict_threshold_low = 60
     ```
 
-    **`mmc-local.conf` (two-tier DRAM baseline):**
+    **`mmc-local.conf` (three-tier `HBM + DRAM + SSD`):**
 
     ```ini
     # A2 RoCE: each pooled vLLM worker embeds an in-process LocalService.
@@ -888,14 +887,8 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.local_service.deployment_mode = in_process
     ock.mmc.local_service.dram.size = 50GB
     ock.mmc.local_service.max.dram.size = 1024GB
-    ock.mmc.local_service.storage.enabled = false
-    ```
-
-    **Optional — replace `storage.enabled = false` and append to `mmc-local.conf` for third-tier SSD via UBS IO:**
-
-    ```ini
     ock.mmc.local_service.storage.enabled = true
-    # Dedicated block/loop disk (60 GiB per pooled NPU); re-initialized on startup.
+    # Dedicated block/loop disk (60 GiB per pooled NPU); re-initialized when force_new_disk = true.
     ubsio.disk.path = <LOOP_DEVICE>
     ubsio.mem.size_in_gb = 10
     ubsio.standalone.device_count = <WORKERS>
@@ -1049,7 +1042,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
 === "A3 series"
 
-    On A3 series (`Eco-Tech/Qwen4-35B-A3B-w4a8c8`, served as `Qwen4-35B-A3B-C8`), the KV cache pool separates the standalone storage provider (`mmc-standalone.conf`, DRAM baseline plus optional third-tier SSD) from the engine-side pool clients (`mmc-local.conf`, `protocol = device_sdma`, `0GB` DRAM/HBM contribution). Make sure the container was launched with `-v "$MEMCACHE_CONFIG_DIR:$MEMCACHE_CONFIG_DIR" -e MEMCACHE_CONFIG_DIR` (plus `--device "$SSD_DEVICE_PATH:$SSD_DEVICE_PATH"` when third-tier SSD storage is enabled) as shown above. Both `MooncakeConnectorV2` and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`), routed by `load_balance_proxy_layerwise_server_example.py` on port `18510`.
+    On A3 series (`Eco-Tech/Qwen4-35B-A3B-w4a8c8`, served as `Qwen4-35B-A3B-C8`), the three-tier KV cache pool separates the standalone storage provider (`mmc-standalone.conf`, `HBM + DRAM + SSD`) from the engine-side pool clients (`mmc-local.conf`, `protocol = device_sdma`, `0GB` DRAM/HBM contribution). Make sure the container was launched with `-v "$MEMCACHE_CONFIG_DIR:$MEMCACHE_CONFIG_DIR" --device "$SSD_DEVICE_PATH:$SSD_DEVICE_PATH" -e MEMCACHE_CONFIG_DIR` as shown above. Both `MooncakeConnectorV2` and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`), routed by `load_balance_proxy_layerwise_server_example.py` on port `18510`.
 
     **`mmc-meta.conf`:**
 
@@ -1058,6 +1051,8 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6027
     ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:8027
     ock.mmc.log_level = info
+    ock.mmc.evict_threshold_high = 70
+    ock.mmc.evict_threshold_low = 60
     ```
 
     **`mmc-standalone.conf` (storage provider process):**
@@ -1288,7 +1283,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     On 950DT products (`Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp`, served as `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8`), the KV cache pool runs over `device_urma` with embedded `LocalService` (`mmc-local.conf`) and a standalone `MetaService` (`mmc-meta.conf`). Both `MooncakeConnectorV2` (Prefill and Decode) and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`), routed by `load_balance_proxy_layerwise_server_example.py` on port `8110` (as an alternative to the Section 5.2 MindIE Coordinator on port `8110`; run only one deployment mode on `8110` at a time).
 
-    The baseline `mmc-local.conf` below starts a **two-tier pool (`HBM + DRAM`)**. To enable **third-tier SSD storage (`HBM + DRAM + SSD`)** via UBS IO, make sure the container maps `--device "$SSD_DEVICE_PATH:$SSD_DEVICE_PATH"`, uncomment the eviction thresholds in `mmc-meta.conf`, and append the optional third-tier block to `mmc-local.conf`.
+    The configuration below enables **three-tier pooling (`HBM + DRAM + SSD`)** by default via UBS IO (make sure the container maps `--device "$SSD_DEVICE_PATH:$SSD_DEVICE_PATH"`). For a two-tier DRAM-only run (`HBM + DRAM`), omit `--device` in `docker run`, comment out `ock.mmc.evict_threshold_*` in `mmc-meta.conf`, set `ock.mmc.local_service.storage.enabled = false` in `mmc-local.conf`, and omit the `ubsio.*` lines.
 
     **`mmc-meta.conf`:**
 
@@ -1297,12 +1292,11 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6017
     ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:8017
     ock.mmc.log_level = info
-    # Uncomment when third-tier SSD eviction is enabled:
-    # ock.mmc.evict_threshold_high = 70
-    # ock.mmc.evict_threshold_low = 60
+    ock.mmc.evict_threshold_high = 70
+    ock.mmc.evict_threshold_low = 60
     ```
 
-    **`mmc-local.conf` (two-tier DRAM baseline):**
+    **`mmc-local.conf` (three-tier `HBM + DRAM + SSD`):**
 
     ```ini
     ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5017
@@ -1312,11 +1306,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.local_service.protocol = device_urma
     ock.mmc.local_service.dram.size = 50GB
     ock.mmc.local_service.max.dram.size = 2048GB
-    ```
-
-    **Optional — append to `mmc-local.conf` to enable third-tier SSD via UBS IO:**
-
-    ```ini
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
     ubsio.mem.size_in_gb = 10
