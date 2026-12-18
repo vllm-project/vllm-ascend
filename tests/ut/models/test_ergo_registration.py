@@ -20,13 +20,20 @@ def test_ergo_registry_import(monkeypatch):
     assert model_cls.__module__ == "vllm_ascend.models.ergo"
 
 
-def test_ergo_attention_forward():
+def test_ergo_attention_forward(monkeypatch):
     pytest.importorskip("vllm.models.ergo")
-    from vllm_ascend.models.ergo import AscendErgoAttention
+    from vllm_ascend.models.ergo import AscendErgoAttention, ErgoAttention
 
-    attention = AscendErgoAttention.__new__(AscendErgoAttention)
-    torch.nn.Module.__init__(attention)
-    attention.attn = Mock(return_value=torch.ones(1, 2))
+    def init_attention(self):
+        torch.nn.Module.__init__(self)
+        self.attn = Mock(return_value=torch.ones(1, 2))
+        self.attn.kv_cache_update_bypass = True
+        self.fuse_kv_insert = True
+
+    monkeypatch.setattr(ErgoAttention, "__init__", init_attention)
+    attention = AscendErgoAttention()
+    assert not attention.fuse_kv_insert
+    assert not attention.attn.kv_cache_update_bypass
 
     attention.head_dim = attention.q_size = attention.kv_size = 2
     attention.wqkv = Mock(return_value=(torch.arange(6, dtype=torch.bfloat16).reshape(1, 6), None))

@@ -16,6 +16,12 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
 class AscendErgoAttention(ErgoAttention):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Our forward passes K/V to the attention layer for cache insertion.
+        self.fuse_kv_insert = False
+        self.attn.kv_cache_update_bypass = False
+
     def forward(self, positions: torch.Tensor, x: torch.Tensor, sequence_parallel: bool = False) -> torch.Tensor:
         if sequence_parallel:
             raise NotImplementedError("Ascend Ergo does not support sequence-parallel attention.")
