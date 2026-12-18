@@ -14,12 +14,12 @@ From the workflow perspective, we can see how the final test script is executed.
 
 ## Triggering multi-node cases
 
-Multi-node cases run through the same `/nightly` (and `/weekly`) comment
+Multi-node cases run through the same `/ci nightly` (and `/ci weekly`) comment
 commands as every other nightly case; see
 [Nightly and weekly CI tests](./nightly_ci_test.md#trigger-tests-from-your-pr)
 for the command syntax and permissions. A3 multi-node and double-node cases are
 declared under `a3.multi_node.test_config` and `a3.double_node.test_config` in
-`.github/workflows/configs/nightly_config.yaml`, and `/nightly <name>` resolves
+`.github/workflows/configs/nightly_config.yaml`, and `/ci nightly <name>` resolves
 them the same way as single-node names.
 
 The `Nightly-A3` workflow builds the multi-node and double-node matrix at run
@@ -142,7 +142,7 @@ benchmarks:
     A pytest-driven entry uses `tests:` instead of `config_file_path` and does
     not need a model YAML.
 
-4. Trigger the case from your PR with `/nightly <name>` — the matrix is read
+4. Trigger the case from your PR with `/ci nightly <name>` — the matrix is read
    from your PR branch, so the new case runs without merging. To run the case
    in the weekly suite as well, add the same entry to
    `.github/workflows/configs/weekly_config.yaml`.
@@ -562,8 +562,8 @@ tail -F /tmp/external_dp_logs/node-1/rank-0.log \
 Single-node, multi-card, and multi-node jobs are not serialized with `needs`
 or throttled with `max-parallel`. All workloads are submitted at the same time,
 and the LWS pods set `schedulerName: npu-scheduler`, which queues pending pods
-in FIFO order. This applies to scheduled runs as well as `/nightly` and
-`/weekly` comment-triggered runs. The A3 leg of `/nightly all` submits the
+in FIFO order. This applies to scheduled runs as well as `/ci nightly` and
+`/ci weekly` comment-triggered runs. The A3 leg of `/ci nightly all` submits the
 whole A3 matrix at once and may hold more pending jobs than can run
 concurrently — prefer targeting specific test names when possible.
 

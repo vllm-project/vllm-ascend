@@ -125,9 +125,10 @@ def test_native_draft_decode_write_uses_published_rows(published):
 
 
 @pytest.mark.parametrize(
-    ("has_weights", "prefills", "eligible"), [(True, 0, True), (True, 1, False), (False, 0, False)]
+    ("has_weights", "prefills", "use_pcp", "eligible"),
+    [(True, 0, False, True), (True, 1, False, False), (False, 0, False, False), (True, 0, True, False)],
 )
-def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weights, prefills, eligible):
+def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weights, prefills, use_pcp, eligible):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
     swa = SimpleNamespace(num_actual_tokens=7, num_actual_reqs=1, num_reqs=1, num_decodes=1, num_prefills=prefills)
     monkeypatch.setattr(impl, "_get_layer_metadata", lambda _: SimpleNamespace(swa=swa))
@@ -139,7 +140,7 @@ def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weigh
     decoder = object.__new__(model.DeepseekV41DecoderLayer)
     torch.nn.Module.__init__(decoder)
     decoder.use_sequence_parallel = False
-    decoder.prefill_context_parallel_size = 1
+    decoder.use_pcp = use_pcp
     decoder.self_attn = attn
 
     x = torch.empty(7, 4, dtype=torch.bfloat16)
@@ -751,3 +752,48 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
     manager.get_simultaneous(((3, 64), torch.int32), ((budget_rows, 1), q.dtype))
     call()
     assert descriptors() == [swa_gather, long_gather]
+
+
+@pytest.mark.parametrize("lengths", [(0, 0, 1), (4, 4, 8), (8, 8, 4)])
+def test_decode_replay_prefix_views_follow_size_and_storage(lengths):
+    cache = dsa_v41.DecodeReplayPrefixViews()
+    first = torch.arange(16, dtype=torch.int32).view(8, 2)
+    second = first.clone()
+    before, again, after = lengths
+
+    views = cache.get((first,), before)
+    assert cache.get((first,), again) is views
+    first.fill_(7)
+    torch.testing.assert_close(views[0], first[:before])
+
+    resized = cache.get((first,), after)
+    torch.testing.assert_close(resized[0], first[:after])
+    assert resized[0].stride() == first.stride()
+    rebound = cache.get((second,), after)
+    assert rebound[0].data_ptr() == second.data_ptr()
+    torch.testing.assert_close(rebound[0], second[:after])
+
+
+def test_decode_replay_prefix_views_cache_multiple_buckets_and_evict():
+    buf = torch.arange(16, dtype=torch.int32).view(8, 2)
+    cache = dsa_v41.DecodeReplayPrefixViews()
+    v2 = cache.get((buf,), 2)
+    v4 = cache.get((buf,), 4)
+    v8 = cache.get((buf,), 8)
+    assert cache.get((buf,), 2) is v2
+    assert cache.get((buf,), 4) is v4
+    assert cache.get((buf,), 8) is v8
+    assert v8[0] is buf
+
+    bounded = dsa_v41.DecodeReplayPrefixViews(max_size=2)
+    b1 = bounded.get((buf,), 1)
+    b2 = bounded.get((buf,), 2)
+    b4 = bounded.get((buf,), 4)
+    assert bounded.get((buf,), 2) is b2
+    assert bounded.get((buf,), 4) is b4
+    assert bounded.get((buf,), 1) is not b1
+
+    replacement = buf.clone()
+    rebound = cache.get((replacement,), 4)
+    assert rebound is not v4
+    assert rebound[0].data_ptr() == replacement.data_ptr()

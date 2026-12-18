@@ -15,7 +15,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
@@ -35,20 +40,9 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_groups,
     is_step5_kv_cache_spec,
 )
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        CircularBufferManager,
-        FullAttentionManager,
-        SlidingWindowManager,
-    )
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 
 def _manager_groups(groups):
-    if vllm_version_is("0.34.0"):
-        return groups
     converted = []
     for group in groups:
         configs = {}
@@ -385,11 +379,10 @@ def test_step5_builder_characterization() -> None:
         is_layer_compact=True, is_block_compact=True, is_block_outermost=False
     )
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.utils import vllm_version_is
 
     specs = _step5_kv_cache_spec()
     builder = AscendKVCacheConfigBuilder()
-    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    inputs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(vllm_config, inputs)
     plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=3)
 

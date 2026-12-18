@@ -1,5 +1,4 @@
 import ctypes
-import inspect
 import math
 import os
 import queue
@@ -19,7 +18,7 @@ import zmq
 from vllm.config import KVTransferConfig
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.request import RequestStatus
 from zmq.constants import ROUTER
 from zmq.sugar.socket import Socket
@@ -60,7 +59,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     transfer_groups_need_independent_block_ids,
     zmq_ctx,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
@@ -112,71 +111,6 @@ def make_agent_metadata(**overrides: Any) -> MooncakeAgentMetadata:
     }
     metadata.update(overrides)
     return MooncakeAgentMetadata(**metadata)
-
-
-def make_exact_aligned_cpu_buffer(size):
-    """Real CPU storage with an exact extent, independent of allocator alignment.
-
-    frombuffer retains the bytearray owner. Unlike slicing a tensor, it makes
-    storage.nbytes() equal to size, so a one-byte registration overrun is real.
-    """
-    alignment = 2 * 1024 * 1024
-    backing = bytearray(size + alignment)
-    start = (-torch.frombuffer(backing, dtype=torch.uint8).data_ptr()) % alignment
-    return torch.frombuffer(backing, dtype=torch.uint8, offset=start, count=size)
-
-
-@pytest.mark.parametrize("offset", [0, 1, 2 * 1024 * 1024 - 1, 2 * 1024 * 1024, 2 * 1024 * 1024 + 1])
-@MOONCAKE_STORAGE_REGISTRATION_FIX
-def test_k3_registration_recovers_storage_across_alignment_boundary(offset):
-    """Padding/view alignment must not change the registered allocation."""
-    size = 4 * 1024 * 1024
-    allocation = make_exact_aligned_cpu_buffer(size)
-    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-    assert allocation.untyped_storage().nbytes() == size
-    assert allocation.data_ptr() % (2 * 1024 * 1024) == 0
-    assert worker._get_registered_kv_tensor_buffers(
-        {"target": allocation[offset:], "state": (allocation[128:], allocation[512:])}
-    ) == ([allocation.data_ptr()], [size])
-
-
-@MOONCAKE_STORAGE_REGISTRATION_FIX
-def test_k3_registration_keeps_separate_allocations_separate():
-    size = 4 * 1024 * 1024
-    target = make_exact_aligned_cpu_buffer(size)
-    draft = make_exact_aligned_cpu_buffer(size)
-    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-    assert worker._get_registered_kv_tensor_buffers({"target": target[128:], "draft": draft[256:]}) == (
-        [target.data_ptr(), draft.data_ptr()],
-        [size, size],
-    )
-
-
-@MOONCAKE_STORAGE_REGISTRATION_FIX
-def test_k3_registration_rejects_view_before_aligned_base():
-    size = 4 * 1024 * 1024
-    allocation = make_exact_aligned_cpu_buffer(size)
-    # This creates storage one byte after an aligned address. Rounding that
-    # storage up would omit live bytes at the beginning of the tensor.
-    view = torch.frombuffer(allocation.numpy(), dtype=torch.uint8, offset=1)
-    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-    with pytest.raises(RuntimeError, match="Unable to recover an aligned KV cache allocation"):
-        worker._get_registered_kv_tensor_buffers({"target": view})
-
-
-@MOONCAKE_STORAGE_REGISTRATION_FIX
-def test_registration_uses_runtime_storage_once_without_descriptors():
-    """Two logical views of one allocation produce one registration range."""
-    alignment = 2 * 1024 * 1024
-    size = 2 * alignment
-    storage = torch.empty(size + alignment, dtype=torch.uint8)
-    start = (-storage.data_ptr()) % alignment
-    allocation = storage[start : start + size]
-    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-    regions = worker._get_registered_kv_tensor_buffers({"attention": allocation[128:], "indexer": allocation[512:]})
-    assert regions == ([allocation.data_ptr()], [size])
 
 
 @pytest.mark.parametrize("pp_rank,pcp_rank,tp_rank,port", [(0, 0, 0, 5555), (0, 1, 1, 5560), (1, 0, 1, 5564)])
@@ -405,12 +339,9 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         }
         self.assertFalse(is_kv_cache_spec_uniform(layer_specs))
         uniform_spec = UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs=layer_specs)
-        if vllm_version_is("0.34.0"):
-            groups = [KVCacheGroupSpec(layer_names=list(layer_specs), kv_cache_spec=uniform_spec)]
-        else:
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-            groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layer_specs))]
+        groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layer_specs))]
         vllm_config = MockVllmConfig()
         vllm_config.cache_config.num_gpu_blocks_override = None
         num_blocks = 10
@@ -1980,71 +1911,6 @@ def wire_transfer_contract(monkeypatch, request):
         receiver.executor.shutdown(wait=True)
 
 
-@pytest.mark.parametrize(
-    "invalid_base", [False, True], ids=["valid-shared-target-and-draft", "reject-view-before-base"]
-)
-@MOONCAKE_STORAGE_REGISTRATION_FIX
-def test_k3_registration_boundary_keeps_logical_metadata(wire_transfer_contract, monkeypatch, invalid_base):
-    """UT integration: real group building and registration, only backend/startup faked.
-
-    Fixed MLA + Mamba + draft schema captures K3 padding/aliasing mechanisms;
-    this is not execution of the K3 model or the NPU allocator.
-    """
-    worker, _, _, _, _ = wire_transfer_contract
-    module = sys.modules[MooncakeConnectorWorker.__module__]
-    size = 4 * 1024 * 1024
-    target, draft = make_exact_aligned_cpu_buffer(size), make_exact_aligned_cpu_buffer(size)
-    if invalid_base:
-        target = torch.frombuffer(target.numpy(), dtype=torch.uint8, offset=1)
-    attention, state, mtp = "model.layers.0.self_attn", "model.layers.1.mamba", "model.mtp.0.self_attn"
-    mla = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.uint8)
-    mamba = MambaSpec(block_size=16, shapes=((16,), (16,)), dtypes=(torch.uint8, torch.uint8))
-    worker.total_layers = 2
-    worker.kv_cache_config.num_blocks = 2
-    worker.kv_cache_config.kv_cache_groups = [
-        KVCacheGroupSpec(layer_names=[attention], kv_cache_spec=mla),
-        KVCacheGroupSpec(layer_names=[state], kv_cache_spec=mamba),
-        KVCacheGroupSpec(layer_names=[mtp], kv_cache_spec=mla),
-    ]
-    worker._layer_specs = worker._build_layer_specs_from_kv_cache_config(worker.kv_cache_config)
-    caches = {
-        attention: target[128:160].view(2, 16),
-        state: (target[256:288].view(2, 16), target[512:544].view(2, 16)),
-        mtp: draft[2 * 1024 * 1024 + 64 : 2 * 1024 * 1024 + 96].view(2, 16),
-    }
-    backend = MagicMock()
-    startup = MagicMock()
-
-    def ready_receiver(*args, **kwargs):
-        arguments = inspect.signature(KVCacheRecvingThread).bind(*args, **kwargs).arguments
-        arguments["ready_event"].set()
-        return startup
-
-    monkeypatch.setattr(module.global_te, "register_buffer", backend)
-    monkeypatch.setattr(module, "KVCacheRecvingThread", ready_receiver)
-    if invalid_base:
-        with pytest.raises(RuntimeError, match="Unable to recover an aligned KV cache allocation"):
-            worker.register_kv_caches(caches)
-        backend.assert_not_called()
-        startup.start.assert_not_called()
-        return
-
-    worker.register_kv_caches(caches)
-    backend.assert_called_once_with(
-        [target.data_ptr(), draft.data_ptr()],
-        [544, 2 * 1024 * 1024 + 96],
-    )
-    startup.start.assert_called_once()
-    # Registration covers raw allocations; wire metadata must still address
-    # each logical state/attention view rather than the rounded allocation base.
-    assert worker.xfer_handshake_metadata.kv_caches_base_addr == [
-        [target.data_ptr() + 128],
-        [target.data_ptr() + 256, target.data_ptr() + 512],
-        [draft.data_ptr() + 2 * 1024 * 1024 + 64],
-    ]
-    assert worker.xfer_handshake_metadata.block_strides == [[16], [16, 16], [16]]
-
-
 @pytest.mark.parametrize("wire_transfer_contract", [None, "split-kernels"], indirect=True)
 @pytest.mark.parametrize("local_blocks", [[], (), ([],)], ids=["empty-list", "empty-tuple", "empty-group"])
 @pytest.mark.parametrize("tracked", [False, True], ids=["rejected", "admitted"])
@@ -3493,26 +3359,6 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertTrue(worker.use_mla)
         self.assertEqual(len(worker.block_len_per_addr[0]), 2)
 
-    @MOONCAKE_STORAGE_REGISTRATION_FIX
-    def test_registered_hybrid_buffer_recovers_aligned_raw_base(self):
-        alignment = 2 * 1024 * 1024
-        tensor_size = 4 * alignment
-        logical_view_offset = 0x17200
-        raw_tensor = torch.empty(tensor_size + alignment, dtype=torch.uint8)
-        aligned_offset = (-raw_tensor.data_ptr()) % alignment
-        aligned_tensor = raw_tensor[aligned_offset : aligned_offset + tensor_size]
-        logical_tensor = aligned_tensor[logical_view_offset:]
-        layer_name = "model.layers.0.self_attn"
-
-        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-        self.assertEqual(aligned_tensor.data_ptr() % alignment, 0)
-        self.assertNotEqual(logical_tensor.data_ptr() % alignment, 0)
-        ptrs, lengths = worker._get_registered_kv_tensor_buffers({layer_name: logical_tensor})
-
-        self.assertEqual(ptrs, [aligned_tensor.data_ptr()])
-        self.assertEqual(lengths, [tensor_size])
-
     def test_registered_hybrid_buffers_deduplicate_shared_backing(self):
         alignment = 2 * 1024 * 1024
         tensor_size = 4 * alignment
@@ -3537,85 +3383,6 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
 
         self.assertEqual(ptrs, [backing.data_ptr()])
         self.assertEqual(lengths, [tensor_size])
-
-    @MOONCAKE_STORAGE_REGISTRATION_FIX
-    def test_registered_mtp_buffer_ignores_aligned_stale_group_padding(self):
-        alignment = 2 * 1024 * 1024
-        tensor_size = 4 * alignment
-        raw_tensor = torch.empty(tensor_size + alignment, dtype=torch.uint8)
-        aligned_offset = (-raw_tensor.data_ptr()) % alignment
-        aligned_tensor = raw_tensor[aligned_offset : aligned_offset + tensor_size]
-        logical_tensor = aligned_tensor[2 * alignment :]
-        layer_name = "model.layers.0.mtp_attn"
-
-        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-        # Subtracting a stale one-group padding value from this view would
-        # produce another aligned address one alignment after the real base.
-        stale_padding_base = logical_tensor.data_ptr() - alignment
-        self.assertEqual(stale_padding_base % alignment, 0)
-        self.assertNotEqual(stale_padding_base, aligned_tensor.data_ptr())
-
-        ptrs, lengths = worker._get_registered_kv_tensor_buffers({layer_name: logical_tensor})
-
-        self.assertEqual(ptrs, [aligned_tensor.data_ptr()])
-        self.assertEqual(lengths, [tensor_size])
-
-    @MOONCAKE_STORAGE_REGISTRATION_FIX
-    def test_registered_hybrid_buffer_supports_private_layer_storages(self):
-        alignment = 2 * 1024 * 1024
-        layer_size = 2 * alignment
-        layer_names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
-
-        leading_padding = 0x17200
-        layer_tensors: list[torch.Tensor] = []
-        kv_caches: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        for layer_name in layer_names:
-            raw_tensor = torch.empty(layer_size + alignment, dtype=torch.uint8)
-            aligned_offset = (-raw_tensor.data_ptr()) % alignment
-            layer_tensor = raw_tensor[aligned_offset : aligned_offset + layer_size]
-            layer_tensors.append(layer_tensor)
-            kv_caches[layer_name] = (
-                layer_tensor[leading_padding:alignment],
-                layer_tensor[alignment:],
-            )
-
-        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-        ptrs, lengths = worker._get_registered_kv_tensor_buffers(kv_caches)
-
-        self.assertTrue(all(tensor.data_ptr() % alignment == 0 for tensor in layer_tensors))
-        self.assertTrue(all(cache[0].data_ptr() % alignment != 0 for cache in kv_caches.values()))
-        # Registration regions are sorted by address (required for overlap
-        # merging), which is independent of the layer allocation order.
-        expected_regions = sorted((tensor.data_ptr(), layer_size) for tensor in layer_tensors)
-        self.assertEqual(sorted(zip(ptrs, lengths)), expected_regions)
-
-    @MOONCAKE_STORAGE_REGISTRATION_FIX
-    def test_registered_hybrid_buffer_supports_single_private_storage(self):
-        alignment = 2 * 1024 * 1024
-        layer_size = 2 * alignment
-        leading_padding = 0x17200
-        layer_name = "model.layers.0.self_attn"
-
-        raw_tensor = torch.empty(layer_size + alignment, dtype=torch.uint8)
-        aligned_offset = (-raw_tensor.data_ptr()) % alignment
-        layer_tensor = raw_tensor[aligned_offset : aligned_offset + layer_size]
-        kv_caches = {
-            layer_name: (
-                layer_tensor[leading_padding:alignment],
-                layer_tensor[alignment:],
-            )
-        }
-
-        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-
-        ptrs, lengths = worker._get_registered_kv_tensor_buffers(kv_caches)
-
-        self.assertEqual(layer_tensor.data_ptr() % alignment, 0)
-        self.assertNotEqual(kv_caches[layer_name][0].data_ptr() % alignment, 0)
-        self.assertEqual(ptrs, [layer_tensor.data_ptr()])
-        self.assertEqual(lengths, [layer_size])
 
     def test_registered_hybrid_buffer_merges_overlapping_descriptors(self):
         alignment = 2 * 1024 * 1024

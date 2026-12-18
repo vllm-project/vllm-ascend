@@ -75,6 +75,7 @@ def _check_gdn_verification_logprobs(base_seq, comp_seq, prompt_idx):
             break
 
 
+@pytest.mark.spec_decode(hccl_buffsize=1024)
 @pytest.mark.parametrize("model_name", MODELS)
 @pytest.mark.parametrize(
     ("expected_acceptance_length", "num_speculative_tokens", "additional_config"),
@@ -92,7 +93,6 @@ def _check_gdn_verification_logprobs(base_seq, comp_seq, prompt_idx):
     {
         "OMP_NUM_THREADS": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
-        "HCCL_BUFFSIZE": "1024",
         "TASK_QUEUE_ENABLE": "1",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "LCCL_DETERMINISTIC": "1",
@@ -133,7 +133,7 @@ def test_qwen36_27b_dspark_acceptance_tp2(
 
 
 def _count_verification_tokens(scheduled, drafts):
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         return sum(scheduled.values()), sum(len(drafts.get(req_id, ())) for req_id in scheduled)
     return int(scheduled.sum()), int(drafts.sum())
 
@@ -194,6 +194,7 @@ def _read_verification_cost_probe(worker):
 
 
 ## Todo: After addressing the precision issues of dpsark on qwen3.6-37b, cancel this skip
+@pytest.mark.spec_decode
 @pytest.mark.skip(
     reason="Intermittent Qwen3.6 DSpark logprob mismatch: https://github.com/vllm-project/vllm-ascend/issues/21156"
 )

@@ -240,12 +240,9 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                     )
                     if not group.is_last_rank:
                         incoming = PPHandler.relay_aux_hidden_states(handler, incoming, output)
-                    elif hasattr(PPHandler, "add_upstream_aux_hidden_states"):
+                    else:
                         # vLLM main merges the earlier stages' slots in the runner.
                         return PPHandler.add_upstream_aux_hidden_states(handler, incoming, output)
-                    else:
-                        # v0.34.0 already collects them through the model's forward.
-                        return output
 
         expected = run((0, 6))
         for cuts in ((0, 2, 4, 6), (0, 0, 3, 6), (0, 3, 6, 6)):
@@ -684,7 +681,6 @@ class TestAGMMIntegration(unittest.TestCase):
         with (
             patch("vllm_ascend.utils.get_ascend_config") as ascend,
             patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()) as offloader,
-            patch.object(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", create=True),
             patch.object(m3, "is_agmm_supported") as supported_proj,
         ):
             ascend.return_value.rl_config.enabled = False
@@ -694,7 +690,6 @@ class TestAGMMIntegration(unittest.TestCase):
                 (config, "weight_transfer_config", object()),
                 (config, "lora_config", object()),
                 (offloader, "return_value", object()),
-                (torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None),
             ):
                 with self.subTest(attr=attr), patch.object(obj, attr, value):
                     MiniMaxM3Model._init_m3_agmm(model, config)
@@ -727,6 +722,29 @@ class TestAGMMIntegration(unittest.TestCase):
             norm.assert_not_called()
             gather.assert_not_called()
             proj.assert_not_called()
+
+    def test_bf16_agmm_only_fuses_pure_prefill(self):
+        x = torch.ones(1024, 8, dtype=torch.bfloat16)
+        full = x.repeat(4, 1)
+        norm = Mock(weight=x[0], return_value=(x, x))
+        proj = Mock(tp_size=4, weight=x[:8], requires_unquantized_input=True, return_value=(full, None))
+        attn = SimpleNamespace(layer_name="attn", agmm_modules=(norm, proj))
+        with (
+            patch.object(m3, "is_forward_context_available", return_value=True),
+            patch.object(m3, "get_forward_context") as context,
+            patch.object(m3, "get_tp_group"),
+            patch.object(m3.torch_npu, "get_npu_format", return_value=m3.ACL_FORMAT_FRACTAL_ND, create=True),
+            patch.object(m3.torch_npu, "npu_all_gather_base_mm", return_value=(full, None), create=True) as fused,
+            patch.object(m3, "sp_all_gather", return_value=full) as gather,
+        ):
+            for prefills, decodes in ((0, 1), (1, 1), (1, 0)):
+                batch = SimpleNamespace(num_prefills=prefills, num_decodes=decodes)
+                context.return_value.attn_metadata = {"attn": batch}
+                MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, torch.arange(4096))
+                self.assertEqual(fused.called, decodes == 0)
+                self.assertEqual(gather.called, decodes > 0)
+                fused.reset_mock()
+                gather.reset_mock()
 
     def test_m3_agmm_fallback_normalizes_and_gathers_once(self):
         for reason in ("threshold", "input", "residual", "norm", "producer"):
@@ -854,7 +872,6 @@ class TestAGMMIntegration(unittest.TestCase):
             patch.object(m3, "make_pp_empty_intermediate_tensors"),
             patch.object(m3, "is_rl_weight_update_enabled", return_value=False) as rl_enabled,
             patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()) as offloader,
-            patch.object(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", create=True),
             patch.object(m3, "is_agmm_supported", side_effect=[False, True]) as supported_proj,
         ):
             MiniMaxM3Model(vllm_config=config)
