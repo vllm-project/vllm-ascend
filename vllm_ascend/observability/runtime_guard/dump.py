@@ -104,9 +104,12 @@ def write_kv_dump_skipped(
 
     Arm skips (leader) and drain skips (each last-PP TP) all use this helper.
     ``dump_skipped`` means incomplete / failed — ``request_info`` or earlier
-    successful ``.pt`` shards may already exist beside it. Mid-write
-    ``torch.save`` failures do not leave a truncated final ``.pt`` (writes go
-    through a sibling ``.pt.part`` then ``os.replace``).
+    successful ``.pt`` shards may already exist beside it. A mid-write
+    ``torch.save`` failure never leaves a truncated final ``.pt`` (writes go
+    through a sibling ``.pt.part`` then ``os.replace``); removing that
+    ``.pt.part`` is best-effort, so a ``torch_save_failed`` marker records
+    what actually happened in ``detail.partial_removed`` and names a leftover
+    in ``detail.partial_path``.
     """
     if not req_id:
         return None
@@ -1033,10 +1036,18 @@ class KvCacheReader:
     def write_snapshots(snapshots: list[KvDumpSnapshot]) -> list[str]:
         """Async-safe: write previously snapshotted CPU tensors to disk.
 
-        Each shard is written to a sibling ``*.pt.part`` then atomically
-        ``os.replace``-d onto the final ``.pt`` path. A mid-write failure
-        (ENOSPC, I/O error) therefore never leaves a truncated final ``.pt``
-        next to ``dump_skipped.json`` for offline globs to pick up.
+        Each shard is written to a sibling ``*.pt.part`` and then ``os.replace``-d
+        onto the final ``.pt`` path. The rename stays inside the shard directory,
+        so a reader sees the final ``.pt`` appear in one step and never
+        half-written. "Atomic" here means visibility only: nothing is ``fsync``-ed,
+        so a power loss can still lose the shard, and a process that dies between
+        ``torch.save`` and the rename leaves a ``*.pt.part`` behind. ``*.pt``
+        globs never match it; a ``*`` glob must skip the suffix.
+
+        A mid-write failure (ENOSPC, I/O error) therefore never leaves a
+        truncated final ``.pt`` next to ``dump_skipped.json`` for offline globs
+        to pick up. Removing the ``.pt.part`` is best-effort; the skip marker
+        records whether it is really gone.
         """
         written: list[str] = []
         for snap in snapshots:
@@ -1048,8 +1059,15 @@ class KvCacheReader:
                 os.replace(part_path, snap.path)
                 written.append(str(snap.path))
             except Exception as exc:
-                with contextlib.suppress(OSError):
+                # Best-effort cleanup: only claim the partial file is gone once
+                # it really is (read-only dir, EPERM, ... can keep it around).
+                try:
                     part_path.unlink(missing_ok=True)
+                    part_removed = True
+                    part_remove_error: str | None = None
+                except OSError as unlink_exc:
+                    part_removed = not part_path.exists()
+                    part_remove_error = f"{type(unlink_exc).__name__}: {unlink_exc}"
                 logger.exception(
                     "[runtime_guard dump_kv] torch.save failed path=%s",
                     snap.path,
@@ -1058,6 +1076,16 @@ class KvCacheReader:
                 dump_root = payload.get("dump_root")
                 req_id = str(payload.get("req_id") or "")
                 if dump_root and req_id:
+                    detail: dict[str, Any] = {
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "path": str(snap.path),
+                        "layer": payload.get("layer"),
+                        "partial_removed": part_removed,
+                    }
+                    if not part_removed:
+                        # Name the leftover so an operator knows what to delete.
+                        detail["partial_path"] = str(part_path)
+                        detail["partial_remove_error"] = part_remove_error
                     write_kv_dump_skipped(
                         dump_root,
                         req_id=req_id,
@@ -1066,12 +1094,7 @@ class KvCacheReader:
                         stage="drain",
                         rank_tag=str(payload.get("rank_tag") or ""),
                         wave=parse_dump_arm_wave(payload.get("dump_arm_wave")),
-                        detail={
-                            "error": f"{type(exc).__name__}: {exc}",
-                            "path": str(snap.path),
-                            "layer": payload.get("layer"),
-                            "partial_removed": True,
-                        },
+                        detail=detail,
                     )
         if written:
             req_id = str(snapshots[0].payload.get("req_id") or "")

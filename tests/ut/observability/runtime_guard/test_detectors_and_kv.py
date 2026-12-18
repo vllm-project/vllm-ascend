@@ -1238,6 +1238,7 @@ def test_write_snapshots_torch_save_failure_writes_dump_skipped(tmp_path: Path, 
     assert data["stage"] == "drain"
     assert "OSError" in data["detail"]["error"]
     assert data["detail"].get("partial_removed") is True
+    assert "partial_path" not in data["detail"]  # nothing left behind, nothing to name
     # Pre-write failure: neither final .pt nor .part should remain.
     assert list((tmp_path / "out").glob("*.pt")) == []
     assert list((tmp_path / "out").glob("*.pt.part")) == []
@@ -1280,6 +1281,57 @@ def test_write_snapshots_partial_write_removes_truncated_pt(tmp_path: Path, monk
     data = json.loads(marker.read_text(encoding="utf-8"))
     assert data["reason"] == "torch_save_failed"
     assert data["detail"].get("partial_removed") is True
+    assert "partial_path" not in data["detail"]
+
+
+def test_write_snapshots_partial_remove_failure_names_leftover_part(tmp_path: Path, monkeypatch):
+    """If ``.pt.part`` cannot be unlinked, the marker must say so and name it."""
+    from vllm_ascend.observability.runtime_guard.dump import KvDumpSnapshot
+
+    dump_root = tmp_path / "dump"
+    out_dir = tmp_path / "out"
+    snap = KvDumpSnapshot(
+        path=out_dir / "r1_L0_req.pt",
+        payload={
+            "req_id": "r1",
+            "incident_type": "token_repeat",
+            "dump_root": str(dump_root),
+            "dump_arm_wave": 7,
+            "rank_tag": "dp0_tp0_pp0_pcp0_dcp0",
+            "layer": "L0",
+            "tensor": torch.zeros(1),
+        },
+    )
+
+    def _partial_then_boom(_obj, path, *_a, **_k):
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"partial-not-a-valid-pt")
+        raise OSError("disk full")
+
+    real_unlink = Path.unlink
+
+    def _unlink_refuses_part(self, *args, **kwargs):
+        if self.suffix == ".part":
+            raise PermissionError("read-only directory")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.dump.torch.save",
+        _partial_then_boom,
+    )
+    monkeypatch.setattr(Path, "unlink", _unlink_refuses_part)
+    assert KvCacheReader.write_snapshots([snap]) == []
+    part = out_dir / "r1_L0_req.pt.part"
+    assert part.is_file()  # could not be removed ...
+    assert list(out_dir.rglob("*.pt")) == []  # ... but the final .pt is still never truncated
+    marker = dump_root / "token_repeat" / "r1" / "wave_7" / "dp0_tp0_pp0_pcp0_dcp0" / "dump_skipped.json"
+    assert marker.is_file()
+    data = json.loads(marker.read_text(encoding="utf-8"))
+    assert data["reason"] == "torch_save_failed"
+    assert data["detail"]["partial_removed"] is False  # ... and the evidence does not claim otherwise
+    assert data["detail"]["partial_path"] == str(part)
+    assert "PermissionError" in data["detail"]["partial_remove_error"]
 
 
 def test_free_bytes_at_walks_to_existing_ancestor(tmp_path: Path):

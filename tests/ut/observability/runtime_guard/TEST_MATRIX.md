@@ -38,6 +38,7 @@ Priorities: **P0** every PR / smoke; **P1** full suite; **P2** env-dependent.
 | T4b | spec_acceptance low accept rate | alert — `test_v17e_*` |
 | R1–R6 | block_ids / sensitive ids / truncate | `test_report_sanitize.py` (+ dump request_info) |
 | D1–D5 | dump_kv scope=request, quota, cooldown | Files only for armed req; quota respected |
+| D6 | `.pt` shard write | `.pt.part` + `os.replace`: a mid-write failure leaves no truncated `.pt`; the `torch_save_failed` marker's `partial_removed` reflects the real cleanup outcome (`test_write_snapshots_*`) |
 | C1–C4 | v1 vs v2 runner hook parity | Same report fields / detector hits |
 | M1 | `iter_local_request_rows` fallbacks | `test_manual_rows.py` |
 | U1 | io token helpers + Store prompt + snapshot cache | `test_io.py` |
