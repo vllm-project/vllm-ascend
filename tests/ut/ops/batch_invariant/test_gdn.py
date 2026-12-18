@@ -76,37 +76,25 @@ class TestRecurrentPrefill(unittest.TestCase):
             self.run_rows([1], [0, 1], [3], [False, True])
         self.assertTrue(torch.all(self.state == -99))
 
-    def test_mixed_decode_and_cold_prefill_use_distinct_states(self):
+    def test_prefill_op_does_not_replay_decode_prefix(self):
         self.state[3] = 7
-        layer = SimpleNamespace(
-            prefix="layer",
-            kv_cache=(None, self.state),
-            head_k_dim=128,
-            head_v_dim=128,
-            A_log=torch.zeros(1),
-            dt_bias=torch.zeros(1),
-        )
         meta = SimpleNamespace(
-            num_prefills=1,
-            num_actual_tokens=4,
-            num_decode_tokens=1,
-            non_spec_query_start_loc=torch.tensor([0, 1, 4]),
-            non_spec_state_indices_tensor=torch.tensor([3, 6]),
-            has_initial_state=torch.tensor([True, False]),
+            prefill_query_start_loc=torch.tensor([0, 3]),
+            prefill_state_indices=torch.tensor([6]),
+            prefill_has_initial_state=torch.tensor([False]),
         )
-        values = torch.tensor([2, 4, 5, 6], dtype=torch.bfloat16).reshape(1, 4, 1)
-        out = torch.full((5, 1), -1.0)
-        with (
-            patch.multiple(
-                gdn.gdn,
-                get_forward_context=lambda: SimpleNamespace(attn_metadata={"layer": meta}),
-                wait_for_kv_layer_from_connector=lambda *args: None,
-                maybe_save_kv_layer_to_connector=lambda *args: None,
-                _supports_fused_recurrent_gdn=lambda: True,
-            ),
-            patch.object(gdn, "_convolve", return_value=(values, values, values)),
-        ):
-            gdn.prefill_core(layer, values[0], values[0], values[0], out)
-        self.assertEqual(out.flatten().tolist(), [9, 4, 9, 15, -1])
-        self.assertEqual(self.state[3].item(), 9)
+        values = torch.tensor([4, 5, 6], dtype=torch.bfloat16).reshape(1, 3, 1)
+        out = gdn.recurrent_prefill_op(
+            None,
+            meta,
+            values,
+            values,
+            values,
+            values[0],
+            values[0],
+            self.state,
+            recurrent_fusion_kwargs={"use_gate_in_kernel": True},
+        )
+        self.assertEqual(out.flatten().tolist(), [4, 9, 15])
+        self.assertEqual(self.state[3].item(), 7)
         self.assertEqual(self.state[6].item(), 15)

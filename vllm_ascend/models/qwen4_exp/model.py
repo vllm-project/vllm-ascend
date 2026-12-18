@@ -149,7 +149,7 @@ def filter_skipped_qsa_scales(
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
-    @batch_invariant("qwen4")
+    @batch_invariant
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1

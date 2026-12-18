@@ -1396,7 +1396,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         prepared = None if reuse_selection else getattr(attn_metadata, field, None)
         if prepared is not None:
             metadata["prepared_metadata"] = prepared
-        result = qsa_gbsa_attention(
+        gbsa_op = getattr(self, "gbsa_op", qsa_gbsa_attention)
+        result = gbsa_op(
             query,
             key_cache,
             value_cache,

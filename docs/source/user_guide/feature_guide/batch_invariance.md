@@ -195,21 +195,17 @@ Request preemption is triggered when the KV cache runs out: the preempted reques
 
 Use the startup logs (`NPU KV cache size` and `Maximum concurrency for ... tokens per request`) to size your workload against the KV cache capacity, and watch the engine stats: `NPU KV cache usage` approaching 100% signals imminent preemption. See the [preemption FAQ](../../faqs.md#22-why-does-tpot-increase-drastically-as-concurrency-grows) for details.
 
-### Experimental Qwen4 scheduling check
+### Experimental Qwen4 scheduling support
 
-Set the environment variable before importing the model. The `@batch_invariant("qwen4")` decorator in `vllm_ascend/batch_invariant.py` selects the operators at model construction. With the flag off, the decorator returns the original constructor. With the flag on, only eligible model instances receive the operator bindings.
+Set `VLLM_BATCH_INVARIANT=1` before importing the model. The constructor decorator selects an adapter by checkpoint architecture. For the 40-layer Qwen4-35B-A3B BF16 model on Ascend 950, the adapter replaces the Gated Delta Network (GDN) prefill operator and the generic block sparse attention (GBSA) operator on eligible instances. The decode recurrence and fixed-width attention tiles can increase prefill latency.
 
-The operator package is `vllm_ascend.ops.batch_invariant`. Import `matmul`, `mean`, and `rmsnorm` from its `triton` subpackage. The `softmax`, `gdn`, and `gbsa` modules live directly in the operator package.
-
-For the 40-layer Qwen4-35B-A3B BF16 model on Ascend 950, `VLLM_BATCH_INVARIANT=1` selects the decode recurrence for Gated Delta Network (GDN) prefill and uses one logical query per attention row. A token replayed during prefill then follows the same attention path as a decoded token. This can increase prefill latency.
-
-Use the unquantized model and BF16 cache, without speculative decoding, context parallelism, HiSparse, or internal GDN prefill checkpoints. The check uses text inputs, eager execution, and tensor parallelism of four. From the repository root, run:
+Use BF16 weights and cache without speculative decoding, context parallelism, HiSparse or internal GDN prefill checkpoints. Run the four-card end-to-end tests from the repository root. Set `VLLM_TEST_QWEN4_MODEL` to a local checkpoint path if the default model ID is unavailable.
 
 ```bash
-VLLM_BATCH_INVARIANT=1 python examples/rl/qwen4_batch_invariance.py --model /path/to/Qwen4-35B-A3B
+VLLM_BATCH_INVARIANT=1 pytest -v tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen4.py
 ```
 
-The check compares greedy token IDs and the FP32 bits of their selected log probabilities. It replays a generated prefix as input, changes the prefill budget available to the request by adding a companion, checks for a nonzero prefix-cache hit, and preempts a running request through the scheduler. A missing cache hit or preemption fails the check. This tests prefill and decode in one engine. It does not exercise cache transfer between separate engines.
+The cases compare token IDs and selected FP32 log probabilities across batch sizes, prompt replay, chunked prefill, mixed requests, prefix hits, and preemption with recomputation. They use one engine and do not exercise cross-engine cache transfer.
 
 ## Tested Models
 
