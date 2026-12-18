@@ -22,6 +22,7 @@ import regex as re
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
@@ -165,8 +166,43 @@ def _make_draft_vllm_config(
 upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config
 
 
+def _replace_mtp_entry_fc_with_replicated(predictor: torch.nn.Module) -> None:
+    """Replace TP-gathered MTP entry projections with ReplicatedLinear.
+
+    ``fc_embedding`` and ``fc_hidden`` are small ``[H, H]`` matrices (8 MiB
+    BF16 each for ``H=2048``). Under TP > 1, replicating them avoids two
+    ``hcom_allGather`` collectives per MTP step with identical output and
+    negligible memory overhead.
+    """
+    for attr in ("fc_embedding", "fc_hidden"):
+        lin = getattr(predictor, attr, None)
+        if not (
+            isinstance(lin, ColumnParallelLinear)
+            and getattr(lin, "gather_output", False)
+            and getattr(lin, "tp_size", 1) > 1
+        ):
+            continue
+        params_dtype = getattr(lin, "params_dtype", None)
+        if params_dtype is None and hasattr(lin, "weight") and lin.weight is not None:
+            params_dtype = lin.weight.dtype
+        replicated = ReplicatedLinear(
+            lin.input_size,
+            lin.output_size,
+            bias=getattr(lin, "bias", None) is not None,
+            params_dtype=params_dtype,
+            quant_config=getattr(lin, "quant_config", None),
+            prefix=getattr(lin, "prefix", ""),
+            return_bias=getattr(lin, "return_bias", False),
+        )
+        setattr(predictor, attr, replicated)
+
+
 class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor):
     """Qwen4Exp predictor adapted to Ascend's local PP drafter layout."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        _replace_mtp_entry_fc_with_replicated(self)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
