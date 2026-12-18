@@ -8,6 +8,11 @@ from math import lcm
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 
+from vllm_ascend.core.kv_cache_compat import get_dcp_pool_storage_formats
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    get_layerwise_reuse_backing_bytes,
+)
+
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
     """Use native cache managers with Ascend's prefix lookup policy."""
@@ -41,6 +46,14 @@ def get_kv_cache_coordinator(
 ):
     # Bounded-replay SWA can allocate private pages without caching a prefix.
     has_cacheable_groups = any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
+    if (
+        dcp_world_size > 1
+        and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
+        and "glm-kpool-dcp-sharded" in get_dcp_pool_storage_formats(kv_cache_config)
+    ):
+        # Reused layers must reload the same KDA endpoint that Core admits.
+        # A longer local tail leaves the last complete DCP page's state slot empty.
+        allow_partial_hash_hits = False
     return _native_factory(
         kv_cache_config,
         max_model_len,
