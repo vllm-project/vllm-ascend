@@ -17,7 +17,7 @@ from multiprocessing.connection import Connection
 import numpy as np
 import numpy.typing as npt
 import torch
-from scipy.optimize import linear_sum_assignment
+from scipy.optimize import linear_sum_assignment  # type: ignore[import-untyped]
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
 
@@ -942,8 +942,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if num_ranks <= 1:
             return placement
 
-        current_int = current_has_expert.astype(np.int64)
-        placed_int = placed_has_expert.astype(np.int64)
+        current_int: npt.NDArray[np.int64] = current_has_expert.astype(np.int64)
+        placed_int: npt.NDArray[np.int64] = placed_has_expert.astype(np.int64)
 
         if cross_node_transfer_limit != -1:
             matched = placement.copy()
