@@ -493,6 +493,10 @@ jobs:
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
           ENABLE_COVERAGE: ${{ inputs.enable-coverage}}
+          # Device-packed schedule from select_tests.py (device_needs in
+          # test_config.yaml). Empty for groups without packing, which keeps
+          # the serial execution path in run_selected_tests.sh.
+          TEST_SHARDS: ${{ matrix.group.shards }}
         run: |
           . /usr/local/Ascend/ascend-toolkit/set_env.sh
           if [ "${{ inputs.enable-coverage }}" = "true" ]; then

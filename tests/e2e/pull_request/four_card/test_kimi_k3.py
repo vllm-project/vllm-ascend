@@ -414,7 +414,11 @@ def run_k3_mla_block5_tp4(k3_models: dict[str, str]) -> None:
         assert sum(m.value for m in drafts) > 0, "Requests bypassed speculative decoding"
 
 
-@pytest.mark.parametrize("dcp_size", [1, 2])
+# The dcp_size=1 control was dropped: at tp2 it occupies two of the four cards
+# of the only runner tier that hosts this file (issue #26785). The remaining
+# dcp_size=2 cases still cover both eager and full-graph execution, and tp2
+# parallelism without DCP is covered by test_k3_mla_pd_tp2 in this file.
+@pytest.mark.parametrize("dcp_size", [2])
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "full-decode-only"])
 def test_k3_gqa_tp2_dcp_replicated_draft_kv(
     k3_models: dict[str, str], dcp_size: int, enforce_eager: bool, monkeypatch: pytest.MonkeyPatch

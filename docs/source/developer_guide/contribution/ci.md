@@ -94,6 +94,8 @@ The `partition` section of the same file maps each partition to the exact runner
 
 `a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry.
 
+Tests smaller than their runner are packed instead of idling cards. The `device_needs` section of `configs/test_config.yaml` lists files together with the number of NPUs they occupy; everything not listed occupies the whole runner. `select_tests.py` packs the listed files of a group into waves: each wave is a set of shards with disjoint devices, and `run_selected_tests.sh` runs the shards of a wave concurrently, pinning every shard to its devices with `ASCEND_RT_VISIBLE_DEVICES`. For example, the single-device A5 tests share the four-card A5 runner in parallel, and the two-card weight-transfer test runs next to two of them in the same wave. Entries are validated: the file must exist, and the count must not exceed the runner's card count.
+
 `tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/ci e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
 
 To see where a test is routed without opening a pull request:

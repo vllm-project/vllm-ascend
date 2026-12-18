@@ -353,6 +353,189 @@ setup_vllm_cache_root
 ops_test_prefix="tests/e2e/pull_request/two_card/ops/"
 readonly OPS_MASTER_PORT_BASE=29500
 
+# Device-packed groups (group["shards"] emitted by select_tests.py) run one
+# pytest process per shard, pinned to the shard's devices via
+# ASCEND_RT_VISIBLE_DEVICES. A wave is a set of shards with disjoint devices;
+# waves run sequentially, shards within a wave concurrently. Shard MASTER_PORT
+# values live in their own range below the operator base to keep concurrent
+# torch distributed initializations apart.
+readonly SHARD_MASTER_PORT_BASE=29600
+
+parse_shard_plan() {
+  # Validate TEST_SHARDS against the positional targets and write a
+  # wave<TAB>devices<TAB>space-joined-tests plan file. Fails the job when the
+  # shard plan is malformed or does not cover the targets exactly, so a
+  # schedule/config drift can never silently drop or duplicate a test.
+  local plan_file="$1"
+  shift
+  TEST_SHARDS="${TEST_SHARDS:-}" python3 - "${plan_file}" "$@" <<'PY'
+import json
+import os
+import sys
+
+plan_file = sys.argv[1]
+targets = sorted(sys.argv[2:])
+try:
+    waves = json.loads(os.environ["TEST_SHARDS"])
+except json.JSONDecodeError as exc:
+    sys.exit(f"Invalid TEST_SHARDS JSON: {exc}")
+if not isinstance(waves, list) or not waves:
+    sys.exit("TEST_SHARDS must be a non-empty list of waves")
+
+plan = []
+shard_tests = []
+for wave_idx, wave in enumerate(waves):
+    if not isinstance(wave, list) or not wave:
+        sys.exit(f"TEST_SHARDS wave {wave_idx} must be a non-empty list of shards")
+    used = []
+    for shard in wave:
+        devices = shard.get("devices", "")
+        tests = shard.get("tests", [])
+        if not devices or not tests:
+            sys.exit(f"TEST_SHARDS wave {wave_idx} has a shard without devices or tests")
+        nums = []
+        for token in str(devices).split(","):
+            if not token.isdigit():
+                sys.exit(f"TEST_SHARDS wave {wave_idx} has invalid devices: {devices}")
+            nums.append(int(token))
+        if len(set(nums)) != len(nums):
+            sys.exit(f"TEST_SHARDS wave {wave_idx} repeats a device inside one shard: {devices}")
+        used.extend(nums)
+        plan.append(f"{wave_idx}\t{devices}\t{' '.join(tests)}")
+        shard_tests.extend(tests)
+    if len(set(used)) != len(used):
+        sys.exit(f"TEST_SHARDS wave {wave_idx} assigns one device to several shards")
+if sorted(shard_tests) != targets:
+    sys.exit("TEST_SHARDS does not cover exactly the positional targets; refusing to run")
+with open(plan_file, "w") as stream:
+    stream.write("\n".join(plan) + "\n")
+PY
+}
+
+run_shard_worker() {
+  local wave_idx="$1"
+  local shard_idx="$2"
+  local devices="$3"
+  local result_file="$4"
+  local cache_root="$5"
+  local ext_dir="$6"
+  shift 6
+  local shard_targets=("$@")
+  local line_prefix="npu${devices}: "
+  # set -e is disabled for this worker; the result file is what the parent reads.
+  set +e
+  local -x MASTER_PORT=$((SHARD_MASTER_PORT_BASE + wave_idx * 8 + shard_idx))
+  local -x ASCEND_RT_VISIBLE_DEVICES="${devices}"
+  local -x VLLM_CACHE_ROOT="${cache_root}"
+  local -x TORCH_EXTENSIONS_DIR="${ext_dir}"
+  local target status log_name log_file start_time elapsed
+  for target in "${shard_targets[@]}"; do
+    test_index=$((test_index + 1))
+    log_name="${target#tests/}"
+    log_name="${log_name%.py}"
+    log_name="${log_name//[^a-zA-Z0-9_.-]/_}"
+    log_file="${pytest_log_dir}/${test_index}-w${wave_idx}s${shard_idx}-${log_name}.log"
+    start_time=0
+    if [ "${record_timing}" = true ]; then
+      start_time=$(date +%s%N)
+    fi
+    # Shard mode never runs under coverage: the hook in
+    # run_packed_ops_and_regular falls back to the serial path there because
+    # per-file covdata needs one pytest process per file.
+    run_prefixed_logged_command "${log_file}" "${line_prefix}" pytest -sv --color=yes "${target}"
+    status=$?
+    elapsed="0"
+    if [ "${record_timing}" = true ]; then
+      local elapsed_ns=$(( $(date +%s%N) - start_time ))
+      elapsed=$(( elapsed_ns / 1000000000 )).$(( (elapsed_ns % 1000000000) / 100000000 ))
+    fi
+    echo "${target}|${status}|${elapsed}|${log_file}" >> "${result_file}"
+  done
+  set -e
+  return 0
+}
+
+run_sharded_waves() {
+  local plan_file
+  plan_file="$(mktemp "${RUNNER_TEMP:-/tmp}/shard-plan.XXXXXX")"
+  parse_shard_plan "${plan_file}" "$@"
+
+  echo -e "\033[1;34m=== Running device-packed shard plan on ${num_npus} NPUs ===\033[0m"
+  local plan_waves=() plan_devices=() plan_tests=()
+  local wave devices tests_line
+  while IFS=$'\t' read -r wave devices tests_line; do
+    plan_waves+=("${wave}")
+    plan_devices+=("${devices}")
+    plan_tests+=("${tests_line}")
+  done < "${plan_file}"
+  rm -f "${plan_file}"
+
+  local line_count="${#plan_waves[@]}"
+  local i=0
+  while [ "${i}" -lt "${line_count}" ]; do
+    local wave_idx="${plan_waves[${i}]}"
+    local worker_pids=() result_files=()
+    local shard_idx=0
+    local result_file cache_root ext_dir
+    while [ "${i}" -lt "${line_count}" ] && [ "${plan_waves[${i}]}" = "${wave_idx}" ]; do
+      devices="${plan_devices[${i}]}"
+      local shard_targets=()
+      read -r -a shard_targets <<< "${plan_tests[${i}]}"
+      result_file="${pytest_log_dir}/w${wave_idx}s${shard_idx}.results"
+      : > "${result_file}"
+      cache_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vllm-cache-${npu_type}-w${wave_idx}s${shard_idx}.XXXXXX")"
+      ext_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/torch-extensions-${npu_type}-w${wave_idx}s${shard_idx}.XXXXXX")"
+      echo "  wave ${wave_idx} shard ${shard_idx} (npu${devices}):"
+      local target
+      for target in "${shard_targets[@]}"; do
+        echo "    - ${target}"
+      done
+      run_shard_worker "${wave_idx}" "${shard_idx}" "${devices}" "${result_file}" \
+        "${cache_root}" "${ext_dir}" "${shard_targets[@]}" &
+      worker_pids+=("$!")
+      result_files+=("${result_file}")
+      shard_idx=$((shard_idx + 1))
+      i=$((i + 1))
+    done
+
+    local pid
+    for pid in "${worker_pids[@]}"; do
+      wait "${pid}" || true
+    done
+
+    # Fold every shard result line into the shared summary state. Sibling
+    # shards always finish the wave, so a failure surfaces after the whole
+    # wave instead of mid-flight like the serial path.
+    local result line target status elapsed log_file
+    local wave_failed=0
+    for result in "${result_files[@]}"; do
+      while IFS='|' read -r target status elapsed log_file; do
+        [ -n "${target}" ] || continue
+        if [ "${status}" -eq 0 ]; then
+          test_results+=("${target}|PASSED|${log_file}")
+        elif is_pytest_collection_skip "${status}" "${log_file}"; then
+          test_results+=("${target}|SKIPPED|${log_file}")
+        else
+          wave_failed=1
+          test_results+=("${target}|FAILED|${log_file}")
+          failed_logs+=("${target}|${log_file}")
+          if [ "${overall_status}" -eq 0 ]; then
+            overall_status="${status}"
+          fi
+        fi
+        if [ "${record_timing}" = true ]; then
+          timing_entries+=("{\"name\":\"${target}\",\"passed\":$([ "${status}" -eq 0 ] && echo true || echo false),\"elapsed\":${elapsed}}")
+        fi
+      done < "${result}"
+      rm -f "${result}"
+    done
+    if [ "${wave_failed}" -ne 0 ] && [ "${record_timing}" != true ] && [ "${continue_on_error}" != true ]; then
+      print_summary
+      exit "${overall_status}"
+    fi
+  done
+}
+
 run_ops_device_worker() {
   local device="$1"
   local log_file="$2"
@@ -502,6 +685,14 @@ run_ops_across_devices() {
 }
 
 run_packed_ops_and_regular() {
+  # Device-packed groups (group["shards"] from select_tests.py) run each shard
+  # on its pinned NPUs. Coverage needs one pytest per file for per-file
+  # covdata, so it keeps the regular serial path.
+  if [ "${mode}" = "with-device" ] && [ "${num_npus}" -ge 2 ] \
+      && [ "${enable_coverage}" != "true" ] && [ -n "${TEST_SHARDS:-}" ]; then
+    run_sharded_waves "$@"
+    return
+  fi
   local ops_targets=()
   local regular_targets=()
   local target

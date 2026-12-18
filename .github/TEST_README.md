@@ -123,7 +123,7 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
 |------|------|
 | `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
-| `.github/workflows/configs/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
+| `.github/workflows/configs/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, device needs, partitions |
 | `.github/workflows/configs/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
 | `.github/workflows/configs/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
 
@@ -139,6 +139,13 @@ Logical partition names are display aliases such as `a3-2` and `a3-4`; each
 maps to an exact `runner_label.json` key (now `linux-aarch64-a3-800i-N`).
 GitHub jobs render them as `a3-2 card-(part 1-3)` while the numeric
 `partition` value remains available for artifacts and load balancing.
+
+`device_needs` lists files that occupy fewer NPUs than their partition's
+runner provides. `select_tests.py` packs them into device-disjoint shard
+waves, and `run_selected_tests.sh` runs each shard pinned to its devices with
+`ASCEND_RT_VISIBLE_DEVICES` — several small tests share one machine at a time
+instead of idling its remaining cards. Files not listed occupy the whole
+runner; entries are validated at load time.
 
 Workflows that temporarily reroute selected tests can use
 `--runner-label-override` with an exact label from `runner_label.json`. This
@@ -169,6 +176,7 @@ branch's pinned `.github/vllm-main-verified.commit` for the static checks
 | `skip_tests` | Test files removed from any selection after scanning |
 | `runner_mapping` | Regex patterns mapping test paths to logical partitions |
 | `pinned_routes` | Files moved to dedicated partitions after selection |
+| `device_needs` | Per-file NPU counts for tests smaller than their runner |
 | `partition` | Logical partition → runner label + load-balanced group count |
 
 `estimated_times.yaml` holds per-file estimated seconds for load-balanced

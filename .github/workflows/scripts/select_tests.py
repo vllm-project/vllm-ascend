@@ -138,6 +138,39 @@ _OPS_ESTIMATED_SECONDS = 45.0
 # (regex, {variant: logical partition key}).
 _RUNNER_MAPPING: list[tuple[re.Pattern, dict[str, PartitionKey]]] = []
 
+# Populated by _load_device_needs(). Per-file NPU requirements for files that
+# need fewer NPUs than their partition's runner provides; files absent from
+# this map are assumed to occupy the whole runner.
+_DEVICE_NEEDS: dict[str, int] = {}
+
+
+def _load_device_needs(meta: dict) -> None:
+    """Load per-file NPU requirements from the config meta dict.
+
+    Config format::
+
+        device_needs:
+          tests/e2e/pull_request/.../test_x.py: 1
+
+    The value is the number of NPUs the test actually occupies. Entries are
+    the packing exceptions; everything not listed wants the whole runner.
+    """
+    global _DEVICE_NEEDS
+    _DEVICE_NEEDS = {}
+    raw = meta.get("device_needs", {}) or {}
+    if not isinstance(raw, dict):
+        raise ValueError("device_needs must be a mapping of test file path to NPU count")
+    repo_root = _SCRIPT_DIR.parent.parent.parent
+    for path, needs in raw.items():
+        if not isinstance(path, str) or not path:
+            raise ValueError("device_needs keys must be test file paths")
+        if isinstance(needs, bool) or not isinstance(needs, int) or needs < 1:
+            raise ValueError(f"device_needs value for {path} must be a positive integer, got {needs!r}")
+        normalized = _as_posix_path(path)
+        if not (repo_root / normalized).is_file():
+            raise ValueError(f"device_needs references a non-existent test file: {path}")
+        _DEVICE_NEEDS[normalized] = needs
+
 
 def _load_runner_mapping(meta: dict) -> None:
     """Load runner mapping from the config meta dict into ``_RUNNER_MAPPING``.
@@ -481,6 +514,20 @@ def _validate_runner_config(
             "Routing configuration references undefined logical partition(s): " + ", ".join(unknown_partitions)
         )
 
+    for path, needs in sorted(_DEVICE_NEEDS.items()):
+        partition_key = _resolve_partition(path)
+        if partition_key is None:
+            raise ValueError(f"device_needs entry does not match any runner_mapping pattern: {path}")
+        if partition_key == _A3_OPS_PARTITION:
+            raise ValueError(
+                "device_needs entries are ignored on the operator partition; "
+                f"the run script packs those files one pytest per card: {path}"
+            )
+        partition_info = partition_config[partition_key]
+        runner = runners[partition_info.runner_label]
+        if needs > runner.num_npus:
+            raise ValueError(f"device_needs value exceeds the partition runner's NPU count ({runner.num_npus}): {path}")
+
 
 def _has_accuracy_tests(
     all_groups: dict[PartitionKey, list[str]],
@@ -569,6 +616,84 @@ def _lookup_estimated_time(
     return default
 
 
+def _device_needs_for(test: str, num_npus: int) -> int:
+    """Return the NPU count *test* occupies, clamped to the runner size."""
+    base = _as_posix_path(_pytest_node_file_path(test))
+    return min(_DEVICE_NEEDS.get(base, num_npus), num_npus)
+
+
+def _pack_device_shards(
+    tests: list[str],
+    num_npus: int,
+    estimated_times: dict[str, float],
+) -> list[list[dict]] | None:
+    """Pack *tests* into device-pinned shards for the run script.
+
+    Each test occupies ``device_needs[test]`` NPUs (default: the whole
+    runner). Tests are ordered by (descending NPU need, descending estimated
+    time, path) and placed greedily into the earliest wave whose free devices
+    can host them. Within a wave, shard device sets are disjoint and run
+    concurrently as separate pytest processes. The output is a list of waves,
+    each wave a list of ``{"devices": "0,1", "tests": [...]}`` dicts.
+
+    Returns ``None`` when packing does not apply: a single-NPU runner, a
+    group where every test occupies the whole runner anyway, or a schedule
+    where no wave would run more than one shard (the packing degenerates to
+    the serial path, so that battle-tested route is kept instead).
+    """
+    if num_npus <= 1 or not tests:
+        return None
+    needs = {test: _device_needs_for(test, num_npus) for test in tests}
+    if all(need == num_npus for need in needs.values()):
+        return None
+
+    ordered = sorted(
+        tests,
+        key=lambda t: (-needs[t], -_lookup_estimated_time(t, estimated_times), t),
+    )
+    waves: list[dict[frozenset[int], list[str]]] = []
+    wave_loads: list[dict[int, float]] = []
+    for test in ordered:
+        need = needs[test]
+        est = _lookup_estimated_time(test, estimated_times)
+        placed = False
+        for shards, loads in zip(waves, wave_loads):
+            used = {device for device_set in shards for device in device_set}
+            free = [device for device in range(num_npus) if device not in used]
+            if len(free) < need:
+                continue
+            if need == 1:
+                # Least-loaded free device keeps shard runtimes balanced.
+                devices = [min(free, key=lambda device: (loads[device], device))]
+            else:
+                devices = sorted(free)[:need]
+            shards.setdefault(frozenset(devices), []).append(test)
+            for device in devices:
+                loads[device] += est
+            placed = True
+            break
+        if not placed:
+            devices = list(range(need))
+            waves.append({frozenset(devices): [test]})
+            loads = {device: 0.0 for device in range(num_npus)}
+            for device in devices:
+                loads[device] += est
+            wave_loads.append(loads)
+
+    if all(len(wave) == 1 for wave in waves):
+        # Every wave runs exactly one shard: the schedule is a serial run in
+        # disguise, so keep the regular serial execution path.
+        return None
+
+    return [
+        [
+            {"devices": ",".join(str(device) for device in sorted(device_set)), "tests": shard_tests}
+            for device_set, shard_tests in sorted(shards.items(), key=lambda item: sorted(item[0]))
+        ]
+        for shards in waves
+    ]
+
+
 def _partition_tests(
     tests: list[str],
     partition_size: int,
@@ -611,6 +736,7 @@ def _build_test_group(
     tests: list[str],
     partition_name: str,
     partition: str,
+    shards: list[list[dict]] | None = None,
 ) -> dict:
     group: dict = {
         "num_npus": runner.num_npus,
@@ -620,6 +746,10 @@ def _build_test_group(
         "partition_name": partition_name,
         "partition": partition,
     }
+    if shards:
+        # Device-packed schedule consumed by run_selected_tests.sh. ``tests``
+        # stays the flat union so consumers unaware of shards keep working.
+        group["shards"] = shards
     if runner.image_tag:
         group["image_tag"] = runner.image_tag
     if runner.csrc_cache_target:
@@ -648,22 +778,24 @@ def _resolve_to_runners(
         runner = runners[partition_info.runner_label]
 
         psize = partition_info.count
+        # The operator partition is packed by the run script (one pytest
+        # process per card); device_needs packing must not double-book it.
+        packable = partition_key != _A3_OPS_PARTITION
 
         if psize > 1:
             buckets = _partition_tests(sorted(tests), psize, estimated_times)
             for i, bucket in enumerate(buckets):
                 if not bucket:
                     continue
-                result.append(
-                    _build_test_group(
-                        runner,
-                        bucket,
-                        partition_key,
-                        f"{i + 1}-{psize}",
-                    )
-                )
+                shards = None
+                if packable:
+                    shards = _pack_device_shards(bucket, runner.num_npus, estimated_times)
+                result.append(_build_test_group(runner, bucket, partition_key, f"{i + 1}-{psize}", shards))
         else:
-            result.append(_build_test_group(runner, tests, partition_key, "1-1"))
+            shards = None
+            if packable:
+                shards = _pack_device_shards(tests, runner.num_npus, estimated_times)
+            result.append(_build_test_group(runner, tests, partition_key, "1-1", shards))
 
     return result
 
@@ -855,6 +987,7 @@ def main():
     estimated_times_path = args.estimated_times or args.config.parent / "estimated_times.yaml"
     estimated_times = _load_estimated_times(estimated_times_path)
     _load_runner_mapping(meta)
+    _load_device_needs(meta)
     accuracy_tests = _load_accuracy_tests(meta)
     curated_tests = _load_curated_tests(meta)
     skip_tests = _load_skip_tests(meta)

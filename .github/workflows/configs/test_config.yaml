@@ -22,6 +22,12 @@
 #                        most specific wins). Each entry has a ``default``
 #                        partition and an optional ``310p`` override for
 #                        files whose name contains ``_310p``.
+# - ``device_needs:``    per-file NPU counts for tests that occupy fewer
+#                        devices than their partition's runner provides.
+#                        ``select_tests.py`` packs these files into
+#                        device-pinned shard waves so one machine serves
+#                        several small tests at once; files not listed here
+#                        are assumed to occupy the whole runner.
 # - ``partition:``       maps logical test buckets to exact labels from
 #                        runner_label.json and controls how many
 #                        load-balanced groups are created for each bucket.
@@ -183,6 +189,41 @@ runner_mapping:
   tests/e2e/pull_request/four_card:
     default: a3-4
     310p: 310p-4
+
+# === Device Needs ===
+# Number of NPUs each listed test actually occupies, for tests smaller than
+# their partition's runner. Anything not listed is assumed to need the whole
+# runner. select_tests.py packs the listed files into device-pinned shard
+# waves (the run script starts one pytest process per shard), so a single
+# machine can serve several small tests concurrently. Entries are validated:
+# the file must exist, and the value must not exceed the runner's card count.
+device_needs:
+  # --- Ascend 950 (A5) curated suite on the 4-card a5-fed runner ---
+  # The ten single-device files below previously ran back-to-back on the only
+  # A5 runner while occupying one card each (issue #26785).
+  tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py: 1
+  tests/e2e/pull_request/one_card/test_tilelang_integration.py: 1
+  tests/e2e/pull_request/one_card/test_expert_offload_a5.py: 1
+  tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py: 1
+  tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py: 1
+  tests/e2e/pull_request/one_card/test_flash_attn_precision.py: 1
+  tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py: 1
+  tests/e2e/pull_request/one_card/test_hisparse_attention.py: 1
+  tests/e2e/pull_request/one_card/test_hisparse_integration.py: 1
+  tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py: 1
+  # TP=2 weight-transfer IPC server; the remaining two cards of the same
+  # runner host single-device tests from the wave packing.
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py: 2
+  # The remaining curated A5 files (test_glm5_3_flash_pd, test_glm5_3_flash_hif8,
+  # test_data_parallel_tp2, test_engram_registration_performance) need all four
+  # cards and are intentionally absent.
+  #
+  # --- A3 lanes ---
+  # Tensor-level numerical test on the smallest A3 runner (TP=1, one device).
+  tests/e2e/pull_request/one_card/test_mla_prolog_head_padding.py: 1
+  # Two engine workers plus a distinct trainer process; only the 4-card tier
+  # can host it, and the packing lets a single-device test use the fourth card.
+  tests/e2e/pull_request/four_card/test_sparse_hccl_checkpoint.py: 3
 
 # === Partition Configuration ===
 # Maps logical test buckets to exact labels from runner_label.json and controls
