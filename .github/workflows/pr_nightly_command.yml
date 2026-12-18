@@ -174,9 +174,10 @@ jobs:
       # for example "true 22:00-08:00", "false 22:00-08:00" or just
       # "22:00-08:00". Switch aliases: true/1/yes/on and false/0/no/off
       # (case-insensitive); space or comma separators are accepted. When enabled
-      # and the current Beijing time falls inside the window, the /nightly and
-      # /weekly comment triggers are blocked. Unset, explicitly disabled or
-      # malformed values disable the gate (fail-open).
+      # and the current Beijing time falls inside the window, the /nightly,
+      # /weekly and /presmoke comment triggers are blocked (write+ bypasses
+      # the gate for /nightly and /presmoke, never for /weekly). Unset,
+      # explicitly disabled or malformed values disable the gate (fail-open).
       - name: Check command block window
         id: block_window
         if: steps.auth.outputs.is_authorized == 'true'
