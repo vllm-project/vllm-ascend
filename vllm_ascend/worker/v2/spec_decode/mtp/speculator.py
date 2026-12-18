@@ -33,7 +33,8 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
     @torch.inference_mode()
     def propose(self, input_batch, attn_metadata, slot_mappings, last_hidden_states, *args, **kwargs):
         # Only target states need preparation. Subsequent steps consume draft feedback directly.
-        prepare = getattr(self.model, "prepare_target_hidden_states", None)
+        draft = getattr(self, "model", None)
+        prepare = getattr(draft, "prepare_target_hidden_states", None)
         if prepare is not None:
             last_hidden_states = prepare(last_hidden_states)
         return super().propose(input_batch, attn_metadata, slot_mappings, last_hidden_states, *args, **kwargs)
