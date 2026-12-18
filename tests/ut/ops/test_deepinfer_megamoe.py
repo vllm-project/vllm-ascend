@@ -6,6 +6,7 @@ import importlib.util
 import os
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +22,7 @@ class TestDeepInferMegaMoEGuards(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         self.deep_gemm = MagicMock()
         self.torch = MagicMock()
+        self.torch.npu.get_device_properties.return_value.cube_core_num = 32
         self.hardware = MagicMock()
         self.hardware.supports.return_value = True
         dependencies = {
@@ -74,6 +76,12 @@ class TestDeepInferMegaMoEGuards(unittest.TestCase):
         self.dispatcher.deepinfer_buffer_shape = (16, 16, 2, 1024, 2048, 0)
         self.run_rejected(ValueError, "same registered buffer configuration")
 
+    def test_unsupported_cube_count_rejected_before_packing(self):
+        self.torch.npu.get_device_properties.return_value.cube_core_num = 36
+        with self.assertRaisesRegex(ValueError, "32 Cube cores"):
+            self.adapter.prepare_weights(SimpleNamespace())
+        self.deep_gemm.transform_weights_for_mega_moe.assert_not_called()
+
     def test_fp4_routed_weights_cannot_enter_w8a8_transformation(self):
         layer = SimpleNamespace(
             w13_weight=SimpleNamespace(data=SimpleNamespace(dtype=object(), ndim=3)),
@@ -83,10 +91,33 @@ class TestDeepInferMegaMoEGuards(unittest.TestCase):
             self.adapter.prepare_weights(layer)
         self.deep_gemm.transform_weights_for_mega_moe.assert_not_called()
 
+    def test_invalid_topk_rejected_before_allocating_a_buffer(self):
+        for k in (0, 32):
+            with self.subTest(top_k=k):
+                self.inp.topk_ids.shape = (17, k)
+                self.run_rejected(ValueError, "top-k")
+        self.deep_gemm.SymmBuffer.assert_not_called()
+
+    def test_already_packed_weights_are_not_repacked(self):
+        self.adapter.prepare_weights(self.inp.layer)
+        self.deep_gemm.transform_weights_for_mega_moe.assert_not_called()
+
+    def test_failed_transform_does_not_mark_layer_as_packed(self):
+        layer = SimpleNamespace()
+        for name, shape in (("w13", (2, 2048, 1024)), ("w2", (2, 1024, 1024))):
+            weight = SimpleNamespace(dtype=self.torch.float8_e4m3fn, ndim=3, shape=shape)
+            setattr(layer, name + "_weight", SimpleNamespace(data=weight))
+            setattr(layer, name + "_weight_scale", MagicMock())
+        self.deep_gemm.transform_weights_for_mega_moe.side_effect = RuntimeError("transform failed")
+        with self.assertRaisesRegex(RuntimeError, "transform failed"):
+            self.adapter.prepare_weights(layer)
+        self.assertFalse(hasattr(layer, "deepinfer_moe_shape"))
+
     def test_empty_rank_still_participates_in_collective_and_reads_counts(self):
         self.inp.hidden_states.shape = (0, 1024)
         self.inp.topk_ids.shape = (0, 2)
-        self.inp.topk_weights = object()
+        self.inp.topk_weights = MagicMock()
+        self.inp.layer.mega_moe_activation_kwargs = {"activation_clamp": 7.0}
         for name in ("w13_weight", "w13_scale", "w2_weight", "w2_scale"):
             setattr(self.inp.layer, "deepinfer_" + name, object())
         buffer = self.deep_gemm.SymmBuffer.return_value
@@ -97,6 +128,9 @@ class TestDeepInferMegaMoEGuards(unittest.TestCase):
         self.adapter.torch_npu.npu_dynamic_mx_quant.assert_not_called()
         self.deep_gemm.fp8_fp4_mega_moe.assert_called_once()
         self.assertIs(self.deep_gemm.fp8_fp4_mega_moe.call_args.args[3], buffer)
+        self.assertIs(self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs["cann_compatible"], True)
+        self.assertEqual(self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs["activation_clamp"], 7.0)
+        self.inp.topk_weights.to.assert_called_once_with(self.torch.float32)
         self.assertIs(output, self.torch.empty_like.return_value)
         self.assertIs(counts, remote_counts)
         buffer.expert_recv_count.sum.assert_called_once_with(dim=0, dtype=self.torch.int64)
@@ -123,78 +157,56 @@ class TestLoadDeepGemmForMegaMoE(unittest.TestCase):
         with patch.dict("sys.modules", dependencies):
             spec.loader.exec_module(self.loader)
         self.deps = dependencies
-
-    def test_rejects_unpatched_deepgemm_without_cann_compatible(self):
-        unpatched = SimpleNamespace(
-            __version__="0.1",
-            __file__="/opt/deep_gemm/__init__.py",
-            fp8_fp4_mega_moe=lambda output, w1, w2, buf: None,
-            _C=SimpleNamespace(fp8_fp4_mega_moe=SimpleNamespace(__doc__="fp8_fp4_mega_moe(output, w1, w2, buf)")),
-        )
-        with (
-            patch.dict("sys.modules", self.deps),
-            patch.object(self.loader, "_deepgemm_module_name", return_value="deep_gemm"),
-            patch.object(self.loader, "_import_deepgemm", return_value=unpatched),
-            self.assertRaisesRegex(RuntimeError, "cann_compatible"),
-        ):
-            self.loader.load_deepgemm_for_megamoe()
-
-    def test_rejects_python_only_patch_with_old_native_extension(self):
-        python_only = SimpleNamespace(
-            fp8_fp4_mega_moe=lambda *args, cann_compatible=False: None,
-            _C=SimpleNamespace(fp8_fp4_mega_moe=SimpleNamespace(__doc__="fp8_fp4_mega_moe(output, w1, w2, buf)")),
-        )
-        with (
-            patch.dict("sys.modules", self.deps),
-            patch.object(self.loader, "_deepgemm_module_name", return_value="deep_gemm"),
-            patch.object(self.loader, "_import_deepgemm", return_value=python_only),
-            self.assertRaisesRegex(RuntimeError, "cann_compatible"),
-        ):
-            self.loader.load_deepgemm_for_megamoe()
-
-    def test_loads_patched_deepgemm_with_cann_compatible(self):
-        patched = SimpleNamespace(
-            __version__="0.1+w8a8",
-            __file__="/opt/deep_gemm/__init__.py",
-            fp8_fp4_mega_moe=lambda output, w1, w2, buf, *, cann_compatible=False: None,
-            _C=SimpleNamespace(
-                fp8_fp4_mega_moe=SimpleNamespace(__doc__="fp8_fp4_mega_moe(..., cann_compatible: bool = False)")
-            ),
-        )
-        with (
-            patch.dict("sys.modules", self.deps),
-            patch.dict("os.environ", {"DG_JIT_CACHE_DIR": "/tmp/dg-cache"}),
-            patch.object(self.loader, "_deepgemm_module_name", return_value=None),
-            patch.object(self.loader, "find_spec", return_value=object()),
-            patch.object(self.loader, "_import_deepgemm", return_value=patched) as mock_import,
-        ):
-            loaded = self.loader.load_deepgemm_for_megamoe()
-        self.assertIs(loaded, patched)
-        mock_import.assert_called_once_with("deep_gemm")
-
-    def test_installed_cache_is_appended_without_replacing_writable_path(self):
-        module = SimpleNamespace(
-            __file__="/opt/deep_gemm/__init__.py",
+        self.package = "vllm_ascend.third_party.deep_gemm"
+        self.bundled = SimpleNamespace(
+            __version__="0.1.6+w8a8",
+            __file__="/opt/vllm_ascend/third_party/deep_gemm/__init__.py",
             fp8_fp4_mega_moe=lambda *args, cann_compatible=False: None,
             _C=SimpleNamespace(fp8_fp4_mega_moe=SimpleNamespace(__doc__="cann_compatible: bool = False")),
         )
-        with tempfile.TemporaryDirectory() as packaged_cache:
-            dependencies = {**self.deps, "deep_jit_cache_a5": SimpleNamespace(DG_JIT_DIR=Path(packaged_cache))}
-            for cache_variable in ("DG_JIT_CACHE_DIR", "DJ_JIT_CACHE_DIR"):
-                with (
-                    self.subTest(cache_variable=cache_variable),
-                    patch.dict("sys.modules", dependencies),
-                    patch.dict("os.environ", {cache_variable: "/tmp/writable"}, clear=True),
-                    patch.object(self.loader, "_deepgemm_module_name", return_value="deep_gemm"),
-                    patch.object(self.loader, "_import_deepgemm", return_value=module),
-                ):
-                    self.loader.load_deepgemm_for_megamoe.cache_clear()
-                    self.assertIs(self.loader.load_deepgemm_for_megamoe(), module)
-                    expected = f"/tmp/writable{os.pathsep}{packaged_cache}"
-                    self.assertEqual(os.environ["DG_JIT_CACHE_DIR"], expected)
-                    self.loader.load_deepgemm_for_megamoe.cache_clear()
-                    self.loader.load_deepgemm_for_megamoe()
-                    self.assertEqual(os.environ["DG_JIT_CACHE_DIR"], expected)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict("sys.modules", {**dependencies, "deep_gemm": object()}))
+        stack.enter_context(patch.dict(os.environ, {"DG_JIT_CACHE_DIR": "/tmp/writable"}))
+        self.find = stack.enter_context(patch.object(self.loader, "find_spec", return_value=object()))
+        self.load = stack.enter_context(patch.object(self.loader, "import_module", return_value=self.bundled))
+
+    def test_missing_bundle_does_not_fall_back_to_external_wheel(self):
+        self.find.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "A5 wheel"):
+            self.loader.load_deepgemm_for_megamoe()
+        self.find.assert_called_once_with(self.package)
+        self.load.assert_not_called()
+
+    def test_rejects_old_python_wrapper(self):
+        self.bundled.fp8_fp4_mega_moe = lambda *args: None
+        with self.assertRaisesRegex(RuntimeError, "cann_compatible"):
+            self.loader.load_deepgemm_for_megamoe()
+
+    def test_rejects_python_only_patch_with_old_native_extension(self):
+        self.bundled._C.fp8_fp4_mega_moe.__doc__ = "fp8_fp4_mega_moe(output, w1, w2, buf)"
+        with self.assertRaisesRegex(RuntimeError, "cann_compatible"):
+            self.loader.load_deepgemm_for_megamoe()
+
+    def test_external_module_can_already_be_loaded(self):
+        for _ in range(2):
+            self.assertIs(self.loader.load_deepgemm_for_megamoe(), self.bundled)
+        self.load.assert_called_once_with(self.package)
+        self.assertEqual(os.environ["DG_JIT_CACHE_DIR"], "/tmp/writable")
+
+    def test_respects_operator_cache_paths(self):
+        paths = os.pathsep.join(("/tmp/writable", "/opt/read_only"))
+        for key in ("DG_JIT_CACHE_DIR", "DJ_JIT_CACHE_DIR"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: paths}, clear=True):
+                self.loader.load_deepgemm_for_megamoe.cache_clear()
+                self.loader.load_deepgemm_for_megamoe()
+                self.assertEqual(os.environ["DG_JIT_CACHE_DIR"], paths)
+
+    def test_default_cache_is_writable(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {}, clear=True):
+            self.deps["vllm"].envs.VLLM_CACHE_ROOT = root
+            self.loader.load_deepgemm_for_megamoe()
+            self.assertTrue(Path(os.environ["DG_JIT_CACHE_DIR"]).is_dir())
 
 
 class TestDeepInferWeightPreparationIntegration(unittest.TestCase):
@@ -215,6 +227,7 @@ class TestDeepInferWeightPreparationIntegration(unittest.TestCase):
         self.vllm_config = object()
         self.deepgemm_requested = True
         self.dependencies: dict[str, Any] = {
+            "DynamicMXQuantScaleAlg": SimpleNamespace(MAX_EXPONENT=0),
             "get_current_vllm_config": MagicMock(return_value=self.vllm_config),
             "is_deepgemm_mega_moe_requested": lambda vc=None: self.deepgemm_requested,
             "use_cann_megamoe": MagicMock(return_value=True),
@@ -223,7 +236,12 @@ class TestDeepInferWeightPreparationIntegration(unittest.TestCase):
         }
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), self.dependencies)
         self.process_weights = self.dependencies["process_weights_after_loading"]
-        self.method = SimpleNamespace(use_expert_weight_list=False, _process_batched_weights=MagicMock())
+        self.method = SimpleNamespace(
+            use_expert_weight_list=False,
+            _process_batched_weights=MagicMock(),
+            group_size=32,
+            _dynamic_mx_quant_scale_alg=0,
+        )
         self.layer = SimpleNamespace(
             **{
                 name: SimpleNamespace(data=SimpleNamespace(shape=(2, 1024, 1024)), shape=(2, 1024, 1024))
@@ -239,7 +257,17 @@ class TestDeepInferWeightPreparationIntegration(unittest.TestCase):
         adapter.prepare_weights.assert_called_once_with(self.layer, self.vllm_config)
         self.method._process_batched_weights.assert_not_called()
         self.dependencies["can_use_gmm_swiglu_oai_mx_quant"].assert_not_called()
-        self.assertTrue(self.layer._mxfp8_transformed)
+        self.assertTrue(self.layer._already_called_process_weights_after_loading)
+
+    def test_incompatible_quantization_rejected_before_packing(self):
+        adapter = MagicMock()
+        with patch.dict("sys.modules", {"vllm_ascend.ops.fused_moe.deepinfer_megamoe": adapter}):
+            for group_size, scale_alg in ((64, 0), (32, 1)):
+                self.method.group_size = group_size
+                self.method._dynamic_mx_quant_scale_alg = scale_alg
+                with self.assertRaisesRegex(ValueError, "MAX_EXPONENT"):
+                    self.process_weights(self.method, self.layer)
+        adapter.prepare_weights.assert_not_called()
 
     def test_non_megamoe_path_retains_upstream_swiglu_config(self):
         self.deepgemm_requested = False
@@ -248,7 +276,7 @@ class TestDeepInferWeightPreparationIntegration(unittest.TestCase):
         self.method._process_batched_weights.assert_called_once_with(self.layer)
         self.dependencies["can_use_gmm_swiglu_oai_mx_quant"].assert_called_once_with(self.vllm_config, n=1024, k=1024)
         self.assertTrue(self.method._swiglu_oai_weight_ready)
-        self.assertTrue(self.layer._mxfp8_transformed)
+        self.assertTrue(self.layer._already_called_process_weights_after_loading)
 
 
 if __name__ == "__main__":

@@ -18,11 +18,13 @@ def selection():
     root = Path(__file__).resolve().parents[3]
     source = root / "vllm_ascend/ascend_config.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    helper = next(
+    helpers = [
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "is_deepgemm_mega_moe_requested"
-    )
+        if isinstance(node, ast.FunctionDef)
+        and node.name
+        in {"_get_requested_moe_backend", "is_optimized_deepgemm_mega_moe_requested", "is_deepgemm_mega_moe_requested"}
+    ]
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendConfig")
     cls.body = [
         node
@@ -47,7 +49,7 @@ def selection():
             ],
         )
     ]
-    module = ast.fix_missing_locations(ast.Module(body=[helper, cls], type_ignores=[]))
+    module = ast.fix_missing_locations(ast.Module(body=[*helpers, cls], type_ignores=[]))
     namespace: dict[str, Any] = {
         "ConfigDict": ConfigDict,
         "dataclass": dataclass,

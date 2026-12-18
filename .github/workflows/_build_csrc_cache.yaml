@@ -181,6 +181,15 @@ jobs:
           yum install -y python3-pip net-tools numactl patch clang
           pip install uv
 
+      - name: Install A5 MegaMoE build headers
+        if: startsWith(fromJSON(inputs.target).soc_version, 'ascend950')
+        run: |
+          if command -v apt-get >/dev/null; then
+            apt-get install -y libdw-dev
+          else
+            yum install -y elfutils-devel
+          fi
+
       # Stage manifests where both the job container and runner can read them.
       - name: Check layout and stage actions
         shell: bash
@@ -221,6 +230,10 @@ jobs:
             exit 1
           fi
 
+      - name: Verify bundled A5 MegaMoE artifacts
+        if: startsWith(fromJSON(inputs.target).soc_version, 'ascend950')
+        run: python3 -I -S cmake/deepgemm/verify_install.py
+
       # L1 transport failure is a performance degradation, not a correctness
       # failure. The verified final L0 artifact can still be published.
       - name: Save incremental build cache
@@ -245,6 +258,7 @@ jobs:
           path: |
             vllm_ascend/_cann_ops_custom
             vllm_ascend/*.so
+            ${{ startsWith(fromJSON(inputs.target).soc_version, 'ascend950') && 'vllm_ascend/third_party/deep_gemm' || '' }}
             vllm_ascend/lib
             vllm_ascend/include
           key: ${{ fromJSON(inputs.target).cache_key }}

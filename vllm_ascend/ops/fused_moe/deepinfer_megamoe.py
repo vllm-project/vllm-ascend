@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """W8A8 MegaMoE using DeepInfer's fused Ascend kernel.
 
-Requires an external DeepGEMM-Ascend wheel with the routed-FP8 and
-CANN-compatible epilogue extension. Both expert GEMMs use FP8 activations.
+The A5 build bundles the routed-FP8 and CANN-compatible epilogue extension.
+Both expert GEMMs use FP8 activations.
 """
 
 import torch
@@ -55,6 +55,11 @@ def prepare_weights(layer, vllm_config=None):
     """Replace ND storage with fused-kernel storage, retaining one weight copy."""
     if vllm_config is not None:
         validate_w8a8_config(vllm_config)
+    if hasattr(layer, "deepinfer_moe_shape"):
+        return
+    properties = torch.npu.get_device_properties(torch.npu.current_device())
+    if getattr(properties, "cube_core_num", None) != 32:
+        raise ValueError("DeepInfer W8A8 MegaMoE requires an Ascend 950 device with 32 Cube cores")
     pairs = []
     for prefix in ("w13", "w2"):
         weight = getattr(layer, prefix + "_weight").data
@@ -62,7 +67,11 @@ def prepare_weights(layer, vllm_config=None):
         if weight.dtype != torch.float8_e4m3fn or weight.ndim != 3:
             raise ValueError("DeepInfer fused W8A8 requires three-dimensional MXFP8 routed weights")
         pairs.append((weight, scale.contiguous().view(torch.uint8).reshape(*weight.shape[:2], -1).view(torch.int16)))
-    layer.deepinfer_moe_shape = (pairs[0][0].shape[0], pairs[0][0].shape[2], pairs[1][0].shape[2])
+    shape = (pairs[0][0].shape[0], pairs[0][0].shape[2], pairs[1][0].shape[2])
+    if shape[1] % 256 or shape[2] % 256 or shape[2] < 512:
+        raise ValueError("DeepInfer W8A8 requires 256-aligned hidden and intermediate sizes and intermediate >= 512")
+    if pairs[0][0].shape[1] != 2 * shape[2] or pairs[1][0].shape[:2] != shape[:2]:
+        raise ValueError("DeepInfer W8A8 routed GMM1/GMM2 dimensions do not match")
     transformed = load_deepgemm_for_megamoe().transform_weights_for_mega_moe(*pairs)
     for prefix, (weight, scale) in zip(("w13", "w2"), transformed):
         parameter = getattr(layer, prefix + "_weight")
@@ -75,6 +84,7 @@ def prepare_weights(layer, vllm_config=None):
         # views preserve the quant-method payload ABI without allocating copies.
         setattr(layer, "cann_mega_moe_" + prefix + "_weight_list", list(parameter.data.unbind()))
         setattr(layer, "cann_mega_moe_" + prefix + "_weight_scale_list", list(scale_parameter.data.unbind()))
+    layer.deepinfer_moe_shape = shape
 
 
 def _shared_weights(layer, weights):
@@ -111,6 +121,8 @@ def run_megamoe(dispatcher, inp, weights):
     if not hasattr(layer, "deepinfer_moe_shape"):
         raise RuntimeError("DeepInfer W8A8 weights must be transformed before inference")
     local_experts, hidden, intermediate = layer.deepinfer_moe_shape
+    if not 0 < inp.topk_ids.shape[1] < 32:
+        raise ValueError("DeepInfer W8A8 requires top-k between 1 and 31")
     shared_w1, shared_w2 = _shared_weights(layer, weights)
     num_shared = 0 if shared_w1 is None else shared_w1[0].shape[0] * shared_w1[0].shape[1] // (2 * intermediate)
     capacity = dispatcher.max_num_tokens_per_rank
@@ -138,12 +150,12 @@ def run_megamoe(dispatcher, inp, weights):
         raise ValueError(f"DeepInfer received {tokens} tokens; registered capacity is {capacity}")
     if tokens:
         quantized, scale = torch_npu.npu_dynamic_mx_quant(
-            inp.hidden_states, dst_type=torch.float8_e4m3fn, round_mode="rint"
+            inp.hidden_states, dst_type=torch.float8_e4m3fn, round_mode="rint", scale_alg=0
         )
         buffer.x[:tokens].copy_(quantized)
         buffer.x_sf[:tokens].copy_(scale.contiguous().view(torch.uint8).reshape(tokens, -1).view(torch.int16))
     buffer.topk_idx[:tokens].copy_(inp.topk_ids)
-    probabilities = inp.topk_weights
+    probabilities = inp.topk_weights.to(torch.float32)
     if num_shared:
         probabilities = probabilities * getattr(layer, "ascend_megamoe_fold_scale", 1.0)
     buffer.topk_weights[:tokens].copy_(probabilities)
@@ -158,6 +170,7 @@ def run_megamoe(dispatcher, inp, weights):
         buffer,
         shared_l1_weights=shared_w1,
         shared_l2_weights=shared_w2,
+        activation_clamp=(getattr(layer, "mega_moe_activation_kwargs", None) or {}).get("activation_clamp"),
         cann_compatible=True,
     )
     return output, buffer.expert_recv_count.sum(dim=0, dtype=torch.int64)

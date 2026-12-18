@@ -596,8 +596,10 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         if use_mega_moe and is_deepgemm_mega_moe_requested(vllm_config):
             from vllm_ascend.ops.fused_moe.deepinfer_megamoe import prepare_weights
 
+            if self.group_size != 32 or self._dynamic_mx_quant_scale_alg != DynamicMXQuantScaleAlg.MAX_EXPONENT:
+                raise ValueError("DeepGEMM W8A8 MegaMoE requires group_size=32 and MAX_EXPONENT scaling")
             prepare_weights(layer, vllm_config)
-            layer._mxfp8_transformed = True
+            layer._already_called_process_weights_after_loading = True
             return
         if not use_mega_moe and not self.use_expert_weight_list:
             self._process_batched_weights(layer)
@@ -705,6 +707,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         - w2_weight_scale: (g_num, k_size//2, n_size, 2) -> (g_num, n_size, k_size)
         """
 
+        if hasattr(layer, "deepinfer_moe_shape"):
+            raise RuntimeError("DeepGEMM W8A8 MegaMoE does not support RL weight reloading")
         if not getattr(layer, "_already_called_process_weights_after_loading", False):
             # Not transformed, nothing to restore
             return

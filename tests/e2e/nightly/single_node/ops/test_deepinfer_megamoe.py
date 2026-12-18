@@ -30,7 +30,6 @@ def main():
     p.add_argument("--capacity", type=int, default=0)
     p.add_argument("--pattern", choices=["random", "zero", "hot"], default="random")
     p.add_argument("--empty-rank", type=int, default=-1, help="Keep one EP rank participating with zero local tokens")
-    p.add_argument("--cache-only", action="store_true", help="Fail on a missing packaged MegaMoE kernel")
     p.add_argument(
         "--adapter",
         default=str(Path(__file__).resolve().parents[5] / "vllm_ascend/ops/fused_moe/deepinfer_megamoe.py"),
@@ -42,8 +41,6 @@ def main():
     if a.adapter and a.low_latency != "auto":
         p.error('Use --adapter "" to test an explicit kernel low-latency override')
     deep_gemm = load_deepgemm_for_megamoe()
-    if a.cache_only:
-        deep_gemm._C.set_mega_moe_cache_only(True)
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -259,7 +256,6 @@ def main():
             empty_rank=a.empty_rank,
         ),
         adapter=bool(a.adapter),
-        cache_only=a.cache_only,
         reference_padded=a.empty_rank >= 0,
         low_latency=a.low_latency,
         timings_ms=timings,

@@ -566,7 +566,9 @@ class FusedMC2CommImpl(MC2CommImpl):
         # TokenDispatcherWithMC2 carries global_bs (used below for the mc2_mask
         # branch); assert the subtype so mypy resolves it off the base class.
         assert isinstance(self.token_dispatcher, TokenDispatcherWithMC2)
-        if is_deepgemm_mega_moe_requested() and fused_experts_input.quant.quant_type == QuantType.W8A8MXFP:
+        if fused_experts_input.quant.quant_type == QuantType.W8A8MXFP and hasattr(
+            fused_experts_input.layer, "deepinfer_moe_shape"
+        ):
             from vllm_ascend.ops.fused_moe.deepinfer_megamoe import run_megamoe
 
             if is_decode_only_node:
