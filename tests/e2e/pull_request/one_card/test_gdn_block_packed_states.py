@@ -459,3 +459,25 @@ def test_adaptive_recurrent_reads_full_state_row_after_nine_drafts():
     torch.testing.assert_close(state[1], torch.full_like(state[1], 10), rtol=0, atol=0)
     torch.testing.assert_close(state[11], torch.full_like(state[11], 20), rtol=0, atol=0)
     assert torch.count_nonzero(state[0]) == 0
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_packed_verify_conv_matches_native(tp):
+    width = 8192 // tp
+    packed = torch.randn(8, width + width // 2, device="npu", dtype=torch.bfloat16)
+    qkv = packed[:, :width]
+    weight = torch.randn(4, width, device="npu", dtype=torch.bfloat16) * 0.01
+    state = torch.randn(4, 6, width, device="npu", dtype=torch.bfloat16)
+    reference_state = state.clone()
+    kwargs = dict(
+        conv_state_indices=torch.tensor([1, 3], dtype=torch.int32, device="npu"),
+        num_accepted_tokens=torch.ones(2, dtype=torch.int32, device="npu"),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32, device="npu"),
+        max_query_len=4,
+        activation="silu",
+        null_block_id=0,
+    )
+    expected = causal_conv1d_update(qkv.contiguous(), reference_state, weight, out=torch.empty_like(qkv), **kwargs)
+    actual = causal_conv1d_update_varlen(qkv, state, weight, out=torch.empty_like(qkv), **kwargs)
+    torch.testing.assert_close(actual, expected, rtol=0.015625, atol=0.001)
+    torch.testing.assert_close(state, reference_state, rtol=0, atol=0)

@@ -26,6 +26,7 @@ from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
 
@@ -37,7 +38,9 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
@@ -307,6 +310,20 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
 _QWEN3_5_LAYER_ORIGINAL_INIT = Qwen3_5DecoderLayer.__init__
 
 
+def _cache_norm_offset(norm):
+    # Reloads refresh the same graph-visible buffer and preserve raw checkpoint weights.
+    loader = getattr(norm.weight, "weight_loader", default_weight_loader)
+    norm.register_buffer("qwen_offset_weight", None, persistent=False)
+
+    def load_weight(param, loaded_weight):
+        loader(param, loaded_weight)
+        if norm.qwen_offset_weight is None:
+            norm.qwen_offset_weight = torch.empty_like(param)
+        torch.add(param.detach(), 1.0, out=norm.qwen_offset_weight)
+
+    norm.weight.weight_loader = load_weight
+
+
 def _qwen3_5_decoder_layer_init_with_dense_sp(
     self,
     vllm_config: VllmConfig,
@@ -314,6 +331,24 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
+    if layer_type == "linear_attention" and getattr(self.linear_attn, "use_gdn_recoverssm", False):
+        gdn = self.linear_attn
+        if (
+            is_950()
+            and vllm_config.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
+            and gdn.tp_size in (1, 2)
+            and (gdn.num_k_heads, gdn.num_v_heads, gdn.head_k_dim, gdn.head_v_dim) == (16, 32, 128, 128)
+            and gdn.conv_kernel_size == 4
+            and not gdn.gqa_interleaved_layout
+            and not hasattr(gdn, "in_proj_qkv")
+            and not (getattr(gdn, "disable_tp_for_ba_proj", False) and gdn.tp_size > 1)
+            and getattr(gdn.out_proj, "pcp_group", None) is None
+            and get_ascend_config().ascend_fusion_config.qwen_gdn_packed_verify
+        ):
+            gdn.use_packed_gdn = True
+            gdn.use_packed_verify = True
+            _cache_norm_offset(self.input_layernorm)
+            _cache_norm_offset(self.post_attention_layernorm)
     if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag

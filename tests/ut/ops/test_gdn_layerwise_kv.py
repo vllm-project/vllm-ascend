@@ -457,6 +457,46 @@ def test_packed_custom_op_keeps_prepare_outputs_inside_boundary():
     )
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+def test_packed_verify_keeps_qkvz_and_ba_views(tp):
+    heads = 32 // tp
+    tokens = 8
+    qkvz = torch.randn(tokens, 12288 // tp, dtype=torch.bfloat16)
+    ba = torch.randn(tokens, 2 * heads, dtype=torch.bfloat16)
+    out = torch.empty(tokens, heads, 128, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        key_dim=2048,
+        value_dim=4096,
+        num_v_heads=32,
+        head_v_dim=128,
+        tp_size=tp,
+        use_packed_verify=True,
+        norm=SimpleNamespace(
+            norm_before_gate=True, group_size=None, activation="silu", weight=torch.ones(128), bias=None
+        ),
+        _forward_core=Mock(),
+    )
+    meta = SimpleNamespace(num_spec_decodes=2, num_prefills=0, num_decodes=0, num_actual_tokens=6)
+    context = SimpleNamespace(no_compile_layers={"gdn": layer}, attn_metadata={"gdn": meta})
+    with (
+        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=context),
+        patch("vllm_ascend.attention.gdn.fused_gdn_prepare", side_effect=AssertionError("unexpected copy")),
+    ):
+        qwen_gdn_packed_attention_core_norm_with_output(qkvz, ba, out, "gdn", False)
+    call = layer._forward_core.call_args
+    qkv, b, a, destination = call.args
+    assert destination is out and call.kwargs["packed_verify"]
+    for view, expected in (
+        (qkv, qkvz[:, : 8192 // tp]),
+        (call.kwargs["z"], qkvz[:, 8192 // tp :].view_as(out)),
+        (b, ba[:, :heads]),
+        (a, ba[:, heads:]),
+    ):
+        assert view.data_ptr() == expected.data_ptr()
+        assert view.stride() == expected.stride()
+        assert view.shape == expected.shape
+
+
 def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache():
     model = _GDNForwardWrapper()
     ssm_storage = torch.zeros(16)

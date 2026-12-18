@@ -178,3 +178,23 @@ With `query_start_loc=[0, 3]`, `state_indices=[1]` and `Q=5`,
 verify reads checkpoint page 1 and returns three token outputs.
 It writes records into `replay_cache[1, :, :3, :]` and leaves checkpoint page 1
 unchanged. The records are available to commit after sampling.
+
+## Optional Qwen packed verification
+
+On Ascend 950, `ascend_fusion_config.qwen_gdn_packed_verify` enables the
+Qwen3.6-35B path for pure speculative verification with TP1 or TP2.
+QKVZ and BA remain views. The variable-length convolution reads the QKV
+prefix with the original token stride. Verify reads strided Q/K/V and B/A.
+
+For BF16 Z with shape `[T, HV, 128]`, each program processes all 128 value
+channels. It rounds the recurrent output to BF16, computes per-head RMSNorm
+in FP32 with `norm_weight` and `norm_eps`, and applies SiLU or sigmoid to Z
+before multiplying. The optional output may have additional token rows.
+The last request clears the graph tail, including when its own interval is
+empty. The checkpoint and replay record format are independent of gating.
+The ungated kernel retains its existing tile selection.
+
+The gated variant specializes on Z stride and gate activation. Physical
+output length is a runtime argument. See `test_qwen_packed_verify_gated_norm_replay`
+for changed-input graph replay and `test_packed_verify_conv_matches_native`
+for comparison of the convolution output and mutable state.

@@ -60,6 +60,7 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fl
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify as triton_gdn_verify
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
@@ -147,6 +148,10 @@ def refresh_recurrent_gate_biases(model: nn.Module) -> None:
     """
     for layer in model.modules():
         _refresh_recurrent_gate_bias(layer)
+        # Kernel-format weight updates can bypass the checkpoint loader.
+        offset_weight = getattr(layer, "qwen_offset_weight", None)
+        if offset_weight is not None:
+            torch.add(layer.weight.detach(), 1.0, out=offset_weight)
 
 
 def initialize_packed_conv_weight(layer: nn.Module) -> None:
@@ -669,9 +674,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         if packed_qkvz is not None:
             assert packed_ba is not None
-            # The packed custom op initializes every row in this buffer before
-            # recurrent GDN writes the live rows, so graph padding remains
-            # deterministic without a separate zero-fill launch.
+            # Packed preparation or the fused verify epilogue initializes
+            # graph padding without a standalone zero-fill launch.
             core_attn_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
                 dtype=hidden_states.dtype,
@@ -761,6 +765,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         norm_scatter_out: torch.Tensor | None = None,
         norm_scatter_idx: torch.Tensor | None = None,
         norm_scatter_mask: torch.Tensor | None = None,
+        packed_verify: bool = False,
     ):
         """
         Core attention computation (called by custom op).
@@ -802,8 +807,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
 
-        # Select the input layout before splitting QKV. The original Triton
-        # path keeps contiguous heads and a separate output buffer.
+        # Select the input layout before splitting QKV. RecoverSSM can
+        # read packed token rows when the heads are dense.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
         use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
@@ -854,7 +859,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             output_spec = torch.empty_like(mixed_qkv_spec)
             conv_update = (
                 causal_conv1d_update_varlen
-                if attn_metadata.spec_decode_metadata.use_upstream_conv
+                if packed_verify or attn_metadata.spec_decode_metadata.use_upstream_conv
                 else causal_conv1d_update
             )
             output_spec = conv_update(
@@ -1005,7 +1010,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent or use_tilelang,
+                allow_strided=fuse_recurrent or use_tilelang or packed_verify,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -1094,7 +1099,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # With gated normalization, the final buffer must not alias its input.
                 if use_tilelang and not is_mixed_batch and z is None:
                     verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
-                core_attn_out_spec = gdn_recoverssm_verify(
+                verify = gdn_recoverssm_verify
+                verify_kwargs = {"use_tilelang": use_tilelang}
+                if packed_verify:
+                    verify = triton_gdn_verify
+                    verify_out = core_attn_out.unsqueeze(0)
+                    verify_kwargs = {
+                        "z": z[:num_actual_tokens],
+                        "norm_weight": self.norm.weight,
+                        "norm_eps": self.norm.eps,
+                        "activation": self.norm.activation,
+                    }
+                core_attn_out_spec = verify(
                     self.A_log,
                     a_spec,
                     b_spec,
@@ -1107,9 +1123,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     query_start_loc=spec_causal_conv1d_meta.query_start_loc,
                     state_indices=spec_state_indices_tensor[:, 0],
                     spec_query_len=self.num_spec + 1,
-                    use_tilelang=use_tilelang,
                     out=verify_out,
+                    **verify_kwargs,
                 )
+                if packed_verify:
+                    maybe_save_kv_layer_to_connector(self.prefix, [])
+                    return
             else:
                 assert g_spec is not None
                 assert beta_spec is not None
@@ -1494,6 +1513,27 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output_fake(
     return None
 
 
+def _can_use_packed_verify(layer, metadata, qkvz, ba, out):
+    """Select the projection views only for a pure RecoverSSM verify batch."""
+    if metadata is None or not metadata.num_spec_decodes or metadata.num_prefills or metadata.num_decodes:
+        return False
+    tokens = qkvz.shape[0]
+    heads = layer.num_v_heads // layer.tp_size
+    width = (2 * layer.key_dim + layer.value_dim) // layer.tp_size
+    return (
+        0 < metadata.num_actual_tokens <= tokens
+        and qkvz.dtype == out.dtype == torch.bfloat16
+        and supports_gdn_prepare(qkvz, ba, width, heads, layer.head_v_dim)
+        and out.shape == (tokens, heads, layer.head_v_dim)
+        and out.is_contiguous()
+        and layer.norm.norm_before_gate
+        and layer.norm.group_size in (None, layer.head_v_dim)
+        and layer.norm.activation in ("swish", "silu", "sigmoid")
+        and layer.norm.weight.is_contiguous()
+        and layer.norm.bias is None
+    )
+
+
 @eager_break_during_capture
 def qwen_gdn_packed_attention_core_norm_with_output(
     mixed_qkvz: torch.Tensor,
@@ -1504,6 +1544,15 @@ def qwen_gdn_packed_attention_core_norm_with_output(
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    if getattr(layer, "use_packed_verify", False):
+        metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
+        if _can_use_packed_verify(layer, metadata, mixed_qkvz, mixed_ba, core_attn_out):
+            # Keep the original token strides for all three consumers.
+            qkv = mixed_qkvz[:, :qkv_width]
+            z = mixed_qkvz[:, qkv_width:].view_as(core_attn_out)
+            b, a = mixed_ba.chunk(2, dim=-1)
+            layer._forward_core(qkv, b, a, core_attn_out, z=z, packed_verify=True)
+            return
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
         mixed_qkvz,
         mixed_ba,
