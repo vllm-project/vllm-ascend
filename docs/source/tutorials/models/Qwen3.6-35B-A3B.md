@@ -12,7 +12,7 @@ Qwen3.6-35B-A3B is a sparse MoE model in the Qwen3.6 family, with 35B total para
 
 This document describes the main validation steps for the model, including supported features, prerequisites, installation, single-node online deployment, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-The `Qwen3.6-35B-A3B` model has been supported since vLLM Ascend `v0.18.0rc1`. For basic deployment on 950DT Products, use `v0.30.0` or later. The PD disaggregation and KV cache pooling examples in Sections 5.2–5.4 target vLLM Ascend `v0.34.0` or later; the other deployment examples target `v0.30.0`. When using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
+The `Qwen3.6-35B-A3B` model has been supported since vLLM Ascend `v0.18.0rc1`. For 950DT Products, use `v0.34.0` or later. This guide's deployment examples target vLLM Ascend `v0.34.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
 
 ## 2 Supported Features
 
@@ -340,7 +340,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
 
 ### 5.2 Prefill-Decode Disaggregation (950DT Products)
 
-vLLM Ascend v0.34.0 adds PD disaggregation and KV cache pooling examples for this model. This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a single 950DT host. Each service uses one NPU with TP=1 and DP=1: physical device 0 runs P and device 1 runs D. P processes the prompt and produces the KV cache; D retrieves it through `MooncakeConnectorV2` and generates the output. Clients send requests through the standard Pull proxy.
+This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a single 950DT host. Each service uses one NPU with TP=1 and DP=1: physical device 0 runs P and device 1 runs D. P processes the prompt and produces the KV cache; D retrieves it through `MooncakeConnectorV2` and generates the output. Clients send requests through the standard Pull proxy.
 
 | Service | Physical NPU | TP | DP | HTTP port | Mooncake port |
 | ------- | ------------ | -- | -- | --------- | ------------- |
