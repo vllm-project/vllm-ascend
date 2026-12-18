@@ -2,7 +2,8 @@ pr: 26922
 entries:
   - category: performance
     text: >-
-      AscendStore reduces repeated Mooncake reads across chunked prefill steps and
-      Python overhead in layerwise transfers. Later chunks also skip PUT requests
-      for complete blocks covered by an earlier load. Set `use_scheduler_lookup=true` on
-      single-group Mooncake prefill producers to reuse prefix keys on workers.
+      For long prompts on A3, single-group attention models using AscendStore with
+      Mooncake can reuse full prefix blocks across chunked prefill steps, avoiding
+      repeated reads into unchanged pages. On load-only steps, the next chunk also skips
+      PUT requests for complete prefix hits. Set `use_scheduler_lookup=true` on
+      the prefill producer to reuse the scheduler's block keys on workers.
