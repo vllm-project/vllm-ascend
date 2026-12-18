@@ -15,8 +15,11 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
+from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import torch
 from typing_extensions import Self
@@ -25,6 +28,7 @@ from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
+from vllm.model_executor.models.utils import maybe_prefix
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
@@ -169,7 +173,12 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 head_parallel_group = create_head_parallel_group()
         # PCP has separate cache and graph paths. Keep its scratch buffers private.
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
-        with share_target_topk_buffers(self._share_qsa_topk_buffers):
+        with share_target_topk_buffers(self._share_qsa_topk_buffers), ExitStack() as stack:
+            if use_pcp:
+                # Qwen4Exp builds its input embedding without a prefix. Supply it
+                # before the Ascend layer selects its vocabulary shard.
+                embedding = partial(upstream_model.VocabParallelEmbedding, prefix=maybe_prefix(prefix, "embed_tokens"))
+                stack.enter_context(patch.object(upstream_model, "VocabParallelEmbedding", embedding))
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
