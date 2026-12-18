@@ -62,6 +62,7 @@ class _MLAComponent(NamedTuple):
     region: _BlockRegion  # P-side component base address and block stride.
     bytes_per_token: int  # Component size per token on both P and D.
     host_row_offset_bytes: int  # Byte offset within a D-side Host Source row.
+    num_heads: int = 1  # Independent head-major planes within this component.
 
 
 class _MLAComponentLayout(Enum):
@@ -194,13 +195,15 @@ class _WriteAddresses:
             host_page_addr: int = host_region.block_addr(int(req.remote_block_ids[index]))
             for component in components:
                 src_block_addr = component.region.block_addr(local_block_id)
-                dst_component_addr = host_page_addr + component.host_row_offset_bytes
-                # Hoist attribute lookup out of the hot loop.
-                component_bytes_per_token = component.bytes_per_token
-                for row in range(start_row, stop_row):
-                    src_addrs.append(src_block_addr + row * component_bytes_per_token)
-                    dst_addrs.append(dst_component_addr + row * row_bytes)
-                    lengths.append(component_bytes_per_token)
+                head_bytes = component.bytes_per_token // component.num_heads
+                host_head_bytes = row_bytes // component.num_heads
+                for head in range(component.num_heads):
+                    src_head_addr = src_block_addr + head * kernel_block_size * head_bytes
+                    dst_head_addr = host_page_addr + head * host_head_bytes + component.host_row_offset_bytes
+                    for row in range(start_row, stop_row):
+                        src_addrs.append(src_head_addr + row * head_bytes)
+                        dst_addrs.append(dst_head_addr + row * row_bytes)
+                        lengths.append(head_bytes)
 
         def append_full_pages(first_page_index: int, page_stop_index: int) -> None:
             for index in range(first_page_index, page_stop_index):
@@ -664,13 +667,16 @@ def _mla_components(
             f"HiSparse MLA component sizes {sizes} must each be divisible by {kernel_block_size} tokens per page"
         )
 
+    heads = spec.num_kv_heads
+    if heads <= 0 or any(size % (kernel_block_size * heads) for size in sizes):
+        raise ValueError("HiSparse components must contain whole rows for every KV head")
     row_offset = 0
     components = []
     for base, stride, size in zip(bases, strides, sizes, strict=True):
         token_bytes = size // kernel_block_size
-        components.append(_MLAComponent(_BlockRegion(base, stride), token_bytes, row_offset))
-        row_offset += token_bytes
-    return row_offset, components
+        components.append(_MLAComponent(_BlockRegion(base, stride), token_bytes, row_offset, heads))
+        row_offset += token_bytes // heads
+    return row_offset * heads, components
 
 
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
@@ -886,9 +892,10 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             local_bases = local.kv_caches_base_addr[local_index]
             if len(local_bases) not in (1, 2) or len(remote_bases) != 1:
                 raise ValueError("HiSparse Push requires one Host Source and one or two P components")
-            # With one local KV head, QSA K/V and MLA latent/RoPE have the same two-plane layout.
-            if isinstance(spec, FullAttentionSpec) and (spec.num_kv_heads != 1 or len(local_bases) != 2):
-                raise ValueError("QSA HiSparse Push requires separate K and V planes with one KV head per rank")
+            # Separate GQA K/V planes use the same component contract as MLA;
+            # the component descriptor retains the head stride for Host rows.
+            if isinstance(spec, FullAttentionSpec) and len(local_bases) != 2:
+                raise ValueError("HiSparse Push requires separate K and V planes for full attention")
             row_bytes, components = _mla_components(
                 kernel_block_size,
                 local_bases,
