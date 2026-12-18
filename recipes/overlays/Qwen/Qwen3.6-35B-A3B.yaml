@@ -502,6 +502,16 @@ presets:
       Select the W8A8C8 MXFP8 variant to add `--kv-cache-dtype mxfp8` to both
       workers. Keep MooncakeConnectorV2 selected for either weight variant.
 
+      If P/D communication fails with `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`,
+      check that HIXL is 9.1.0 or later and whether the host uses Host RoCE.
+      For Host RoCE or unsupported automatic topology discovery, prepare the per-NPU
+      `ub_endpoint_npu_0.json` and `ub_endpoint_npu_1.json` files, mount their
+      directory at `/etc/hixlep`, remove `ASCEND_LOCAL_COMM_RES` from this
+      preset's environment, and add `ascend_local_comm_res_path: /etc/hixlep`
+      under both roles' `--kv-transfer-config.kv_connector_extra_config`.
+      Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration)
+      for the endpoint contents and Host RoCE container requirements.
+
   ascend_a3_memcache_pd:
     label: A3 W8A8 1P1D MemCache (validation only)
     hardware: ascend_910c
