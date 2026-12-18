@@ -430,6 +430,8 @@ def test_trim_threshold_gate_excludes_prefill_context_parallelism(pcp_size, expe
                 cudagraph_mode=CUDAGraphMode.PIECEWISE,
                 use_breakable_cudagraph=True,
                 decoder_replay_trim_threshold=768,
+                max_cudagraph_capture_size=512,
+                decoder_replay_cudagraph_capture_sizes=[],
             ),
             parallel_config=SimpleNamespace(
                 prefill_context_parallel_size=pcp_size,
@@ -448,33 +450,55 @@ def test_trim_threshold_gate_excludes_prefill_context_parallelism(pcp_size, expe
 
 def _gate_state(**overrides):
     state = SimpleNamespace(
+        max_num_reqs=16,
         vllm_config=SimpleNamespace(
             compilation_config=SimpleNamespace(
                 cudagraph_decoder_replay=True,
                 cudagraph_mode=CUDAGraphMode.PIECEWISE,
                 use_breakable_cudagraph=True,
                 decoder_replay_trim_threshold=768,
+                max_cudagraph_capture_size=512,
+                decoder_replay_cudagraph_capture_sizes=[],
             ),
             parallel_config=SimpleNamespace(
                 prefill_context_parallel_size=1,
                 data_parallel_size=1,
+                tensor_parallel_size=8,
             ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
             lora_config=None,
             model_config=SimpleNamespace(enable_prompt_embeds=False),
-        )
+        ),
     )
     for key, value in overrides.items():
         setattr(state, key, value)
     return state
 
 
-@pytest.mark.parametrize(("enable_ep", "expected"), [(False, 768), (True, None)])
-def test_trim_threshold_gate_excludes_expert_parallel(enable_ep, expected):
+@pytest.mark.parametrize(
+    ("enable_ep", "tp_size", "max_capture", "max_batched", "configured", "expected"),
+    [
+        (False, 8, 2048, 2048, [], 768),
+        # DP=1 does not mean there is no EP MoE, but 512 <= 512 * 8 keeps every
+        # captured width on the graph-safe MC2 path.
+        (True, 8, 512, 8192, [], 768),
+        # 2048 > 512 * 2: AlltoAllV can enter the graph, so EP stays gated off.
+        (True, 2, 2048, 2048, [], None),
+        # A configured replay bucket above the MC2 width is the unsafe case.
+        (True, 2, 512, 2048, [2048], None),
+    ],
+)
+def test_trim_threshold_gate_expert_parallel_needs_mc2_width(
+    enable_ep, tp_size, max_capture, max_batched, configured, expected
+):
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
     state = _gate_state()
-    # DP=1 does not mean there is no expert-parallel MoE.
     state.vllm_config.parallel_config.enable_expert_parallel = enable_ep
+    state.vllm_config.parallel_config.tensor_parallel_size = tp_size
+    state.vllm_config.compilation_config.max_cudagraph_capture_size = max_capture
+    state.vllm_config.compilation_config.decoder_replay_cudagraph_capture_sizes = configured
+    state.vllm_config.scheduler_config.max_num_batched_tokens = max_batched
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     AscendModelState._initialize_replay_trim_threshold(state, layers)
@@ -510,6 +534,8 @@ def test_trim_threshold_gate_excludes_data_parallelism(dp_size, expected):
                 cudagraph_mode=CUDAGraphMode.PIECEWISE,
                 use_breakable_cudagraph=True,
                 decoder_replay_trim_threshold=768,
+                max_cudagraph_capture_size=512,
+                decoder_replay_cudagraph_capture_sizes=[],
             ),
             parallel_config=SimpleNamespace(
                 prefill_context_parallel_size=1,
@@ -578,7 +604,9 @@ def test_trim_threshold_must_exceed_the_replay_window():
             parallel_config=SimpleNamespace(
                 prefill_context_parallel_size=1,
                 data_parallel_size=1,
+                tensor_parallel_size=8,
             ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
             lora_config=None,
             model_config=SimpleNamespace(enable_prompt_embeds=False),
         )

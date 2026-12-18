@@ -240,28 +240,49 @@ class AscendModelState(DefaultModelState):
         the unpadded replay width. Agreeing on a bucket across ranks is not
         implemented, so DP keeps the pre-existing eager replay behavior.
 
-        Expert parallel MoE and Engram lookup paths that cannot be captured are
-        excluded until the remaining parts of the port land: AlltoAllV's dynamic
-        MoE dispatch cannot synchronize inside an ACL graph, the MC2 capacity is
-        not yet sized from the replay batch, and an uncaptured Engram producer
-        would read stale lookups on a PIECEWISE replay. `enable_expert_parallel`
+        Expert parallel MoE keeps MC2 inside the graph only as long as every
+        captured width fits MC2's standard capacity (`min(capacity, 512 * tp)`):
+        wider widths select AlltoAllV, whose dynamic dispatch synchronizes on the
+        host and cannot run inside an ACL graph replay, and the MC2 capacity is
+        not sized from the replay batch yet. EP capture sizes above that ceiling
+        stay gated off until the #19286 MoE graph break lands. `enable_expert_parallel`
         is checked on its own because DP=1 does not mean there is no EP MoE.
+
+        An Engram lookup producer that cannot be captured would be read stale by
+        a PIECEWISE replay, so those configurations are excluded too.
         """
+        from vllm_ascend.ascend_forward_context import _MC2_TOKENS_PER_RANK_LIMIT
         from vllm_ascend.models.deepseek_v41.decoder_replay_layers import supports_replay_graph_mode
 
         compilation = self.vllm_config.compilation_config
         parallel = self.vllm_config.parallel_config
         model = getattr(self, "model", None)
-        engram_uncapturable = bool(getattr(model, "has_engram", False)) and not getattr(
-            model, "can_capture_engram_producer", lambda: False
-        )()
+        engram_uncapturable = (
+            bool(getattr(model, "has_engram", False))
+            and not getattr(model, "can_capture_engram_producer", lambda: False)()
+        )
+        max_capture = getattr(compilation, "max_cudagraph_capture_size", 0)
+        configured_replay = getattr(compilation, "decoder_replay_cudagraph_capture_sizes", None)
+        if configured_replay:
+            max_replay = max(configured_replay)
+        else:
+            scheduler = getattr(self.vllm_config, "scheduler_config", None)
+            max_replay = min(
+                max_capture,
+                getattr(scheduler, "max_num_batched_tokens", 0),
+                getattr(self, "max_num_reqs", 0) * layers.window,
+            )
+        captured_width = max(max_capture, max_replay)
+        ep_capture_unsafe = getattr(parallel, "enable_expert_parallel", False) and captured_width > (
+            _MC2_TOKENS_PER_RANK_LIMIT * getattr(parallel, "tensor_parallel_size", 1)
+        )
         if (
             not compilation.cudagraph_decoder_replay
             or not compilation.cudagraph_mode.has_piecewise_cudagraphs()
             or not supports_replay_graph_mode(compilation)
             or parallel.prefill_context_parallel_size > 1
             or parallel.data_parallel_size > 1
-            or getattr(parallel, "enable_expert_parallel", False)
+            or ep_capture_unsafe
             or engram_uncapturable
             or self.vllm_config.lora_config is not None
             or self.vllm_config.model_config.enable_prompt_embeds
