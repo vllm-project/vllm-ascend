@@ -489,6 +489,13 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":1024,"temperature":0}'
     ```
 
+    **A2 series key parameters:**
+
+    - Prefill runs TP1 × PP2 × DP1 on devices `0,1` (`--max-num-seqs 64`), and Decode runs TP1 × PP1 × DP2 on devices `2,3` (`--max-num-seqs 32`), both with `--enable-expert-parallel`, `--max-model-len 1048576`, and `--max-num-batched-tokens 8192`.
+    - Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
+    - Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, shared expert multistream overlap (`multistream_overlap_shared_expert=true`), `enable_fused_mc2=0`, and `enable_static_kernel=true` (`enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}'`.
+    - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
+
 === "A3 series"
 
     Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8c8`. Both roles use three MTP draft tokens, BF16 SSM states and direct MooncakeConnectorV2 transfer. The APIs and proxy listen on loopback. Run the commands in separate terminals in the same container.
@@ -812,13 +819,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         -d '{"model":"Qwen4-35B-A3B-W4A8C8-PLE-MXFP8","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":1024,"temperature":0}'
     ```
 
-**A2 series key parameters:**
-
-- Prefill runs TP1 × PP2 × DP1 on devices `0,1` (`--max-num-seqs 64`), and Decode runs TP1 × PP1 × DP2 on devices `2,3` (`--max-num-seqs 32`), both with `--enable-expert-parallel`, `--max-model-len 1048576`, and `--max-num-batched-tokens 8192`.
-- Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
-- Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, shared expert multistream overlap (`multistream_overlap_shared_expert=true`), `enable_fused_mc2=0`, and `enable_static_kernel=true` (`enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}'`.
-- Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
-
 ### 5.3 PD Separation with KV Cache Pool {: #53-pd-separation-with-kv-cache-pool }
 
 This section extends the PD separation deployment in [Section 5.2](#52-basic-pd-separation-deployment) with a Memcache-backed KV cache pool supporting two-tier (`HBM + DRAM`) and three-tier (`HBM + DRAM + dedicated SSD / loop block device`) storage. Each engine mounts `MultiConnector` combining `MooncakeConnectorV2` (direct Prefill-to-Decode transfer) and `AscendStoreConnector` (`backend: memcache`).
@@ -858,20 +858,21 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     #### 5.3.1 Configure MemCache Metadata and Local Services
 
-    Create `mmc-meta.conf` and `mmc-local.conf` in a directory readable inside the container (`<MEMCACHE_CONFIG_DIR>`). Replace `<LOCAL_SERVICE_IP>` with the host IP, `<LOOP_DEVICE>` with the dedicated block or loop device backing the third-tier storage (60 GiB per pooled NPU), and `<WORKERS>` with the number of pooled worker devices.
+    Create `mmc-meta.conf` and `mmc-local.conf` in a directory readable inside the container (`<MEMCACHE_CONFIG_DIR>`). Replace `<LOCAL_SERVICE_IP>` with the host IP, `<LOOP_DEVICE>` with the dedicated block or loop device backing the third-tier storage (60 GiB per pooled NPU), and `<WORKERS>` with the number of pooled worker devices. For a **two-tier DRAM-only run (`HBM + DRAM`)**, omit `--device` in `docker run`, keep the eviction thresholds commented out in `mmc-meta.conf`, set `ock.mmc.local_service.storage.enabled = false` in `mmc-local.conf`, and omit the `ubsio.*` block.
 
     **`mmc-meta.conf`:**
 
     ```ini
     ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:25580
-    ock.mmc.local_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:25581
+    ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:25581
     ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:25582
     ock.mmc.log_level = info
-    ock.mmc.evict_threshold_high = 70
-    ock.mmc.evict_threshold_low = 60
+    # Uncomment only when experimenting with third-tier SSD eviction:
+    # ock.mmc.evict_threshold_high = 70
+    # ock.mmc.evict_threshold_low = 60
     ```
 
-    **`mmc-local.conf`:**
+    **`mmc-local.conf` (two-tier DRAM baseline):**
 
     ```ini
     # A2 RoCE: each pooled vLLM worker embeds an in-process LocalService.
@@ -883,8 +884,13 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.local_service.deployment_mode = in_process
     ock.mmc.local_service.dram.size = 50GB
     ock.mmc.local_service.max.dram.size = 1024GB
-    ock.mmc.local_service.storage.enabled = true
+    ock.mmc.local_service.storage.enabled = false
+    ```
 
+    **Optional — replace `storage.enabled = false` and append to `mmc-local.conf` for third-tier SSD via UBS IO:**
+
+    ```ini
+    ock.mmc.local_service.storage.enabled = true
     # Dedicated block/loop disk (60 GiB per pooled NPU); re-initialized on startup.
     ubsio.disk.path = <LOOP_DEVICE>
     ubsio.mem.size_in_gb = 10
@@ -1033,7 +1039,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     - Prefill enables layerwise pool access (`use_layerwise: true`, `lookup_rpc_port: "qwen4_35b_pool_p"`); Decode writes decode cache back to the pool (`use_layerwise: false`, `save_decode_cache: true`, `prefill_pp_size: 2`, `lookup_rpc_port: "qwen4_35b_pool_d"`).
     - Leaves `enable_static_kernel` set to `false` on both roles.
 
-    After both APIs are ready, start the A2 proxy (`18510`) and run the verification `curl` commands from [Section 5.2](#52-basic-pd-separation-deployment).
+    After both APIs are ready, start the A2 proxy (`18510`) and run the verification `curl` commands from [Section 5.2](#52-basic-pd-separation-deployment). This pooling deployment reuses the Section 5.2 A2 API, DP RPC, master, and proxy ports (`18511`/`18513`, `19511`/`19513`, `29610`/`29630`, `18510`), so stop the Section 5.2 A2 deployment before starting it.
 
 === "A3 series"
 
@@ -1062,7 +1068,10 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ubsio.disk.path = <SSD_DEVICE_PATH>
     ubsio.mem.size_in_gb = 10
     ubsio.standalone.device_count = 1
+    ubsio.standalone.force_new_disk = true
     ```
+
+    For a **two-tier DRAM-only run (`HBM + DRAM`)** on A3, omit `--device` in `docker run`, set `ock.mmc.local_service.storage.enabled = false` in `mmc-standalone.conf`, and omit the `ubsio.*` lines (`force_new_disk = true` applies only when initializing a new three-tier pool on dedicated blank storage).
 
     **`mmc-local.conf` (engine client):**
 
@@ -1477,9 +1486,9 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
 1. **Service & P-to-D generation:** Check `/health` and `/v1/models` on the Prefill and Decode ports directly, confirm registered capacity in `MetaService` metrics (`memcache_total_capacity_bytes` > 0 for DRAM and, when enabled, SSD), verify the pooling proxy (`18510` on A2/A3, `8110` on 950DT; `/healthcheck` on the layerwise proxy), and send `/v1/chat/completions` through the proxy. If a benchmark client probes `/v1/models` before sending traffic, point its model-list check at the Prefill/Decode backend port while keeping inference requests on the proxy.
 2. **Two-tier external DRAM reuse (`HBM + DRAM`):** Warm multiple distinct long prefixes so they are written into Memcache. To isolate external pool hits from local HBM cache hits on a dedicated test service, either exceed local HBM retention or reset only local prefix cache after in-flight requests drain (for builds supporting `/reset_prefix_cache?reset_running_requests=false&reset_external=false`), then re-send those prefixes with distinct suffixes. Measure Prefill-side Prometheus counter deltas (`Δvllm:external_prefix_cache_hits_total / Δvllm:prompt_tokens_total`, tracked separately from local `vllm:prefix_cache_hits_total`; exclude Decode's external token counters, which include P→D KV transfer).
-3. **Three-tier SSD eviction and readback experiment (`storage.enabled = true`):** Only applicable when third-tier UBS IO storage is enabled on a dedicated block/loop device:
+3. **Three-tier SSD eviction and readback experiment (`storage.enabled = true`, experimental `🟡`):** Third-tier DRAM→SSD eviction/readback remains experimental (with known DRAM→SSD readback limitations under active platform validation, particularly on A2). When experimenting with third-tier UBS IO storage on a dedicated block/loop device:
    - Prime one distinct long prefix `P0` into the pool, then send enough other distinct long prefixes (`P1..Pk`) on an isolated host so total KV volume exceeds both HBM and the Memcache DRAM high watermark (`evict_threshold_high`), evicting `P0` to the dedicated SSD / loop device.
-   - Re-send `P0` with a new suffix while `MetaService`, standalone provider (on A3), and P/D remain running, and verify **all three** signals in the same measurement window: Prefill external cache hit increment (`vllm:external_prefix_cache_hits_total`), Memcache restore byte/count increments (`memcache_rewarm_bytes_total`, checking `memcache_rewarm_failed_total`), and dedicated block/loop device read sector/byte increments, alongside HTTP 200 completion. HTTP 200 output, SSD write volume, or external hit rate alone cannot prove third-tier SSD readback.
+   - Re-send `P0` with a new suffix while `MetaService`, standalone provider (on A3), and P/D remain running, and verify **all three** signals in the same measurement window: Prefill external cache hit increment (`vllm:external_prefix_cache_hits_total`), Memcache restore byte/count increments (`memcache_rewarm_bytes_total`, checking `memcache_rewarm_failed_total` == 0), and dedicated block/loop device read sector/byte increments, alongside HTTP 200 completion. HTTP 200 output, SSD write volume, or external hit rate alone cannot prove third-tier SSD readback.
 
 **Key pooling parameters:**
 
@@ -1488,14 +1497,14 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 - **Layerwise shared-buffer reuse applicability (`cache_planner.py`):** Parameters such as `layerwise_num_shared_buffers` and `layerwise_independent_layers` take effect only when `hf_text_config.model_type` matches an entry in `CACHE_REUSE_POLICIES` (`vllm_ascend/.../layerwise/cache_planner.py`, which currently registers `qwen4_exp` and `qwen4_exp_text`). Checkpoints whose `text_config.model_type` is `qwen4_moe_text` return an empty shared-buffer reuse layout unless registered (while `layerwise_prefetch_layers` is processed separately by the layerwise pool worker); verify `hf_text_config.model_type` and buffer-reuse initialization logs before relying on shared-buffer parameters.
 - **Sub-connector layerwise configuration (A3 series & 950DT products with Layerwise Proxy):**
 
-| Sub-connector | Prefill (`kv_producer`) | Decode (`kv_consumer`) |
-| --- | --- | --- |
-| `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
-| `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
+    | Sub-connector | Prefill (`kv_producer`) | Decode (`kv_consumer`) |
+    | --- | --- | --- |
+    | `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
+    | `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
 
 ## 6 Functional Verification
 
-The examples below use the colocated service (`http://localhost:8000`, `qwen4-35B`). For PD separation in [Section 5.2](#52-basic-pd-separation-deployment) or KV cache pooling in [Section 5.3](#53-pd-separation-with-kv-cache-pool), replace the endpoint and `model` value with the matching row below. Section 5.2 and Section 5.3 reuse default proxy ports (`18510` on A3, `8110` on 950DT) as mutually exclusive deployment modes — run only one mode on a given port at a time. On A3 and 950DT Section 5.3 deployments, `load_balance_proxy_layerwise_server_example.py` exposes `/healthcheck` and generation routes rather than `/v1/models`; query `/health` and `/v1/models` on the Prefill and Decode ports directly first, and follow the external hit and SSD readback verification steps in [Section 5.3](#53-pd-separation-with-kv-cache-pool).
+The examples below use the colocated service (`http://localhost:8000`, `qwen4-35B`). For PD separation in [Section 5.2](#52-basic-pd-separation-deployment) or KV cache pooling in [Section 5.3](#53-pd-separation-with-kv-cache-pool), replace the endpoint and `model` value with the matching row below. Section 5.2 and Section 5.3 reuse default proxy and backend ports (`18510` and `18511`/`18513` on A2, `18510` and `18347`/`18348` on A3, `8110` and `8111`/`8112` on 950DT) as mutually exclusive deployment modes — stop one mode before starting the other on the same host. On A3 and 950DT Section 5.3 deployments, `load_balance_proxy_layerwise_server_example.py` exposes `/healthcheck` and generation routes rather than `/v1/models`; query `/health` and `/v1/models` on the Prefill and Decode ports directly first, and follow the external hit and SSD readback verification steps in [Section 5.3](#53-pd-separation-with-kv-cache-pool).
 
 | Deployment | API address | Model name |
 | --- | --- | --- |
