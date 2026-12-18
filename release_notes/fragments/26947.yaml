@@ -1,0 +1,5 @@
+pr: 26947
+entries:
+  - category: bugfix
+    text: >-
+      Zero inactive MC2 combine rows in token_combine.
