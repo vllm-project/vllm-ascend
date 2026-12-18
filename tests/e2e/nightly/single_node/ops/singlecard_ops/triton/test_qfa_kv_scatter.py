@@ -305,3 +305,53 @@ def test_back_to_back_launches_last_write_wins():
     _scatter(views, k2.npu(), v2.npu(), kd2.npu(), slot_index)
     torch.npu.synchronize()
     torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not hasattr(torch.ops._C_ascend, "qfa_quant_cache_plan_v6"), reason="requires A3 custom ops")
+@pytest.mark.parametrize("heads", [7, 8, 12, 16])
+@pytest.mark.parametrize(
+    "starts,lens,max_q",
+    [
+        ([0, 1], [131072], 1),
+        ([0, 1, 2, -1], [33, 64000, -1], 1),
+        ([0, 32, 33], [32, 512], 32),
+        ([0, 8192], [131072], 8192),
+    ],
+)
+@torch.inference_mode()
+def test_qfa_plan_v6(heads, starts, lens, max_q):
+    import flashinfer
+
+    n = max(starts)
+    q, k, v = [torch.randn(n, h, 256, dtype=torch.bfloat16, device="npu") for h in (heads, 1, 1)]
+    slots = torch.arange(n, device="npu", dtype=torch.int32)
+    blocks = (n + 127) // 128
+    raw = torch.zeros(blocks * 66304, dtype=torch.int8, device="npu")
+    cache = qfa_int8_paged_cache_views(raw, blocks, 1, 256, 128, page_stride_bytes=66304)
+    cu = torch.tensor(starts, dtype=torch.int32, device="npu")
+    kv = torch.tensor(lens, dtype=torch.int32, device="npu")
+    aic = torch.npu.get_device_properties(torch.npu.current_device()).cube_core_num
+    _, _, packet = torch.ops._C_ascend.qfa_quant_cache_plan_v6(
+        q, k, v, torch.ones(1, device="npu"), slots, *cache, cu, kv, max_q, 131072, aic
+    )
+    boundaries = cu.clamp(0, n).cummax(0).values
+    used = kv.clamp(min=1)
+    assert torch.equal(packet[8192 : 8192 + len(starts)], boundaries)
+    assert torch.equal(packet[8456 : 8456 + len(lens)], used)
+    expected = flashinfer.quant_flash_attn_metadata(
+        heads,
+        1,
+        256,
+        quant_mode=12,
+        layout_q="TND",
+        layout_q_descale="NT",
+        layout_kv="PA_NZ",
+        layout_out="TND",
+        mask_mode=0 if max_q == 1 else 3,
+        cu_seqlens_q=boundaries,
+        seqused_kv=used,
+        max_seqlen_q=max_q,
+        max_seqlen_kv=131072,
+    )
+    words = 1376 if max_q == 1 else 32
+    assert torch.equal(packet[:words], expected.flatten()[:words])
