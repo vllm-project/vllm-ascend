@@ -19,7 +19,7 @@
 import atexit
 import mmap
 import os
-from collections.abc import Callable, Collection
+from collections.abc import Collection
 from contextlib import contextmanager
 
 import torch
@@ -60,15 +60,6 @@ ACL_MEMCPY_DEVICE_TO_HOST = 2
 
 # Marks tensors registered with aclrtHostRegisterV2; is_pinned() does not cover them.
 _PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
-
-
-def get_pluggable_allocator(
-    python_malloc_fn: Callable[[HandleType], None],
-    python_free_func: Callable[[int], HandleType],
-) -> torch.npu.memory.NPUPluggableAllocator:
-    init_module(python_malloc_fn, python_free_func)
-    new_alloc = torch.npu.memory.NPUPluggableAllocator(lib_name, "my_malloc", "my_free")
-    return new_alloc
 
 
 class CaMemAllocator(CuMemAllocator):
@@ -145,7 +136,8 @@ class CaMemAllocator(CuMemAllocator):
         memcpy(dst_ptr, nbytes, src_ptr, nbytes, kind)
 
     def _get_pluggable_allocator(self) -> torch.npu.memory.NPUPluggableAllocator:
-        return get_pluggable_allocator(self.python_malloc_callback, self.python_free_callback)
+        init_module(self.python_malloc_callback, self.python_free_callback)
+        return torch.npu.memory.NPUPluggableAllocator(lib_name, "my_malloc", "my_free")
 
     @contextmanager
     def _use_memory_pool_with_allocator(self):
