@@ -2416,9 +2416,11 @@ public:
         // The group range [first * topk, end * topk) is walked in flat chunks, so the last chunk can be
         // partial when topk is not a multiple of `chunk`. Its padding lanes are set to -1 (not a cold token).
         const int32_t firstElems = numChunks == 1 ? lastElems : chunk;
-        if (firstElems < chunk) Duplicate(inBufs[0], int32_t(-1), chunk);
-        PipeBarrier<PIPE_V>();
-        Sync<HardEvent::V_MTE2>();
+        if (firstElems < chunk) {
+            Duplicate(inBufs[0], int32_t(-1), chunk);
+            PipeBarrier<PIPE_V>();
+            Sync<HardEvent::V_MTE2>();
+        }
         DataCopyPad(inBufs[0], stageG[grpBase],
                     DataCopyExtParams{1, uint32_t(firstElems * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});

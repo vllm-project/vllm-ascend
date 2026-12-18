@@ -15,24 +15,28 @@ namespace {
 constexpr char kResolverLegacyEnv[] = "VLLM_ASCEND_HISPARSE_RESOLVER_LEGACY";
 
 // Rollback switch for the cooperative path: "1" sends every shape down the single-group path (tiling key 0).
-// Unset, empty or any other value keeps the shape-based choice made below.
+// Unset, empty or any other value keeps the shape-based choice made below. The variable is set before the
+// engine starts, so it is parsed once per host process instead of on every tiling call.
 bool ResolverLegacyForced()
 {
-    const char* raw = std::getenv(kResolverLegacyEnv);
-    if (raw == nullptr) {
-        return false;
-    }
-    while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') {
+    static const bool forced = []() {
+        const char* raw = std::getenv(kResolverLegacyEnv);
+        if (raw == nullptr) {
+            return false;
+        }
+        while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') {
+            ++raw;
+        }
+        if (std::strncmp(raw, "1", 1) != 0) {
+            return false;
+        }
         ++raw;
-    }
-    if (std::strncmp(raw, "1", 1) != 0) {
-        return false;
-    }
-    ++raw;
-    while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') {
-        ++raw;
-    }
-    return *raw == '\0';
+        while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') {
+            ++raw;
+        }
+        return *raw == '\0';
+    }();
+    return forced;
 }
 
 // Input positions follow the registered def order.
