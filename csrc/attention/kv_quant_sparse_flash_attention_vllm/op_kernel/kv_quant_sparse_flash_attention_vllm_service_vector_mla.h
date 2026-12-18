@@ -1831,29 +1831,25 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeWorkspaceKv(
                 }
             }
         }
-        if constexpr (QSFAT::noRope) {
-            SetFlag<HardEvent::MTE2_MTE3>(0);
-            WaitFlag<HardEvent::MTE2_MTE3>(0);
-            DataCopy(kvMergeGm_[base + (s2Start + r) * dims], src, rows * dims);
-        } else {
-            SetFlag<HardEvent::MTE2_V>(0);
-            WaitFlag<HardEvent::MTE2_V>(0);
-            WaitFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-            for (int32_t j = 0; j < rows; j += 8) {
-                const int32_t active = rows - j < 8 ? rows - j : 8;
-                Copy(output[j * width], src[j * dims], active * width, 32,
-                     {1, 36, static_cast<uint16_t>(rows), 1});
-            }
+        SetFlag<HardEvent::MTE2_V>(0);
+        WaitFlag<HardEvent::MTE2_V>(0);
+        WaitFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
+        for (int32_t j = 0; j < rows; j += 8) {
+            const int32_t active = rows - j < 8 ? rows - j : 8;
+            Copy(output[j * width], src[j * dims], active * width, 32,
+                 {1, dims / width, static_cast<uint16_t>(rows), 1});
+        }
+        if constexpr (!QSFAT::noRope) {
             Copy(output[rows * 512], src[512], 64, static_cast<uint8_t>(rows),
                  {static_cast<uint16_t>(rows), 1, 1, 36});
-            SetFlag<HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-            WaitFlag<HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-            uint32_t bytes = rows * width * sizeof(K_ROPE_T);
-            uint32_t gap = (512 - rows) * width * sizeof(K_ROPE_T);
-            DataCopyExtParams nz{36, bytes, 0, gap, 0};
-            DataCopyPad(kvMergeGm_[base + (s2Start + r) * width], output, nz);
-            SetFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
         }
+        SetFlag<HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
+        WaitFlag<HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
+        uint32_t bytes = rows * width * sizeof(K_ROPE_T);
+        uint32_t gap = (512 - rows) * width * sizeof(K_ROPE_T);
+        DataCopyExtParams nz{dims / width, bytes, 0, gap, 0};
+        DataCopyPad(kvMergeGm_[base + (s2Start + r) * width], output, nz);
+        SetFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
         SetFlag<HardEvent::MTE3_MTE2>(slot);
         ++mergeCount;
     }
@@ -1957,7 +1953,7 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
                 const DataCopyExtParams singleRow{1, combineBytes_, 0, 0, 0};
                 DataCopyExtParams rowPair{2, combineBytes_, 0, 0, 0};
                 const DataCopyPadExtParams<KV_T> kvPadding{true, 0, 16, 0};
-                const int32_t rowsPerSlot = static_cast<int32_t>(rawSlotRows_);
+                const int32_t rowsPerSlot = QSFAT::noRope ? LIMIT_DEAL_ROW : rawSlotRows_;
                 for (int32_t row = 0; row < totalRows; row += rowsPerSlot) {
                     const int32_t rows = totalRows - row < rowsPerSlot ? totalRows - row : rowsPerSlot;
                     const uint32_t slot = RawKvSlot(qsfaMergeMte3Idx);
@@ -2054,21 +2050,15 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
         for (int64_t s2GmOffset = zeroStart; s2GmOffset < qsfaS2GmLimit; s2GmOffset += zeroRows) {
             const uint32_t rows = (qsfaS2GmLimit - s2GmOffset < zeroRows) ?
                 static_cast<uint32_t>(qsfaS2GmLimit - s2GmOffset) : zeroRows;
-            if constexpr (QSFAT::noRope) {
-                DataCopyExtParams ndParams{1, static_cast<uint32_t>(rows * constInfo.headDim * sizeof(K_ROPE_T)),
-                                           0, 0, 0};
-                DataCopyPad(kvMergeGm_[kvVecRunInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
-                                       s2GmOffset * constInfo.headDim],
-                            mergeUb, ndParams);
-            } else {
-                DataCopyExtParams dataCopyParams;
-                dataCopyParams.blockCount = constInfo.headDim / blockElementNum;
-                dataCopyParams.blockLen = rows * blockElementNum * sizeof(K_ROPE_T);
-                dataCopyParams.srcStride = 0;
-                dataCopyParams.dstStride = (constInfo.s2BaseSize - rows) * blockElementNum * sizeof(K_ROPE_T);
-                DataCopyPad(
-                    kvMergeGm_[kvVecRunInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 + s2GmOffset * blockElementNum],
-                    mergeUb, dataCopyParams);
+            DataCopyExtParams dataCopyParams;
+            dataCopyParams.blockCount = constInfo.headDim / blockElementNum;
+            dataCopyParams.blockLen = rows * blockElementNum * sizeof(K_ROPE_T);
+            dataCopyParams.srcStride = 0;
+            dataCopyParams.dstStride = (constInfo.s2BaseSize - rows) * blockElementNum * sizeof(K_ROPE_T);
+            DataCopyPad(
+                kvMergeGm_[kvVecRunInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 + s2GmOffset * blockElementNum],
+                mergeUb, dataCopyParams);
+            if constexpr (!QSFAT::noRope) {
                 dataCopyParams.blockCount = 64U / blockElementNum;
                 DataCopyPad(kvMergeGm_[kvVecRunInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
                                        512 * constInfo.headDim + s2GmOffset * blockElementNum],
@@ -2178,35 +2168,36 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
         if (i == 0) {
             WaitFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
         }
-        if constexpr (QSFAT::noRope) {
-            Cast(antiKvTensorAsB16[i * element], kvTensorAsFp32, roundMode, dealRowFp32 * constInfo.headDim);
-        } else {
-            // Write each 16-channel block directly to its final NZ tile.
-            const UnaryRepeatParams castParams{
-                static_cast<uint16_t>(dealRow), 1, 1,
-                static_cast<uint8_t>(constInfo.headDim / FP32_BLOCK_ELEMENT_NUM)};
-            const uint32_t rowOffset = i * LIMIT_DEAL_ROW * outputBlockElements;
-            for (uint32_t channel = 0; channel < constInfo.headDim; channel += FP32_REPEAT_ELEMENT_NUM) {
-                Cast(antiKvTensorAsB16[channel * dealRow + rowOffset], kvTensorAsFp32[channel], roundMode,
-                     FP32_REPEAT_ELEMENT_NUM, static_cast<uint8_t>(dealRowFp32), castParams);
+        if constexpr (QSFAT::noRope && IsSameType<K_ROPE_T, bfloat16_t>::value) {
+            // FP32 conversion has consumed the entire 16-row half tile. Reuse its
+            // storage with one extra block per row to avoid a 32-block bank stride.
+            if (dealRow == LIMIT_DEAL_ROW) {
+                constexpr uint32_t paddedBlocks = 33;
+                LocalTensor<K_ROPE_T> padded = tmpBuff1.template Get<K_ROPE_T>();
+                for (uint32_t col = 0; col < 512; col += FP32_REPEAT_ELEMENT_NUM) {
+                    Cast(padded[col], kvTensorAsFp32[col], roundMode, FP32_REPEAT_ELEMENT_NUM,
+                         LIMIT_DEAL_ROW, {1, 1, paddedBlocks, 64});
+                }
+                PipeBarrier<PIPE_V>();
+                for (uint32_t row = 0; row < LIMIT_DEAL_ROW; row += 8) {
+                    Copy(antiKvTensorAsB16[row * outputBlockElements],
+                         padded[row * paddedBlocks * outputBlockElements], 8 * outputBlockElements, 32,
+                         {1, paddedBlocks, static_cast<uint16_t>(LIMIT_DEAL_ROW), 1});
+                }
+                PipeBarrier<PIPE_V>();
+                continue;
             }
         }
+        // Write each 16-channel block directly to its final NZ tile.
+        const UnaryRepeatParams castParams{
+            static_cast<uint16_t>(dealRow), 1, 1,
+            static_cast<uint8_t>(constInfo.headDim / FP32_BLOCK_ELEMENT_NUM)};
+        const uint32_t rowOffset = i * LIMIT_DEAL_ROW * outputBlockElements;
+        for (uint32_t channel = 0; channel < constInfo.headDim; channel += FP32_REPEAT_ELEMENT_NUM) {
+            Cast(antiKvTensorAsB16[channel * dealRow + rowOffset], kvTensorAsFp32[channel], roundMode,
+                 FP32_REPEAT_ELEMENT_NUM, static_cast<uint8_t>(dealRowFp32), castParams);
+        }
         PipeBarrier<PIPE_V>();
-    }
-
-    if constexpr (QSFAT::noRope) {
-        SetFlag<HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-        WaitFlag<HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-        DataCopyExtParams ndParams;
-        ndParams.blockCount = 1;
-        ndParams.blockLen = dealRow * constInfo.headDim * sizeof(K_ROPE_T);
-        ndParams.srcStride = 0;
-        ndParams.dstStride = 0;
-        DataCopyPad(kvMergeGm_[kvVecRunInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
-                               (s2GmStartOffset + mte3Size) * constInfo.headDim],
-                    antiKvTensorAsB16, ndParams);
-        SetFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-        return;
     }
 
     const CopyRepeatParams ropeCopyParams{static_cast<uint16_t>(dealRow), 1, 1, rowStrideBlk};

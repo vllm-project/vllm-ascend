@@ -464,9 +464,15 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::CopyInMm1KVToL1(LocalTensor<K_R
     uint32_t nL1, uint32_t nL1Size, uint32_t nL1SizeAlign, uint32_t kL1, uint32_t kSize)
 {
     if constexpr (QSFAT::noRope) {
-        uint64_t offset = info.loop % 4 * N_WORKSPACE_SIZE * 576 + nL1 * N_SPLIT_SIZE * 512 + kL1 * 256;
-        GlobalTensor<K_ROPE_T> source = kvMergeGm_[offset];
-        DataCopyGmNDToL1<K_ROPE_T>(bL1Tensor, source, nL1Size, nL1SizeAlign, 256, 512);
+        // Reuse the NZ workspace layout for both MM1 and MM2.
+        DataCopyParams params;
+        params.blockLen = nL1Size;
+        params.blockCount = 256 / BLOCK_ELEMENT_NUM;
+        params.srcStride = constInfo.s2BaseSize - nL1Size;
+        params.dstStride = nL1SizeAlign - nL1Size;
+        uint64_t offset = info.loop % 4 * N_WORKSPACE_SIZE * 576 +
+                          nL1 * N_SPLIT_SIZE * BLOCK_ELEMENT_NUM + kL1 * 256 * constInfo.s2BaseSize;
+        DataCopy(bL1Tensor, kvMergeGm_[offset], params);
     } else {
         DataCopyParams copyParams;
         copyParams.blockLen = nL1Size;
@@ -584,14 +590,6 @@ template <typename QSFAT>
 __aicore__ inline void QSFAMatmulService<QSFAT>::CopyInMm2KVToL1(LocalTensor<K_ROPE_T>& bL1Tensor, const RunInfo& info,
     uint32_t nL1, uint32_t qsfaKL1, uint32_t qsfaKOffset, uint32_t kL0Size, uint32_t kL0SizeAlign, uint32_t nL1Size)
 {
-    if constexpr (QSFAT::noRope) {
-        uint64_t offset = info.loop % 4 * N_WORKSPACE_SIZE * 576 + qsfaKL1 * 128 * 512 + nL1 * N_SPLIT_SIZE;
-        GlobalTensor<K_ROPE_T> source = kvMergeGm_[offset];
-        LocalTensor<K_ROPE_T> target = bL1Tensor[(qsfaKL1 - qsfaKOffset) * 128 * N_SPLIT_SIZE];
-        DataCopyGmNDToL1<K_ROPE_T>(target, source, kL0Size, kL0SizeAlign, nL1Size, 512);
-        return;
-    }
-
     DataCopyParams copyParams;
     copyParams.blockLen = kL0Size;
     copyParams.blockCount = nL1Size / BLOCK_ELEMENT_NUM;
@@ -702,12 +700,16 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm1(const RunInfo& info,
         // 左矩阵L1选择12块还是34块的index, 由m l1 index决定
         // 左矩阵L1选择12块或34块的前一块还是后一块, 由k l1 index决定
         uint32_t mIdx = qpL1BufIter + mL1;
-        ka = GetQPL1RealIdx(mIdx, 0);
+        ka = (QSFAT::noRope && constInfo.gSize == 64) ? 0U : GetQPL1RealIdx(mIdx, 0);
         LocalTensor<Q_T> aL1Tensor = l1QPTensor[ka * L1_BLOCK_OFFSET];
+        // For a single 64-head group, Q owns the first L1 pair across S2 tiles.
+        // Keep the ownership events balanced even when no DMA is required.
         WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[ka]);
-        CopyInMm1AToL1(aL1Tensor, info, mSplitInfo.nBufferStartM + mL1 * M_SPLIT_SIZE, mL1Size, kSize, 0);
-        SetFlag<HardEvent::MTE2_MTE1>(mte21QPIds[ka]);
-        WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[ka]);
+        if (!QSFAT::noRope || constInfo.gSize != 64 || info.isFirstSInnerLoop) {
+            CopyInMm1AToL1(aL1Tensor, info, mSplitInfo.nBufferStartM + mL1 * M_SPLIT_SIZE, mL1Size, kSize, 0);
+            SetFlag<HardEvent::MTE2_MTE1>(mte21QPIds[ka]);
+            WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[ka]);
+        }
         for (uint32_t nL1 = 0; nL1 < nL1Loops; nL1++) { // L1切n, 512/128=4
             if (nL1 == (nL1Loops - 1)) {
                 // 尾块重新计算size
@@ -855,7 +857,7 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm2(const RunInfo& info,
                 }
 
                 uint32_t mIdx = mBaseIdx + qsfaML1;
-                ka = GetQPL1RealIdx(mIdx, k1);
+                ka = (QSFAT::noRope && constInfo.gSize == 64) ? 2U + k1 : GetQPL1RealIdx(mIdx, k1);
                 LocalTensor<K_ROPE_T> aL1Tensor = l1QPTensor[ka * L1_BLOCK_OFFSET];
                 if (nL1 == 0) {
                     WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[ka]);
