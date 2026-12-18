@@ -5,6 +5,7 @@ import contextlib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import psutil
 import pytest
 import torch
 
@@ -585,20 +586,51 @@ def test_device_uuid_is_a_protocol_string(monkeypatch):
     assert NPUPlatform.get_device_uuid(0).encode() == b"00cc0800-d000-0000-0000-fc1803570b75"
 
 
+class _SimulatedHBM:
+    """Device-wide memory counters as MemorySnapshot reports them."""
+
+    def __init__(self, total, other, producer):
+        self.total = total
+        self.other = other
+        self.producer = producer
+        self.worker_non_torch = 0
+        self.torch = 0
+
+    def snapshot(self, device=None):
+        used = self.other + self.producer + self.worker_non_torch + self.torch
+        return SimpleNamespace(
+            total_memory=self.total,
+            free_memory=self.total - used,
+            cuda_memory=used,
+            non_torch_memory=used - self.torch,
+            device_=device,
+        )
+
+
+def _producer_process(status):
+    if status == "denied":
+        return Mock(is_running=Mock(side_effect=psutil.AccessDenied()))
+    return Mock(is_running=Mock(return_value=status != "exited"), status=Mock(return_value=status))
+
+
 @pytest.mark.parametrize(
-    "failure,producer_status,initial_free,observed_release,correction",
+    "failure,producer_status,release_at,released,worker_overhead",
     [
-        ("unavailable", "exited", 200, 300, 300),
-        ("unavailable", "exited", 200, 500, 500),
-        ("unavailable", "zombie", 600, 80, 80),
-        ("unavailable", "exited", 600, 0, 0),
-        ("mismatch", "running", 600, 0, 0),
-        ("mismatch", "running", 400, 0, 0),
-        ("mismatch", None, 600, 100, 0),
+        # A live daemon keeps its memory, so the overhead is measured directly.
+        ("mismatch", "running", None, 0, 1),
+        # A confirmed exit frees the fallen-back charge while loading or profiling.
+        ("unavailable", "exited", "load", 8, 1),
+        ("unavailable", "zombie", "profile", 8, 1),
+        # Producer runtime memory beyond the charge cannot hide the init overhead.
+        ("unavailable", "exited", "load", 10, 1),
+        # Another consumer keeps part of the storage alive: stay conservative.
+        ("unavailable", "exited", "load", 5, 4),
+        # An unobservable producer falls back to the init overhead.
+        ("unavailable", "denied", "profile", 8, 1),
     ],
 )
-def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
-    monkeypatch, loader_setup, failure, producer_status, initial_free, observed_release, correction
+def test_zero_copy_fallback_keeps_worker_overhead(
+    monkeypatch, loader_setup, failure, producer_status, release_at, released, worker_overhead
 ):
     from contextlib import contextmanager, nullcontext
 
@@ -608,53 +640,55 @@ def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
     from vllm_ascend.worker import worker
 
     upstream = loader_setup
-    external_bytes = 300
+    # Budget 40 = 80 * 0.5; the daemon holds an 8-byte charge plus 2 of runtime.
+    charge, private_weights, peak_activation, init_overhead = 8, 4, 2, 1
+    hbm = _SimulatedHBM(total=80, other=20, producer=10)
     socket_path = "/tmp/ascend-preload-test.sock"
     charges = utils.ExternalWeightCharges()
     with charges.track():
-        utils.record_external_weight_charge(socket_path, external_bytes)
+        utils.record_external_weight_charge(socket_path, charge)
 
     vllm_config = _vllm_config()
     loader = _loader()
     monkeypatch.setattr(loader, "_resolve_socket_path", lambda: socket_path)
     error = WeightCacheUnavailableError if failure == "unavailable" else CacheConfigMismatchError
     monkeypatch.setattr(loader, "_fetch_state", Mock(side_effect=error(failure)))
-    monkeypatch.setattr(torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 135})
 
     model = torch.nn.Module()
-    private_weights = 120
-    runtime_memory = 10
-    total_memory = 2000
-    initial_non_torch = total_memory - initial_free
-    after_disk_load = SimpleNamespace(non_torch_memory=initial_non_torch)
+
+    def release_producer(stage):
+        if release_at == stage:
+            hbm.producer -= released
 
     def load_model():
         assert loader.load_model(vllm_config, vllm_config.model_config) is model
 
     def disk_load(*args):
-        # No release at fallback entry. HBM changes while loading from disk.
-        after_disk_load.non_torch_memory -= observed_release
+        hbm.torch += private_weights
+        release_producer("load")
         return model
 
+    @contextmanager
+    def profile(baseline, weights_memory):
+        result = SimpleNamespace(weights_memory=weights_memory, before_profile=SimpleNamespace(torch_peak=0))
+        yield result
+        result.after_profile = hbm.snapshot()
+        result.non_torch_increase = result.after_profile.non_torch_memory - baseline.non_torch_memory
+        result.torch_peak_increase = peak_activation
+
     monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_fallback_load", disk_load)
-    sample = Mock(return_value=after_disk_load)
-    monkeypatch.setattr(worker, "MemorySnapshot", sample)
+    monkeypatch.setattr(worker, "MemorySnapshot", hbm.snapshot)
     # A second RPC would time out, which upstream's fallback wrapper reports
     # as zero external bytes. Reconciliation must not make that RPC.
     probe = Mock(return_value=SimpleNamespace(get_external_weight_memory=Mock(return_value=0)))
     monkeypatch.setattr(worker, "get_model_loader", probe)
     monkeypatch.setattr(worker, "shared_expert_tp_enable", lambda: False)
-
-    @contextmanager
-    def profile(snapshot, weights_memory):
-        yield SimpleNamespace(
-            before_profile=SimpleNamespace(torch_peak=private_weights),
-            after_profile=SimpleNamespace(
-                free_memory=initial_free + observed_release - private_weights - runtime_memory
-            ),
-            non_torch_increase=after_disk_load.non_torch_memory + runtime_memory - snapshot.non_torch_memory,
-            weights_memory=weights_memory,
-        )
+    monkeypatch.setattr(worker, "set_current_vllm_config", lambda _: nullcontext())
+    monkeypatch.setattr(worker, "maybe_apply_startup_plan", lambda _: None)
+    monkeypatch.setattr(worker, "memory_profiling", profile)
+    monkeypatch.setattr(
+        torch.npu, "memory_stats", lambda *_: {"allocated_bytes.all.peak": peak_activation}, raising=False
+    )
 
     instance = worker.NPUWorker.__new__(worker.NPUWorker)
     instance.device = torch.device("cpu")
@@ -664,8 +698,8 @@ def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
     vllm_config.attention_config = SimpleNamespace(hisparse_config=None)
     vllm_config.kv_transfer_config = None
     vllm_config.cache_config.kv_cache_memory_bytes = None
-    vllm_config.cache_config.gpu_memory_utilization = 0.225
-    vllm_config.cache_config.resolved_gpu_memory_utilization = 0.225
+    vllm_config.cache_config.gpu_memory_utilization = 0.5
+    vllm_config.cache_config.resolved_gpu_memory_utilization = 0.5
     vllm_config.cache_config.enable_extensible_kv_cache = False
     instance.vllm_config = vllm_config
     instance.parallel_config = vllm_config.parallel_config
@@ -673,58 +707,33 @@ def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
     instance.model_runner = SimpleNamespace(
         load_model=load_model,
         get_model=lambda: model,
-        profile_run=Mock(),
+        profile_run=Mock(side_effect=lambda **_: release_producer("profile")),
         model_memory_usage=private_weights,
     )
-    instance._preload_external_weight_memory = external_bytes
+    instance._preload_external_weight_memory = charge
     instance._external_weight_charges = charges
-    instance._preload_daemon_process = None
-    if producer_status is not None:
-        instance._preload_daemon_process = Mock(
-            is_running=Mock(return_value=producer_status != "exited"), status=Mock(return_value=producer_status)
-        )
-    instance.init_snapshot = SimpleNamespace(
-        free_memory=initial_free,
-        total_memory=total_memory,
-        cuda_memory=initial_non_torch,
-        non_torch_memory=initial_non_torch,
-        device_=instance.device,
-    )
-    instance.requested_memory = worker.request_memory(instance.init_snapshot, instance.cache_config, external_bytes)
+    instance._preload_daemon_process = _producer_process(producer_status)
     instance._scale_kv_cache_memory_for_multi_group = lambda size: size
     instance._apply_kv_offload_decode_memory_constraints = lambda size: size
     instance._apply_kvpp_memory_budget = lambda size: size
-    monkeypatch.setattr(worker, "set_current_vllm_config", lambda _: nullcontext())
-    monkeypatch.setattr(worker, "maybe_apply_startup_plan", lambda _: None)
-    monkeypatch.setattr(worker, "memory_profiling", profile)
 
-    disk_snapshot = SimpleNamespace(
-        free_memory=initial_free + correction, total_memory=total_memory, device_=instance.device
-    )
-    if disk_snapshot.free_memory < 450:
-        with pytest.raises(ValueError, match="Free memory"):
-            worker.request_memory(disk_snapshot, instance.cache_config)
-        with pytest.raises(ValueError, match="Free memory"):
-            instance.load_model()
-        instance.model_runner.profile_run.assert_not_called()
-    else:
-        disk_budget = worker.request_memory(disk_snapshot, instance.cache_config)
-        instance.load_model()
-        kv_bytes = instance.determine_available_memory()
+    # Device initialization: snapshot with the daemon resident, then the
+    # worker's own communication buffers before any weights load.
+    instance.init_snapshot = init_snapshot = hbm.snapshot(instance.device)
+    instance.requested_memory = worker.request_memory(init_snapshot, instance.cache_config, charge)
+    hbm.worker_non_torch += init_overhead
+    instance._record_preload_init_overhead(instance.device)
 
-        assert instance._preload_disk_fallback
-        assert instance.init_snapshot.free_memory == disk_snapshot.free_memory
-        assert instance.init_snapshot.cuda_memory == initial_non_torch - correction
-        assert instance.init_snapshot.non_torch_memory == initial_non_torch - correction
-        assert instance.requested_memory == disk_budget
-        assert instance.non_torch_memory == max(0, runtime_memory - observed_release + correction)
-        free_after_profile = initial_free + observed_release - private_weights - runtime_memory
-        expected = min(disk_budget - private_weights - 15 - instance.non_torch_memory, free_after_profile)
-        assert kv_bytes == expected
+    instance.load_model()
+    kv_bytes = instance.determine_available_memory()
+
+    assert instance._preload_disk_fallback
+    assert instance.init_snapshot is init_snapshot
+    # The whole budget returns to the engine, counted once, also on the
+    # extensible-KV path that recomputes it from init_snapshot.
+    assert instance.requested_memory == instance._resolve_requested_memory() == 40
+    assert instance.non_torch_memory == worker_overhead
+    assert kv_bytes == 40 - private_weights - peak_activation - worker_overhead
     probe.assert_not_called()
-    if producer_status in ("exited", "zombie"):
-        sample.assert_called_once_with(device=instance.device)
-    else:
-        sample.assert_not_called()
-    assert charges.fallback_bytes == external_bytes
+    assert charges.fallback_bytes == charge
     assert charges.current_bytes == 0

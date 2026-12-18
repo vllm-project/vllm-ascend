@@ -752,6 +752,7 @@ class NPUWorker(GPUWorker):
         set_random_seed(self.model_config.seed)
         # Initialize device properties used by triton kernels.
         init_device_properties_triton()
+        self._record_preload_init_overhead(device)
 
         return device
 
@@ -907,10 +908,19 @@ class NPUWorker(GPUWorker):
         if release_peak_increase is not None:
             profile_result.torch_peak_increase = release_peak_increase
         preload_disk_fallback = getattr(self, "_preload_disk_fallback", False)
+        # Upstream treats a fallen-back charge as free again when it updates
+        # the budget; the sanity check below allows for that release as well.
+        preload_fallback_bytes = self._external_weight_charges.fallback_bytes if preload_disk_fallback else 0
         if preload_disk_fallback:
-            # A device-wide drop can include releases that the worker cannot
-            # attribute. Never let a negative overhead increase the KV budget.
-            profile_result.non_torch_increase = max(0, profile_result.non_torch_increase)
+            # Non-torch memory is measured device-wide, so a producer that
+            # exited during loading or profiling hides this worker's overhead.
+            # Add the released charge back, and never count less than the
+            # overhead already measured at device initialization.
+            preload_released = self._preload_producer_released()
+            profile_result.non_torch_increase = max(
+                profile_result.non_torch_increase + preload_released,
+                getattr(self, "_preload_init_overhead", 0),
+            )
         if self.vllm_config.attention_config.hisparse_config is None:
             profile_result.non_kv_cache_memory = (
                 profile_result.non_torch_increase + profile_result.torch_peak_increase + profile_result.weights_memory
@@ -925,9 +935,10 @@ class NPUWorker(GPUWorker):
         self.non_torch_memory = profile_result.non_torch_increase
 
         free_gpu_memory = profile_result.after_profile.free_memory
-        assert self.init_snapshot.free_memory > free_gpu_memory, (
+        init_free_memory = self.init_snapshot.free_memory + preload_fallback_bytes
+        assert init_free_memory > free_gpu_memory, (
             "Error in memory profiling. "
-            f"Initial free memory {GiB(self.init_snapshot.free_memory)} GiB, "
+            f"Initial free memory {GiB(init_free_memory)} GiB, "
             f"current free memory {GiB(free_gpu_memory)} GiB. "
             "This happens when other processes sharing the same container "
             "release GPU memory while vLLM is profiling during initialization. "
@@ -1160,11 +1171,10 @@ class NPUWorker(GPUWorker):
         external_weight_memory = getattr(self, "_preload_external_weight_memory", 0)
         if external_weight_memory and charges is not None and charges.fallback_bytes:
             self._preload_disk_fallback = True
-            snapshot = self._preload_fallback_memory_snapshot()
-            # A successful disk fallback drops the worker's charge even if
-            # the daemon or another consumer still holds the weight storage.
-            self.requested_memory = request_memory(snapshot, self.cache_config, charges.current_bytes)
-            self.init_snapshot = snapshot
+            # Keep init_snapshot as the profiling baseline, like upstream, so
+            # this worker's own non-torch overhead stays counted. A producer
+            # release is reconciled after profiling instead.
+            self.requested_memory = self._resolve_requested_memory()
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1195,31 +1205,32 @@ class NPUWorker(GPUWorker):
                 self.model_runner.get_model(),
             )
 
-    def _preload_fallback_memory_snapshot(self) -> MemorySnapshot:
-        producer = self._preload_daemon_process
-        if producer is None:
-            return self.init_snapshot
+    def _record_preload_init_overhead(self, device: torch.device) -> None:
+        # A lower bound on this worker's own non-torch memory, such as HCCL
+        # buffers. A producer release in this window can only lower it.
+        self._preload_init_overhead = 0
+        if self._preload_external_weight_memory:
+            current = MemorySnapshot(device=device)
+            self._preload_init_overhead = max(0, current.non_torch_memory - self.init_snapshot.non_torch_memory)
+
+    def _preload_producer_released(self) -> int:
+        """Charge freed by a preload daemon confirmed to have exited.
+
+        Like upstream's budget update, the removed charge stands for the
+        released memory. A live or unobservable producer releases nothing.
+        """
+        producer = getattr(self, "_preload_daemon_process", None)
+        charges = getattr(self, "_external_weight_charges", None)
+        if producer is None or charges is None:
+            return 0
         try:
             if producer.is_running() and producer.status() != psutil.STATUS_ZOMBIE:
-                return self.init_snapshot
+                return 0
         except psutil.NoSuchProcess:
             pass
         except psutil.AccessDenied:
-            return self.init_snapshot
-
-        # Rebase from the observed device drop, excluding the worker's own
-        # allocator reservations. This can include producer runtime memory
-        # beyond its weight charge, or less if other IPC imports keep it alive.
-        after_disk_load = MemorySnapshot(device=self.device)
-        correction = self.init_snapshot.non_torch_memory - after_disk_load.non_torch_memory
-        if correction <= 0:
-            return self.init_snapshot
-
-        snapshot = copy.copy(self.init_snapshot)
-        snapshot.free_memory += correction
-        snapshot.cuda_memory -= correction
-        snapshot.non_torch_memory -= correction
-        return snapshot
+            return 0
+        return charges.fallback_bytes
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
