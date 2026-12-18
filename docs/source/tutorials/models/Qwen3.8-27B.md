@@ -422,7 +422,7 @@ sysctl -w vm.swappiness=0 && echo OK   # dry-run the write permission; "OK" mean
 
 The scripts run under `set -euo pipefail`; a `sysctl` call that fails (for example `kernel.sched_migration_cost_ns`, which the EEVDF scheduler removed in Linux 6.6+) aborts the launch, so the scripts guard each tuning call with `|| true`.
 
-This example deploys **3P1D on one 16-NPU Atlas 800I A3 host** for the 64K-input / 1K-output workload with a 0% prefix-cache hit rate. Each service group uses TP2 on 2 NPUs. "3P1D" describes four service groups; it does not mean that P and D must occupy separate hosts.
+This example deploys **3P1D on one 16-NPU Atlas 800I A3 host** with the `Qwen3.8-27B-w8a8c8` checkpoint and C8 (`--kv-cache-dtype int8`), for the 64K-input / 1K-output workload with a 0% prefix-cache hit rate. Each service group uses TP2 on 2 NPUs. "3P1D" describes four service groups; it does not mean that P and D must occupy separate hosts.
 
 | Service group | Physical devices | TP | DP | HTTP port | Mooncake KV port | `engine_id` |
 |---------------|------------------|----|----|-----------|------------------|-------------|
@@ -445,7 +445,7 @@ unset ftp_proxy
 unset https_proxy
 unset http_proxy
 
-MODEL_PATH="<LOCAL_W8A8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8
+MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8c8
 
 export ASCEND_RT_VISIBLE_DEVICES=8,9
 export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
@@ -462,7 +462,8 @@ unset HCCL_OP_EXPANSION_MODE
 
 # Single-host deployment; use the host service IP for multi-host deployment
 export HCCL_IF_IP="127.0.0.1"
-export HCCL_BUFFSIZE=512
+export HCCL_BUFFSIZE=1024
+export VLLM_KV_CACHE_LAYOUT=HND
 export ASCEND_BUFFER_POOL="0:0"
 # e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
 # or Mooncake transfer setup fails)
@@ -474,6 +475,7 @@ vllm serve "${MODEL_PATH}" \
     --port 8081 \
     --data-parallel-size 1 \
     --tensor-parallel-size 2 \
+    --kv-cache-dtype int8 \
     --served-model-name "qwen3.8" \
     --max-model-len 262144 \
     --max-num-batched-tokens 66000 \
@@ -483,8 +485,10 @@ vllm serve "${MODEL_PATH}" \
     --enforce-eager \
     --no-enable-prefix-caching \
     --trust-remote-code \
+    --distributed-executor-backend mp \
+    --no-disable-hybrid-kv-cache-manager \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
-    --additional-config '{"enable_cpu_binding": true}' \
+    --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}' \
     --kv-transfer-config '{
         "kv_connector": "MooncakeConnectorV1",
         "kv_buffer_device": "npu",
@@ -518,7 +522,7 @@ unset ftp_proxy
 unset https_proxy
 unset http_proxy
 
-MODEL_PATH="<LOCAL_W8A8_MODEL_PATH>"
+MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"
 
 export ASCEND_RT_VISIBLE_DEVICES=14,15
 export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
@@ -530,7 +534,8 @@ export TASK_QUEUE_ENABLE=1
 
 export HCCL_IF_IP="127.0.0.1"
 export HCCL_OP_EXPANSION_MODE="AIV"
-export HCCL_BUFFSIZE=512
+export HCCL_BUFFSIZE=1024
+export VLLM_KV_CACHE_LAYOUT=HND
 export ASCEND_BUFFER_POOL="0:0"
 # e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
 # or Mooncake transfer setup fails)
@@ -542,6 +547,7 @@ vllm serve "${MODEL_PATH}" \
     --port 8088 \
     --data-parallel-size 1 \
     --tensor-parallel-size 2 \
+    --kv-cache-dtype int8 \
     --served-model-name "qwen3.8" \
     --max-model-len 262144 \
     --max-num-batched-tokens 512 \
@@ -551,8 +557,10 @@ vllm serve "${MODEL_PATH}" \
     --compilation-config '{"cudagraph_capture_sizes": [4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128], "cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --no-enable-prefix-caching \
     --trust-remote-code \
+    --distributed-executor-backend mp \
+    --no-disable-hybrid-kv-cache-manager \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
-    --additional-config '{"enable_cpu_binding": true, "scheduler_config": {"recompute_scheduler_enable": true}}' \
+    --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "scheduler_config": {"recompute_scheduler_enable": true}}' \
     --kv-transfer-config '{
         "kv_connector": "MooncakeConnectorV1",
         "kv_buffer_device": "npu",
@@ -593,6 +601,10 @@ Send client requests to `http://<HOST_IP>:8199`.
 **Key Parameter Descriptions:**
 
 The P:D group ratio and the parameter values in the two scripts should be adapted to the workload:
+
+- P and D must use the same `Qwen3.8-27B-w8a8c8` checkpoint revision, tokenizer, quantization metadata, and `--kv-cache-dtype int8`.
+- `VLLM_KV_CACHE_LAYOUT=HND` selects the HND KV layout required by the Mooncake KV transfer when the cache uses the C8 INT8 layout; set it on both roles.
+- `--distributed-executor-backend mp` runs the local workers as separate processes, and `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled: it manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
 
 - The P:D group ratio follows the workload. Workloads dominated by long, uncached inputs (e.g., long-context summarization over unique documents) need more Prefill groups; workloads with a high prefix-cache hit rate spend most wall time in decode and shift capacity toward Decode (e.g., 1P2D).
 - On Prefill, `--max-num-batched-tokens` should be no smaller than the effective uncached input length (within the HBM activation budget), so a prompt is prefilled in a single chunk instead of being split into multiple rounds. The example uses `66000` for a 64K-token 0%-cache-hit input budget; scale it down when prefix caching absorbs most of the input, because a cold request of the full length can transiently exceed the activation budget and cause OOM.
