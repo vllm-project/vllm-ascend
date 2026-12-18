@@ -1002,7 +1002,6 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
             "kv_load_failure_policy":"fail",
             "kv_connector_extra_config":{
                 "use_ascend_direct":true,
-                "use_layerwise":false,
                 "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
                 "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
             }
@@ -1152,7 +1151,6 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
             "kv_load_failure_policy":"fail",
             "kv_connector_extra_config":{
                 "use_ascend_direct":true,
-                "use_layerwise":false,
                 "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
                 "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
             }
@@ -1272,7 +1270,6 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
             "kv_load_failure_policy":"fail",
             "kv_connector_extra_config":{
                 "use_ascend_direct":true,
-                "use_layerwise":false,
                 "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
                 "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
             }
@@ -1912,7 +1909,7 @@ On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV
 
 === "A3 series (W4A8)"
 
-    The A3 scripts in Section 5.4.3 include the following Mooncake Store settings and export `ASCEND_ENABLE_USE_FABRIC_MEM=1` for HCCS. Use CANN >= 9.0.0 with HDK >= 26.0 or with HDK >= 25.5 and Mooncake >= v0.3.11.
+    The A3 scripts in Section 5.4.3 include the following Mooncake Store settings and export `ASCEND_ENABLE_USE_FABRIC_MEM=1` for HCCS. For layerwise access on P, use a Mooncake client with session and range APIs. See the [KV Cache Pool Deployment Guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for software and hardware requirements.
 
     ```bash
     # Optional: only if Mooncake is installed in a non-standard path.
@@ -1964,6 +1961,16 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
 | --- | --- |
 | `MooncakeConnectorV2` | Keep the P→D transfer settings from Section 5.3.1. On 950DT, `kv_port` is `30000` on P. Local indices `0` and `1` use `25000` and `25032` on each Decode host. |
 | `AscendStoreConnector` | Set `backend` to `mooncake` on A3 or `memcache` on 950DT. Set `lookup_rpc_port` to `37000` on P. Use `37100 + DP_RANK` on Decode. On 950DT, this gives `37100` and `37101` on D1 and `37102` and `37103` on D2. |
+
+On A3 and 950DT, use the same `AscendStoreConnector` settings for each role. Prefill queries the pool for matching prefixes and reads or writes KV data layer by layer. Decode workers contribute host memory and SSD capacity to the pool. They receive each request's KV cache from Prefill through `MooncakeConnectorV2`.
+
+| Pool setting | P | D1 and D2 |
+| --- | --- | --- |
+| `use_layerwise` | `true` | `false` |
+| `enable_lookup` | `true` | `false` |
+| `save_decode_cache` | `false` | `false` |
+
+Keep these settings for all input lengths. Use a fresh pool when changing the Prefill KV cache layout.
 
 === "A3 series (W4A8)"
 
@@ -2085,7 +2092,6 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
-                            "use_layerwise": false,
                             "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
@@ -2095,7 +2101,10 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_connector_extra_config": {
                             "backend": "mooncake",
-                            "lookup_rpc_port": '"$LOOKUP_RPC_PORT"'
+                            "lookup_rpc_port": '"$LOOKUP_RPC_PORT"',
+                            "use_layerwise": true,
+                            "enable_lookup": true,
+                            "save_decode_cache": false
                         }
                     }
                 ]
@@ -2227,7 +2236,6 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
-                            "use_layerwise": false,
                             "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
@@ -2237,7 +2245,10 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_connector_extra_config": {
                             "backend": "mooncake",
-                            "lookup_rpc_port": '"$LOOKUP_RPC_PORT"'
+                            "lookup_rpc_port": '"$LOOKUP_RPC_PORT"',
+                            "use_layerwise": false,
+                            "enable_lookup": false,
+                            "save_decode_cache": false
                         }
                     }
                 ]
@@ -2370,7 +2381,6 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
-                            "use_layerwise": false,
                             "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
@@ -2380,7 +2390,10 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_connector_extra_config": {
                             "backend": "mooncake",
-                            "lookup_rpc_port": '"$LOOKUP_RPC_PORT"'
+                            "lookup_rpc_port": '"$LOOKUP_RPC_PORT"',
+                            "use_layerwise": false,
+                            "enable_lookup": false,
+                            "save_decode_cache": false
                         }
                     }
                 ]
@@ -2391,8 +2404,6 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
 === "950DT products"
 
     Keep the [four Decode endpoints from Section 5.3.1](#531-direct-pd-disaggregation) for both 128K and 16K inputs. Start one Prefill process on P and two Decode processes on each of D1 and D2. Each Decode process uses four NPUs, so the SSD budget in Section 5.4.1 still covers eight workers per host.
-
-    On Prefill, `AscendStoreConnector` uses `use_layerwise=true` and `enable_lookup=true` to store and load prefixes layer by layer. The Decode workers contribute host memory and SSD capacity with `enable_lookup=false` and `save_decode_cache=false`. Keep the pool settings unchanged for 16K and 128K inputs. Use a fresh pool when changing the Prefill KV cache layout.
 
     **1. Prefill node**
 
