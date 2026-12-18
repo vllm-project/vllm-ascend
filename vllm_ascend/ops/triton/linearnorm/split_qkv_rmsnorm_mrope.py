@@ -169,6 +169,20 @@ def split_qkv_rmsnorm_mrope_kernel(
         q_bias = tl.load(q_bias_ptr + tl.arange(0, HEAD_SIZE))
         k_bias = tl.load(k_bias_ptr + tl.arange(0, HEAD_SIZE))
 
+    # Hoist constant MRoPE section masks outside the per-token loop.
+    cos_offsets = tl.arange(0, HALF_ROPE_DIM)
+    if IS_INTERLEAVED:
+        h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
+        w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
+        t_mask = ~(h_mask | w_mask)
+    else:
+        t_mask = cos_offsets < mrope_section_t
+        h_mask = (mrope_section_t - 1 < cos_offsets) & (cos_offsets < mrope_section_t + mrope_section_h)
+        w_mask = (mrope_section_t + mrope_section_h - 1 < cos_offsets) & (
+            cos_offsets < mrope_section_t + mrope_section_h + mrope_section_w
+        )
+        mrope_valid_mask = t_mask | h_mask | w_mask
+
     for index in range(loop_num):
         # int64 so that token_id * stride does not overflow int32 for large batches.
         token_id = (block_offset + index).to(tl.int64)
@@ -217,46 +231,54 @@ def split_qkv_rmsnorm_mrope_kernel(
             index_k_tensor = tl.load(index_k_offset + tl.arange(0, INDEX_K_SIZE))
 
         # cos, sin
-        cos_offsets = tl.arange(0, HALF_ROPE_DIM)
-        if IS_INTERLEAVED:
-            h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
-            w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
-            t_mask = ~(h_mask | w_mask)
-        else:
-            t_mask = cos_offsets < mrope_section_t
-            h_mask = (mrope_section_t - 1 < cos_offsets) & (cos_offsets < mrope_section_t + mrope_section_h)
-            w_mask = (mrope_section_t + mrope_section_h - 1 < cos_offsets) & (
-                cos_offsets < mrope_section_t + mrope_section_h + mrope_section_w
-            )
-
         if GATHER_CACHE:
             position_row = positions_ptr + token_id * position_stride_token
-            t_pos = tl.minimum(tl.maximum(tl.load(position_row), 0), cache_rows - 1)
-            h_pos = tl.minimum(tl.maximum(tl.load(position_row + position_stride_axis), 0), cache_rows - 1)
-            w_pos = tl.minimum(tl.maximum(tl.load(position_row + 2 * position_stride_axis), 0), cache_rows - 1)
+            t_pos_raw = tl.load(position_row)
+            h_pos_raw = tl.load(position_row + position_stride_axis)
+            w_pos_raw = tl.load(position_row + 2 * position_stride_axis)
+            t_pos = tl.minimum(tl.maximum(t_pos_raw, 0), cache_rows - 1)
             t_cos_offset = cos_sin_ptr + t_pos.to(tl.int64) * cache_stride
-            h_cos_offset = cos_sin_ptr + h_pos.to(tl.int64) * cache_stride
-            w_cos_offset = cos_sin_ptr + w_pos.to(tl.int64) * cache_stride
+            t_sin_offset = t_cos_offset + HALF_ROPE_DIM
+            if (t_pos_raw == h_pos_raw) & (t_pos_raw == w_pos_raw):
+                if IS_INTERLEAVED:
+                    cos_1d = tl.load(t_cos_offset + cos_offsets).to(tl.float32)
+                    sin_1d = tl.load(t_sin_offset + cos_offsets).to(tl.float32)
+                else:
+                    cos_1d = tl.load(t_cos_offset + cos_offsets, mask=mrope_valid_mask, other=0).to(tl.float32)
+                    sin_1d = tl.load(t_sin_offset + cos_offsets, mask=mrope_valid_mask, other=0).to(tl.float32)
+            else:
+                h_pos = tl.minimum(tl.maximum(h_pos_raw, 0), cache_rows - 1)
+                w_pos = tl.minimum(tl.maximum(w_pos_raw, 0), cache_rows - 1)
+                h_cos_offset = cos_sin_ptr + h_pos.to(tl.int64) * cache_stride
+                w_cos_offset = cos_sin_ptr + w_pos.to(tl.int64) * cache_stride
+                h_sin_offset = h_cos_offset + HALF_ROPE_DIM
+                w_sin_offset = w_cos_offset + HALF_ROPE_DIM
+                t_cos_tensor = tl.load(t_cos_offset + cos_offsets, mask=t_mask, other=0)
+                h_cos_tensor = tl.load(h_cos_offset + cos_offsets, mask=h_mask, other=0)
+                w_cos_tensor = tl.load(w_cos_offset + cos_offsets, mask=w_mask, other=0)
+                t_sin_tensor = tl.load(t_sin_offset + cos_offsets, mask=t_mask, other=0)
+                h_sin_tensor = tl.load(h_sin_offset + cos_offsets, mask=h_mask, other=0)
+                w_sin_tensor = tl.load(w_sin_offset + cos_offsets, mask=w_mask, other=0)
+                cos_1d = (t_cos_tensor + h_cos_tensor + w_cos_tensor).to(tl.float32)
+                sin_1d = (t_sin_tensor + h_sin_tensor + w_sin_tensor).to(tl.float32)
         else:
             t_cos_offset = cos_sin_ptr + token_id * ROPE_DIM
             h_cos_offset = t_cos_offset + num_tokens * ROPE_DIM
             w_cos_offset = h_cos_offset + num_tokens * ROPE_DIM
-        t_sin_offset = t_cos_offset + HALF_ROPE_DIM
-        h_sin_offset = h_cos_offset + HALF_ROPE_DIM
-        w_sin_offset = w_cos_offset + HALF_ROPE_DIM
+            t_sin_offset = t_cos_offset + HALF_ROPE_DIM
+            h_sin_offset = h_cos_offset + HALF_ROPE_DIM
+            w_sin_offset = w_cos_offset + HALF_ROPE_DIM
+            t_cos_tensor = tl.load(t_cos_offset + cos_offsets, mask=t_mask, other=0)
+            h_cos_tensor = tl.load(h_cos_offset + cos_offsets, mask=h_mask, other=0)
+            w_cos_tensor = tl.load(w_cos_offset + cos_offsets, mask=w_mask, other=0)
+            t_sin_tensor = tl.load(t_sin_offset + cos_offsets, mask=t_mask, other=0)
+            h_sin_tensor = tl.load(h_sin_offset + cos_offsets, mask=h_mask, other=0)
+            w_sin_tensor = tl.load(w_sin_offset + cos_offsets, mask=w_mask, other=0)
+            cos_1d = (t_cos_tensor + h_cos_tensor + w_cos_tensor).to(tl.float32)
+            sin_1d = (t_sin_tensor + h_sin_tensor + w_sin_tensor).to(tl.float32)
 
-        t_cos_tensor = tl.load(t_cos_offset + cos_offsets, mask=t_mask, other=0)
-        h_cos_tensor = tl.load(h_cos_offset + cos_offsets, mask=h_mask, other=0)
-        w_cos_tensor = tl.load(w_cos_offset + cos_offsets, mask=w_mask, other=0)
-        t_sin_tensor = tl.load(t_sin_offset + cos_offsets, mask=t_mask, other=0)
-        h_sin_tensor = tl.load(h_sin_offset + cos_offsets, mask=h_mask, other=0)
-        w_sin_tensor = tl.load(w_sin_offset + cos_offsets, mask=w_mask, other=0)
-
-        cos_tensor = (t_cos_tensor + h_cos_tensor + w_cos_tensor).to(tl.float32).reshape(1, HALF_ROPE_DIM)
-        cos_tensor = tl.broadcast_to(cos_tensor, (2, HALF_ROPE_DIM)).reshape(1, ROPE_DIM)
-
-        sin_tensor = (t_sin_tensor + h_sin_tensor + w_sin_tensor).to(tl.float32).reshape(1, HALF_ROPE_DIM)
-        sin_tensor = tl.broadcast_to(sin_tensor, (2, HALF_ROPE_DIM)).reshape(1, ROPE_DIM)
+        cos_tensor = tl.broadcast_to(cos_1d.reshape(1, HALF_ROPE_DIM), (2, HALF_ROPE_DIM)).reshape(1, ROPE_DIM)
+        sin_tensor = tl.broadcast_to(sin_1d.reshape(1, HALF_ROPE_DIM), (2, HALF_ROPE_DIM)).reshape(1, ROPE_DIM)
 
         ## compute ##
         # q-rmsnorm

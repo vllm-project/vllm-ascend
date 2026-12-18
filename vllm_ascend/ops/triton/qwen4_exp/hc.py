@@ -21,6 +21,18 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
+_HC_COMBINE_FINAL_MAX_FULL_ROW_BLOCK = 4096
+_HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS = 64
+
+
+def _get_max_aiv_blocks(default: int = 48) -> int:
+    try:
+        from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+
+        cores = int(get_vectorcore_num())
+        return cores if cores > 0 else default
+    except Exception:
+        return default
 
 
 @lru_cache(maxsize=1)
@@ -612,6 +624,127 @@ def _hc_combine_final_rowpair_kernel(
                 )
 
 
+@triton.jit(do_not_specialize=["rows", "block_rows"])
+def _hc_combine_final_persistent_kernel(
+    residual_ptr,
+    block_output_ptr,
+    injection_ptr,
+    output_ptr,
+    rows,
+    stride_residual_row,
+    stride_block_row,
+    stride_injection_row,
+    stride_output_row,
+    block_rows,
+    GROUP_DIM: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    HAS_INJECTION: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    VECTORIZE_STREAMS: tl.constexpr,
+) -> None:
+    """Persistent combine_final reusing each block_output row across all HC streams."""
+    pid = tl.program_id(0).to(tl.int64)
+    stride = tl.num_programs(0).to(tl.int64)
+    num_tiles = tl.cdiv(GROUP_DIM, BLOCK_SIZE)
+    total_tasks = rows.to(tl.int64) * num_tiles
+    if VECTORIZE_STREAMS:
+        streams = tl.arange(0, HC_COUNT)[:, None]
+    task = pid
+    while task < total_tasks:
+        row = task // num_tiles
+        tile = task % num_tiles
+        row_has_block = row < block_rows
+        if VECTORIZE_STREAMS:
+            inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
+            mask = inner_offsets < GROUP_DIM
+            offsets = streams * GROUP_DIM + inner_offsets
+            block_output = tl.load(
+                block_output_ptr + row * stride_block_row + inner_offsets,
+                mask=mask & row_has_block,
+                other=0.0,
+            ).to(tl.float32)
+            residual = tl.load(
+                residual_ptr + row * stride_residual_row + offsets,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            if HAS_INJECTION:
+                injection = tl.load(injection_ptr + row * stride_injection_row + streams).to(tl.float32)
+                combined = residual + block_output * injection
+            else:
+                combined = residual + block_output
+            tl.store(
+                output_ptr + row * stride_output_row + offsets,
+                combined,
+                mask=mask,
+            )
+        else:
+            inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = inner_offsets < GROUP_DIM
+            block_output = tl.load(
+                block_output_ptr + row * stride_block_row + inner_offsets,
+                mask=mask & row_has_block,
+                other=0.0,
+            ).to(tl.float32)
+            for stream in tl.static_range(0, HC_COUNT):
+                offsets = stream * GROUP_DIM + inner_offsets
+                residual = tl.load(
+                    residual_ptr + row * stride_residual_row + offsets,
+                    mask=mask,
+                    other=0.0,
+                ).to(tl.float32)
+                if HAS_INJECTION:
+                    injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
+                    combined = residual + block_output * injection
+                else:
+                    combined = residual + block_output
+                tl.store(
+                    output_ptr + row * stride_output_row + offsets,
+                    combined,
+                    mask=mask,
+                )
+        task += stride
+
+
+def _launch_hc_combine_final_persistent(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    hc_count: int,
+    rows: int,
+    group_dim: int,
+    block_rows: int,
+) -> torch.Tensor:
+    output = residual.new_empty(residual.shape)
+    if rows and group_dim:
+        block_size = (
+            triton.next_power_of_2(group_dim)
+            if group_dim <= _HC_COMBINE_FINAL_MAX_FULL_ROW_BLOCK
+            else _HC_COMBINE_FINAL_BLOCK_SIZE
+        )
+        vectorize_streams = hc_count == triton.next_power_of_2(hc_count) and hc_count * block_size <= 16384
+        num_tiles = triton.cdiv(group_dim, block_size)
+        grid = (min(rows * num_tiles, _get_max_aiv_blocks()),)
+        _hc_combine_final_persistent_kernel[grid](
+            residual,
+            block_output,
+            residual if injection is None else injection,
+            output,
+            rows,
+            residual.stride(0),
+            block_output.stride(0),
+            0 if injection is None else injection.stride(0),
+            output.stride(0),
+            block_rows,
+            GROUP_DIM=group_dim,
+            HC_COUNT=hc_count,
+            HAS_INJECTION=injection is not None,
+            BLOCK_SIZE=block_size,
+            VECTORIZE_STREAMS=vectorize_streams,
+        )
+    return output
+
+
 def _hc_combine_final_rowpair(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -623,6 +756,8 @@ def _hc_combine_final_rowpair(
     """Launch the row-pair path with metadata validated by the caller."""
     if group_dim == 0:
         return residual.new_empty(residual.shape)
+    if rows >= _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS:
+        return _launch_hc_combine_final_persistent(residual, block_output, injection, hc_count, rows, group_dim, rows)
     output = residual.new_empty(residual.shape)
     if rows:
         full = 1 << (group_dim.bit_length() - 1)
@@ -673,6 +808,10 @@ def _hc_combine_final(
         and group_dim <= _HC_ROWPAIR_MAX_GROUP_DIM
     ):
         return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
+    if rows >= _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS and group_dim:
+        return _launch_hc_combine_final_persistent(
+            residual, block_output, injection, hc_count, rows, group_dim, block_rows
+        )
     output = residual.new_empty(residual.shape)
     if rows:
         _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
