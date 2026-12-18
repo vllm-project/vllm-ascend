@@ -169,7 +169,7 @@ variants:
     hardware_overrides:
       ascend_910b:
         <<: *a2
-        docker_image: &c8_a2_image quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0@sha256:faef4055ff262fb64c14b8aefaae97fa0e9dbead61f23d86e5ee08f74b89a43f
+        docker_image: &c8_a2_image quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0
         install: &c8_install
           pip: false
           docker:
@@ -189,7 +189,7 @@ variants:
           - '{"method":"mtp","num_speculative_tokens":3}'
       ascend_910c:
         <<: *a3
-        docker_image: &c8_a3_image quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3@sha256:55a49a2a87d8b84a5f37c5ac21e2ea7e3ea68a5a7f1f1c1ac07f294da5044577
+        docker_image: &c8_a3_image quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3
         install: *c8_install
         extra_args: *c8_int8_args
 
