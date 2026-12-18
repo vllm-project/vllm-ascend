@@ -177,6 +177,9 @@ print_test_info() {
   fi
   echo -e "  \033[33mCoverage:\033[0m ${enable_coverage}"
   echo -e "  \033[33mContinue after failure:\033[0m ${continue_on_error}"
+  if [ -n "${TEST_SHARDS:-}" ]; then
+    echo -e "  \033[33mShard plan:\033[0m provided (device-packed waves)"
+  fi
   echo -e "  \033[33mTargets:\033[0m"
   for target in "${targets[@]}"; do
     echo -e "    \033[32m-\033[0m ${target}"
@@ -483,6 +486,10 @@ run_sharded_waves() {
       read -r -a shard_targets <<< "${plan_tests[${i}]}"
       result_file="${pytest_log_dir}/w${wave_idx}s${shard_idx}.results"
       : > "${result_file}"
+      # Record the targets the worker owes us, so a worker that dies mid-run
+      # cannot silently drop its remaining targets (see the reconciliation
+      # below): every expected target must produce a result line.
+      printf '%s\n' "${shard_targets[@]}" > "${result_file}.expected"
       cache_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vllm-cache-${npu_type}-w${wave_idx}s${shard_idx}.XXXXXX")"
       ext_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/torch-extensions-${npu_type}-w${wave_idx}s${shard_idx}.XXXXXX")"
       echo "  wave ${wave_idx} shard ${shard_idx} (npu${devices}):"
@@ -506,9 +513,29 @@ run_sharded_waves() {
     # Fold every shard result line into the shared summary state. Sibling
     # shards always finish the wave, so a failure surfaces after the whole
     # wave instead of mid-flight like the serial path.
-    local result line target status elapsed log_file
+    local result expected_file seen_file et seen_log target status elapsed log_file
     local wave_failed=0
     for result in "${result_files[@]}"; do
+      expected_file="${result}.expected"
+      seen_file="${result}.seen"
+      cut -d'|' -f1 "${result}" > "${seen_file}"
+      while IFS= read -r et; do
+        [ -n "${et}" ] || continue
+        if ! grep -qxF "${et}" "${seen_file}"; then
+          wave_failed=1
+          seen_log="${pytest_log_dir}/missing-$(echo "${et}" | tr -c 'a-zA-Z0-9_.-' '_').log"
+          {
+            echo "Target produced no result: the shard worker exited before completing it."
+            echo "Recorded as FAILED so a dropped execution cannot pass silently."
+          } > "${seen_log}"
+          test_results+=("${et}|FAILED|${seen_log}")
+          failed_logs+=("${et}|${seen_log}")
+          if [ "${overall_status}" -eq 0 ]; then
+            overall_status=1
+          fi
+        fi
+      done < "${expected_file}"
+      rm -f "${expected_file}" "${seen_file}"
       while IFS='|' read -r target status elapsed log_file; do
         [ -n "${target}" ] || continue
         if [ "${status}" -eq 0 ]; then
