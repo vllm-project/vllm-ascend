@@ -89,8 +89,8 @@ inference.
 ## Release NPU worker contexts during sleep
 
 Use the experimental `NPUCheckpointExecutor` when a colocated trainer needs
-the HBM held by worker contexts. The API server and scheduler stay up.
-Each sleep stops the NPU workers. Each wake starts new workers, rebuilds
+the HBM held by worker contexts. The API server and EngineCore stay up.
+Level 1 and Level 2 stop all NPU workers. A full wake starts new workers, rebuilds
 communication groups, warms up the model and recaptures enabled graphs.
 Allow for this extra latency. This mode requires no driver checkpoint API.
 Omit the executor option to keep the default sleep behavior.
@@ -120,14 +120,30 @@ curl -f -X POST 'http://127.0.0.1:8000/wake_up'
   weights. Replacing tensor objects or changing their layout is unsupported.
   Backups are removed after restoration or orderly shutdown. An abrupt engine
   exit can leave files behind.
-- Level 2 skips the backup. Wake reloads the original model checkpoint.
-  Keeping selected parameters across a Level 2 restart is unsupported.
+- Level 2 skips the backup. The default Level 2 path expects the caller to
+  refresh discarded parameters. With this executor, waking `weights` **loads
+  the original checkpoint automatically**. Keep the checkpoint accessible.
+  Live edits are lost and preserving selected parameters is unsupported.
 - Both levels discard KV contents and recreate worker-local state, including
-  random number generators. For staged wake, restore `weights` first, apply
-  any in-place updates, then restore `kv_cache` before generating. A KV-only
-  discard keeps the current workers.
+  random number generators. Level 0 only pauses scheduling. A KV-only discard
+  after a Level 0 pause keeps the workers and allows a KV-only wake.
 - If a checkpoint collective, worker restart or warm-up fails, restart the
-  engine. A partially restored group cannot safely serve requests.
+  engine. The executor stops the affected group and notifies EngineCore.
+  Missing DCMI telemetry alone does not prevent recovery.
+
+For a staged wake after Level 1 or Level 2, restore `weights` first. The
+fresh workers need a loaded model to profile memory and build the KV cache.
+A KV-first request is rejected. Scheduling stays paused until both tags are
+awake. A repeated sleep while fully asleep leaves the original backup intact.
+Finish a partial wake before sleeping again. Only request tags still asleep,
+or omit tags to restore everything remaining.
+
+```bash
+curl -f -X POST 'http://127.0.0.1:8000/sleep?level=2'
+curl -f -X POST 'http://127.0.0.1:8000/wake_up?tags=weights'
+# Apply any in-place weight updates here.
+curl -f -X POST 'http://127.0.0.1:8000/wake_up?tags=kv_cache'
+```
 
 Use single-node text generation with the `camem` backend, TP and optional
 local multiprocessing DP. Pipeline and context parallelism, external or

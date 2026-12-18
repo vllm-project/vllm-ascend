@@ -109,6 +109,11 @@ def test_checkpoint_sleep_restarts_workers_and_preserves_only_level1_updates():
     prompt = "The capital of France is"
     golden = llm.generate([prompt], sampling)[0].outputs[0].token_ids
     original_pid, original = llm.collective_rpc(_checkpoint_marker)[0]
+    llm.sleep(level=0)
+    llm.release_kv_cache_memory()
+    assert llm.wake_up(tags=["kv_cache"])
+    assert llm.collective_rpc(_checkpoint_marker)[0] == (original_pid, original)
+
     _, updated = llm.collective_rpc(_checkpoint_marker, args=(True,))[0]
     assert updated != original
     updated_golden = llm.generate([prompt], sampling)[0].outputs[0].token_ids

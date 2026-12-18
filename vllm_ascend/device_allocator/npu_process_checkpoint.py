@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Host storage and device release for worker-restart sleep on Ascend."""
+"""Checkpoint a local NPU worker group by retiring and recreating its processes."""
 
 import ctypes
 import hashlib
@@ -8,10 +8,13 @@ import os
 import tempfile
 import time
 from collections import Counter
+from copy import copy
+from datetime import timedelta
 from pathlib import Path
 
 import torch
 from vllm import envs
+from vllm.distributed.utils import create_tcp_store, get_cached_tcp_store_client
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
@@ -175,34 +178,147 @@ def _release_resources(worker):
     CaMemAllocator.get_instance().sleep(offload_tags=())
 
 
-class NPUProcessCheckpoint:
-    """Keep live weight shards on the host while the local workers are gone.
+class CheckpointRejected(OSError):
+    """Preflight failed before any worker state changed. The pool is usable."""
 
-    The executor owns process lifetime and DP rendezvous. This helper owns
-    only the rank files and the worker-side checkpoint operations.
+
+class NPUProcessCheckpoint:
+    """Own the worker world across suspend, staged resume and close.
+
+    EngineCore publishes the layout and per-rank KV configs once. Only the
+    worker-restart implementation needs to replay them on a new generation.
+    The caller serializes transitions and closes the whole group on failure.
     """
 
-    def __init__(self, parallel_config):
-        self._monitor: _HBMMonitor | None
+    def __init__(self, vllm_config):
+        self._config = vllm_config
         self._snapshot: tempfile.TemporaryDirectory | None = None
+        self._pool: MultiprocExecutor | None = None
+        self._monitor: _HBMMonitor | None
+        self._closed = False
+        self._failure_callback = None
+        self._pending_kv = False
+        self._layout: tuple[str, int] | None = None
+        self._kv_configs = None
         try:
-            self._monitor = _HBMMonitor(_local_device_ids(parallel_config))
+            self._monitor = _HBMMonitor(_local_device_ids(vllm_config.parallel_config))
         except (OSError, AttributeError, RuntimeError) as exc:
             self._monitor = None
             logger.warning("Cannot monitor NPU memory release: %s", exc)
 
+        pc = self._config.parallel_config
+        self._dp_store = None
+        self._worker_store = None
+        self._generation = 0
+        if pc.data_parallel_size > 1 and pc._coord_store_port:
+            # The launcher's coordination store only lives through startup.
+            # Use it once to bootstrap an engine-owned store across DP ranks.
+            host = pc.data_parallel_master_ip
+            timeout = timedelta(seconds=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)
+            startup = get_cached_tcp_store_client(host, pc._coord_store_port)
+            if pc.data_parallel_rank == 0:
+                self._dp_store = create_tcp_store(host, 0, is_master=True, wait_for_workers=False, timeout=timeout)
+                startup.set("ascend_sleep_port", str(self._dp_store.port).encode())
+            else:
+                port = int(startup.get("ascend_sleep_port"))
+                self._dp_store = create_tcp_store(host, port, is_master=False, wait_for_workers=False, timeout=timeout)
+
+        self._start_pool()
+
     @property
-    def has_weights(self) -> bool:
-        return self._snapshot is not None
+    def pool(self) -> MultiprocExecutor:
+        if self._pool is None:
+            raise RuntimeError("Wake NPU workers before issuing RPCs")
+        return self._pool
 
-    def on_workers_ready(self, pool: MultiprocExecutor) -> None:
-        """Index the fresh model before KV allocation, restoring Level 1 if needed."""
-        self._sizes = pool.collective_rpc(_index_weights, timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)
+    def register_failure_callback(self, callback):
+        self._failure_callback = callback
+        self.pool.register_failure_callback(callback)
+
+    @property
+    def initialized(self) -> bool:
+        return self._layout is not None and self._kv_configs is not None
+
+    def set_kv_cache_layout(self, layout_name, cp_kv_cache_interleave_size):
+        self.pool.set_kv_cache_layout(layout_name, cp_kv_cache_interleave_size)
+        self._layout = (layout_name, cp_kv_cache_interleave_size)
+
+    def initialize_from_config(self, kv_cache_configs):
+        self.pool.initialize_from_config(kv_cache_configs)
+        self._kv_configs = kv_cache_configs
+
+    @property
+    def active(self) -> bool:
+        """A worker checkpoint still needs weight or KV restoration."""
+        return self._pending_kv
+
+    def _worker_config(self):
+        config = self._config
+        if self._dp_store is None:
+            return config
+        # Each worker world publishes its own world_pg_port. A fresh store
+        # prevents a fast follower from reading the previous world's port.
+        config = copy(config)
+        pc = config.parallel_config = copy(config.parallel_config)
+        self._generation += 1
+        key = f"workers/{self._generation}"
+        if pc.data_parallel_rank == 0:
+            self._worker_store = create_tcp_store(pc.data_parallel_master_ip, 0, is_master=True, wait_for_workers=False)
+            pc._coord_store_port = self._worker_store.port
+            self._dp_store.set(key, str(pc._coord_store_port).encode())
+        else:
+            pc._coord_store_port = int(self._dp_store.get(key))
+        logger.info("DP worker generation %d rendezvous on port %d", self._generation, pc._coord_store_port)
+        return config
+
+    def _start_pool(self) -> None:
+        config = self._worker_config()
         if self._snapshot is not None:
-            self._copy(pool, restore=True)
-            self.close()
+            # Build the destination layout without rereading the checkpoint.
+            # Keep the original loader for initial startup and level 2.
+            config = copy(config)
+            config.load_config = copy(config.load_config)
+            config.load_config.load_format = "dummy"
+            config.load_config.model_loader_extra_config = {}
 
-    def reserve(self) -> None:
+        self._pool = MultiprocExecutor(config)
+        try:
+            self._sizes = self._rpc(_index_weights)
+            if self._snapshot is not None:
+                self._rpc(_checkpoint_weights, self._snapshot.name, True)
+                self._discard_backup()
+            if self._failure_callback is not None:
+                self.pool.register_failure_callback(self._failure_callback)
+        except BaseException:
+            self.close()
+            raise
+
+    def _rpc(self, method, *args):
+        return self.pool.collective_rpc(method, args=args, timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)
+
+    def _stop_pool(self):
+        pool, self._pool = self._pool, None
+        if pool is None:
+            return
+        try:
+            pool.shutdown()
+        finally:
+            # MultiprocExecutor registers a bound shutdown method with weakref.
+            # Release its queues and references before the next generation.
+            finalizer = getattr(pool, "_finalizer", None)
+            if finalizer is not None:
+                finalizer.detach()
+            # Upstream can return immediately after SIGKILL. Reap every child
+            # under one deadline, including after a partial shutdown failure.
+            deadline = time.monotonic() + 10
+            for worker in pool.workers:
+                if worker.proc.is_alive():
+                    worker.proc.kill()
+                worker.proc.join(timeout=max(0, deadline - time.monotonic()))
+            if any(worker.proc.is_alive() for worker in pool.workers):
+                raise RuntimeError("NPU worker did not exit during sleep")
+
+    def _reserve(self) -> None:
         # Reserve all rank files before issuing any RPC. A sparse mmap on
         # a full tmpfs would otherwise SIGBUS in the middle of a copy.
         self._snapshot = tempfile.TemporaryDirectory(prefix="vllm-sleep-", dir="/dev/shm")
@@ -211,28 +327,71 @@ class NPUProcessCheckpoint:
                 with (Path(self._snapshot.name) / str(rank)).open("xb") as f:
                     os.posix_fallocate(f.fileno(), 0, size)
         except Exception:
-            self.close()
+            self._discard_backup()
             raise
 
-    def _copy(self, pool: MultiprocExecutor, restore: bool) -> None:
-        assert self._snapshot is not None
-        pool.collective_rpc(
-            _checkpoint_weights, args=(self._snapshot.name, restore), timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
-        )
+    def _discard_backup(self):
+        if self._snapshot is not None:
+            self._snapshot.cleanup()
+            self._snapshot = None
 
-    def suspend(self, pool: MultiprocExecutor) -> None:
-        if self.has_weights:
-            self._copy(pool, restore=False)
-        pool.collective_rpc(_release_resources, timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)
-
-    def wait_for_release(self) -> None:
+    def suspend(self, level: int = 1) -> None:
+        """Save live weights if requested and release the entire worker world."""
+        if self._pool is None or self._pending_kv:
+            raise RuntimeError("No active NPU workers to checkpoint")
+        if level == 1:
+            try:
+                self._reserve()
+            except OSError as exc:
+                # DP peers may already have started a collective.
+                if self._config.parallel_config.data_parallel_size == 1:
+                    raise CheckpointRejected(str(exc)) from exc
+                raise
+            assert self._snapshot is not None
+            self._rpc(_checkpoint_weights, self._snapshot.name, False)
+        self._rpc(_release_resources)
+        self._stop_pool()
+        self._pending_kv = True
+        self._worker_store = None
         if self._monitor is not None:
             try:
                 self._monitor.wait_for_release()
             except (OSError, RuntimeError) as exc:
                 logger.warning("Workers exited but NPU memory release could not be verified: %s", exc)
 
+    def resume(self, tags: set[str] | None = None) -> None:
+        """Restore the worker world, then provision KV only when requested."""
+        if self._closed:
+            raise RuntimeError("NPU process checkpoint is closed")
+        if not self._pending_kv:
+            return
+        if self._pool is None:
+            assert self._layout is not None
+            self._start_pool()
+            # Older vLLM called layer configs specs. Publish EngineCore's
+            # original layout before profiling allocates a minimal KV cache.
+            metadata = (
+                "get_kv_cache_layer_configs"
+                if hasattr(self.pool, "get_kv_cache_layer_configs")
+                else "get_kv_cache_spec"
+            )
+            self._rpc(metadata)
+            self._rpc("set_kv_cache_layout", *self._layout)
+        if not tags or "kv_cache" in tags:
+            self._rpc("determine_available_memory")
+            self._rpc("initialize_from_config", self._kv_configs)
+            self._rpc("compile_or_warm_up_model")
+            self._pending_kv = False
+
     def close(self) -> None:
-        if self._snapshot is not None:
-            self._snapshot.cleanup()
-            self._snapshot = None
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._stop_pool()
+        finally:
+            self._worker_store = self._dp_store = None
+            self._pending_kv = False
+            self._kv_configs = None
+            self._failure_callback = None
+            self._discard_backup()

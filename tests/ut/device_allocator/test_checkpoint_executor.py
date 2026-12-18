@@ -3,8 +3,10 @@
 """CPU tests for the worker lifetime and host checkpoint."""
 
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -50,7 +52,7 @@ class TestCheckpointExecutor(TestCase):
             for (_, actual), (_, expected) in zip(target, source):
                 torch.testing.assert_close(actual, expected)
 
-    def make_executor(self, **parallel):
+    def make_executor(self, *, missing_dcmi=False, **parallel):
         config = MagicMock()
         config.parallel_config = SimpleNamespace(
             nnodes=1,
@@ -87,10 +89,15 @@ class TestCheckpointExecutor(TestCase):
         config.cache_config.enable_extensible_kv_cache = False
         first, second = MagicMock(), MagicMock()
         first.collective_rpc.return_value = second.collective_rpc.return_value = [64, 32]
-        factory = patch.object(checkpoint, "MultiprocExecutor", side_effect=[first, second])
+        factory = patch.object(storage, "MultiprocExecutor", side_effect=[first, second])
         factory.start()
         self.addCleanup(factory.stop)
-        with patch.object(checkpoint, "init_ascend_config"), patch.object(storage, "_HBMMonitor") as monitor:
+        monitor_patch = (
+            patch.object(storage.ctypes, "CDLL", side_effect=OSError)
+            if missing_dcmi
+            else patch.object(storage, "_HBMMonitor")
+        )
+        with patch.object(checkpoint, "init_ascend_config"), monitor_patch as monitor:
             executor = checkpoint.NPUCheckpointExecutor(config)
             self.monitor = monitor
         self.addCleanup(executor.shutdown)
@@ -134,8 +141,8 @@ class TestCheckpointExecutor(TestCase):
             _coord_store_port=5000,
         )
         with (
-            patch.object(checkpoint, "get_cached_tcp_store_client", return_value=startup),
-            patch.object(checkpoint, "create_tcp_store", side_effect=[control, MagicMock(port=5002), control]),
+            patch.object(storage, "get_cached_tcp_store_client", return_value=startup),
+            patch.object(storage, "create_tcp_store", side_effect=[control, MagicMock(port=5002), control]),
         ):
             leader, _, _ = self.make_executor(data_parallel_rank=0, **options)
             follower, _, _ = self.make_executor(data_parallel_rank=1, **options)
@@ -144,12 +151,14 @@ class TestCheckpointExecutor(TestCase):
         self.assertEqual(published, {"workers/1": b"5002"})
         leader.sleep(2)
         follower.sleep(2)
-        self.assertIsNone(leader._worker_store)
-        with patch.object(checkpoint, "create_tcp_store", return_value=MagicMock(port=5003)):
-            leader_config = leader._worker_config()
-            follower_config = follower._worker_config()
-        for executor, config in [(leader, leader_config), (follower, follower_config)]:
-            self.assertEqual(config.parallel_config._coord_store_port, 5003)
+        with (
+            patch.object(storage, "create_tcp_store", return_value=MagicMock(port=5003)),
+            patch.object(storage, "MultiprocExecutor", side_effect=[MagicMock(), MagicMock()]) as restart,
+        ):
+            leader.wake_up()
+            follower.wake_up()
+        for executor, entry in zip((leader, follower), restart.call_args_list):
+            self.assertEqual(entry.args[0].parallel_config._coord_store_port, 5003)
             self.assertEqual(executor.parallel_config._coord_store_port, 5000)
         control.get.assert_called_with("workers/2")
 
@@ -178,7 +187,7 @@ class TestCheckpointExecutor(TestCase):
         ):
             executor.sleep(1)
         old.collective_rpc.assert_not_called()
-        self.assertFalse(executor._checkpoint.has_weights)
+        self.assertIsNone(executor._checkpoint._snapshot)
         self.assertFalse(executor.is_sleeping)
         old.shutdown.assert_not_called()
 
@@ -195,14 +204,29 @@ class TestCheckpointExecutor(TestCase):
             executor.sleep(1)
         failed.assert_called_once()
         old.shutdown.assert_called_once()
-        self.assertFalse(executor._checkpoint.has_weights)
+        self.assertIsNone(executor._checkpoint._snapshot)
 
     def test_dcmi_not_installed(self):
-        pc = SimpleNamespace(assigned_physical_gpu_ids=[0], world_size=1)
-        with patch.object(storage.ctypes, "CDLL", side_effect=OSError):
-            snapshot = storage.NPUProcessCheckpoint(pc)
-        snapshot.wait_for_release()
-        snapshot.close()
+        executor, _, new = self.make_executor(missing_dcmi=True)
+        executor.sleep(2)
+        executor.wake_up()
+        self.assertFalse(executor.is_sleeping)
+        self.assertEqual(new.collective_rpc.call_args.args[0], "compile_or_warm_up_model")
+
+    def test_failed_shutdown_reaps_children_before_notifying_engine(self):
+        executor, old, _ = self.make_executor()
+        old.shutdown.side_effect = RuntimeError("shutdown failed")
+        child = MagicMock()
+        old.workers = [SimpleNamespace(proc=child)]
+        child.is_alive.side_effect = [True, False]
+        failed = MagicMock()
+        executor.register_failure_callback(failed)
+        with self.assertRaisesRegex(RuntimeError, "shutdown failed"):
+            executor.sleep()
+        child.kill.assert_called_once()
+        child.join.assert_called_once()
+        failed.assert_called_once()
+        self.assertIsNone(executor._checkpoint._snapshot)
 
     def test_shutdown_during_sleep_deletes_backup(self):
         executor, old, _ = self.make_executor()
@@ -225,17 +249,26 @@ class TestCheckpointExecutor(TestCase):
             executor.wake_up(["kv_cache"])
         executor.wake_up(["weights"])
         self.assertEqual(executor.sleeping_tags, {"kv_cache"})
-        new.get_kv_cache_layer_configs.assert_called_once()
-        new.set_kv_cache_layout.assert_called_once_with("LBNHC", 1)
-        new.initialize_from_config.assert_not_called()
+        calls = new.collective_rpc.call_args_list
+        self.assertEqual(
+            [c.args[0] for c in calls], [storage._index_weights, "get_kv_cache_layer_configs", "set_kv_cache_layout"]
+        )
+        self.assertEqual(calls[-1].kwargs["args"], ("LBNHC", 1))
         with self.assertRaisesRegex(RuntimeError, "Fully wake"):
             executor.execute_model(None)
+        with self.assertRaisesRegex(RuntimeError, "Fully wake"):
+            executor.collective_rpc("execute_model")
         with self.assertRaisesRegex(RuntimeError, "Finish waking"):
             executor.sleep()
         with self.assertRaisesRegex(ValueError, "already awake"):
             executor.wake_up(["weights"])
         executor.wake_up(["kv_cache"])
-        new.initialize_from_config.assert_called_once_with(["rank0", "rank1"])
+        self.assertEqual(
+            [c.args[0] for c in calls[-3:]],
+            ["determine_available_memory", "initialize_from_config", "compile_or_warm_up_model"],
+        )
+        self.assertEqual(calls[-2].kwargs["args"], (["rank0", "rank1"],))
+        self.assertTrue(all(c.kwargs["timeout"] > 0 for c in calls))
         self.assertFalse(executor.is_sleeping)
 
     def test_failed_transition_terminates_workers_and_notifies_engine_once(self):
@@ -252,7 +285,13 @@ class TestCheckpointExecutor(TestCase):
                     if stage == "restore":
                         new.collective_rpc.side_effect = [[64, 32], TimeoutError(stage)]
                     else:
-                        new.compile_or_warm_up_model.side_effect = TimeoutError(stage)
+
+                        def fail_warmup(method, **kwargs):
+                            if method == "compile_or_warm_up_model":
+                                raise TimeoutError("warmup")
+                            return [64, 32]
+
+                        new.collective_rpc.side_effect = fail_warmup
                     action = executor.wake_up
                 with self.assertRaisesRegex(TimeoutError, stage):
                     action()
@@ -261,11 +300,12 @@ class TestCheckpointExecutor(TestCase):
                 executor.shutdown()
                 failed.assert_called_once()
                 (old if stage == "backup" else new).shutdown.assert_called_once()
-                self.assertFalse(executor._checkpoint.has_weights)
+                self.assertIsNone(executor._checkpoint._snapshot)
 
     def test_transient_monitor_failure_does_not_break_sleep_or_resume(self):
         executor, old, new = self.make_executor()
         del old._finalizer
+        del new.get_kv_cache_layer_configs
         self.monitor.return_value.wait_for_release.side_effect = RuntimeError("dcmi")
         executor.sleep(1)
         folder = Path(executor._checkpoint._snapshot.name)
@@ -273,12 +313,76 @@ class TestCheckpointExecutor(TestCase):
         self.assertTrue(executor.is_sleeping)
         executor.wake_up()
         self.assertFalse(folder.exists())
-        new.compile_or_warm_up_model.assert_called_once()
+        self.assertIn("get_kv_cache_spec", [c.args[0] for c in new.collective_rpc.call_args_list])
+        self.assertEqual(new.collective_rpc.call_args.args[0], "compile_or_warm_up_model")
 
     def test_discard_does_not_restart_workers(self):
         executor, old, _ = self.make_executor()
+        with self.assertRaisesRegex(ValueError, "Only KV"):
+            executor.discard(("invalid",))
+        self.assertFalse(executor.is_sleeping)
         executor.discard(("kv_cache",))
         executor.wake_up(["kv_cache"])
         self.assertFalse(executor.is_sleeping)
         old.shutdown.assert_not_called()
         self.assertEqual(old.collective_rpc.call_args.args[0], "wake_up")
+        self.assertEqual(old.collective_rpc.call_args.kwargs["timeout"], 120)
+
+    def test_rpc_and_health_across_worker_generations(self):
+        executor, old, new = self.make_executor()
+        executor.collective_rpc("sleep", timeout=7)
+        self.assertEqual(old.collective_rpc.call_args.kwargs["timeout"], 7)
+        executor.sleep(2)
+        executor.check_health()
+        old.check_health.assert_not_called()
+        for kwargs in ({"args": (1,)}, {"unique_reply_rank": 0}, {"kv_output_aggregator": object()}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(RuntimeError, "Wake NPU"):
+                executor.collective_rpc("synchronize_device", **kwargs)
+        executor.wake_up(["weights"])
+        executor.check_health()
+        new.check_health.assert_called_once()
+        executor.wake_up()
+        executor.wake_up()
+        with self.assertRaisesRegex(ValueError, "already awake"):
+            executor.wake_up(["weights"])
+        executor.collective_rpc("probe", unique_reply_rank=0)
+        self.assertEqual(new.collective_rpc.call_args.kwargs["unique_reply_rank"], 0)
+        failure = MagicMock()
+        executor.register_failure_callback(failure)
+        worker_failed = new.register_failure_callback.call_args.args[0]
+        worker_failed()
+        worker_failed()
+        failure.assert_called_once()
+        new.shutdown.assert_called_once()
+
+    def test_shutdown_waits_for_suspend_and_cleans_files(self):
+        executor, old, _ = self.make_executor()
+        entered, release, closing = Event(), Event(), Event()
+
+        def hold_copy(method, **kwargs):
+            if method is storage._checkpoint_weights:
+                entered.set()
+                self.assertTrue(release.wait(5))
+
+        def shutdown():
+            closing.set()
+            executor.shutdown()
+
+        old.collective_rpc.side_effect = hold_copy
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            sleep = threads.submit(executor.sleep)
+            try:
+                self.assertTrue(entered.wait(5))
+                folder = Path(executor._checkpoint._snapshot.name)
+                close = threads.submit(shutdown)
+                self.assertTrue(closing.wait(5))
+                with self.assertRaises(TimeoutError):
+                    close.result(timeout=0.05)
+            finally:
+                release.set()
+            sleep.result(timeout=5)
+            close.result(timeout=5)
+        old.shutdown.assert_called_once()
+        self.assertFalse(folder.exists())
+        with self.assertRaisesRegex(RuntimeError, "shut down"):
+            executor.wake_up()
