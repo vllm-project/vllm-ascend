@@ -327,8 +327,10 @@ def check_results(directory: Path, exit_code: str, outcome: str) -> int:
     for link in links:
         if link.status == "pending":
             link.status, link.message = "unverified", "Check did not complete"
-        elif link.status == "warning":
-            print(f"[warning] {link.url} - {link.message} ({', '.join(link.sources)})")
+        if link.status == "warning" or link.status not in ACCEPTED:
+            print(f"[{link.status}] {link.url} - {link.message} ({', '.join(link.sources)})")
+    for error in errors:
+        print(f"[error] {error}")
     return write_report(directory, links, errors, baseline)
 
 
