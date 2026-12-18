@@ -7,7 +7,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import torch.nn as nn
-
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
@@ -29,10 +28,7 @@ def test_argmax_pairs_match_ascend_nonfinite_and_signed_zero_order(tp_size: int)
     shards = [first, second, *[torch.full_like(first, -float("inf")) for _ in range(tp_size - 2)]]
     local_indices = torch.zeros(first.shape[0], dtype=torch.int64)
     pairs = torch.cat(
-        [
-            pack_local_argmax_pair(scores[:, None].bfloat16(), local_indices, rank)
-            for rank, scores in enumerate(shards)
-        ]
+        [pack_local_argmax_pair(scores[:, None].bfloat16(), local_indices, rank) for rank, scores in enumerate(shards)]
     )
     expected = torch.tensor([0, 1, 0, 1, 0, 0, 0])
     assert torch.equal(reduce_tp_argmax_pairs(pairs, tp_size), expected)

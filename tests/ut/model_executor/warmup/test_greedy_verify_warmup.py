@@ -170,9 +170,7 @@ def test_argmax_pair_registers_and_skips_disabled(monkeypatch):
     registry = make_registry()
 
     with registry.activate():
-        assert mtp_sampling.register_argmax_pair_warmup(
-            tp_size=2, logits_dtypes={torch.bfloat16, torch.float32}
-        ) == 5
+        assert mtp_sampling.register_argmax_pair_warmup(tp_size=2, logits_dtypes={torch.bfloat16, torch.float32}) == 5
     assert set(registry._registrations) == {
         mtp_sampling._PACK_LOCAL_ARGMAX_PAIR_KERNEL,
         mtp_sampling._REDUCE_TP_ARGMAX_PAIRS_KERNEL,

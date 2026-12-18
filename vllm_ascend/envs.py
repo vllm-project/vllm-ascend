@@ -98,15 +98,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     ),
     # Disable the greedy target-argmax verification fast path. Valid values:
     # 0 (default, fast path enabled) or 1 (disabled). Not sensitive.
-    "VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY": lambda: _bool_env(
-        "VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY", False
-    ),
+    "VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY": lambda: _bool_env("VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY", False),
     # Restore the legacy gather + select + count greedy verification path.
     # Valid values: 0 (default, fused kernel enabled) or 1 (legacy path). Not
     # sensitive.
-    "VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION": lambda: _bool_env(
-        "VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION", False
-    ),
+    "VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION": lambda: _bool_env("VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION", False),
 }
 
 # end-env-vars-definition

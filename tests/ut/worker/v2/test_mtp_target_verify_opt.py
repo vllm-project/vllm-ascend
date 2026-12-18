@@ -95,9 +95,7 @@ def _base_gate_kwargs():
         fly_window_size=0,
         num_speculative_steps=2,
     )
-    model = SimpleNamespace(
-        get_top_tokens=lambda hidden_states: hidden_states.argmax(dim=-1).to(torch.int64)
-    )
+    model = SimpleNamespace(get_top_tokens=lambda hidden_states: hidden_states.argmax(dim=-1).to(torch.int64))
     input_batch = SimpleNamespace(
         num_draft_tokens=2,
         num_reqs=2,
@@ -283,9 +281,7 @@ def _make_sample_runner():
     runner.adaptive_verification = None
     runner.batch_sharder = None
     runner.pcp_manager = None
-    runner.req_states = SimpleNamespace(
-        prefill_len=SimpleNamespace(gpu=torch.zeros(1, dtype=torch.int32))
-    )
+    runner.req_states = SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.zeros(1, dtype=torch.int32)))
     return runner, kwargs
 
 
@@ -591,9 +587,7 @@ def test_verify_greedy_zero_logits_returns_safe_empty_output(monkeypatch):
     )
     req_states = SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.zeros(1)))
 
-    out = utils.verify_greedy_from_target_tokens(
-        torch.empty(0, dtype=torch.int64), batch, req_states, 2
-    )
+    out = utils.verify_greedy_from_target_tokens(torch.empty(0, dtype=torch.int64), batch, req_states, 2)
 
     assert out.sampled_token_ids.shape == (1, 3)
     assert torch.equal(out.sampled_token_ids, torch.zeros(1, 3, dtype=torch.int64))

@@ -305,11 +305,7 @@ _GREEDY_VERIFY_FROM_ARGMAX_KERNEL = GreedyVerifyFromArgmaxKernel()
 def register_greedy_verify_warmup(num_speculative_steps: int) -> int:
     """Register the greedy verification kernels with the active JIT registry."""
     num_speculative_steps = int(num_speculative_steps)
-    if (
-        not HAS_TRITON
-        or envs.VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY
-        or num_speculative_steps <= 0
-    ):
+    if not HAS_TRITON or envs.VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY or num_speculative_steps <= 0:
         return 0
     _GREEDY_SELECT_FROM_ARGMAX_KERNEL.register_warmup(num_speculative_steps)
     _GREEDY_VERIFY_FROM_ARGMAX_KERNEL.register_warmup(num_speculative_steps)
@@ -334,9 +330,7 @@ def verify_greedy_from_target_tokens(
         # Empty/prefill-only batch: avoid launching kernels on zero-sized
         # grids and keep the SamplerOutput contract intact.
         empty_reqs = max(num_reqs, 0)
-        sampled = target_top.new_zeros(
-            (empty_reqs, num_speculative_steps + 1), dtype=torch.int64
-        )
+        sampled = target_top.new_zeros((empty_reqs, num_speculative_steps + 1), dtype=torch.int64)
         num_sampled = torch.zeros((empty_reqs,), dtype=torch.int32, device=target_top.device)
         num_rejected = torch.zeros_like(num_sampled)
         return SamplerOutput(
@@ -349,9 +343,7 @@ def verify_greedy_from_target_tokens(
         )
 
     prefill_len = req_states.prefill_len.gpu
-    sampled = target_top.new_empty(
-        (num_reqs, num_speculative_steps + 1), dtype=torch.int64
-    )
+    sampled = target_top.new_empty((num_reqs, num_speculative_steps + 1), dtype=torch.int64)
     num_sampled = torch.empty((num_reqs,), dtype=torch.int32, device=target_top.device)
     if envs.VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION:
         draft_sampled, _pos = gather_draft_sampled(

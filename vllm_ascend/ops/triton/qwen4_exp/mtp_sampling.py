@@ -108,10 +108,7 @@ class PackLocalArgmaxPairKernel(AscendTritonJitKernel["PackLocalArgmaxPairKernel
         return self.CompileKey(logits_dtype=logits_dtype, row_stride_rep=int(row_stride_rep))
 
     def get_warmup_keys(self, logits_dtype: torch.dtype) -> list[CompileKey]:
-        return [
-            self.dispatch(logits_dtype=logits_dtype, row_stride_rep=rep)
-            for rep in self._ROW_STRIDE_REPS
-        ]
+        return [self.dispatch(logits_dtype=logits_dtype, row_stride_rep=rep) for rep in self._ROW_STRIDE_REPS]
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         stride = compile_key.row_stride_rep

@@ -249,9 +249,7 @@ def _can_use_greedy_target_argmax_verify(
         if getattr(sampler, "return_sampling_mask", True):
             return False
         may_mask_logits = getattr(sampler, "may_mask_logits", None)
-        if may_mask_logits is not None and bool(np.any(may_mask_logits[idx_mapping_np])):
-            return False
-        return True
+        return may_mask_logits is None or not bool(np.any(may_mask_logits[idx_mapping_np]))
     except Exception:
         return False
 
