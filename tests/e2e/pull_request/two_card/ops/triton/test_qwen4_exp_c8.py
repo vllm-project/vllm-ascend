@@ -73,9 +73,10 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     torch.testing.assert_close(q_codes.cpu(), exp_qc.cpu(), rtol=0, atol=0)
     torch.testing.assert_close(q_scales.cpu(), exp_qs.cpu(), rtol=0, atol=0)
 
-    qli_q = torch.randn(rows, 4, 128, dtype=torch.bfloat16, device="npu")
+    # The standard A2/A3 INT8 QLI v2 template requires 64 query heads.
+    qli_q = torch.randn(rows, 64, 128, dtype=torch.bfloat16, device="npu")
     qli_codes, _, _ = prepare_qli_query(qli_q)
-    assert qli_codes.shape == (rows, 4, 128)
+    assert qli_codes.shape == qli_q.shape
 
     table = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device="npu")
     reqs = torch.arange(rows, dtype=torch.int32, device="npu")
