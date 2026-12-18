@@ -668,7 +668,9 @@ presets:
       label: GLM-5.3-Flash §5.1 · A3
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.3-Flash.html#glm53-flash-5-1-a3
       revision: *tutorial_revision
-    description: One A3 host with 16 NPUs, INT8 KV cache, BF16 SSM state and MTP5.
+    description: >-
+      One A3 host with 16 NPUs, INT8 KV cache, BF16 SSM state and MTP5.
+      For Docker, add -v /etc/hccn.conf:/etc/hccn.conf:ro before the image name.
     select:
       frontend: python
       kv_offload: 'off'
@@ -720,7 +722,10 @@ presets:
       label: GLM-5.3-Flash §5.3 · A3
       href: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.3-Flash.md#L810-L1070
       revision: *tutorial_revision
-    description: Two A3 hosts with 16 NPUs each. Both roles use MTP5 and ReplaySSM and allow up to seven images per prompt with video disabled.
+    description: >-
+      Two A3 hosts with 16 NPUs each. Both roles use MTP5 and ReplaySSM and allow up to
+      seven images per prompt with video disabled. For Docker, add
+      -v /etc/hccn.conf:/etc/hccn.conf:ro before the image name on both hosts.
     router_port: 8081
     select: &a3_pd_select
       frontend: python

@@ -379,6 +379,8 @@ presets:
     select:
       features: {spec_decoding: mtp}
     args:
+      - '--gpu-memory-utilization'
+      - '0.95'
       - '--api-server-count'
       - '1'
       - '--max-model-len'
@@ -586,6 +588,9 @@ presets:
     strategy: pd_cluster
     variants: [ascend_w8a8c8]
     default: true
+    description: >-
+      For all three points, change engine_id to "1" on P1 and "3" on D1 before launch.
+      Keep "0" on P0 and "2" on D0.
     router_port: 8000
     source:
       href: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L1719-L2287
@@ -709,9 +714,14 @@ presets:
               --additional-config: {enable_fused_mc2: 2}
     runbook: |
       Run the proxy on a separate host. Send requests to port 8000 with
-      model name `glm5`. For all three direct PD points, the renderer assigns
-      one `engine_id` per role. In `--kv-transfer-config` keep `"0"` on P0 and
-      `"2"` on D0. Change P1 to `"1"` and D1 to `"3"` before launch.
+      model name `glm5`. The generated commands share an `engine_id` within each role.
+      Save the P1 and D1 commands as `p1.sh` and `d1.sh`. Apply these edits to
+      `--kv-transfer-config` and launch the resulting scripts on their respective hosts.
+
+      ```sh
+      sed 's/"engine_id":"0"/"engine_id":"1"/' p1.sh > p1-ready.sh
+      sed 's/"engine_id":"2"/"engine_id":"3"/' d1.sh > d1-ready.sh
+      ```
 
       The standard point uses graph mode and asynchronous EPLB on Prefill.
       The [4K point](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L6345-L6354)
@@ -726,6 +736,9 @@ presets:
     strategy: pd_cluster
     variants: [ascend_w8a8c8_mxfp8]
     default: true
+    description: >-
+      For 135K, set engine_id to "0" on P0 and P2 and "1" on P1 and P3.
+      For 1M, keep the generated IDs.
     router_port: 8000
     source:
       href: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L892-L1717
@@ -838,9 +851,16 @@ presets:
                 kv_load_failure_policy: fail
                 kv_connector_extra_config: {use_layerwise: false}
     runbook: |
-      At 135K, P0/P1 and P2/P3 are separate PP2 engines. The renderer assigns
-      one `engine_id` per instance. In `--kv-transfer-config` set `engine_id`
-      to `"0"` on P0 and P2 and `"1"` on P1 and P3. Only P0 and P2 serve HTTP.
+      At 135K, P0/P1 and P2/P3 are separate PP2 engines. Only P0 and P2 serve HTTP.
+      The generated commands share an `engine_id` within each pair. Save the P1 and P2
+      commands as `p1.sh` and `p2.sh`. Apply these edits to `--kv-transfer-config`
+      and launch the resulting scripts on their respective hosts.
+
+      ```sh
+      sed 's/"engine_id":"0"/"engine_id":"1"/' p1.sh > p1-ready.sh
+      sed 's/"engine_id":"1"/"engine_id":"0"/' p2.sh > p2-ready.sh
+      ```
+
       At [1M](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L4532-L5105),
       keep the generated IDs. The proxy runs on a separate host and routes
       to P0 on 18320 and D0 and D1 on 8000.
