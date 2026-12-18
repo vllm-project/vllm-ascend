@@ -24,6 +24,7 @@ from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.fused_moe.post_expert_norm import fused_post_expert_finalize
 
 from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
@@ -34,7 +35,7 @@ from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
-from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
+from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoEAllGatherCombineMetadata, build_token_dispatch_input
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights, deepgemm_device_supported
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
@@ -193,10 +194,34 @@ class MoECommMethod(ABC):
             mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
 
         before_combine_evt = maybe_record_event()
-        routed_out = self.token_dispatcher.token_combine(
-            hidden_states=mlp_output,
-            combine_metadata=token_dispatch_output.combine_metadata,
-        )
+        combine_metadata = token_dispatch_output.combine_metadata
+        layer = fused_experts_input.layer
+        norm_scale = getattr(layer, "expert_output_norm_scale", None)
+        if norm_scale is None:
+            routed_out = self.token_dispatcher.token_combine(
+                hidden_states=mlp_output,
+                combine_metadata=combine_metadata,
+            )
+        else:
+            assert isinstance(combine_metadata, MoEAllGatherCombineMetadata)
+            assert not fused_experts_input.routing.apply_router_weight_on_input
+            ids = fused_experts_input.topk_ids
+            routed_out = mlp_output.new_empty((ids.size(0), mlp_output.size(-1)))
+            fused_post_expert_finalize(
+                mlp_output,
+                norm_scale,
+                fused_experts_input.topk_weights,
+                layer.expert_output_norm_eps,
+                0.0,
+                False,
+                routed_out,
+                topk_ids=ids,
+                expert_map=fused_experts_input.routing.expert_map,
+                permuted_idx=combine_metadata.expanded_row_idx.view_as(ids),
+                round_routes=True,
+            )
+            if len(combine_metadata.restore_shape) == 3:
+                routed_out = routed_out.view(combine_metadata.restore_shape)
 
         return FusedExpertsResult(
             routed_out=routed_out,

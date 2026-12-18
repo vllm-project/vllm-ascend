@@ -166,5 +166,5 @@ def test_ergo_checkpoint_and_staged_expert_forward():
     for call, scale in zip(gmm.call_args_list, (layer.w13_weight_scale, layer.w2_weight_scale)):
         assert call.kwargs["scale"][0] is scale
         assert call.kwargs["scale_dtype"] == torch_npu.float8_e8m0fnu
-    # The middle local expert got no tokens. The final row is padding.
-    torch.testing.assert_close(output[:, 0], torch.tensor([1, 3, 0, 0], dtype=torch.bfloat16))
+    # Leave expert normalization and padding to the token combine.
+    torch.testing.assert_close(output[:, 0], torch.tensor([2, 4, 0, 6], dtype=torch.bfloat16))
