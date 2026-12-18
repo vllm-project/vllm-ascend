@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise both process-global tokenizer patches in a fresh interpreter."""
 
+import importlib.util
 import os
 import subprocess
 import sys
 
+import pytest
+
 
 def test_modelscope_fastokens_stream(tmp_path):
+    for module in ("modelscope", "fastokens"):
+        if importlib.util.find_spec(module) is None:
+            pytest.skip(f"{module} is not installed")
     env = dict(os.environ, VLLM_USE_MODELSCOPE="True", VLLM_USE_FASTOKENS="1", HF_HUB_OFFLINE="1")
     subprocess.run(
         [sys.executable, __file__, str(tmp_path)],

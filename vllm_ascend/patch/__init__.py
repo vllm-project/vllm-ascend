@@ -34,7 +34,7 @@
 #        a native tokenizer paired with a Fastokens streaming decoder.
 #   How: Wrap only native Qwen2Tokenizer and Qwen3_5Tokenizer backends
 #        before caching when both flags are set.
-#   Related PR: https://github.com/Zoezxb/vllm/pull/1
+#   Related PR: https://github.com/crusoecloud/fastokens/pull/112
 #   Future plan: Remove once the minimum supported Fastokens version handles these loaders.
 #
 # * platform/patch_dp_supervisor.py:
