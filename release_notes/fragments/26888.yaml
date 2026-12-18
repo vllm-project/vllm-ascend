@@ -1,0 +1,8 @@
+pr: 26888
+entries:
+  - category: bugfix
+    text: >-
+      The Qwen3.8-27B Ascend recipe page now offers one preset per checkpoint
+      instead of repeating the Python-frontend preset under W8A8 and W8A8C8,
+      where Python is already the only frontend. On BF16, selecting Spec
+      Decoding now generates the documented `qwen3_5_mtp` method.
