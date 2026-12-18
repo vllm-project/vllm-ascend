@@ -84,7 +84,12 @@ extern "C" __global__ __aicore__ void qfa_quant_cache_kernel(
   auto P = gm<int64_t>(page), S = gm<int64_t>(pos);
   auto slots32 = gm<int32_t>(page);
   const uint32_t nk = (tokens + KV_ROWS - 1) / KV_ROWS;
-  const uint32_t tilesPerHead = (tokens + QUERY_ROWS - 1) / QUERY_ROWS;
+  // A multi-row copy encodes the gap in uint16 units of 32 bytes.
+  // For wider TND rows use a single contiguous row per tile, with zero gap.
+  const bool strided = heads - 1 <= 0xffffU / BF16_BLOCKS;
+  const uint32_t queryRows = strided ? QUERY_ROWS : 1;
+  const uint32_t gap = strided ? heads - 1 : 0;
+  const uint32_t tilesPerHead = (tokens + queryRows - 1) / queryRows;
   const uint32_t nq = heads * tilesPerHead;
   DataCopyPad(sv, VS, DataCopyExtParams{1, 4, 0, 0, 0}, DataCopyPadExtParams<float>{false, 0, 0, 0});
   PipeBarrier<PIPE_ALL>();
@@ -99,7 +104,7 @@ extern "C" __global__ __aicore__ void qfa_quant_cache_kernel(
   uint32_t round = 0;
   for (uint32_t task = GetBlockIdx(); task < nq + nk * 2; task += GetBlockNum(), round++) {
     const bool query = task < nq, value = task >= nq + nk;
-    const auto tile = qfa::tile_for(task, nq, nk, tokens, heads, QUERY_ROWS, KV_ROWS);
+    const auto tile = qfa::tile_for(task, nq, nk, tokens, heads, queryRows, KV_ROWS);
     const uint32_t start = tile.start, rows = tile.rows, size = rows * HEAD_DIM;
     int slot = round & 1;
     auto src = mem[INPUT_BASE + slot * INPUT_BYTES].ReinterpretCast<bfloat16_t>();
@@ -112,7 +117,7 @@ extern "C" __global__ __aicore__ void qfa_quant_cache_kernel(
     if (query)
       DataCopy(src, Q[tile.qRow * HEAD_DIM],
                DataCopyParams{static_cast<uint16_t>(rows), BF16_BLOCKS,
-                              static_cast<uint16_t>((heads - 1) * BF16_BLOCKS), 0});
+                              static_cast<uint16_t>(gap * BF16_BLOCKS), 0});
     else {
       if (value)
         DataCopy(src, V[start * HEAD_DIM], size);
@@ -187,7 +192,7 @@ extern "C" __global__ __aicore__ void qfa_quant_cache_kernel(
       // Write [head, token] scales directly; Q stays in [token, head, dim].
       DataCopy(QO[tile.qRow * HEAD_DIM], dst,
                DataCopyParams{static_cast<uint16_t>(rows), INT8_BLOCKS, 0,
-                              static_cast<uint16_t>((heads - 1) * INT8_BLOCKS)});
+                              static_cast<uint16_t>(gap * INT8_BLOCKS)});
       DataCopyPad(QS[tile.scaleIndex], qscale, DataCopyExtParams{1, rows * 4, 0, 0, 0});
     } else {
       WaitFlag<HardEvent::MTE2_S>(slot);

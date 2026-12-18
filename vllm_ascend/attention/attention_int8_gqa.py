@@ -56,7 +56,6 @@ QFA_INT8_SCALE_LEVEL = 127.0
 QFA_MASK_NO_MASK = 0
 QFA_MASK_CAUSAL = 3
 QFA_INT8_NZ_DIM_FRAG = 32
-QFA_MAX_DMA_HEADS = 1 + 65535 // (256 * 2 // 32)
 
 
 def qfa_int8_packet_section_sizes(num_kv_heads: int, block_size: int, head_dim: int) -> tuple[int, int, int]:
@@ -205,7 +204,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def _init_plan_op(self):
         from vllm_ascend.utils import enable_custom_op
 
-        if (self.num_kv_heads, self.head_size) != (1, 256) or not 0 < self.num_heads <= QFA_MAX_DMA_HEADS:
+        if (self.num_kv_heads, self.head_size) != (1, 256) or self.num_heads <= 0:
             return
         if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "qfa_quant_cache_plan_v6"):
             raise RuntimeError("qfa_fuse_metadata_v6 requires the A3 QFA extension. Rebuild vllm-ascend or disable it.")

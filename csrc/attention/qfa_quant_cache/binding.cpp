@@ -25,15 +25,13 @@ std::tuple<Tensor, Tensor> run_cache(const Tensor& q, const Tensor& k, const Ten
                                            int64_t maxQ = 0, int64_t maxKv = 0, int64_t aic = 0) {
   TORCH_CHECK(q.dim() == 3, "Expected [T, H, D]");
   const auto heads = q.size(1);
-  // DataCopyParams uses a uint16 stride in 32-byte units. BF16 reads have the larger stride.
-  constexpr int64_t kMaxHeads = 1 + UINT16_MAX / (kDim * 2 / 32);
-  TORCH_CHECK(heads > 0 && heads <= kMaxHeads, "Q head stride exceeds the DMA range");
+  TORCH_CHECK(heads > 0, "Expected a positive Q head count");
   const auto n = q.size(0);
   const auto blocks = kc.size(0);
   const auto pitch = kc.stride(0);
   TORCH_CHECK(q.device().type() == c10::DeviceType::PrivateUse1, "Expected NPU tensors");
   const c10_npu::NPUGuard guard(q.device());
-  TORCH_CHECK(n > 0 && n <= UINT32_MAX / (heads * kDim) && blocks > 0 && blocks <= UINT32_MAX,
+  TORCH_CHECK(n > 0 && n <= UINT32_MAX / kDim / heads && blocks > 0 && blocks <= UINT32_MAX,
               "Invalid token or page count");
   TORCH_CHECK(pitch >= 2 * kBlock * kDim + kBlock * 4 && pitch <= UINT32_MAX && pitch % kFragment == 0,
               "Invalid QFA packet pitch");
