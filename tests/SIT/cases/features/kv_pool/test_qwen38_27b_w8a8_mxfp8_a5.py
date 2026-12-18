@@ -43,6 +43,20 @@ BOUNDARY_OUTPUT_TOKENS = 64
 BOUNDARY_OUTPUT_STEP = 8
 
 
+def _print_env_diagnostics() -> None:
+    """Print host facts that decide whether memcache/HYBM can initialize here."""
+    for path in ("/etc/hccn.conf", "/usr/local/Ascend/driver/version.info"):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                lines = handle.read().splitlines()
+        except OSError as exc:
+            print(f"[kv_pool_diag] {path}: unreadable ({exc})", flush=True)
+            continue
+        print(f"[kv_pool_diag] {path}: {len(lines)} lines", flush=True)
+        for line in lines[:10]:
+            print(f"[kv_pool_diag]   {line}", flush=True)
+
+
 def _pool_manager(backend: str, case_name: str):
     if backend == "mooncake":
         return SingleNodeMooncakeManager(
@@ -167,10 +181,14 @@ def _qwen_leg(backend: str, use_pool: bool, case_name: str):
         # The full-mesh data plane also requires 4K HYBM pages; without this
         # the memcache local service hangs right after the HYBM GVA precheck.
         "MF_HYBM_ENABLE_4K_PAGE": "1",
+        # memfabric's only transport-layer downgrade switch: use the legacy
+        # indirect device RDMA transport manager instead of the V4 path.
+        "TRANSPORT_MANAGER": "INDIRECT",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_qwen38_w8a8_mxfp8_pool_ab(backend: str) -> None:
+    _print_env_diagnostics()
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, ACCURACY_PROMPT_TOKENS, MAX_MODEL_LEN)
     state: dict[str, int] = {}
