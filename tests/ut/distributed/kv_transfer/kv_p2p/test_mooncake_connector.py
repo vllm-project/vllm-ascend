@@ -18,6 +18,7 @@ import zmq
 from vllm.config import KVTransferConfig
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.request import RequestStatus
 from zmq.constants import ROUTER
@@ -28,6 +29,7 @@ from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     is_kv_cache_spec_uniform,
 )
@@ -1796,6 +1798,8 @@ class MockRequest:
 
 
 class MockKVCacheGroup:
+    manager_cls = FullAttentionManager
+
     def __init__(self, layer_names=None, kv_cache_spec=None):
         self.layer_names = layer_names or ["model.layers.0.self_attn"]
         self.kv_cache_spec = kv_cache_spec or MagicMock()
@@ -2941,6 +2945,30 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
         self.assertEqual(params["remote_block_ids"], ([12, 13, 14],))
         self.assertEqual(params["num_prompt_blocks"], 5)
         self.assertIn("req_swa", self.scheduler._reqs_need_send)
+
+    def test_request_finished_keeps_mtp_history_across_swa_page_boundary(self):
+        # Six prompt pages followed by a draft-only page. The retained
+        # history grows from 31 to 33 tokens across a 16-token page boundary.
+        for extra, first_page in ((0, 3), (1, 3), (2, 2)):
+            with self.subTest(extra_retained_tokens=extra):
+                spec = SlidingWindowSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=16,
+                    dtype=torch.float16,
+                    sliding_window=32,
+                    extra_retained_tokens=extra,
+                )
+                group = KVCacheGroupSpec(layer_names=["attention"], kv_cache_spec=spec)
+                self.scheduler.group_transfer_info = [self.scheduler._get_group_transfer_info(group)]
+                request = self._make_remote_decode_request(prompt_len=81, request_id=f"swa_{extra}")
+                pages = [10, 11, 12, 13, 14, 15, 16]
+
+                _, params = self.scheduler.request_finished(request, (pages,))
+
+                assert params is not None
+                self.assertEqual(params["remote_block_ids"], (pages[first_page:6],))
+                self.assertEqual(params["remote_group_first_pages"], [first_page])
 
     def test_request_finished_trims_mtp_before_swa_tail_clip(self):
         self.scheduler.group_transfer_info = [
