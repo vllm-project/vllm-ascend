@@ -919,8 +919,8 @@ presets:
             kv_connector_extra_config: null
     source:
       label: 950DT DeepInfer 1P1D
-      href: https://github.com/vllm-project/vllm-ascend/blob/80649421d31055647398ecbc6f6867e4a5f714a3/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1016-L1476
-      revision: 80649421d31055647398ecbc6f6867e4a5f714a3
+      href: https://github.com/vllm-project/vllm-ascend/blob/01b5fb8d097604408f3ec2e59732d3c298a9bc6c/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1014-L1474
+      revision: 01b5fb8d097604408f3ec2e59732d3c298a9bc6c
     runbook: >-
       Keep the default image entrypoint on both worker hosts to initialize
       the CANN environment. The recipe uses one multi-port supervisor per
@@ -1180,12 +1180,12 @@ presets:
     image: quay.io/ascend/vllm-ascend:nightly-main-a5
     select: *dsv41_memcache_selection
     source:
-      label: DeepSeek-V4.1-Flash §5.3.5 · 950DT DeepInfer Memcache
-      href: https://github.com/vllm-project/vllm-ascend/blob/80649421d31055647398ecbc6f6867e4a5f714a3/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2712-L3096
-      revision: 80649421d31055647398ecbc6f6867e4a5f714a3
+      label: DeepSeek-V4.1-Flash §5.3.2 · 950DT DeepInfer Memcache
+      href: https://github.com/vllm-project/vllm-ascend/blob/01b5fb8d097604408f3ec2e59732d3c298a9bc6c/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2712-L3094
+      revision: 01b5fb8d097604408f3ec2e59732d3c298a9bc6c
     router_port: 1999
     pd_launch:
-      setup_url: https://github.com/vllm-project/vllm-ascend/blob/80649421d31055647398ecbc6f6867e4a5f714a3/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2736-L2813
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/01b5fb8d097604408f3ec2e59732d3c298a9bc6c/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2734-L2814
       hosts: [p, d]
       proxy: {host: p, args: [--workers, '4']}
       model_path: ${MODEL_PATH}
@@ -1320,14 +1320,14 @@ presets:
         env:
           MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
     runbook: |
-      For a new pool on each host, follow the [DeepInfer Memcache setup](https://github.com/vllm-project/vllm-ascend/blob/80649421d31055647398ecbc6f6867e4a5f714a3/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2736-L2813) to check the dedicated NVMe device for partitions, mounts and signatures.
+      For a new pool on each host, follow the [DeepInfer Memcache setup](https://github.com/vllm-project/vllm-ascend/blob/01b5fb8d097604408f3ec2e59732d3c298a9bc6c/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2734-L2814) to check the dedicated NVMe device for partitions, mounts and signatures.
       For a new SSD pool, use only empty, dedicated devices. The current Memcache release requires `force_new_disk = true`, which reinitializes the SSD cache at every startup and can erase data.
       For a new pool, select `pool_mode=new`, prepare the configuration files and start MetaService on Prefill.
       For an existing pool, keep `pool_mode=existing` and verify the running MetaService and approved local configuration on both hosts. Do not apply the new-pool SSD settings to an existing pool.
       Start both multi-port DP launches. Check ports 7100-7107 on both hosts before starting the proxy on port 1999.
 
       For an external hit test, restart all Prefill workers with `--no-enable-prefix-caching` and send two long requests with the same prefix and different suffixes.
-      Check [external hits across all Prefill ranks and MetaService DRAM get hits](https://github.com/vllm-project/vllm-ascend/blob/80649421d31055647398ecbc6f6867e4a5f714a3/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3071-L3096). Restore local prefix caching after validation.
+      Check [external hits across all Prefill ranks and MetaService DRAM get hits](https://github.com/vllm-project/vllm-ascend/blob/01b5fb8d097604408f3ec2e59732d3c298a9bc6c/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3069-L3094). Restore local prefix caching after validation.
   ascend_950dt_memcache_pcp8:
     label: Memcache 1P1D(DP1/PCP8, experimental + DP8/TP1)
     hardware: ascend_950dt
