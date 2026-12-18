@@ -49,6 +49,7 @@ class Settings:
     default_resource_points: int = 1
     alloc_policy: str = "fifo"
     lease_ttl_sec: int = DEFAULT_LEASE_TTL_SEC
+    enable_docs: bool = False
 
     def __post_init__(self) -> None:
         if self.port <= 0:
@@ -595,7 +596,19 @@ def create_app(settings: Settings):
         finally:
             gc_runner.stop()
 
-    app = FastAPI(title="rfork planner mock", version="0.1.0", lifespan=lifespan)
+    # Keep the interactive docs opt-in: the OpenAPI schema also exposes the
+    # internal management endpoints (/add_seed, /debug/snapshot, ...).
+    docs_url = "/docs" if settings.enable_docs else None
+    redoc_url = "/redoc" if settings.enable_docs else None
+    openapi_url = "/openapi.json" if settings.enable_docs else None
+    app = FastAPI(
+        title="rfork planner mock",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=docs_url,
+        redoc_url=redoc_url,
+        openapi_url=openapi_url,
+    )
     app.include_router(build_router(store))
 
     app.state.settings = settings
@@ -644,6 +657,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=defaults.alloc_policy,
         help="seed allocation policy (default: env RFORK_MOCK_ALLOC_POLICY or fifo)",
     )
+    parser.add_argument(
+        "--enable-docs",
+        action="store_true",
+        help="Expose the FastAPI docs endpoints (/docs, /redoc, /openapi.json). "
+        "Disabled by default because they also list internal management endpoints; "
+        "enable only on trusted networks.",
+    )
     return parser
 
 
@@ -658,6 +678,7 @@ def main() -> None:
         lease_ttl_sec=args.lease_ttl_sec,
         default_resource_points=args.default_resource_points,
         alloc_policy=args.alloc_policy,
+        enable_docs=args.enable_docs,
     )
     app = create_app(settings)
     try:
