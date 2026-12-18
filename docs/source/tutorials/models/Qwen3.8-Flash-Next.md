@@ -12,11 +12,11 @@ Qwen3.8-Flash-Next is a multimodal Mixture-of-Experts (MoE) model and an experim
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated, PD separation, and MemCache three-tier pooling deployment.
 
-`Qwen3.8-Flash-Next` was first supported in **vLLM Ascend v0.26.0rc**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for PD separation (Section 5.2 W4A8C8 direct transfer on A3 series and 950DT products) and Memcache KV cache pooling (Section 5.5 on A2 series, A3 series W4A8C8, and 950DT products W4A8-MXFP). The examples use W4A8 and W4A8C8 checkpoints (MXFP variants on 950DT products); validate external cache hits and, when third-tier storage is enabled, SSD eviction and readback on your target runtime image. To use the latest features and achieve the best performance, it is recommended to use **vLLM Ascend v0.35.0rc1** or later.
+`Qwen3.8-Flash-Next` was first supported in **vLLM Ascend v0.26.0rc**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for PD separation (Section 5.2 W4A8C8 direct transfer on A3 series and 950DT products) and Memcache KV cache pooling (Section 5.5 on A2 series, A3 series W4A8C8, and 950DT products W4A8-MXFP). The examples use W4A8 and W4A8C8 checkpoints (MXFP variants on 950DT products). To use the latest features and achieve the best performance, it is recommended to use **vLLM Ascend v0.35.0rc1** or later.
 
-!!! warning
+!!! note
 
-    Automatic prefix caching is experimental. For A2 series and A3 series colocated deployment, enable it with `--enable-prefix-caching` and revalidate NPU memory capacity for the target context length and concurrency.
+    For A2 series and A3 series colocated deployment, enable automatic prefix caching with `--enable-prefix-caching` and size NPU memory capacity for the target context length and concurrency.
 
 ## 2 Supported Features
 
@@ -180,13 +180,11 @@ For a new pool, proceed only after confirming that the selected device has no fi
 
 !!! warning
 
-    In Section 5.5, `MEMCACHE_FORCE_NEW_DISK` controls `ubsio.standalone.force_new_disk`. Setting it to `true` reinitializes cache storage at startup. Select its value for the target deployment and use only dedicated cache storage.
+    In Section 5.5, `ubsio.standalone.force_new_disk = true` (set via `MEMCACHE_FORCE_NEW_DISK` on A2 or directly in the INI files on A3 and 950DT products) reinitializes cache storage at startup. Use `true` only when creating a new pool on dedicated blank cache storage, and preserve the existing storage policy when restarting an existing pool.
 
 !!! note
 
-    Set `MEMCACHE_CONFIG_DIR` before starting Docker. `-e` passes its value into the container, and `-v` mounts the directory at the same path. Section 5.5 copies image templates into this directory and uses those personal files.
-
-In Section 5.5, set `MEMCACHE_SSD_PATHS` to the device paths mapped by `--device`.
+    Set `MEMCACHE_CONFIG_DIR` before starting Docker. `-e` passes its value into the container, and `-v` mounts the directory at the same path. In Section 5.5, the A2 tab copies image templates into `MEMCACHE_CONFIG_DIR` (setting `MEMCACHE_SSD_PATHS` to the device paths mapped by `--device`), whereas the A3 and 950DT products tabs write the INI configuration files directly in `MEMCACHE_CONFIG_DIR` using `<LOCAL_SERVICE_IP>` and `<SSD_DEVICE_PATH>`.
 
 Verify that all host device and file paths exist before running Docker.
 
@@ -681,7 +679,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     **Prefill:**
 
-    Only Prefill caches shared prefixes locally in this example. Decode receives KV from Prefill through Mooncake and keeps its local prefix cache disabled. For a 16k run without a shared prefix, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` and remove `--prefix-match-unit 128` on Prefill.
+    Intentional PD role asymmetry (`MooncakeConnectorV2` supports Prefill-only prefix caching): Prefill sets `--enable-prefix-caching` to cache shared prefixes locally, while Decode deliberately sets `--no-enable-prefix-caching` because it receives KV blocks directly from Prefill over Mooncake without maintaining a local prefix-cache hash table. For a 16k run without a shared prefix, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` and remove `--prefix-match-unit 128` on Prefill.
 
     ```bash
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
@@ -718,7 +716,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enforce-eager \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"33470","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1}}}'
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1}}}'
     ```
 
     !!! note
@@ -761,7 +759,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --compilation-config '{"cudagraph_capture_sizes":[4,8,12,16,32,40,44,48,64,96,128],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1}}}'
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1}}}'
     ```
 
     **Proxy:**
@@ -973,7 +971,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     Set `--block-size 1792` on both sides to use 1792 tokens per KV cache block. Both roles use `--kv-cache-dtype mxfp8` and exclude layer 48 from KV quantization with `--kv-cache-dtype-skip-layers 48`. To test Decode without NPUGraph EX, set `enable_npugraph_ex` to `false` on both Decode ranks and keep static kernels enabled.
 
-    Only Prefill caches shared prefixes locally in this example. Decode receives KV from Prefill through Mooncake and keeps its local prefix cache disabled. For uncached requests, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` on both Prefill ranks.
+    Intentional PD role asymmetry (`MooncakeConnectorV2` supports Prefill-only prefix caching): Prefill sets `--enable-prefix-caching` to cache shared prefixes locally, while Decode deliberately sets `--no-enable-prefix-caching` because it receives KV blocks directly from Prefill over Mooncake without maintaining a local prefix-cache hash table. For uncached requests, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` on both Prefill ranks.
 
     First-time Decode startup with `enable_static_kernel=true` compiles static kernels and can take over two hours; keep `VLLM_ENGINE_READY_TIMEOUT_S=10800` and preserve `VLLM_CACHE_ROOT` to reuse cached kernels across restarts.
 
@@ -1356,7 +1354,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
 - A2 Prefill uses TP4 × PP2 × DP1 (EP4), and A3 Prefill uses TP2 × PP4 × DP1 (EP2). Both run in eager mode with `enable_prefill_mc2=true` and fused MC2 disabled. Check MC2 token limits before increasing the batch budget.
 - A2 and A3 Decode use TP2 × DP4 (EP8), `FULL_DECODE_ONLY`, NPU graph extension, static kernels, and recompute scheduling; super kernels are disabled.
-- Both roles use three MTP draft tokens, with `enforce_eager=true` on P and `false` on D. The batch budget is 8192 tokens. For basic PD, Prefill uses `HCCL_BUFFSIZE=8192` on A2 and A3. Decode uses `HCCL_BUFFSIZE=512` on A2 and `HCCL_BUFFSIZE=1024` on A3. The A3 long-context and pooling examples use `HCCL_BUFFSIZE=512` for Decode.
+- Both roles use three MTP draft tokens, with `enforce_eager=true` on P and `false` on D. The batch budget is 8192 tokens. For basic PD, Prefill uses `HCCL_BUFFSIZE=8192` on A2 and A3. Decode uses `HCCL_BUFFSIZE=512` on A2 and `HCCL_BUFFSIZE=1024` on A3. The A3 long-context example uses `HCCL_BUFFSIZE=512` for Decode, while the A3 three-tier pooling example uses `HCCL_BUFFSIZE=1024`.
 - Engram CPU offload requires supported n-gram layers and sufficient host memory. P uses `dp_shared_memory=false`; D uses `true`. Shared-memory DP replicas must share a host and shared-memory namespace.
 - Both roles set prefix caching, Mamba cache mode `align`, and Mamba state dtype `bfloat16`. Keep Mooncake TP/PP/DP declarations consistent with the model commands; clear `VLLM_PP_LAYER_PARTITION` to use the default partition.
 - Prefill sets `enable_fused_mc2=0` while enabling shared expert overlap.
@@ -2301,7 +2299,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
 
 Prepare the container, SSD mapping, configuration directory, and A2 HDK requirement in [Section 4.3](#43-docker-for-three-tier-pd-pooling). Run the following inside the container. A3 HCCS also requires LingQu Computing Network 1.5 or later; see the [MemCache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for runtime dependencies.
 
-Use the same vLLM-Ascend release and compatible MemCache and MemFabric package versions across the pool. Verify cache reuse and SSD restore on the runtime you deploy.
+Use the same vLLM-Ascend release and compatible MemCache and MemFabric package versions across the pool.
 
 ```bash
 free -h
@@ -2323,7 +2321,7 @@ export PYTHON_LIB_DIR="$(python -c 'import sysconfig; print(sysconfig.get_config
 export LD_LIBRARY_PATH="${MEMCACHE_LIB_DIR}:${MEMFABRIC_LIB_DIR}:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}"
 ```
 
-`MEMCACHE_LIB_DIR` and `MEMFABRIC_LIB_DIR` are the respective package `Location` plus `/memcache_hybrid/lib` and `/memfabric_hybrid/lib`. Set the template directory in the configuration-editing terminal:
+`MEMCACHE_LIB_DIR` and `MEMFABRIC_LIB_DIR` are the respective package `Location` plus `/memcache_hybrid/lib` and `/memfabric_hybrid/lib`. (The A3 and 950DT products tabs compute `LD_LIBRARY_PATH` inline via `python -c` and create their INI files directly in `MEMCACHE_CONFIG_DIR` with the `<LOCAL_SERVICE_IP>` and `<SSD_DEVICE_PATH>` placeholders shown in those tabs; the template variables below apply to the **A2 series** tab.) For the **A2 series** tab, set the template directory in the configuration-editing terminal:
 
 ```bash
 export MEMCACHE_TEMPLATE_DIR="<IMAGE_MEMCACHE_CONFIG_DIR>"
@@ -2332,7 +2330,7 @@ ls "${MEMCACHE_TEMPLATE_DIR}"
 
 Set `MEMCACHE_EVICT_HIGH` and `MEMCACHE_EVICT_LOW` to integer percentages of the MemCache DRAM pool capacity, with `1 <= MEMCACHE_EVICT_LOW < MEMCACHE_EVICT_HIGH <= 99`. For example, with a high watermark of 70 and a low watermark of 60, eviction to SSD starts when DRAM usage exceeds 70% and stops when it falls to 60%. Choose both values based on the available DRAM and SSD capacity.
 
-Use the templates shipped inside the selected image: `/usr/local/python3.11.10/lib/python3.11/site-packages/memcache_hybrid/config/` is an example, and the actual path varies with the Python version and installation location. Set `MEMCACHE_TEMPLATE_DIR` to that directory and copy its files into your personal mounted `MEMCACHE_CONFIG_DIR`. Edit only the keys listed below in those copies, preserving the other template entries; `cp -n` leaves existing personal files unchanged. In the INI examples, replace `<MEMCACHE_...>` with the actual value selected in the matching hardware tab; configuration files do not expand shell variables.
+On **A2 series**, use the templates shipped inside the selected image (`/usr/local/python3.11.10/lib/python3.11/site-packages/memcache_hybrid/config/` is an example; the actual path varies with the Python version and installation location): set `MEMCACHE_TEMPLATE_DIR` to that directory, copy its files into your personal mounted `MEMCACHE_CONFIG_DIR` (`cp -n` leaves existing personal files unchanged), and edit only the keys listed in the A2 tab (`<MEMCACHE_...>` placeholders; INI files do not expand shell variables). On **A3 series** and **950DT products**, create the INI files shown directly in each tab under `MEMCACHE_CONFIG_DIR`.
 
 **Choose a new or existing pool before editing configuration:**
 
@@ -2598,7 +2596,10 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ubsio.disk.path = <SSD_DEVICE_PATH>
     ubsio.mem.size_in_gb = 10
     ubsio.standalone.device_count = 1
+    ubsio.standalone.force_new_disk = true
     ```
+
+    Use `ubsio.standalone.force_new_disk = true` only when initializing a new pool on dedicated blank cache storage; preserve the existing storage policy when restarting an existing pool.
 
     **`mmc-local.conf` (engine client):**
 
@@ -2643,14 +2644,13 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     nic_name="<SERVICE_NETWORK_INTERFACE>"
 
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
-    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP VLLM_USE_FASTOKENS
 
     export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
     export VLLM_ASCEND_PLE_BACKEND=torch
-    export VLLM_USE_FASTOKENS=1
     export ACL_OP_INIT_MODE=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export VLLM_HOST_IP="${local_ip}"
@@ -2698,8 +2698,12 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enforce-eager \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"33470","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
     ```
+
+    !!! note
+
+        When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only.
 
     **Decode (A3 W4A8C8, devices `8–15`, TP2 × PP1 × DP4):**
 
@@ -2708,7 +2712,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     nic_name="<SERVICE_NETWORK_INTERFACE>"
 
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
-    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP VLLM_USE_FASTOKENS
 
     export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
@@ -2763,7 +2767,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2,3,4,8,10,11,12,16,24,32],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_d","use_layerwise":false}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_d","use_layerwise":false}}]}}'
     ```
 
     **Layerwise Proxy (port `8100`):**
@@ -2847,7 +2851,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     nic_name="<SERVICE_NETWORK_INTERFACE>"
 
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
-    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP VLLM_USE_FASTOKENS
 
     export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
@@ -2876,7 +2880,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export TASK_QUEUE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE=AIV
     export ASCEND_BUFFER_POOL=0:0
-    export VLLM_USE_FASTOKENS=1
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
     export HCCL_BUFFSIZE=8192
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
@@ -2910,8 +2913,12 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
       --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
       --api-server-count 1 \
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"33470","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
+      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
     ```
+
+    !!! note
+
+        When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only.
 
     **Decode (950DT, devices `4–7`, TP2 × DP2):**
 
@@ -2982,7 +2989,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false},"scheduler_config":{"recompute_scheduler_enable":true}}' \
       --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
       --api-server-count 1 \
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_d","use_layerwise":false}}]}}'
+      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_d","use_layerwise":false}}]}}'
     ```
 
     **Layerwise Proxy (port `8100`):**
@@ -3295,7 +3302,7 @@ Use the configuration for your hardware and deployment mode. The table summarize
 
 Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY`; static kernels are enabled on basic PD and A3 pooling Decode, and disabled by default (`enable_static_kernel: false`) on 950DT pooling Decode.
 
-For MemCache KV cache pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products pooling roles in Section 5.5 use `HCCL_BUFFSIZE=8192` (basic PD in Section 5.2 uses `512`). Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
+For MemCache KV cache pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products pooling roles in Section 5.5 use `HCCL_BUFFSIZE=8192` (in Section 5.2 basic PD, 950DT W4A8C8 uses `1024` and W4A8-MXFP uses `8192`, while Section 5.3 long-context uses `512`). Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
 
 ### 9.2 Tuning Guidelines
 
