@@ -726,7 +726,7 @@ vllm serve "${MODEL_PATH}" \
   --enable-expert-parallel \
   --seed 1024 \
   --served-model-name qwen3.5 \
-  --max-model-len 133120 \
+  --max-model-len 262144 \
   --max-num-batched-tokens 20480 \
   --max-num-seqs 64 \
   --enforce-eager \
@@ -735,6 +735,7 @@ vllm serve "${MODEL_PATH}" \
   --gpu-memory-utilization 0.95 \
   --quantization ascend \
   --kv-cache-dtype mxfp8 \
+  --mamba-ssm-cache-dtype bfloat16 \
   --enable-prefix-caching \
   --async-scheduling \
   --mm-processor-cache-gb 0 \
@@ -836,7 +837,7 @@ vllm serve "${MODEL_PATH}" \
   --enable-expert-parallel \
   --seed 1024 \
   --served-model-name qwen3.5 \
-  --max-model-len 133120 \
+  --max-model-len 262144 \
   --max-num-batched-tokens 300 \
   --max-num-seqs 100 \
   --trust-remote-code \
@@ -844,7 +845,8 @@ vllm serve "${MODEL_PATH}" \
   --gpu-memory-utilization 0.95 \
   --quantization ascend \
   --kv-cache-dtype mxfp8 \
-  --enable-prefix-caching \
+  --mamba-ssm-cache-dtype bfloat16 \
+  --no-enable-prefix-caching \
   --async-scheduling \
   --mm-processor-cache-gb 0 \
   --mm-encoder-tp-mode data \
@@ -936,7 +938,7 @@ C8 KV cache is part of this performance recipe, not just a model-name convention
 - Use a Model Runner V2 build verified to preserve MXFP8 KV scales during Mooncake V2 transfers.
 - Keep the connector topology consistent with P DP1/TP8 and D DP4/TP2.
 - Use the same MTP method and `num_speculative_tokens` on P and D. Prefill sets `"enforce_eager": true` in `--speculative-config`, and Decode uses the default. To run an MTP-off comparison, remove `--speculative-config` from both commands.
-- Prefix caching and asynchronous scheduling are enabled on both nodes for this performance case.
+- Prefix caching is enabled on Prefill and disabled on Decode. Asynchronous scheduling is enabled on both nodes.
 - Prefill uses eager execution. Decode uses `FULL_DECODE_ONLY` and enables NPU graph extensions.
 - `enable_fused_mc2=0` and `enable_prefill_mc2=false` reproduce this performance case. Do not infer the active setting from a profiling directory name.
 - `enable_shared_expert_dp=true` and `enable_flashcomm1=true` require expert parallelism and the matching CANN/software stack.
@@ -1359,7 +1361,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
       --quantization ascend \
       --kv-cache-dtype mxfp8 \
       --mamba-ssm-cache-dtype bfloat16 \
-      --enable-prefix-caching \
+      --no-enable-prefix-caching \
       --async-scheduling \
       --mm-processor-cache-gb 0 \
       --mm-encoder-tp-mode data \
@@ -1694,14 +1696,14 @@ The table summarizes the deployment examples in [Section 5](#5-online-service-de
 | [5.2 A2 MP](#52-multi-node-deployment-with-mp-recommended) | Mixed, 2 nodes | 8 | 8 | 2/1 | 32768 | 16 | 4096 | 3 | Off |
 | [5.4 A3 PD](#54-prefill-decode-disaggregation-a3) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
 | [5.4 A3 PD](#54-prefill-decode-disaggregation-a3) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
-| [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
-| [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
+| [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 262144 | 64 | 20480 | 3 | On |
+| [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 262144 | 100 per DP | 300 per DP | 3 | Off |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 16384 | 3 | On |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Decode | 8 | 8 | 1/1 | 133120 | 200 | 300 | 3 | On |
-| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) (validation only) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
-| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) (validation only) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
-| [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) (validation only) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
-| [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) (validation only) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
+| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 262144 | 64 | 20480 | 3 | On |
+| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 262144 | 100 per DP | 300 per DP | 3 | Off |
+| [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
+| [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
 
 ### 9.2 Tuning Guidelines
 
@@ -1745,7 +1747,7 @@ Verify connectivity using [Section 3.2](#32-verify-multi-node-communication). Se
 
 ### Q3: Can I enable prefix caching in PD disaggregation?
 
-The [5.4 A3 PD](#54-prefill-decode-disaggregation-a3), [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products), and [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) examples enable prefix caching. When changing this setting, compare cached and uncached outputs, request completion, and cache reuse with the same connector and software version.
+The [5.4 A3 PD](#54-prefill-decode-disaggregation-a3) and [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) examples enable prefix caching on both roles. The [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) and [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) examples enable prefix caching on Prefill and disable it on Decode. When changing this setting, compare cached and uncached outputs, request completion, and cache reuse with the same connector and software version.
 
 ### Q4: Why does performance regress after enabling sequence parallelism or Fused MC2?
 
