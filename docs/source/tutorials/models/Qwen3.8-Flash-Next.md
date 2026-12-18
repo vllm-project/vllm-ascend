@@ -3176,7 +3176,7 @@ When the model chooses the function, the parsed result appears in `choices[0].me
 
 ### 6.4 Reasoning Parser and Thinking Control
 
-Reasoning parsing requires the following startup option. The colocated examples in [Section 5.1](#51-single-node-online-deployment) already include it; for basic PD separation in [Section 5.2](#52-basic-pd-separation-deployment), add it to both Prefill and Decode commands:
+Reasoning parsing requires the following startup option. The colocated examples in [Section 5.1](#51-single-node-online-deployment) already include it; for basic PD separation ([Section 5.2](#52-basic-pd-separation-deployment)) and MemCache three-tier pooling ([Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool)), add it to both Prefill and Decode commands:
 
 ```text
 --reasoning-parser qwen3
