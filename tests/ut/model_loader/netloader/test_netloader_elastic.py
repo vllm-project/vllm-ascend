@@ -751,9 +751,10 @@ def test_client_handler_invalid_requests(server_config, invalid_data, should_sen
         mock_addr = ("192.168.1.1", 12345)
 
         if isinstance(invalid_data, (str, bytes)):
-            mock_conn.recv.return_value = invalid_data if isinstance(invalid_data, bytes) else invalid_data.encode()
+            encoded = invalid_data if isinstance(invalid_data, bytes) else invalid_data.encode()
+            mock_conn.recv.side_effect = [encoded, b""]
         else:
-            mock_conn.recv.return_value = json.dumps(invalid_data).encode("utf-8")
+            mock_conn.recv.side_effect = [json.dumps(invalid_data).encode("utf-8"), b""]
 
         server.register_handler(mock_conn, mock_addr)
 
@@ -770,6 +771,40 @@ def test_client_handler_invalid_requests(server_config, invalid_data, should_sen
 
         # Any warning in the log is acceptable
         assert "Failed to load" in log_output or "does not contain" in log_output
+        mock_conn.close.assert_called_once()
+
+
+def test_client_handler_reads_join_message_larger_than_recv_buffer(server_config, mock_model):
+    server_config["model"] = mock_model
+    server_config["model_path"] = "/test/model/" + "a" * 1500
+    with (
+        patch("vllm_ascend.model_loader.netloader.interaction.elastic.socket.socket"),
+        patch("vllm_ascend.model_loader.netloader.interaction.elastic.P2PSend") as mock_p2p_send,
+    ):
+        mock_conn = MagicMock()
+        mock_addr = ("192.168.1.1", 12345)
+        join_content = {
+            "device_id": 0,
+            "model_path": server_config["model_path"],
+            "tp": 1,
+            "pp": 1,
+            "port": 9090,
+        }
+        payload = json.dumps({"label": "JOIN", "content": join_content}).encode("utf-8")
+        assert len(payload) > 1024
+        mock_conn.recv.side_effect = [payload[:1024], payload[1024:]]
+
+        ElasticServer(**server_config).register_handler(mock_conn, mock_addr)
+
+        expected_ack = {"label": "JOIN_ACK", "content": {"name": "192.168.1.1:12345"}}
+        mock_conn.sendall.assert_called_once_with(json.dumps(expected_ack).encode("utf-8"))
+        mock_p2p_send.assert_called_once_with(
+            "127.0.0.1",
+            9090,
+            "192.168.1.1:12345",
+            "netloader",
+            send_processed_weights=False,
+        )
         mock_conn.close.assert_called_once()
 
 
@@ -844,7 +879,10 @@ class FakeShortWriteSocket:
 
     def sendall(self, payload):
         while payload:
-            payload = payload[self.send(payload) :]
+            sent = self.send(payload)
+            if sent <= 0:
+                raise OSError("socket send returned no bytes")
+            payload = payload[sent:]
 
     def close(self):
         pass

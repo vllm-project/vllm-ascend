@@ -407,22 +407,18 @@ class ElasticServer:
             logger.info("Accept new connection from %s:%s...", *addr)
             self.register_handler(conn, addr)
 
-    def register_handler(self, conn, addr, buffer_size=1024):
+    def register_handler(self, conn, addr):
         """
         Handles the registration of a client.
 
         Parameters:
         - conn: The connection socket.
         - addr: The address of the client.
-        - buffer_size: The size of the buffer for receiving data.
         """
-        data_str = conn.recv(buffer_size).decode("utf-8")
-        if not data_str:
-            return
         try:
-            data = json.loads(data_str)
-        except Exception:
-            logger.error("Failed to load %s as JSON string from %s", data_str, addr)
+            data = _recv_json_message(conn)
+        except Exception as e:
+            logger.error("Failed to load JSON string from %s: %s", addr, e)
             conn.close()
             return
 
