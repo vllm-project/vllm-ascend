@@ -19,11 +19,18 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm_ascend.ops.linear_op import CustomRowParallelOp
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    AscendDeviceType,
+    get_ascend_device_type,
+    is_internal_npu_format,
+)
 
 
 class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
-    """Unquantized BF16 projection owning the post-attention ReduceScatter.
+    """Sequence-parallel projection owning the post-attention ReduceScatter.
 
     The model installs the op on the O-projection when sequence parallelism
     is active (without SP the projection keeps its plain GEMM forward). It
@@ -47,7 +54,15 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MIN_K = 256
     MAX_K = 65535
 
-    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int):
+    def __init__(
+        self,
+        layer,
+        attention_layer_name: str,
+        *,
+        min_tokens: int,
+        max_tokens: int,
+        enable_int8_overlap: bool = False,
+    ):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
@@ -56,7 +71,17 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # A custom op already owning the layer's communication (e.g.
         # fine-grained OTP) keeps ownership; this op only delegates to it.
         self._previous_op = layer.custom_op
+        method = layer.quant_method
+        self.int8_overlap = (
+            enable_int8_overlap
+            and self.tp_size == 4
+            and get_ascend_device_type() == AscendDeviceType.A3
+            and isinstance(method, AscendLinearMethod)
+            and type(method.quant_method) is AscendW8A8DynamicLinearMethod
+            and callable(getattr(torch_npu, "npu_quant_mm_reduce_scatter", None))
+        )
         self._static_reason = self._find_static_reason()
+        self.keep_transposed_nd_weight = self.int8_overlap and self._static_reason is None
         if self._static_reason is None:
             logger.info_once("Layer MMRS enabled for %s", self.prefix)
         else:
@@ -75,11 +100,12 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return "requires TP size 2, 4 or 8"
         if not callable(getattr(torch_npu, "npu_mm_reduce_scatter_base", None)):
             return "requires the torch_npu fused MM+ReduceScatter interface"
-        if not isinstance(layer.quant_method, UnquantizedLinearMethod):
+        if not self.int8_overlap and not isinstance(layer.quant_method, UnquantizedLinearMethod):
             return "requires an unquantized linear method"
         weight = getattr(layer, "weight", None)
-        if weight is None or weight.ndim != 2 or weight.dtype != torch.bfloat16:
-            return "requires unquantized BF16 projection weights"
+        expected_dtype = torch.int8 if self.int8_overlap else torch.bfloat16
+        if weight is None or weight.ndim != 2 or weight.dtype != expected_dtype:
+            return "requires INT8 projection weights" if self.int8_overlap else "requires unquantized BF16 projection weights"
         config = get_current_vllm_config()
         # MegaMoe holds the device AI CPU (KFC) comm resources; a second MC2
         # operator in this process fails HcclAllocComResourceByTiling (507018).
@@ -182,18 +208,30 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         # The model gates the token count to the range where fusion pays
         # off; TP ranks see the same count after the SP all-gather.
-        if not self.min_tokens <= x.shape[0] < self.max_tokens:
+        if self.int8_overlap:
+            # Limit to long pure prefill and the inner dimension supported by the overlap kernel.
+            if not 8192 <= x.shape[0] <= 32768 or x.shape[1] > 2560:
+                return False
+        elif not self.min_tokens <= x.shape[0] < self.max_tokens:
             return False
         return self._weight_supported(x)
 
     def _weight_supported(self, x: torch.Tensor) -> bool:
         """Check the weight layout for the fused kernel, per forward.
 
-        The loaded weight is [N, K]; the fused operator takes a fresh
+        INT8 uses the retained transposed ND view. For BF16,
+        the loaded weight is [N, K]; the fused operator takes a fresh
         transposed [K, N] view of it (no copy, nothing cached), so a
         replaced or in-place-mutated weight is seen on the very next call.
         """
         weight = self.layer.weight
+        if self.int8_overlap:
+            return (
+                weight.dtype == torch.int8
+                and weight.shape == (x.shape[1], self.layer.output_size)
+                and weight.t().is_contiguous()
+                and not is_internal_npu_format(weight)
+            )
         basic = (
             weight.ndim == 2
             and weight.dtype == torch.bfloat16
@@ -216,17 +254,38 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         return sp_reduce_scatter(output)
 
     def _run_fused(self, input_: torch.Tensor) -> torch.Tensor:
-        """BF16 MM + ReduceScatter through the fused path.
+        """BF16 or dynamic W8A8 MM + ReduceScatter through the fused path.
 
         sp_reduce_scatter zero-pads the GEMM result to the TP multiple, so
         padding the bias-free input rows beforehand yields the same shard.
-        _can_fuse has already validated the weight layout; the [K, N]
-        transposed view is created here per call (no copy).
+        _can_fuse has already validated the weight layout. INT8 reuses
+        the [K, N] view retained during loading. BF16 transposes per call.
         """
         logger.info_once("Layer MMRS fused path active")
         padding = (-input_.shape[0]) % self.tp_size
         if padding:
             input_ = F.pad(input_, (0, 0, 0, padding))
+        if self.int8_overlap:
+            quantized, token_scale = torch_npu.npu_dynamic_quant(input_.contiguous())
+            output, _ = torch_npu.npu_quant_mm_reduce_scatter(
+                quantized,
+                self.layer.weight,
+                self.hcom,
+                self.tp_size,
+                x1_scale=token_scale.reshape(-1, 1),
+                x2_scale=self.layer.weight_scale_fp32.reshape(1, -1),
+                y_dtype=torch.bfloat16,
+                comm_mode="aiv",
+            )
+            logger.info_once(
+                "MiniMax INT8 MMRS V2 dispatched M=%d K=%d N=%d TP=%d weight_stride=%s",
+                input_.shape[0],
+                input_.shape[1],
+                output.shape[1],
+                self.tp_size,
+                self.layer.weight.stride(),
+            )
+            return output
         # comm_mode is left to the device adaptor's per-platform default
         # (AIV on A2/A3, AI CPU or CCU on A5).
         return DeviceOperator.npu_mm_reduce_scatter_base(
