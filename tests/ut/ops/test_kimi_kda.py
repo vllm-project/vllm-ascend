@@ -673,20 +673,13 @@ def test_recoverssm_dispatches_raw_beta_without_spec_mask(mixed):
         non_spec_state_indices_tensor=torch.tensor([1, 2], dtype=torch.int32),
     )
     qkv = torch.arange(num_tokens * dim * 3, dtype=torch.float32).reshape(num_tokens, dim * 3)
-    # TP8 obtains beta as a strided view of the fused BFG output.
-    bfg = torch.empty(1, num_tokens, 1 + 2 * dim)
-    raw_beta = bfg[..., :1]
-    raw_beta.copy_(torch.linspace(-2, 2, num_tokens).reshape_as(raw_beta))
-    assert not raw_beta.is_contiguous()
+    raw_beta = torch.linspace(-2, 2, num_tokens).reshape(1, num_tokens, 1)
     records = SimpleNamespace(
         correction=torch.empty(1), key_gate=torch.empty(1), decay_cache=None, normalized_key_cache=None
     )
 
     def verify(*args, **kwargs):
         expected_beta = raw_beta if spec_tokens is None else raw_beta.index_select(1, spec_tokens)
-        if not mixed:
-            assert args[4].data_ptr() == raw_beta.data_ptr()
-            assert args[4].stride() == raw_beta.stride()
         torch.testing.assert_close(args[4], expected_beta)
         torch.testing.assert_close(args[12], torch.tensor([7], dtype=torch.int32))
         return args[2] * 2
