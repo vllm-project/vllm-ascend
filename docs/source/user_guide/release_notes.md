@@ -81,7 +81,7 @@ For complete installation commands and package index URLs, see the [Installation
 
 ### Deprecation and Configuration Changes
 
-- **Model deprecations:** The following models are removed from the actively maintained model set in v0.34.0. Their CI and nightly test coverage will no longer be maintained, and `main` will no longer receive model-specific compatibility fixes or feature maintenance. Earlier releases that include these models remain available:
+- **Upcoming model deprecations:** The following models are planned to be removed from the actively maintained model set in upcoming releases. Once sunset, their CI and nightly test coverage will no longer be maintained, and the latest `main` branch will no longer receive model-specific compatibility fixes or feature maintenance. Earlier releases and release candidates that include these models remain available for deployment and custom development:
     - Qwen3-30B-A3B
     - Qwen3-32B
     - Qwen3-235B-A22B
