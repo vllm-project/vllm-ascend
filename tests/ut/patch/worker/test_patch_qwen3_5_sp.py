@@ -380,3 +380,18 @@ class TestPatchInstallation:
             patch_qwen3_5.Qwen3_5DecoderLayer.__init__(layer, config, "full_attention", prefix="model.layers.0")
 
         assert calls == [(config, "full_attention", "model.layers.0")]
+
+
+def test_qwen_c8_norm_reload_preserves_buffer_and_raw_weight():
+    norm = torch.nn.LayerNorm(8, dtype=torch.bfloat16)
+    patch_qwen3_5._cache_norm_offset(norm)
+    assert norm.qwen_offset_weight is None
+    load = norm.weight.weight_loader
+    load(norm.weight, torch.zeros_like(norm.weight))
+    first = norm.qwen_offset_weight
+    replacement = torch.arange(8, dtype=torch.bfloat16)
+    load(norm.weight, replacement)
+    assert first is norm.qwen_offset_weight
+    assert "qwen_offset_weight" not in norm.state_dict()
+    torch.testing.assert_close(norm.weight, replacement)
+    torch.testing.assert_close(first, replacement + 1)

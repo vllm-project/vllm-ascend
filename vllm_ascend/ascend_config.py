@@ -220,7 +220,7 @@ class AscendCompilationConfig:
 
 @config
 class AscendFusionConfig:
-    """Configuration for controlling whether to use a fused operator gmmswigluquant.
+    """Configuration for fused MoE and Qwen C8 attention operators.
 
     Migrated to ``@config`` (pydantic dataclass): bool field gets lax coercion
     (``"false"``→False) and unknown keys are forbidden (``extra="forbid"``),
@@ -228,6 +228,7 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    qwen_c8_full_attention: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
@@ -729,7 +730,8 @@ class AscendConfig:
                 "fuse_muls_add": true
             },
             "ascend_fusion_config": {
-                "fusion_ops_gmmswigluquant": true
+                "fusion_ops_gmmswigluquant": true,
+                "qwen_c8_full_attention": false
             },
             "ascend_warmup_config": {
                 "enable_early_kernel_warmup": false,

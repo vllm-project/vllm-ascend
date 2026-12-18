@@ -21,11 +21,15 @@ import os
 from functools import wraps
 
 import torch
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.kv_transfer_utils import maybe_transfer_kv_layer
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
 
@@ -37,7 +41,11 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
+from vllm.utils.torch_utils import LayerNameType, _encode_layer_name, _resolve_layer_name, direct_register_custom_op
+
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
@@ -132,26 +140,71 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
     return "qwen3_5" in attention.config.model_type and hasattr(attention.rotary_emb, "mrope_section")
 
 
+@eager_break_during_capture
+@maybe_transfer_kv_layer
+def qwen_c8_attention_with_output(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    metadata, layer, cache, _ = get_attention_context(_resolve_layer_name(layer_name))
+    layer.impl.forward(layer, query, key, value, cache, metadata, output=output, gate=gate)
+
+
+direct_register_custom_op(
+    op_name="qwen_c8_attention_with_output",
+    op_func=qwen_c8_attention_with_output,
+    mutates_args=["output"],
+)
+
+
+def _cache_norm_offset(norm):
+    # Reloads refresh the same graph-visible buffer and preserve raw checkpoint weights.
+    loader = getattr(norm.weight, "weight_loader", default_weight_loader)
+    norm.register_buffer("qwen_offset_weight", None, persistent=False)
+
+    def load_weight(param, loaded_weight):
+        loader(param, loaded_weight)
+        if norm.qwen_offset_weight is None:
+            norm.qwen_offset_weight = torch.empty_like(param)
+        torch.add(param.detach(), 1.0, out=norm.qwen_offset_weight)
+
+    norm.weight.weight_loader = load_weight
+
+
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor | QuantizedActivation, output: torch.Tensor = None
     ):
         qkv, _ = self.qkv_proj(hidden_states)
         if _uses_multimodal_rope(self):
-            # MRV2 MTP uses 1D text positions; the fused kernel reads three planes.
-            if positions.ndim == 1:
-                positions = positions.unsqueeze(0).expand(3, -1)
-            cos_sin = self.rotary_emb.cos_sin_cache[positions]
-            if cos_sin.device != qkv.device:
-                cos_sin = cos_sin.to(qkv.device)
-            if cos_sin.dtype != qkv.dtype:
-                cos_sin = cos_sin.to(qkv.dtype)
+            cache = self.rotary_emb.cos_sin_cache
+            gather = (
+                getattr(self, "use_qwen_c8", False)
+                and qkv.dtype == cache.dtype == torch.bfloat16
+                and cache.device == positions.device == qkv.device
+                and cache.ndim == 2
+                and cache.shape[1] == self.rotary_emb.rotary_dim
+                and cache.stride(1) == 1
+                and qkv.is_contiguous()
+                and positions.shape[-1] == qkv.shape[0]
+                and positions.dtype in (torch.int32, torch.int64)
+                and (positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] == 3))
+            )
+            if not gather:
+                if positions.ndim == 1:
+                    positions = positions.unsqueeze(0).expand(3, -1)
+                cache = cache[positions].to(device=qkv.device, dtype=qkv.dtype)
 
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 qkv=qkv,
-                q_weight=1.0 + self.q_norm.weight,
-                k_weight=1.0 + self.k_norm.weight,
-                cos_sin=cos_sin,
+                q_weight=self.q_norm.weight if gather else 1.0 + self.q_norm.weight,
+                k_weight=self.k_norm.weight if gather else 1.0 + self.k_norm.weight,
+                cos_sin=cache,
+                positions=positions if gather else None,
                 num_q_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_dim,
@@ -177,11 +230,20 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
 
             q, k = self.rotary_emb(positions, q, k)
 
-        attn_output = self.attn(q, k, v)
-
-        if self.attn_output_gate:
-            gate = torch.sigmoid(gate)
-            attn_output = attn_output * gate
+        if getattr(self, "use_qwen_c8", False) and q.dtype == torch.bfloat16:
+            attn_output = torch.empty_like(q)
+            torch.ops.vllm.qwen_c8_attention_with_output(
+                q.view(-1, self.num_heads, self.head_dim),
+                k.view(-1, self.num_kv_heads, self.head_dim),
+                v.view(-1, self.num_kv_heads, self.head_dim),
+                gate,
+                attn_output.view(-1, self.num_heads, self.head_dim),
+                _encode_layer_name(self.attn.layer_name),
+            )
+        else:
+            attn_output = self.attn(q, k, v)
+            if self.attn_output_gate:
+                attn_output = attn_output * torch.sigmoid(gate)
 
         out, _ = self.o_proj(attn_output)
         if output is not None:
@@ -314,6 +376,21 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
+    if layer_type == "full_attention" and hasattr(self.self_attn, "attn") and is_950():
+        from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
+
+        attention = self.self_attn
+        if (
+            isinstance(attention.attn.impl, AscendC8MXFPAttentionBackendImpl)
+            and get_ascend_config().ascend_fusion_config.qwen_c8_full_attention
+            and _uses_multimodal_rope(attention)
+            and attention.attn_output_gate
+            and (attention.num_heads, attention.num_kv_heads, attention.head_dim) in ((16, 2, 256), (8, 1, 256))
+        ):
+            attention.use_qwen_c8 = True
+            attention.attn.impl.use_qwen_c8 = True
+            _cache_norm_offset(self.input_layernorm)
+            _cache_norm_offset(self.post_attention_layernorm)
     if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag
