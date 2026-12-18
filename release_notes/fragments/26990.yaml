@@ -1,0 +1,9 @@
+pr: 26990
+entries:
+  - category: feature
+    text: >-
+      DeepSeek-V4.1 DSpark users can now calibrate adaptive verification costs during
+      decode and select a common graph across data-parallel ranks on Ascend Model Runner V2.
+      Set `adaptive_verification_config` in `--additional-config` with `cost_mode` set to
+      `online` and `dp_mode` set to `joint` to enable both options.
+      The defaults retain startup costs and local budget selection.
