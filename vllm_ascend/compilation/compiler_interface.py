@@ -21,7 +21,6 @@ import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, cast
-from unittest.mock import patch
 
 import torch
 import torch.fx as fx
@@ -195,8 +194,11 @@ def _patch_compiled_graph_cache(cache_path: str | None) -> Iterator[None]:
         _save_compiled_graph(compiled_gm, cache_path)
         return compiled_gm
 
-    with patch.object(nfx._NpuFxCompiler, "_get_compiled_gm", patched_get_compiled_gm):
+    try:
+        nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
         yield
+    finally:
+        nfx._NpuFxCompiler._get_compiled_gm = original
 
 
 @_without_aot_autograd_cache()
