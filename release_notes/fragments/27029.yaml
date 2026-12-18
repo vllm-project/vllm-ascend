@@ -1,0 +1,8 @@
+pr: 27029
+entries:
+  - category: documentation
+    text: >-
+      The GLM-5.3 W8A8C8 recipe for Ascend A2 now offers a 1M-token
+      context option on four Prefill and four Decode hosts. Select
+      `long_context` in the `ascend_a2_w8a8c8_pcp` preset for direct
+      KV transfer without MemCache.
