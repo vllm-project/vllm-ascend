@@ -332,7 +332,14 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 view.transfer.save_block_keys = [None] * max(0, end - start)
                 if not request.can_save or not worker._is_layerwise_save_owner(group):
                     continue
-                key_indices = [(key(index), index) for index in range(start, end) if selected(store_mask, index)]
+                # A reachable Mamba boundary can be a null slot. Opening a PUT
+                # for block zero would publish a checkpoint that was never saved.
+                uses_align_state = worker.group_uses_align_state[group]
+                key_indices = [
+                    (key(index), index)
+                    for index in range(start, end)
+                    if selected(store_mask, index) and (not uses_align_state or ids[index] != 0)
+                ]
                 save_mask = worker._layerwise_save_mask((name for name, _ in key_indices), group)
                 if save_mask is not None:
                     key_indices = [entry for entry, owned in zip(key_indices, save_mask, strict=True) if owned]
