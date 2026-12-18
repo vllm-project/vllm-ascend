@@ -44,10 +44,15 @@ def make_config(**overrides):
     return config
 
 
-def make_op(layer, min_tokens=1, max_tokens=65535):
-    return mmrs.SequenceParallelMMReduceScatterOp(
-        layer, ATTENTION_LAYER_NAME, min_tokens=min_tokens, max_tokens=max_tokens
-    )
+def make_op(layer, min_tokens=1, max_tokens=65535, megamoe=None):
+    if megamoe is None:
+        return mmrs.SequenceParallelMMReduceScatterOp(
+            layer, ATTENTION_LAYER_NAME, min_tokens=min_tokens, max_tokens=max_tokens
+        )
+    with patch.object(mmrs, "use_cann_megamoe", return_value=megamoe):
+        return mmrs.SequenceParallelMMReduceScatterOp(
+            layer, ATTENTION_LAYER_NAME, min_tokens=min_tokens, max_tokens=max_tokens
+        )
 
 
 @pytest.fixture
@@ -136,13 +141,15 @@ def test_fused_projection_matches_mm_plus_rs_on_every_rank(harness, tp_size, tok
         assert torch.count_nonzero(args[0][tokens:]) == 0
 
 
+@pytest.mark.parametrize("megamoe", [False, True])
 @pytest.mark.parametrize("prefills,decodes", [(0, 2), (1, 1)])
-def test_decode_and_mixed_fallback_preserve_shards(harness, prefills, decodes):
+def test_decode_and_mixed_fallback_preserve_shards(harness, prefills, decodes, megamoe):
     h = harness
     h.metadata.num_prefills = prefills
     h.metadata.num_decodes = decodes
+    op = make_op(h.layer, megamoe=megamoe)
     x = torch.ones(3, 256, dtype=torch.bfloat16)
-    torch.testing.assert_close(h.op.run(x), h.scatter(h.projection(h.layer, x, None)))
+    torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
     h.fused.assert_not_called()
     h.layer.quant_method.apply.assert_called_once_with(h.layer, x, None)
     h.reduce_scatter.assert_called_once()
@@ -176,11 +183,14 @@ def test_non_bf16_input_falls_back(harness):
     h.reduce_scatter.assert_called_once()
 
 
-@pytest.mark.parametrize("tokens,expected", [(255, False), (256, True), (16383, True), (16384, False)])
-def test_model_token_limit_boundaries(harness, tokens, expected):
-    # The model gates the token count (GEMM M) to its favorable range.
+@pytest.mark.parametrize("megamoe", [False, True])
+@pytest.mark.parametrize("tokens,fusible", [(255, False), (256, True), (16383, True), (16384, False)])
+def test_model_token_limit_boundaries(harness, tokens, fusible, megamoe):
+    # The model gates the token count (GEMM M) to its favorable range; MegaMoe
+    # blocks the fused kernel regardless of the token count.
     h = harness
-    op = make_op(h.layer, min_tokens=256, max_tokens=16384)
+    op = make_op(h.layer, min_tokens=256, max_tokens=16384, megamoe=megamoe)
+    expected = fusible and not megamoe
     x = torch.ones(tokens, 256, dtype=torch.bfloat16)
     assert op._can_fuse(x) is expected
     torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
@@ -315,32 +325,10 @@ def test_megamoe_blocks_the_fused_kernel_but_keeps_the_op(harness):
     assert op.enabled is True
     assert op._block_fused_kernel is True
     x = torch.ones(4, 256, dtype=torch.bfloat16)
+    assert op._can_fuse(x) is False
     torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
     h.fused.assert_not_called()
     h.reduce_scatter.assert_called_once()
-
-
-def test_apply_into_keeps_direct_reduce_scatter_under_megamoe(harness):
-    h = harness
-    with patch.object(mmrs, "use_cann_megamoe", return_value=True):
-        op = make_op(h.layer)
-    h.metadata.num_prefills = 0
-    h.metadata.num_decodes = 2
-    h.group.device_communicator = SimpleNamespace()
-    x = torch.arange(4 * 256).remainder(4).reshape(4, 256).to(torch.bfloat16)
-    out = torch.full((2, 32), float("nan"), dtype=torch.bfloat16)
-    expected = h.scatter(h.projection(h.layer, x, None))
-
-    def fake_rs(output, input_, group=None):
-        output.copy_(h.scatter(input_))
-
-    with patch.object(mmrs.dist, "reduce_scatter_tensor", side_effect=fake_rs) as direct_rs:
-        assert op.apply_into(x, out) is out
-
-    torch.testing.assert_close(out, expected)
-    direct_rs.assert_called_once()
-    h.fused.assert_not_called()
-    h.reduce_scatter.assert_not_called()
 
 
 @pytest.mark.parametrize("gate", ["lora", "decode_node", "pcp", "dcp", "hardware"])
@@ -473,8 +461,10 @@ def test_apply_into_refreshes_hcom_after_tp_group_restore(harness):
     restored_group._get_backend.return_value.get_hccl_comm_name.assert_called_once_with(h.group.rank_in_group)
 
 
-def test_apply_into_uses_direct_reduce_scatter_for_aligned_decode(harness):
+@pytest.mark.parametrize("megamoe", [False, True])
+def test_apply_into_uses_direct_reduce_scatter_for_aligned_decode(harness, megamoe):
     h = harness
+    op = make_op(h.layer, megamoe=megamoe)
     h.metadata.num_prefills = 0
     h.metadata.num_decodes = 2
     h.group.device_communicator = SimpleNamespace()
@@ -488,7 +478,7 @@ def test_apply_into_uses_direct_reduce_scatter_for_aligned_decode(harness):
         output.copy_(h.scatter(input_))
 
     with patch.object(mmrs.dist, "reduce_scatter_tensor", side_effect=fake_rs) as direct_rs:
-        returned = h.op.apply_into(x, out)
+        returned = op.apply_into(x, out)
 
     assert returned is out
     torch.testing.assert_close(out, expected)
@@ -497,6 +487,7 @@ def test_apply_into_uses_direct_reduce_scatter_for_aligned_decode(harness):
     h.reduce_scatter.assert_not_called()
 
 
+@pytest.mark.parametrize("megamoe", [False, True])
 @pytest.mark.parametrize(
     ("tokens", "custom_rs"),
     [
@@ -507,8 +498,9 @@ def test_apply_into_uses_direct_reduce_scatter_for_aligned_decode(harness):
     ],
     ids=["unaligned", "custom_rs"],
 )
-def test_apply_into_falls_back_to_sp_reduce_scatter_when_unaligned_or_custom_rs(harness, tokens, custom_rs):
+def test_apply_into_falls_back_to_sp_reduce_scatter_when_unaligned_or_custom_rs(harness, tokens, custom_rs, megamoe):
     h = harness
+    op = make_op(h.layer, megamoe=megamoe)
     h.metadata.num_prefills = 0
     h.metadata.num_decodes = 2
     h.group.device_communicator = (
@@ -519,7 +511,7 @@ def test_apply_into_falls_back_to_sp_reduce_scatter_when_unaligned_or_custom_rs(
     expected = h.scatter(h.projection(h.layer, x, None))
 
     with patch.object(mmrs.dist, "reduce_scatter_tensor") as direct_rs:
-        returned = h.op.apply_into(x, out)
+        returned = op.apply_into(x, out)
 
     assert returned is out
     torch.testing.assert_close(out, expected)
