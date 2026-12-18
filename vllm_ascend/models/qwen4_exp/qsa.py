@@ -16,11 +16,12 @@
 
 import importlib
 import math
+import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
@@ -1460,6 +1461,50 @@ def qsa_metadata_build_scope(*, full_graph: bool, use_triton_indexer: bool = Fal
         _qsa_metadata_options.reset(token)
 
 
+@dataclass(frozen=True, eq=False)
+class _UnionConfig:
+    """Static metadata inputs for one bound group. Never cache step-specific counts or schedules."""
+
+    bindings: tuple[tuple[str, int, weakref.ReferenceType[torch.Tensor]], ...]
+    candidate_slots: int
+    geometry: tuple[int, int, int, str]
+
+    def matches(self, context, layer_names: list[str]) -> bool:
+        # MRV2 can replace a cache directly. Guard against tuple id reuse without retaining old pages.
+        if len(layer_names) != len(self.bindings):
+            return False
+        for name, (expected, cache_id, key) in zip(layer_names, self.bindings):
+            cache = getattr(context.get(name), "kv_cache", None)
+            if name != expected or id(cache) != cache_id:
+                return False
+            if not isinstance(cache, tuple) or not cache or cache[0] is not key():
+                return False
+        return True
+
+
+def _resolve_union_config(context, layer_names: list[str], candidate_slots: int) -> _UnionConfig | None:
+    geometry = None
+    bindings = []
+    for index, name in enumerate(layer_names):
+        member = context.get(name)
+        cache = getattr(member, "kv_cache", None)
+        if not _qsa_cache_is_bound(cache) or not cache:
+            return None
+        if index and _compact_qsa_width(member) - 3 != candidate_slots:
+            return None
+        # C4/C8 restore preserves the page/head axes. Use the logical head dimension,
+        # since the packed MXFP4 cache stores two values per byte.
+        kv_heads, layout = resolve_qsa_kv_layout(cache[0])
+        current = (member.num_heads, kv_heads, member.head_dim, layout)
+        if geometry is not None and geometry != current:
+            return None
+        geometry = current
+        bindings.append((name, id(cache), weakref.ref(cache[0])))
+    if geometry is None:
+        return None
+    return _UnionConfig(tuple(bindings), candidate_slots, geometry)
+
+
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     supports_idle_dp_metadata = True
 
@@ -1513,7 +1558,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         main_metadata = attn_metadata.get(layer_names[0])
         if main_metadata is None:
             return
-        layer = self.vllm_config.compilation_config.static_forward_context.get(layer_names[0])
+        context = self.vllm_config.compilation_config.static_forward_context
+        layer = context.get(layer_names[0])
         if not hasattr(layer, "indexer"):
             return
         compressed_metadata = attn_metadata.get(layer.indexer.compressed_key_cache.prefix)
@@ -1606,33 +1652,21 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             prepared_metadata_ids.add(id(main_metadata))
             return
 
-        candidate_slots = _compact_qsa_width(layer) - 3
-        geometry = None
-        if request_plan.union_batches and not self.uses_quantized_cache():
-            # Share a schedule only across layers using the same local heads and paged KV layout.
-            context = self.vllm_config.compilation_config.static_forward_context
-            for name in layer_names:
-                member = context.get(name)
-                cache = getattr(member, "kv_cache", None)
-                if (
-                    not _qsa_cache_is_bound(cache)
-                    or not cache
-                    or (member is not layer and _compact_qsa_width(member) - 3 != candidate_slots)
-                ):
-                    geometry = None
-                    break
-                kv_heads, layout = resolve_qsa_kv_layout(cache[0])
-                current = (member.num_heads, kv_heads, member.head_dim, layout)
-                if geometry is not None and geometry != current:
-                    geometry = None
-                    break
-                geometry = current
+        # build() only plans quantized Union batches for a dedicated KV producer.
+        config = getattr(self, "_union_config", None) if request_plan.union_batches else None
+        if config is not None and config.matches(context, layer_names):
+            candidate_slots = config.candidate_slots
+        else:
+            candidate_slots = _compact_qsa_width(layer) - 3
+            if request_plan.union_batches:
+                config = _resolve_union_config(context, layer_names, candidate_slots)
+                self._union_config = config
         main_metadata.qsa_request_plan = prepare_qsa_union_batches(
             request_plan,
             compressed_metadata.seq_lens,
             main_metadata.block_table,
             candidate_slots=candidate_slots,
-            geometry=geometry,
+            geometry=config.geometry if config is not None else None,
         )
         self._prepare_request_layout(layer, main_metadata, attn_metadata)
         prepared_metadata_ids.add(id(main_metadata))
