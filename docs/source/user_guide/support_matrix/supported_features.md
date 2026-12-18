@@ -49,7 +49,7 @@ You can check the [support status of vLLM V1 Engine][v1_user_guide]. Below is th
 [apc]: https://github.com/vllm-project/vllm-ascend/issues/732
 [cp]: https://docs.vllm.ai/en/stable/configuration/optimization/
 [1P1D]: https://github.com/vllm-project/vllm-ascend/pull/950
-[context_parallel]: https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/context_parallel.html
+[context_parallel]: ../feature_guide/context_parallel.md
 [sleep_mode]: https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/sleep_mode.html
 [runtime_guard]: ../feature_guide/runtime_guard.md
 [eplb]: https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/expert_parallelism_load_balancer.html
