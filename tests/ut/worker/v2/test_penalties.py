@@ -417,3 +417,115 @@ def test_decode_prompt_bin_mask_ignores_bits_past_vocab_size() -> None:
     decoded = penalties.decode_prompt_bin_mask(packed, 66)
     assert decoded.shape == (1, 66)
     assert int(decoded.sum()) == 64
+
+
+# --------------------------------------------------------------------------
+# Alignment with the vllm-core (GPU) kernel semantics
+#
+# The vLLM-core kernel (``vllm/v1/worker/gpu/sample/penalties.py``) walks the
+# vocabulary in 2-D tiles and tests ``output_bin_counts > 0`` for the presence
+# mask. The oracle above is written per token instead. Both must land on the
+# same logits, so these cases run a literal transcription of the GPU kernel
+# block by block against the oracle.
+# --------------------------------------------------------------------------
+def _upstream_gpu_block_sim(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    token_ids: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    prompt_bin_mask: torch.Tensor,
+    output_bin_counts: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    """Literal CPU transcription of the vllm-core 2-D ``_penalties_kernel``."""
+    out = logits.to(torch.float32).clone()
+    num_tokens, vocab_size = out.shape
+    for token_idx in range(num_tokens):
+        req_state_idx = int(expanded_idx_mapping[token_idx].item())
+        rep = float(repetition_penalty[req_state_idx].item())
+        freq = float(frequency_penalty[req_state_idx].item())
+        pres = float(presence_penalty[req_state_idx].item())
+        use_rep = rep != 1.0
+        use_freq = freq != 0.0
+        use_pres = pres != 0.0
+        if not (use_rep or use_freq or use_pres):
+            continue
+        pos = int(expanded_local_pos[token_idx].item())
+        start_idx = token_idx - pos
+        for block_idx in range(_cdiv(vocab_size, block_size)):
+            block = torch.arange(block_idx * block_size, min((block_idx + 1) * block_size, vocab_size))
+            row = out[token_idx, block]
+            counts = output_bin_counts[req_state_idx, block].to(torch.int32).clone()
+            for prev_pos in range(pos):
+                prev_token = int(token_ids[start_idx + prev_pos + 1].item())
+                counts = counts + (block == prev_token).to(torch.int32)
+            # The GPU kernel tests > 0, not != 0.
+            counts_mask = counts > 0
+            if use_rep:
+                packed_block = block_idx * block_size // 32 + torch.arange(block_size // 32)
+                prompt_mask = torch.zeros(block_size, dtype=torch.bool)
+                valid_words = packed_block < _cdiv(vocab_size, 32)
+                words = prompt_bin_mask[req_state_idx, packed_block[valid_words]].to(torch.int32)
+                bits = ((words.unsqueeze(-1) >> torch.arange(32, dtype=torch.int32)) & 1).to(torch.bool)
+                flat = bits.reshape(-1)
+                prompt_mask[: min(flat.numel(), block.numel())] = flat[: block.numel()]
+                prompt_mask = prompt_mask[: block.numel()]
+                scale = torch.where(prompt_mask | counts_mask, rep, 1.0)
+                row.mul_(torch.where(row > 0, 1.0 / scale, scale))
+            row.sub_(freq * counts.to(row.dtype))
+            row.sub_(pres * counts_mask.to(row.dtype))
+            out[token_idx, block] = row
+    return out
+
+
+def _rand_penalty_inputs(seed: int) -> tuple[torch.Tensor, ...]:
+    g = torch.Generator().manual_seed(seed)
+    vocab_size = 131  # deliberately less than one 4096 block and not a word multiple
+    num_states = 3
+    pos = [0, 1, 2, 0, 1, 0, 0]
+    num_tokens = len(pos)
+    states = [0, 0, 0, 1, 1, 2, 2]
+    logits = (torch.randn(num_tokens, vocab_size, generator=g, dtype=torch.float32) * 2).contiguous()
+    token_ids = torch.randint(0, vocab_size, (num_tokens,), generator=g, dtype=torch.int32)
+    packed = torch.randint(-(2**31), 2**31 - 1, (num_states, _cdiv(vocab_size, 32)), generator=g, dtype=torch.int32)
+    counts = torch.randint(0, 3, (num_states, vocab_size), generator=g, dtype=torch.int32)
+    rep = torch.tensor([1.0, 1.4, 0.8])
+    freq = torch.tensor([0.0, 0.25, 0.0])
+    pres = torch.tensor([0.0, 0.0, 0.7])
+    return (
+        logits,
+        torch.tensor(states, dtype=torch.int32),
+        token_ids,
+        torch.tensor(pos, dtype=torch.int32),
+        rep,
+        freq,
+        pres,
+        packed,
+        counts,
+    )
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_oracle_matches_the_upstream_gpu_kernel_semantics(seed: int) -> None:
+    """The oracle and a literal GPU-kernel transcription must agree exactly."""
+    inputs = _rand_penalty_inputs(seed)
+    oracle = penalties.apply_penalties_torch(*inputs)
+    gpu_sim = _upstream_gpu_block_sim(*inputs, block_size=32)  # small blocks to exercise the boundary
+    assert torch.equal(oracle, gpu_sim), f"max abs diff={(oracle - gpu_sim).abs().max().item()}"
+
+
+@pytest.mark.parametrize("block_size", [32, 64, 128, 8192])
+def test_oracle_is_independent_of_the_vocab_block_size(block_size: int) -> None:
+    """The GPU kernel's result must not depend on its block size, and neither must the oracle.
+
+    The block size has to be a multiple of 32 (one bit per vocabulary id): the
+    GPU kernel derives ``block_idx * BLOCK_SIZE // 32`` packed bitmap words per
+    tile, so a smaller block cannot address the packed prompt mask at all.
+    """
+    inputs = _rand_penalty_inputs(7)
+    oracle = penalties.apply_penalties_torch(*inputs)
+    gpu_sim = _upstream_gpu_block_sim(*inputs, block_size=block_size)
+    assert torch.equal(oracle, gpu_sim)
