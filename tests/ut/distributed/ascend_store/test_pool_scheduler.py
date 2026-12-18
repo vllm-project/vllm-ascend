@@ -577,13 +577,6 @@ class TestKVPoolScheduler(unittest.TestCase):
                     )
                 base_init.assert_not_called()
 
-    def test_layerwise_rejects_identified_plain_attention_model(self):
-        config = self._make_config(extra_config={"backend": "mooncake"})
-        config.model_config.use_mla = False
-        config.model_config.hf_config = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
-        with self.assertRaisesRegex(ValueError, "no layerwise hooks"):
-            create_kv_pool_scheduler(config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config))
-
     def test_mooncake_layerwise_rejects_tp_mismatch(self):
         config = self._make_config(
             kv_role="kv_consumer",

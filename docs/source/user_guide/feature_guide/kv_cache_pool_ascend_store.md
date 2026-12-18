@@ -1808,7 +1808,7 @@ The tables below are the single authoritative support matrix for layerwise KV po
 | `sfa_v1` | Supported |
 | DSA (`dsa_v1`, `dsa_v41`, `dsa_v41_flashmla`) | Supported |
 | GDN / QSA / KDA hybrid-model hooks | Supported for the models listed in [Layerwise and Sparse KV Cache Offloading](layerwise_and_sparse_kv_cache_offloading.md) |
-| `attention_v1`, `attention_int8_gqa` (plain GQA/MHA) | Unsupported — rejected at initialization. These backends have no layerwise hooks, so layerwise pooling would silently never transfer any KV. Models the config cannot positively identify as plain-attention are not rejected |
+| `attention_v1`, `attention_int8_gqa` (plain GQA/MHA) | Supported. These backends carry no layerwise calls of their own; the per-layer load and save hooks come from vLLM's `unified_attention_with_output` wrapper, which every backend reached through the core `Attention` layer passes through |
 
 **Cache layout**
 

@@ -18,7 +18,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_sharded_mamba_group_ids,
-    infer_layerwise_attention_hooks,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -60,13 +59,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             raise ValueError(
                 f"Backend {backend_name!r} does not support layerwise KV pooling: "
                 f"unsupported layerwise_data_plane={self.layerwise_data_plane!r}"
-            )
-        if use_layerwise and infer_layerwise_attention_hooks(vllm_config.model_config, kv_cache_config) is False:
-            raise ValueError(
-                "use_layerwise=true is not supported for this model: every KV cache "
-                "group uses the plain GQA/MHA attention path (attention_v1 family), "
-                "which has no layerwise hooks, so layerwise pooling would never "
-                "transfer any KV. See the layerwise support matrix in the docs."
             )
         self.use_block_key_layerwise = use_layerwise and self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = use_layerwise and self.layerwise_data_plane == "gva"

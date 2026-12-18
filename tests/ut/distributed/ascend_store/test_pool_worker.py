@@ -525,14 +525,6 @@ class TestLayerwiseConfigContract(unittest.TestCase):
                 extra_config={"backend": "memcache", "prefill_dcp_size": 2},
             )
 
-    def test_identified_plain_attention_model_rejected(self):
-        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker"
-        with (
-            patch(f"{module}.infer_layerwise_attention_hooks", return_value=False),
-            self.assertRaisesRegex(ValueError, "no layerwise hooks"),
-        ):
-            make_worker(self, use_layerwise=True)
-
 
 class TestPCPPoolWorker(unittest.TestCase):
     def test_discard_partial_chunks_false_is_accepted_by_scheduler_and_worker(self):

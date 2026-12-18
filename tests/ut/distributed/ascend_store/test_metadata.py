@@ -35,9 +35,6 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
-    infer_layerwise_attention_hooks,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerPoolKey,
     masked_block_runs,
@@ -1083,31 +1080,3 @@ class TestInferDcpMismatchInfo(unittest.TestCase):
                     infer_dcp_mismatch_info(kv_role, extra_config, local_dcp, local_pcp),
                     expected,
                 )
-
-    def test_infer_layerwise_attention_hooks(self):
-        def model(use_mla=False, index_topk=None, architectures=("Qwen3ForCausalLM",)):
-            hf_text = SimpleNamespace(index_topk=index_topk) if index_topk else SimpleNamespace()
-            hf = SimpleNamespace(architectures=list(architectures)) if architectures else SimpleNamespace()
-            return SimpleNamespace(use_mla=use_mla, hf_text_config=hf_text, hf_config=hf)
-
-        attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
-        state = LegacyMambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.int8,), mamba_cache_mode="align")
-        plain = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["model.layers.0.attn"], attention)])
-        hybrid = SimpleNamespace(
-            kv_cache_groups=[
-                KVCacheGroupSpec(["model.layers.0.attn"], attention),
-                KVCacheGroupSpec(["model.layers.1.state"], state),
-            ]
-        )
-        cases = [
-            ("mla", model(use_mla=True), plain, True),
-            ("sparse indexer", model(index_topk=32), plain, True),
-            ("hybrid recurrent groups", model(), hybrid, True),
-            ("identified plain attention", model(), plain, False),
-            ("mocked model without architectures", model(architectures=None), plain, None),
-            ("no cache groups", model(), SimpleNamespace(kv_cache_groups=[]), None),
-            ("no cache config", model(), None, None),
-        ]
-        for name, model_config, kv_cache_config, expected in cases:
-            with self.subTest(case=name):
-                self.assertEqual(infer_layerwise_attention_hooks(model_config, kv_cache_config), expected)

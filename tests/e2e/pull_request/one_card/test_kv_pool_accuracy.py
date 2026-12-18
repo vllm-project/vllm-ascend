@@ -50,38 +50,7 @@ def _server_args(port: int, kv_transfer_config: dict | None = None) -> list[str]
     return args
 
 
-@wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_memcache_layerwise_rejected_for_plain_attention_model() -> None:
-    """Plain-GQA models have no layerwise hooks, so startup must reject them.
-
-    Before the rejection, `use_layerwise=true` on this model silently never
-    transferred any KV (the per-layer hooks that drive layerwise loads and
-    saves are only wired for MLA/SFA/DSA and hybrid-model backends), so an
-    output-equality check against the uncached baseline passed vacuously.
-    """
-    port = get_open_port()
-    transfer_config = {
-        "kv_connector": "AscendStoreConnector",
-        "kv_role": "kv_both",
-        "kv_connector_extra_config": {
-            "lookup_rpc_port": "0",
-            "backend": "memcache",
-            "use_layerwise": True,
-        },
-    }
-    with (
-        pytest.raises(RuntimeError),
-        RemoteOpenAIServer(
-            maybe_model_redirect(MODEL),
-            _server_args(port, transfer_config),
-            server_port=port,
-            auto_port=False,
-        ),
-    ):
-        pass
-
-
-@pytest.mark.parametrize("use_layerwise", [False], ids=["non-layerwise"])
+@pytest.mark.parametrize("use_layerwise", [False, True], ids=["non-layerwise", "layerwise"])
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_memcache_kv_pool_matches_uncached_output(tmp_path, use_layerwise: bool) -> None:
     """Generated text must match the uncached baseline with the pool enabled."""
