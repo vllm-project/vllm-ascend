@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
+
 from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
 from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import (
@@ -249,7 +250,9 @@ def _agree_complete_plan(
             ]
         except Exception as exc:
             local_error = _format_error(exc)
-    check_complete_plan_agreement(group, source_digest, dst_mesh, placements, local_error)
+    # Peer selection changes the wire pairing even when all tensor layouts match.
+    digest = f"{source_digest}:hccl-stable-peers-v1"
+    check_complete_plan_agreement(group, digest, dst_mesh, placements, local_error)
     return pieces
 
 
