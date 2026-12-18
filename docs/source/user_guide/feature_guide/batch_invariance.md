@@ -183,7 +183,7 @@ for output in outputs:
 
 ## Scheduling Limitations
 
-Chunked prefill, prefix caching, and request preemption (eviction and recomputation) are not supported with batch invariance.
+Outside the experimental Qwen4 path below, chunked prefill, prefix caching, and request preemption (eviction and recomputation) are not supported with batch invariance.
 
 These scheduling features are not disabled automatically. You must explicitly disable chunked prefill and prefix caching in your configuration, and pair the chunked prefill disabling with a KV cache block size of 128 — pass `--block-size 128` together with `--no-enable-chunked-prefill` when starting the server, or `block_size=128` together with `enable_chunked_prefill=False` for offline inference — as shown in the examples above.
 
@@ -194,6 +194,20 @@ Request preemption is triggered when the KV cache runs out: the preempted reques
 - Increase `--gpu-memory-utilization` to leave more memory for the KV cache.
 
 Use the startup logs (`NPU KV cache size` and `Maximum concurrency for ... tokens per request`) to size your workload against the KV cache capacity, and watch the engine stats: `NPU KV cache usage` approaching 100% signals imminent preemption. See the [preemption FAQ](../../faqs.md#22-why-does-tpot-increase-drastically-as-concurrency-grows) for details.
+
+### Experimental Qwen4 scheduling support
+
+Set `VLLM_BATCH_INVARIANT=1` before importing the model. The constructor decorator selects an adapter by checkpoint architecture. For the 40-layer Qwen4-35B-A3B BF16 model on Ascend 950, the adapter replaces the Gated Delta Network (GDN) prefill operator and the generic block sparse attention (GBSA) operator on eligible instances. The decode recurrence and fixed-width attention tiles can increase prefill latency.
+
+The Qwen4 path reuses the per-request prefill indexer for both small and large compressed-key pages. The packed attention operator orders selected key/value blocks logically and requires CANN GBSA v8 metadata. The last partial tile repeats a live row for padding and discards the extra outputs.
+
+Use BF16 weights and cache without speculative decoding, context parallelism, HiSparse or internal GDN prefill checkpoints. Run the four-card end-to-end tests from the repository root. Set `VLLM_TEST_QWEN4_MODEL` to a local checkpoint path if the default model ID is unavailable.
+
+```bash
+VLLM_BATCH_INVARIANT=1 pytest -v tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen4.py
+```
+
+The cases compare token IDs and selected FP32 log probabilities across batch sizes, prompt replay, chunked prefill, mixed requests, prefix hits, and preemption with recomputation. They use one engine and do not exercise cross-engine cache transfer.
 
 ## Tested Models
 

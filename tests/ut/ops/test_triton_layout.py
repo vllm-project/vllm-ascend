@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[3]
-_TRITON_PREFIX = "vllm_ascend.ops.triton"
+_TRITON_PREFIXES = ("vllm_ascend.ops.triton", "vllm_ascend.ops.batch_invariant")
 
 
 def test_triton_import_targets_exist():
@@ -22,7 +22,7 @@ def test_triton_import_targets_exist():
                 else:
                     continue
                 for module in modules:
-                    if module != _TRITON_PREFIX and not module.startswith(_TRITON_PREFIX + "."):
+                    if not any(module == prefix or module.startswith(prefix + ".") for prefix in _TRITON_PREFIXES):
                         continue
                     target = _ROOT.joinpath(*module.split("."))
                     if not target.with_suffix(".py").is_file() and not (target / "__init__.py").is_file():

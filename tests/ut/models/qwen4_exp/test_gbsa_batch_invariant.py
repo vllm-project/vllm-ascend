@@ -3,6 +3,7 @@
 
 import ast
 import runpy
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -165,10 +166,11 @@ def test_packing_preserves_values_under_page_relocation_and_batch_permutation(dt
     torch.testing.assert_close(backing, original, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("mode", ["native", "packed", "fixed_packed"])
 @pytest.mark.parametrize("precomputed", [False, True])
 @pytest.mark.parametrize("rows", [1, 32, 33, 65])
-def test_adapter_routes_all_rows_and_uses_matching_metadata(enabled, precomputed, rows):
+def test_adapter_routes_all_rows_and_uses_matching_metadata(mode, precomputed, rows):
+    enabled = mode != "native"
     namespace = load_cpu_adapter(enabled)
     calls = []
     metadata = make_metadata()
@@ -217,7 +219,11 @@ def test_adapter_routes_all_rows_and_uses_matching_metadata(enabled, precomputed
     compact = torch.tensor([1, 0, -1, -1, -1], dtype=torch.int32).repeat(rows, 1)
     lengths = torch.full((rows,), 9, dtype=torch.int32)
     output = torch.full_like(query, float("nan"))
-    result = namespace["qsa_gbsa_attention"](
+    dispatch = namespace["qsa_gbsa_attention"]
+    if mode == "fixed_packed":
+        fixed = runpy.run_path(str(ROOT / "vllm_ascend/ops/batch_invariant/gbsa.py"))
+        dispatch = partial(fixed["batch_invariant_gbsa"], dispatch)
+    result = dispatch(
         query,
         backing[:, 0],
         backing[:, 1],
@@ -232,7 +238,10 @@ def test_adapter_routes_all_rows_and_uses_matching_metadata(enabled, precomputed
     assert result is output
     expected = query + backing[table[:, 0].long(), 1, 4, 0, 0][:, None, None]
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
-    assert calls == ([min(32, rows - start) for start in range(0, rows, 32)] if enabled else [rows])
+    expected_calls = [min(32, rows - start) for start in range(0, rows, 32)] if enabled else [rows]
+    if mode == "fixed_packed":
+        expected_calls[-1] = 32
+    assert calls == expected_calls
     assert len(generated) == (0 if precomputed and not enabled else len(calls))
     if prepared is not None:
         torch.testing.assert_close(prepared, metadata, rtol=0, atol=0)

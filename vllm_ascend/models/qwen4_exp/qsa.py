@@ -1397,7 +1397,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         prepared = None if reuse_selection else getattr(attn_metadata, field, None)
         if prepared is not None:
             metadata["prepared_metadata"] = prepared
-        result = qsa_gbsa_attention(
+        gbsa_op = getattr(self, "gbsa_op", qsa_gbsa_attention)
+        result = gbsa_op(
             query,
             key_cache,
             value_cache,
@@ -1907,7 +1908,7 @@ class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
         block_size = self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
             return AscendQSACompressedKeyBackend
-        return super().get_attn_backend()
+        return getattr(self, "small_page_backend", None) or super().get_attn_backend()
 
 
 def _customize_qsa_indexer_spec(cls: type[AttentionBackend], spec: AttentionSpec) -> AttentionSpec:

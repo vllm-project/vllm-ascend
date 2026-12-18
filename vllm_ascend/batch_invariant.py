@@ -17,6 +17,8 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
+from functools import wraps
+from importlib import import_module
 
 import torch
 import torch_npu
@@ -29,14 +31,14 @@ torch_sum = torch.sum
 
 
 if HAS_TRITON:
-    from vllm_ascend.ops.triton.batch_invariant.matmul import (
+    from vllm_ascend.ops.batch_invariant.softmax import softmax_batch_invariant
+    from vllm_ascend.ops.batch_invariant.triton.matmul import (
         addmm_batch_invariant,
         bmm_batch_invariant,
         linear_batch_invariant,
         matmul_batch_invariant,
         mm_batch_invariant,
     )
-    from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 
 
 try:
@@ -162,7 +164,7 @@ def enable_batch_invariant_mode():
     # patch npu_add_rms_norm to ensure batch invariance.
     torch_npu.npu_add_rms_norm = add_rms_norm
 
-    # Register operators only implemented in triton.
+    # Preserve the existing registration set when Triton is available.
     if HAS_TRITON:
         _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, "NPU")
@@ -224,3 +226,25 @@ def init_batch_invariance():
                 "Batch-invariant mode requested but Triton or AscendC batch-invariant "
                 "ops is not available.skipping batch-invariant initialization."
             )
+
+
+# Match the checkpoint architecture, never a path or a served-model alias.
+_MODEL_ADAPTERS = {"Qwen4MoeForConditionalGeneration": "qwen4_exp"}
+
+
+def batch_invariant(init):
+    """Select a model's operators once, leaving native constructors intact when disabled."""
+    if not envs.VLLM_BATCH_INVARIANT:
+        return init
+
+    @wraps(init)
+    def initialize(self, *, vllm_config, **kwargs):
+        init(self, vllm_config=vllm_config, **kwargs)
+        architectures = getattr(vllm_config.model_config.hf_config, "architectures", None)
+        for arch in architectures or ():
+            adapter = _MODEL_ADAPTERS.get(arch)
+            if adapter is not None:
+                import_module(f"vllm_ascend.models.{adapter}.batch_invariant").install(self, vllm_config)
+                break
+
+    return initialize
