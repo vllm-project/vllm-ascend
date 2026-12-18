@@ -177,20 +177,6 @@ def test_metadata_builder_keeps_decode_capture_on_gbsa(builder, monkeypatch):
     assert not hasattr(captured, "qsa_request_cu_q")
 
 
-@pytest.mark.parametrize("capture", [False, True])
-def test_batch_invariant_uses_token_rows_for_mixed_prefill_and_capture(builder, monkeypatch, capture):
-    monkeypatch.setattr(qsa, "use_batch_invariant_attention", lambda _: True)
-    common = _common([1, 1] if capture else [1, 33], pad_size=2 if capture else -1)
-    common.is_prefilling = torch.tensor([False, not capture])
-    meta = builder.build_for_cudagraph_capture(common) if capture else builder.build(0, common)
-    assert meta.block_table is common.block_table_tensor
-    assert meta.qsa_request_plan is None
-    assert meta.qsa_request_cu_q is None
-    assert meta.qsa_batch_invariant
-    assert getattr(meta, "qsa_graph_query_offsets", None) is None
-    assert not meta.qsa_qli_decode
-
-
 def test_metadata_builder_uses_phase_flags_for_prefill(builder):
     common = _common([4096], prefill=True, pad_size=4096)
     meta = builder.build(0, common)

@@ -2,11 +2,12 @@
 """CPU checks for packed recurrent state ownership across scheduler steps."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from vllm_ascend.attention import gdn_recurrent as gdn
+from vllm_ascend.ops.batch_invariant import gdn
 
 
 class TestRecurrentPrefill(unittest.TestCase):
@@ -74,3 +75,38 @@ class TestRecurrentPrefill(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one state slot"):
             self.run_rows([1], [0, 1], [3], [False, True])
         self.assertTrue(torch.all(self.state == -99))
+
+    def test_mixed_decode_and_cold_prefill_use_distinct_states(self):
+        self.state[3] = 7
+        layer = SimpleNamespace(
+            prefix="layer",
+            kv_cache=(None, self.state),
+            head_k_dim=128,
+            head_v_dim=128,
+            A_log=torch.zeros(1),
+            dt_bias=torch.zeros(1),
+        )
+        meta = SimpleNamespace(
+            num_prefills=1,
+            num_actual_tokens=4,
+            num_decode_tokens=1,
+            non_spec_query_start_loc=torch.tensor([0, 1, 4]),
+            non_spec_state_indices_tensor=torch.tensor([3, 6]),
+            has_initial_state=torch.tensor([True, False]),
+        )
+        values = torch.tensor([2, 4, 5, 6], dtype=torch.bfloat16).reshape(1, 4, 1)
+        out = torch.full((5, 1), -1.0)
+        with (
+            patch.multiple(
+                gdn.gdn,
+                get_forward_context=lambda: SimpleNamespace(attn_metadata={"layer": meta}),
+                wait_for_kv_layer_from_connector=lambda *args: None,
+                maybe_save_kv_layer_to_connector=lambda *args: None,
+                _supports_fused_recurrent_gdn=lambda: True,
+            ),
+            patch.object(gdn, "_convolve", return_value=(values, values, values)),
+        ):
+            gdn.prefill_core(layer, values[0], values[0], values[0], out)
+        self.assertEqual(out.flatten().tolist(), [9, 4, 9, 15, -1])
+        self.assertEqual(self.state[3].item(), 9)
+        self.assertEqual(self.state[6].item(), 15)

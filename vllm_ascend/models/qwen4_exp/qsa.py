@@ -116,13 +116,12 @@ from .c8_formats import (
     validate_qsa_format_hardware_support,
 )
 from .cache_config import is_qsa_hisparse_enabled
-from .capabilities import use_batch_invariant_attention, use_qsa_hotpath
+from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
     MXFP8_HEAD_DIM,
-    batch_invariant_gbsa,
     qsa_gbsa_attention,
     qsa_int8_c8_attention,
     resolve_qsa_kv_layout,
@@ -1356,18 +1355,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 layer=layer,
                 attn_metadata=attn_metadata,
             )
-        if getattr(attn_metadata, "qsa_batch_invariant", False):
-            return batch_invariant_gbsa(
-                query[:num_tokens],
-                key_cache,
-                value_cache,
-                compact_indices,
-                attn_metadata.block_table,
-                token_to_req[:num_tokens],
-                logical_positions[:num_tokens],
-                seq_lens,
-                output[:num_tokens],
-            )
         query = query[:num_tokens]
         metadata: dict[str, Any] = {}
         if kv_format.is_mx:
@@ -1681,14 +1668,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                             metadata.qsa_dcp_prefill_views.append((reqs, view, plan))
             return metadata
         metadata.qsa_request_plan = None
-        if use_batch_invariant_attention(self.vllm_config) and not self.uses_quantized_cache():
-            # A replayed decode token may now be part of a multi-token prefill.
-            # Use one GBSA row per token, with visibility derived from its logical
-            # position and the current block table, even during graph capture.
-            metadata.qsa_batch_invariant = True
-            metadata.qsa_qli_decode = False
-            metadata.qsa_request_cu_q = None
-            return metadata
         metadata.qsa_qli_decode = for_capture
         if pcp_context is None and (for_capture or full_graph_mode):
             if for_capture:
@@ -1893,46 +1872,16 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
     return bool(cache_config is not None and getattr(cache_config, "user_specified_block_size", False))
 
 
-class _BatchInvariantBackend:
-    """Expose support only on the backends selected by the BF16 BI path."""
-
-    @classmethod
-    def supports_batch_invariance(cls) -> bool:
-        return True
-
-
-class _BatchInvariantQSA(_BatchInvariantBackend, AscendQSABackend):
-    pass
-
-
-class _BatchInvariantIndexer(_BatchInvariantBackend, QSAIndexerBackend):
-    pass
-
-
-class _BatchInvariantCompressedKey(_BatchInvariantBackend, AscendQSACompressedKeyBackend):
-    pass
-
-
-class AscendQSARawKeyCache(QSARawKeyCache):
-    def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
-        self.batch_invariant = use_batch_invariant_attention(vllm_config)
-        super().__init__(vllm_config=vllm_config, **kwargs)
-
-    def get_attn_backend(self) -> type[AttentionBackend]:
-        return _BatchInvariantIndexer if self.batch_invariant else super().get_attn_backend()
-
-
 class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
-        self.batch_invariant = use_batch_invariant_attention(vllm_config)
         super().__init__(vllm_config=vllm_config, **kwargs)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         block_size = self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
-            return _BatchInvariantCompressedKey if self.batch_invariant else AscendQSACompressedKeyBackend
-        return _BatchInvariantIndexer if self.batch_invariant else super().get_attn_backend()
+            return AscendQSACompressedKeyBackend
+        return super().get_attn_backend()
 
 
 def _customize_qsa_indexer_spec(cls: type[AttentionBackend], spec: AttentionSpec) -> AttentionSpec:
@@ -1948,7 +1897,6 @@ def _customize_qsa_indexer_spec(cls: type[AttentionBackend], spec: AttentionSpec
 
 
 upstream_indexer.apply_qsa_rope = apply_qsa_rope
-upstream_indexer.QSARawKeyCache = AscendQSARawKeyCache
 upstream_indexer.QSACompressedKeyCache = AscendQSACompressedKeyCache
 upstream_qsa.QSAIndexer = AscendQSAIndexer
 upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
@@ -2151,8 +2099,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         super().__init__(**super_kwargs)
 
         self.vllm_config = vllm_config
-        if use_batch_invariant_attention(vllm_config):
-            self.attn_backend = _BatchInvariantQSA
         if use_dcp and self.indexer.compress_ratio != GBSA_COMPRESS_RATIO:
             raise ValueError(f"QSA DCP GBSA requires compression ratio {GBSA_COMPRESS_RATIO}")
         self.is_mtp_qsa = "mtp" in prefix.split(".")

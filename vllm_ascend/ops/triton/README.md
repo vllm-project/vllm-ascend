@@ -89,10 +89,10 @@ calls shared normalization, activation and attention-gate operators directly.
 | [dcp/dcp_jit.py](dcp/dcp_jit.py) | DCP compile-only JIT owners |
 | [dcp/dcp_warmup.py](dcp/dcp_warmup.py) | SFA/MLA DCP owner registration and key coverage |
 | [attention_update.py](attention_update.py) | Model/attention primitive or shared utility |
-| [batch_invariant/matmul.py](batch_invariant/matmul.py) | Batch-invariant operations |
-| [batch_invariant/mean.py](batch_invariant/mean.py) | Batch-invariant operations |
-| [batch_invariant/rmsnorm.py](batch_invariant/rmsnorm.py) | Batch-invariant operations |
-| [batch_invariant/softmax.py](batch_invariant/softmax.py) | Batch-invariant operations |
+| [batch_invariant/triton/matmul.py](../batch_invariant/triton/matmul.py) | Batch-invariant operations |
+| [batch_invariant/triton/mean.py](../batch_invariant/triton/mean.py) | Batch-invariant operations |
+| [batch_invariant/triton/rmsnorm.py](../batch_invariant/triton/rmsnorm.py) | Batch-invariant operations |
+| [batch_invariant/softmax.py](../batch_invariant/softmax.py) | Batch-invariant operations |
 | [build_window_indices.py](build_window_indices.py) | Model/attention primitive or shared utility |
 | [c2_ring_metadata.py](c2_ring_metadata.py) | Model/attention primitive or shared utility |
 | [compressor/compressor_triton.py](compressor/compressor_triton.py) | Model compression |

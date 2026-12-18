@@ -351,17 +351,6 @@ class AscendPLELayer(Qwen4ExpPLELayer):
         return AscendPLEBackend
 
 
-class _BatchInvariantPLEBackend(AscendPLEBackend):
-    @classmethod
-    def supports_batch_invariance(cls) -> bool:
-        return True
-
-
-class BatchInvariantPLELayer(AscendPLELayer):
-    def get_attn_backend(self) -> type[AscendPLEBackend]:
-        return _BatchInvariantPLEBackend
-
-
 class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMetadataBuilder):
     pass
 

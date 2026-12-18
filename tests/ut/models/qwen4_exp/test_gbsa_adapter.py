@@ -11,25 +11,6 @@ from vllm_ascend.models.qwen4_exp import gbsa
 from vllm_ascend.models.qwen4_exp.cache_config import make_qsa_kernel_page_cache
 
 
-@pytest.mark.parametrize("rows", [1, 31, 32, 33, 65])
-def test_batch_invariant_gbsa_keeps_logical_rows_across_tiles(monkeypatch, rows):
-    def attention(q, k, v, ids, pages, req, pos, lengths, dest):
-        assert len(q) == len(ids) == len(req) == len(pos) == 32
-        assert torch.equal(ids[:, 0], pos)
-        assert torch.equal(req, pos % 2)
-        dest[:, 0, 0] = q[:, 0, 0] + pages[req, 0] + lengths[req]
-
-    monkeypatch.setattr(gbsa, "qsa_gbsa_attention", attention)
-    pos = torch.arange(rows)
-    q = pos.float().reshape(-1, 1, 1)
-    cache = torch.empty(0)
-    table = torch.tensor([[7], [2]])
-    lengths = torch.tensor([101, 103])
-    out = torch.empty_like(q)
-    gbsa.batch_invariant_gbsa(q, cache, cache, pos[:, None], table, pos % 2, pos, lengths, out)
-    assert torch.equal(out.flatten(), pos + torch.where(pos % 2 == 0, 108, 105))
-
-
 @pytest.fixture
 def gbsa_ops(monkeypatch):
     metadata = Mock(return_value=torch.empty(0))

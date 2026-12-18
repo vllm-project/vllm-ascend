@@ -44,7 +44,6 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
-from vllm_ascend.attention.gdn_recurrent import recurrent_prefill
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -1218,10 +1217,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_checkpoint_prefill = (
                 getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
             )
-            use_recurrent_prefill = getattr(self, "use_batch_invariant_prefill", False)
             supports_fused_prefill = (
                 query_non_spec.dtype == torch.bfloat16
-                and not use_recurrent_prefill
                 and not use_checkpoint_prefill
                 and (head_sharded_pcp or get_pcp_group().world_size == 1)
             )
@@ -1232,10 +1229,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL_CHUNK32
             )
-            if use_recurrent_prefill and fuse_recurrent:
-                # The decode kernel fuses both gate transforms and Q/K normalization.
-                g_non_spec, beta_non_spec = a_non_spec.unsqueeze(0), b_non_spec.unsqueeze(0)
-            elif not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
+            if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
                 # decode, prefill reuses the suffix of the ordinary gates.
                 assert g_non_spec is not None and beta_non_spec is not None
@@ -1262,23 +1256,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             # Keep the same numerical recurrence on cold requests and
             # cache-hit tails, even when the tail creates no new checkpoint.
-            if use_recurrent_prefill:
-                if not fuse_recurrent:
-                    query_non_spec = l2norm_fwd(query_non_spec.contiguous())
-                    key_non_spec = l2norm_fwd(key_non_spec.contiguous())
-                core_attn_out_non_spec = recurrent_prefill(
-                    query_non_spec,
-                    key_non_spec,
-                    value_non_spec,
-                    g_non_spec,
-                    beta_non_spec,
-                    prefill_query_start_loc,
-                    prefill_state_indices,
-                    prefill_has_initial_state,
-                    ssm_state,
-                    **recurrent_fusion_kwargs,
-                )
-            elif use_checkpoint_prefill:
+            if use_checkpoint_prefill:
                 initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
                 core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
                     self,

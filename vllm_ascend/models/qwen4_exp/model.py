@@ -29,6 +29,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.batch_invariant import batch_invariant
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -50,9 +51,8 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 )
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
-from .capabilities import use_batch_invariant_attention
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
-from .ple import AscendPCPPLELayer, AscendPLELayer, BatchInvariantPLELayer, patch_upstream_ple_short_conv
+from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
 
@@ -121,8 +121,6 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
     # the layer in the static forward context.
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
-    if use_batch_invariant_attention(vllm_config):
-        return BatchInvariantPLELayer(config, vllm_config=vllm_config, **kwargs)
     if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
         return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
     return Qwen4ExpPLELayer(config, vllm_config=vllm_config, **kwargs)
@@ -151,6 +149,7 @@ def filter_skipped_qsa_scales(
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
+    @batch_invariant("qwen4")
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
@@ -179,20 +178,10 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
         # instead of slicing/copying it again in every CausalConv1d call.
-        batch_invariant = use_batch_invariant_attention(vllm_config)
-        if batch_invariant:
-            # Keep mix and combine on the same upstream implementation. The
-            # fused residual path selects different kernels based on row count.
-            for module in self.modules():
-                if isinstance(module, AscendTextGatedResidual):
-                    module._textgr_enabled = False
         for layer in model_layers:
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
-                layer.linear_attn.use_batch_invariant_prefill = batch_invariant
-                if batch_invariant and getattr(layer.linear_attn, "_ascend_internal_checkpoint_enabled", False):
-                    raise ValueError("Qwen4 batch invariance requires gdn_internal_prefill_checkpoints=False")
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 

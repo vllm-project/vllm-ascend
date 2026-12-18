@@ -197,6 +197,10 @@ Use the startup logs (`NPU KV cache size` and `Maximum concurrency for ... token
 
 ### Experimental Qwen4 scheduling check
 
+Set the environment variable before importing the model. The `@batch_invariant("qwen4")` decorator in `vllm_ascend/batch_invariant.py` selects the operators at model construction. With the flag off, the decorator returns the original constructor. With the flag on, only eligible model instances receive the operator bindings.
+
+The operator package is `vllm_ascend.ops.batch_invariant`. Import `matmul`, `mean`, and `rmsnorm` from its `triton` subpackage. The `softmax`, `gdn`, and `gbsa` modules live directly in the operator package.
+
 For the 40-layer Qwen4-35B-A3B BF16 model on Ascend 950, `VLLM_BATCH_INVARIANT=1` selects the decode recurrence for Gated Delta Network (GDN) prefill and uses one logical query per attention row. A token replayed during prefill then follows the same attention path as a decoded token. This can increase prefill latency.
 
 Use the unquantized model and BF16 cache, without speculative decoding, context parallelism, HiSparse, or internal GDN prefill checkpoints. The check uses text inputs, eager execution, and tensor parallelism of four. From the repository root, run:

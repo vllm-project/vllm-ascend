@@ -17,6 +17,8 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
+from functools import cache, wraps
+from types import MethodType
 
 import torch
 import torch_npu
@@ -29,14 +31,14 @@ torch_sum = torch.sum
 
 
 if HAS_TRITON:
-    from vllm_ascend.ops.triton.batch_invariant.matmul import (
+    from vllm_ascend.ops.batch_invariant.softmax import softmax_batch_invariant
+    from vllm_ascend.ops.batch_invariant.triton.matmul import (
         addmm_batch_invariant,
         bmm_batch_invariant,
         linear_batch_invariant,
         matmul_batch_invariant,
         mm_batch_invariant,
     )
-    from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 
 
 try:
@@ -162,7 +164,7 @@ def enable_batch_invariant_mode():
     # patch npu_add_rms_norm to ensure batch invariance.
     torch_npu.npu_add_rms_norm = add_rms_norm
 
-    # Register operators only implemented in triton.
+    # Preserve the existing registration set when Triton is available.
     if HAS_TRITON:
         _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, "NPU")
@@ -224,3 +226,111 @@ def init_batch_invariance():
                 "Batch-invariant mode requested but Triton or AscendC batch-invariant "
                 "ops is not available.skipping batch-invariant initialization."
             )
+
+
+def _supports_qwen4_bi(config) -> bool:
+    """Keep QSA and GDN on the same scheduling-independent path."""
+    from vllm_ascend.device.device_config import is_950
+
+    if not is_950():
+        return False
+    model = config.model_config
+    return (
+        "Qwen4MoeForConditionalGeneration" in (model.hf_config.architectures or ())
+        and model.hf_text_config.num_hidden_layers == 40
+        and model.dtype == torch.bfloat16
+        and model.quantization is None
+        and config.cache_config.cache_dtype in ("auto", "bfloat16")
+        and config.speculative_config is None
+        and config.parallel_config.prefill_context_parallel_size == 1
+        and config.parallel_config.decode_context_parallel_size == 1
+        and config.attention_config.hisparse_config is None
+    )
+
+
+@cache
+def _bi_cache_backend(base):
+    """Keep a stable backend class per cache layout without patching the base."""
+
+    class BatchInvariantCacheBackend(base):
+        @classmethod
+        def supports_batch_invariance(cls) -> bool:
+            return True
+
+    # vLLM groups cache backends by qualified name as well as by cache spec.
+    BatchInvariantCacheBackend.__name__ = f"BatchInvariant{base.__name__}"
+    BatchInvariantCacheBackend.__qualname__ = BatchInvariantCacheBackend.__name__
+    return BatchInvariantCacheBackend
+
+
+def _index_backend(layer):
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    # Preserve compressed-key page negotiation which happens after __init__.
+    backend = type(layer).get_attn_backend(layer)
+    if backend in (qsa.QSAIndexerBackend, qsa.AscendQSACompressedKeyBackend):
+        return _bi_cache_backend(backend)
+    return backend
+
+
+def _ple_backend(layer):
+    from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend
+
+    return _bi_cache_backend(AscendPLEBackend)
+
+
+def _install_qwen4_ops(model, config):
+    if not _supports_qwen4_bi(config):
+        return
+
+    from vllm_ascend.models.qwen4_exp import ple, qsa
+    from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
+    from vllm_ascend.ops.batch_invariant.gbsa import BatchInvariantQSABackend, dispatch_qsa
+    from vllm_ascend.ops.batch_invariant.gdn import prefill_core
+
+    # Some vLLM versions patch the upstream GDN class in place. Use the
+    # decoder's actual attention owner rather than testing its subclass.
+    for block in model.layers[model.start_layer : model.end_layer]:
+        if hasattr(block, "linear_attn"):
+            layer = block.linear_attn
+            if getattr(layer, "_ascend_internal_checkpoint_enabled", False):
+                raise ValueError("Qwen4 batch invariance requires gdn_internal_prefill_checkpoints=False")
+            layer._forward_core = MethodType(prefill_core, layer)
+    for layer in model.modules():
+        if isinstance(layer, qsa.AscendQwen4ExpQSAAttention):
+            if layer.qsa_kv_format is not qsa.QSAKVCacheFormat.BF16:
+                raise ValueError("Qwen4 batch invariance requires BF16 QSA cache pages")
+            layer.attn_backend = BatchInvariantQSABackend
+            layer.impl._dispatch_qsa = MethodType(dispatch_qsa, layer.impl)
+            for cache in (layer.indexer.raw_key_cache, layer.indexer.compressed_key_cache):
+                cache.get_attn_backend = MethodType(_index_backend, cache)
+        elif isinstance(layer, ple.Qwen4ExpPLELayer):
+            layer.get_attn_backend = MethodType(_ple_backend, layer)
+        elif isinstance(layer, AscendTextGatedResidual):
+            # Both mix and combine must use upstream injection logits.
+            layer._textgr_enabled = False
+
+
+_MODEL_OPS = {"qwen4": _install_qwen4_ops}
+
+
+def batch_invariant(model_name: str):
+    """Select model-specific operators once, before the first forward.
+
+    The disabled path returns the exact original constructor. No per-token
+    checks or model-specific operator imports are needed on that path.
+    """
+    install = _MODEL_OPS[model_name]
+
+    def decorate(init):
+        if not envs.VLLM_BATCH_INVARIANT:
+            return init
+
+        @wraps(init)
+        def initialize(self, *, vllm_config, **kwargs):
+            init(self, vllm_config=vllm_config, **kwargs)
+            install(self, vllm_config)
+
+        return initialize
+
+    return decorate

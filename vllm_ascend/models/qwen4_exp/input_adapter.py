@@ -266,7 +266,6 @@ class Qwen4ExpPreparedInputAdapter:
             # HiSparse prepares GBSA against the pages produced by the connector.
             if (
                 getattr(main, "qsa_request_plan", None) is None
-                and not getattr(main, "qsa_batch_invariant", False)
                 and getattr(main, "c8_prefill_kv_length", None) is None
                 and getattr(layer, "hisparse_cache", None) is None
             ):

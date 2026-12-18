@@ -6,7 +6,8 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.batch_invariant.matmul import (
+from vllm_ascend.ops.batch_invariant.softmax import softmax_batch_invariant
+from vllm_ascend.ops.batch_invariant.triton.matmul import (
     addmm_batch_invariant,
     bmm_batch_invariant,
     linear_batch_invariant,
@@ -15,9 +16,8 @@ from vllm_ascend.ops.triton.batch_invariant.matmul import (
     matmul_persistent,
     mm_batch_invariant,
 )
-from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant, mean_dim
-from vllm_ascend.ops.triton.batch_invariant.rmsnorm import rms_norm
-from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
+from vllm_ascend.ops.batch_invariant.triton.mean import mean_batch_invariant, mean_dim
+from vllm_ascend.ops.batch_invariant.triton.rmsnorm import rms_norm
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 SEED = 42
