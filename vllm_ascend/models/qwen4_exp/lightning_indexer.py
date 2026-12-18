@@ -440,26 +440,56 @@ def qsa_select_paged_tokens_lightning_v2(
     metadata_op = ops.quant_lightning_indexer_metadata if quant_mode else ops.lightning_indexer_metadata
     indexer_op = ops.quant_lightning_indexer if quant_mode else ops.lightning_indexer
 
-    metadata = getattr(attn_metadata, field, None)
-    prepared_rows = (
-        attn_metadata.num_actual_tokens
-        if int8_quantized
-        else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
-    )
-    if metadata is None or rows != prepared_rows:
-        metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
-    groups, _ = indexer_op(
-        q_in,
-        k_in,
-        weights,
-        *quant_args,
-        block_topk,
-        **quant_kwargs,
-        block_table=block_table[:requests],
-        metadata=metadata,
-        return_value=0,
-        **common,
-    )
+    offsets = getattr(attn_metadata, "qsa_bi_prefill_offsets", None)
+    if offsets is not None and not quant_mode:
+        # A shared TND launch can change the BF16 selected set. Isolate the
+        # CANN schedules, but pack and store main KV once in original row order.
+        groups = torch.full((rows, 1, block_topk), -1, device=query.device, dtype=torch.int32)
+        for req, (start, end) in enumerate(zip(offsets, offsets[1:])):
+            end = min(rows, end)
+            if end <= start:
+                continue
+            local = dict(common)
+            local.update(
+                cu_seqlens_q=common["cu_seqlens_q"][req : req + 2] - start,
+                seqused_k=common["seqused_k"][req : req + 1],
+                cmp_residual_k=common["cmp_residual_k"][req : req + 1],
+            )
+            schedule = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=1, **local)
+            selected, _ = indexer_op(
+                q_in[start:end],
+                k_in,
+                weights[start:end],
+                block_topk,
+                block_table=block_table[req : req + 1],
+                metadata=schedule,
+                return_value=0,
+                **local,
+            )
+            groups[start:end].copy_(selected)
+    else:
+        metadata = getattr(attn_metadata, field, None)
+        prepared_rows = (
+            attn_metadata.num_actual_tokens
+            if int8_quantized
+            else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
+        )
+        if metadata is None or rows != prepared_rows:
+            metadata = metadata_op(
+                q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common
+            )
+        groups, _ = indexer_op(
+            q_in,
+            k_in,
+            weights,
+            *quant_args,
+            block_topk,
+            **quant_kwargs,
+            block_table=block_table[:requests],
+            metadata=metadata,
+            return_value=0,
+            **common,
+        )
     pack_args = (
         groups.squeeze(1),
         attn_metadata.logical_positions[:rows],
