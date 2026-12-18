@@ -9,6 +9,8 @@ from vllm.model_executor.models.config import MambaModelConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
 
+from vllm_ascend.utils import vllm_version_is
+
 
 def _get_sparse_index_kpool(model_config) -> int | None:
     """Return the active sparse index-kpool ratio, if configured."""
@@ -86,7 +88,15 @@ def verify_and_update_config(cls, vllm_config) -> None:
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
     index_kpool = _get_sparse_index_kpool(model_config)
-    if index_kpool is not None:
+    # Packed FP4 is sized by this patch only on v0.35.0: its MLA page does not
+    # ask the backend for a row width (vLLM #70960). Newer vLLM reads the width
+    # from AscendSFABackend.customize_spec, so skip the geometry here.
+    skip_fp4_geometry = (
+        index_kpool is not None
+        and not vllm_version_is("0.35.0")
+        and _using_sparse_sfa_fp4(vllm_config, model_config)
+    )
+    if index_kpool is not None and not skip_fp4_geometry:
         parallel_config = vllm_config.parallel_config
         if cache_config.cache_dtype == "auto":
             kv_cache_dtype = model_config.dtype
