@@ -45,6 +45,7 @@ examples and links together.
 | [sample/fill_logprob_token_idx.py](sample/fill_logprob_token_idx.py) | `triton_kernel_overrides.py` | [fill_logprob_token_ids.md](docs/fill_logprob_token_ids.md) |
 | [sample/sampling_mask.py](sample/sampling_mask.py) | `triton_kernel_overrides.py` | [sampling_mask.md](docs/sampling_mask.md) |
 | [sample/thinking_budget.py](sample/thinking_budget.py) | `triton_kernel_overrides.py` | [thinking_budget.md](docs/thinking_budget.md) |
+| [spec_decode/dflash2_grouped_conv.py](spec_decode/dflash2_grouped_conv.py) | `models/qwen3_dflash2.py` | [dflash2_grouped_conv.md](docs/dflash2_grouped_conv.md) |
 | [spec_decode/prepare_dflash_inputs.py](spec_decode/prepare_dflash_inputs.py) | `worker/v2/spec_decode/dflash/speculator.py` | [prepare_dflash_inputs.md](docs/prepare_dflash_inputs.md) |
 | [spec_decode/resample.py](spec_decode/resample.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [resample.md](docs/resample.md) |
 | [spec_decode/suffix_local_scan.py](spec_decode/suffix_local_scan.py) | MRV2 Suffix launch interface | [suffix_local_scan.md](docs/suffix_local_scan.md) |
