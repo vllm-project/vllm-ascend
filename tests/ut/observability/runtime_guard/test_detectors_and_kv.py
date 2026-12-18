@@ -2003,3 +2003,123 @@ def test_spec_acceptance_config_rejects_contradictory_thresholds():
     ok = _runtime_config(low=0.2, high=0.9)
     validate_runtime_config(ok)
     assert ok["detector"]["spec_acceptance"]["low_threshold"] == 0.2
+
+
+def _token_repeat_cfg(tmp_path: Path, name: str, **overrides):
+    """Build an enabled token_repeat RuntimeConfig for hot-reload tests."""
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / f"{name}.json",
+        report_dir=tmp_path / f"{name}_r",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    tr = cfg._data["detector"]["token_repeat"]
+    tr["enabled"] = True
+    tr["window"] = 8
+    tr["repeat_sum_threshold"] = 4
+    tr["min_tokens"] = 3
+    tr["consecutive_hits"] = 1
+    tr.update(overrides)
+    return cfg
+
+
+def _bump_version(cfg) -> None:
+    cfg._version = float(cfg.config_version) + 1e-6
+
+
+def test_token_repeat_ignore_ids_reload_replays_unignored_tokens(tmp_path: Path):
+    """Issue #26870: removing a token from ignore_token_ids must re-score history.
+
+    With token 7 ignored, [7, 7, 7, ...] never scores. After a hot reload
+    that un-ignores 7, the stored cumulative output must be replayed under
+    the new ignore set and produce a repeat incident.
+    """
+    cfg = _token_repeat_cfg(tmp_path, "ignore_removed", ignore_token_ids=[7])
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+
+    for _ in range(12):
+        assert det.check_all([[7]], req_ids=["rep"]) == []
+    assert det._consumed_len["rep"] == 12
+
+    # Hot reload: token 7 is no longer ignored.
+    cfg._data["detector"]["token_repeat"]["ignore_token_ids"] = []
+    _bump_version(cfg)
+    det.refresh_from_config()
+    assert det._states == {}
+    assert det._consumed_len == {}
+    assert det._alerted == set()
+
+    # The next step replays the 12 stored tokens plus the new one → alert.
+    alerts = det.check_all([[7]], req_ids=["rep"])
+    assert len(alerts) == 1
+    assert alerts[0].incident_type == "token_repeat"
+    assert alerts[0].req_id == "rep"
+
+
+def test_token_repeat_ignore_ids_reload_suppresses_newly_ignored_tokens(tmp_path: Path):
+    """Newly ignoring the repeating token must suppress replayed incidents."""
+    cfg = _token_repeat_cfg(tmp_path, "ignore_added")
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+
+    # Repeats of token 7 alert under the empty ignore set.
+    hit = []
+    for _ in range(12):
+        alerts = det.check_all([[7]], req_ids=["rep"])
+        if alerts:
+            hit = alerts
+            break
+    assert len(hit) == 1
+    assert "rep" in det._alerted
+
+    # Hot reload: token 7 becomes ignored; alerted flag and window must reset.
+    cfg._data["detector"]["token_repeat"]["ignore_token_ids"] = [7]
+    _bump_version(cfg)
+    det.refresh_from_config()
+    assert det._states == {}
+    assert det._consumed_len == {}
+    assert det._alerted == set()
+
+    # Replayed history is all ignored now: no incident, no stored content.
+    for _ in range(12):
+        assert det.check_all([[7]], req_ids=["rep"]) == []
+    assert det._states["rep"].content_tokens_seen == 0
+
+
+def test_token_repeat_unchanged_ignore_ids_keeps_state(tmp_path: Path):
+    """A version bump without an ignore_token_ids change must not reset state."""
+    cfg = _token_repeat_cfg(tmp_path, "ignore_same", ignore_token_ids=[9])
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+
+    assert det.check_all([[10, 11, 12]], req_ids=["uniq"]) == []
+    state = det._states["uniq"]
+    consumed = det._consumed_len["uniq"]
+
+    # Same set in a different order: still no invalidation.
+    cfg._data["detector"]["token_repeat"]["ignore_token_ids"] = [9]
+    _bump_version(cfg)
+    det.refresh_from_config()
+    assert det._states["uniq"] is state
+    assert det._consumed_len["uniq"] == consumed
+
+
+def test_token_repeat_invalid_ignore_ids_reload_keeps_previous(tmp_path: Path):
+    """An invalid ignore_token_ids value keeps the previous set and state."""
+    cfg = _token_repeat_cfg(tmp_path, "ignore_invalid", ignore_token_ids=[7])
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+
+    assert det.check_all([[7, 7, 7]], req_ids=["rep"]) == []
+    state = det._states["rep"]
+
+    cfg._data["detector"]["token_repeat"]["ignore_token_ids"] = "not-a-list-of-ints"
+    _bump_version(cfg)
+    det.refresh_from_config()
+    assert det._ignore_token_ids == frozenset({7})
+    assert det._states["rep"] is state
