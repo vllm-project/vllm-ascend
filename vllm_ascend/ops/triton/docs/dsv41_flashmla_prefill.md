@@ -49,8 +49,13 @@
   The operators run as part of prefill outside graph replay.
 - The kernels specialize by tiling, layout, and optional inputs. Request and
   query offsets remain runtime values. The request tile rounds the group size
-  up to a power of two. Packing uses a wider tile for large query chunks with
-  a small number of requests.
+  up to a power of two.
+- For groups of up to 64 requests, whole-row packing reuses request offsets
+  across the 128 SWA columns and each complete block of 128 compressed
+  columns. It requires an unpadded output and a compressed width divisible
+  by 128. Other layouts and larger groups use column tiles.
+- A program packs 64 rows for SWA-only INT32 indices. With compressed
+  indices or INT64 SWA indices it packs 16 rows to limit on-chip buffer use.
 
 ## Origin and Differences
 
@@ -65,7 +70,10 @@ results against a bit-exact CPU reference. Descriptor cases cover contexts from 
 token to 1M, partial pages and empty requests within a group. Index cases
 exercise 2,047/2,048/2,049 query rows and groups of eight and nine requests
 at the tile-selection boundaries, with strided inputs and padded outputs.
-INT64 cases include out-of-range indices whose low 32 bits identify a valid row.
+Groups of 17 and 33 requests exercise larger request tiles. Groups of 64
+and 65 requests cover both sides of the whole-row packing limit.
+INT64 cases cover SWA-only rows, two compressed tiles, and out-of-range
+indices whose low 32 bits identify a valid row.
 A composed test checks that the resulting indices select the expected physical
 KV rows.
 

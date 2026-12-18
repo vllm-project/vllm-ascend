@@ -128,13 +128,8 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
         runtime.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=1, use_eagle=lambda: True)
         runtime.num_hash_lookahead_tokens = 0
         specs["mtp.layers.0.self_attn.swa_cache"] = replace(specs["model.layers.0.self_attn.swa_cache"], is_draft=True)
-    release = vllm_version_is("0.34.0")
-    layer_configs = specs if release else make_layer_cache_configs(specs)
+    layer_configs = make_layer_cache_configs(specs)
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, layer_configs)
-    if release:
-        # Mirror the release coordinator's group-level draft marker.
-        for group in groups:
-            group.is_eagle_group = mtp and any(specs[name].is_draft for name in group.layer_names)
     return runtime, groups, specs
 
 
@@ -311,11 +306,23 @@ def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatc
     required = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, runtime, groups)
     budget = required + block_cost  # Block zero is reserved even for a single request.
     assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
-    layer_configs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
-    with pytest.raises(ValueError, match="KV cache"):
-        kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
+    layer_configs = make_layer_cache_configs(specs)
     budgets = [budget + 2 * block_cost, budget]
-    plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
+    if vllm_version_is("0.35.0"):
+        with pytest.raises(ValueError, match="KV cache"):
+            kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
+        plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
+    else:
+        from vllm.v1.engine.core import plan_kv_cache
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
+        runtime.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
+        with pytest.raises(ValueError, match="KV cache"):
+            plan_kv_cache(runtime, [layer_configs], [budget - 1], groups)
+        scheduler, plans = plan_kv_cache(runtime, [layer_configs, layer_configs], budgets, groups)
+        assert scheduler.kv_cache_tensors == []
+        assert scheduler.kv_transfer_config.is_kv_producer
+        assert get_layerwise_reuse_backing_bytes(scheduler) == get_layerwise_reuse_backing_bytes(plans[0])
     expected = min(budgets) // builder._get_pool_bytes_per_block(runtime, groups)
     assert [plan.num_blocks for plan in plans] == [expected, expected]
     assert plans[0].kv_cache_tensors == plans[1].kv_cache_tensors

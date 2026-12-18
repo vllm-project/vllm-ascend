@@ -59,6 +59,8 @@ class LayerwiseKeyBuilder:
     dcp_size: int = 1
     dcp_sharded_group_ids: set[int] | None = None
     namespace: str = ""
+    # PP stage owners per group. Groups absent here fall back to every stage.
+    owner_stages: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
     def make_full_key(
         self,
@@ -91,9 +93,10 @@ class LayerwiseKeyBuilder:
         """Require every distinct shard on every PP stage."""
         pcp_size = self.pcp_size if group_id in self.pcp_sharded_group_ids else 1
         dcp_size = self.dcp_size if self._uses_dcp_keys(group_id) else 1
+        stages = self.owner_stages.get(group_id, range(self.pp_size))
         return [
             self.make_full_key(group_id, block_hash, rank, stage, pcp_rank, dcp_rank)
-            for stage in range(self.pp_size)
+            for stage in stages
             for pcp_rank in range(pcp_size)
             for dcp_rank in range(dcp_size)
             for rank in range(num_ranks)

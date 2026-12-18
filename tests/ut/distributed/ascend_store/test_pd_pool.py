@@ -989,7 +989,7 @@ def test_deferred_draft_publication_propagates_pin_failure(monkeypatch, fail_pin
     monkeypatch.setattr(connector, "_kv_transfer_config", SimpleNamespace(is_kv_producer=True), raising=False)
     runner_config = MagicMock()
     runner_config.kv_transfer_config = None
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         runtime = ActiveKVConnector(runner_config, {})
     else:
         runtime = ActiveKVConnector(runner_config, MagicMock(), {}, MagicMock())

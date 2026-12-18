@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
+    _async_restore_source: "HiSparseConnector | None" = None
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         if self._kv_transfer_config.kv_role != "kv_consumer":
@@ -124,6 +126,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
     def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig"):
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
+        from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
 
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
@@ -177,6 +180,15 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             if isinstance(impl, (MooncakePushConnectorScheduler, MooncakePushConnectorWorker)):
                 impl.delay_free = False
 
+        if "HiSparseConnector" in names and uses_memfabric_pd(transfer):
+            from vllm_ascend.hisparse.connector import HiSparseConnector
+
+            for child in self._connectors:
+                if isinstance(child, HiSparseConnector):
+                    child.enable_async_restore()
+                    if role == KVConnectorRole.SCHEDULER:
+                        self._async_restore_source = child
+
         self._requires_full_dspark_prompt = (
             uses_sfa_dspark_kv_transfer(vllm_config) and transfer.is_kv_producer and not transfer.is_kv_consumer
         )
@@ -216,6 +228,16 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self.requires_mamba_state_copy_after_load = any(
             getattr(connector, "requires_mamba_state_copy_after_load", False) for connector in self._connectors
         )
+
+    def update_connector_output(self, connector_output) -> None:
+        # Pull must ACK the producer as soon as the receive finishes, regardless
+        # of child order. Only delay the scheduler's admission to decode.
+        super().update_connector_output(connector_output)
+        source = self._async_restore_source
+        if source is not None:
+            meta = connector_output.kv_connector_worker_meta
+            child_meta = meta.metadata[self._connectors.index(source)] if meta is not None else None
+            source.filter_restoring_requests(connector_output, child_meta)
 
     def get_hisparse_child(self) -> "HiSparseConnector":
         """Return the HiSparse child of the exact pair while the parent owns its lifecycle."""
@@ -393,7 +415,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         req_id = request.request_id
         assignments = {}
         chosen_connector = -1
-        if not vllm_version_is("0.34.0") and self._range_load:
+        if not vllm_version_is("0.35.0") and self._range_load:
             # Resolve only the adopted prefix. Observers need its full length
             # but must not participate in async load completion.
             if num_external_tokens > 0:
@@ -436,7 +458,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
     def _record_exclusive_hit(self, request: "Request", index: int, start: int, tokens: int, load_async: bool) -> None:
         # DSpark and preempted requests must use their designated provider.
-        if not vllm_version_is("0.34.0") and self._range_load:
+        if not vllm_version_is("0.35.0") and self._range_load:
             self._load_plans[request.request_id] = self._single_load_plan(
                 request,
                 index,
@@ -517,7 +539,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             self._extra_async_saves[request.request_id] = async_saves - 1
 
         self._requests_to_connector.pop(request.request_id, None)
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             self._load_plans.pop(request.request_id, None)
             self._async_load_connectors_to_send.pop(request.request_id, None)
 

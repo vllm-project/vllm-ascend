@@ -1,6 +1,6 @@
-# Ascend tutorial: https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md
+# Ascend tutorial: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md
 meta:
-  date_updated: 2026-12-14
+  date_updated: 2026-12-17
   hardware:
     ascend_950pr_8x: supported
     ascend_910b: supported
@@ -379,6 +379,8 @@ presets:
     select:
       features: {spec_decoding: mtp}
     args:
+      - '--gpu-memory-utilization'
+      - '0.95'
       - '--api-server-count'
       - '1'
       - '--max-model-len'
@@ -493,7 +495,7 @@ presets:
     default: true
     router_port: 8000
     source:
-      href: https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L2287-L2721
+      href: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L2291-L2725
     select: &pd_select
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -574,7 +576,7 @@ presets:
             kv_connector_extra_config: *a2_transfer
     runbook: |
       Check the installed Mooncake worker on all four Prefill hosts for the
-      [local DP rank fix](https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L2666-L2702).
+      [local DP rank fix](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L2670-L2706).
       In each worker and proxy shell, run
       `unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy`.
       Unset `HCCL_IF_IP` for Prefill. Wait for P0 on port 8077 and ports
@@ -586,9 +588,12 @@ presets:
     strategy: pd_cluster
     variants: [ascend_w8a8c8]
     default: true
+    description: >-
+      For all three points, change engine_id to "1" on P1 and "3" on D1 before launch.
+      Keep "0" on P0 and "2" on D0.
     router_port: 8000
     source:
-      href: https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L1715-L2283
+      href: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L1719-L2287
     select: *pd_select
     args: &a3_pd_args
       - '--host'
@@ -709,16 +714,21 @@ presets:
               --additional-config: {enable_fused_mc2: 2}
     runbook: |
       Run the proxy on a separate host. Send requests to port 8000 with
-      model name `glm5`. For all three direct PD points, the renderer assigns
-      one `engine_id` per role. In `--kv-transfer-config` keep `"0"` on P0 and
-      `"2"` on D0. Change P1 to `"1"` and D1 to `"3"` before launch.
+      model name `glm5`. The generated commands share an `engine_id` within each role.
+      Save the P1 and D1 commands as `p1.sh` and `d1.sh`. Apply these edits to
+      `--kv-transfer-config` and launch the resulting scripts on their respective hosts.
+
+      ```sh
+      sed 's/"engine_id":"0"/"engine_id":"1"/' p1.sh > p1-ready.sh
+      sed 's/"engine_id":"2"/"engine_id":"3"/' d1.sh > d1-ready.sh
+      ```
 
       The standard point uses graph mode and asynchronous EPLB on Prefill.
-      The [4K point](https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L6339-L6348)
+      The [4K point](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L6345-L6354)
       switches both Prefill hosts to eager execution, 8,224 batched tokens
       and fused MC2 mode 2. Decode and the 135,000-token limit stay unchanged.
 
-      The [1M configuration](https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L5685-L6179)
+      The [1M configuration](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L5692-L6185)
       uses port 8077 on the Prefill head and ports 8000–8001 on each Decode host.
   ascend_950dt_w8a8c8_pd:
     label: 950DT W8A8C8 MXFP8 PD (PP2 × PCP8)
@@ -726,9 +736,12 @@ presets:
     strategy: pd_cluster
     variants: [ascend_w8a8c8_mxfp8]
     default: true
+    description: >-
+      For 135K, set engine_id to "0" on P0 and P2 and "1" on P1 and P3.
+      For 1M, keep the generated IDs.
     router_port: 8000
     source:
-      href: https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L888-L1713
+      href: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L892-L1717
     select: *pd_select
     args: &a5_pd_args [--host, 0.0.0.0, --gpu-memory-utilization, '0.95', --async-scheduling]
     env:
@@ -838,10 +851,17 @@ presets:
                 kv_load_failure_policy: fail
                 kv_connector_extra_config: {use_layerwise: false}
     runbook: |
-      At 135K, P0/P1 and P2/P3 are separate PP2 engines. The renderer assigns
-      one `engine_id` per instance. In `--kv-transfer-config` set `engine_id`
-      to `"0"` on P0 and P2 and `"1"` on P1 and P3. Only P0 and P2 serve HTTP.
-      At [1M](https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L4525-L5098),
+      At 135K, P0/P1 and P2/P3 are separate PP2 engines. Only P0 and P2 serve HTTP.
+      The generated commands share an `engine_id` within each pair. Save the P1 and P2
+      commands as `p1.sh` and `p2.sh`. Apply these edits to `--kv-transfer-config`
+      and launch the resulting scripts on their respective hosts.
+
+      ```sh
+      sed 's/"engine_id":"0"/"engine_id":"1"/' p1.sh > p1-ready.sh
+      sed 's/"engine_id":"1"/"engine_id":"0"/' p2.sh > p2-ready.sh
+      ```
+
+      At [1M](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L4532-L5105),
       keep the generated IDs. The proxy runs on a separate host and routes
       to P0 on 18320 and D0 and D1 on 8000.
 
@@ -868,7 +888,7 @@ presets:
     variants: [ascend_w8a8c8]
     router_port: 1999
     source:
-      href: &a2_pool_url https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L4096-L4508
+      href: &a2_pool_url https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L4103-L4515
     select: &pool_select {<<: *pd_select, kv_offload: ascend_store_memcache}
     args: [--host, 0.0.0.0, --max-model-len, '200000', --enable-chunked-prefill,
            --enable-prefix-caching, --safetensors-load-strategy, prefetch]
@@ -1027,7 +1047,7 @@ presets:
       Before starting MemCache, verify `sysctl -n vm.nr_hugepages` prints
       200000 on all eight hosts. Allow 40 GB of DRAM per device_rdma
       LocalService (320 GB per host). Install fastokens on all four Prefill
-      hosts and check the [Mooncake local DP rank fix](https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L2666-L2702).
+      hosts and check the [Mooncake local DP rank fix](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L2670-L2706).
       Source `/usr/local/Ascend/ascend-toolkit/latest/set_env.sh` in each
       worker shell. The tutorial enables `VLLM_SERVER_DEV_MODE=1` for testing.
       Before launching the proxy on P0 at port 1999, run
@@ -1039,7 +1059,7 @@ presets:
     variants: [ascend_w8a8c8]
     router_port: 8000
     source:
-      href: &a3_pool_url https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L3459-L4092
+      href: &a3_pool_url https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L3465-L4099
     select: *pool_select
     args: *a3_pd_args
     env:
@@ -1206,7 +1226,8 @@ presets:
       pool, make its approved `mmc-standalone.conf` readable on the proxy
       for the endpoint checks. Use the proxy host's address reachable from all
       four A3 hosts for `HOST_PROXY`. Start the layerwise proxy on port 8000
-      once P0 and all 16 Decode endpoints are healthy. Use model name `glm5`.
+      once P0 and all 16 Decode endpoints are healthy. Allow callbacks from the
+      four engine hosts on the proxy worker ports. Use model name `glm5`.
   ascend_950dt_w8a8c8_memcache:
     label: 950DT W8A8C8 MXFP8 PD with MemCache (135K)
     hardware: ascend_950dt
@@ -1214,7 +1235,7 @@ presets:
     variants: [ascend_w8a8c8_mxfp8]
     router_port: 8000
     source:
-      href: &950dt_pool_url https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L2733-L3457
+      href: &950dt_pool_url https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L2737-L3463
     select: *pool_select
     args: *a5_pd_args
     env:
@@ -1360,7 +1381,7 @@ presets:
           VLLM_ASCEND_DP_ALLREDUCE_ON_NPU: '1'
         json_args:
           --speculative-config: {num_speculative_tokens: 5}
-          --compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
+          --compilation-config: {cudagraph_mode: PIECEWISE}
           --additional-config: *a5_d_config
           --kv-transfer-config:
             kv_connector: MultiConnector
@@ -1410,6 +1431,8 @@ presets:
 
       Use the same mmc-local.conf settings on all four hosts. Start the layerwise
       proxy on a separate host after P0 and all 16 Decode endpoints are ready.
+      Both roles enable layerwise Store access, so Decode requires `PIECEWISE`.
+      Only Prefill reads from and writes to the pool. Decode receives KV cache through Mooncake.
       Prefill requests scheduler-side lookup and prefetches four layers.
       RC1 uses worker lookup. For scheduler lookup, use a 0.34 build containing
       [#25276](https://github.com/vllm-project/vllm-ascend/pull/25276) on all hosts,
@@ -1422,7 +1445,7 @@ presets:
     variants: [ascend_w8a8c8_mxfp8]
     router_port: 8000
     source:
-      href: &a5_1m_url https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L5100-L5683
+      href: &a5_1m_url https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L5107-L5690
     select: *pool_select
     args: [--host, 0.0.0.0, --gpu-memory-utilization, '0.95', --async-scheduling,
            --block-size, '128', --max-model-len, '1048576']
@@ -1791,7 +1814,7 @@ guide_sections:
   ascend: |
     ### GLM-5.3 on Ascend
 
-    These configurations follow the [v0.34.0rc tutorial](https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md)
+    These configurations follow the [v0.34.0rc tutorial](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md)
     and pin vLLM Ascend v0.34.0rc1. Use the Python frontend and keep
     thinking enabled. Use the same image and checkpoint on all nodes.
     The container overrides for core checkpoints preserve explicit links.
@@ -1831,7 +1854,7 @@ guide_sections:
     worker container. The direct 1M point uses KVPP and TP8 Decode.
     Select the named pool preset when sharing links. For 135K, choose
     `ascend_950dt_w8a8c8_memcache` for pooling on both roles. For
-    [1M pooling](https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L5100-L5683),
+    [1M pooling](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L5107-L5690),
     select `ascend_950dt_w8a8c8_memcache_1m` for MemCache on Prefill only,
     MemFabric transfer and DP16 × TP1 HiSparse Decode.
 
@@ -1853,7 +1876,7 @@ guide_sections:
 
     **950DT pool capacity.** Both presets default to HBM and DRAM. Use
     20 GB per worker (160 GB per participating host) on P0 and P1, and also
-    D0 and D1 for 135K. For the optional [SSD tier](https://github.com/vllm-project/vllm-ascend/blob/72795542f7649df3a13982e0bdff98849dc05ffc/docs/source/tutorials/models/GLM5.2.md#L2778-L2801),
+    D0 and D1 for 135K. For the optional [SSD tier](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L2782-L2805),
     reserve 10 GB more per worker for UBS IO. Set `SSD_DEVICE_PATH` on each
     participating host to a dedicated, empty, unmounted block device.
     **Starting with `ubsio.standalone.force_new_disk = true` erases that device.**

@@ -4,7 +4,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 import pytest
@@ -24,18 +24,25 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.attention.attention_c8_mxfp import (
-    AscendC8MXFPAttentionBackendImpl,
-    fill_mxfp_v_scale_cache,
     mxfp_paged_cache_views,
     mxfp_v_scale_cache_shape,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mxfp_v_scale import (
+    MXFPVScale,
+    QSAMXFPVScale,
+    bound_mxfp_v_scales,
+    fill_mxfp_v_scale_cache,
+    restore_mxfp_v_scales,
+)
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -43,7 +50,6 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
-from vllm_ascend.worker.v2.utils import C8KVBlockZeroer, C8VScaleCacheEntry
 
 
 def _make_runner(*args, **kwargs):
@@ -441,7 +447,7 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
         num_tokens=9,  # Seven base tokens plus two of the four scheduled drafts.
         num_draft_tokens_np=np.array([3, 1, 0, 0], dtype=np.int32),
     )
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         # Release looks up each count by request ID after sorting.
         runner.adaptive_verification = SimpleNamespace(
             _batch_budget=(
@@ -461,7 +467,7 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
     assert gathered.req_ids == ["req-1", "req-3", "req-0", "req-2"]
     scheduled, base, budget = runner.adaptive_verification._batch_budget
     assert budget == 2
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         scheduled = [scheduled[req_id] for req_id in gathered.req_ids]
         base = [base[req_id] for req_id in gathered.req_ids]
     np.testing.assert_array_equal(scheduled, [1, 0, 3, 0])
@@ -518,8 +524,35 @@ def test_flashmla_recompute_routes_single_token_prompt_as_decode(monkeypatch, re
     assert not gathered.decode_graph_eligible
 
 
+def test_no_zeroer_before_cache_initialization():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = None
+    runner._zero_null_block()
+
+
+def test_capture_skips_memory_profile_and_cleans_each_recapture():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    events = Mock()
+    runner.kv_block_zeroer = events
+
+    def capture(self, *, profile_only):
+        events.capture(profile_only)
+        return 42
+
+    with (
+        patch.object(GPUModelRunner, "capture_model", capture),
+        patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper"),
+        patch("vllm_ascend.worker.v2.model_runner.communicator_switch"),
+    ):
+        assert runner.capture_model(profile_only=True) == 42
+        assert runner.capture_model() == 42
+        assert runner.capture_model() == 42
+    assert events.mock_calls == [call.capture(True)] + [call.capture(False), call.zero_block_ids([0])] * 2
+
+
 def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = Mock()
     manager = SimpleNamespace(update_stream=None)
     runner.model_state = SimpleNamespace(
         supports_mm_inputs=True,
@@ -537,6 +570,7 @@ def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     assert result == 42
     assert manager.update_stream is runner.update_stream
     parent_capture.assert_called_once_with()
+    runner.kv_block_zeroer.zero_block_ids.assert_called_once_with([0])
     cuda_wrapper.assert_called_once_with()
     switch.assert_called_once_with()
 
@@ -1130,22 +1164,29 @@ def test_pool_closes_dump_cycle_for_pooling_models():
 
 @pytest.mark.parametrize("is_profile", [False, True])
 @pytest.mark.parametrize("lmhead_tp", [False, True])
-def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp):
+@pytest.mark.parametrize("capturing", [False, True])
+def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, capturing):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     runner._debugger_started = True
     runner.max_num_tokens = runner.max_num_reqs = 8
     runner.speculator = None
+    runner.kv_block_zeroer = Mock()
     outputs = (Mock(), Mock())
 
     with (
         patch.object(GPUModelRunner, "_dummy_run", return_value=outputs) as parent_dummy_run,
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=capturing),
         patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=lmhead_tp),
     ):
         result = runner._dummy_run(8, is_profile=is_profile, skip_eplb=True)
 
     assert result[0] is outputs[0]
     assert result[1] is outputs[1]
+    if is_profile or capturing:
+        runner.kv_block_zeroer.zero_block_ids.assert_not_called()
+    else:
+        runner.kv_block_zeroer.zero_block_ids.assert_called_once_with([0])
     parent_dummy_run.assert_called_once_with(
         8,
         skip_attn=False,
@@ -1270,8 +1311,12 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
         dummy = AscendInputBatch.make_dummy(num_reqs, num_tokens, runner.input_buffers)
 
     # execute_model stages dummy inputs before preparing attention metadata.
-    stage_name = "prepare_inputs_for_capture_or_profile"
-    staged = getattr(manager, stage_name)(dummy)
+    if vllm_version_is("0.35.0"):
+        staged = manager.prepare_inputs_for_capture_or_profile(dummy)
+    else:
+        assert not manager.should_partition_profile(is_profile=True)
+        staged, sync_state = manager.prepare_inputs_for_capture_or_profile(dummy)
+        assert sync_state is None
     block_tables, slots = runner.prepare_dummy_attn(staged)
 
     for name, value in captured.items():
@@ -1416,7 +1461,7 @@ def test_pcp_manager_cls():
 
 
 def _pp_handler_with_group(group):
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         return SimpleNamespace(broadcast_group=group)
 
     from vllm.distributed.pp_transport import NcclBroadcast
@@ -1424,16 +1469,10 @@ def _pp_handler_with_group(group):
     device = torch.device("cpu")
     return SimpleNamespace(
         broadcasts={
-            "sampled": NcclBroadcast(group, 0, {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
-            "drafts": NcclBroadcast(group, 0, {"drafts": (torch.int64, 4)}, device),
+            "sampled": NcclBroadcast({"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
+            "drafts": NcclBroadcast({"drafts": (torch.int64, 4)}, device),
         },
     )
-
-
-def _pp_handler_groups(handler):
-    if vllm_version_is("0.34.0"):
-        return (handler.broadcast_group,)
-    return tuple(channel.group for channel in handler.broadcasts.values())
 
 
 def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=False, use_pp=False):
@@ -1505,7 +1544,6 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
             patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
             patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", side_effect=cuda_wrapper),
             patch.object(GPUModelRunner, "__init__", parent_init),
-            patch("vllm_ascend.worker.v2.model_runner.set_potential_max_tokens"),
             patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController"),
             patch("vllm_ascend.worker.v2.model_runner.AscendRequestState"),
             patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
@@ -1548,6 +1586,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         monkeypatch.setenv("HCCL_BUFFSIZE", env_buffer_size)
 
     vllm_config = SimpleNamespace(
+        num_scheduled_spec_tokens=0,
         parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=2 if use_pp else 1),
         offload_config=OffloadConfig(),
     )
@@ -1574,7 +1613,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 
     def destroy_old_group(group):
         assert group is old_group
-        assert all(channel_group is new_group for channel_group in _pp_handler_groups(pp_handler))
+        assert pp_handler.broadcast_group is new_group
 
     get_backend = Mock(return_value=backend_name)
     new_subgroups = Mock(return_value=(new_group, [new_group, torch.distributed.GroupMember.NON_GROUP_MEMBER]))
@@ -1592,7 +1631,6 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.v2.model_runner.set_potential_max_tokens"),
         patch("vllm_ascend.worker.v2.model_runner.resolve_spec_pp_support", return_value=None),
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
         patch.object(GPUModelRunner, "__init__", parent_init),
@@ -1624,29 +1662,38 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.sync_spec_pp_cpu_counts is False
     assert runner.decode_query_len == 1
     broadcast.assert_not_called()
-    if backend_name == "hccl":
+    if vllm_version_is("0.35.0") and backend_name == "hccl":
         options = new_subgroups.call_args.kwargs["pg_options"]
         new_subgroups.assert_called_once_with(
             group_ranks, timeout=timeout, backend="hccl", pg_options=options, group_desc="pp_broadcast"
         )
         assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
         destroy_group.assert_called_once_with(old_group)
-        assert all(channel_group is new_group for channel_group in _pp_handler_groups(runner.pp_handler))
+        assert runner.pp_handler.broadcast_group is new_group
     else:
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        assert all(channel_group is old_group for channel_group in _pp_handler_groups(pp_handler))
-    if use_pp:
+        if vllm_version_is("0.35.0"):
+            assert pp_handler.broadcast_group is old_group
+    if use_pp and vllm_version_is("0.35.0"):
         get_backend.assert_called_once_with(old_group)
-        assert runner.pp_handler is pp_handler
     else:
         get_backend.assert_not_called()
-        assert runner.pp_handler is None
+    assert runner.pp_handler is (pp_handler if use_pp else None)
+    if use_pp and not vllm_version_is("0.35.0"):
+        coordinator = Mock(world_size=2)
+        tokens = torch.tensor([1])
+        with patch("vllm.distributed.parallel_state.get_pp_broadcast_group", return_value=coordinator):
+            runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
+        coordinator.broadcast.assert_called_once_with(tokens, src=1)
 
 
-@pytest.mark.parametrize("method", ["mtp", "ngram", "ngram_gpu"])
-def test_init_spec_pp_full_graph_and_speculator(method):
+@pytest.mark.parametrize(
+    ("method", "scheduled_tokens"), [("mtp", 1), ("ngram", 1), ("ngram_gpu", 1), ("dspark", 1), ("dspark", 0)]
+)
+def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     vllm_config = SimpleNamespace(
+        num_scheduled_spec_tokens=scheduled_tokens,
         parallel_config=SimpleNamespace(enable_eplb=True, pipeline_parallel_size=2),
         offload_config=OffloadConfig(),
     )
@@ -1662,15 +1709,17 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     spec_pp = SimpleNamespace(needs_aux_hidden_states=True)
     speculator = SimpleNamespace()
     broadcast_group = object()
+    pp_handler = _pp_handler_with_group(broadcast_group)
 
     def parent_init(self, cfg, dev):
         _parent_init(self, cfg, dev, full_graph=True, speculative=True, use_pp=True)
         self.speculative_config.method = method
-        self.pp_handler = _pp_handler_with_group(broadcast_group)
+        if method == "dspark":
+            self.model_config.architecture = "KimiK3ForCausalLM"
+        self.pp_handler = pp_handler
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.v2.model_runner.set_potential_max_tokens"),
         patch("vllm_ascend.worker.v2.model_runner.resolve_spec_pp_support", return_value=spec_pp),
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
         patch.object(
@@ -1708,8 +1757,18 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     speculator_factory.assert_called_once_with(vllm_config, runner.device, runner.req_states)
     assert request_state_cls.call_args.kwargs["use_dense_all_token_ids"] is (method in ("ngram", "ngram_gpu"))
     assert speculator.update_stream is runner.update_stream
-    assert runner.sync_spec_pp_cpu_counts is True
-    assert all(channel_group is broadcast_group for channel_group in _pp_handler_groups(runner.pp_handler))
+    assert runner.sync_spec_pp_cpu_counts is (scheduled_tokens > 0)
+    with (
+        patch.object(GPUModelRunner, "postprocess_num_computed_tokens"),
+        patch.object(runner, "_copy_num_computed_tokens_to_cpu") as copy_counts,
+    ):
+        runner.postprocess_num_computed_tokens(SimpleNamespace())
+    assert copy_counts.call_count == int(scheduled_tokens > 0)
+    assert runner.pp_handler is pp_handler
+    if vllm_version_is("0.35.0"):
+        assert runner.pp_handler.broadcast_group is broadcast_group
+    else:
+        assert set(runner.pp_handler.broadcasts) == {"sampled", "drafts"}
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2
 
@@ -2154,7 +2213,7 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
         else:
             batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
@@ -2171,7 +2230,7 @@ def test_prepare_inputs_common_path():
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
-    if not vllm_version_is("0.34.0"):
+    if not vllm_version_is("0.35.0"):
         assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
@@ -2328,6 +2387,7 @@ def test_copy_num_computed_tokens_to_cpu_records_event():
 
 def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.speculator = None
     runner.kv_cache_config = SimpleNamespace(
         num_blocks=num_blocks, kv_cache_groups=[SimpleNamespace(layer_names=list(layers))]
     )
@@ -2339,13 +2399,6 @@ def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:
     return runner
 
 
-def _c8_mxfp_layer(num_kv_heads: int = 2, v_dim: int = 64):
-    return SimpleNamespace(
-        v_cache_scale=torch.arange(num_kv_heads * v_dim, dtype=torch.int32).remainder(251).to(torch.uint8),
-        impl=object.__new__(AscendC8MXFPAttentionBackendImpl),
-    )
-
-
 def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2):
     """Real packet views with padding, a nonzero offset and registered entries."""
     heads, block = 2, 512
@@ -2353,46 +2406,37 @@ def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2)
     pitch = heads * block * (k_dim + v_dim + (k_dim + v_dim) // 32) + 256
     raw = torch.full((128 + kernel_blocks * pitch + 128,), 37, dtype=torch.int8)
     views = mxfp_paged_cache_views(raw[128:-128], kernel_blocks, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
-    layer = _c8_mxfp_layer(heads, v_dim)
-    layer.kv_cache = views
+    layer = make_mxfp_layer(heads, v_dim)
     runner = _c8_mxfp_runner({"attn": layer}, num_blocks=num_pages)
-    runner._fill_c8_mxfp_v_scale_caches()
+    bind_kv_cache_to_layers({"attn": views}, runner.compilation_config.static_forward_context)
     return raw, views, layer, runner, pitch
 
 
-def test_fill_c8_mxfp_v_scale_caches_registers_only_page_owners():
+def test_binding_c8_v_scales_initializes_only_page_owners():
     backing = torch.zeros((2, *mxfp_v_scale_cache_shape(2, 128, 2, 64)), dtype=torch.uint8)
-    first, second, alias = (_c8_mxfp_layer() for _ in range(3))
-    first.kv_cache = (None, None, None, backing[0])
-    second.kv_cache = (None, None, None, backing[1])
+    first, second, alias = (make_mxfp_layer() for _ in range(3))
     second.v_cache_scale.fill_(17)
     alias.kv_sharing_target_layer_name = "first"
-    alias.kv_cache = first.kv_cache
     alias.v_cache_scale.fill_(42)
-    runner = _c8_mxfp_runner({"first": first, "alias": alias, "second": second})
+    layers = {"first": first, "alias": alias, "second": second}
+    shared = (None, None, None, backing[0])
+    bind_kv_cache_to_layers({"first": shared, "alias": shared, "second": (None, None, None, backing[1])}, layers)
 
-    runner._fill_c8_mxfp_v_scale_caches()
-
-    entries = runner._c8_mxfp_v_scale_caches
+    assert alias.kv_cache is first.kv_cache is shared
+    entries = bound_mxfp_v_scales(layers.values())
     for entry, layer in zip(entries, (first, second), strict=True):
-        assert isinstance(entry, C8VScaleCacheEntry)
+        assert isinstance(entry, MXFPVScale)
         assert entry.value_scale is layer.v_cache_scale
         assert entry.value_scale_cache is layer.kv_cache[3]
-        assert entry.kernel_blocks_per_page == 1
         assert entry.value_scale_cpu.device.type == "cpu"
         assert torch.equal(entry.value_scale_cpu, layer.v_cache_scale)
         assert torch.equal(entry.value_scale_cache[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
-    assert not hasattr(runner, "kv_block_zeroer")
 
 
-def test_fill_c8_mxfp_v_scale_caches_skips_non_c8_layers():
-    layer = SimpleNamespace(impl=object(), kv_cache=(MagicMock(), MagicMock()))
-    runner = _c8_mxfp_runner({"plain": layer})
-
-    runner._fill_c8_mxfp_v_scale_caches()
-
-    assert runner._c8_mxfp_v_scale_caches == []
-    assert not hasattr(runner, "kv_block_zeroer")
+def test_binding_plain_cache_skips_scale_setup():
+    layer = SimpleNamespace(impl=object())
+    bind_kv_cache_to_layers({"plain": (MagicMock(), MagicMock())}, {"plain": layer})
+    assert list(bound_mxfp_v_scales([layer])) == []
 
 
 @pytest.mark.parametrize("ratio", [1, 2])
@@ -2406,19 +2450,9 @@ def test_restore_c8_mxfp_v_scale_caches_refills_all_pages(ratio, k_dim, v_dim):
     )
     fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3])
 
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
 
     assert torch.equal(raw, expected)
-
-
-def test_restore_c8_mxfp_v_scale_caches_is_noop_without_c8_layers():
-    layer = SimpleNamespace(impl=object(), kv_cache=(MagicMock(), MagicMock()))
-    runner = _c8_mxfp_runner({"plain": layer})
-    runner._fill_c8_mxfp_v_scale_caches()
-
-    runner.restore_c8_mxfp_v_scale_caches()
-
-    assert runner._c8_mxfp_v_scale_caches == []
 
 
 def test_restore_c8_mxfp_v_scale_caches_survives_discarded_or_unmapped_weight_scale():
@@ -2428,30 +2462,29 @@ def test_restore_c8_mxfp_v_scale_caches_survives_discarded_or_unmapped_weight_sc
     expected_views = mxfp_paged_cache_views(expected[128:-128], 2, 2, 64, 64, 512, page_stride_bytes=pitch)
     fill_mxfp_v_scale_cache(layer.v_cache_scale.clone(), expected_views[3])
 
-    assert len(runner._c8_mxfp_v_scale_caches) == 1
-    cpu_copy = runner._c8_mxfp_v_scale_caches[0].value_scale_cpu
+    cpu_copy = layer.mxfp_v_scale.value_scale_cpu
     assert cpu_copy.device.type == "cpu"
     assert cpu_copy.untyped_storage().data_ptr() != layer.v_cache_scale.untyped_storage().data_ptr()
 
     # Simulate discarded weight scale (level-2 sleep) and released KV pages.
     raw.zero_()
     layer.v_cache_scale.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     assert torch.equal(raw, expected)
 
     # Simulate unmapped weight storage (partial KV wake while weights stay asleep).
     raw.zero_()
     layer.v_cache_scale.untyped_storage().resize_(0)
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     assert torch.equal(raw, expected)
 
 
 def test_refresh_c8_mxfp_v_scale_cpu_copies_updates_nonzero_and_preserves_on_zero():
-    raw, _, layer, runner, pitch = _c8_packet(ratio=1, k_dim=64, v_dim=64)
+    raw, views, layer, runner, pitch = _c8_packet(ratio=1, k_dim=64, v_dim=64)
     updated_scale = ((torch.arange(layer.v_cache_scale.numel(), dtype=torch.int32) + 17) % 250 + 1).to(torch.uint8)
     layer.v_cache_scale.copy_(updated_scale)
 
-    runner.refresh_c8_mxfp_v_scale_cpu_copies()
+    layer.mxfp_v_scale.refresh(kv_resident=False)
 
     expected = torch.zeros_like(raw)
     expected_views = mxfp_paged_cache_views(expected[128:-128], 2, 2, 64, 64, 512, page_stride_bytes=pitch)
@@ -2461,62 +2494,54 @@ def test_refresh_c8_mxfp_v_scale_cpu_copies_updates_nonzero_and_preserves_on_zer
     # later zeroed, restore_c8_mxfp_v_scale_caches publishes the refreshed scales.
     raw.zero_()
     layer.v_cache_scale.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     assert torch.equal(raw, expected)
 
     # A subsequent refresh while the live tensor is still all-zero (e.g. a
     # level-2 discarded page untouched by a partial update) must keep the
     # previous valid CPU snapshot instead of overwriting it with zeros.
-    runner.refresh_c8_mxfp_v_scale_cpu_copies()
+    layer.mxfp_v_scale.refresh(kv_resident=False)
     raw.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    layers = runner.compilation_config.static_forward_context
+    restore_mxfp_v_scales(layers.values(), ["kv_cache"])
     assert torch.equal(raw, expected)
 
-
-@pytest.mark.parametrize("ratio", [1, 2, 4])
-@pytest.mark.parametrize(("k_dim", "v_dim"), [(64, 64), (64, 128)])
-def test_zero_block_ids_restores_reassigned_page_v_scales(ratio, k_dim, v_dim):
-    # A Mamba group writes over the whole physical page while it owns the
-    # block; zeroing and restoring must bring the static V scales back.
-    raw, _, layer, runner, pitch = _c8_packet(ratio, k_dim, v_dim)
-    raw[128 + ratio * pitch : 128 + 2 * ratio * pitch].fill_(73)
-    expected = raw.clone()
-    expected_views = mxfp_paged_cache_views(
-        expected[128:-128], 2 * ratio, 2, k_dim, v_dim, 512, page_stride_bytes=pitch
-    )
-    fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3][ratio : 2 * ratio])
-    events = []
-
-    delegate = MagicMock()
-    delegate.zero_block_ids.side_effect = lambda ids: events.append("zero")
-
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    # Recycle one page after wake-up. Refills read the live parameter.
+    views[3][1].fill_(73)
+    _init_c8_zeroer(runner)
     runner.kv_block_zeroer.zero_block_ids([1])
-
-    assert events == ["zero"]
-    # The refill is one indexed copy per entry; the per-block fill callback
-    # is no longer invoked.
-    fill.assert_not_called()
     assert torch.equal(raw, expected)
+    assert torch.equal(layer.v_cache_scale, updated_scale)
 
 
-@pytest.mark.parametrize("ratio", [1, 2, 4])
-@pytest.mark.parametrize("block_ids", [[0], [1], [0, 1], [1, 0]])
-def test_zero_block_ids_refills_whole_blocks_vectorized(ratio, block_ids):
-    # Every page of every reassigned block must be refilled (a block spans
-    # `kernel_blocks_per_page` kernel pages), and only reassigned blocks.
-    raw, _, layer, runner, pitch = _c8_packet(ratio, k_dim=64, v_dim=64)
-    # Corrupt every page, as a Mamba group would while owning the blocks.
+def _init_c8_zeroer(runner):
+    runner.device = torch.device("cpu")
+    runner.attn_groups = []
+    runner.kernel_block_sizes = [512]
+    with patch("vllm_ascend.worker.v2.model_runner.AscendV2KVBlockZeroer") as generic:
+        runner._init_kv_zero_meta()
+    return generic.return_value
+
+
+@pytest.mark.parametrize(
+    ("ratio", "v_dim", "block_ids"),
+    [(1, 64, [0]), (1, 128, [1, 0]), (2, 64, [0, 1]), (2, 128, [1]), (4, 64, [1, 0]), (4, 128, [0])],
+)
+def test_zero_block_ids_refills_whole_blocks_vectorized(ratio, v_dim, block_ids):
+    raw, views, layer, runner, pitch = _c8_packet(ratio, v_dim=v_dim)
+    # A Mamba group may overwrite the entire shared packet.
     raw[128:-128].fill_(73)
     expected = raw.clone()
-    expected_views = mxfp_paged_cache_views(expected[128:-128], 2 * ratio, 2, 64, 64, 512, page_stride_bytes=pitch)
+    expected_views = mxfp_paged_cache_views(expected[128:-128], 2 * ratio, 2, 64, v_dim, 512, page_stride_bytes=pitch)
     for block_id in block_ids:
         fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3][block_id * ratio : (block_id + 1) * ratio])
 
-    delegate = MagicMock()
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    def zero_overlapping_pages(ids):
+        # Clearing these bytes would erase a refill performed before the delegate.
+        views[3].unflatten(0, (-1, ratio))[ids] = 0
+
+    delegate = _init_c8_zeroer(runner)
+    delegate.zero_block_ids.side_effect = zero_overlapping_pages
     runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_called_once_with(block_ids)
@@ -2531,7 +2556,6 @@ def test_zero_block_ids_refills_all_entries_with_shared_indices():
     raws, pitches = [raw1, raw2], [pitch1, pitch2]
     for raw, pitch in zip(raws, pitches):
         raw[128:-128].fill_(73)
-    entries = runner1._c8_mxfp_v_scale_caches + runner2._c8_mxfp_v_scale_caches
     expecteds = []
     for layer, raw, pitch in zip([layer1, layer2], raws, pitches):
         expected = raw.clone()
@@ -2541,10 +2565,9 @@ def test_zero_block_ids_refills_all_entries_with_shared_indices():
         fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3])
         expecteds.append(expected)
 
-    delegate = MagicMock()
-    fill = MagicMock()
-    zeroer = C8KVBlockZeroer(delegate, entries, fill)
-    zeroer.zero_block_ids([0, 1])
+    runner = _c8_mxfp_runner({"first": layer1, "second": layer2})
+    _init_c8_zeroer(runner)
+    runner.kv_block_zeroer.zero_block_ids([0, 1])
 
     for raw, expected in zip(raws, expecteds):
         assert torch.equal(raw, expected)
@@ -2552,69 +2575,59 @@ def test_zero_block_ids_refills_all_entries_with_shared_indices():
 
 def test_zero_block_ids_with_empty_ids_is_noop():
     _, _, _, runner, _ = _c8_packet(ratio=1)
-    delegate = MagicMock()
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    delegate = _init_c8_zeroer(runner)
 
     runner.kv_block_zeroer.zero_block_ids([])
 
     delegate.zero_block_ids.assert_not_called()
-    fill.assert_not_called()
 
 
 @pytest.mark.parametrize(("block_ids", "bad_id"), [([-1], -1), ([2], 2), ([0, 2], 2)])
 def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
     raw, _, _, runner, _ = _c8_packet(ratio=1)
     before = raw.clone()
-    delegate = MagicMock()
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    delegate = _init_c8_zeroer(runner)
 
-    entry = runner._c8_mxfp_v_scale_caches[0]
-    num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
+    num_blocks = runner.kv_cache_config.num_blocks
     with pytest.raises(IndexError, match=rf"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
         runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_not_called()
-    fill.assert_not_called()
     assert torch.equal(raw, before)
 
 
-def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
-    import vllm_ascend.worker.v2.model_runner as model_runner_mod
-
-    _, views, layer, runner, _ = _c8_packet(ratio=1)
-    dense = views[3]
+@pytest.mark.parametrize("with_dense", [False, True])
+def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages(with_dense):
+    _, views, layer, _, _ = _c8_packet(ratio=1)
+    key, value, key_scale, dense = views
     dedicated = torch.zeros_like(dense)
-
-    class QSA:
-        def get_mxfp_v_scale_cache_entry(self):
-            return layer.v_cache_scale, dedicated, None
-
-    runner.compilation_config.static_forward_context["qsa"] = QSA()
-    runner._fill_c8_mxfp_v_scale_caches()
+    owner = torch.nn.Module()
+    owner.attn = layer
+    owner._v_scale_view = lambda cache: cache[3]
+    QSAMXFPVScale.bind(owner, (key, value, key_scale, dedicated))
     assert torch.equal(dedicated, dense)
-    dedicated.fill_(37)  # Only page reuse must leave dedicated scales untouched.
-    assert len(runner._c8_mxfp_v_scale_caches) == 2
-    runner.device = torch.device("cpu")
-    runner.attn_groups = []
-    runner.kernel_block_sizes = [512]
-    runner.cache_config = runner.vllm_config.cache_config
+    dedicated.fill_(37)
 
-    with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
-        runner._init_kv_zero_meta()
+    layers = {"qsa": owner}
+    if with_dense:
+        layers["dense"] = layer
+    runner = _c8_mxfp_runner(layers)
+    delegate = _init_c8_zeroer(runner)
+    if not with_dense:
+        assert runner.kv_block_zeroer is delegate
 
-    cls.assert_called_once()
-    kwargs = cls.call_args.kwargs
-    assert kwargs["cache_dtype"] == "mxfp8"
-    assert kwargs["kernel_block_sizes"] == [512]
-    assert isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
-    assert runner.kv_block_zeroer.delegate is cls.return_value
-    expected = dense[1].clone()
+    expected = dense[1].clone() if with_dense else torch.zeros_like(dense[1])
     dense.zero_()
+    runner.kv_block_zeroer.warmup(2)
+    delegate.warmup.assert_called_once_with(2)
     runner.kv_block_zeroer.zero_block_ids([1])
     assert torch.equal(dense[1], expected)
     assert not dense[0].any()
+    assert torch.all(dedicated == 37)
+    runner._zero_null_block()
+    delegate.zero_block_ids.assert_called_with([0])
+    assert torch.equal(dense[0], expected)
+    assert torch.equal(dense[1], expected)
     assert torch.all(dedicated == 37)
 
 
@@ -2624,6 +2637,7 @@ def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
     runner.device = torch.device("cpu")
+    runner.speculator = None
     runner.attn_groups = []
     runner.kernel_block_sizes = [512]
     runner.compilation_config = SimpleNamespace(static_forward_context={})
@@ -2635,7 +2649,6 @@ def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
 
     generic_cls.assert_called_once()
     assert runner.kv_block_zeroer is generic_cls.return_value
-    assert not isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
 
 
 def test_init_kv_zero_meta_excludes_only_registered_topk_components():
@@ -2644,6 +2657,7 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
     runner.device = torch.device("cpu")
+    runner.speculator = None
     runner.attn_groups = []
     runner.kernel_block_sizes = [128]
     runner.compilation_config = SimpleNamespace(static_forward_context={})
@@ -2660,20 +2674,53 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
 
 
-def test_shutdown_releases_c8_views_and_unwraps_zeroer():
-    _, _, _, runner, _ = _c8_packet(ratio=1)
-    runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))
-    entries = runner._c8_mxfp_v_scale_caches
-    wrapper_entries = list(entries)
-    delegate = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, wrapper_entries, fill_mxfp_v_scale_cache)
+def test_invalid_dense_c8_binding_preserves_existing_cache():
+    layer = make_mxfp_layer()
+    layers = {"attn": layer}
+    pages = torch.empty(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
+    cache = (None, None, None, pages)
+    bind_kv_cache_to_layers({"attn": cache}, layers)
+    state = layer.mxfp_v_scale
+    expected = pages.clone()
 
-    with patch.object(GPUModelRunner, "shutdown") as parent:
-        runner.shutdown()
+    for invalid in (torch.empty(4), cache[:2], (*cache, None)):
+        with pytest.raises(ValueError, match="K/V and two scale caches"):
+            bind_kv_cache_to_layers({"attn": invalid}, layers)
+        assert layer.kv_cache is cache
+        assert layer.mxfp_v_scale is state
 
-    parent.assert_called_once_with()
-    assert entries == [] and wrapper_entries == []
-    assert runner.kv_block_zeroer is delegate
+    # The tuple is valid, but its V-scale view requires 256 channels instead of 128.
+    incompatible = torch.empty(mxfp_v_scale_cache_shape(2, 128, 2, 128), dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="shape"):
+        bind_kv_cache_to_layers({"attn": (None, None, None, incompatible)}, layers)
+    assert layer.kv_cache is cache
+    assert layer.mxfp_v_scale is state
+
+    pages.zero_()
+    restore_mxfp_v_scales(layers.values(), ["kv_cache"])
+    assert torch.equal(pages, expected)
+
+
+def test_c8_scale_state_releases_pages_on_rebind_and_detach():
+    from weakref import ref
+
+    layer = make_mxfp_layer()
+    first = torch.empty(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
+    second = torch.empty_like(first)
+    bind_kv_cache_to_layers({"attn": (None, None, None, first)}, {"attn": layer})
+    runner = _c8_mxfp_runner({"attn": layer})
+    _init_c8_zeroer(runner)
+    old_pages = ref(first)
+    del first
+    bind_kv_cache_to_layers({"attn": (None, None, None, second)}, {"attn": layer})
+    assert old_pages() is None
+    assert torch.equal(second[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
+    new_pages = ref(second)
+    del second
+    layer.kv_cache = []
+    assert new_pages() is None
+    assert list(bound_mxfp_v_scales([layer])) == []
+    runner.kv_block_zeroer.zero_block_ids([0])
 
 
 @pytest.mark.parametrize("failure", [None, "parent", "unsynchronized", "synchronized"])
@@ -3410,7 +3457,7 @@ def test_device_length_rejected_position_sweep(rejected):
 )
 def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, device, expected_sync):
     num_reqs = len(host) - 1
-    host_queries = np.full(num_reqs + 3, -1, dtype=np.int32)
+    host_queries: np.ndarray = np.full(num_reqs + 3, -1, dtype=np.int32)
     host_queries[: num_reqs + 1] = host
     device_queries = MagicMock()
     transfer = device_queries.__getitem__.return_value.cpu
@@ -3429,7 +3476,7 @@ def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     manager = SimpleNamespace(
         _batch_budget=(
             ({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1)
-            if vllm_version_is("0.34.0")
+            if vllm_version_is("0.35.0")
             else (np.array([2, 1]), np.array([1, 4]), 1)
         ),
         req_states=SimpleNamespace(req_id_to_index={"a": 1, "b": 0}),
