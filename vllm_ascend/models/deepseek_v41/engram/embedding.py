@@ -15,6 +15,7 @@ storage and lookup; upstream rank selection and hash gathering are reused:
 import json
 import math
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -531,6 +532,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
     def _validate_weight_update_storage(self) -> None:
         """Reject Engram storage backends a weight update cannot write into."""
+        if getattr(self, "local_vmm", False):
+            raise NotImplementedError("Engram weight updates are not supported with local VMM storage")
         if getattr(self, "edp_row_sharded", False):
             raise NotImplementedError("Engram weight updates are not supported with EDP row-sharded storage")
         if getattr(self, "_offload_pool", None) is not None:
@@ -560,7 +563,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         update_payload = weight_update_active() or self._is_update_payload(loaded_weight)
         if update_payload:
             self._validate_weight_update_storage()
-            self._copy_loaded_rows(param, loaded_weight)
+            if self._shared_group is None:
+                self._copy_loaded_rows(param, loaded_weight)
+            else:
+                # Shared host tables skip layerwise replay. Only the owner writes
+                # the mapped TP shard, and peers wait for the copy result.
+                self._load_shared(lambda: self._copy_loaded_rows(param, loaded_weight))
             self._remember_update_payload(loaded_weight)
             return
         if getattr(self, "_remote_reader", None) is not None:
@@ -583,14 +591,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         return payload is not None and payload is loaded_weight
 
     def _copy_loaded_rows(self, param, loaded_weight) -> None:
-        """Install this rank's head bucket from a weight update's tensor.
-
-        Every rank writes its own rows, including when the table is shared across
-        DP replicas: the copies are idempotent, and a rank that wrote nothing would
-        not reach the layer's load count, so it would not materialise while its
-        peers replay. A collective here would be unsafe because the loader runs
-        once for counting and again on the materialised tensors.
-        """
+        """Install this rank's head bucket from a weight update's tensor."""
         # A torch build without the ue8m0 dtype (or a payload that never uses it)
         # must not turn this into an AttributeError.
         e8m0 = getattr(torch, "float8_e8m0fnu", None)
@@ -618,8 +619,10 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             )
         shard = loaded_weight.narrow(0, vocab_start, part_rows)
         assert shard.shape == param.shape, f"engram shard {tuple(shard.shape)} does not fit param {tuple(param.shape)}"
-        # Upstream performs the shape check and dispatches the copy; the Engram
-        # sharding above stays Ascend-specific.
+        if param.dtype == torch.float8_e4m3fn:
+            # Match checkpoint loading and preserve native MXFP8 code bits.
+            param.data.view(torch.uint8).copy_(shard.view(torch.uint8))
+            return
         default_weight_loader(param, shard)
 
     def load_checkpoint(self, model_path, key, chunk_rows=65536):
@@ -648,10 +651,15 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         if self._shared_group is None:
             self._load_into_storage(model_path, key, chunk_rows)
             return
+        self._load_shared(lambda: self._load_into_storage(model_path, key, chunk_rows))
+
+    def _load_shared(self, write: Callable[[], None]) -> None:
+        """Publish an owner write or its failure to all DP x PCP peers."""
+        assert self._shared_group is not None
         error = None
         if self._shared_group.rank_in_group == 0:
             try:
-                self._load_into_storage(model_path, key, chunk_rows)
+                write()
             except Exception as exc:  # noqa: BLE001 - propagated to every rank
                 error = f"{type(exc).__name__}: {exc}"
         errors: list[str | None] = [None] * self._shared_group.world_size

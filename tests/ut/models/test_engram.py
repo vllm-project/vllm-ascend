@@ -1046,19 +1046,51 @@ def test_weight_update_is_rejected_for_external_engram_storage(monkeypatch):
 
 @pytest.mark.parametrize(
     ("storage_attr", "error"),
-    [("edp_row_sharded", "EDP row-sharded"), ("_offload_pool", "MemFabric")],
+    [("edp_row_sharded", "EDP row-sharded"), ("_offload_pool", "MemFabric"), ("local_vmm", "local VMM")],
 )
 def test_weight_update_rejects_unsupported_engram_storage(monkeypatch, storage_attr, error):
     table = _loader_embedding()
-    setattr(table, storage_attr, True if storage_attr == "edp_row_sharded" else object())
+    setattr(table, storage_attr, object() if storage_attr == "_offload_pool" else True)
     # EDP releases the original storage and MemFabric non-owners have no local rows.
-    table.weight = torch.nn.Parameter(torch.empty(0, LOADER_WIDTH), requires_grad=False)
+    weight = (
+        torch.empty_like(table.weight, device="meta") if storage_attr == "local_vmm" else torch.empty(0, LOADER_WIDTH)
+    )
+    table.weight = torch.nn.Parameter(weight, requires_grad=False)
     _update_active(monkeypatch)
 
     with pytest.raises(NotImplementedError, match=error):
         table._weight_loader(table.weight, _loader_payload())
 
     assert not table._update_payloads
+
+
+@pytest.mark.parametrize("rank", [0, 1], ids=["owner", "follower"])
+def test_shared_weight_update_only_owner_writes(monkeypatch, rank):
+    table = _loader_embedding()
+    table._shared_group = SimpleNamespace(rank_in_group=rank, world_size=2, cpu_group=object())
+    payload = _loader_payload()
+    _update_active(monkeypatch)
+    gather = Mock()
+    monkeypatch.setattr(embedding_mod.dist, "all_gather_object", gather)
+
+    table._weight_loader(table.weight, payload)
+
+    expected = _loader_slice(payload) if rank == 0 else torch.zeros_like(table.weight)
+    torch.testing.assert_close(table.weight, expected)
+    gather.assert_called_once_with([None, None], None, group=table._shared_group.cpu_group)
+
+
+def test_weight_loader_preserves_native_mxfp8_bits(monkeypatch):
+    table = _loader_embedding()
+    table.weight = torch.nn.Parameter(torch.empty_like(table.weight, dtype=torch.float8_e4m3fn), requires_grad=False)
+    table.weight.engram_vocab_start = LOADER_VOCAB_START
+    # Include signed zero and both NaN encodings in the selected rows.
+    bits = torch.tensor([0x80, 0x7F, 0xFF, 0x01], dtype=torch.uint8).repeat(6, 1)
+    _update_active(monkeypatch)
+
+    table._weight_loader(table.weight, bits.view(torch.float8_e4m3fn))
+
+    torch.testing.assert_close(table.weight.view(torch.uint8), _loader_slice(bits))
 
 
 def test_weight_loader_installs_int8_codes(monkeypatch):
