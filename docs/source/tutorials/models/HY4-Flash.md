@@ -156,7 +156,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 
     The following configuration uses eight NPUs on one host. Prefill and Decode each run four DP ranks with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2`, and the MindIE Motor coordinator serves the OpenAI-compatible endpoint on port `8000`.
 
-    The example uses the FP8 checkpoint for both roles. If you use separate Prefill and Decode quantized checkpoints, set `MODEL_PATH` in each role template to the corresponding directory.
+    The example uses the FP8 checkpoint for both roles; vLLM detects the FP8 quantization from `config.json`. If you use the separate W4A4 Prefill or W4A8 Decode Ascend-quantized checkpoints, set `MODEL_PATH` to the corresponding directory and add `--quantization ascend` to that role's command.
 
     | Role | NPUs | TP | DP | API Ports | DP RPC Port | KV Port |
     | --- | --- | ---: | ---: | --- | ---: | ---: |
@@ -204,7 +204,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --api-server-count 1 \
         --device-ids "$1" \
         --served-model-name hy4-flash \
-        --quantization ascend \
         --engram-config '{
             "cpu_offload": true,
             "dp_shared_memory": true
@@ -292,7 +291,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --api-server-count 1 \
         --device-ids "$1" \
         --served-model-name hy4-flash \
-        --quantization ascend \
         --engram-config '{
             "cpu_offload": true,
             "dp_shared_memory": true
