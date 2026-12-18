@@ -15,8 +15,8 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from itertools import islice
-from types import FunctionType
 from typing import TYPE_CHECKING
 
 import torch
@@ -24,6 +24,7 @@ from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.model_executor.models.utils import maybe_prefix
@@ -147,28 +148,24 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
-def _with_token_embedding_prefix(init, config, prefix):
-    """Keep the Qwen4Exp input embedding override local to this constructor."""
-    func = init.__func__
-    if "VocabParallelEmbedding" not in func.__code__.co_names:
-        return init
+# Keep the factory stable across concurrent and nested backbone construction.
+# The pending prefix belongs only to the current Qwen4Exp first-stage input.
+_pending_input: ContextVar[tuple["AscendQwen4ExpModel", str] | None] = ContextVar("qwen4_exp_input", default=None)
 
-    # The upstream PP first stage builds embed_tokens directly with two
-    # positional arguments. Decoder constructors keep their own globals.
-    namespace = func.__globals__.copy()
-    embedding = namespace["VocabParallelEmbedding"]
-    owner = init.__self__
 
-    def build_embedding(*args, **kwargs):
-        if not kwargs and args == (config.vocab_size, config.hidden_size) and not hasattr(owner, "embed_tokens"):
-            namespace["VocabParallelEmbedding"] = embedding
-            return embedding(*args, prefix=maybe_prefix(prefix, "embed_tokens"))
-        return embedding(*args, **kwargs)
+def _build_qwen4_exp_embedding(*args, **kwargs) -> VocabParallelEmbedding:
+    pending = _pending_input.get()
+    if pending is not None:
+        owner, prefix = pending
+        # Both upstream versions build embed_tokens with these two positional
+        # arguments. Leave explicit prefixes and other tables alone.
+        if not kwargs and not hasattr(owner, "embed_tokens") and args == (owner.vocab_size, owner.config.hidden_size):
+            _pending_input.set(None)
+            kwargs["prefix"] = maybe_prefix(prefix, "embed_tokens")
+    return VocabParallelEmbedding(*args, **kwargs)
 
-    namespace["VocabParallelEmbedding"] = build_embedding
-    local_init = FunctionType(func.__code__, namespace, func.__name__, func.__defaults__, func.__closure__)
-    local_init.__kwdefaults__ = func.__kwdefaults__
-    return local_init.__get__(owner)
+
+upstream_model.VocabParallelEmbedding = _build_qwen4_exp_embedding
 
 
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
@@ -196,10 +193,11 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         # PCP has separate cache and graph paths. Keep its scratch buffers private.
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
-            init = super().__init__
-            if use_pcp:
-                init = _with_token_embedding_prefix(init, text_config, prefix)
-            init(vllm_config=vllm_config, prefix=prefix)
+            token = _pending_input.set((self, prefix) if use_pcp else None)
+            try:
+                super().__init__(vllm_config=vllm_config, prefix=prefix)
+            finally:
+                _pending_input.reset(token)
         self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
