@@ -12,7 +12,7 @@
 
 This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, PP2 Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
-`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to validate the updated A3 and 950DT PD examples.
+`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for prefill-decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
 
 ## 2 Supported Features
 
