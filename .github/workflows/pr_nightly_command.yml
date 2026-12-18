@@ -146,9 +146,11 @@ jobs:
               fi
             done
           fi
-          echo "publish_role_ok=$PUBLISH_ROLE_OK" >> "$GITHUB_OUTPUT"
-          echo "role_name=$ROLE_NAME" >> "$GITHUB_OUTPUT"
-          echo "legacy_permission=$LEGACY_PERMISSION" >> "$GITHUB_OUTPUT"
+          {
+            echo "publish_role_ok=$PUBLISH_ROLE_OK"
+            echo "role_name=$ROLE_NAME"
+            echo "legacy_permission=$LEGACY_PERMISSION"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Post unauthorized comment
         if: steps.auth.outputs.is_authorized == 'false'
