@@ -71,6 +71,23 @@ def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> 
     return settings
 
 
+def memcache_meta_prefetch_configured() -> bool:
+    config_path = os.getenv("MMC_META_CONFIG_PATH")
+    if not config_path:
+        return False
+    try:
+        with open(config_path, encoding="utf-8") as config:
+            values = [
+                value.split("#", 1)[0].strip().lower()
+                for line in config
+                for key, _, value in [line.partition("=")]
+                if key.strip() == "ock.mmc.storage.prefetch.enabled"
+            ]
+    except OSError:
+        return False
+    return values == ["true"]
+
+
 def validate_standalone_memcache_worker_config() -> None:
     error = (
         "AscendStore on A3 requires standalone MemCache. The worker's MemCache DRAM and HBM contributions "
@@ -577,6 +594,13 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         # The default layerwise query waits for SSD-to-DRAM rewarm.
         return self.store.batch_get_key_info(keys)
+
+    def batch_get_resident_key_info(self, keys: list[str]) -> list[Any] | None:
+        """Read key metadata without triggering synchronous SSD rewarming."""
+        if self._lazy_init and not self._store_initialized:
+            return []
+        assert self.store is not None
+        return self.store.batch_get_key_info(keys, 0)
 
     def batch_get_into_buffers(
         self,

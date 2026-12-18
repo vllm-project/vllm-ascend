@@ -122,26 +122,44 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             pool_hit_tokens = load_spec.kvpool_cached_tokens if self.use_eagle else load_spec.pool_hit_tokens
             if pool_hit_tokens <= 0:
                 continue
-            load_masks_by_group = (
-                self.cache_coordinator.load_mask(request.block_hashes, pool_hit_tokens)
-                if self.cache_coordinator is not None and pool_hit_tokens % self.cache_transfer_granularity == 0
-                else None
+            public_keys.update(
+                self._scheduler_request_read_keys(
+                    request.block_hashes, load_spec, pool_hit_tokens, seen_hashes_by_group
+                )
             )
-            for group_id in self.cacheable_group_ids:
-                block_size = self.grouped_block_size[group_id]
-                first_block = 0 if self.layerwise_offload else load_spec.vllm_cached_tokens // block_size
-                block_hashes = get_block_hashes(request.block_hashes, block_size, self.hash_block_size)
-                end_block = min(pool_hit_tokens // block_size, len(block_hashes))
-                load_mask = load_masks_by_group[group_id] if load_masks_by_group is not None else None
-                for block_index in range(first_block, end_block):
-                    if load_mask is not None and block_index < len(load_mask) and not load_mask[block_index]:
-                        continue
-                    block_hash = block_hashes[block_index]
-                    if block_hash in seen_hashes_by_group[group_id]:
-                        continue
-                    seen_hashes_by_group[group_id].add(block_hash)
-                    public_keys.update(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
         return list(public_keys)
+
+    def _scheduler_request_read_keys(
+        self,
+        request_hashes: Sequence[BlockHash],
+        load_spec: LoadSpec,
+        pool_hit_tokens: int,
+        seen_hashes_by_group: dict[int, set[BlockHash | str]],
+    ) -> set[str]:
+        public_keys: set[str] = set()
+        load_masks_by_group = (
+            self.cache_coordinator.load_mask(request_hashes, pool_hit_tokens)
+            if self.cache_coordinator is not None and pool_hit_tokens % self.cache_transfer_granularity == 0
+            else None
+        )
+        for group_id in self.cacheable_group_ids:
+            block_size = self.grouped_block_size[group_id]
+            first_block = 0 if self.layerwise_offload else load_spec.vllm_cached_tokens // block_size
+            block_hashes = get_block_hashes(request_hashes, block_size, self.hash_block_size)
+            end_block = min(pool_hit_tokens // block_size, len(block_hashes))
+            load_mask = load_masks_by_group[group_id] if load_masks_by_group is not None else None
+            for block_index in range(first_block, end_block):
+                if load_mask is not None and block_index < len(load_mask) and not load_mask[block_index]:
+                    continue
+                block_hash = block_hashes[block_index]
+                if block_hash in seen_hashes_by_group[group_id]:
+                    continue
+                seen_hashes_by_group[group_id].add(block_hash)
+                public_keys.update(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
+        return public_keys
+
+    def _get_scheduler_key_info(self, keys: list[str]) -> list[Any] | None:
+        return self.store_scheduler.batch_get_key_info(keys)
 
     def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
         prepare_start_monotonic = time.monotonic()
@@ -161,7 +179,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             return None
 
         try:
-            key_info_results = self.store_scheduler.batch_get_key_info(lookup_keys)
+            key_info_results = self._get_scheduler_key_info(lookup_keys)
             if key_info_results is None or len(key_info_results) != len(lookup_keys):
                 return None
             key_gva_map: dict[str, int] = {}
@@ -187,6 +205,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         except Exception:
             logger.warning("Scheduler GVA read preparation failed; using worker lookup", exc_info=True)
             return None
+        logger.debug("Scheduler GVA dispatch probed=%d leased=%d", len(lookup_keys), len(leased_gva_map))
         if not leased_gva_map:
             return None
         event_id = next(self._read_lease_ids)
