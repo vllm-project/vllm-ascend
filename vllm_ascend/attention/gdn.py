@@ -42,7 +42,11 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
+from vllm_ascend.attention.gdn_attn_builder import (
+    AscendGDNFusedAttentionBackend,
+    AscendGDNPCPBackend,
+    use_upstream_gdn_recurrent,
+)
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -837,8 +841,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
         use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
         # The native recurrent op requires BF16 Q/K/V even with its fused preprocessing disabled.
-        use_upstream_recurrent = has_spec_decode and (
-            mixed_qkv.dtype == torch.float16 or attn_metadata.spec_decode_metadata.use_upstream_recurrent
+        use_upstream_recurrent = has_spec_decode and use_upstream_gdn_recurrent(
+            mixed_qkv.dtype, attn_metadata.spec_decode_metadata.use_upstream_recurrent
         )
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
         fuse_recurrent = (

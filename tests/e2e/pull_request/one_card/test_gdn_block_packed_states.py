@@ -149,10 +149,14 @@ def _reference_gdn_recurrent(q, k, v, g, beta, state, slots, lengths, accepted):
     return output
 
 
+@pytest.mark.parametrize(
+    "states", [4, (4, torch.float16), (4, torch.bfloat16)], indirect=True, ids=["fp32", "fp16", "bf16"]
+)
 @pytest.mark.parametrize("mode", ["decode", "split", "spec"])
 def test_fp16_recurrent_updates_packed_states(states, mode):
     """Check accepted slots, padding and mixed decode/prefill boundaries against FP32."""
     _, _, ssm, _, reference_state = states
+    before = ssm.clone()
     device = ssm.device
     lengths = [1, 3] if mode == "spec" else [1, 1]
     accepted = [4, 2] if mode == "spec" else [1, 1]
@@ -190,7 +194,12 @@ def test_fp16_recurrent_updates_packed_states(states, mode):
             v = v.transpose(1, 2).contiguous().transpose(1, 2)
         output = _fp16_recurrent_decode(q, k, v, g, beta, ssm, metadata)
     torch.testing.assert_close(output, expected, rtol=1e-2, atol=1e-3)
-    torch.testing.assert_close(ssm, reference_state, rtol=1e-3, atol=1e-3)
+    updated = torch.cat([slots[row, :length] for row, length in enumerate(lengths)]).long()
+    untouched = torch.ones(ssm.shape[0], dtype=torch.bool, device=device)
+    untouched[updated] = False
+    rtol = 1e-2 if ssm.dtype == torch.bfloat16 else 1e-3
+    torch.testing.assert_close(ssm[updated], reference_state[updated], rtol=rtol, atol=1e-3)
+    assert torch.equal(ssm[untouched], before[untouched])
 
 
 @pytest.mark.parametrize("states", [4, (4, torch.bfloat16)], indirect=True)
@@ -506,3 +515,38 @@ def test_adaptive_recurrent_reads_full_state_row_after_nine_drafts():
     torch.testing.assert_close(state[1], torch.full_like(state[1], 10), rtol=0, atol=0)
     torch.testing.assert_close(state[11], torch.full_like(state[11], 20), rtol=0, atol=0)
     assert torch.count_nonzero(state[0]) == 0
+
+
+def test_fp16_interleaved_accepted_offset(states):
+    """Read the previous accepted state from slot 3 and write the two new states to slots 2 and 3."""
+    _, _, ssm, _, ref = states
+    before = ssm.clone()
+    device = ssm.device
+    indices = torch.tensor([0, 2], device=device)
+    row = torch.tensor([[2, 3, 4, 5]], dtype=torch.int32, device=device)
+    q, k = [
+        torch.nn.functional.normalize(torch.randn(1, 5, 4, 128, device=device), dim=-1).half().index_select(1, indices)
+        for _ in range(2)
+    ]
+    v = torch.randn(1, 5, 12, 128, device=device).half().index_select(1, indices)
+    g = -torch.rand(1, 5, 12, device=device).index_select(1, indices)
+    beta = torch.rand(1, 5, 12, device=device).half().index_select(1, indices)
+    expected = _reference_gdn_recurrent(q, k, v, g, beta, ref, row, [2], [2])
+    wrong = _reference_gdn_recurrent(q, k, v, g, beta, before.clone(), row, [2], [1])
+    assert not torch.allclose(expected.float(), wrong.float(), atol=1e-3, rtol=1e-2)
+    out, final = fused_recurrent_gated_delta_rule(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state=ssm,
+        inplace_final_state=True,
+        cu_seqlens=torch.tensor([0, 2], dtype=torch.int32, device=device),
+        ssm_state_indices=row,
+        num_accepted_tokens=torch.tensor([2], dtype=torch.int32, device=device),
+    )
+    assert final.data_ptr() == ssm.data_ptr()
+    torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(ssm[2:4], ref[2:4], rtol=1e-3, atol=1e-3)
+    assert torch.equal(ssm[:2], before[:2]) and torch.equal(ssm[4:], before[4:])

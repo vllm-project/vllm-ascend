@@ -53,7 +53,7 @@ def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch, release, 
 @pytest.mark.parametrize("backend", ["a5", "a2", "a3", "missing_fla", "other_device", "fp16"])
 def test_chunk32_raw_beta_routing(batch_kind, backend):
     """A5 FLA uses raw beta; other paths keep processed beta, including mixed/spec tokens."""
-    layer = _make_layer()
+    layer = _make_layer(num_blocks=6)
     layer.dt_bias.fill_(1.75)
     layer.A_log.fill_(0.5)
     metadata = _make_mixed_metadata()
@@ -63,6 +63,11 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         layer.num_spec = 1
         layer.kv_cache = (*layer.kv_cache, torch.empty(1))
     total = 5 if batch_kind in ("spec", "spec_recover") else 3
+    if batch_kind == "mixed":
+        slots = torch.tensor([2, 1], dtype=torch.int32)
+        metadata.non_spec_state_indices_tensor = slots
+        metadata.non_spec_prefill_metadata.causal_conv1d.cache_indices = slots
+        metadata.non_spec_decode_metadata.causal_conv1d.cache_indices = slots
     if batch_kind == "mixed" and backend == "fp16":
         total = 4097
         metadata.prefill_query_start_loc[-1] = total - 1
@@ -79,18 +84,19 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             metadata.spec_sequence_masks = torch.tensor([True, False])
             metadata.spec_token_indx = decode_tokens
             metadata.non_spec_token_indx = prefill_tokens
-            metadata.spec_state_indices_tensor = torch.tensor([0, 0], dtype=torch.int32)
-            if use_recovery:
-                metadata.spec_state_indices_tensor = metadata.spec_state_indices_tensor.unsqueeze(0)
+            # Slot 0 is null and slot 1 belongs to the interleaved prefill.
+            slots = torch.tensor([[2]] if use_recovery else [[2, 3, 4, 5]], dtype=torch.int32)
+            metadata.spec_state_indices_tensor = slots
             metadata.num_spec_decodes = 1
             metadata.num_spec_decode_tokens = 2
             metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
                 spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
                     query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
-                    cache_indices=torch.tensor([0], dtype=torch.int32),
-                    num_accepted_tokens=torch.tensor([1], dtype=torch.int32),
+                    cache_indices=slots[:, 0],
+                    num_accepted_tokens=torch.tensor([1 if use_recovery else 2], dtype=torch.int32),
                 ),
                 actual_seq_lengths=torch.tensor([0, 2], dtype=torch.int32),
+                use_native_2d_state_indices=not use_recovery,
             )
         metadata.prefill_query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
         conv_meta = metadata.non_spec_prefill_metadata.causal_conv1d
@@ -222,6 +228,10 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             assert decode["cu_seqlens"] is conv.query_start_loc
             assert decode["num_accepted_tokens"] is conv.num_accepted_tokens
             assert decode["ssm_state_indices"] is metadata.spec_state_indices_tensor
+            assert decode["ssm_state_indices"].tolist() == [[2, 3, 4, 5]]
+            assert decode["num_accepted_tokens"].tolist() == [2]
+            assert decode["cu_seqlens"].tolist() == [0, 2]
+            assert decode["ssm_state_indices"][0, decode["num_accepted_tokens"][0] - 1] == 3
     else:
         mocks["recurrent_gated_delta_rule"].assert_called_once()
         decode = mocks["recurrent_gated_delta_rule"].call_args.kwargs
@@ -278,7 +288,7 @@ def _make_mixed_metadata() -> GDNAttentionMetadata:
     return metadata
 
 
-def _make_layer() -> SimpleNamespace:
+def _make_layer(*, num_blocks: int = 2) -> SimpleNamespace:
     # Packed QKV layout: Q=2, K=2, V=2. Each tensor is reshaped to
     # [1, num_tokens, 1, 2].
     def rearrange_mixed_qkv(
@@ -315,8 +325,8 @@ def _make_layer() -> SimpleNamespace:
         A_log=torch.zeros(1),
         dt_bias=torch.zeros(1),
         kv_cache=(
-            torch.zeros(2, 1, 2),
-            torch.zeros(2, 1, 2, 2),
+            torch.zeros(num_blocks, 1, 2),
+            torch.zeros(num_blocks, 1, 2, 2),
         ),
     )
     layer.model_config = SimpleNamespace(dtype=layer.conv1d.weight.dtype)
@@ -499,7 +509,7 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
 )
 @pytest.mark.parametrize("recover", [False, True])
 def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dtype):
-    layer = _make_layer()
+    layer = _make_layer(num_blocks=9)
     layer.use_gdn_recoverssm = recover
     if recover:
         layer.kv_cache += (torch.empty(2, 1, 4, 5),)
@@ -516,7 +526,7 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
     metadata.spec_state_indices_tensor = torch.tensor([0, 1], dtype=torch.int32)
     if recover:
         metadata.spec_state_indices_tensor = metadata.spec_state_indices_tensor[:, None]
-    metadata.non_spec_state_indices_tensor = torch.tensor([0, 1, 0, 1], dtype=torch.int32)
+    metadata.non_spec_state_indices_tensor = torch.arange(1, 5, dtype=torch.int32)
     metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
         spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
             query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
@@ -534,7 +544,9 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         conv_metadata.num_accepted_tokens = torch.tensor([3, 2], dtype=torch.int32)
         metadata.spec_decode_metadata.actual_seq_lengths = torch.tensor([0, 1, 3], dtype=torch.int32)
     if not speculative:
-        metadata.non_spec_decode_metadata.causal_conv1d.query_start_loc = torch.arange(5, dtype=torch.int32)
+        conv_metadata = metadata.non_spec_decode_metadata.causal_conv1d
+        conv_metadata.query_start_loc = torch.arange(5, dtype=torch.int32)
+        conv_metadata.cache_indices = metadata.non_spec_state_indices_tensor
     output = torch.empty(4, 1, 2, dtype=dtype)
     context = ForwardContext(
         no_compile_layers={layer.prefix: layer},
