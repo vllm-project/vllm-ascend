@@ -685,6 +685,7 @@ presets:
         default: true
         roles:
           prefill:
+            dp: 8
             args: [--enable-eplb]
             json_args:
               --eplb-config: &dsv41_950dt_dp8_eplb
