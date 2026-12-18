@@ -67,16 +67,17 @@ def test_default_off_and_explicit_enable(options):
     validate_expert_offload_layer(config, 8, 2)
 
 
-def test_the_substitution_threshold_needs_offload_and_a_unit_fraction():
-    config = ExpertOffloadConfig(enabled=True, num_device_experts=4, resident_substitution_threshold=0.04)
-    assert config.resident_substitution_threshold == 0.04
-    whole = ExpertOffloadConfig(enabled=True, num_device_experts=4, resident_substitution_threshold=1)
-    assert whole.resident_substitution_threshold == 1.0
+def test_the_substitution_switch_needs_offload_and_defaults_off():
+    assert ExpertOffloadConfig().resident_substitution is False
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=4, resident_substitution=True)
+    assert config.resident_substitution is True
+    lax = TypeAdapter(ExpertOffloadConfig).validate_python(
+        {"enabled": "true", "num_device_experts": "4", "resident_substitution": "true"}
+    )
+    assert lax.resident_substitution is True
     for options in (
-        {"enabled": False, "resident_substitution_threshold": 0.04},
-        {"enabled": True, "num_device_experts": 4, "resident_substitution_threshold": 0.0},
-        {"enabled": True, "num_device_experts": 4, "resident_substitution_threshold": 1.5},
-        {"enabled": True, "num_device_experts": 4, "resident_substitution_threshold": True},
+        {"enabled": False, "resident_substitution": True},
+        {"enabled": True, "num_device_experts": 4, "resident_substitution": 0.04},
     ):
         with pytest.raises(ValueError):
             ExpertOffloadConfig(**options)
@@ -217,6 +218,8 @@ def test_pool_validation_runs_during_config_derivation():
         ("cache_router_weight", 0.3),
         ("cache_age_weight", 0.01),
         ("cache_stats_log_interval", 0),
+        ("substitution_band", 0.04),
+        ("resident_substitution_threshold", 0.04),
     ],
 )
 def test_cache_tuning_is_not_public_config(field, value):

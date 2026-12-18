@@ -169,6 +169,7 @@ class LayerOffloadBinding:
         cache_router_weight: float = 0.3,
         cache_age_weight: float = 0.01,
         cache_stats_log_interval: int = 0,
+        substitution_band: float = 0.04,
     ) -> None:
         if not isinstance(cache_recent_window, int) or cache_recent_window < 1:
             raise ValueError("cache_recent_window must be a positive integer")
@@ -184,6 +185,12 @@ class LayerOffloadBinding:
                 raise ValueError(f"{name} must be finite and >= 0")
         if not isinstance(cache_stats_log_interval, int) or cache_stats_log_interval < 0:
             raise ValueError("cache_stats_log_interval must be a non-negative integer")
+        if (
+            isinstance(substitution_band, bool)
+            or not math.isfinite(substitution_band)
+            or not 0.0 < substitution_band <= 1.0
+        ):
+            raise ValueError("substitution_band must be finite and in (0, 1]")
 
         validate_expert_offload_layer(expert_offload_config, layer.local_num_experts, layer.top_k)
         if layer.moe_config.is_sequence_parallel or layer.moe_config.has_bias:
@@ -194,7 +201,8 @@ class LayerOffloadBinding:
         self.num_experts = layer.local_num_experts
         self.num_slots = expert_offload_config.num_device_experts
         self.top_k = layer.top_k
-        self.substitution_threshold = expert_offload_config.resident_substitution_threshold
+        # The config says only whether substitution runs; None is what keeps offload exact.
+        self.substitution_threshold = substitution_band if expert_offload_config.resident_substitution else None
         self.device = torch.device(layer.moe_config.device)
         self.adapter = MXFPExpertAdapter(layer, quant_scheme)
         self.host_store = HostExpertStore(layer, self.adapter.tensor_names)
@@ -868,7 +876,7 @@ class ExpertOffloadManager:
             suffix_experts,
             num_speculative_tokens=runner.speculative_config.num_speculative_tokens,
             num_device_experts=offload_config.num_device_experts,
-            replay_roles=offload_config.resident_substitution_threshold is not None,
+            replay_roles=offload_config.resident_substitution,
         )
         for layer in layers:
             binding = layer._expert_offload_binding

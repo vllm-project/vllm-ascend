@@ -198,7 +198,7 @@ class ExpertOffloadAuditWorker:
     model_runner: "NPUModelRunner"
 
     def expert_offload_test_audit(self, action):
-        """Inspect a real worker, and observe dispatch without changing its decisions."""
+        """Inspect a real worker, observe dispatch, and set the band substitution classifies with."""
         runner = self.model_runner
         manager = get_manager(runner.model)
         assert manager is not None
@@ -252,6 +252,13 @@ class ExpertOffloadAuditWorker:
                 return replay(*args, **kwargs)
 
             runner.cudagraph_manager.run_fullgraph = observed_replay
+        if action == "widen_substitution":
+            # A toy gate on random weights rarely leaves two experts within the engine's band
+            # of each other, so a run that has to observe substitution widens it.
+            for binding in manager.bindings.values():
+                assert binding.resident_substitution is not None
+                assert binding.resident_substitution.threshold == 0.04
+                binding.resident_substitution.threshold = 0.5
         audit = runner._expert_offload_test_audit
         bindings = tuple(manager.bindings.values())
         snapshot = {
@@ -447,15 +454,14 @@ def test_resident_substitution_rewrites_decode_routes(tiny_checkpoint):
         kv_cache_memory_bytes=32 * 1024 * 1024,
         enable_prefix_caching=False,
         seed=17,
-        # A wide band, because a toy gate on random weights rarely leaves two experts within
-        # the few percent of each other that a trained router puts them in.
         additional_config={
-            "expert_offload_config": {"enabled": True, "num_device_experts": 4, "resident_substitution_threshold": 0.5}
+            "expert_offload_config": {"enabled": True, "num_device_experts": 4, "resident_substitution": True}
         },
         compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
     )
     try:
         before = llm.collective_rpc("expert_offload_test_audit", args=("install",))[0]
+        llm.collective_rpc("expert_offload_test_audit", args=("widen_substitution",))
         # The helper asserts a finite logprob for every token the substituted steps sampled.
         _generate_batches(llm, [[prompts[0]], prompts[:2]])
         after = llm.collective_rpc("expert_offload_test_audit", args=("snapshot",))[0]

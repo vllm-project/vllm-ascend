@@ -99,3 +99,25 @@ def test_invalid_cache_weights(expert_factory, field, value):
 def test_invalid_stats_log_interval(expert_factory, value):
     with pytest.raises(ValueError, match="cache_stats_log_interval"):
         expert_factory(cache_stats_log_interval=value)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        # Off by default, and the band is ignored while it is off.
+        ({}, None),
+        (dict(substitution_band=0.5), None),
+        # On, with the band the engine fixes and the widest one it accepts.
+        (dict(resident_substitution=True), 0.04),
+        (dict(resident_substitution=True, substitution_band=1.0), 1.0),
+    ],
+)
+def test_substitution_band(expert_factory, kwargs, expected):
+    layer, _ = expert_factory(**kwargs)
+    assert layer._expert_offload_binding.substitution_threshold == expected
+
+
+@pytest.mark.parametrize("value", [0.0, -0.1, 1.5, True, float("nan"), float("inf"), -float("inf")])
+def test_invalid_substitution_band(expert_factory, value):
+    with pytest.raises(ValueError, match="substitution_band"):
+        expert_factory(substitution_band=value)
