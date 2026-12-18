@@ -301,7 +301,8 @@ def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, 
         args = (torch.ones(tokens, 1, 1, 576, dtype=query.dtype), table, table)
     else:
         weights = torch.ones(tokens, 160, dtype=query.dtype)[:, :32]
-        args = (query, weights, log_positions, weight, bias, table, table)
+        # The indexer accepts 32 or 64 lanes independently for each RoPE table.
+        args = (query, weights, log_positions, weight, bias, table[..., :32], table)
     for adaptor in (device_op.BaseDeviceAdaptor, device_op.Ascend310PDeviceAdaptor):
         with pytest.raises(NotImplementedError, match="requires an Ascend 950"):
             getattr(adaptor, method)(*args, **kwargs)

@@ -1264,20 +1264,16 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             decode_only
             and use_rope
             and weight is not None
+            and cos is not None
+            and sin is not None
             and qk_nope_head_dim == qk_rope_head_dim == 64
             and 0 < tokens <= 16
             and 0 < heads <= 64
-            and query.dtype == torch.bfloat16
             and query.is_contiguous()
-            and cos is not None
-            and sin is not None
-            and all(
-                table.shape[0] == tokens
-                and table.shape[-1] == qk_rope_head_dim
-                and table.stride(-1) == 1
-                and table.dtype == query.dtype
-                for table in (cos, sin)
-            )
+            and query.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape[0] == sin.shape[0] == tokens
+            and cos.shape[-1] == sin.shape[-1] == qk_rope_head_dim
+            and cos.stride(-1) == sin.stride(-1) == 1
         ):
             from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
 
@@ -1329,9 +1325,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             and kv_lora_rank == 512
             and qk_rope_head_dim == 64
             and 0 < tokens <= 128
-            and kv.dtype == torch.bfloat16
             and kv.is_contiguous()
-            and all(table.shape[0] == tokens and table.dtype == kv.dtype for table in (cos, sin))
+            and kv.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape[0] == sin.shape[0] == tokens
         ):
             from vllm_ascend.ops.triton.mistral.mla_k_rope import slice_k_rope
 
@@ -1366,18 +1362,14 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             and scale_weight is not None
             and tokens > 0
             and (heads, head_dim) == (32, 128)
-            and query.dtype == torch.bfloat16
             and query.is_contiguous()
+            and query.dtype == weights.dtype == cos.dtype == sin.dtype == torch.bfloat16
             and weights.shape == (tokens, heads)
-            and weights.dtype == query.dtype
             and (weights.is_contiguous() or weights.stride() == (head_dim + heads, 1))
-            and all(
-                table.shape[0] == tokens
-                and table.shape[-1] in (32, 64)
-                and table.stride(-1) == 1
-                and table.dtype == query.dtype
-                for table in (cos, sin)
-            )
+            and cos.shape[0] == sin.shape[0] == tokens
+            and cos.shape[-1] in (32, 64)
+            and sin.shape[-1] in (32, 64)
+            and cos.stride(-1) == sin.stride(-1) == 1
         ):
             from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
 
