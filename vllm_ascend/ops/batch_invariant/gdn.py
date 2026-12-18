@@ -67,7 +67,6 @@ def recurrent_prefill_op(
     state,
     *,
     recurrent_fusion_kwargs,
-    **_native_options,
 ):
     """Use the active decode kernel's gate/normalization contract on prefill rows only."""
     if recurrent_fusion_kwargs:

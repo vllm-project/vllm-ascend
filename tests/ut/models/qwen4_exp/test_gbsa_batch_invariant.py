@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[4]
 
 
 def load_cpu_packing():
-    source = ROOT / "vllm_ascend/ops/triton/qwen4_exp/gbsa_packing.py"
+    source = ROOT / "vllm_ascend/ops/batch_invariant/triton/gbsa_packing.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
     for node in module.body:
@@ -37,18 +37,19 @@ def load_cpu_packing():
 
 
 def load_cpu_adapter(enabled):
-    source = ROOT / "vllm_ascend/models/qwen4_exp/gbsa.py"
-    module = ast.parse(source.read_text())
-    module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
     namespace = {
         "torch": torch,
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/gbsa.py")),
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_layout.py")),
-        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=enabled),
+        "select_batch_invariant": lambda native, invariant: invariant if enabled else native,
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "pack_selected_kv": load_cpu_packing(),
     }
-    exec(compile(module, str(source), "exec"), namespace)
+    for path in ("ops/batch_invariant/gbsa.py", "models/qwen4_exp/gbsa.py"):
+        source = ROOT / "vllm_ascend" / path
+        module = ast.parse(source.read_text())
+        module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
+        exec(compile(module, str(source), "exec"), namespace)
     return namespace
 
 
@@ -221,8 +222,7 @@ def test_adapter_routes_all_rows_and_uses_matching_metadata(mode, precomputed, r
     output = torch.full_like(query, float("nan"))
     dispatch = namespace["qsa_gbsa_attention"]
     if mode == "fixed_packed":
-        fixed = runpy.run_path(str(ROOT / "vllm_ascend/ops/batch_invariant/gbsa.py"))
-        dispatch = partial(fixed["batch_invariant_gbsa"], dispatch)
+        dispatch = partial(dispatch, packed_op=partial(namespace["batch_invariant_gbsa"], fixed_width=True))
     result = dispatch(
         query,
         backing[:, 0],

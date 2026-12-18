@@ -26,6 +26,17 @@ import vllm.envs as envs
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
+
+def batch_invariant_enabled() -> bool:
+    """Shared BI policy, including backends constructed before the model."""
+    return envs.VLLM_BATCH_INVARIANT
+
+
+def select_batch_invariant(native, invariant):
+    """Choose an implementation before entering the forward path."""
+    return invariant if batch_invariant_enabled() else native
+
+
 # in case recursive call in reduce_sum.
 torch_sum = torch.sum
 
@@ -214,7 +225,7 @@ def init_batch_invariance():
     Call this function early in your application, or set VLLM_BATCH_INVARIANT=1
     environment variable to enable automatically.
     """
-    if envs.VLLM_BATCH_INVARIANT:
+    if batch_invariant_enabled():
         if HAS_TRITON or HAS_ASCENDC_BATCH_INVARIANT:
             logger.info(
                 "Enabling batch-invariant mode for vLLM on Ascend NPU.",
@@ -234,7 +245,7 @@ _MODEL_ADAPTERS = {"Qwen4MoeForConditionalGeneration": "qwen4_exp"}
 
 def batch_invariant(init):
     """Select a model's operators once, leaving native constructors intact when disabled."""
-    if not envs.VLLM_BATCH_INVARIANT:
+    if not batch_invariant_enabled():
         return init
 
     @wraps(init)

@@ -199,6 +199,8 @@ Use the startup logs (`NPU KV cache size` and `Maximum concurrency for ... token
 
 Set `VLLM_BATCH_INVARIANT=1` before importing the model. The constructor decorator selects an adapter by checkpoint architecture. For the 40-layer Qwen4-35B-A3B BF16 model on Ascend 950, the adapter replaces the Gated Delta Network (GDN) prefill operator and the generic block sparse attention (GBSA) operator on eligible instances. The decode recurrence and fixed-width attention tiles can increase prefill latency.
 
+The shared Qwen3.8-Flash and Qwen4 attention path selects packed attention and per-request index metadata before inference. HyperConnection mix and combine use the same decomposed implementation from layer construction, before weight layout conversion. The shared mixture-of-experts policy uses AllToAll for effective expert parallelism and AllGather otherwise. Declaring backend support alone does not enable BI.
+
 The Qwen4 path reuses the per-request prefill indexer for both small and large compressed-key pages. The packed attention operator orders selected key/value blocks logically and requires CANN GBSA v8 metadata. The last partial tile repeats a live row for padding and discards the extra outputs.
 
 Use BF16 weights and cache without speculative decoding, context parallelism, HiSparse or internal GDN prefill checkpoints. Run the four-card end-to-end tests from the repository root. Set `VLLM_TEST_QWEN4_MODEL` to a local checkpoint path if the default model ID is unavailable.

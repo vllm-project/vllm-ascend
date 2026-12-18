@@ -3,6 +3,7 @@
 
 import importlib.util
 import sys
+from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -192,7 +193,9 @@ def test_bi_prefill_rebuilds_one_schedule_per_live_request(selector):
     module, bindings, packing, _ = selector
     inputs = _inputs()
     metadata = inputs["attn_metadata"]
-    metadata.qsa_bi_prefill_offsets = [0, 2, 4, 6]
+    from vllm_ascend.ops.batch_invariant.lightning_indexer import index_prefill_requests
+
+    metadata.qsa_prefill_indexer = partial(index_prefill_requests, [0, 2, 4, 6])
     metadata.qsa_lightning_v2_metadata = torch.empty(1024, dtype=torch.int32)
     inputs["query"] = inputs["query"][:3]
     output = module.qsa_select_paged_tokens_lightning_v2(**inputs)

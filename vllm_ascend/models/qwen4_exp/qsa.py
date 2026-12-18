@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
 from torch import nn
-from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import (
@@ -65,6 +64,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.batch_invariant import batch_invariant_enabled
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
@@ -1448,6 +1448,7 @@ def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     supports_idle_dp_metadata = True
+    per_query_pages = False
 
     # A replacement table invalidates the Union plan and its physical page IDs.
     supports_update_block_table = False
@@ -1698,7 +1699,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         metadata.qsa_qli_decode = not has_prefill
         quantized = self.uses_quantized_cache()
         # Unquantized BI packs each query row for both prefill and decode.
-        if envs.VLLM_BATCH_INVARIANT and not quantized:
+        if self.per_query_pages and not quantized:
             return metadata
         if has_prefill and (not quantized or self.uses_prefill_union()):
             metadata.qsa_request_plan = build_qsa_request_plan(
@@ -1811,6 +1812,10 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
 
     @staticmethod
     def get_builder_cls() -> type[AscendQSAMetadataBuilder]:
+        if batch_invariant_enabled():
+            from .batch_invariant import PackedMetadataBuilder
+
+            return PackedMetadataBuilder
         return AscendQSAMetadataBuilder
 
     @classmethod
@@ -1850,26 +1855,16 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
 
 
-class AscendQSACompressedKeyMetadataBuilder(QSAIndexerMetadataBuilder):
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        if (
-            envs.VLLM_BATCH_INVARIANT
-            and common_attn_metadata.max_query_len > 1
-            and common_attn_metadata.num_reqs > 1
-            and not _qsa_full_graph_replay.get()
-        ):
-            offsets = common_attn_metadata.query_start_loc_cpu[: common_attn_metadata.num_reqs + 1]
-            metadata.qsa_bi_prefill_offsets = offsets.tolist()
-        return metadata
-
-
 class AscendQSACompressedKeyBackend(QSAIndexerBackend):
     selects_kernel_blocks_per_attention_group = True
 
     @staticmethod
-    def get_builder_cls() -> type[AscendQSACompressedKeyMetadataBuilder]:
-        return AscendQSACompressedKeyMetadataBuilder
+    def get_builder_cls() -> type[QSAIndexerMetadataBuilder]:
+        if batch_invariant_enabled():
+            from .batch_invariant import IndexMetadataBuilder
+
+            return IndexMetadataBuilder
+        return QSAIndexerMetadataBuilder
 
     @staticmethod
     def get_name() -> str:

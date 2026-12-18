@@ -46,7 +46,8 @@ def test_gbsa_optional_output_abi(python_out, native_out):
 
     namespace = {
         "torch": TorchProxy(),
-        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
+        "select_batch_invariant": lambda native, invariant: native,
+        "batch_invariant_gbsa": None,
         "GBSA_COMPRESS_RATIO": GBSA_COMPRESS_RATIO,
         "GBSA_PAGE_SIZE": GBSA_PAGE_SIZE,
         "GBSA_RESIDUAL_TOKENS": GBSA_RESIDUAL_TOKENS,

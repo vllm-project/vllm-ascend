@@ -6,12 +6,32 @@ from functools import partial
 import torch
 
 from vllm_ascend.ops.batch_invariant.gbsa import batch_invariant_gbsa
+from vllm_ascend.ops.batch_invariant.lightning_indexer import index_prefill_requests
 
 from . import qsa
 from .gbsa import qsa_gbsa_attention
 
 
-class _MetadataBuilder(qsa.AscendQSAMetadataBuilder):
+class PackedMetadataBuilder(qsa.AscendQSAMetadataBuilder):
+    """Packed BF16 rows bypass the request-wise Union planner."""
+
+    per_query_pages = True
+
+
+class IndexMetadataBuilder(qsa.QSAIndexerMetadataBuilder):
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if (
+            common_attn_metadata.max_query_len > 1
+            and common_attn_metadata.num_reqs > 1
+            and not qsa._qsa_full_graph_replay.get()
+        ):
+            offsets = common_attn_metadata.query_start_loc_cpu[: common_attn_metadata.num_reqs + 1]
+            metadata.qsa_prefill_indexer = partial(index_prefill_requests, offsets.tolist())
+        return metadata
+
+
+class _MetadataBuilder(PackedMetadataBuilder):
     def build(
         self, common_prefix_len, common_attn_metadata, fast_build=False, *, for_capture=False, is_runtime_idle_dp=False
     ):
@@ -60,7 +80,7 @@ class _SmallPageIndexBackend(qsa.QSAIndexerBackend):
 
     @staticmethod
     def get_builder_cls():
-        return qsa.AscendQSACompressedKeyMetadataBuilder
+        return IndexMetadataBuilder
 
 
 def install(model, config):
@@ -82,7 +102,7 @@ def install(model, config):
             if layer.qsa_kv_format is not qsa.QSAKVCacheFormat.BF16:
                 raise ValueError("Qwen4 batch invariance requires BF16 QSA cache pages")
             layer.attn_backend = BatchInvariantQSABackend
-            layer.impl.gbsa_op = partial(batch_invariant_gbsa, qsa_gbsa_attention)
+            layer.impl.gbsa_op = partial(qsa_gbsa_attention, packed_op=partial(batch_invariant_gbsa, fixed_width=True))
             # Cache geometry is negotiated after the model is constructed.
             # The large-page backend already builds isolated request offsets.
             layer.indexer.compressed_key_cache.small_page_backend = _SmallPageIndexBackend

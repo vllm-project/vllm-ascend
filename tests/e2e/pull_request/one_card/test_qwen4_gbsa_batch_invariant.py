@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real A5 GBSA batch/page-relocation regression; no model weights required."""
 
+from functools import partial
+
 import pytest
 import torch
 
 from vllm_ascend.device.device_config import check_ascend_device_type, is_950
 from vllm_ascend.models.qwen4_exp import gbsa
+from vllm_ascend.ops.batch_invariant.gbsa import batch_invariant_gbsa
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import enable_custom_op
 
@@ -27,10 +30,12 @@ def require_a5():
     init_device_properties_triton()
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("dtype", "fixed_width"), [(torch.float16, False), (torch.bfloat16, False), (torch.bfloat16, True)]
+)
 @pytest.mark.parametrize("length,selected_blocks", [(305, 76), (20481, 511)])
-def test_gbsa_batch_and_physical_page_invariance(monkeypatch, dtype, length, selected_blocks):
-    monkeypatch.setattr(gbsa.envs, "VLLM_BATCH_INVARIANT", True)
+def test_gbsa_batch_and_physical_page_invariance(dtype, fixed_width, length, selected_blocks):
+    packed_op = partial(batch_invariant_gbsa, fixed_width=fixed_width)
     generator = torch.Generator().manual_seed(38198)
     pages = (length + PAGE_SIZE - 1) // PAGE_SIZE
     backing = torch.randn(BATCH_SIZE * pages, 2, PAGE_SIZE, 1, HEAD_DIM, generator=generator).to(dtype)
@@ -72,6 +77,7 @@ def test_gbsa_batch_and_physical_page_invariance(monkeypatch, dtype, length, sel
             lens - 1,
             lens,
             output,
+            packed_op=packed_op,
         )
         return output.cpu()
 

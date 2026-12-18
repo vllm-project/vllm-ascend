@@ -2,8 +2,8 @@
 
 ## Description
 
-[Qwen3.8-Flash QSA](../../../models/qwen4_exp/gbsa.py) calls
-[pack_selected_kv](../qwen4_exp/gbsa_packing.py) for unquantized attention
+[Batch-invariant GBSA](../../batch_invariant/gbsa.py) calls
+[pack_selected_kv](../../batch_invariant/triton/gbsa_packing.py) for unquantized attention
 when `VLLM_BATCH_INVARIANT=1`. The wrapper copies selected K and V into
 consecutive pages in selection order. A request then sees the same local
 page layout when the scheduler assigns different source pages.
@@ -44,7 +44,9 @@ coverage are pending.
 The two packed KV tensors occupy `2 * R * P * 128 * H * D * element_size`
 bytes together, excluding metadata and allocator overhead. The kernel
 specializes on `ROWS` for the packed index head stride. A full chunk uses 32
-and a partial chunk can introduce a specialization for any size from 1 to 31.
+rows. The Qwen4-35B-A3B BF16 adapter pads a partial chunk to 32 before
+packing and discards the padded outputs. The variable-width path used by
+Qwen3.8-Flash can introduce a specialization for any size from 1 to 31.
 Startup and serving compilation counts require device profiling.
 
 ## Origin and Differences

@@ -6,19 +6,46 @@ from vllm_ascend.ops.batch_invariant import gbsa
 
 
 @pytest.mark.parametrize("rows", [1, 31, 32, 33, 65])
-def test_batch_invariant_gbsa_keeps_logical_rows_across_tiles(rows):
-    def attention(q, k, v, ids, pages, req, pos, lengths, dest):
-        assert len(q) == len(ids) == len(req) == len(pos)
-        assert len(q) % 32 == 0
-        assert torch.equal(ids[:, 0], pos)
-        assert torch.equal(req, pos % 2)
-        dest[:, 0, 0] = q[:, 0, 0] + pages[req, 0] + lengths[req]
-
+def test_batch_invariant_gbsa_keeps_logical_rows_across_tiles(rows, monkeypatch):
     pos = torch.arange(rows)
-    q = pos.float().reshape(-1, 1, 1)
+    query = pos.float().reshape(-1, 1, 1)
     cache = torch.empty(0)
     table = torch.tensor([[7], [2]])
     lengths = torch.tensor([101, 103])
-    out = torch.empty_like(q)
-    gbsa.batch_invariant_gbsa(attention, q, cache, cache, pos[:, None], table, pos % 2, pos, lengths, out)
+    out = torch.empty_like(query)
+    calls = []
+
+    def prepare(ids, positions, seq_lens, req, pages, heads, starts):
+        assert starts is None
+        assert torch.equal(ids[:, 0], positions)
+        return ids[None], torch.ones(1, rows), seq_lens[req], torch.arange(rows + 1), pages[req]
+
+    def pack(k, v, pages, ids, counts, visible):
+        assert ids.shape[1] == counts.shape[1] == len(pages) == len(visible) == 32
+        calls.append(ids[0, :, 0])
+        return k, v, ids, visible, pages
+
+    def attention(q, k, v, ids, counts, visible, cu_q, pages):
+        assert torch.equal(cu_q, torch.arange(33))
+        assert torch.equal(q[:, 0, 0], ids[0, :, 0])
+        return q + (pages[:, 0] + visible)[:, None, None]
+
+    monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", prepare)
+    monkeypatch.setattr(gbsa, "pack_selected_kv", pack)
+    monkeypatch.setattr(gbsa, "_run_packed_gbsa", attention)
+    gbsa.batch_invariant_gbsa(
+        query,
+        cache,
+        cache,
+        pos[:, None],
+        table,
+        pos % 2,
+        pos,
+        lengths,
+        out,
+        num_kv_heads=1,
+        layout_kv="PA_BBND",
+        fixed_width=True,
+    )
+    assert len(calls) == (rows + 31) // 32
     assert torch.equal(out.flatten(), pos + torch.where(pos % 2 == 0, 108, 105))

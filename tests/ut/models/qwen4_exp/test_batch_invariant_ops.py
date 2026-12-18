@@ -48,7 +48,8 @@ def test_disabled_returns_original_constructor(monkeypatch):
     assert bi.batch_invariant(Model.__init__) is Model.__init__
 
 
-def test_cache_backend_preserves_layout_choice():
+def test_cache_backend_preserves_layout_choice(monkeypatch):
+    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
     from vllm_ascend.models.qwen4_exp import qsa
 
     cache = SimpleNamespace(
@@ -58,10 +59,37 @@ def test_cache_backend_preserves_layout_choice():
     )
     get_backend = qsa.AscendQSACompressedKeyCache.get_attn_backend
     assert get_backend(cache) is adapter._SmallPageIndexBackend
-    assert get_backend(cache).get_builder_cls() is qsa.AscendQSACompressedKeyMetadataBuilder
+    assert get_backend(cache).get_builder_cls() is adapter.IndexMetadataBuilder
     cache.cache_config.block_size = qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE
     assert get_backend(cache) is qsa.AscendQSACompressedKeyBackend
-    assert get_backend(cache).get_builder_cls() is qsa.AscendQSACompressedKeyMetadataBuilder
+    assert get_backend(cache).get_builder_cls() is adapter.IndexMetadataBuilder
+
+
+def test_disabled_uses_native_metadata_builders(monkeypatch):
+    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
+    assert adapter.qsa.AscendQSABackend.get_builder_cls() is adapter.qsa.AscendQSAMetadataBuilder
+    assert adapter.qsa.AscendQSACompressedKeyBackend.get_builder_cls() is adapter.qsa.QSAIndexerMetadataBuilder
+
+
+@pytest.mark.parametrize(
+    ("lengths", "replay", "isolate"),
+    [([2, 3], False, True), ([4], False, False), ([1, 1], False, False), ([2, 3], True, False)],
+)
+def test_indexer_selection_uses_live_request_offsets(monkeypatch, lengths, replay, isolate):
+    common = SimpleNamespace(
+        num_reqs=len(lengths),
+        max_query_len=max(lengths),
+        query_start_loc_cpu=torch.tensor([0, *lengths, 9]).cumsum(0),
+    )
+    monkeypatch.setattr(adapter.qsa.QSAIndexerMetadataBuilder, "build", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(adapter.qsa, "_qsa_full_graph_replay", SimpleNamespace(get=lambda: replay))
+    builder = object.__new__(adapter.IndexMetadataBuilder)
+    metadata = builder.build(0, common)
+    if isolate:
+        assert metadata.qsa_prefill_indexer.func is adapter.index_prefill_requests
+        assert metadata.qsa_prefill_indexer.args == ([0, 2, 5],)
+    else:
+        assert not hasattr(metadata, "qsa_prefill_indexer")
 
 
 def test_enabled_is_instance_local_and_preserves_native_forward(monkeypatch):
@@ -100,7 +128,9 @@ def test_gbsa_replacement_preserves_dispatch(monkeypatch):
     dispatch = active.impl._dispatch_qsa
     model.modules = lambda: iter((active,))
     adapter.install(model, config())
-    assert active.impl.gbsa_op.func is adapter.batch_invariant_gbsa
+    assert active.impl.gbsa_op.func is adapter.qsa_gbsa_attention
+    packed = active.impl.gbsa_op.keywords["packed_op"]
+    assert packed.func is adapter.batch_invariant_gbsa and packed.keywords["fixed_width"]
     assert active.impl._dispatch_qsa is dispatch
     assert active.indexer.compressed_key_cache.small_page_backend is adapter._SmallPageIndexBackend
     assert not hasattr(native.indexer.compressed_key_cache, "small_page_backend")

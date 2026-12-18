@@ -2,15 +2,15 @@
 """Adapt the generic CANN GBSA operator to Qwen4Exp QSA semantics (BF16 / MXFP8 / MXFP4 / INT8)."""
 
 import torch
-from vllm import envs
 
+from vllm_ascend.batch_invariant import select_batch_invariant
+from vllm_ascend.ops.batch_invariant.gbsa import batch_invariant_gbsa
 from vllm_ascend.ops.gbsa import (
     GBSAQuantMode,
     generic_block_sparse_attention,
     generic_block_sparse_attention_metadata,
 )
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.gbsa_packing import pack_selected_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
@@ -22,31 +22,11 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
 
 C8_PROBABILITY_QUANT_SCALE = 127.0
+_DEFAULT_PACKED_OP = select_batch_invariant(None, batch_invariant_gbsa)
 
 # The reused native library may expose the out variant before the Python
 # wrapper gains its keyword. Both ABIs must support it; decide outside capture.
 _GBSA_ACCEPTS_OUT = "out" in (getattr(generic_block_sparse_attention, "__kwdefaults__", None) or {})
-
-
-_checked_metadata_devices: set[torch.device] = set()
-
-
-def _use_batch_invariant_gbsa_schedule(metadata: torch.Tensor) -> None:
-    """Select the CANN v8 non-split schedule: a single core owns each (query, KV head)."""
-    # generic_block_sparse_attention_metadata_kernel.h defines the 1024-int v8 wire format.
-    # Reject an unfamiliar layout before writing to the scheduling fields.
-    if metadata.dtype != torch.int32 or metadata.shape != (1024,):
-        raise RuntimeError("Unexpected CANN GBSA metadata layout in batch-invariant mode")
-    if metadata.device not in _checked_metadata_devices:
-        # All calls on this worker use the same loaded CANN library. Check once
-        # during warm-up; a D2H read on every decode step serializes the stream.
-        if metadata[:3].tolist() != [0x5341534D, 8, 272]:
-            raise RuntimeError("Batch-invariant GBSA requires the CANN v8 scheduling metadata")
-        _checked_metadata_devices.add(metadata.device)
-    # fdActiveCoreNum, decodePerCoreTaskNum, combineTaskNum, fdScheduleFlags,
-    # fdTotalFlatTaskNum, fdPartialTaskNum. Retain FD_ACTUAL_BLOCK_PREFIX.
-    metadata[5:11].zero_()
-    metadata[8].fill_(2)
 
 
 def qsa_gbsa_attention(
@@ -70,6 +50,7 @@ def qsa_gbsa_attention(
     p_scale: torch.Tensor | None = None,
     used_q: torch.Tensor | None = None,
     has_visible: torch.Tensor | None = None,
+    packed_op=_DEFAULT_PACKED_OP,
 ) -> torch.Tensor:
     """Execute BF16, A5 MXFP8/MXFP4, or A2/A3 INT8 GBSA attention over 128-token paged QSA caches."""
     if key_cache.ndim != 4 or value_cache.ndim != 4:
@@ -187,11 +168,21 @@ def qsa_gbsa_attention(
         # Single-token draft graphs replay one query per row, including padded requests.
         query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
 
-    # Packed rows have independent boundaries. Quantized caches retain their
-    # native layout because their scale planes are indexed by physical page.
-    pack_rows = envs.VLLM_BATCH_INVARIANT and quant_mode == GBSAQuantMode.NO_QUANT
-    if pack_rows:
-        query_start_loc = None
+    # Quantized scales are indexed by physical pages and cannot be repacked.
+    if packed_op is not None and quant_mode == GBSAQuantMode.NO_QUANT:
+        return packed_op(
+            query,
+            key_cache,
+            value_cache,
+            compact_indices,
+            block_table,
+            token_to_req,
+            logical_positions,
+            seq_lens,
+            output,
+            num_kv_heads=num_kv_heads,
+            layout_kv=layout_kv,
+        )
     sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
         compact_indices,
         logical_positions,
@@ -202,39 +193,6 @@ def qsa_gbsa_attention(
         query_start_loc,
         **({"saved_row_lengths": True} if saved_row_lengths else {}),
     )
-    if pack_rows:
-        if layout_kv == "PA_BNBD":
-            key_cache = key_cache.transpose(1, 2)
-            value_cache = value_cache.transpose(1, 2)
-        # Limit temporary KV storage; each query sees all of its selected blocks.
-        # Packing changes indices and lengths, so rebuild metadata per chunk
-        # instead of reusing metadata prepared for the original paged layout.
-        for first in range(0, query.shape[0], 32):
-            rows = slice(first, first + 32)
-            packed_k, packed_v, idx, lens, table = pack_selected_kv(
-                key_cache,
-                value_cache,
-                page_table[rows],
-                sparse_idx[:, rows],
-                sparse_count[:, rows],
-                kv_lengths[rows],
-            )
-            size = lens.shape[0]
-            output[rows].copy_(
-                _run_packed_gbsa(
-                    query[rows],
-                    packed_k,
-                    packed_v,
-                    idx,
-                    sparse_count[:, rows].contiguous(),
-                    lens,
-                    cu_q[: size + 1],
-                    table,
-                    table.shape[1] * GBSA_PAGE_SIZE,
-                    1,
-                )
-            )
-        return output
     # FULL graph slots can reserve more queries than a padded request has KV.
     # Keep storage offsets for indexing and pass the usable causal span separately.
     if query_start_loc is None:
@@ -309,58 +267,6 @@ def qsa_gbsa_attention(
     elif not use_direct_output:
         output.copy_(result)
     return output
-
-
-def _run_packed_gbsa(
-    query,
-    key_cache,
-    value_cache,
-    sparse_idx,
-    sparse_count,
-    kv_lengths,
-    cu_q,
-    page_table,
-    logical_max_seqlen_kv,
-    effective_max_query_len,
-):
-    num_kv_heads = key_cache.shape[2]
-    common = dict(
-        cu_seqlens_q=cu_q,
-        seqused_kv=kv_lengths,
-        layout_q="TND",
-        layout_kv="PA_BBND",
-        layout_sparse_pattern=4,
-        mask_mode=1,
-        quant_mode=0,
-        softmax_precision=0,
-        residual_block_mode=1,
-        is_consistent_topk=False,
-    )
-    metadata = generic_block_sparse_attention_metadata(
-        sparse_idx,
-        sparse_count,
-        query.shape[1],
-        num_kv_heads,
-        query.shape[-1],
-        [1, GBSA_COMPRESS_RATIO],
-        max_seqlen_q=effective_max_query_len,
-        max_seqlen_kv=logical_max_seqlen_kv,
-        **common,
-    )
-    _use_batch_invariant_gbsa_schedule(metadata)
-    result, _ = generic_block_sparse_attention(
-        query.contiguous(),
-        key_cache,
-        value_cache,
-        sparse_idx,
-        sparse_count,
-        [1, GBSA_COMPRESS_RATIO],
-        metadata=metadata,
-        block_table=page_table,
-        softmax_scale=query.shape[-1] ** -0.5,
-        **common,
-    )
-    return result
 
 
 def qsa_int8_c8_attention(

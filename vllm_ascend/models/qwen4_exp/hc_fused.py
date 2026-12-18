@@ -11,13 +11,13 @@ from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
-from vllm import envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
+from vllm_ascend.batch_invariant import select_batch_invariant
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -119,7 +119,7 @@ class AscendTextGatedResidual(GatedResidual):
         # Regrouping prefill requests can change TextGR rounding. Use upstream
         # mix and combine together in BI mode because they exchange injection
         # logits, while both TextGR paths exchange final weights.
-        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True)) and not envs.VLLM_BATCH_INVARIANT
+        self._textgr_enabled = select_batch_invariant(bool(getattr(self.config, "hc_per_branch_norm", True)), False)
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
