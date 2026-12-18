@@ -1259,6 +1259,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         decode_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens, heads, _ = query.shape
+        # TODO: Benchmark tokens * local heads as a decode limit for larger batches at high TP.
         if (
             decode_only
             and use_rope
@@ -1278,16 +1279,15 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 for table in (cos, sin)
             )
         ):
-            # TODO: Base the decode limit on tokens * local heads to cover larger batches at high TP.
             from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
 
             assert log_positions is not None and bias is not None
             return ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
+        # TODO: Generalize the fused query kernel beyond the 64 + 64 NoPE/RoPE split.
+        # Fall back for prefill, mixed or empty batches, disabled RoPE or SSMax, or other splits.
+        # Fusion requires contiguous BF16 Q with 1 to 16 tokens and 1 to 64 local heads, plus both
+        # BF16 RoPE tables with one 64-wide row per token and unit last stride.
         else:
-            # TODO: Extend MLA query fusion to other NoPE/RoPE dimension splits.
-            # Fall back for prefill, mixed or empty batches, NoPE, no SSMax or a split other than 64 + 64.
-            # Fusion also requires contiguous BF16 Q with 1 to 16 tokens and 1 to 64 local heads.
-            # Both RoPE tables must be BF16 with one row per token, width 64 and last stride 1.
             native_q = query
             # RoPE precedes SSMax to preserve the upstream intermediate rounding.
             if use_rope and cos is not None and sin is not None:
@@ -1322,6 +1322,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ) -> torch.Tensor:
         qk_rope_head_dim = kv.shape[-1] - kv_lora_rank
         tokens = kv.shape[0]
+        # TODO: Benchmark FULL graph replay above 128 decode tokens before raising the limit.
         if (
             full_decode
             and cache_dtype == torch.float8_e4m3fn
@@ -1332,15 +1333,14 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             and kv.is_contiguous()
             and all(table.shape[0] == tokens and table.dtype == kv.dtype for table in (cos, sin))
         ):
-            # TODO: Benchmark larger FULL decode batches before raising the 128-token limit.
             from vllm_ascend.ops.triton.mistral.mla_k_rope import slice_k_rope
 
             return slice_k_rope(kv, cos, sin)
+        # TODO: Generalize fused key RoPE beyond the 512 + 64 KV split.
+        # Fall back for eager or PIECEWISE execution, prefill, mixed or empty batches,
+        # non-E4M3 caches or other KV splits. Fusion requires contiguous BF16 KV with
+        # 1 to 128 tokens and BF16 cos/sin with one row per token.
         else:
-            # TODO: Support KV layouts beyond the 512 + 64 split in fused key RoPE.
-            # Fall back for eager or piecewise execution, prefill, mixed or empty batches,
-            # non-E4M3 caches or KV dimensions other than 512 + 64. Fusion also requires
-            # contiguous BF16 KV with 1 to 128 tokens and BF16 cos/sin with one row per token.
             rope_in = kv[..., kv_lora_rank:]
             return torch_npu.npu_interleave_rope(rope_in, cos, sin)
 
@@ -1359,6 +1359,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Preserve absent score weights on the query-only path."""
         tokens, heads, head_dim = query.shape
+        # TODO: Check JIT costs for more score weight row strides with unit last stride.
         if (
             allow_fusion
             and weights is not None
@@ -1378,18 +1379,17 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 for table in (cos, sin)
             )
         ):
-            # TODO: Allow other score weight row strides when the last stride is 1.
             from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
 
             assert log_positions is not None and scale_bias is not None
             return fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
+        # TODO: Adapt head tiling and score weight packing to other indexer head counts.
+        # Query-only calls fall back. Fusion requires sparse C8, an FP8 E4M3 cache,
+        # 64-wide RoPE, unfused SSMax, PCP = DCP = 1 and a nonempty batch.
+        # Fusion also requires contiguous BF16 Q [T, 32, 128], BF16 weights [T, 32] with
+        # contiguous layout or strides (160, 1), and BF16 cos/sin with T rows, width 32 or 64
+        # and unit last stride.
         else:
-            # TODO: Extend indexer query fusion to head counts other than 32.
-            # Query-only calls fall back. Fusion requires sparse C8 with an FP8 E4M3 cache,
-            # 64-wide RoPE, unfused SSMax, PCP = DCP = 1 and all of the following inputs:
-            # - Contiguous BF16 Q [T, 32, 128] with T > 0.
-            # - BF16 weights [T, 32], contiguous or with strides (160, 1).
-            # - BF16 cos/sin with T rows, width 32 or 64 and last stride 1.
             from vllm_ascend.ops.rotary_embedding import apply_indexer_rope
 
             # The indexer scales before RoPE and keeps its interleaved layout.
