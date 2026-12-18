@@ -12,7 +12,7 @@ Qwen3.5-397B-A17B is a large-scale Qwen3.5 MoE model that combines multimodal ca
 
 This document describes the main validation steps for the model, including supported features, prerequisites, installation, single-node online deployment, multi-node deployment, Prefill-Decode (PD) disaggregation, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-`Qwen3.5-397B-A17B` is supported starting from **vLLM Ascend v0.17.0rc1**. For 950DT Products, model support starts from **vLLM Ascend v0.23.0rc1**. The A3 W4A8C8-MTP checkpoint is supported starting from **vLLM Ascend v0.34.0**. This document is written based on **vLLM Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
+`Qwen3.5-397B-A17B` is supported starting from **vLLM Ascend v0.17.0rc1**. For 950DT Products, model support starts from **vLLM Ascend v0.23.0rc1**. The A3 W4A8C8 checkpoint is supported starting from **vLLM Ascend v0.34.0**. This document is written based on **vLLM Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
 
 ## 2 Supported Features
 
@@ -37,11 +37,11 @@ Refer to the [Feature Guide](../../user_guide/feature_guide/index.md) for featur
 | `Qwen3.5-397B-A17B-w4a4-mxfp4` (quantized version)   | 1 950DT Products (96 GB x 8) node | Check KV metadata; the model name alone is insufficient | [ModelScope](https://modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4) |
 | `Qwen3.5-397B-A17B-w8a8c8-mxfp8` (quantized version) | 1 950DT Products (96 GB x 8) node | `mxfp8` for the supported C8 recipe | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8c8-mxfp8) |
 | `Qwen3.5-397B-A17B-w4a8c8-mxfp` (quantized version)  | 1 950DT Products (96 GB x 8) node | `mxfp8` for the C8 recipe in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp) |
-| `Qwen3.5-397B-A17B-w4a8c8` (quantized version)        | 2 Atlas 800I A3 (64 GB x 16) nodes | `int8` for the A3 C8 recipe in Sections [5.4.4](#544-w4a8c8-mtp-prefill-service-group), [5.4.5](#545-w4a8c8-mtp-decode-service-group), [5.4.6](#546-w4a8c8-mtp-proxy), and [5.9.4](#594-w4a8c8-mtp-pooled-deployment-validation-only) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8) |
+| `Qwen3.5-397B-A17B-w4a8c8` (quantized version)        | 2 Atlas 800I A3 (64 GB x 16) nodes | `int8` for the A3 C8 recipe in Sections [5.4.4](#544-w4a8c8-prefill-service-group), [5.4.5](#545-w4a8c8-decode-service-group), [5.4.6](#546-w4a8c8-proxy), and [5.9.4](#594-w4a8c8-pooled-deployment-validation-only) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8) |
 
 !!! note
 
-    `--quantization ascend` selects the Ascend model quantization implementation; `--kv-cache-dtype mxfp8` selects MXFP8 KV cache storage. They configure different parts of inference. Enable `mxfp8` only with a supported checkpoint and its required KV scale metadata. A W4A8/W8A8 name, or an MXFP weight format, does not by itself establish C8 KV cache compatibility. Do not copy a W4A8C8 or W8A8C8 KV setting to a different checkpoint without checking its quantization description and serving logs. Keep the weight revision, tokenizer, quantization metadata, and KV cache settings consistent on P and D. The A3 W4A8C8-MTP checkpoint uses `--kv-cache-dtype int8`.
+    `--quantization ascend` selects the Ascend model quantization implementation; `--kv-cache-dtype mxfp8` selects MXFP8 KV cache storage. They configure different parts of inference. Enable `mxfp8` only with a supported checkpoint and its required KV scale metadata. A W4A8/W8A8 name, or an MXFP weight format, does not by itself establish C8 KV cache compatibility. Do not copy a W4A8C8 or W8A8C8 KV setting to a different checkpoint without checking its quantization description and serving logs. Keep the weight revision, tokenizer, quantization metadata, and KV cache settings consistent on P and D. The A3 W4A8C8 checkpoint uses `--kv-cache-dtype int8`.
 
 It is recommended to download the model weights to a shared directory across multiple nodes, such as `/root/.cache/`, so that all serving nodes can load the same path.
 
@@ -53,7 +53,7 @@ For multi-node deployment, verify inter-node connectivity by following [Verify M
 
 Use mutually reachable service IPs on all nodes. In the scripts below, `local_ip` must belong to `nic_name`.
 
-For two-host A3 W4A8C8-MTP PD deployment, export `ASCEND_GLOBAL_RESOURCE_CONFIG` and `ASCEND_LOCAL_COMM_RES` on each host as shown in [Section 5.4.4](#544-w4a8c8-mtp-prefill-service-group) and [Section 5.4.5](#545-w4a8c8-mtp-decode-service-group).
+For two-host A3 W4A8C8 PD deployment, export `ASCEND_GLOBAL_RESOURCE_CONFIG` and `ASCEND_LOCAL_COMM_RES` on each host as shown in [Section 5.4.4](#544-w4a8c8-prefill-service-group) and [Section 5.4.5](#545-w4a8c8-decode-service-group).
 
 ## 4 Installation
 
@@ -674,14 +674,14 @@ Send client requests to `http://<LOCAL_SERVICE_IP>:8000`.
 - `--max-num-batched-tokens 300` and `--max-num-seqs 100` are Decode scheduler limits applied to each DP engine by vLLM.
 - Prefix caching and asynchronous scheduling are enabled on both service groups in this validated case. Revalidate output correctness if either setting or the connector version changes.
 
-The A3 W4A8C8-MTP example below deploys 1P1D on two 16-NPU hosts. Prefill uses one host with TP16/DP1, and Decode uses the other host with TP2 x DP8. It uses the `Qwen3.5-397B-A17B-w4a8c8` checkpoint with `--kv-cache-dtype int8`.
+The A3 W4A8C8 example below deploys 1P1D on two 16-NPU hosts. Prefill uses one host with TP16/DP1, and Decode uses the other host with TP2 x DP8. It uses the `Qwen3.5-397B-A17B-w4a8c8` checkpoint with `--kv-cache-dtype int8`.
 
 | Service group | Host | Physical devices | TP | DP | EP world size |
 |---------------|------|------------------|----|----|---------------|
 | Prefill | Prefill host | 0-15 | 16 | 1 | 16 |
 | Decode | Decode host | 0-15 | 2 | 8 | 16 |
 
-#### 5.4.4 W4A8C8-MTP Prefill Service Group {: #544-w4a8c8-mtp-prefill-service-group }
+#### 5.4.4 W4A8C8 Prefill Service Group {: #544-w4a8c8-prefill-service-group }
 
 Create `run_p.sh` on the Prefill host. Set `nic_name`, `local_ip`, and `MODEL_PATH` for that host.
 
@@ -792,7 +792,7 @@ INFO:     Application startup complete.
 
 Common Issues Tip: If the Prefill service does not become ready, confirm that all 16 NPUs are available, port 30060 and Mooncake ports 55220-55236 are unused, and `local_ip` belongs to `nic_name`.
 
-#### 5.4.5 W4A8C8-MTP Decode Service Group {: #545-w4a8c8-mtp-decode-service-group }
+#### 5.4.5 W4A8C8 Decode Service Group {: #545-w4a8c8-decode-service-group }
 
 Create `run_d.sh` on the Decode host. Set `nic_name`, `local_ip`, and `MODEL_PATH` for that host. Use the same checkpoint revision and tokenizer as Prefill. A single launcher starts all eight local DP engines; do not start a second copy of this command.
 
@@ -903,7 +903,7 @@ INFO:     Application startup complete.
 
 Common Issues Tip: If Decode fails to initialize, confirm that all 16 NPUs are available and that `--data-parallel-size 8`, `--tensor-parallel-size 2`, and the Mooncake topology describe the same TP2/DP8 layout. Ports 30050 and 56010-56033 must be available.
 
-#### 5.4.6 W4A8C8-MTP Proxy {: #546-w4a8c8-mtp-proxy }
+#### 5.4.6 W4A8C8 Proxy {: #546-w4a8c8-proxy }
 
 After both services report ready, start the standard Pull proxy on the Prefill host. Use the service IPs assigned to `local_ip` on the two hosts. The Decode backend is the HTTP port `30050`.
 
@@ -928,7 +928,7 @@ python3 load_balance_proxy_server_example.py \
 
 Send client requests to `http://<PREFILL_SERVICE_IP>:8000`.
 
-**Key parameters for the two-host W4A8C8-MTP example:**
+**Key parameters for the two-host W4A8C8 example:**
 
 - `kv_connector_extra_config.prefill` must stay DP1/TP16, and `decode` must stay DP8/TP2. Prefill uses `kv_role=kv_producer` with base port 55220 (reserved range 55220-55236); Decode uses `kv_role=kv_consumer` with base port 56010 (reserved range 56010-56033).
 - Prefix caching is enabled on Prefill with match unit 64 and disabled on Decode.
@@ -1398,12 +1398,12 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 | `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A2 PD recipe in [Section 5.6](#56-prefill-decode-disaggregation-a2) |
 | `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 PD in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [pooled A3 PD in Section 5.9](#59-pooled-prefill-decode-disaggregation-a3), plus 950DT W4A8C8 unequal-TP PD in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and [pooled 950DT PD in Section 5.8](#58-pooled-prefill-decode-disaggregation-950dt-products) |
 
-Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. The two-host A3 W4A8C8-MTP example uses TP16-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM Ascend revision as the serving stack.
+Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. The two-host A3 W4A8C8 example uses TP16-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM Ascend revision as the serving stack.
 
 Use the complete proxy command for the selected deployment:
 
 - A3 single-host W4A8-MTP 1P1D in [Section 5.4.3](#543-proxy): P and D use the same service IP and different HTTP ports. Use the same proxy for the [single-host A3 W4A8 pooled deployment](#59-pooled-prefill-decode-disaggregation-a3).
-- A3 W4A8C8-MTP two-host 1P1D in [Section 5.4.6](#546-w4a8c8-mtp-proxy): P and D use their respective service IPs. Use the same proxy for the [A3 W4A8C8 pooled deployment](#594-w4a8c8-mtp-pooled-deployment-validation-only).
+- A3 W4A8C8 two-host 1P1D in [Section 5.4.6](#546-w4a8c8-proxy): P and D use their respective service IPs. Use the same proxy for the [A3 W4A8C8 pooled deployment](#594-w4a8c8-pooled-deployment-validation-only).
 - 950DT two-host 1P1D in [Section 5.5.3](#553-proxy): P and D use their respective high-speed service IPs; the D backend is HTTP port `30050`. Use the same proxy for [pooled 950DT deployment](#58-pooled-prefill-decode-disaggregation-950dt-products).
 - A2 two-host 1P1D in [Section 5.6.3](#563-proxy): P and D use their respective service IPs and the HTTP ports passed to the launcher scripts.
 
@@ -1684,7 +1684,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
 ### 5.9 Pooled Prefill-Decode Disaggregation (A3) {: #59-pooled-prefill-decode-disaggregation-a3 }
 
-This example adds a shared MemCache DRAM pool to the single-host A3 deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3). Both service groups run on one 16-NPU host. Use the same W4A8 checkpoint revision and tokenizer for both groups. [Section 5.9.4](#594-w4a8c8-mtp-pooled-deployment-validation-only) describes the validation-only two-host W4A8C8-MTP variant.
+This example adds a shared MemCache DRAM pool to the single-host A3 deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3). Both service groups run on one 16-NPU host. Use the same W4A8 checkpoint revision and tokenizer for both groups. [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) describes the validation-only two-host W4A8C8 variant.
 
 | Role | Physical devices | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
@@ -1809,20 +1809,20 @@ After the standalone providers register their DRAM capacity, start the Prefill a
 
 Send a long prompt through the proxy. After Prefill saves its prefix to the pool, send another request with the same token prefix and a different suffix. Correlate the repeated request with Prefill's external-cache lookup and load logs or metrics, and confirm the proxy returns a valid response. A faster repeat can also result from local prefix caching, so use the external-cache logs or metrics to establish MemCache reuse.
 
-#### 5.9.4 W4A8C8-MTP Pooled Deployment (validation only) {: #594-w4a8c8-mtp-pooled-deployment-validation-only }
+#### 5.9.4 W4A8C8 Pooled Deployment (validation only) {: #594-w4a8c8-pooled-deployment-validation-only }
 
 !!! warning "Validation only"
 
     MemCache KV pooling is not supported for Qwen3.5-397B-A17B on A2/A3 according to the [model support matrix](../../user_guide/support_matrix/supported_models.md). Use this example only to validate the configuration.
 
-This example adds the shared MemCache DRAM pool to the two-host W4A8C8-MTP deployment in Sections [5.4.4](#544-w4a8c8-mtp-prefill-service-group), [5.4.5](#545-w4a8c8-mtp-decode-service-group), and [5.4.6](#546-w4a8c8-mtp-proxy). Prepare MemCache as in [Section 5.9.1](#591-prepare-memcache). Prefill queries and populates the pool through AscendStore; Decode receives the current request's KV from Prefill through Mooncake.
+This example adds the shared MemCache DRAM pool to the two-host W4A8C8 deployment in Sections [5.4.4](#544-w4a8c8-prefill-service-group), [5.4.5](#545-w4a8c8-decode-service-group), and [5.4.6](#546-w4a8c8-proxy). Prepare MemCache as in [Section 5.9.1](#591-prepare-memcache). Prefill queries and populates the pool through AscendStore; Decode receives the current request's KV from Prefill through Mooncake.
 
 | Role | Host | DP / TP | HTTP port | Mooncake KV port range | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
 | Prefill | Prefill host | 1 / 16 | 30060 | 55220-55236 | `memcache / true` |
 | Decode | Decode host | 8 / 2 | 30050 | 56010-56033 | `memcache / false` |
 
-Start from the Prefill and Decode launchers in [Sections 5.4.4](#544-w4a8c8-mtp-prefill-service-group) and [5.4.5](#545-w4a8c8-mtp-decode-service-group). Before running `vllm serve`, export the LocalService configuration and the same cache hash seed on both hosts:
+Start from the Prefill and Decode launchers in [Sections 5.4.4](#544-w4a8c8-prefill-service-group) and [5.4.5](#545-w4a8c8-decode-service-group). Before running `vllm serve`, export the LocalService configuration and the same cache hash seed on both hosts:
 
 ```bash
 export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
@@ -1914,7 +1914,7 @@ Replace each launcher's `--kv-transfer-config` JSON with the corresponding block
     }
     ```
 
-After the standalone providers register their DRAM capacity, start the Prefill and Decode launchers, then verify the pool as described in [Section 5.9.3](#593-start-and-verify-the-pooled-service), using the proxy from [Section 5.4.6](#546-w4a8c8-mtp-proxy).
+After the standalone providers register their DRAM capacity, start the Prefill and Decode launchers, then verify the pool as described in [Section 5.9.3](#593-start-and-verify-the-pooled-service), using the proxy from [Section 5.4.6](#546-w4a8c8-proxy).
 
 ## 6 Functional Verification
 
@@ -2005,7 +2005,7 @@ generation_kwargs = dict(
 )
 ```
 
-Set `max_out_len` so that the input length plus output budget does not exceed the service's `--max-model-len`. The single-host A3 W4A8-MTP example in [Section 5.4](#54-prefill-decode-disaggregation-a3) uses `--max-model-len 133120`, while the two-host A3 W4A8C8-MTP example uses `--max-model-len 262144`; keep the prompt length and output budget within the selected service's limit.
+Set `max_out_len` so that the input length plus output budget does not exceed the service's `--max-model-len`. The single-host A3 W4A8-MTP example in [Section 5.4](#54-prefill-decode-disaggregation-a3) uses `--max-model-len 133120`, while the two-host A3 W4A8C8 example uses `--max-model-len 262144`; keep the prompt length and output budget within the selected service's limit.
 
 Run the evaluation:
 
@@ -2064,8 +2064,8 @@ The table summarizes the deployment examples in [Section 5](#5-online-service-de
 | [5.2 A2 MP](#52-multi-node-deployment-with-mp-recommended) | Mixed, 2 nodes | 8 | 8 | 2/1 | 32768 | 16 | 4096 | 3 | Off |
 | [5.4 A3 PD](#54-prefill-decode-disaggregation-a3) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
 | [5.4 A3 PD](#54-prefill-decode-disaggregation-a3) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
-| [5.4 A3 W4A8C8-MTP PD](#544-w4a8c8-mtp-prefill-service-group) | Prefill | 16 | 16 | 1/1 | 262144 | 256 | 32768 | 3 | On |
-| [5.4 A3 W4A8C8-MTP PD](#545-w4a8c8-mtp-decode-service-group) | Decode | 16 | 2 | 8/8 | 262144 | 256 per DP | 4096 per DP | 3 | Off |
+| [5.4 A3 W4A8C8 PD](#544-w4a8c8-prefill-service-group) | Prefill | 16 | 16 | 1/1 | 262144 | 256 | 32768 | 3 | On |
+| [5.4 A3 W4A8C8 PD](#545-w4a8c8-decode-service-group) | Decode | 16 | 2 | 8/8 | 262144 | 256 per DP | 4096 per DP | 3 | Off |
 | [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 262144 | 64 | 20480 | 3 | On |
 | [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 262144 | 100 per DP | 300 per DP | 3 | On |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 16384 | 3 | On |
@@ -2074,8 +2074,8 @@ The table summarizes the deployment examples in [Section 5](#5-online-service-de
 | [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) (validation only) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
 | [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) (validation only) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
 | [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) (validation only) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
-| [5.9.4 A3 W4A8C8-MTP pooled PD](#594-w4a8c8-mtp-pooled-deployment-validation-only) (validation only) | Prefill | 16 | 16 | 1/1 | 262144 | 256 | 32768 | 3 | On |
-| [5.9.4 A3 W4A8C8-MTP pooled PD](#594-w4a8c8-mtp-pooled-deployment-validation-only) (validation only) | Decode | 16 | 2 | 8/8 | 262144 | 256 per DP | 4096 per DP | 3 | Off |
+| [5.9.4 A3 W4A8C8 pooled PD](#594-w4a8c8-pooled-deployment-validation-only) (validation only) | Prefill | 16 | 16 | 1/1 | 262144 | 256 | 32768 | 3 | On |
+| [5.9.4 A3 W4A8C8 pooled PD](#594-w4a8c8-pooled-deployment-validation-only) (validation only) | Decode | 16 | 2 | 8/8 | 262144 | 256 per DP | 4096 per DP | 3 | Off |
 
 ### 9.2 Tuning Guidelines
 
@@ -2097,8 +2097,8 @@ Use the settings in the selected deployment script as a starting point. Merge th
 | Optimization | Configuration | Usage |
 | ------------ | ------------- | ----- |
 | MTP | `--speculative-config` with `method=qwen3_5_mtp` | Use the token count in [Section 9.1](#91-recommended-configurations), tuning Prefill and Decode together for PD deployment. |
-| Full decode ACLGraph | `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` | Used for single-node, MP, and PD Decode examples. PD Prefill uses eager mode. The A3 W4A8C8-MTP Prefill is an exception and uses `PIECEWISE` with capture sizes 256, 512, 1024, 2048, and 4096. |
-| Fused MC2 | `enable_fused_mc2` | `1`: dispatch-FFN-combine; `2`: CANN MegaMoe with matching operators. `0` disables fusion. The A3 PD performance case uses `2`; the 950DT W4A8C8 and A2 PD examples use `0` or do not enable it. The A3 W4A8C8-MTP examples use `1`. |
+| Full decode ACLGraph | `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` | Used for single-node, MP, and PD Decode examples. PD Prefill uses eager mode. The A3 W4A8C8 Prefill is an exception and uses `PIECEWISE` with capture sizes 256, 512, 1024, 2048, and 4096. |
+| Fused MC2 | `enable_fused_mc2` | `1`: dispatch-FFN-combine; `2`: CANN MegaMoe with matching operators. `0` disables fusion. The A3 PD performance case uses `2`; the 950DT W4A8C8 and A2 PD examples use `0` or do not enable it. The A3 W4A8C8 examples use `1`. |
 | MoE sequence parallelism | `enable_flashcomm1=true` | Requires `--enable-expert-parallel` and TP greater than 1. |
 | Shared expert data parallelism | `enable_shared_expert_dp=true` | Enabled on both P and D in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [Section 5.5](#55-prefill-decode-disaggregation-950dt-products), and on Prefill in [Section 5.6](#56-prefill-decode-disaggregation-a2). Requires EP and TP greater than 1; increases weight memory usage. |
 | Shared expert overlap | `multistream_overlap_shared_expert=true` | See [Section 5.2](#52-multi-node-deployment-with-mp-recommended) for multi-node deployment with MP. |
@@ -2119,7 +2119,7 @@ Verify connectivity using [Section 3.2](#32-verify-multi-node-communication). Se
 
 ### Q3: Can I enable prefix caching in PD disaggregation?
 
-The [5.4 A3 PD](#54-prefill-decode-disaggregation-a3), [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products), and [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) examples enable prefix caching. The two-host A3 W4A8C8-MTP examples in [Section 5.4.4](#544-w4a8c8-mtp-prefill-service-group) and [Section 5.9.4](#594-w4a8c8-mtp-pooled-deployment-validation-only) enable it on Prefill and disable it on Decode. When changing this setting, compare cached and uncached outputs, request completion, and cache reuse with the same connector and software version.
+The [5.4 A3 PD](#54-prefill-decode-disaggregation-a3), [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products), and [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) examples enable prefix caching. The two-host A3 W4A8C8 examples in [Section 5.4.4](#544-w4a8c8-prefill-service-group) and [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) enable it on Prefill and disable it on Decode. When changing this setting, compare cached and uncached outputs, request completion, and cache reuse with the same connector and software version.
 
 ### Q4: Why does performance regress after enabling sequence parallelism or Fused MC2?
 
@@ -2131,7 +2131,7 @@ Start with `num_speculative_tokens=3`, then compare TTFT, TPOT, and throughput w
 
 ### Q6: Why do C8 PD outputs contain repeated exclamation marks or lose accuracy?
 
-Check that both nodes use the same C8 checkpoint revision and `--kv-cache-dtype mxfp8`, with the topology and connector settings in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and the requirements in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). The A3 W4A8C8-MTP examples use `--kv-cache-dtype int8` with the topology and connectors in [Section 5.4.4](#544-w4a8c8-mtp-prefill-service-group) and [Section 5.9.4](#594-w4a8c8-mtp-pooled-deployment-validation-only). Inspect checkpoint-loading and KV-transfer logs. After correcting the environment or configuration, restart both services and verify short requests before running the full accuracy evaluation.
+Check that both nodes use the same C8 checkpoint revision and `--kv-cache-dtype mxfp8`, with the topology and connector settings in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and the requirements in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). The A3 W4A8C8 examples use `--kv-cache-dtype int8` with the topology and connectors in [Section 5.4.4](#544-w4a8c8-prefill-service-group) and [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only). Inspect checkpoint-loading and KV-transfer logs. After correcting the environment or configuration, restart both services and verify short requests before running the full accuracy evaluation.
 
 ### Q7: Why is the benchmark score low despite apparently normal model answers?
 
