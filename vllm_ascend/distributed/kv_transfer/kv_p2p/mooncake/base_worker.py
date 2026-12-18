@@ -4,6 +4,7 @@
 
 import math
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -62,7 +63,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     tensor_storage_key,
     validate_register_region_count,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -104,6 +105,17 @@ def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tenso
 
     nope_block_elems = nope.shape[1] * nope.shape[2] * nope.shape[3]
     return rope.storage_offset() - nope.storage_offset() == nope_block_elems
+
+
+def _persistent_mamba_transfer_spec(spec: MambaSpec, config: VllmConfig) -> MambaSpec:
+    """Only GDN RecoverSSM keeps a decoder-local replay after conv and checkpoint."""
+    if spec.mamba_type != MambaAttentionBackendEnum.GDN_ATTN or len(spec.shapes) != 3:
+        return spec
+    if not config.cache_config.use_replayssm:
+        return spec
+    if len(spec.dtypes) != len(spec.shapes) or spec.dtypes[-1] != torch.float32:
+        raise ValueError("RecoverSSM replay transfer descriptor must have an FP32 third state")
+    return replace(spec, shapes=spec.shapes[:-1], dtypes=spec.dtypes[:-1])
 
 
 class MooncakeTransferAddressMixin:
@@ -206,10 +218,7 @@ class MooncakeTransferAddressMixin:
                     mamba_type = spec.mamba_type
                     local_projection_widths: tuple[int, ...]
                     remote_projection_widths: tuple[int, ...]
-                    if vllm_version_is("0.34.0") and mamba_type == MambaAttentionBackendEnum.MAMBA1:
-                        local_projection_widths = (local_shape[1],)
-                        remote_projection_widths = (remote_shape[1],)
-                    elif mamba_type in (MambaAttentionBackendEnum.MAMBA2, MambaAttentionBackendEnum.GDN_ATTN):
+                    if mamba_type in (MambaAttentionBackendEnum.MAMBA2, MambaAttentionBackendEnum.GDN_ATTN):
                         if len(local_shapes) < 2 or len(remote_shapes) < 2:
                             raise ValueError(
                                 f"Mooncake {mamba_type.name} conv transfer requires a temporal state shape"
@@ -597,6 +606,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         # Like NIXL, only independently allocated caches enter transfer metadata.
         # Validate the runner's extra shared bindings before registering memory.
         self._validate_kv_sharing_layers(kv_caches)
+        # Push and Pull must use the same descriptors as the published addresses.
+        # Keep the runner's full cache views and physical registration intact.
+        transfer_specs = self.kv_cache_specs.copy()
         self.kvpp_layer_owners = (
             map_kvpp_layers_to_owners(self.vllm_config, kv_caches.keys())
             if self.ascend_config.kvpp_config.size > 1
@@ -650,6 +662,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
+                if isinstance(spec, MambaSpec):
+                    wire_spec = _persistent_mamba_transfer_spec(spec, self.vllm_config)
+                    if len(wire_spec.shapes) != len(spec.shapes):
+                        conv, checkpoint, _replay = caches
+                        caches = (conv, checkpoint)
+                        transfer_specs[spec_index] = wire_spec
                 # KVPP and layerwise reuse can store indexer K and scales in
                 # separate buffers on the peer. Always advertise per-component
                 # indexer addresses even when packed into one local page.
@@ -734,6 +752,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
         )
+        self.kv_cache_specs = transfer_specs
         self.transfer_metadata = transfer_metadata
         self.xfer_handshake_metadata = transfer_metadata
 

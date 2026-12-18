@@ -10,11 +10,13 @@ The revision columns identify the software used for each run. The Doc column lin
 
 | Model | Support | Supported Hardware | Verified vLLM revision | Verified vLLM Ascend revision | Validation scope | Doc |
 | --- | --- | --- | --- | --- | --- | --- |
+| `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` | Verified | One Ascend 950DT | [`c5e0ae8`](https://github.com/vllm-project/vllm/commit/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51) | [`957536a`](https://github.com/vllm-project/vllm-ascend/commit/957536a33495f1dfaced371a2a512f91324e8bf9) | BF16 eager, TP=1, per-question text decisions via `/v1/systemone` and `/v1/decisions`, with Transformers 5.23.0 | [Nemotron validation](https://github.com/vllm-project/vllm-ascend/pull/26710) |
 | `Cloudflare/clef` | Verified | One Ascend 950DT | [`24420b7`](https://github.com/vllm-project/vllm/commit/24420b7a341af37a9bc3186e6fc6062512e0aa58) | Revision not recorded | BF16 text and image decisions | [CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
 | `Cloudflare/clef-flash` | Verified | One Ascend 950DT | [`24420b7`](https://github.com/vllm-project/vllm/commit/24420b7a341af37a9bc3186e6fc6062512e0aa58) | [`ae8900c`](https://github.com/vllm-project/vllm-ascend/commit/ae8900c0dd9add859daa8dec638b6cc3847b8485) | BF16 text and image decisions with PIECEWISE graph replay | [CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
 | `Cloudflare/clef-omni` | Verified | One Ascend 950DT | [`62d4bc3c7e`](https://github.com/vllm-project/vllm/commit/62d4bc3c7e) | [`50d1866ba7`](https://github.com/vllm-project/vllm-ascend/commit/50d1866ba7) (r207 nightly) | BF16 eager, TP=1, with text, PNG image, WAV audio, and MP4 video | [CLEF-Omni validation](https://github.com/vllm-project/vllm-ascend/pull/24136) |
 | `vllm-sr/d3-edge` and `vllm-sr/d3-nano` | Verified | One Ascend 950DT per model | [`766c837b`](https://github.com/vllm-project/vllm/commit/766c837b) | Exact revision not recorded for the two-checkpoint run | Text pooling with media inputs disabled. The separate System One endpoint test passed on Ascend [`9a7eba51`](https://github.com/vllm-project/vllm-ascend/commit/9a7eba5103ffc5187bd75143cfb7c55cdb36bb9f) with vLLM [`24420b7`](https://github.com/vllm-project/vllm/commit/24420b7a341af37a9bc3186e6fc6062512e0aa58). | [Decision 3.0 validation](https://github.com/vllm-project/vllm-ascend/pull/19804) |
 | `LiquidAI/d1-3B` | Verified | One Ascend 950DT | [`ba15685ab`](https://github.com/vllm-project/vllm/commit/ba15685ab) | [`f1f1ba4a44`](https://github.com/vllm-project/vllm-ascend/commit/f1f1ba4a44eec466096cc7c7138d72fab55beab3) | BF16 text and image decisions in eager and `FULL_DECODE_ONLY` modes | [Liquid d1 validation](https://github.com/vllm-project/vllm-ascend/pull/22324) |
+| `kakaocorp/kanana-2-v-decide-3b-2611` | Verified | One Ascend 950DT | [`c5e0ae8`](https://github.com/vllm-project/vllm/commit/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51) | [`957536a`](https://github.com/vllm-project/vllm-ascend/commit/957536a33495f1dfaced371a2a512f91324e8bf9) | BF16, TP=1, text and image decisions via `/v1/systemone`. Eager benchmarks and PIECEWISE ACL graph replay smoke tests. | [Kanana validation](https://github.com/vllm-project/vllm-ascend/pull/26711) |
 | `google/diffusiongemma-26B-A4B-it` | Verified | One Ascend 950DT | [`c410543`](https://github.com/vllm-project/vllm/commit/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15) | [`0e23e1a`](https://github.com/vllm-project/vllm-ascend/commit/0e23e1abb37648e59864b4cef9f49a172db9fd61) | BF16, TP=1, with text and image decisions through the structured diffusion server | [DiffusionGemma validation](https://github.com/vllm-project/vllm-ascend/pull/22665) |
 
 ### Experimental validation
@@ -31,14 +33,93 @@ The Gemma 4 run used an older snapshot with the ModelSlim fix applied. The fix h
 
 ## Online serving
 
-The [upstream System One endpoint guide](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#typesafe-system-one-endpoint)
-describes the request format, question types, and limits. The accepted media fields depend on the checkpoint.
+Use the software revisions in the validation table. Send `state` and `questions` to
+`POST /v1/systemone` using the [upstream request examples](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#example).
 
-The optional [DiffusionGemma validation](https://github.com/vllm-project/vllm-ascend/pull/22665)
-exposes `POST /v1/systemone` for DiffusionGemma.
+### Decision 3.0
 
-To serve CLEF-Omni with the validated settings, run the following command and send requests to `POST /v1/systemone`.
+```bash
+vllm serve vllm-sr/d3-edge --max-model-len 4096 --limit-mm-per-prompt '{"image":0,"video":0}'
+```
+
+Use the same command with `vllm-sr/d3-nano`. Ascend validation covered text.
+
+### Liquid d1-3B
+
+```bash
+vllm serve LiquidAI/d1-3B --max-model-len 4096
+```
+
+Send text and optional top-level `images` to `/v1/systemone`.
+
+### DiffusionGemma
+
+Start the vLLM engine:
+
+```bash
+vllm serve google/diffusiongemma-26B-A4B-it --served-model-name dgemma \
+    --host 127.0.0.1 --port 8010 --dtype bfloat16 --max-model-len 2048 \
+    --diffusion-config '{"canvas_length":64}'
+```
+
+From the matching vLLM source checkout, run the [structured diffusion server](https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/examples/features/structured_diffusion/structured_server.py) in a second terminal:
+
+```bash
+python examples/features/structured_diffusion/structured_server.py \
+    --upstream http://127.0.0.1:8010 --model dgemma \
+    --tokenizer google/diffusiongemma-26B-A4B-it --canvas 64 --host 127.0.0.1 --port 8011
+```
+
+Send text or image decisions to `http://127.0.0.1:8011/v1/systemone`. The two canvas sizes must match.
+
+### Elephant-1 and Mammoth-1
+
+Text serving requires the local PrefixLM prototype described in the [validation report](https://github.com/vllm-project/vllm-ascend/pull/24247). The tested prototype used eager mode with prefix caching disabled.
+
+### Gemma 4 31B MXFP4
+
+This is the experimental configuration from the validation table. Use the ModelSlim fix and four Ascend 950DTs.
+
+```bash
+vllm serve Eco-Tech/gemma-4-31B-it-w4a4-mxfp4 --quantization ascend \
+    --tensor-parallel-size 4 --max-model-len 2048 --enforce-eager
+```
+
+Send text and optional top-level `images` to `/v1/systemone`.
+
+### Nemotron 3.5 Decision 8B
+
+```bash
+vllm serve nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --max-model-len 32768 --max-num-batched-tokens 32768
+```
+
+- Requires Transformers 5.23.0 or newer.
+- `/v1/systemone` and `/v1/decisions` accept text and score one question per read. Packed reads are unavailable on the tested Ascend backend.
+
+### CLEF and CLEF-Flash
+
+Choose one checkpoint:
+
+```bash
+vllm serve Cloudflare/clef --max-model-len 16384
+vllm serve Cloudflare/clef-flash --max-model-len 16384
+```
+
+Ascend validation covered text and images through `/v1/systemone`.
+
+### CLEF-Omni
+
+Send text and optional `images`, `audio`, or `videos` to `/v1/systemone`.
 
 ```bash
 vllm serve Cloudflare/clef-omni --revision 189097bdeaaaea246bd876310d4ae30f9a50415a --dtype bfloat16 --enforce-eager --max-model-len 4096
 ```
+
+### Kanana-2-v-decide 3B
+
+```bash
+vllm serve kakaocorp/kanana-2-v-decide-3b-2611 --trust-remote-code --max-model-len 8192
+```
+
+- Send text and optional top-level `images` to `/v1/systemone`.
+- `/v1/decisions` returns HTTP 501 at the tested revision.

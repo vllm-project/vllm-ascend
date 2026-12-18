@@ -77,7 +77,7 @@ The [**vLLM Ascend Blog**](https://vllm-ascend.github.io/blog/) features enginee
 - Software:
     - Python == 3.12
     - CANN == 9.2.1 (For Ascend HDK version, please refer to the [Release Notes](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/softwareinst/releasenote/9.2.1/release-notes.md))
-    - PyTorch == 2.13.0, TorchNPU == 2.13.0.post1
+    - PyTorch == 2.13.0+cpu, TorchNPU == 2.13.0.post1+dev20261216
     - vLLM (the same version as vllm-ascend)
 
 ## Accessing Ascend NPU
@@ -105,7 +105,7 @@ Below are the maintained branches:
 
 | Branch           | Status       | Note                                 |
 |------------------|--------------|--------------------------------------|
-| main             | Maintained   | CI commitment for vLLM main branch and vLLM v0.34.0 tag |
+| main             | Maintained   | CI commitment for vLLM main branch and vLLM v0.35.0 tag |
 | releases/v0.13.0 | Maintained   | Only bug fixes are allowed, and no new release tags anymore. |
 | releases/v0.18.0 | Maintained   | CI commitment for vLLM v0.18.0 version |
 | releases/v0.23.0 | Maintained   | CI commitment for vLLM v0.23.0 version |
