@@ -16,7 +16,6 @@
 import math
 from unittest.mock import MagicMock, patch
 
-import pytest
 import torch
 
 from tests.ut.base import TestBase
@@ -37,24 +36,10 @@ class TestAscendW8A8SCLinearMethod310(TestBase):
         self.assertEqual(weight["info"].dtype, torch.int64)
         self.assertEqual(weight["info"].shape, (5,))
 
-    def test_get_pertensor_param_310(self):
-        params = self.method.get_pertensor_param(torch.float16)
-        self.assertEqual(params["input_scale"].dtype, torch.float16)
-        self.assertEqual(params["input_offset"].dtype, torch.int8)
-        self.assertEqual(params["input_scale"].shape, (1,))
-        self.assertEqual(params["input_offset"].shape, (1,))
-
-    def test_get_perchannel_param_310(self):
-        params = self.method.get_perchannel_param(10, torch.float16)
-
-        self.assertEqual(params["quant_bias"].dtype, torch.int32)
-        self.assertEqual(params["deq_scale"].dtype, torch.int64)
-        self.assertEqual(params["quant_bias"].shape, (10,))
-        self.assertEqual(params["deq_scale"].shape, (10,))
-
-    @pytest.mark.skip("Skip as npu_matmul_compress_dequant will be supported in PTA 26.0.0.")
     @patch("torch.ops.vllm.quantize")
-    @patch("torch_npu.npu_matmul_compress_dequant")
+    # The op ships in a newer PTA; create=True lets the fully-mocked path run
+    # against the current torch_npu.
+    @patch("torch_npu.npu_matmul_compress_dequant", create=True)
     def test_apply_with_x_not_int8_310(self, mock_matmul_compress_dequant, mock_quantize):
         layer = MagicMock()
         layer.aclnn_input_scale = torch.randn(256)
@@ -83,9 +68,10 @@ class TestAscendW8A8SCLinearMethod310(TestBase):
         )
         self.assertTrue(torch.equal(output, expected_y_output))
 
-    @pytest.mark.skip("Skip as npu_matmul_compress_dequant will be supported in PTA 26.0.0.")
     @patch("torch.ops.vllm.quantize")
-    @patch("torch_npu.npu_matmul_compress_dequant")
+    # The op ships in a newer PTA; create=True lets the fully-mocked path run
+    # against the current torch_npu.
+    @patch("torch_npu.npu_matmul_compress_dequant", create=True)
     def test_apply_with_x_is_int8_310(self, mock_matmul_compress_dequant, mock_quantize):
         layer = MagicMock()
         layer.aclnn_input_scale = torch.randn(256)

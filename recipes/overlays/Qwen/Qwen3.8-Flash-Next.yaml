@@ -71,6 +71,7 @@ features:
 
 variants:
   ascend_w4a8:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.8-Flash-Next-w4a8
     label: W4A8 (Ascend A2/A3)
     precision: int4
@@ -114,7 +115,6 @@ variants:
           - align
           - '--async-scheduling'
         extra_env:
-          VLLM_USE_MODELSCOPE: 'True'
           VLLM_USE_V2_MODEL_RUNNER: '1'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           VLLM_ENGINE_READY_TIMEOUT_S: '4800'
@@ -159,7 +159,6 @@ variants:
           - '--additional-config'
           - '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
         extra_env:
-          VLLM_USE_MODELSCOPE: 'True'
           VLLM_USE_V2_MODEL_RUNNER: '1'
           VLLM_ENGINE_READY_TIMEOUT_S: '4800'
 
@@ -195,6 +194,7 @@ variants:
           pip: false
 
   ascend_a5_w4a8_mxfp:
+    hub: modelscope
     label: W4A8-MXFP (ASCEND 950DT)
     model_id: Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp
     precision: mxfp4
@@ -233,7 +233,6 @@ variants:
       - '--additional-config'
       - '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       VLLM_USE_V2_MODEL_RUNNER: '1'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
     hardware_overrides:
@@ -1092,11 +1091,9 @@ guide_sections:
     `VLLM_USE_MODELSCOPE=True` with the repo id works, and so does a local copy — mount
     it into the container and pass the in-container path to `vllm serve`.
 
-    If you pull from ModelScope, mount its cache out of the container:
-    `-v ~/.cache/modelscope:/root/.cache/modelscope`, or set `MODELSCOPE_CACHE` to a
-    mounted path. The site's Docker command only mounts `~/.cache/huggingface`, which
-    ModelScope does not use — without this the ~181 GiB land in the container's
-    writable layer and are downloaded again whenever the container is recreated.
+    The generated Docker commands for this variant mount the ModelScope cache.
+    For a manual container, add `-v ~/.cache/modelscope:/root/.cache/modelscope`
+    to reuse the downloaded weights when the container is recreated.
 
     **`--shm-size 128g` is required** — the Docker command on this page already sets it,
     and any hand-written `docker run` must pass it too. The decode pool's Engram table

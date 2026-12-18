@@ -37,7 +37,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import enable_sp, has_rope, is_vl_model
+from vllm_ascend.utils import enable_sp, has_rope, is_vl_model, vllm_version_is
 
 if HAS_TRITON:
     from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
@@ -276,6 +276,11 @@ def rope_forward_oot(
                         f"Cannot infer the FP8 RoPE head size from query_width={query_width}, key_width={key_width}"
                     )
             rotary_dim = min(rotary_dim, head_size)
+        if out_dtype is None:
+            # Ordinary Triton RoPE rotates its buffers in place. Copy them before calling
+            # the kernel to preserve inputs and honor the custom op's out-of-place schema.
+            query = query.clone(memory_format=torch.contiguous_format)
+            key = key.clone(memory_format=torch.contiguous_format)
         query, key = rope_forward_triton(
             query.view(num_tokens, -1, head_size),
             key.view(num_tokens, -1, head_size),
@@ -455,8 +460,20 @@ class AscendGemma4RotaryEmbedding(Gemma4RotaryEmbedding):
         base: float,
         is_neox_style: bool,
         dtype: torch.dtype,
+        scaling_factor: float = 1.0,
     ) -> None:
-        super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype)
+        if vllm_version_is("0.35.0"):
+            super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype)
+        else:
+            super().__init__(
+                head_size,
+                rotary_dim,
+                max_position_embeddings,
+                base,
+                is_neox_style,
+                dtype,
+                scaling_factor=scaling_factor,
+            )
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)

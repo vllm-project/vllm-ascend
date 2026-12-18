@@ -110,6 +110,42 @@ def test_mtp_checkpoint_preparation_preserves_registered_structure(
     torch.testing.assert_close(head.weight, original)
 
 
+@pytest.mark.parametrize("processed_layout", [False, True])
+@pytest.mark.parametrize("inference_weights", [False, True])
+def test_mla_projection_views_become_transferable(
+    rfork_helpers, tensor_runtime, monkeypatch, processed_layout, inference_weights
+):
+    model = Module()
+    model.mla = rfork_helpers.MLAAttention()
+    # Match the reported tensor layout from a transposed slice of kv_b_proj.
+    with torch.inference_mode(inference_weights):
+        projection = torch.arange(4 * 256 * 512, dtype=torch.float32).view(4, 256, 512)
+        key, value = projection.split(128, dim=1)
+        model.mla.W_UV = torch.nn.Parameter(value.transpose(1, 2), requires_grad=not inference_weights)
+        model.mla.W_UK_T = torch.nn.Parameter(key, requires_grad=False)
+    assert model.mla.W_UV.stride() == (131072, 1, 512)
+    weights = {"mla.W_UV": model.mla.W_UV, "mla.W_UK_T": model.mla.W_UK_T}
+    expected = {name: weight.detach().clone() for name, weight in weights.items()}
+
+    layout = tensor_runtime.tensor_layout
+    monkeypatch.setattr(tensor_runtime.weight_state, "is_tensor_on_transfer_device", lambda _tensor: True)
+    with pytest.raises(ValueError, match="gapped or overlapping storage"):
+        layout.collect_transferable_tensors(model, processed_layout)
+
+    assert rfork_helpers.loader._materialize_mla_transfer_weights(model)
+    collected = dict(layout.collect_transferable_tensors(model, processed_layout))
+    for name, weight in weights.items():
+        assert collected[name] is weight
+        assert weight.is_inference() is inference_weights
+        assert weight.is_contiguous()
+        torch.testing.assert_close(weight, expected[name])
+    assert model.mla.W_UV.requires_grad is not inference_weights
+
+    pointers = {name: weight.data_ptr() for name, weight in weights.items()}
+    assert not rfork_helpers.loader._materialize_mla_transfer_weights(model)
+    assert pointers == {name: weight.data_ptr() for name, weight in weights.items()}
+
+
 def _add_dynamo_hook(hooks, owner):
     handle = RemovableHandle(hooks)
     hooks[handle.id] = owner.bytecode_hook
@@ -251,6 +287,7 @@ def test_model_state_preparation_precedes_registration_and_guards_fallback(
         def __init__(self):
             super().__init__()
             self.head = torch.nn.Parameter(torch.ones(1))
+            self.mla = rfork_helpers.MLAAttention()
 
         def named_parameters(self):
             return ((name, self.head) for name in names)
@@ -288,14 +325,27 @@ def test_model_state_preparation_precedes_registration_and_guards_fallback(
             live_model = model_ref()
             assert isinstance(live_model, Model)
             assert live_model.has_own_lm_head is True
+            if event == "register":
+                if processed_layout:
+                    assert live_model.mla.W_UV.is_contiguous()
+                else:
+                    assert not hasattr(live_model.mla, "W_UV")
         return result
+
+    def process(model, *_args):
+        record("process")
+        model.mla.W_UV = torch.nn.Parameter(torch.ones(2, 4)[:, 2:], requires_grad=False)
+
+    def digest(model, _processed_layout):
+        assert model.mla.W_UV.is_contiguous()
+        return record("digest", "prepared-digest")
 
     session = SimpleNamespace(
         can_reuse_shared_weights=lambda *args: record("shared", outcome == "shared"),
         register_destination=lambda *args: record("register", True),
         acquire_seed=lambda: record("acquire", True),
         transfer_from_seed=lambda *args: record("transfer", True),
-        log_transferred_model_layout=lambda *args: record("digest", "prepared-digest"),
+        log_transferred_model_layout=digest,
         prepare_for_fallback=lambda: record("cleanup", SimpleNamespace(can_schedule_seed=True)),
     )
     loader = module.RForkModelLoader.__new__(module.RForkModelLoader)
@@ -305,7 +355,7 @@ def test_model_state_preparation_precedes_registration_and_guards_fallback(
     monkeypatch.setattr(loader, "_requires_processed_layout_transfer", lambda *args: processed_layout)
     monkeypatch.setattr(module, "_get_checkpoint_weight_names", metadata)
     monkeypatch.setattr(module, "initialize_model", initialize)
-    monkeypatch.setattr(module, "process_weights_after_loading", lambda *args: record("process"))
+    monkeypatch.setattr(module, "process_weights_after_loading", process)
     monkeypatch.setattr(module, "_rfork_skip_unquantized_moe_post_load_processing", lambda *args: nullcontext())
     monkeypatch.setattr(module, "_start_rfork_seed_service", lambda *args, **kwargs: record("seed", True))
     monkeypatch.setattr(module, "_load_with_default_loader", default_load)

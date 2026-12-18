@@ -13,6 +13,10 @@ import torch
 
 pytest.importorskip("vllm.v1.hisparse.backend")
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    HiSparseHotManager,
+)
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 from vllm.v1.worker.gpu import kv_connector as core_step
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
@@ -26,14 +30,10 @@ from vllm_ascend.hisparse.pcp import (
 )
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+if vllm_version_is("0.35.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
 else:
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        FullAttentionManager,
-        HiSparseHotManager,
-        HiSparseResidentManager,
-    )
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
 
 def metadata(num_tokens=3, decode=True):
@@ -51,7 +51,7 @@ def handle():
     runtime = NS(
         begin_forward=Mock(),
         eager_host_mirror=False,
-        resident_source_index=0,
+        **({"resident_source_index": 0} if vllm_version_is("0.35.0") else {"device_group_index": 0}),
         max_num_reqs=2,
         max_swap_rows=16,
         request_state_indices=torch.tensor([7, 9], dtype=torch.int32),
@@ -79,7 +79,7 @@ def test_unquantized_pcp_writes_all_gathered_rows_without_query_truncation(
     from vllm_ascend.hisparse import cache_ops
 
     impl = sfa_hisparse.AscendHiSparseImpl.__new__(sfa_hisparse.AscendHiSparseImpl)
-    impl.pcp_enabled, impl.is_pcp_decode_sharded, impl.enable_sparse_sfa_c8 = True, decode, False
+    impl.use_pcp, impl.is_pcp_decode_sharded, impl.enable_sparse_sfa_c8 = True, decode, False
     impl.kv_lora_rank, impl.qk_rope_head_dim = 4, rope_dim
     impl._kv_staging_capacity = 128
     impl.vllm_config = NS(parallel_config=NS(prefill_context_parallel_size=world_size))
@@ -146,18 +146,11 @@ def make_connector(padded_tokens=3):
     original_slots = torch.tensor([[50, 51, 52], [100, 101, 102], [-1, -1, -1]])
     cache = handle()
     original_tables = tuple(torch.zeros(2, 1, dtype=torch.int64) for _ in range(3))
-    if vllm_version_is("0.34.0"):
-        groups = [
-            NS(kv_cache_spec=None, layer_names=[]),
-            NS(kv_cache_spec=HiSparseResidentSpec.__new__(HiSparseResidentSpec), layer_names=["layer0"]),
-            NS(kv_cache_spec=HiSparseHotSpec.__new__(HiSparseHotSpec), layer_names=["layer0"]),
-        ]
-    else:
-        groups = [
-            NS(manager_cls=FullAttentionManager, layer_names=[]),
-            NS(manager_cls=HiSparseResidentManager, layer_names=["layer0"]),
-            NS(manager_cls=HiSparseHotManager, layer_names=["layer0"]),
-        ]
+    groups = [
+        NS(manager_cls=FullAttentionManager, layer_names=[]),
+        NS(manager_cls=HiSparseDeviceManager, layer_names=["layer0"]),
+        NS(manager_cls=HiSparseHotManager, layer_names=["layer0"]),
+    ]
     underlying = NS(
         connector_worker=NS(
             cache_handles=[cache],
@@ -172,11 +165,13 @@ def make_connector(padded_tokens=3):
     active.kv_connector = underlying
     active._disabled = False
     active._pending_load_kwargs = None
+    if not vllm_version_is("0.35.0"):
+        active.kv_checksum_worker = None
     active._start_load_kv = Mock()
     gathered_slots = torch.full((3, padded_tokens * 2), -1)
     manager = NS(
         global_batch=global_batch,
-        is_decode_sharded=False,
+        shard_decode_requests=False,
         _gathered_kv_slot_mappings=gathered_slots,
         _local_block_tables=original_tables,
     )
@@ -206,7 +201,7 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
     worker._per_layer_mirrored = set()
     worker._submitted_mirror_layers = set()
     manager._gathered_kv_write_mask = torch.tensor([True, True, False, True, True, False])
-    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True)
+    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True, has_pending_kv_transfers=False)
     draft_meta = metadata(decode=False)
     for md in (meta, draft_meta):
         md.hisparse_num_write_tokens = 6
@@ -217,7 +212,7 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
         (False, ["B", "C"], [9, 7], [0, 3, 7], [4, 0, 0, 3, 1, 0], [1, 0, -1, 1, 0, -1]),
     ]:
         batch.is_prefilling_np[:] = is_prefill
-        manager.is_decode_sharded = not is_prefill
+        manager.shard_decode_requests = not is_prefill
         batch.req_ids = requests
         batch.idx_mapping.copy_(torch.tensor(states))
         batch.query_start_loc = torch.tensor(starts, dtype=torch.int32)
@@ -225,7 +220,8 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
         connector.prepare_draft_decode()
         connector.pre_forward(scheduler, local, {"layer0": meta, "draft": draft_meta})
         connector.prepare_host_mirror()
-        assert draft.source_block_table is manager._local_block_tables[0]
+        host_block_table = draft.source_block_table if vllm_version_is("0.35.0") else draft.host_block_table
+        assert host_block_table is manager._local_block_tables[0]
         assert draft.runtime.hot_block_table is manager._local_block_tables[2]
         for member in worker.cache_handles:
             assert member.mirror_slot_mapping.data_ptr() == cache.mirror_slot_mapping.data_ptr()
@@ -258,7 +254,7 @@ def test_capture_and_real_forward_keep_query_and_scatter_input_addresses():
     assert captured_states.shape == local.idx_mapping.shape
     captured_slots = cache.slot_mapping
     prepare_pcp_query_metadata(meta, states, local.idx_mapping, 1)
-    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True)
+    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True, has_pending_kv_transfers=False)
     connector.pre_forward(scheduler, local, {"layer0": meta, "indexer": NS()})
     assert captured_states.data_ptr() == meta.hisparse_request_state_indices.data_ptr()
     assert captured_states.tolist() == [7, 9]
@@ -276,15 +272,14 @@ def test_pcp_builder_reuses_state_input_without_per_draft_buffers(monkeypatch):
 
     def init(builder, *args, **kwargs):
         builder.device = torch.device("cpu")
-        builder.use_pcp = True
         builder.is_pcp_decode_sharded = False
 
-    def build(builder, common, draft_index, context):
+    def build(builder, common, draft_index):
         return NS(
             query_start_loc=common.query_start_loc_cpu,
             num_input_tokens=4,
             num_prefills=0,
-            pcp_has_global_prefill=context is not None,
+            pcp_partitioned=draft_index is None and common.pcp_partitioned,
         )
 
     monkeypatch.setattr(AscendSFAMetadataBuilder, "__init__", init)
@@ -298,17 +293,25 @@ def test_pcp_builder_reuses_state_input_without_per_draft_buffers(monkeypatch):
         parallel_config=NS(prefill_context_parallel_size=2),
     )
     builder = sfa_hisparse.AscendHiSparseMetadataBuilder(None, [], config, torch.device("cpu"))
-    common = NS(num_reqs=3, query_start_loc_cpu=torch.tensor([0, 2, 3, 4], dtype=torch.int32))
-    capture = builder._build(common, pcp_context=NS(local_request_state_indices=torch.zeros(3, dtype=torch.int64)))
+    context = NS(local_request_state_indices=torch.zeros(3, dtype=torch.int64))
+    common = NS(
+        num_reqs=3,
+        query_start_loc_cpu=torch.tensor([0, 2, 3, 4], dtype=torch.int32),
+        pcp_context=context,
+        pcp_partitioned=True,
+    )
+    capture = builder._build(common)
     states = capture.hisparse_request_state_indices
-    real = builder._build(common, pcp_context=NS(local_request_state_indices=torch.tensor([7, 7, 9])))
+    context.local_request_state_indices = torch.tensor([7, 7, 9])
+    real = builder._build(common)
     assert real.hisparse_request_state_indices.data_ptr() == states.data_ptr()
     assert states.dtype == torch.int32 and states.tolist() == [7, 7, 9]
     assert real.hisparse_num_write_tokens == 8 and real.hisparse_num_valid_write_rows is None
     draft = builder._build(common, draft_index=1)
     assert not hasattr(draft, "hisparse_request_state_indices")
     assert states.tolist() == [7, 7, 9]
-    builder._build(common, pcp_context=NS(local_request_state_indices=torch.tensor([9])))
+    context.local_request_state_indices = torch.tensor([9])
+    builder._build(common)
     assert states.tolist() == [9, -1, -1]
 
 
@@ -338,7 +341,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
         num_decode_tokens=num_decodes,
         num_prefills=len(prefill_lens),
         pcp_has_global_prefill=bool(prefill_lens),
-        uses_pcp_sharded_layout=use_pcp,
+        pcp_partitioned=use_pcp,
         seq_lens_cpu=query_lens,
         seq_lens=query_lens,
         block_table=torch.zeros(num_reqs, 1, dtype=torch.int32),
@@ -350,8 +353,8 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     builder._row_capacity = padded
     builder._request_row_buffers = {}
     builder._pcp_request_state_indices = torch.empty(num_reqs, dtype=torch.int32)
-    common = NS(num_reqs=num_reqs, query_start_loc_cpu=starts)
     context = NS(local_request_state_indices=torch.arange(num_reqs)) if use_pcp else None
+    common = NS(num_reqs=num_reqs, query_start_loc_cpu=starts, pcp_context=context)
     calls = []
 
     def map_requests(offsets, out, num_mapped, num_tokens):
@@ -367,15 +370,18 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     monkeypatch.setattr(
         sfa_hisparse,
         "build_hisparse_prefill_staging_plan",
-        lambda table, *args: NS(block_table=table, block_size=128),
+        lambda table, _lengths, block_size, _capacity, first_request: NS(
+            block_table=table, block_size=block_size, first_request=first_request
+        ),
     )
-    built = builder._build(common, pcp_context=context)
+    built = builder._build(common)
     assert calls == [(padded, padded)]
     expected_real = torch.repeat_interleave(torch.arange(num_reqs), query_lens.long()).to(torch.int32)
     torch.testing.assert_close(built.req_id_per_token[:actual], expected_real)
     if padding:
         assert built.req_id_per_token[-1].item() == num_reqs - 1
     if prefill_lens:
+        assert built.prefill.host_staging_plan.first_request == num_decodes
         source = torch.zeros(1, 128, 2)
         cache = NS(
             view=None,
@@ -462,7 +468,7 @@ def test_pcp_prolog_gathers_local_scratch_before_resident_write(monkeypatch, cap
     from vllm_ascend.hisparse import cache_ops
 
     impl = module.AscendHiSparseImpl.__new__(module.AscendHiSparseImpl)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.is_pcp_decode_sharded = not prefill
     impl.c8_cache_dtype = dtype
     impl._kv_staging_capacity = 256
@@ -470,7 +476,7 @@ def test_pcp_prolog_gathers_local_scratch_before_resident_write(monkeypatch, cap
     impl.hisparse_cache = handle()
     impl.hisparse_cache.finish_kv_update = Mock()
     meta = metadata(decode=not prefill)
-    meta.uses_pcp_sharded_layout = True
+    meta.pcp_partitioned = True
     meta.num_prefills = int(prefill)
     meta.num_input_tokens = 3
     meta.pcp_has_global_prefill = prefill
@@ -578,11 +584,20 @@ def _make_prefill_case(
         storage_offset=offset_rows * row_width,
     )
     cache = handle()
-    cache.all_context_pages_resident = all_resident
+    host_block_table = torch.tensor([[0, 1]], dtype=torch.int32)
+    if vllm_version_is("0.35.0"):
+        cache.all_context_pages_resident = all_resident
+        cache.source_block_table = host_block_table
+    else:
+        cache.all_context_pages_on_device = all_resident
+        cache.host_block_table = host_block_table
     cache.dummy_batch = cache.draft_layer = False
-    cache.source_block_table = torch.tensor([[0, 1]], dtype=torch.int32)
     cache.block_table = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32)
-    cache.swap_in = Mock(return_value=torch.zeros(max(num_decodes, 1), 4, dtype=torch.int32))
+    resolve = Mock(return_value=torch.zeros(max(num_decodes, 1), 4, dtype=torch.int32))
+    if vllm_version_is("0.35.0"):
+        cache.swap_in = resolve
+    else:
+        cache.resolve_residency = resolve
     cache.view = NS(cache=cache_view, block_size=block_size)
     cache.runtime.host_cache = torch.zeros(2, block_size, row_width, dtype=dtype)
     cache.runtime.request_state_indices = torch.tensor([0, 1][: num_decodes + 1], dtype=torch.int32)

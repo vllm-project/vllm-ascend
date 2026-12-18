@@ -44,9 +44,6 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
     QuantizedAllReduce,
 )
-from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
-    logger as qar_logger,
-)
 
 
 def _make(
@@ -69,13 +66,6 @@ def _make(
 
 
 class TestQuantizedAllReduce(unittest.TestCase):
-    def test_debug_logger_has_module_name(self):
-        self.assertEqual(qar_logger.name, "vllm_ascend.distributed.device_communicators.int8_all_reduce")
-
-    def test_min_numel_from_config(self):
-        wrapper = _make(min_numel=12345)
-        self.assertEqual(wrapper.min_numel, 12345)
-
     def test_min_numel_defaults_per_tp(self):
         # Measured break-even on A2 is ~10 / ~22 / 31-38 MiB; the defaults
         # are 16 / 32 / 60 MiB, i.e. rounded up so int8 is a clear win. TP=8's
@@ -156,7 +146,9 @@ class TestQuantizedAllReduce(unittest.TestCase):
             self.assertEqual(mock_ar.call_args.args[0].dtype, torch.bfloat16)
             mock_q.assert_not_called()
             mock_aq.assert_not_called()
-            self.assertTrue(out is x)
+            self.assertIs(mock_ar.call_args.args[0], out)
+            self.assertNotEqual(out.data_ptr(), x.data_ptr())
+            torch.testing.assert_close(out, x)
 
     def test_oversized_group_warns_with_its_group_size(self):
         wrapper = _make(world_size=16, min_numel=1)
@@ -171,10 +163,6 @@ class TestQuantizedAllReduce(unittest.TestCase):
         mock_logger.warning_once.assert_called_once()
         self.assertEqual(mock_logger.warning_once.call_args.args[2], 16)
 
-    def test_max_q_integer_safe_for_common_tp_sizes(self):
-        for ws in (2, 4, 8):
-            self.assertLessEqual(ws * (127 // ws), 127)
-
     def test_small_message_skips_quantization(self):
         wrapper = _make(min_numel=128)
         x = torch.randn(1, 64, dtype=torch.bfloat16)  # numel=64 < 128
@@ -188,7 +176,9 @@ class TestQuantizedAllReduce(unittest.TestCase):
             mock_ar.assert_called_once()
             mock_q.assert_not_called()
             mock_aq.assert_not_called()
-            self.assertTrue(out is x)
+            self.assertIs(mock_ar.call_args.args[0], out)
+            self.assertNotEqual(out.data_ptr(), x.data_ptr())
+            torch.testing.assert_close(out, x)
 
     def test_degenerate_shapes_skip_quantization(self):
         wrapper = _make(min_numel=8)
@@ -205,7 +195,9 @@ class TestQuantizedAllReduce(unittest.TestCase):
                 out = wrapper.all_reduce(x)
             mock_ar.assert_called_once()
             mock_q.assert_not_called()
-            self.assertTrue(out is x)
+            self.assertIs(mock_ar.call_args.args[0], out)
+            self.assertNotEqual(out.data_ptr(), x.data_ptr())
+            torch.testing.assert_close(out, x)
 
     def test_large_message_uses_quantized_path(self):
         wrapper = _make(min_numel=8)

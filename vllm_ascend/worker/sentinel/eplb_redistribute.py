@@ -8,7 +8,7 @@ from the checkpoint into each rank's per-expert weight tensors.
 """
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
@@ -32,6 +32,7 @@ __all__ = [
     "densify_routing_tables",
     "reload_experts_from_disk",
     "validate_expert_checkpoint_layout",
+    "validate_expert_reload_methods",
 ]
 
 # Experts are reloaded in batches; stacking a batch lets one H2D copy and one
@@ -253,6 +254,12 @@ def _collect_safetensors_files(
             f"'{model_config.model}' resolved to non-safetensors files ({sample_files})."
         )
     return sorted(f for f in files if f.endswith(".safetensors"))
+
+
+def validate_expert_reload_methods(moe_layers: Sequence[torch.nn.Module]) -> None:
+    """Verify that every routed-expert layer has a scale-down reload definition."""
+    for layer in moe_layers:
+        _find_reload_definition(getattr(layer, "routed_experts", layer))
 
 
 # Expert checkpoints come in two layouts, told apart by what follows

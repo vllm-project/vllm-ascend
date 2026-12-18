@@ -22,8 +22,6 @@ from vllm_ascend.utils import vllm_version_is
 
 
 def upstream_reservation(manager, **kwargs):
-    if vllm_version_is("0.34.0"):
-        return AscendMambaManager.__base__.get_num_blocks_to_allocate(manager, **kwargs)
     return patch_mamba_manager._original_get_num_blocks_to_allocate(manager, **kwargs)
 
 
@@ -44,11 +42,9 @@ def make_coordinator():
     return AscendHybridKVCacheCoordinator(
         config,
         max_model_len=16384,
-        **({"use_eagle": False} if vllm_version_is("0.34.0") else {}),
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=768,
         scheduler_block_size=8312832,
         max_in_flight_tokens=4096,
@@ -105,7 +101,7 @@ def test_external_state_reservation_uses_exact_local_token_count(local, total, m
     assert manager.get_num_blocks_to_allocate(**kwargs) == base + extra
 
 
-def test_external_extension_of_partial_local_hit_keeps_extra_reservation():
+def test_external_extension_of_partial_local_hit_counts_state_once():
     manager = make_coordinator().single_type_managers[2]
     manager.allocate_new_blocks("seed", 768, 768)
     kwargs = dict(
@@ -116,8 +112,11 @@ def test_external_extension_of_partial_local_hit_keeps_extra_reservation():
         num_local_computed_tokens=768,
         num_tokens_main_model=1025,
     )
+    if not vllm_version_is("0.35.0"):
+        kwargs.update(num_prompt_tokens=1536, retention_interval=0)
     base = upstream_reservation(manager, **kwargs)
-    assert manager.get_num_blocks_to_allocate(**kwargs) == base + 1
+    expected = base + 1 if vllm_version_is("0.35.0") else base
+    assert manager.get_num_blocks_to_allocate(**kwargs) == expected
 
 
 def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
@@ -135,11 +134,9 @@ def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
     coordinator = AscendHybridKVCacheCoordinator(
         config,
         max_model_len=262144,
-        **({"use_eagle": False} if vllm_version_is("0.34.0") else {}),
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=8,
-        pcp_world_size=1,
         hash_block_size=1536,
         scheduler_block_size=12288,
         max_in_flight_tokens=4096,
@@ -156,7 +153,7 @@ def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
     hits, length, *_ = coordinator.find_longest_cache_hit(request.block_hashes, 1536)
     assert length == 1536
     assert all(len(blocks) == 1 for blocks in hits)
-    allocation_kwargs = {} if vllm_version_is("0.34.0") else {"num_tokens_main_model": 1537}
+    allocation_kwargs = {"num_tokens_main_model": 1537}
     coordinator.allocate_new_computed_blocks("reuse", hits, 1536, 0, **allocation_kwargs)
     coordinator.allocate_new_blocks("reuse", 1537, 1537)
     attention = coordinator.single_type_managers[0]

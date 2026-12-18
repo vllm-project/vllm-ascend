@@ -31,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     LoadSpec,
     ReqMeta,
+    StoreLookupResult,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.models.glm5next.cache_config import (
@@ -63,15 +64,18 @@ def make_glm53_plan(layer_offset=0, *, use_recoverssm=False):
 
 
 def make_glm53_caches(plan):
-    # Match the runner's padded, aliased storage and 2 MiB NPU alignment.
+    # Match the unified runner's single 2 MiB-aligned backing and shared-slot offsets.
     storage = {}
     alignment = 2 * 1024 * 1024
+    backing_size = plan.kv_cache_tensors[0].size
+    buffer = np.zeros(backing_size + alignment, dtype=np.uint8)
+    aligned_offset = -buffer.ctypes.data % alignment
+    backing = torch.from_numpy(buffer[aligned_offset : aligned_offset + backing_size])
     for tensor in plan.kv_cache_tensors:
-        buffer = np.zeros(tensor.size + alignment, dtype=np.uint8)
-        offset = -buffer.ctypes.data % alignment
-        raw = torch.from_numpy(buffer[offset : offset + tensor.size])
-        for name in get_kv_cache_tensor_layers(tensor):
-            storage[name] = raw
+        slot_bytes = plan.num_blocks * tensor.block_stride
+        for layer_idx, name in enumerate(get_kv_cache_tensor_layers(tensor)):
+            start = tensor.offset + layer_idx * tensor.layer_stride
+            storage[name] = backing[start : start + slot_bytes]
     caches = {}
     for group in plan.kv_cache_groups:
         specs = group.kv_cache_spec
@@ -106,7 +110,7 @@ def make_glm53_caches(plan):
                 view = view.as_strided(
                     (plan.num_blocks, *shape), (spec.page_size_bytes // view.element_size(), *strides)
                 )
-                caches[name] = (view, view[..., :0]) if name.endswith(".attn") else (view,)
+                caches[name] = (view,)
     return caches
 
 
@@ -184,10 +188,10 @@ class TestGLM53Store(unittest.TestCase):
                 self.assertEqual(worker.cacheable_group_ids, [0, 2, 3, 4])
                 self.assertEqual(scheduler.kv_cache_group_ids, [0, 1, 2, 3, 4])
                 self.assertEqual(worker.cache_transfer_granularity, 512)
-                for prompt_len, hit, expected in ((512, 512, 0), (1024, 1024, 512), (1025, 1024, 1024)):
+                for prompt_len, expected in ((512, 0), (1024, 512), (1025, 1024)):
                     scheduler.client = MagicMock()
                     scheduler.client.closed = False
-                    scheduler.client.lookup.return_value = SimpleNamespace(hit_length=hit, tail_key_boundaries=())
+                    scheduler.client.lookup.return_value = StoreLookupResult(expected)
                     request = SimpleNamespace(
                         request_id="hit", prompt_token_ids=[1] * prompt_len, num_tokens=prompt_len, block_hashes=[]
                     )
@@ -216,7 +220,7 @@ class TestGLM53Store(unittest.TestCase):
                 stored: dict[str, list[bytes]] = {}
                 workers = []
 
-                def put(keys, addresses, sizes, stored=stored):
+                def put(keys, addresses, sizes, session_ids=None, *, stored=stored):
                     for key, row, lengths in zip(keys, addresses, sizes):
                         stored[key] = [ctypes.string_at(address, length) for address, length in zip(row, lengths)]
                     return [True] * len(keys)
@@ -351,7 +355,7 @@ class TestGLM53Store(unittest.TestCase):
         range_store = MemoryRangeStore()
         readable = range_store.complete if backend == "mooncake" else set()
 
-        def alloc(keys, sizes, ttl):
+        def alloc(keys, sizes, ttl, session_ids=None):
             for key, size in zip(keys, sizes):
                 self.assertNotIn(key, buffers)
                 buffers[key] = ctypes.create_string_buffer(size)
@@ -379,7 +383,8 @@ class TestGLM53Store(unittest.TestCase):
                         for buf in buffers.values()
                     )
                 )
-                ctypes.memmove(gva if direction == 0 else address, address if direction == 0 else gva, size)
+                dst, src = (gva, address) if direction == 0 else (address, gva)
+                ctypes.memmove(int(dst), int(src), int(size))
             return 0
 
         source = [[1], [2], [3], [4], [5]]
@@ -421,10 +426,6 @@ class TestGLM53Store(unittest.TestCase):
             # Layerwise state is prepared when metadata is bound (#17487);
             # start_load_kv is a no-op for layerwise workers.
             worker.prepare_layerwise_step(metadata)
-            task_groups = {task.group_id for tasks in worker.layer_save_tasks for task in tasks}
-            saves_attention = rank == 0 and pcp_rank == 0
-            expected_groups = {2, 3, 4} | ({0} if saves_attention else set())
-            self.assertEqual(task_groups, expected_groups)
             self.finish_layerwise_step(worker, metadata)
             workers.append((worker, caches))
             self.doCleanups()
@@ -494,6 +495,7 @@ class TestGLM53Store(unittest.TestCase):
             block_key_hybrid=False,
             _attention_saved_layers=set(),
             num_layers=2,
+            pp_size=1,
             current_layer=1,
             sync_save_events=[MagicMock(), MagicMock()],
             layer_save_finished_events=events,
@@ -502,14 +504,18 @@ class TestGLM53Store(unittest.TestCase):
             kv_send_thread=SimpleNamespace(request_queue=pending, raise_if_failed=MagicMock()),
         )
         worker.layerwise_backend = MagicMock()
+        worker._get_num_local_layers = MethodType(LayerwiseKVPoolWorker._get_num_local_layers, worker)
         worker._drain_attention_transfers = MethodType(LayerwiseKVPoolWorker._drain_attention_transfers, worker)
         worker._submit_layer_save = MethodType(LayerwiseKVPoolWorker._submit_layer_save, worker)
         worker._wait_for_final_layer_save = MethodType(LayerwiseKVPoolWorker._wait_for_final_layer_save, worker)
-        worker.sync_save_events[1].record.side_effect = entered.set
+        LayerwiseKVPoolWorker.save_kv_layer(worker, AscendConnectorMetadata(set()))
+        self.assertEqual(worker._attention_saved_layers, {1})
+        self.assertTrue(events[1].is_set())
+        worker.kv_send_thread.raise_if_failed.side_effect = entered.set
 
         def save():
             try:
-                LayerwiseKVPoolWorker.save_kv_layer(worker, AscendConnectorMetadata(set()))
+                LayerwiseKVPoolWorker.wait_for_previous_save(worker)
             except Exception as error:
                 errors.append(error)
             finally:
@@ -527,6 +533,7 @@ class TestGLM53Store(unittest.TestCase):
         self.assertFalse(caller.is_alive())
         self.assertEqual(errors, [])
         self.assertFalse(any(event.is_set() for event in events))
+        self.assertFalse(worker._attention_saved_layers)
         self.assertEqual(worker.current_layer, 2)
 
     def test_empty_final_layer_propagates_pending_transfer_failure(self):
@@ -537,6 +544,7 @@ class TestGLM53Store(unittest.TestCase):
             block_key_hybrid=False,
             _attention_saved_layers=set(),
             num_layers=1,
+            pp_size=1,
             current_layer=0,
             sync_save_events=[MagicMock()],
             layer_save_finished_events=[threading.Event()],
@@ -548,11 +556,14 @@ class TestGLM53Store(unittest.TestCase):
             ),
         )
         worker.layerwise_backend = MagicMock()
+        worker._get_num_local_layers = MethodType(LayerwiseKVPoolWorker._get_num_local_layers, worker)
         worker._drain_attention_transfers = MethodType(LayerwiseKVPoolWorker._drain_attention_transfers, worker)
         worker._submit_layer_save = MethodType(LayerwiseKVPoolWorker._submit_layer_save, worker)
         worker._wait_for_final_layer_save = MethodType(LayerwiseKVPoolWorker._wait_for_final_layer_save, worker)
+        LayerwiseKVPoolWorker.save_kv_layer(worker, AscendConnectorMetadata(set()))
         with self.assertRaisesRegex(RuntimeError, "save failed"):
-            LayerwiseKVPoolWorker.save_kv_layer(worker, AscendConnectorMetadata(set()))
+            LayerwiseKVPoolWorker.wait_for_previous_save(worker)
+        self.assertEqual(worker._attention_saved_layers, {0})
 
     def test_layerwise_null_kda_slots_never_publish_readable_keys(self):
         plan = make_glm53_plan()
@@ -565,7 +576,9 @@ class TestGLM53Store(unittest.TestCase):
             extra_config={"backend": "memcache"},
         )
         worker.register_kv_caches(make_glm53_caches(plan))
-        worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl: [100000 + i * 4096 for i in range(len(keys))]
+        worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [
+            100000 + i * 4096 for i in range(len(keys))
+        ]
         worker.m_store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
         hashes = [bytes([i]) * 32 for i in (1, 2, 3)]
         blocks = [[1, 2, 3], [4], [0, 5, 0], [6, 0, 0], [0, 0, 7]]
@@ -574,10 +587,10 @@ class TestGLM53Store(unittest.TestCase):
         worker.prepare_layerwise_step(metadata)
         expected = {2: [False, True, False], 3: [True, False, False], 4: [False, False, True]}
         for group_id, mask in expected.items():
-            self.assertEqual(request.store_masks[group_id], mask)
+            np.testing.assert_array_equal(request.transfer.store_masks[group_id], mask)
             for index, valid in enumerate(mask):
                 key = worker._make_layerwise_full_key(group_id, hashes[index].hex())
-                self.assertEqual(key in request.save_keys, valid)
+                self.assertEqual(key in request.transfer.save_keys, valid)
         for tasks in worker.layer_save_tasks:
             for task in tasks:
                 if task.group_id in expected:

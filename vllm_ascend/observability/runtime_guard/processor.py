@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -183,6 +184,10 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         # (after prepare). Same-wave detector arms wait in ``_kv_dump_jobs``
         # until the *next* wave head (accepted +1 wave latency).
         self._deferred_kv_dump_jobs: list[dict[str, Any]] = []
+        # Dump arms resolved in an earlier drain (dumped or refunded); bounds
+        # the split-batch double-refund window (see ``_settle_dump_arm``).
+        self._settled_dump_arms: set[str] = set()
+        self._settled_dump_arms_order: deque[str] = deque()
         self._bus_wave_seq = 0
         self._merged_bus_warn_ts = 0.0
         self.detectors = DetectorManager(

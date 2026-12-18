@@ -22,12 +22,10 @@ from unittest.mock import patch
 
 import jsonschema
 import pytest
-from vllm.exceptions import VLLMValidationError
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 
 from tests.e2e.conftest import ModelName
-from vllm_ascend.utils import vllm_version_is
 
 os.environ["VLLM_BATCH_INVARIANT"] = "1"
 
@@ -38,26 +36,37 @@ REGEX_COMPILATION_TIMEOUT_ENV = {"VLLM_REGEX_COMPILATION_TIMEOUT_S": "30"}
 
 @pytest.fixture(scope="module")
 def sample_json_schema():
+    # Bound array/string sizes so small models (Qwen3-0.6B) under greedy
+    # decoding with compact separators=(",", ":") cannot loop on repeated
+    # items until max_tokens and emit truncated JSON.
     return {
         "type": "object",
         "properties": {
-            "name": {"type": "string"},
-            "age": {"type": "integer"},
-            "skills": {"type": "array", "items": {"type": "string", "maxLength": 10}, "minItems": 3},
+            "name": {"type": "string", "maxLength": 20},
+            "age": {"type": "integer", "minimum": 0, "maximum": 120},
+            "skills": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 10},
+                "minItems": 3,
+                "maxItems": 5,
+            },
             "work_history": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "company": {"type": "string"},
-                        "duration": {"type": "number"},
-                        "position": {"type": "string"},
+                        "company": {"type": "string", "maxLength": 20},
+                        "duration": {"type": "number", "minimum": 0, "maximum": 100},
+                        "position": {"type": "string", "maxLength": 20},
                     },
                     "required": ["company", "position"],
+                    "additionalProperties": False,
                 },
+                "maxItems": 3,
             },
         },
         "required": ["name", "age", "skills", "work_history"],
+        "additionalProperties": False,
     }
 
 
@@ -136,10 +145,6 @@ def test_guided_auto_routes_structured_output_backends(vllm_runner):
     )
     prompts = [f"Return a JSON object with count set to 2 that fits this schema: {guidance_schema}"]
     inputs = vllm_runner.get_inputs(prompts)
-    if vllm_version_is("0.34.0"):
-        with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
-            vllm_runner.model.generate(inputs, sampling_params=guidance_params)
-    else:
-        outputs = vllm_runner.model.generate(inputs, sampling_params=guidance_params)
-        output_json = json.loads(outputs[0].outputs[0].text)
-        jsonschema.validate(instance=output_json, schema=guidance_schema)
+    outputs = vllm_runner.model.generate(inputs, sampling_params=guidance_params)
+    output_json = json.loads(outputs[0].outputs[0].text)
+    jsonschema.validate(instance=output_json, schema=guidance_schema)

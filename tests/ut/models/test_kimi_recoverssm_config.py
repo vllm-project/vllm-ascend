@@ -10,6 +10,7 @@ from vllm_ascend.models.kimi_k3.recoverssm_config import (
     use_request_indexed_kda_recoverssm,
     validate_request_indexed_kda_recoverssm,
 )
+from vllm_ascend.patch.platform import patch_replayssm_config
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31TextConfig
 
 
@@ -23,9 +24,7 @@ def make_config(text_config=None):
             hf_text_config=text_config,
         ),
         speculative_config=SimpleNamespace(method="dspark", num_speculative_tokens=7),
-        cache_config=SimpleNamespace(
-            use_replayssm=True, use_kda_recoverssm=False, mamba_cache_mode="none", enable_prefix_caching=False
-        ),
+        cache_config=SimpleNamespace(use_replayssm=True, use_kda_recoverssm=False, enable_prefix_caching=False),
         mamba_config=SimpleNamespace(enable_stochastic_rounding=False),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
@@ -43,7 +42,6 @@ def test_text_config_contract_selects_recoverssm(text_config_cls, prefix_caching
     text_config = text_config_cls(linear_attn_config={"kda_layers": [1], "full_attn_layers": []})
     config = make_config(text_config)
     config.cache_config.enable_prefix_caching = prefix_caching
-    config.cache_config.mamba_cache_mode = "align" if prefix_caching else "none"
     assert supports_request_indexed_kda_recoverssm(config)
     assert use_request_indexed_kda_recoverssm(config)
     validate_request_indexed_kda_recoverssm(config)
@@ -81,14 +79,12 @@ def test_unrelated_model_is_not_selected():
         ("speculative_config", "method", "mtp", "supports DSpark"),
         ("speculative_config", "enable_adaptive_verification", True, "adaptive verification"),
         ("mamba_config", "enable_stochastic_rounding", True, "stochastic rounding"),
-        ("cache_config", "enable_prefix_caching", True, "Mamba cache mode align"),
-        ("cache_config", "mamba_cache_mode", "align", "Mamba cache mode none"),
     ],
 )
-def test_unsupported_configuration_is_rejected_before_enabling(section, field, value, message, monkeypatch):
-    if field in ("mamba_cache_mode", "enable_prefix_caching"):
-        monkeypatch.setattr("vllm_ascend.models.kimi_k3.recoverssm_config.vllm_version_is", lambda _: True)
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_unsupported_configuration_is_rejected_before_enabling(section, field, value, message, prefix_caching):
     config = make_config()
+    config.cache_config.enable_prefix_caching = prefix_caching
     setattr(getattr(config, section) if section else config, field, value)
     with pytest.raises(ValueError, match=message):
         validate_request_indexed_kda_recoverssm(config)
@@ -111,7 +107,6 @@ def test_recoverssm_accepts_mooncake_roles(connector, role, prefix_caching):
     config = make_config()
     config.kv_transfer_config = SimpleNamespace(kv_connector=connector, kv_role=role)
     config.cache_config.enable_prefix_caching = prefix_caching
-    config.cache_config.mamba_cache_mode = "align" if prefix_caching else "none"
     validate_request_indexed_kda_recoverssm(config)
 
 
@@ -139,17 +134,18 @@ def test_recoverssm_accepts_additional_kv_connectors(connector, monkeypatch):
 
 
 @pytest.mark.parametrize("text_config_cls", [KimiLinearConfig, KimiK31TextConfig])
-def test_platform_validator_derives_kda_flag(text_config_cls):
-    from vllm_ascend.patch.platform import patch_replayssm_config
-
+@pytest.mark.parametrize("use_ascend_store", [False, True], ids=["local", "ascend-store"])
+def test_platform_validator_derives_kda_flag(text_config_cls, use_ascend_store):
     config = make_config(text_config_cls(linear_attn_config={"kda_layers": [1], "full_attn_layers": []}))
+    if use_ascend_store:
+        config.kv_transfer_config = SimpleNamespace(kv_connector="AscendStoreConnector")
+
+    assert config.cache_config.enable_prefix_caching is False
     assert patch_replayssm_config.validate_mamba_cached_kernel(config) is config
-    assert config.cache_config.use_kda_recoverssm
+    assert config.cache_config.use_kda_recoverssm is True
 
 
 def test_platform_validator_preserves_upstream_when_disabled(monkeypatch):
-    from vllm_ascend.patch.platform import patch_replayssm_config
-
     config = make_config()
     config.cache_config.use_replayssm = False
     calls = []

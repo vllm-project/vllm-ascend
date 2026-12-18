@@ -2,7 +2,6 @@ from dataclasses import replace
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
@@ -21,14 +20,19 @@ from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Model,
     _resolve_layer_attention,
 )
-from vllm.model_executor.models.qwen3_dflash2 import DFlashGroupedConv as UpstreamDFlashGroupedConv
+from vllm.model_executor.models.qwen3_dflash2 import (
+    DFlashGroupedConv as UpstreamDFlashGroupedConv,
+)
+from vllm.model_executor.models.qwen3_dflash2 import (
+    dflash2_grouped_conv,
+)
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla_draft_context_kv
-from vllm_ascend.models.quarot_utils import align_draft_weights, resolve_rotation_path
+from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.vocab_parallel_embedding import (
@@ -36,48 +40,14 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
+from vllm_ascend.utils import get_rotation_path
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
 
-def _grouped_conv(
-    hidden_states: torch.Tensor,
-    delta: torch.Tensor,
-    base: torch.Tensor,
-    block_size: int,
-    num_groups: int,
-    group_size: int,
-    taps: int,
-) -> torch.Tensor:
-    blocks = hidden_states.unflatten(-1, (num_groups, group_size))
-    coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
-    output = coefficients[:, 0] * blocks
-    position = torch.arange(hidden_states.shape[0], device=hidden_states.device)
-    if block_size & (block_size - 1) == 0:
-        position = position & (block_size - 1)
-    else:
-        position = position % block_size
-    # Taps outside the current query block cannot contribute. Skipping them
-    # also keeps single-request short drafts from padding beyond the input.
-    for tap in range(1, min(taps, block_size)):
-        shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
-        # Multiplying a cross-request NaN or Inf by zero would retain a NaN.
-        shifted = torch.where((position >= tap).view(-1, 1, 1), shifted, 0)
-        output += coefficients[:, tap] * shifted
-    return output.flatten(-2)
-
-
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        return _grouped_conv(
-            hidden_states,
-            delta,
-            self.base_kernel[side],
-            self.block_size,
-            self.num_groups,
-            self.group_size,
-            self.taps,
-        )
+        return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
 
 
 def _resolve_dflash_query_width(speculative_config: Any) -> int:
@@ -474,12 +444,11 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return names
 
     def post_process(self, vllm_config: VllmConfig) -> None:
-        rotation_path = resolve_rotation_path(vllm_config, allow_fallback=True)
-        if rotation_path is None:
+        if get_rotation_path(vllm_config) is None:
             return
         if not hasattr(self.model, "fc"):
             raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
-        align_draft_weights(self, self.model.fc, vllm_config, allow_fallback=True, rotation_path=rotation_path)
+        align_draft_weights(self, self.model.fc, vllm_config)
 
     def compute_candidates(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if not isinstance(self.lm_head.quant_method, UnquantizedEmbeddingMethod):

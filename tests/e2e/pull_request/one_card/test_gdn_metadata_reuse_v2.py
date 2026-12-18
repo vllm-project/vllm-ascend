@@ -8,12 +8,12 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.ops.test_gdn_attn_builder import _make_vllm_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend, AscendGDNHostMetadataBackend
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.ops.triton.mamba.cached_decode import materialize_cached_gdn_decode
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.utils import adapt_patch
@@ -121,7 +121,7 @@ def test_aligned_state_indices_aclgraph_replay(num_groups, max_reqs, num_reqs, s
 def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
     torch.npu.set_device(0)
     graph_reqs, width = 4, 4
-    spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
     config = _make_vllm_config(
         max_model_len=1024,
         max_num_batched_tokens=1024,
@@ -139,7 +139,13 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
         [AttentionGroup(backend, [f"layer{i}"], spec, i, metadata_builders=[builder])]
         for i, builder in enumerate(builders)
     ]
-    state = SimpleNamespace(vllm_config=config, max_model_len=1024, mamba_prefix_caching=False)
+    # The test supplies the per-group tables directly instead of gathering them from a live runner.
+    state = SimpleNamespace(
+        vllm_config=config,
+        max_model_len=1024,
+        mamba_prefix_caching=False,
+        with_idle_dp_attn_metadata=lambda metadata: metadata,
+    )
     slot_mappings = torch.empty((len(groups), graph_reqs * width), dtype=torch.int64, device="npu")
     kv_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)] * len(groups))
 
@@ -154,6 +160,7 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
             num_tokens_after_padding=graph_reqs * width,
             is_prefilling_np=np.zeros(count, dtype=bool),
             prefill_runs_as_decode_np=None,
+            mamba_prefill_checkpoints=None,
             idx_mapping=torch.arange(count, device="npu"),
             num_draft_tokens_per_req=np.full(count, width - 1, dtype=np.int32),
             num_scheduled_tokens=np.diff(query),

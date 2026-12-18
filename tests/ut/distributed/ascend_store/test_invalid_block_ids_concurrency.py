@@ -95,7 +95,6 @@ def make_recv_thread(worker: KVPoolWorker) -> KVCacheStoreRecvingThread:
         token_database=token_database,
         block_size=16,
         tp_rank=0,
-        tp_size=1,
         dcp_size=1,
         ready_event=threading.Event(),
         invalid_block_ids=worker._invalid_block_ids,
