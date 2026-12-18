@@ -106,9 +106,8 @@ for a complete launch command, verification steps, and memory tuning.
 | `host_allocator` | str | `"torch"` | Torch pinned memory in chunks of up to 32 experts. Static also supports `"memfabric"` for a LOCAL pool backed by 2 MiB HugeTLB pages. |
 | `transfer_backend` | str | `"acl"` | Inference H2D transport. `"acl"` works with either allocator. `"memfabric"` requires the memfabric allocator and selects AICPU sparse copies. D2D always uses ACL. |
 | `memfabric_pool_size_gb` | float or null | `null` | Required only for the memfabric allocator. Capacity in GiB per worker, positive and aligned to 2 MiB. |
-| `num_layer_buffers` | int | `2` | Shared device buffers for all offloaded layers. Static also supports `4`. Each combined buffer holds `E` experts in addition to the per-layer resident memory. |
 | `prefetch_enabled` | bool | `true` | Static can disable lookahead and submit transfers on the compute stream. |
-| `wrap_prefetch` | bool | `false` | Prefetch the first two layers for the next batch. Requires two buffers and prefetch enabled. |
+| `wrap_prefetch` | bool | `false` | Prefetch layers 0 and 1 for the next batch in that order. Requires `prefetch_enabled`. |
 | `verify_split` | bool | `false` | In static mode, read back native physical bytes to check the weight split during loading. |
 | `protected_positions` | int or null | `null` | Dynamic DSpark routing only. Leading protected verification positions, including the anchor. Range is `1` through `num_speculative_tokens + 1`. |
 | `suffix_experts` | int or null | `null` | Dynamic DSpark routing only. Candidates per restricted verification row, from `0` through the router's TopK. Each row still selects TopK experts from the shared pool. |
@@ -134,8 +133,10 @@ Static ACL copies also support the W4A4 MXFP GMM layout with packed FP4 activati
 transposed weights. The W4A4 path requires MegaMoE to be disabled.
 
 Memfabric requires the installed runtime and W4A8 MXFP tensors whose converted bytes fit
-their original allocations. Reserve enough 2 MiB HugeTLB pages for each worker's LOCAL pool
-and disable 4 KiB pages in memfabric (`MF_HYBM_ENABLE_4K_PAGE=0`). With `verify_split` enabled,
+their original allocations. The loader accepts packed `uint8` weights and preserves the
+checkpoint scale type (`uint8` or `float8_e8m0fnu`). Reserve enough 2 MiB HugeTLB pages
+for each worker's LOCAL pool and disable 4 KiB pages in memfabric
+(`MF_HYBM_ENABLE_4K_PAGE=0`). With `verify_split` enabled,
 include an extra 16 MiB in the pool for the shared verification buffer.
 
 Before loading the first shard, each worker checks every allocated range in `/proc/self/smaps`.
@@ -143,14 +144,16 @@ Loading fails if the pool is too small, a range includes ordinary pages, or the 
 confirm 2 MiB HugeTLB backing. The same checks apply when `transfer_backend` is `"acl"`.
 The converted weights reuse the original host addresses for either transfer backend.
 
-Each static buffer holds all local experts in EP order. A device copy fills the first S rows
-and a host copy fills the remaining R rows. The native MoE method receives the entire buffer
-in one call. CANN MegaMoE receives a single stacked tensor for each weight and scale.
+Static placement requires CANN virtual memory management (VMM) and torch_npu support for
+wrapping native NPU storage. Each layer has two fixed virtual views of all local experts
+in EP order. Both views map the same resident prefix and each maps one of two shared suffix
+slots. Loading copies the resident weights once. Inference transfers only the remaining
+`R = E - S` experts from the host. Allocation rounding can leave part of the suffix in the
+last private page. CANN MegaMoE receives one stacked tensor per weight and scale.
 
-With `wrap_prefetch` and more than two layers, the free buffer is refilled during the last MoE.
-The second buffer is refilled after the final reader is enqueued. Static placement follows layer
-index modulo buffer count, so an odd number of layers starts with layer 1 and then loads layer 0.
-Dynamic placement loads layer 0 first and follows the actual buffer owner. If decode follows,
+With `wrap_prefetch` and more than two layers, the free slot starts loading layer 0 during
+the last MoE. Once the last reader finishes, its slot can load layer 1. For an odd layer
+count, the first layer alternates between slots across batches. If decode follows,
 the dynamic cache waits for speculative copies before updating its resident weights, which can
 increase latency on mixed workloads.
 

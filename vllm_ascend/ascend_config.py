@@ -680,7 +680,6 @@ class ExpertOffloadConfig:
     host_allocator: Literal["torch", "memfabric"] = "torch"
     transfer_backend: Literal["acl", "memfabric"] = "acl"
     memfabric_pool_size_gb: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    num_layer_buffers: Literal[2, 4] = 2
     prefetch_enabled: bool = True
     verify_split: bool = False
 
