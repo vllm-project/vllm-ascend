@@ -256,6 +256,14 @@ and DCP=1 for this combination. Ordinary Prefill does not enable HiSparse.
 The PD connector imports remote KV, while AscendStore provides prefix reuse;
 they do not share a producer/consumer cache namespace across different layouts.
 
+Whole-block reuse needs a recoverable state checkpoint at a boundary aligned
+to every transferable cache group. HiSparse packs several logical Indexer pages
+into one physical block, so `--block-size` alone does not determine that boundary.
+Inspect the resolved group spans and their common alignment, including MTP
+lookahead. A prompt without a jointly aligned checkpoint can miss external
+reuse even when its ordinary attention pages are present; PD transfer and local
+prefix caching remain available for those requests.
+
 #### Qualifying direct Mooncake Store transfers over MemFabric
 
 The `mooncake_memfabric` backend registers the CPU address of HiSparse's
