@@ -198,13 +198,17 @@ class PyHcclCommunicator:
         buffers: Sequence[tuple[int, torch.Tensor]],
         *,
         send: bool,
-        stream: "torch.npu.Stream",
+        stream: "torch.npu.Stream | None" = None,
     ) -> None:
-        """Enqueue one contiguous buffer per peer. The caller owns buffer lifetime."""
+        """Enqueue sends or receives, one ND buffer per peer. The caller owns buffer lifetime."""
         if not self.available or self.disabled:
             raise RuntimeError("HCCL communicator is unavailable")
         if not buffers:
             return
+        if stream is None:
+            stream = torch.npu.current_stream(self.device)
+        if getattr(stream, "npu_stream", None) is None:
+            raise TypeError("HCCL batch transfer requires a stream with an npu_stream handle")
         op = HcclSendRecvType.SEND if send else HcclSendRecvType.RECV
         items = []
         peers = set()
