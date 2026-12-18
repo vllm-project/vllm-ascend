@@ -271,20 +271,37 @@ class TestHelpers:
             "Files still missing owner approval: - a.py: waiting - b.py: waiting"
         )
 
+    def test_long_one_line_cut_falls_on_a_word_boundary(self):
+        reason = "word " * 40  # 200 characters of repeated words
+        title = cgs.status_description(reason)
+        assert len(title) <= cgs.STATUS_DESCRIPTION_LIMIT
+        # A hard cut at 137 characters would end on the partial word "wo";
+        # the word-boundary cut shows whole words only.
+        assert title.endswith("word...")
+        assert not title.rstrip(".").endswith("wo")
+
     def test_long_reason_is_whole_in_the_report_and_capped_in_the_check_title(self):
         suites = green({}, ["ci-basic"])
         suites["ci-e2e"] = suite("failure", "x" * 200)
         gate = cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts())
         verdict = cgs.build_verdict(gate)
-        # The cap belongs to the Checks API title only: the report quotes the
-        # whole reason, so it never ends mid-word in "...".
+        # The banner counts the problems instead of quoting one; the Problems
+        # list carries every reason whole, and only the Checks API title (a
+        # surface without the report body) is cut at a word boundary.
         assert verdict.description == "x" * 200
         title = cgs.status_description(verdict.description)
         assert len(title) <= cgs.STATUS_DESCRIPTION_LIMIT
         assert title.endswith("...")
         report = cgs.render_report(verdict, gate, "u", "a" * 40, 0.0)
-        assert "x" * 200 in report
-        assert "x" * 197 + "..." not in report
+        banner = report.splitlines()[3]
+        assert "1 problem listed below" in banner
+        assert "x" * 200 in report  # whole, in the Problems list
+        assert title not in report  # the cut never leaks into the comment
+
+    def test_failure_banner_counts_the_problems(self):
+        gate = cgs.GateInput(labels=set(), suites={}, context_facts=source_facts())
+        report = cgs.render_report(cgs.build_verdict(gate), gate, "u")
+        assert "2 problems listed below" in report.splitlines()[3]
 
 
 class TestVerifyWaiver:
@@ -513,7 +530,7 @@ class TestSuiteResultsAttachment:
         )
         monkeypatch.setattr(cgs, "read_nightly_label", lambda r, n, t: (False, False))
         monkeypatch.setattr(cgs, "verify_waiver", lambda p, u, t: (False, "the skip_ci label is not on the PR."))
-        monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, []))
+        monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, [], []))
         monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t, summary="": written.append(v))
         monkeypatch.setattr(cgs, "post_or_update_report", lambda r, n, b, t: None)
 
@@ -545,13 +562,13 @@ class TestReport:
         )
         sha = "ca42c3723d44d905e78dad82bcad2731f4c11d76"
         report = cgs.render_report(cgs.build_verdict(gate), gate, "u", sha, 0.0)
-        assert "commit `ca42c3723d44` · evaluated 1970-01-01 00:00 UTC" in report
+        assert "commit `ca42c3723d44` · evaluated 1970-01-01 08:00 UTC+8" in report
 
     def test_report_stamp_survives_a_missing_sha(self):
         gate = cgs.GateInput(
             labels=set(), suites=green({}, ["ci-basic"]), context_facts=source_facts(non_ut_src="false", src="false")
         )
-        assert "evaluated 1970-01-01 00:00 UTC" in cgs.render_report(cgs.build_verdict(gate), gate, "u", "", 0.0)
+        assert "evaluated 1970-01-01 08:00 UTC+8" in cgs.render_report(cgs.build_verdict(gate), gate, "u", "", 0.0)
 
     def test_success_report_is_a_tip(self):
         gate = cgs.GateInput(
@@ -627,16 +644,130 @@ class TestCodeownerNoticeReaders:
 
     def test_run_codeowners_checks_reads_approval_failures_out_env(self, monkeypatch, tmp_path):
         failures_file = tmp_path / "custom_failures.txt"
-        failures_file.write_text("vllm_ascend/x.py (@owner1)\n\n", encoding="utf-8")
+        failures_file.write_text(
+            "vllm_ascend/x.py: waiting for approval from one of: @owner1\n"
+            "\n"
+            "vllm_ascend/`weird`.py: waiting for approval from one of: @owner2\n",
+            encoding="utf-8",
+        )
         monkeypatch.setenv("APPROVAL_FAILURES_OUT", str(failures_file))
 
         class _Done:
             returncode = 1
 
         monkeypatch.setattr(cgs.subprocess, "run", lambda *a, **k: _Done())
-        ok, reasons = cgs.run_codeowners_checks(42)
+        ok, reasons, failures = cgs.run_codeowners_checks(42)
         assert ok is False
-        assert any("vllm_ascend/x.py (@owner1)" in r for r in reasons)
+        # The marker reasons stay in Problems; per-file lines move to the
+        # dedicated failures list for the owner-approval table.
+        assert len(reasons) == 2
+        assert all("vllm_ascend/x.py" not in r for r in reasons)
+        assert failures == [
+            "vllm_ascend/x.py: waiting for approval from one of: @owner1",
+            "vllm_ascend/'weird'.py: waiting for approval from one of: @owner2",
+        ]
+
+    def test_run_codeowners_checks_returns_no_failures_without_file(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("APPROVAL_FAILURES_OUT", str(tmp_path / "missing.txt"))
+
+        class _Ok:
+            returncode = 0
+
+        monkeypatch.setattr(cgs.subprocess, "run", lambda *a, **k: _Ok())
+        assert cgs.run_codeowners_checks(42) == (True, [], [])
+
+
+class TestApprovalStatusRender:
+    """Pin the grouped owner-approval table (ported from the phase-3 comment)."""
+
+    WAITING = ": waiting for approval from one of: "
+    CHANGES = ": changes requested by "
+
+    def test_groups_by_status_and_reviewer_set_with_counts(self):
+        failures = [
+            f"a.py{self.WAITING}@o1, @o2",
+            f"b.py{self.WAITING}@o1, @o2",
+            f"c.py{self.WAITING}@o3",
+            f"d.py{self.CHANGES}@o4; address the feedback",
+        ]
+        lines = cgs.render_approval_status(failures)
+        table = "\n".join(lines)
+        assert "| Status | Reviewer(s) | Files |" in table
+        # Change requests rank first, then waiting groups by descending count.
+        changes_at = table.index("❌ Changes requested | @o4 | 1 file |")
+        waiting_at = table.index("⏳ Waiting for approval | @o1, @o2 | 2 files |")
+        waiting_o3_at = table.index("⏳ Waiting for approval | @o3 | 1 file |")
+        assert changes_at < waiting_at < waiting_o3_at
+        # The per-file detail always collapses under the table.
+        assert "View all 4 files requiring owner review" in table
+        assert "<details>" in lines
+
+    def test_short_list_collapses_too(self):
+        lines = cgs.render_approval_status([f"a.py{self.WAITING}@o1"])
+        joined = "\n".join(lines)
+        assert "<details>" in joined
+        assert "View 1 file requiring owner review" in joined
+        assert "- a.py: waiting for approval from one of: @o1" in joined
+
+    def test_long_list_collapses_into_details(self):
+        failures = [f"file{i}.py{self.WAITING}@o1" for i in range(6)]
+        lines = cgs.render_approval_status(failures)
+        joined = "\n".join(lines)
+        assert "<details>" in joined
+        assert "View all 6 files requiring owner review" in joined
+        assert "- file5.py: waiting for approval from one of: @o1" in joined
+
+    def test_unrecognized_line_lands_in_action_required_group(self):
+        lines = cgs.render_approval_status(["mystery.py"])
+        assert "| ⚠️ Action required | See file details | 1 file |" in lines
+
+    def test_report_renders_table_and_drops_the_old_reason_blob(self):
+        suites = green({}, ["ci-basic"])
+        suites["ci-e2e"] = suite("failure", "precision tests red")
+        gate = cgs.GateInput(
+            labels={"ready-precise"},
+            suites=suites,
+            context_facts=source_facts(),
+            codeowners_ok=False,
+            codeowners_reasons=["CODEOWNERS approval gate failed: see the gate run log."],
+            approval_failures=[f"a.py{self.WAITING}@o1"],
+        )
+        report = cgs.render_report(cgs.build_verdict(gate), gate, "u")
+        assert "**Owner approval status**" in report
+        assert "| ⏳ Waiting for approval | @o1 | 1 file |" in report
+        # The pre-phase-4 nested-list blob must not come back.
+        assert "Files still missing owner approval:" not in report
+
+    def test_report_hides_the_approval_table_until_ci_basic_is_green(self):
+        # Mirrors build_verdict's CODEOWNERS gating (PR #22133): with ci-basic
+        # red or still running, the lightweight-tier problems must stand alone
+        # and the owner-approval table must wait for the next rerun.
+        for basic_state in ("failure", "pending"):
+            suites = {"ci-basic": suite(basic_state), "ci-e2e": suite("success")}
+            gate = cgs.GateInput(
+                labels={"ready-precise"},
+                suites=suites,
+                context_facts=source_facts(),
+                codeowners_ok=False,
+                codeowners_reasons=["CODEOWNERS approval gate failed: see the gate run log."],
+                approval_failures=[f"a.py{self.WAITING}@o1"],
+            )
+            report = cgs.render_report(cgs.build_verdict(gate), gate, "u")
+            assert "**Owner approval status**" not in report
+            assert "| ⏳ Waiting for approval | @o1 | 1 file |" not in report
+
+    def test_waived_report_does_not_leak_the_approval_table(self):
+        gate = cgs.GateInput(
+            labels={"skip_ci"},
+            suites=green({}, ["ci-basic"]),
+            context_facts=source_facts(non_ut_src="false", src="false"),
+            waiver_verified=True,
+            approval_failures=[f"a.py{self.WAITING}@o1"],
+        )
+        verdict = cgs.build_verdict(gate)
+        assert verdict.state == "success"
+        report = cgs.render_report(verdict, gate, "u")
+        assert "**Owner approval status**" not in report
 
 
 class TestWriteStatusCheckRun:
@@ -675,6 +806,27 @@ class TestWriteStatusCheckRun:
         assert body["status"] == "completed"
         assert body["conclusion"] == "success"
         assert body["external_id"] == cgs.GATE_CHECK_EXTERNAL_ID
+
+    def test_summary_fallback_carries_the_whole_description(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {"check_runs": []}
+            return {"id": 110}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        long_reason = "x" * 200
+        cgs.write_status("o/r", "abc", self._verdict("failure", long_reason), "https://example/run/5", "chk-tok")
+        # No summary was passed: the whole description becomes the summary and
+        # only the title is cut to the status length limit.
+        body = calls[-1][2]
+        assert body is not None
+        output = body["output"]
+        assert output["summary"] == long_reason
+        assert output["title"] == cgs.status_description(long_reason)
+        assert len(output["title"]) <= cgs.STATUS_DESCRIPTION_LIMIT
 
     def test_patches_all_in_progress_check_runs_to_completed(self, monkeypatch):
         calls: list[tuple[str, str, dict | None]] = []
@@ -767,7 +919,7 @@ class TestWriteStatusCheckRun:
         )
         monkeypatch.setattr(cgs, "read_nightly_label", lambda r, n, t: (False, False))
         monkeypatch.setattr(cgs, "verify_waiver", lambda p, u, t: (False, "no skip_ci"))
-        monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, []))
+        monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, [], []))
         monkeypatch.setattr(cgs, "read_codeowner_notices", lambda: ([], []))
         monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t, summary="": written.append((v, t)))
         report_tokens: list[str] = []

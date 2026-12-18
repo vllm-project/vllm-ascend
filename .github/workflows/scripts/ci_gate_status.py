@@ -83,6 +83,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pr_ci_prepare
@@ -102,6 +103,9 @@ RETRY_DELAY_SECONDS = 2
 MAX_API_ATTEMPTS = 2
 STATUS_DESCRIPTION_LIMIT = 140
 REPORT_MARKER = "<!-- vllm-ascend-ci-gate-report -->"
+# Comment stamps are written for the humans reading the PR, in UTC+8 like the
+# other bot surfaces (update_daily_issue.py).
+REPORT_TIMEZONE = timezone(timedelta(hours=8))
 
 
 @dataclass
@@ -131,6 +135,7 @@ class GateInput:
     waiver_ineligible_reason: str = ""
     codeowners_ok: bool = True
     codeowners_reasons: list[str] = field(default_factory=list)
+    approval_failures: list[str] = field(default_factory=list)
     self_owned_files: list[str] = field(default_factory=list)
     ignored_files: list[str] = field(default_factory=list)
 
@@ -140,8 +145,10 @@ class GateVerdict:
     """The gate decision plus everything the PR report renders."""
 
     state: str  # "success", "failure" or "pending"
-    # The full first reason; the report quotes it whole and only the Checks
-    # API title is cut down by status_description().
+    # The full first reason: the Problems list quotes every reason whole and
+    # the Checks API title (a surface without the report body) carries
+    # status_description()'s one-line cut, never mid-word. The comment banner
+    # shows the problem count instead of quoting.
     description: str
     reasons: list[str]
     required: list[str]
@@ -571,19 +578,28 @@ def read_nightly_label(repo: str, pr_number: int, token: str) -> tuple[bool, boo
     return any(label.get("name") == "nightly-failure" for label in labels or []), False
 
 
-def run_codeowners_checks(pr_number: int) -> tuple[bool, list[str]]:
-    """Run codeowner_gate.py's two checks; return (ok, reasons).
+def run_codeowners_checks(pr_number: int) -> tuple[bool, list[str], list[str]]:
+    """Run codeowner_gate.py's two checks; return (ok, reasons, per-file failures).
 
     Executes the trusted default-branch ``codeowner_gate.py`` sitting alongside
     this script, against the base-branch ``.github/CODEOWNERS`` and git index
-    prepared in the working directory. Output files land in RUNNER_TEMP.
+    prepared in the working directory. Output files land in RUNNER_TEMP. The
+    per-file approval failures are returned separately so render_report can
+    group them into the owner-approval table.
     """
     reasons: list[str] = []
+    approval_failures: list[str] = []
     ok = True
     codeowner_script = str(Path(__file__).resolve().parent / "codeowner_gate.py")
     for subcommand, marker in (
-        ("check-coverage", "CODEOWNERS coverage health check failed"),
-        ("check-approvals", "CODEOWNERS approval gate failed"),
+        (
+            "check-coverage",
+            "CODEOWNERS coverage health check failed (stale rules or files without a"
+            " CODEOWNERS owner): the file list is in the gate run log.",
+        ),
+        # The per-file approval detail is rendered by the owner-approval table
+        # in the report, so this reason stays a bare fact.
+        ("check-approvals", "CODEOWNERS approval gate failed."),
     ):
         completed = subprocess.run(
             [sys.executable, codeowner_script, subcommand, "--pr", str(pr_number)],
@@ -598,10 +614,11 @@ def run_codeowners_checks(pr_number: int) -> tuple[bool, list[str]]:
     temp_dir = Path(os.environ.get("RUNNER_TEMP", "."))
     failures = Path(os.environ.get("APPROVAL_FAILURES_OUT") or (temp_dir / "approval_failures.txt"))
     if failures.exists():
-        missing = [line for line in failures.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if missing:
-            reasons.append("Files still missing owner approval:\n" + "\n".join(f"  - {line}" for line in missing))
-    return ok, reasons
+        # A backtick inside a path would break the inline-code spans below.
+        approval_failures = [
+            line.strip().replace("`", "'") for line in failures.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+    return ok, reasons, approval_failures
 
 
 def read_codeowner_notices() -> tuple[list[str], list[str]]:
@@ -652,12 +669,13 @@ def write_status(
     summary: str = "",
 ) -> None:
     """Write ``ci-gate`` as a GitHub Actions Check Run via the Checks API."""
-    # Only the Checks API title is length-capped; the report body (also the
-    # summary) carries the full reason.
+    # Only the one-line title is length-capped; the full reason goes into the
+    # report's Problems list (passed here as the summary) and the summary
+    # fallback.
     title = status_description(verdict.description)
     output = {
-        "title": title[:255],
-        "summary": (summary or title)[:65000],
+        "title": title,
+        "summary": (summary or verdict.description)[:65000],
     }
     existing = find_gate_check_runs(repo, sha, token)
     in_progress_runs = [cr for cr in existing if cr.get("status") in ("queued", "in_progress")]
@@ -737,17 +755,67 @@ def write_status(
     )
 
 
+def render_approval_status(failures: list[str]) -> list[str]:
+    """The grouped owner-approval table plus the collapsed per-file list.
+
+    Ported from the pre-phase-4 bot_ci_gate_comment.yaml builder: files are
+    grouped by (status, reviewer set) so pending change requests and missing
+    approvals stay visible at a glance, and the per-file detail always
+    collapses so the table stays the at-a-glance surface.
+    """
+    changes_sep = ": changes requested by "
+    waiting_sep = ": waiting for approval from one of: "
+    groups: dict[tuple[int, str, str], int] = {}
+    for line in failures:
+        if changes_sep in line:
+            reviewers = line.split(changes_sep, 1)[1].split(";", 1)[0].strip()
+            key = (0, "❌ Changes requested", reviewers)
+        elif waiting_sep in line:
+            reviewers = line.split(waiting_sep, 1)[1].strip()
+            key = (1, "⏳ Waiting for approval", reviewers)
+        else:
+            key = (2, "⚠️ Action required", "See file details")
+        groups[key] = groups.get(key, 0) + 1
+    out = [
+        "**Owner approval status** (every changed file needs owner approval and no unresolved change requests):",
+        "",
+        "| Status | Reviewer(s) | Files |",
+        "| --- | --- | --- |",
+    ]
+    for (_, status, reviewers), count in sorted(groups.items(), key=lambda kv: (kv[0][0], -kv[1], kv[0][2])):
+        out.append(f"| {status} | {reviewers} | {count} file{'s' if count != 1 else ''} |")
+    count = len(failures)
+    summary = f"View {'all ' if count != 1 else ''}{count} file{'s' if count != 1 else ''} requiring owner review"
+    out.extend(
+        [
+            "",
+            "<details>",
+            f"<summary>{summary}</summary>",
+            "",
+            *[f"- {line}" for line in failures],
+            "",
+            "</details>",
+            "",
+        ]
+    )
+    return out
+
+
 def one_line(text: str) -> str:
     """Collapse a possibly multi-line reason into one Markdown line."""
     return " ".join(text.split())
 
 
 def status_description(description: str) -> str:
-    """The one-line Checks API title, cut to GitHub's status length limit."""
+    """One line cut to the safe title length, ending on a word boundary."""
     description = one_line(description)
-    if len(description) > STATUS_DESCRIPTION_LIMIT:
-        description = description[: STATUS_DESCRIPTION_LIMIT - 3].rstrip() + "..."
-    return description
+    if len(description) <= STATUS_DESCRIPTION_LIMIT:
+        return description
+    cut = description[: STATUS_DESCRIPTION_LIMIT - 3].rstrip()
+    space = cut.rfind(" ")
+    if space > 0:
+        cut = cut[:space]
+    return cut + "..."
 
 
 def evaluation_stamp(sha: str, now: float | None = None) -> str:
@@ -756,7 +824,8 @@ def evaluation_stamp(sha: str, now: float | None = None) -> str:
     The gate edits one comment in place, so without this line a reader
     cannot tell a fresh verdict from a stale one (PR #26893).
     """
-    evaluated = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now))
+    moment = datetime.now(REPORT_TIMEZONE) if now is None else datetime.fromtimestamp(now, REPORT_TIMEZONE)
+    evaluated = moment.strftime("%Y-%m-%d %H:%M UTC+8")
     return f"commit `{sha[:12]}` · evaluated {evaluated}" if sha else f"evaluated {evaluated}"
 
 
@@ -769,11 +838,19 @@ def render_report(
 ) -> str:
     """The PR comment the gate keeps updated in place."""
     icon = {"success": "TIP", "failure": "CAUTION", "pending": "NOTE"}[verdict.state]
+    if verdict.state == "failure":
+        # The Problems list below is the single place that states the reasons:
+        # quoting the first one here too repeated it verbatim in every
+        # single-problem report and led multi-problem ones with a wall of text.
+        count = len(verdict.reasons)
+        headline = f"{count} problem{'s' if count != 1 else ''} listed below"
+    else:
+        headline = verdict.description
     lines = [
         REPORT_MARKER,
         "***",
         f"> [!{icon}]",
-        f"> **🤖 vLLM Ascend Bot** · ci-gate: **{verdict.state}** - {one_line(verdict.description)}",
+        f"> **🤖 vLLM Ascend Bot** · ci-gate: **{verdict.state}** - {headline}",
         ">",
         f"> {evaluation_stamp(sha, now)}",
         ">",
@@ -798,6 +875,14 @@ def render_report(
         for reason in verdict.reasons:
             lines.append(f"- {reason}")
         lines.append("")
+    # Same gating contract as build_verdict's CODEOWNERS verdict: the
+    # approval table renders only once ci-basic is green, so a lightweight
+    # failure or pending run is not drowned in the same report (PR #22133).
+    # And a verified waiver skips the CODEOWNERS gate, so no approval table
+    # leaks under a waived-green report either.
+    basic_green = (gate.suites.get("ci-basic") or SuiteInput()).state == "success"
+    if gate.approval_failures and not gate.waiver_verified and basic_green:
+        lines.extend(render_approval_status(gate.approval_failures))
     if gate.ignored_files:
         lines.append("**Waived owner approvals (warning):**")
         lines.append("")
@@ -870,7 +955,7 @@ def gather_and_evaluate(
     facts = read_pr_path_facts(repo, pr_number, token)
     nightly_failure, nightly_check_failed = read_nightly_label(repo, pr_number, token)
     waiver_ok, waiver_why = verify_waiver(pull, f"{API_ROOT}/repos/{repo}", token)
-    codeowners_ok, codeowners_reasons = run_codeowners_checks(pr_number)
+    codeowners_ok, codeowners_reasons, approval_failures = run_codeowners_checks(pr_number)
     self_owned_files, ignored_files = read_codeowner_notices()
 
     gate = GateInput(
@@ -883,6 +968,7 @@ def gather_and_evaluate(
         waiver_ineligible_reason=waiver_why,
         codeowners_ok=codeowners_ok,
         codeowners_reasons=codeowners_reasons,
+        approval_failures=approval_failures,
         self_owned_files=self_owned_files,
         ignored_files=ignored_files,
     )
