@@ -1035,7 +1035,7 @@ def prefill_mask_builder(monkeypatch):
 
     def build(boundaries, rows, num_decodes=0, draft_index=None, *, mode=""):
         layers["share"].impl.c8_cache_dtype = torch.int8 if mode == "mixed_dtype" else torch.float8_e4m3fn
-        config.speculative_config = NS(num_speculative_tokens=3) if mode == "mtp" else None
+        config.speculative_config = NS(method="mtp", num_speculative_tokens=3) if mode == "mtp" else None
         with make_registry(config).activate():
             builder = AscendHiSparseMetadataBuilder(NS(block_size=128), list(layers), config, torch.device("cpu"))
         query = torch.tensor(boundaries, dtype=torch.int32)
@@ -1046,7 +1046,7 @@ def prefill_mask_builder(monkeypatch):
             pcp_partitioned=False,
             query_start_loc=query,
             num_decodes=num_decodes,
-            num_decode_tokens=num_decodes,
+            num_decode_tokens=boundaries[num_decodes],
             num_prefills=num_reqs - num_decodes,
             seq_lens_cpu=torch.diff(query),
             seq_lens=torch.diff(query),
@@ -1144,6 +1144,69 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     torch.testing.assert_close(logical, original)
     if mask is not None:
         torch.testing.assert_close(mask, expected_mask)
+
+
+@pytest.mark.parametrize("mode", ["shared", "different_input", "capture", "standalone"])
+def test_mtp_prefill_masks_shared_topk_once_per_index_group(prefill_mask_builder, monkeypatch, mode):
+    # One four-token verification prefix, six prefill rows and two padded rows.
+    meta = prefill_mask_builder([0, 4, 10], 12, 1, mode="mtp")
+    monkeypatch.setattr(
+        sfa_hisparse, "get_forward_context", lambda: NS(cudagraph_runtime_mode=sfa_hisparse.CUDAGraphMode.NONE)
+    )
+    capture = Mock(return_value=mode == "capture")
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", capture)
+    layers = 1 if mode == "standalone" else 4
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.ascend_hisparse_cache_handle = None
+    impl.enable_sparse_sfa_c8 = impl.use_index_cache = True
+    impl.topk = 4
+    impl.topk_indices_buffer = torch.empty(12, 4, dtype=torch.int32)
+    impl.hisparse_cache = NS(
+        dummy_batch=False,
+        draft_layer=False,
+        source_block_table=meta.block_table,
+        host_block_table=meta.block_table,
+        swap_in=Mock(),
+        resolve_residency=Mock(),
+        runtime=NS(cache_ops=NS(attention_capacity=0, attention_lengths=(torch.arange(13), None))),
+    )
+    observed = []
+
+    def prefill(query, rope, selected, *args):
+        observed.append(selected)
+        return query
+
+    monkeypatch.setattr(impl, "_try_c8_resident_prefill", prefill)
+    monkeypatch.setattr(impl, "_attention_physical", lambda query, *args, **kwargs: query)
+    query = torch.zeros(12, 1, 4)
+    for base in (0, 100):
+        impl.index_group = NS(
+            num_layers=layers,
+            logical_topk_indices=impl.topk_indices_buffer,
+            set_logical_topk_ready=Mock(),
+            physical_kv_cache=Mock(),
+        )
+        produced = torch.arange(48, dtype=torch.int32).view(12, 4) + base
+        original = produced.clone()
+        impl._update_indexcache_topk_indices(produced)
+        for i in range(layers):
+            impl.index_group_index = i
+            impl._skip_topk = i != 0
+            topk = impl._get_indexcache_topk_indices(12) if i else produced
+            if i and mode == "different_input":
+                topk = topk + i
+            impl._execute_sparse_flash_attention_process(query, None, None, topk, meta, None, None)
+            expected = original[4:10] + (i if mode == "different_input" else 0)
+            torch.testing.assert_close(observed[-1][:6], expected)
+            assert (observed[-1][6:] == -1).all()
+        assert len({t.data_ptr() for t in observed[-layers:]}) == (1 if mode == "shared" else layers)
+        assert meta.prefill.masked_topk is None
+        torch.testing.assert_close(produced, original)
+        torch.testing.assert_close(impl.topk_indices_buffer, original)
+        assert impl.index_group.set_logical_topk_ready.call_count == layers
+    assert observed[0].data_ptr() != observed[layers].data_ptr()
+    if mode == "standalone":
+        capture.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["dummy", "mtp"])

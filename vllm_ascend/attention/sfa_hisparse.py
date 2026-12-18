@@ -133,6 +133,9 @@ def build_hisparse_prefill_staging_plan(
 @dataclass
 class AscendHiSparsePrefillMetadata:
     host_staging_plan: AscendHiSparsePrefillStagingPlan
+    share_masked_topk: bool = False
+    # At most one group is live. Never keep batch tensors on the layer or index group.
+    masked_topk: tuple[HiSparseMLAIndexGroup, int, torch.Tensor] | None = None
 
 
 @dataclass
@@ -171,9 +174,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         # A single metadata object is shared by all layers in this attention group.
-        self._can_reuse_topk = (
+        eligible = (
             vllm_config.parallel_config.prefill_context_parallel_size == 1
-            and vllm_config.speculative_config is None
             and vllm_config.attention_config.indexer_kv_dtype == "fp8"
             and vllm_config.compilation_config.cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY)
             and get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
@@ -184,6 +186,9 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                 for name in layer_names
             )
         )
+        speculative = vllm_config.speculative_config if eligible else None
+        self._can_reuse_topk = eligible and speculative is None
+        self._share_masked_topk = eligible and speculative is not None and speculative.method == "mtp"
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # Core PCP creates a new int64 idx_mapping per batch; the resolver
@@ -253,7 +258,14 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                     metadata.block_size,
                     capacity,
                     metadata.num_decodes,
-                )
+                ),
+                share_masked_topk=(
+                    self._share_masked_topk
+                    and metadata.num_decode_tokens > 0
+                    and draft_index is None
+                    and not metadata.pcp_partitioned
+                    and not common_attn_metadata.offload_dummy
+                ),
             )
         return metadata
 
@@ -696,6 +708,42 @@ class AscendHiSparseImpl(AscendSFAImpl):
             and query_ends.shape == key_lengths.shape == (metadata.num_reqs,)
         )
 
+    def _mask_shared_topk(
+        self, logical: torch.Tensor, mask: torch.Tensor, prefill: AscendHiSparsePrefillMetadata, eager: bool
+    ) -> torch.Tensor:
+        # MTP can shorten the live extent on device. Keep the leader's masked
+        # result only for consecutive followers that consume its index cache.
+        group = self.index_group
+        index = self.index_group_index
+        cached = prefill.masked_topk
+        prefill.masked_topk = None
+        can_share = (
+            eager
+            and self.topk_indices_buffer is group.logical_topk_indices
+            and not self.hisparse_cache.dummy_batch
+            and not self.hisparse_cache.draft_layer
+            and logical.is_contiguous()
+            and logical.shape[1] == self.topk
+            and logical.dtype == group.logical_topk_indices.dtype
+        )
+        if (
+            can_share
+            and self.skip_topk
+            and cached is not None
+            and cached[0] is group
+            and cached[1] == index
+            and cached[2].shape == logical.shape
+            and logical.data_ptr() == group.logical_topk_indices.data_ptr()
+        ):
+            masked = cached[2]
+        else:
+            masked = torch.where(mask, logical, -1)
+            if not can_share or index != 0 or self.skip_topk:
+                return masked
+        if index + 1 < group.num_layers:
+            prefill.masked_topk = (group, index + 1, masked)
+        return masked
+
     def _run_paged_prefill(
         self, query, query_rope, logical_topk, metadata, query_ends, key_lengths, kv_cache, block_table
     ):
@@ -801,7 +849,18 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 ):
                     mask = metadata.prefill_valid_token_mask = _prefill_mask(metadata)
             if mask is not None:
-                logical = torch.where(mask[: logical.shape[0]], logical, -1)
+                mask = mask[: logical.shape[0]]
+                if (
+                    not metadata.hisparse_for_capture
+                    and metadata.prefill is not None
+                    and metadata.prefill.share_masked_topk
+                    and self.index_group.num_layers > 1
+                    and self.use_index_cache
+                ):
+                    eager = _eager_prefill()
+                    logical = self._mask_shared_topk(logical, mask, metadata.prefill, eager)
+                else:
+                    logical = torch.where(mask, logical, -1)
         # Decode's resolver already masks graph padding from this same device
         # scalar. Keep that validation at the producer of physical indices.
         self.index_group.set_logical_topk_ready(self.index_group_index)

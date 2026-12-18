@@ -350,6 +350,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     builder = sfa_hisparse.AscendHiSparseMetadataBuilder.__new__(sfa_hisparse.AscendHiSparseMetadataBuilder)
     builder.device = torch.device("cpu")
     builder.is_pcp_decode_sharded = True
+    builder._share_masked_topk = False
     builder._row_capacity = padded
     builder._request_row_buffers = {}
     builder._pcp_request_state_indices = torch.empty(num_reqs, dtype=torch.int32)
@@ -628,7 +629,7 @@ def _make_prefill_case(
         req_id_per_token=torch.zeros(total_rows, dtype=torch.int32),
         query_start_loc=torch.tensor([actual_tokens], dtype=torch.int32),
         prefill_valid_token_mask=torch.tensor([[i < actual_tokens] for i in range(total_rows)]),
-        prefill=NS(host_staging_plan=NS(block_size=block_size)),
+        prefill=NS(host_staging_plan=NS(block_size=block_size), share_masked_topk=False),
         block_size=block_size,
     )
     query_ends = torch.tensor([1, 3] if num_decodes else [2], dtype=torch.int32)
