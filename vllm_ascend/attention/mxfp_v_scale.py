@@ -128,7 +128,9 @@ class QSAMXFPVScale(MXFPVScale):
     def refresh(self, kv_resident: bool) -> None:
         snapshot = self.value_scale.detach().to(device="cpu", copy=True)
         if not torch.equal(snapshot, self.value_scale_cpu):
-            self.layer._refresh_mxfp_v_scale(kv_resident)
+            if kv_resident:
+                raise RuntimeError("Cannot change QSA MXFP V scales while the KV cache is resident.")
+            self.layer._refresh_mxfp_v_scale()
             self.value_scale_cpu.copy_(self.value_scale)
 
 

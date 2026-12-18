@@ -267,13 +267,12 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
     ]
     blocks = 5
     config = get_qwen4_exp_kv_cache_config(
-        SimpleNamespace(
-            cache_config=SimpleNamespace(num_gpu_blocks_override=blocks, prefix_cache_retention_interval=None)
-        ),
+        SimpleNamespace(cache_config=SimpleNamespace(prefix_cache_retention_interval=None)),
         groups,
-        10**9,
+        num_blocks=blocks,
     )
     assert config is not None
+    assert config.num_blocks == blocks
     descriptors = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
     main_desc = descriptors["model.layers.0.self_attn.attn"]
     raw_desc = descriptors["model.layers.0.self_attn.indexer.raw_key_cache"]

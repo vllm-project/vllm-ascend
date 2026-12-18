@@ -58,7 +58,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionS
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
-from vllm_ascend.attention.mxfp_v_scale import QSAMXFPVScale, fill_mxfp_v_scale_cache
+from vllm_ascend.attention.mxfp_v_scale import QSAMXFPVScale
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     maybe_save_kv_layer_to_connector,
@@ -2466,11 +2466,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         validate_oscar_rotations(self)
         kv_format = layer_kv_format(self)
         if kv_format.is_mx:
-            self._refresh_mxfp_v_scale(kv_resident=False)
+            self._refresh_mxfp_v_scale()
         elif kv_format is QSAKVCacheFormat.INT8_C8:
             self.fa_v.process_weights_after_loading()
 
-    def _refresh_mxfp_v_scale(self, kv_resident: bool) -> None:
+    def _refresh_mxfp_v_scale(self) -> None:
         scale = self.attn.v_cache_scale
         if bool((scale == 255).any()):
             raise ValueError("QSA MX requires loaded finite static E8M0 fa_v.scale for every KV channel")
@@ -2486,8 +2486,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.v_cache_scale_reciprocal.copy_(reciprocal)
         else:
             self.register_buffer("v_cache_scale_reciprocal", reciprocal, persistent=False)
-        if kv_resident:
-            fill_mxfp_v_scale_cache(scale, self._v_scale_view(self.kv_cache))
 
     def _v_scale_view(self, cache: QSAKVCache | torch.Tensor) -> torch.Tensor:
         """Expose QSA channel pairs in the axis order expected by fill_mxfp_v_scale_cache."""

@@ -434,17 +434,33 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     assert torch.equal(cache, expected)
     reciprocal = owner.v_cache_scale_reciprocal
     before = reciprocal.clone()
+    # Unchanged scales are allowed while the shared KV pool is resident.
+    refresh_mxfp_v_scales(context.values(), kv_resident=True)
+    assert torch.equal(reciprocal, before)
+    assert torch.equal(cache, expected)
+
+    # Mutating V scales while the shared KV pool is resident must be rejected
+    # so live GDN blocks sharing physical pages are never overwritten.
+    cache[2:4].fill_(0x5A)
+    resident_snapshot = cache.clone()
     scale.add_(1)
     scale[0] = 0
-    refresh_mxfp_v_scales(context.values(), kv_resident=True)
+    with pytest.raises(RuntimeError, match="Cannot change QSA MXFP V scales while the KV cache is resident"):
+        refresh_mxfp_v_scales(context.values(), kv_resident=True)
+    assert torch.equal(reciprocal, before)
+    assert torch.equal(cache, resident_snapshot)
+
+    # Reloading changed scales while the KV pool is suspended updates the
+    # reciprocal in place and defers page writes until the KV pool wakes up.
+    cache.zero_()
+    refresh_mxfp_v_scales(context.values(), kv_resident=False)
     assert reciprocal.data_ptr() == owner.v_cache_scale_reciprocal.data_ptr()
     assert reciprocal[0] == 1 and torch.equal(reciprocal[1:], before[1:] / 2)
     updated = channels + 1
     updated[0] = 127
-    assert torch.equal(cache, packed(updated))
+    assert torch.count_nonzero(cache) == 0
 
     # A weights-only wake must defer page writes until the KV pool is mapped.
-    cache.zero_()
     scale.zero_()
     restore_mxfp_v_scales(context.values(), ["weights"])
     assert torch.equal(scale, updated)
