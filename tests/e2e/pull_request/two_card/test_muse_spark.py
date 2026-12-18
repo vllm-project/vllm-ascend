@@ -30,6 +30,7 @@ import pytest
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.one_card.test_muse_spark import (
+    NUM_LAYERS,
     TEXT_CONFIG,
     _assert_replay_matches,
     _generate,
@@ -48,7 +49,11 @@ TENSOR_PARALLEL_SIZE = 2
 # width the one-card test uses is too narrow here. The released model sits at
 # 4096. Widening it makes the pooler expand rather than reduce, which the code
 # does not care about and no assertion here reads.
-EP_TEXT_CONFIG = TEXT_CONFIG | {"moe_hidden_size": 1024, "moe_intermediate_size": 1024}
+EP_TEXT_CONFIG = TEXT_CONFIG | {
+    "moe_hidden_size": 1024,
+    "moe_intermediate_size": 1024,
+    "mlp_layer_types": ["sparse"] * NUM_LAYERS,
+}
 # TEXT_CONFIG is the on-disk config dict, so its values are untyped.
 NUM_EXPERTS = cast(int, TEXT_CONFIG["num_local_experts"])
 EXPERTS_PER_RANK = NUM_EXPERTS // TENSOR_PARALLEL_SIZE
@@ -67,6 +72,7 @@ class MuseSparkExpertParallelWorker:
         from vllm_ascend.ascend_forward_context import select_moe_comm_method
         from vllm_ascend.models.muse_spark import AscendMuseSparkMoE
 
+        assert self.model_runner.model.model.token_shard_min_tokens == 0
         moes = [module for module in self.model_runner.model.modules() if isinstance(module, AscendMuseSparkMoE)]
         assert moes, "no Muse Spark MoE layer on this rank"
         for moe in moes:
@@ -103,8 +109,9 @@ def test_muse_spark_expert_parallel_shards_and_replays(tmp_path):
         seed=0,
     ) as runner:
         comm_methods = runner.model.collective_rpc("check_muse_spark_expert_parallel")
-        baseline = _generate(runner)
-        replay = _generate(runner)
+        # Two 512-token prompts reach upstream's default token-sharding threshold.
+        baseline = _generate(runner, prompt_length=512)
+        replay = _generate(runner, prompt_length=512)
 
     assert len(comm_methods) == TENSOR_PARALLEL_SIZE
     assert len(set(comm_methods)) == 1, f"ranks disagree on the MoE comm method: {comm_methods}"

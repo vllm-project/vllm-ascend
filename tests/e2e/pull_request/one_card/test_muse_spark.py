@@ -118,7 +118,7 @@ def _write_model(destination, config: dict[str, Any] = TEXT_CONFIG) -> None:
     (destination / "config.json").write_text(json.dumps(config))
 
 
-def _generate(runner: VllmRunner) -> list[tuple[list[int], list[dict]]]:
+def _generate(runner: VllmRunner, *, prompt_length: int = PROMPT_LENGTH) -> list[tuple[list[int], list[dict]]]:
     params = SamplingParams(
         temperature=0,
         max_tokens=OUTPUT_TOKENS,
@@ -126,7 +126,7 @@ def _generate(runner: VllmRunner) -> list[tuple[list[int], list[dict]]]:
         ignore_eos=True,
         detokenize=False,
     )
-    prompts = [{"prompt_token_ids": [(7 * i + offset) % VOCAB_SIZE for i in range(PROMPT_LENGTH)]} for offset in (1, 2)]
+    prompts = [{"prompt_token_ids": [(7 * i + offset) % VOCAB_SIZE for i in range(prompt_length)]} for offset in (1, 2)]
     outputs = runner.model.generate(prompts, params, use_tqdm=False)
     return [(list(output.outputs[0].token_ids), output.outputs[0].logprobs) for output in outputs]
 

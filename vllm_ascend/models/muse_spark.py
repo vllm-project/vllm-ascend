@@ -134,7 +134,6 @@ class AscendMuseSparkAttention(MuseSparkAttention):
         return q.to(v.dtype), k.to(v.dtype), v, og
 
 
-
 # Upstream builds these modules inside its own constructors; the Ascend model
 # switches each instance to the Ascend subclass once construction finishes.
 # The subclasses add no state, so the switch keeps every parameter and buffer.
@@ -659,6 +658,9 @@ class AscendMuseSparkForCausalLM(MuseSparkForCausalLM):
                 f"({ASCEND_QUANTIZATION_METHOD!r}) ones; got {quant_config.get_name()!r}."
             )
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=layer_type)
+        # Ascend MoE expects the full token stream on each TP rank.
+        self.model.token_shard_min_tokens = 0
+        self.model.ulysses_prefill = False
         adopt_ascend_modules(self)
 
 
