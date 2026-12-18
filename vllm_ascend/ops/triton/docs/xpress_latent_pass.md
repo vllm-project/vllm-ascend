@@ -36,13 +36,54 @@ The SwiGLU and down projections share a tile of 64 draft rows, 128 reduction ele
 
 ## A3 measurements
 
-- Hardware and models — Atlas A3 (Ascend910_9382), Qwen3-8B and Qwen3-8B-XPress-b16. All timings use BF16.
-- Serving — FA3 (`flash_attention_v3.py`) for both the target and draft models. Isolated operator tests do not execute attention.
-- Software — vLLM `ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71`, torch-npu 2.13.0.post1 and triton-ascend 3.6.0.post2.
+The BF16 benchmarks used Ascend910_9382, vLLM c5e0ae883657bf60ef160c7bbd2f49a244a0fb51, torch-npu 2.13.0.post1 and triton-ascend 3.6.0.post2.
 
 ### Accuracy
 
-The synthetic tests use an NPU PyTorch reference that computes in FP32 with BF16 rounding at the points shown in the formula. A run passes if at least 99% of elements satisfy `abs(error) <= (1 + abs(reference)) / 64` and the maximum absolute error is at most 1. The percentages below count elements within tolerance.
+With Qwen3-8B-XPress-b16 checkpoint weights and synthetic inputs, all nine shapes below passed eager and changed-input graph replay checks against an independent CPU PyTorch reference. Across three seeds, all 1,612,800 Triton output elements met the tolerance. The maximum absolute error was 0.015625. A run passes if at least 99% of elements satisfy `abs(error) <= (1 + abs(reference)) / 64` and the maximum absolute error is at most 1.
+
+### Isolated operator latency
+
+The NPU PyTorch baseline uses embedding lookup, FP32 projections, per-channel mixing and residual SwiGLU with BF16 rounding as described above. It caches converted weights and the active mixer slice. Triton receives the full 16-position mixer. Both implementations write to a preallocated output and use identical inputs on the same device.
+
+Each entry is the median of three per-seed medians of 31 randomized NPU event timings after five warmup replays. Each ACL graph contains eight calls. Times are in microseconds per call. Change = (Triton / PyTorch - 1) × 100%. Negative values indicate lower latency.
+
+| Requests | Steps | PyTorch | Triton | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 3 | 146.23 | 30.39 | -79.22% |
+| 2 | 7 | 158.97 | 28.66 | -81.97% |
+| 2 | 15 | 184.16 | 29.82 | -83.81% |
+| 8 | 3 | 172.37 | 36.85 | -78.62% |
+| 8 | 7 | 195.49 | 36.29 | -81.44% |
+| 8 | 15 | 219.31 | 41.12 | -81.25% |
+| 32 | 3 | 213.48 | 64.13 | -69.96% |
+| 32 | 7 | 244.01 | 72.20 | -70.41% |
+| 32 | 15 | 242.64 | 83.68 | -65.51% |
+
+### A5 validation
+
+On A5 with the same torch-npu and triton-ascend versions, all nine shapes passed the same eager and changed-input replay checks. All 1,612,800 elements met the tolerance, with a maximum absolute error of 0.015625. Across the nine shapes, Triton reduced latency by **72.55%** on average compared with NPU PyTorch (range: 52.25% to 83.24%). Each shape contributes equally to the average.
+
+### A3 full-vocabulary serving performance
+
+Qwen3-8B and Qwen3-8B-XPress-b16 used FA3, full decode graphs, greedy drafts, six Jacobi passes and `xpress_topc=0`. Only the latent implementation changed. Both paths used the same Triton [full-vocabulary reduction](fused_add_argmax_to_blk.md). Sampling used temperature and seed zero, thinking off, EOS enabled and up to 2048 output tokens.
+
+Each pair shows NPU PyTorch / Triton medians over three 512-prompt GSM8K runs after a separate 32-prompt warmup per server. All 6,144 formal requests succeeded. AISBench `--summarizer stable_stage` selects requests for output throughput and mean TPOT. Acceptance length is 1 + accepted tokens / drafts over the entire run. The two implementations ran on separate Ascend910_9382 cards on the same host.
+
+| Steps | Concurrency | Stable output tokens/s | Throughput change | TPOT (ms) | Mean acceptance length |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 | 8 | 1709.85 / 1739.22 | +1.72% | 4.40 / 4.30 | 6.56 / 6.55 |
+| 7 | 32 | 4074.86 / 4139.89 | +1.60% | 7.30 / 7.20 | 6.58 / 6.55 |
+
+Median output throughput improved by 1.60% to 1.72%. Median TPOT fell by 0.1 ms in each comparison, one increment at the reported precision. The latent pass accounts for only part of total serving time.
+
+### A3 compilation and replay
+
+The Triton server cached one binary per latent kernel. No new latent binaries appeared during the formal requests. The first concurrency-32 run on each server produced additional DFlash input-preparation binaries and had lower throughput than the following two runs. All three runs are included in the medians.
+
+### A3 synthetic accuracy
+
+The NPU PyTorch reference computes in FP32 with BF16 rounding at the points shown in the formula. The same accuracy thresholds apply.
 
 The following synthetic cases use int64 block IDs and int32 predecessor IDs. We changed the input before each graph replay.
 
@@ -54,31 +95,9 @@ The following synthetic cases use int64 block IDs and int32 predecessor IDs. We 
 
 The 120-row case covers the second MLP tile, including its 56 valid rows and eight masked lanes. All six runs passed both accuracy thresholds.
 
-With checkpoint weights and synthetic inputs, all nine shapes in the latency table also matched the CPU PyTorch reference within tolerance in eager mode and on changed-input replay. All elements met the tolerance across these 18 checks. The largest absolute error was 0.015625.
-
 A separate one-pass integration test with two candidates per slot matched the CPU reference exactly for candidate logits and winning vocabulary IDs.
 
-### Isolated operator latency
-
-Each per-call latency is the median of 31 NPU event measurements after warmup, with eight calls per ACL graph replay and randomized implementation order. Both implementations received the same inputs on the same device. Latency change is `(Triton / PyTorch - 1) × 100%`. Negative values indicate faster Triton execution.
-
-The reference uses NPU PyTorch embedding lookup, FP32 projections, per-channel mixing and residual SwiGLU with BF16 rounding. The mixer retains the checkpoint width of 16 in the Triton implementation.
-
-| Requests | Steps | Triton (µs) | NPU PyTorch (µs) | Latency change |
-| ---: | ---: | ---: | ---: | ---: |
-| 2 | 3 | 30.80 | 158.90 | -80.6% |
-| 2 | 7 | 32.02 | 170.87 | -81.3% |
-| 2 | 15 | 32.34 | 183.62 | -82.4% |
-| 8 | 3 | 39.78 | 177.54 | -77.6% |
-| 8 | 7 | 35.93 | 201.15 | -82.1% |
-| 8 | 15 | 40.89 | 251.34 | -83.7% |
-| 32 | 3 | 67.89 | 253.39 | -73.2% |
-| 32 | 7 | 76.45 | 283.75 | -73.1% |
-| 32 | 15 | 85.01 | 276.63 | -69.3% |
-
-Across these nine shapes, Triton latency was 69.3% to 83.7% lower than the PyTorch sequence.
-
-### Top-C refinement latency
+### A3 Top-C refinement latency
 
 This benchmark times one Jacobi pass at seven steps and `topc=512`. It includes the latent computation, candidate scoring and token ID update. The hidden projection, candidate selection and candidate weight lookup are prepared in advance.
 
@@ -86,14 +105,14 @@ The table reports synchronized wall-clock time per call, including host overhead
 
 | Requests | Latent eager (µs) | Latent graph (µs) | Jacobi eager (µs) | Jacobi graph (µs) |
 | ---: | ---: | ---: | ---: | ---: |
-| 4 | 195.76 | 103.57 | 299.12 | 127.68 |
-| 32 | 228.56 | 169.87 | 330.81 | 213.69 |
+| 4 | 174.39 | 96.05 | 263.71 | 112.23 |
+| 32 | 216.45 | 141.24 | 269.55 | 189.59 |
 
 ### Cold-start compilation and graph replay
 
 Separate cold-cache A3 servers ran 15 steps with `topc=0` and `topc=512`. The projection/mixer, SwiGLU and down/residual kernels each compiled once per server during profiling before graph capture. The compiler listener observed zero new variants during capture and serving. Each server replayed graphs with 1, 2, 4, 8, 16 and 32 request slots during two rounds of concurrency 1/4/8/16/32 and 512 GSM8K requests at concurrency 32. The [full-vocabulary reduction](fused_add_argmax_to_blk.md) was measured separately from the candidate-only path.
 
-A separate one-step eager run with `topc=512` submitted 69 requests in waves of 1, 3, 16, 32, 1 and 16. Latent batches included 1, 3, 16 and 32 rows. Each of the three kernels compiled once before readiness with no additional compilations during requests.
+A separate one-step eager run with `topc=512` submitted 69 requests in waves of 1, 3, 16, 32, 1 and 16. Observed latent batches ranged from 1 to 32 rows. Each of the three kernels compiled once before readiness with no additional compilations during requests.
 
 ## Test Cases
 
@@ -105,8 +124,15 @@ From the repository root, on a single Ascend NPU:
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_xpress_latent_pass.py
 ```
 
-The upstream head also has a one-pass Top-C integration test. It checks candidate logits and the winning vocabulary IDs against an independent CPU PyTorch reference:
+The upstream head also has a one-pass Top-C integration test. It checks candidate logits and the winning vocabulary IDs against an independent CPU PyTorch reference. When running this test outside a worker, register the Ascend kernel overrides before loading the upstream head.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_xpress_topc.py
+python - <<'PY'
+import pytest
+from vllm_ascend.triton_kernel_overrides import register_triton_kernels
+
+register_triton_kernels()
+test = "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_xpress_topc.py"
+raise SystemExit(pytest.main(["-q", test]))
+PY
 ```
