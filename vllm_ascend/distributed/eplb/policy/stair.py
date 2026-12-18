@@ -97,7 +97,65 @@ class _PlacementDecision:
 
 _ReplicaSearchState = tuple[npt.NDArray[np.int64], int]
 # (replica counts, unallocated extra slots)
+_MigrationFeasibilityCache = dict[tuple[tuple[int, int], ...], bool]
 _VARIANCE_ROUNDOFF_SAFETY_FACTOR = 8
+_FLOAT64_EPS = np.finfo(np.float64).eps
+_FLOAT64_TINY = np.finfo(np.float64).tiny
+
+
+def _variance_roundoff_tolerance(num_experts: int | np.ndarray, scale: float | np.ndarray) -> float | np.ndarray:
+    """Bound roundoff from the diagonal and pairwise terms of each rank's variance."""
+    num_terms: int | np.ndarray = num_experts * (num_experts + 1) // 2
+    return _VARIANCE_ROUNDOFF_SAFETY_FACTOR * num_terms * _FLOAT64_EPS * np.maximum(scale, _FLOAT64_TINY)
+
+
+class _MigrationConstraints:
+    """Track incoming transfers for one bounded LPT search, including rollback."""
+
+    def __init__(
+        self,
+        current_placement: np.ndarray,
+        node_ids: np.ndarray,
+        expert_sources: list[list[int]],
+        feasibility_cache: _MigrationFeasibilityCache | None,
+    ) -> None:
+        num_ranks = current_placement.shape[0]
+        _, compact_node_ids = np.unique(node_ids, return_inverse=True)
+        self.compact_node_ids = compact_node_ids
+        self.num_nodes = int(compact_node_ids.max()) + 1
+        self.source_candidates = [
+            [
+                tuple(
+                    sorted(
+                        sources,
+                        key=lambda src_rank: (compact_node_ids[src_rank] != compact_node_ids[dst_rank], src_rank),
+                    )
+                )
+                for sources in expert_sources
+            ]
+            for dst_rank in range(num_ranks)
+        ]
+        self.current_has_expert = np.zeros((num_ranks, len(expert_sources)), dtype=bool)
+        self.current_has_expert[np.arange(num_ranks)[:, None], current_placement] = True
+        self.incoming_counts = np.zeros(num_ranks, dtype=np.int64)
+        self.incoming_demands: list[tuple[int, int]] = []
+        self.feasibility_cache: _MigrationFeasibilityCache = (
+            feasibility_cache if feasibility_cache is not None else {(): True}
+        )
+
+    def record_incoming(self, rank_id: int, expert: int) -> bool:
+        """Return whether this placement added a demand that needs a source."""
+        if self.current_has_expert[rank_id, expert]:
+            return False
+        self.incoming_demands.append((rank_id, expert))
+        self.incoming_counts[rank_id] += 1
+        return True
+
+    def undo(self, rank_id: int, expert: int) -> None:
+        if not self.current_has_expert[rank_id, expert]:
+            last_demand = self.incoming_demands.pop()
+            assert last_demand == (rank_id, expert)
+            self.incoming_counts[rank_id] -= 1
 
 
 class StairEplbPolicy(AbstractEplbPolicy):
@@ -686,31 +744,30 @@ class StairEplbPolicy(AbstractEplbPolicy):
             variance_increment += covariance_increment
             updated_scale += abs(covariance_increment)
         updated_variance = current_variance + variance_increment
-        num_experts = len(rank_experts) + 1
-        num_terms = num_experts * (num_experts + 1) // 2
-        scale = max(updated_scale, np.finfo(np.float64).tiny)
-        roundoff_tolerance = _VARIANCE_ROUNDOFF_SAFETY_FACTOR * num_terms * np.finfo(np.float64).eps * scale
+        roundoff_tolerance = _variance_roundoff_tolerance(len(rank_experts) + 1, updated_scale)
         if updated_variance < -roundoff_tolerance:
             raise ValueError("expert covariance produces a negative rank variance")
         return max(float(updated_variance), 0.0), updated_scale
 
     @staticmethod
     def _has_feasible_migration_sources(
-        demands: list[tuple[int, int]],
+        constraints: _MigrationConstraints,
         rank_transfer_limit: int,
         cross_node_transfer_limit: int,
-        source_candidates: list[list[tuple[int, ...]]],
-        compact_node_ids: np.ndarray,
-        num_nodes: int,
     ) -> bool:
         """Check source feasibility for ``(destination rank, expert)`` demands."""
-        if rank_transfer_limit == -1 and cross_node_transfer_limit == -1:
-            return all(source_candidates[dst_rank][expert] for dst_rank, expert in demands)
+        demands = constraints.incoming_demands
+        migration_key = tuple(sorted(demands))
+        cached = constraints.feasibility_cache.get(migration_key)
+        if cached is not None:
+            return cached
+        compact_node_ids = constraints.compact_node_ids
+        num_nodes = constraints.num_nodes
         if rank_transfer_limit == -1:
             rank_transfer_limit = len(demands)
         if cross_node_transfer_limit == -1:
             cross_node_transfer_limit = len(demands)
-        candidates = [source_candidates[dst_rank][expert] for dst_rank, expert in demands]
+        candidates = [constraints.source_candidates[dst_rank][expert] for dst_rank, expert in demands]
         source_usage = [0] * len(compact_node_ids)
         cross_out = [0] * num_nodes
         cross_in = [0] * num_nodes
@@ -751,7 +808,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
             failed_states.add(state)
             return False
 
-        return assign(0, max_cross_transfers)
+        feasible = assign(0, max_cross_transfers)
+        constraints.feasibility_cache[migration_key] = feasible
+        return feasible
 
     @staticmethod
     def _migration_sources(
@@ -890,6 +949,82 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 source_slot_ids[dst_rank, dst_slot] = source_slots[0]
         return source_slot_ids
 
+    @staticmethod
+    def _prepare_lpt_moments(
+        expert_means: np.ndarray, expert_variances: np.ndarray, expert_covariance: np.ndarray, z_score: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        means = np.asarray(expert_means, dtype=np.float64)
+        variances = np.asarray(expert_variances, dtype=np.float64)
+        covariance = np.asarray(expert_covariance, dtype=np.float64)
+        num_experts = means.size
+        if means.ndim != 1 or num_experts == 0:
+            raise ValueError("expert_means must be a non-empty vector")
+        if variances.shape != means.shape or covariance.shape != (num_experts, num_experts):
+            raise ValueError("STAIR LPT variance, covariance, and replica-count shapes must match expert_means")
+        if (
+            not np.all(np.isfinite(means))
+            or not np.all(np.isfinite(variances))
+            or not np.all(np.isfinite(covariance))
+            or not np.isfinite(z_score)
+        ):
+            raise ValueError("STAIR LPT moments and z_score must be finite")
+        if np.any(means < 0) or np.any(variances < 0) or z_score < 0:
+            raise ValueError("expert means, variances, and z_score must be non-negative")
+        if not np.allclose(covariance, covariance.T):
+            raise ValueError("expert_covariance must be symmetric")
+        if not np.allclose(np.diag(covariance), variances):
+            raise ValueError("expert_covariance diagonal must match expert_variances")
+        covariance = (covariance + covariance.T) * 0.5
+        return means, variances, covariance
+
+    @staticmethod
+    def _prepare_lpt_replicas(
+        replica_counts: np.ndarray, num_experts: int, num_ranks: int, total_slots: int
+    ) -> np.ndarray:
+        replicas = np.asarray(replica_counts)
+        if replicas.shape != (num_experts,):
+            raise ValueError("STAIR LPT variance, covariance, and replica-count shapes must match expert_means")
+        if not np.issubdtype(replicas.dtype, np.integer):
+            raise ValueError("replica_counts must contain integers")
+        replicas = replicas.astype(np.int64, copy=False)
+        if np.any(replicas < 1) or np.any(replicas > num_ranks) or int(replicas.sum()) != total_slots:
+            raise ValueError("replica_counts must fit an equal-capacity rank placement")
+        return replicas
+
+    @staticmethod
+    def _validate_lpt_controls(
+        num_ranks: int,
+        node_ids: np.ndarray,
+        rank_transfer_limit: int,
+        cross_node_transfer_limit: int,
+        backtrack_limit: int,
+    ) -> None:
+        if not isinstance(num_ranks, int) or isinstance(num_ranks, bool) or num_ranks < 1:
+            raise ValueError("num_ranks must be a positive integer")
+        controls = rank_transfer_limit, cross_node_transfer_limit, backtrack_limit
+        invalid_type = any(isinstance(value, bool) or not isinstance(value, int) for value in controls)
+        invalid_limits = rank_transfer_limit < -1 or rank_transfer_limit == 0 or cross_node_transfer_limit < -1
+        if invalid_type or invalid_limits or backtrack_limit < 0:
+            raise ValueError("STAIR transfer limits and backtrack_limit must be valid integers")
+        if node_ids.shape != (num_ranks,) or not np.issubdtype(node_ids.dtype, np.integer) or np.any(node_ids < 0):
+            raise ValueError("rank_node_ids must contain one non-negative integer per rank")
+
+    @classmethod
+    def _resolve_placement_sources(
+        cls,
+        current_placement: np.ndarray,
+        aligned_ids: np.ndarray,
+        rank_transfer_limit: int,
+        cross_node_transfer_limit: int,
+        expert_sources: list[list[int]],
+        node_ids: np.ndarray,
+    ) -> PlacementPlan:
+        sources = cls._migration_sources(
+            current_placement, aligned_ids, rank_transfer_limit, cross_node_transfer_limit, expert_sources, node_ids
+        )
+        assert sources is not None
+        return PlacementPlan(aligned_ids, sources, cls._source_slots(current_placement, aligned_ids, sources))
+
     @classmethod
     def lpt_placement(
         cls,
@@ -905,7 +1040,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         rank_transfer_limit: int,
         cross_node_transfer_limit: int,
         backtrack_limit: int,
-        migration_feasibility_cache: dict[tuple[tuple[int, int], ...], bool] | None = None,
+        migration_feasibility_cache: _MigrationFeasibilityCache | None = None,
     ) -> PlacementPlan | None:
         """Place replicas with deterministic covariance-aware greedy LPT.
 
@@ -923,88 +1058,27 @@ class StairEplbPolicy(AbstractEplbPolicy):
         remaining slots by expert ID. Returned source coordinates align with
         these final target slots.
         """
-        means = np.asarray(expert_means, dtype=np.float64)
-        variances = np.asarray(expert_variances, dtype=np.float64)
-        covariance = np.asarray(expert_covariance, dtype=np.float64)
-        replicas = np.asarray(replica_counts)
+        means, variances, covariance = cls._prepare_lpt_moments(
+            expert_means, expert_variances, expert_covariance, z_score
+        )
         num_experts = means.size
-        if means.ndim != 1 or num_experts == 0:
-            raise ValueError("expert_means must be a non-empty vector")
-        if (
-            variances.shape != means.shape
-            or covariance.shape != (num_experts, num_experts)
-            or replicas.shape != means.shape
-        ):
-            raise ValueError("STAIR LPT variance, covariance, and replica-count shapes must match expert_means")
-        if not np.issubdtype(replicas.dtype, np.integer):
-            raise ValueError("replica_counts must contain integers")
-        if (
-            not np.all(np.isfinite(means))
-            or not np.all(np.isfinite(variances))
-            or not np.all(np.isfinite(covariance))
-            or not np.isfinite(z_score)
-        ):
-            raise ValueError("STAIR LPT moments and z_score must be finite")
-        if np.any(means < 0) or np.any(variances < 0) or z_score < 0:
-            raise ValueError("expert means, variances, and z_score must be non-negative")
-        if not np.allclose(covariance, covariance.T):
-            raise ValueError("expert_covariance must be symmetric")
-        if not np.allclose(np.diag(covariance), variances):
-            raise ValueError("expert_covariance diagonal must match expert_variances")
-        covariance = (covariance + covariance.T) * 0.5
-        if not isinstance(num_ranks, int) or isinstance(num_ranks, bool) or num_ranks < 1:
-            raise ValueError("num_ranks must be a positive integer")
-        controls = rank_transfer_limit, cross_node_transfer_limit, backtrack_limit
-        invalid_type = any(isinstance(value, bool) or not isinstance(value, int) for value in controls)
-        invalid_limits = rank_transfer_limit < -1 or rank_transfer_limit == 0 or cross_node_transfer_limit < -1
-        if invalid_type or invalid_limits or backtrack_limit < 0:
-            raise ValueError("STAIR transfer limits and backtrack_limit must be valid integers")
-        replicas = replicas.astype(np.int64, copy=False)
-        total_slots = int(replicas.sum())
-        if np.any(replicas < 1) or np.any(replicas > num_ranks) or total_slots % num_ranks != 0:
-            raise ValueError("replica_counts must fit an equal-capacity rank placement")
+        node_ids = np.asarray(rank_node_ids)
+        cls._validate_lpt_controls(num_ranks, node_ids, rank_transfer_limit, cross_node_transfer_limit, backtrack_limit)
         current_placement = np.asarray(current_rank_expert_ids)
-        if current_placement.shape != (num_ranks, total_slots // num_ranks):
+        if current_placement.ndim != 2 or current_placement.shape[0] != num_ranks or current_placement.shape[1] < 1:
             raise ValueError("current_rank_expert_ids must match the target rank capacity")
         cls.placement_replica_counts(current_placement, num_experts)
         current_placement = current_placement.astype(np.int64, copy=False)
-        node_ids = np.asarray(rank_node_ids)
-        if node_ids.shape != (num_ranks,) or not np.issubdtype(node_ids.dtype, np.integer) or np.any(node_ids < 0):
-            raise ValueError("rank_node_ids must contain one non-negative integer per rank")
+        slots_per_rank = current_placement.shape[1]
+        replicas = cls._prepare_lpt_replicas(replica_counts, num_experts, num_ranks, current_placement.size)
         expert_sources = [np.where(current_placement == expert)[0].tolist() for expert in range(num_experts)]
-        migration_sources = cls._migration_sources
-        unlimited_transfers = rank_transfer_limit == -1 and cross_node_transfer_limit == -1
-        if unlimited_transfers:
-            compact_node_ids: np.ndarray = np.empty(0, dtype=np.int64)
-            num_nodes = 0
-            source_candidates: list[list[tuple[int, ...]]] = []
-            current_has_expert: npt.NDArray[np.bool_] = np.empty((0, 0), dtype=bool)
-            incoming_demands: list[tuple[int, int]] = []
-            incoming_counts: npt.NDArray[np.int64] = np.empty(0, dtype=np.int64)
-        else:
-            _, compact_node_ids = np.unique(node_ids, return_inverse=True)
-            num_nodes = int(compact_node_ids.max()) + 1
-            source_candidates = [
-                [
-                    tuple(
-                        sorted(
-                            expert_sources[expert],
-                            key=lambda src_rank: (compact_node_ids[src_rank] != compact_node_ids[dst_rank], src_rank),
-                        )
-                    )
-                    for expert in range(num_experts)
-                ]
-                for dst_rank in range(num_ranks)
-            ]
-            current_has_expert = np.zeros((num_ranks, num_experts), dtype=bool)
-            current_has_expert[np.arange(num_ranks)[:, None], current_placement] = True
-            incoming_demands = []
-            incoming_counts = np.zeros(num_ranks, dtype=np.int64)
-            if migration_feasibility_cache is None:
-                migration_feasibility_cache = {(): True}
-        placed_has_expert: npt.NDArray[np.bool_] = np.zeros((num_ranks, num_experts), dtype=bool)
+        constraints = None
+        if rank_transfer_limit != -1 or cross_node_transfer_limit != -1:
+            constraints = _MigrationConstraints(
+                current_placement, node_ids, expert_sources, migration_feasibility_cache
+            )
 
-        slots_per_rank = total_slots // num_ranks
+        placed_has_expert: npt.NDArray[np.bool_] = np.zeros((num_ranks, num_experts), dtype=bool)
         placement: npt.NDArray[np.int64] = np.full((num_ranks, slots_per_rank), -1, dtype=np.int64)
         rank_sizes: npt.NDArray[np.int64] = np.zeros(num_ranks, dtype=np.int64)
         rank_means: npt.NDArray[np.float64] = np.zeros(num_ranks, dtype=np.float64)
@@ -1013,8 +1087,6 @@ class StairEplbPolicy(AbstractEplbPolicy):
         scaled_variances = variances / replicas**2
         scaled_covariance = 2 * covariance / (replicas[:, None] * replicas[None, :])
         slot_ids = np.arange(slots_per_rank)
-        float64_eps = np.finfo(np.float64).eps
-        float64_tiny = np.finfo(np.float64).tiny
         per_replica_risks = cls.expert_risk(means, variances, z_score) / replicas
         experts_by_descending_replica_risk = sorted(
             range(num_experts), key=lambda expert: (-per_replica_risks[expert], expert)
@@ -1027,9 +1099,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
         def undo_placement(rank_id: int, slot: int, previous_state: tuple[float, float, float]) -> None:
             expert = placement[rank_id, slot]
-            if not unlimited_transfers and not current_has_expert[rank_id, expert]:
-                assert incoming_demands.pop() == (rank_id, expert)
-                incoming_counts[rank_id] -= 1
+            if constraints is not None:
+                constraints.undo(rank_id, expert)
             placed_has_expert[rank_id, expert] = False
             placement[rank_id, slot] = -1
             rank_sizes[rank_id] -= 1
@@ -1041,8 +1112,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
             expert = replica_order[replica_index]
             if len(decisions) == replica_index:
                 valid_ranks = (rank_sizes < slots_per_rank) & ~placed_has_expert[:, expert]
-                if rank_transfer_limit != -1:
-                    valid_ranks &= current_has_expert[:, expert] | (incoming_counts < rank_transfer_limit)
+                if constraints is not None and rank_transfer_limit != -1:
+                    valid_ranks &= constraints.current_has_expert[:, expert] | (
+                        constraints.incoming_counts < rank_transfer_limit
+                    )
                 rank_ids = np.flatnonzero(valid_ranks)
                 existing_mask = slot_ids[None, :] < rank_sizes[rank_ids, None]
                 existing_experts = np.where(existing_mask, placement[rank_ids], 0)
@@ -1054,14 +1127,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
                     + abs(scaled_variances[expert])
                     + np.abs(covariance_increments).sum(axis=1)
                 )
-                num_rank_experts = rank_sizes[rank_ids] + 1
-                num_terms = num_rank_experts * (num_rank_experts + 1) // 2
-                roundoff_tolerances = (
-                    _VARIANCE_ROUNDOFF_SAFETY_FACTOR
-                    * num_terms
-                    * float64_eps
-                    * np.maximum(updated_scales, float64_tiny)
-                )
+                roundoff_tolerances = _variance_roundoff_tolerance(rank_sizes[rank_ids] + 1, updated_scales)
                 if np.any(updated_variances < -roundoff_tolerances):
                     raise ValueError("expert covariance produces a negative rank variance")
                 updated_variances = np.maximum(updated_variances, 0.0)
@@ -1094,27 +1160,11 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 rank_means[rank_id] = updated_mean
                 rank_variances[rank_id] = updated_variance
                 rank_variance_scales[rank_id] = updated_scale
-                sources_are_feasible: bool = True
-                if not unlimited_transfers:
-                    expert_is_incoming = not current_has_expert[rank_id, expert]
-                    if expert_is_incoming:
-                        incoming_demands.append((rank_id, expert))
-                        incoming_counts[rank_id] += 1
-                        assert migration_feasibility_cache is not None
-                        migration_key = tuple(sorted(incoming_demands))
-                        cached_feasibility = migration_feasibility_cache.get(migration_key)
-                        if cached_feasibility is None:
-                            sources_are_feasible = cls._has_feasible_migration_sources(
-                                incoming_demands,
-                                rank_transfer_limit,
-                                cross_node_transfer_limit,
-                                source_candidates,
-                                compact_node_ids,
-                                num_nodes,
-                            )
-                            migration_feasibility_cache[migration_key] = sources_are_feasible
-                        else:
-                            sources_are_feasible = cached_feasibility
+                sources_are_feasible = True
+                if constraints is not None and constraints.record_incoming(rank_id, expert):
+                    sources_are_feasible = cls._has_feasible_migration_sources(
+                        constraints, rank_transfer_limit, cross_node_transfer_limit
+                    )
                 budget_exhausted = (
                     sources_are_feasible and decision.tried_feasible_choice and backtracks_used == backtrack_limit
                 )
@@ -1142,18 +1192,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
             rank_id, slot, previous_state = undo_state
             undo_placement(rank_id, slot, previous_state)
 
-        placement = cls._align_target_slots(current_placement, placement)
-        sources = migration_sources(
-            current_placement,
-            placement,
-            rank_transfer_limit,
-            cross_node_transfer_limit,
-            expert_sources,
-            node_ids,
+        aligned_ids = cls._align_target_slots(current_placement, placement)
+        return cls._resolve_placement_sources(
+            current_placement, aligned_ids, rank_transfer_limit, cross_node_transfer_limit, expert_sources, node_ids
         )
-        assert sources is not None
-        source_slots = cls._source_slots(current_placement, placement, sources)
-        return PlacementPlan(placement, sources, source_slots)
 
     @classmethod
     def _batched_lpt_placements_unlimited(
@@ -1165,69 +1207,29 @@ class StairEplbPolicy(AbstractEplbPolicy):
         num_ranks: int,
         z_score: float,
         *,
-        current_rank_expert_ids: np.ndarray,
-        rank_node_ids: np.ndarray,
-        backtrack_limit: int,
+        slots_per_rank: int,
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """Batch greedy LPT placement across replica candidates with unlimited budgets.
 
         Preserves exact full-width slot reductions and rank tie-breaking of
         :meth:`lpt_placement`. Returns ``(placements, dead_end_mask)`` where
         any candidate with ``dead_end_mask[k]`` must be replayed through scalar
-        :meth:`lpt_placement` with backtracking. Returns ``None`` if an
-        exceptional negative-variance condition is hit so the caller can replay
-        candidates in scalar order.
+        :meth:`lpt_placement` with backtracking. Return ``None`` on invalid
+        variance or non-finite risk to replay all candidates in scalar order.
+
+        K candidates, E experts, R ranks and S slots per rank. Replica counts
+        are [K, E], placement is [K, R, S], rank statistics are [K, R] and
+        the expert membership mask is [K, R, E].
         """
-        means = np.asarray(expert_means, dtype=np.float64)
-        variances = np.asarray(expert_variances, dtype=np.float64)
-        covariance = np.asarray(expert_covariance, dtype=np.float64)
+        means, variances, covariance = cls._prepare_lpt_moments(
+            expert_means, expert_variances, expert_covariance, z_score
+        )
         num_experts = means.size
-        if means.ndim != 1 or num_experts == 0:
-            raise ValueError("expert_means must be a non-empty vector")
-        if variances.shape != means.shape or covariance.shape != (num_experts, num_experts):
-            raise ValueError("STAIR LPT variance, covariance, and replica-count shapes must match expert_means")
-        if (
-            not np.all(np.isfinite(means))
-            or not np.all(np.isfinite(variances))
-            or not np.all(np.isfinite(covariance))
-            or not np.isfinite(z_score)
-        ):
-            raise ValueError("STAIR LPT moments and z_score must be finite")
-        if np.any(means < 0) or np.any(variances < 0) or z_score < 0:
-            raise ValueError("expert means, variances, and z_score must be non-negative")
-        if not np.allclose(covariance, covariance.T):
-            raise ValueError("expert_covariance must be symmetric")
-        if not np.allclose(np.diag(covariance), variances):
-            raise ValueError("expert_covariance diagonal must match expert_variances")
-        covariance = (covariance + covariance.T) * 0.5
-        if not isinstance(num_ranks, int) or isinstance(num_ranks, bool) or num_ranks < 1:
-            raise ValueError("num_ranks must be a positive integer")
-        if isinstance(backtrack_limit, bool) or not isinstance(backtrack_limit, int) or backtrack_limit < 0:
-            raise ValueError("STAIR transfer limits and backtrack_limit must be valid integers")
-
-        current_placement = np.asarray(current_rank_expert_ids)
-        if current_placement.ndim != 2 or current_placement.shape[0] != num_ranks or current_placement.shape[1] < 1:
-            raise ValueError("current_rank_expert_ids must match the target rank capacity")
-        cls.placement_replica_counts(current_placement, num_experts)
-        node_ids = np.asarray(rank_node_ids)
-        if node_ids.shape != (num_ranks,) or not np.issubdtype(node_ids.dtype, np.integer) or np.any(node_ids < 0):
-            raise ValueError("rank_node_ids must contain one non-negative integer per rank")
-
         num_candidates = len(replica_candidates)
-        total_slots = current_placement.size
-        slots_per_rank = total_slots // num_ranks
-        replicas_list = []
-        for candidate in replica_candidates:
-            rep = np.asarray(candidate)
-            if rep.shape != means.shape:
-                raise ValueError("STAIR LPT variance, covariance, and replica-count shapes must match expert_means")
-            if not np.issubdtype(rep.dtype, np.integer):
-                raise ValueError("replica_counts must contain integers")
-            rep = rep.astype(np.int64, copy=False)
-            if np.any(rep < 1) or np.any(rep > num_ranks) or int(rep.sum()) != total_slots:
-                raise ValueError("replica_counts must fit an equal-capacity rank placement")
-            replicas_list.append(rep)
-        replicas = np.stack(replicas_list, axis=0)
+        total_slots = num_ranks * slots_per_rank
+        replicas = np.stack(
+            [cls._prepare_lpt_replicas(counts, num_experts, num_ranks, total_slots) for counts in replica_candidates]
+        )
 
         two_covariance = 2.0 * covariance
         scaled_variances = variances[None, :] / (replicas**2)
@@ -1235,7 +1237,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
         per_replica_risks = base_risks[None, :] / replicas
         expert_orders = np.argsort(-per_replica_risks, axis=1, kind="stable")
         ordered_replicas = np.take_along_axis(replicas, expert_orders, axis=1)
-        replica_order = np.repeat(expert_orders.ravel(), ordered_replicas.ravel()).reshape(num_candidates, total_slots)
+        replica_order: np.ndarray = np.repeat(expert_orders.ravel(), ordered_replicas.ravel()).reshape(
+            num_candidates, total_slots
+        )
 
         # Zero-initialized so unplaced slots read index 0 before masking, matching scalar np.where(..., 0).
         placement: npt.NDArray[np.int64] = np.zeros((num_candidates, num_ranks, slots_per_rank), dtype=np.int64)
@@ -1246,46 +1250,42 @@ class StairEplbPolicy(AbstractEplbPolicy):
         placed_has_expert: npt.NDArray[np.bool_] = np.zeros((num_candidates, num_ranks, num_experts), dtype=bool)
         dead_end: npt.NDArray[np.bool_] = np.zeros(num_candidates, dtype=bool)
 
-        cand_idx = np.arange(num_candidates)
-        cand_idx_2d = cand_idx[:, None]
-        rank_idx_2d = np.arange(num_ranks)[None, :]
+        candidate_ids = np.arange(num_candidates)
+        candidate_ids_2d = candidate_ids[:, None]
+        rank_ids_2d = np.arange(num_ranks)[None, :]
         slot_ids = np.arange(slots_per_rank)[None, None, :]
-        float64_eps = np.finfo(np.float64).eps
-        float64_tiny = np.finfo(np.float64).tiny
 
         for step in range(total_slots):
             experts = replica_order[:, step]
-            valid = (rank_sizes < slots_per_rank) & ~placed_has_expert[cand_idx_2d, rank_idx_2d, experts[:, None]]
+            valid = (rank_sizes < slots_per_rank) & ~placed_has_expert[candidate_ids_2d, rank_ids_2d, experts[:, None]]
             has_valid = valid.any(axis=1)
             if not has_valid.all():
                 dead_end |= ~has_valid
                 if dead_end.all():
                     break
 
-            scaled_var_e = scaled_variances[cand_idx, experts][:, None]
+            expert_variances_scaled = scaled_variances[candidate_ids, experts][:, None]
             # Keep full slot width S for bit-exact NumPy pairwise reduction order.
             existing_mask = slot_ids < rank_sizes[:, :, None]
-            rep_e = replicas[cand_idx, experts][:, None]
-            row_scaled = two_covariance[experts] / (rep_e * replicas)
+            expert_replicas = replicas[candidate_ids, experts][:, None]
+            scaled_covariance_rows = two_covariance[experts] / (expert_replicas * replicas)
             covariance_increments = np.take_along_axis(
-                row_scaled,
-                placement.reshape(num_candidates, num_ranks * slots_per_rank),
+                scaled_covariance_rows,
+                placement.reshape(num_candidates, total_slots),
                 axis=1,
             ).reshape(num_candidates, num_ranks, slots_per_rank)
             covariance_increments *= existing_mask
-            variance_increments = scaled_var_e + covariance_increments.sum(axis=2)
+            variance_increments = expert_variances_scaled + covariance_increments.sum(axis=2)
             updated_variances = rank_variances + variance_increments
-            updated_scales = rank_variance_scales + np.abs(scaled_var_e) + np.abs(covariance_increments).sum(axis=2)
-            num_rank_experts = rank_sizes + 1
-            num_terms = num_rank_experts * (num_rank_experts + 1) // 2
-            roundoff_tolerances = (
-                _VARIANCE_ROUNDOFF_SAFETY_FACTOR * num_terms * float64_eps * np.maximum(updated_scales, float64_tiny)
+            updated_scales = (
+                rank_variance_scales + np.abs(expert_variances_scaled) + np.abs(covariance_increments).sum(axis=2)
             )
+            roundoff_tolerances = _variance_roundoff_tolerance(rank_sizes + 1, updated_scales)
             if np.any(valid & ~dead_end[:, None] & (updated_variances < -roundoff_tolerances)):
                 return None
 
             np.maximum(updated_variances, 0.0, out=updated_variances)
-            updated_means = rank_means + (means[experts] / replicas[cand_idx, experts])[:, None]
+            updated_means = rank_means + (means[experts] / replicas[candidate_ids, experts])[:, None]
             updated_risks = np.where(valid, updated_means + z_score * np.sqrt(updated_variances), np.inf)
             if np.any(valid & ~dead_end[:, None] & ~np.isfinite(updated_risks)):
                 return None
@@ -1293,20 +1293,21 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
             if dead_end.any():
                 active = ~dead_end
-                ak = cand_idx[active]
-                ar = chosen_ranks[active]
-                ae = experts[active]
+                active_candidates = candidate_ids[active]
+                active_ranks = chosen_ranks[active]
+                active_experts = experts[active]
             else:
-                ak = cand_idx
-                ar = chosen_ranks
-                ae = experts
-            aslot = rank_sizes[ak, ar]
-            placement[ak, ar, aslot] = ae
-            placed_has_expert[ak, ar, ae] = True
-            rank_sizes[ak, ar] = aslot + 1
-            rank_means[ak, ar] = updated_means[ak, ar]
-            rank_variances[ak, ar] = updated_variances[ak, ar]
-            rank_variance_scales[ak, ar] = updated_scales[ak, ar]
+                active_candidates = candidate_ids
+                active_ranks = chosen_ranks
+                active_experts = experts
+            active_pairs = active_candidates, active_ranks
+            active_slots = rank_sizes[active_pairs]
+            placement[active_candidates, active_ranks, active_slots] = active_experts
+            placed_has_expert[active_candidates, active_ranks, active_experts] = True
+            rank_sizes[active_pairs] = active_slots + 1
+            rank_means[active_pairs] = updated_means[active_pairs]
+            rank_variances[active_pairs] = updated_variances[active_pairs]
+            rank_variance_scales[active_pairs] = updated_scales[active_pairs]
 
         return placement, dead_end
 
@@ -1330,10 +1331,11 @@ class StairEplbPolicy(AbstractEplbPolicy):
         current_placement = np.asarray(current_rank_expert_ids)
         current_imbalance = cls.placement_imbalance(load_samples, sample_counts, current_placement)
         means, variances, covariance = cls.weighted_moments(load_samples, sample_counts)
-        risks = cls.expert_risk(means, variances, config.z_score)
+        z_score = config.z_score
+        risks = cls.expert_risk(means, variances, z_score)
         node_ids = np.asarray(rank_node_ids)
-        num_ranks = current_placement.shape[0]
-        migration_feasibility_cache: dict[tuple[tuple[int, int], ...], bool] = {(): True}
+        current_placement = current_placement.astype(np.int64, copy=False)
+        num_ranks, slots_per_rank = current_placement.shape
 
         max_replica_changes = current_placement.size - len(risks)
         if config.rank_transfer_limit != -1:
@@ -1349,143 +1351,100 @@ class StairEplbPolicy(AbstractEplbPolicy):
         )
 
         unlimited_transfers = config.rank_transfer_limit == -1 and config.cross_node_transfer_limit == -1
-        batched_result: tuple[np.ndarray, np.ndarray] | None = None
+        migration_feasibility_cache: _MigrationFeasibilityCache | None = None if unlimited_transfers else {(): True}
+        batched_result = None
         if unlimited_transfers and len(replica_candidates) > 1:
+            cls._validate_lpt_controls(
+                num_ranks,
+                node_ids,
+                config.rank_transfer_limit,
+                config.cross_node_transfer_limit,
+                config.placement_search_backtrack_limit,
+            )
             batched_result = cls._batched_lpt_placements_unlimited(
                 means,
                 variances,
                 covariance,
                 replica_candidates,
                 num_ranks,
-                config.z_score,
-                current_rank_expert_ids=current_placement,
-                rank_node_ids=node_ids,
-                backtrack_limit=config.placement_search_backtrack_limit,
+                z_score,
+                slots_per_rank=slots_per_rank,
             )
+            if batched_result is not None:
+                batched_placements, dead_end = batched_result
 
-        if batched_result is not None:
-            batched_placements, dead_end = batched_result
-            accepted: list[tuple[float, PlacementImbalance, np.ndarray, PlacementPlan | None]] = []
-            for idx, replicas in enumerate(replica_candidates):
-                if dead_end[idx]:
-                    placement = cls.lpt_placement(
-                        means,
-                        variances,
-                        covariance,
-                        replicas,
-                        num_ranks,
-                        config.z_score,
-                        current_rank_expert_ids=current_placement,
-                        rank_node_ids=node_ids,
-                        rank_transfer_limit=-1,
-                        cross_node_transfer_limit=-1,
-                        backtrack_limit=config.placement_search_backtrack_limit,
-                    )
-                    if placement is None:
-                        continue
-                    aligned_ids = placement.rank_expert_ids
-                else:
-                    placement = None
-                    aligned_ids = cls._align_target_slots(current_placement, batched_placements[idx])
-                predicted_imbalance = cls.placement_imbalance(load_samples, sample_counts, aligned_ids)
-                if (
-                    predicted_imbalance.mean_ratio > current_imbalance.mean_ratio
-                    or predicted_imbalance.p95_ratio > current_imbalance.p95_ratio
-                ):
-                    continue
-                accepted.append((predicted_imbalance.mean_ratio, predicted_imbalance, aligned_ids, placement))
-
-            if not accepted:
-                return None
-            minimum_mean_ratio = min(item[0] for item in accepted)
-            tied = [item for item in accepted if item[0] <= minimum_mean_ratio + _MEAN_RATIO_TIE_TOLERANCE]
-            current_int = current_placement.astype(np.int64, copy=False)
-            expert_sources = [np.where(current_int == expert)[0].tolist() for expert in range(means.size)]
-            dst_rank_ids = np.arange(num_ranks)[:, None]
-            selected_plan: LayerPlan | None = None
-            selected_tie_key = None
-            for _, predicted_imbalance, aligned_ids, placement in tied:
-                if placement is None:
-                    sources = cls._migration_sources(
-                        current_int,
-                        aligned_ids,
-                        -1,
-                        -1,
-                        expert_sources,
-                        node_ids,
-                    )
-                    assert sources is not None
-                    source_slots = cls._source_slots(current_int, aligned_ids, sources)
-                    placement = PlacementPlan(aligned_ids, sources, source_slots)
-                remote = placement.source_rank_ids != dst_rank_ids
-                cross_node = remote & (node_ids[placement.source_rank_ids] != node_ids[:, None])
-                cross_node_migrations = int(cross_node.sum())
-                same_node_remote_migrations = int(remote.sum() - cross_node_migrations)
-                tie_key = (
-                    cross_node_migrations,
-                    same_node_remote_migrations,
-                    tuple(placement.rank_expert_ids.ravel()),
-                    tuple(placement.source_rank_ids.ravel()),
-                    tuple(placement.source_slot_ids.ravel()),
+        # Scalar placement already resolves sources. Successful batched candidates
+        # only need aligned target slots until they compete for the best mean.
+        accepted: list[tuple[PlacementImbalance, np.ndarray, PlacementPlan | None]] = []
+        for idx, replicas in enumerate(replica_candidates):
+            if batched_result is not None and not dead_end[idx]:
+                placement = None
+                aligned_ids = cls._align_target_slots(current_placement, batched_placements[idx])
+            else:
+                placement = cls.lpt_placement(
+                    means,
+                    variances,
+                    covariance,
+                    replicas,
+                    num_ranks,
+                    z_score,
+                    current_rank_expert_ids=current_placement,
+                    rank_node_ids=node_ids,
+                    rank_transfer_limit=config.rank_transfer_limit,
+                    cross_node_transfer_limit=config.cross_node_transfer_limit,
+                    backtrack_limit=config.placement_search_backtrack_limit,
+                    migration_feasibility_cache=migration_feasibility_cache,
                 )
-                if selected_tie_key is None or tie_key < selected_tie_key:
-                    selected_tie_key = tie_key
-                    selected_plan = LayerPlan(placement, predicted_imbalance)
-            assert selected_plan is not None
-            if np.array_equal(selected_plan.placement.rank_expert_ids, current_placement):
-                return None
-            return selected_plan
-
-        scored_candidates = []
-        dst_rank_ids = np.arange(num_ranks)[:, None]
-        for replicas in replica_candidates:
-            placement = cls.lpt_placement(
-                means,
-                variances,
-                covariance,
-                replicas,
-                num_ranks,
-                config.z_score,
-                current_rank_expert_ids=current_placement,
-                rank_node_ids=node_ids,
-                rank_transfer_limit=config.rank_transfer_limit,
-                cross_node_transfer_limit=config.cross_node_transfer_limit,
-                backtrack_limit=config.placement_search_backtrack_limit,
-                migration_feasibility_cache=migration_feasibility_cache,
-            )
-            if placement is None:
-                continue
-            predicted_imbalance = cls.placement_imbalance(load_samples, sample_counts, placement.rank_expert_ids)
+                if placement is None:
+                    continue
+                aligned_ids = placement.rank_expert_ids
+            predicted_imbalance = cls.placement_imbalance(load_samples, sample_counts, aligned_ids)
             if (
                 predicted_imbalance.mean_ratio > current_imbalance.mean_ratio
                 or predicted_imbalance.p95_ratio > current_imbalance.p95_ratio
             ):
                 continue
+            accepted.append((predicted_imbalance, aligned_ids, placement))
 
+        if not accepted:
+            return None
+        minimum_mean_ratio = min(imbalance.mean_ratio for imbalance, _, _ in accepted)
+        tie_limit = minimum_mean_ratio + _MEAN_RATIO_TIE_TOLERANCE
+        tied = (candidate for candidate in accepted if candidate[0].mean_ratio <= tie_limit)
+        expert_sources = None
+        tied_plans = []
+        for imbalance, aligned_ids, placement in tied:
+            if placement is None:
+                if expert_sources is None:
+                    expert_sources = [np.where(current_placement == expert)[0].tolist() for expert in range(means.size)]
+                placement = cls._resolve_placement_sources(
+                    current_placement,
+                    aligned_ids,
+                    config.rank_transfer_limit,
+                    config.cross_node_transfer_limit,
+                    expert_sources,
+                    node_ids,
+                )
+            tied_plans.append(LayerPlan(placement, imbalance))
+
+        dst_rank_ids = np.arange(num_ranks)[:, None]
+
+        def migration_key(plan: LayerPlan) -> tuple:
+            placement = plan.placement
             remote = placement.source_rank_ids != dst_rank_ids
             cross_node = remote & (node_ids[placement.source_rank_ids] != node_ids[:, None])
             cross_node_migrations = int(cross_node.sum())
             same_node_remote_migrations = int(remote.sum() - cross_node_migrations)
             # The remaining fields make equal-cost plans deterministic.
-            tie_key = (
+            return (
                 cross_node_migrations,
                 same_node_remote_migrations,
                 tuple(placement.rank_expert_ids.ravel()),
                 tuple(placement.source_rank_ids.ravel()),
                 tuple(placement.source_slot_ids.ravel()),
             )
-            candidate_plan = LayerPlan(placement, predicted_imbalance)
-            scored_candidates.append((predicted_imbalance.mean_ratio, tie_key, candidate_plan))
 
-        if not scored_candidates:
-            return None
-        minimum_mean_ratio = min(mean_ratio for mean_ratio, *_ in scored_candidates)
-        tied_candidates = [
-            candidate
-            for candidate in scored_candidates
-            if candidate[0] <= minimum_mean_ratio + _MEAN_RATIO_TIE_TOLERANCE
-        ]
-        _, _, selected_plan = min(tied_candidates, key=lambda candidate: candidate[1])
+        selected_plan = min(tied_plans, key=migration_key)
         if np.array_equal(selected_plan.placement.rank_expert_ids, current_placement):
             return None
         return selected_plan

@@ -447,6 +447,12 @@ class TestStairLoadStatistics(unittest.TestCase):
                 backtrack_limit=0,
             )
 
+    def test_plan_layer_rejects_invalid_rank_nodes_with_unlimited_transfers(self):
+        with self.assertRaisesRegex(ValueError, "rank_node_ids"):
+            StairEplbPolicy.plan_layer(
+                np.ones((1, 3)), np.array([1]), np.array([[0, 2], [0, 1]]), np.array([0, -1]), StairConfig()
+            )
+
     def test_migration_sources_enforce_rank_transfer_limit(self):
         current = np.array([[0, 1], [2, 3], [4, 5]])
         target = np.array([[2, 3], [0, 4], [1, 5]])
@@ -710,6 +716,21 @@ class TestStairLoadStatistics(unittest.TestCase):
                 StairConfig(),
             )
         )
+
+    def test_plan_layer_resolves_sources_only_within_mean_tolerance(self):
+        # Replicating expert 2 gives the best mean but costs two moves. Expert 4
+        # is 0.8e-9 worse with one move. Keeping expert 3 is 1.2e-9 worse, outside the tie.
+        samples = 1e9 + np.array([[0, 0, 0, 6, 8]])
+        current = np.array([[4, 2, 3], [0, 1, 3]])
+        with patch.object(StairEplbPolicy, "_migration_sources", wraps=StairEplbPolicy._migration_sources) as sources:
+            plan = StairEplbPolicy.plan_layer(
+                samples, np.array([1]), current, np.array([0, 1]), StairConfig(replica_search_beam_size=3)
+            )
+
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        np.testing.assert_array_equal(plan.placement.rank_expert_ids, [[4, 2, 3], [0, 1, 4]])
+        self.assertEqual(sources.call_count, 2)
 
     def test_plan_layer_breaks_mean_tie_by_migration_count(self):
         plan = StairEplbPolicy.plan_layer(
@@ -1107,7 +1128,7 @@ class TestStairLoadStatistics(unittest.TestCase):
         # plus skewed multi-node workloads with redundant experts.
         rng_tie = np.random.default_rng(83)
         tie_samples = rng_tie.integers(0, 4, (2, 3, 128))[1]
-        cases = []
+        cases: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         for num_ranks, redundant, node_ids in (
             (4, 8, np.zeros(4, dtype=np.int64)),
             (4, 8, np.array([0, 0, 1, 1], dtype=np.int64)),
@@ -1143,8 +1164,8 @@ class TestStairLoadStatistics(unittest.TestCase):
     def test_batched_unlimited_falls_back_on_greedy_dead_end(self):
         current = np.array([[0, 1, 2], [3, 4, 0]])
         samples = np.array([[0.0, 1.0, 0.0, 3.0, 16.0]])
-        counts = np.ones(1, dtype=np.int64)
-        node_ids = np.zeros(2, dtype=np.int64)
+        counts: np.ndarray = np.ones(1, dtype=np.int64)
+        node_ids: np.ndarray = np.zeros(2, dtype=np.int64)
         dead_end_replicas = np.array([1, 1, 2, 1, 1], dtype=np.int64)
         normal_replicas = np.array([1, 1, 1, 2, 1], dtype=np.int64)
 
@@ -1156,9 +1177,7 @@ class TestStairLoadStatistics(unittest.TestCase):
             [dead_end_replicas, normal_replicas],
             num_ranks=2,
             z_score=StairConfig().z_score,
-            current_rank_expert_ids=current,
-            rank_node_ids=node_ids,
-            backtrack_limit=2,
+            slots_per_rank=current.shape[1],
         )
         self.assertIsNotNone(batched)
         assert batched is not None
@@ -1206,17 +1225,15 @@ class TestStairLoadStatistics(unittest.TestCase):
             [np.ones(2, dtype=np.int64), np.ones(2, dtype=np.int64)],
             num_ranks=1,
             z_score=1.0,
-            current_rank_expert_ids=np.array([[0, 1]]),
-            rank_node_ids=np.zeros(1, dtype=np.int64),
-            backtrack_limit=0,
+            slots_per_rank=2,
         )
         self.assertIsNone(result)
 
     def test_batched_unlimited_falls_back_on_risk_overflow(self):
         samples = np.array([np.zeros(7), np.full(7, 1e154)])
-        counts = np.ones(2, dtype=np.int64)
+        counts: np.ndarray = np.ones(2, dtype=np.int64)
         current = np.array([[0, 1, 2, 3], [4, 5, 6, 0]])
-        node_ids = np.zeros(2, dtype=np.int64)
+        node_ids: np.ndarray = np.zeros(2, dtype=np.int64)
         cfg = StairConfig(rank_transfer_limit=-1, cross_node_transfer_limit=-1, replica_search_beam_size=8)
 
         with np.errstate(over="ignore"):
