@@ -216,13 +216,22 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             group_block_hashes = get_block_hashes(request.block_hashes, worker.block_size, worker.hash_block_size)
             end_block = min(cached_full_blocks, len(group_block_hashes))
             full_hits = range(start_block, end_block)
-            for block_index in full_hits:
-                current_entries.append(
-                    (
-                        worker._make_layerwise_full_key(0, block_hash_to_str(group_block_hashes[block_index])),
-                        block_index,
-                    )
+            columns = load_spec.scheduler_block_keys
+            selected_keys = None
+            if columns and full_hits:
+                # The final chained hash identifies the prefix. Matching the wire key
+                # also checks the PP stage, head and layout bound on this worker.
+                last = worker._make_layerwise_full_key(0, block_hash_to_str(group_block_hashes[end_block - 1]))
+                selected_keys = next(
+                    (row for row in columns if len(row) >= end_block and row[end_block - 1] == last), None
                 )
+            for block_index in full_hits:
+                key = (
+                    selected_keys[block_index]
+                    if selected_keys is not None
+                    else worker._make_layerwise_full_key(0, block_hash_to_str(group_block_hashes[block_index]))
+                )
+                current_entries.append((key, block_index))
             needs_last_block = cached_tokens % worker.block_size != 0 or (
                 cached_tokens > 0 and end_block < cached_full_blocks
             )

@@ -891,6 +891,30 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend.local_seg = None
             return backend
 
+    def test_probe_readable_keys_falls_back_to_exists(self):
+        backend = self._make_backend()
+        keys = ["a", "b"]
+        backend.store.batch_is_exist.return_value = [0, 1]
+        probe = backend.store.batch_probe_key
+        probe.return_value = [1, 0]
+        self.assertEqual(backend.probe_readable_keys(keys), [True, False])
+        probe.assert_called_once_with(keys, "none")
+        backend.store.batch_is_exist.assert_not_called()
+        for malformed in ([1], [0, -1], [True, 1]):
+            with self.subTest(malformed=malformed):
+                probe.return_value = malformed
+                self.assertEqual(backend.probe_readable_keys(keys), [False, True])
+        probe.side_effect = TypeError("unsupported arguments")
+        self.assertEqual(backend.probe_readable_keys(keys), [False, True])
+        probe.reset_mock()
+        backend._prefetch_conf = MagicMock(enabled=True)
+        self.assertEqual(backend.probe_readable_keys(keys), [False, True])
+        probe.assert_not_called()
+        backend.store.batch_is_exist.assert_called_with(keys, backend._prefetch_conf.options)
+        backend._prefetch_conf = SsdPrefetchConf.disabled()
+        del backend.store.batch_probe_key
+        self.assertEqual(backend.probe_readable_keys(keys), [False, True])
+
     def test_exists(self):
         b = self._make_backend()
         b.store.batch_is_exist.return_value = [1, 0]

@@ -69,6 +69,18 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.load_async = False
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
+        self._single_group_mooncake_producer = (
+            backend_name == "mooncake"
+            and self.kv_role == "kv_producer"
+            and self.use_block_key_layerwise
+            and not self.block_key_hybrid
+            and not self.layerwise_offload
+            and self.kvpp_size == 1
+            and not self.dspark_draft_only_group_ids
+        )
+        self.use_mooncake_scheduler_lookup = (
+            self._single_group_mooncake_producer and extra_config.get("use_scheduler_lookup") is True
+        )
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
                 vllm_config=vllm_config,
@@ -103,7 +115,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self._read_lease_worker_count = parallel_config.world_size
         # event_id -> (leased keys, remaining worker completions, local expiry on the monotonic clock).
         self._scheduler_read_leases: dict[int, tuple[list[str], int, float]] = {}
-        if extra_config.get("use_scheduler_lookup") is True:
+        if self.use_mooncake_scheduler_lookup:
+            logger.info("Mooncake scheduler resolves block keys. Workers acquire native read sessions.")
+        elif extra_config.get("use_scheduler_lookup") is True:
             logger.info(
                 "AscendStore layerwise read leases are acquired by the %s.",
                 "scheduler when possible" if self.use_scheduler_lookup else "worker",
@@ -261,7 +275,21 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        meta = super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        if (
+            load_spec is not None
+            and load_spec.can_load
+            and self._single_group_mooncake_producer
+            and meta is not None
+            and not meta.can_save
+        ):
+            # A load-only step leaves the save cursor unchanged. The next chunk
+            # has no LoadSpec to exclude complete prefix hits from PUT admission.
+            covered = min(request_tracker.token_len, load_spec.kvpool_cached_tokens, load_spec.pool_hit_tokens)
+            request_tracker.num_saved_tokens = max(
+                request_tracker.num_saved_tokens, self._floor_to_cache_transfer_granularity(covered)
+            )
+        return meta
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
@@ -306,6 +334,10 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             token_len = self._floor_to_cache_transfer_granularity(max(prompt_token_len, 0))
             if token_len < self.cache_transfer_granularity:
                 return None
+            if getattr(self, "use_mooncake_scheduler_lookup", False):
+                columns: list[tuple[str, ...]] = []
+                hit = self._lookup_block_key_contiguous(request, token_len, num_computed_tokens, columns)
+                return StoreLookupResult(hit, scheduler_block_keys=tuple(columns))
             return StoreLookupResult(self._get_block_key_layerwise_hit_tokens(request, token_len, num_computed_tokens))
 
         if self.use_layerwise_transfer:
@@ -397,6 +429,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         token_len: int,
         group_block_sizes: Sequence[int],
         skip_tokens: int,
+        hit_columns: list[tuple[str, ...]] | None = None,
     ) -> list[tuple[int, int, int]]:
         """Contiguous hit scan shared by both layerwise data planes.
 
@@ -437,6 +470,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 else:
                     break
 
+            if hit_columns is not None and num_hit_blocks:
+                # Share exactly the successful prefix of this request, never cache across requests.
+                hit_columns.extend(zip(*keys_by_block[:num_hit_blocks], strict=True))
             results.append(
                 (
                     (query_start_block + num_hit_blocks) * effective_block_size,
@@ -485,12 +521,13 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         request: "Request",
         token_len: int,
         num_computed_tokens: int,
+        hit_columns: list[tuple[str, ...]] | None = None,
     ) -> int:
         # The block-key plane stores one hash-addressed object per block and
         # keeps no per-group local-prefix state: scan the first group only,
         # with nothing to skip.
         del num_computed_tokens
-        results = self._query_contiguous_group_hits(request, token_len, [self._block_size], 0)
+        results = self._query_contiguous_group_hits(request, token_len, [self._block_size], 0, hit_columns)
         if not results:
             return 0
         hit_tokens, num_hit_blocks, num_probed_blocks = results[0]
@@ -544,7 +581,11 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 return [False] * len(keys_by_block)
             readable = [status == 1 for status in existence_statuses]
         else:
-            readable = self.store_scheduler.batch_is_readable(all_keys)
+            readable = (
+                self.store_scheduler.probe_readable_keys(all_keys)
+                if getattr(self, "use_mooncake_scheduler_lookup", False)
+                else self.store_scheduler.batch_is_readable(all_keys)
+            )
             if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
                 raise RuntimeError("Layerwise readability probe returned invalid results")
 
