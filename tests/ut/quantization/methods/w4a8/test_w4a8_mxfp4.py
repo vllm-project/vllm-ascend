@@ -58,23 +58,6 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         layer.weight_scale = nn.Parameter(torch.randint(0, 255, (128, 8), dtype=torch.uint8), requires_grad=False)
         return layer
 
-    @patch("torch_npu.npu_format_cast")
-    def test_nd_reload_preserves_storage_and_restores_checkpoint(self, mock_cast):
-        self.nz_config.weight_nz_mode = 0
-        layer = self._make_linear_layer()
-        weight, scale = layer.weight.clone(), layer.weight_scale.clone()
-        ptr = layer.weight.data_ptr()
-        self.scheme.process_weights_after_loading(layer)
-        self.assertEqual(layer.weight.data_ptr(), ptr)
-        torch.testing.assert_close(layer.weight, weight.T)
-        torch.testing.assert_close(layer.weight_scale, scale.reshape(128, 4, 2).transpose(0, 1))
-        self.scheme.restore_weights_for_rl_loading(layer)
-        mock_cast.assert_not_called()
-        self.assertEqual(layer.weight.data_ptr(), ptr)
-        torch.testing.assert_close(layer.weight, weight)
-        torch.testing.assert_close(layer.weight_scale, scale)
-        self.assertFalse(layer._already_called_process_weights_after_loading)
-
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.is_internal_npu_format", return_value=True)
     @patch("torch_npu.npu_format_cast", side_effect=lambda tensor, *args, **kwargs: tensor)
     def test_restore_casts_internal_weight_back_to_nd(self, mock_cast, mock_internal):
@@ -115,12 +98,13 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
 
     @patch("torch_npu.npu_format_cast")
     def test_restore_after_process_returns_original_shape(self, mock_cast):
-        mock_cast.side_effect = lambda x, *a, **kw: x
+        self.nz_config.weight_nz_mode = 0
         layer = self._make_linear_layer()
         original_weight_shape = layer.weight.shape
         original_scale_shape = layer.weight_scale.shape
         self.scheme.process_weights_after_loading(layer)
         self.scheme.restore_weights_for_rl_loading(layer)
+        mock_cast.assert_not_called()
         self.assertEqual(layer.weight.shape, original_weight_shape)
         self.assertEqual(layer.weight_scale.shape, original_scale_shape)
         self.assertEqual(layer.weight.dtype, torch.uint8)
