@@ -347,6 +347,14 @@ class AscendModelState(DefaultModelState):
         layers = state.layers
         if layers.trim_threshold is None:
             return
+        if getattr(layers, "image_token_mask_replay", False):
+            # The replay layers take a fifth input for these steps, so the
+            # four-input replay graphs cannot run. Skip the capture instead of
+            # preparing graph buckets the eager break will not replay.
+            logger.info_once(
+                "Ascend decoder replay graphs are disabled: the model passes an image token mask to the replay layers."
+            )
+            return
         compilation = self.vllm_config.compilation_config
         sizes = replay_capture_sizes(
             window=layers.window,

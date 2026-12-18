@@ -358,6 +358,15 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
                 model.candidate_indices_buffer,
                 model.candidate_lengths_buffer,
             ]
+        from vllm_ascend.ascend_config import is_deepgemm_mega_moe_requested
+
+        # Vision models on MegaMoE hand the tail an extra per-token
+        # image_token_mask, so the replay layers get five inputs. The
+        # four-input replay graphs would never run for those steps; remember
+        # that so the state does not budget graph buckets or count graph hits.
+        replay.image_token_mask_replay = bool(getattr(model.config, "vision_n_layers", 0)) and (
+            is_deepgemm_mega_moe_requested(config)
+        )
         return replay
     logger.warning_once("Ascend decoder bounded replay is disabled: %s.", reason)
     return None

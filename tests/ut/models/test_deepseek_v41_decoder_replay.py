@@ -769,3 +769,54 @@ def test_replay_graph_is_not_used_without_input_ids():
     replay.run_graph.assert_not_called()
     assert calls == [None]
     torch.testing.assert_close(outputs[0], torch.ones(2, 2))
+
+
+@pytest.mark.parametrize(
+    ("vision_n_layers", "mega", "expected"),
+    [(0, True, False), (2, False, False), (2, True, True)],
+)
+def test_make_decoder_replay_flags_the_image_token_mask(monkeypatch, vision_n_layers, mega, expected):
+    import vllm_ascend.ascend_config as ascend_config
+
+    model, config = _piecewise_replay_inputs(True)
+    model.config.vision_n_layers = vision_n_layers
+    monkeypatch.setattr(ascend_config, "is_deepgemm_mega_moe_requested", lambda vllm_config=None: mega)
+
+    replay = replay_mod.make_decoder_replay(model, config)
+
+    assert replay is not None
+    assert replay.image_token_mask_replay is expected
+
+
+def test_capture_inner_cudagraphs_skips_when_the_tail_takes_an_image_token_mask(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = SimpleNamespace(
+        decoder_replay_state=SimpleNamespace(
+            layers=SimpleNamespace(trim_threshold=768, window=128, image_token_mask_replay=True)
+        ),
+        max_num_reqs=16,
+        device=torch.device("cpu"),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=CUDAGraphMode.PIECEWISE,
+                use_breakable_cudagraph=True,
+                max_cudagraph_capture_size=512,
+                decoder_replay_cudagraph_capture_sizes=None,
+            ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
+            parallel_config=SimpleNamespace(tensor_parallel_size=8, use_sequence_parallel_moe=False),
+        ),
+    )
+    manager = Mock()
+    monkeypatch.setattr(
+        "vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph.DecoderReplayAclGraphManager",
+        manager,
+    )
+
+    AscendModelState.capture_inner_cudagraphs(state, None, None, None, None, None)
+
+    manager.assert_not_called()
+    assert not hasattr(state.decoder_replay_state, "graphs")
