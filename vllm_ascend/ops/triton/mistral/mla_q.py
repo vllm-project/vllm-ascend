@@ -8,8 +8,6 @@ from vllm.triton_utils import tl, triton
 
 _NOPE_DIM = 64
 _ROPE_DIM = 64
-_MAX_FUSED_TOKENS = 16
-_MAX_LOCAL_HEADS = 64
 
 
 @triton.jit
@@ -68,29 +66,15 @@ def ssmax_split_rope(
     log_positions: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor,
-    cos: torch.Tensor | None,
-    sin: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Fuse an A5 MLA query with 64 NoPE and 64 RoPE lanes, or fall back.
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse an A5 MLA query with 64 NoPE and 64 RoPE lanes.
 
     SSMax inputs must be contiguous BF16 or FP32 vectors. The model supplies
     FP32 log positions.
     """
     tokens, heads, _ = query.shape
-    if (
-        query.dtype != torch.bfloat16
-        or not query.is_contiguous()
-        or not 0 < tokens <= _MAX_FUSED_TOKENS
-        or not 0 < heads <= _MAX_LOCAL_HEADS
-        or cos is None
-        or sin is None
-        or not all(
-            x.shape[0] == tokens and x.shape[-1] == _ROPE_DIM and x.stride(-1) == 1 and x.dtype == query.dtype
-            for x in (cos, sin)
-        )
-    ):
-        return None
-
     nope = query.new_empty((tokens, heads, _NOPE_DIM))
     pe = query.new_empty((tokens, heads, _ROPE_DIM))
     _ssmax_split_rope[(tokens * heads,)](

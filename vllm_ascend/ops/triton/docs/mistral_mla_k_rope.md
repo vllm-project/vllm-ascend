@@ -27,9 +27,9 @@
 - All tensors use the same NPU; inputs contain finite values. The second
   frequency half repeats the first. Row strides may include gathered-table padding.
 - The caller supplies the KV view and both RoPE tables with the device
-  placement and per-row layouts listed above. The wrapper returns `None` for
-  unsupported token counts or dtypes, a noncontiguous KV projection, or a RoPE
-  table with a different row count.
+  placement and per-row layouts listed above. The A5 adaptor checks the
+  token count, dtypes, KV contiguity and RoPE table row counts before
+  calling the wrapper.
 - Inputs are read-only. A fresh output is allocated; cache storage is outside
   this operator.
 - `custom_kv_rmsnorm_rope` in `attention/sfa_v1.py` calls
@@ -54,9 +54,9 @@
 
 ## Test Cases
 
-The test covers 1/16/17/128-token decode, fallback at 129 tokens, padded table
-row strides, invalid dtype/layout and read-only inputs. Arithmetic uses the BF16
-criteria: at least 99% of elements satisfy `atol=rtol=2**-6`, and maximum
+DeviceOperator tests cover 1/16/17/128-token decode and fallback at 129 tokens.
+Direct wrapper tests cover padded table row strides and read-only inputs.
+Arithmetic uses the BF16 criteria: at least 99% of elements satisfy `atol=rtol=2**-6`, and maximum
 absolute error is at most 1. The retained original cases require exact equality.
 Graph replay checks updated key inputs at 12, 16 and 128 tokens.
 
@@ -64,14 +64,18 @@ Graph replay checks updated key inputs at 12, 16 and 128 tokens.
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_k_rope.py
 ```
 
+CPU tests in `tests/ut/attention/test_mistral_fusion_defaults.py` verify
+that unsupported inputs bypass the fused wrapper.
+
 ## Example
+
+Call the wrapper directly only for inputs that satisfy the constraints above.
+Use `DeviceOperator` for automatic fallback.
 
 ```python
 from vllm_ascend.ops.triton.mistral.mla_k_rope import slice_k_rope
 
 key_pe = slice_k_rope(kv, cos, sin)
-if key_pe is None:
-    key_pe = existing_key_rope_path(kv, cos, sin)
 ```
 
 ## Validation results

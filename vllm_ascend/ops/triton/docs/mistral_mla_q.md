@@ -3,8 +3,7 @@
 ## Description
 
 - **Function**: `ssmax_split_rope` prepares the content and RoPE query lanes
-  for Mistral Large 4 BF16 decode. Unsupported inputs return `None` so the
-  attention implementation can use its ordinary path.
+  for Mistral Large 4 BF16 decode.
 - **Formula**: with BF16 rounding `R`, SSMax is
   `scale = R(R(R(log(position + 1)) * R(slope)) + R(bias))`. The content output is
   `R(q_content * scale)`. The RoPE output first rounds the rotated raw query,
@@ -35,9 +34,9 @@
   ordinary attention path and are not rotated.
 - The wrapper allocates both outputs and does not modify its inputs.
 - Inputs contain finite values. The caller supplies contiguous BF16 or FP32
-  SSMax vectors. The model computes log positions in FP32. The wrapper checks
-  query and rotary eligibility and returns `None` when the native fallback
-  is needed.
+  SSMax vectors. The model computes log positions in FP32. The A5 adaptor
+  checks the token and head counts, query layout and both rotary tables
+  before calling the wrapper.
 - `AscendMistralMLAAttention._prepare_sfa_query` passes the projection and
   optional SSMax inputs to `DeviceOperator.mistral_mla_query`. The A5 adaptor
   selects fusion for eligible decode queries and prepares both query lanes
@@ -63,9 +62,10 @@
 ## Test Cases
 
 The test compares both outputs exactly against RoPE followed by upstream SSMax
-at supported decode sizes through 16 tokens. It checks fallback at 17 tokens. Additional
-cases cover local head counts 8/16/32/64 and the one-head boundary, BF16/FP32
-scaling inputs, padded table row strides, input immutability and invalid inputs.
+through `DeviceOperator` for fused batches of 1 and 16 tokens and native
+batches of 17 and 128 tokens. Direct wrapper tests cover local head counts
+of 1, 8, 16, 32 and 64, BF16/FP32 scaling inputs, padded table row strides
+and input immutability.
 These arithmetic cases apply both BF16 criteria: at least 99% of elements within
 `atol=rtol=2**-6`, and maximum absolute error at most 1.
 Graph replay cases update query, key and log-position inputs between replays.
@@ -79,14 +79,18 @@ graph-padding rows are covered by `tests/ut/models/test_mistral_large4.py`.
 Full-model accuracy and end-to-end performance require separate Ascend
 validation; single-operator tests do not establish those results.
 
+CPU tests in `tests/ut/attention/test_mistral_fusion_defaults.py` verify
+that unsupported inputs bypass the fused wrapper.
+
 ## Example
+
+Call the wrapper directly only for inputs that satisfy the constraints above.
+Use `DeviceOperator` for automatic fallback.
 
 ```python
 from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
 
-prepared = ssmax_split_rope(query, log_positions, slope, bias, cos, sin)
-if prepared is not None:
-    q_content, q_rope = prepared
+q_content, q_rope = ssmax_split_rope(query, log_positions, slope, bias, cos, sin)
 ```
 
 ## Validation results

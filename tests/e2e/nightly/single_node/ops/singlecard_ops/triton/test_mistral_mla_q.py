@@ -12,6 +12,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.mistral_fusion_test
     ssmax_reference,
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
 
@@ -52,15 +53,21 @@ def test_mla_query_matches_upstream_ssmax(tokens):
     cos = angles.cos().repeat(1, 1, 1, 2).bfloat16()
     sin = angles.sin().repeat(1, 1, 1, 2).bfloat16()
 
-    actual_query = ssmax_split_rope(query, log_positions, scaling.s, scaling.b, cos, sin)
-    if tokens > 16:
-        assert actual_query is None
-        return
-
     expected_query = query.clone()
     expected_query[..., 64:] = torch_npu.npu_interleave_rope(query[..., 64:].unsqueeze(2), cos, sin).squeeze(2)
     expected_nope, expected_query_pe = scaling(expected_query, log_positions).split(64, dim=-1)
-    assert actual_query is not None
+    actual_query = DeviceOperator.mistral_mla_query(
+        query,
+        log_positions,
+        scaling.s,
+        scaling.b,
+        cos,
+        sin,
+        qk_nope_head_dim=64,
+        qk_rope_head_dim=64,
+        use_rope=True,
+        decode_only=True,
+    )
     torch.testing.assert_close(actual_query[0], expected_nope, rtol=0, atol=0)
     torch.testing.assert_close(actual_query[1], expected_query_pe, rtol=0, atol=0)
 
@@ -70,46 +77,10 @@ def test_mla_query_layouts_and_input_immutability(tokens, heads, scalar_dtype, p
     args = mla_inputs(tokens, heads, scalar_dtype, padded)
     snapshots = tuple(x.clone() for x in args)
     actual = ssmax_split_rope(*args)
-    assert actual is not None
     for value, expected in zip(actual, mla_reference(*args)):
         assert_bf16_accuracy(value, expected)
         assert value.is_contiguous()
     torch.testing.assert_close(args, snapshots, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "kind",
-    [
-        "empty",
-        "too_many_tokens",
-        "query_dtype",
-        "query_layout",
-        "rope_shape",
-        "cos_stride",
-        "sin_stride",
-    ],
-)
-def test_mla_query_fallback_preserves_inputs(kind):
-    query, logs, slope, bias, cosine, sine = mla_inputs(17 if kind == "too_many_tokens" else 3, 8, torch.float32, False)
-    if kind == "empty":
-        query = query[:0]
-    elif kind == "query_dtype":
-        query = query.half()
-    elif kind == "query_layout":
-        shape = query.shape
-        query = query.transpose(0, 1).contiguous().transpose(0, 1)
-        assert query.shape == shape and not query.is_contiguous()
-    elif kind == "rope_shape":
-        cosine = cosine[..., :32]
-    elif kind == "cos_stride":
-        cosine = torch.cat((cosine, cosine), dim=-1)[..., ::2]
-    elif kind == "sin_stride":
-        sine = torch.cat((sine, sine), dim=-1)[..., ::2]
-    args = (query, logs, slope, bias, cosine, sine)
-    snapshots = [x.clone() for x in args]
-    assert ssmax_split_rope(*args) is None
-    for value, snapshot in zip(args, snapshots):
-        torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("tokens", [12, 16])
@@ -122,7 +93,6 @@ def test_mla_query_graph_replay_reads_updated_inputs(tokens):
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         actual = ssmax_split_rope(*args)
-    assert actual is not None
     for delta in (0.25, -0.5):
         query.add_(delta)
         logs.add_(delta)
