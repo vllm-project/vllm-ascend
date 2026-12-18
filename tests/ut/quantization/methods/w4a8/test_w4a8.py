@@ -462,7 +462,10 @@ class TestAscendW4A8DynamicFusedMoEEpFalseDpTp(TestBase):
         )
         with (
             patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", return_value=mock_vllm_config),
-            patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size", return_value=tp_size),
+            patch(
+                "vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size",
+                return_value=tp_size,
+            ),
             patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_mc2_group"),
             patch("torch.distributed.get_rank", return_value=0),
         ):
