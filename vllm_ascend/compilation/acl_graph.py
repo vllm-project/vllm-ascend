@@ -5,25 +5,22 @@ import dataclasses
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
 
 import torch
-import torch_npu
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphOptions
-from vllm.compilation.monitor import validate_cudagraph_capturing_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.forward_context import BatchDescriptor, get_forward_context
+from vllm.forward_context import BatchDescriptor, get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.platforms import current_platform
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
-from ..utils import super_kernel_scope, use_updatable_graph, weak_ref_tensors
+from ..utils import super_kernel_scope, weak_ref_tensors
 from .updatable_graph import (
     ContextSource,
     SharedSource,
@@ -31,6 +28,8 @@ from .updatable_graph import (
 )
 
 _acl_graph_wrappers: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
 _STREAM_RESOURCE_ERROR_CODE = "207008"
 _STREAM_RESOURCE_ERROR_MARKERS = (
     "insufficient_stream_resources",
@@ -66,6 +65,10 @@ class ACLGraphEntry:
 class ACLGraphWrapper:
     """Wraps a runnable to add acl graph capturing and replaying ability. And
     provide attribute access to the underlying `runnable` via `__getattr__`.
+
+    Calls without a forward context invoke the runnable directly, bypassing
+    this wrapper's capture/replay. Device operations still participate in an
+    already-active outer capture.
 
     The workflow of this wrapper in the aclgraph dispatching is as follows:
     1. At initialization, a runtime mode is assigned to the wrapper (FULL or
@@ -129,16 +132,6 @@ class ACLGraphWrapper:
         self.draft_model_metadata: list[dict[str, Any]] = []
         _acl_graph_wrappers.add(self)
 
-    def set_update_stream(self, update_stream):
-        self.update_stream = update_stream
-
-    def set_attn_backend(self, attn_backend):
-        self.attn_backend = attn_backend
-
-    def update_draft_model_metadata(self, draft_model_metadata: list[dict[str, Any]]):
-        # This has been prepared for the update full graph of MRV1.
-        self.draft_model_metadata = draft_model_metadata
-
     def __getattr__(self, key: str):
         # allow accessing the attributes of the runnable.
         if hasattr(self.runnable, key):
@@ -154,6 +147,10 @@ class ACLGraphWrapper:
         return self.runnable
 
     def __call__(self, *args, **kwargs):
+        if not is_forward_context_available():
+            # Standalone modules can run outside the model's forward context.
+            return self.runnable(*args, **kwargs)
+
         forward_context = get_forward_context()
         batch_descriptor = forward_context.batch_descriptor
         aclgraph_runtime_mode = forward_context.cudagraph_runtime_mode
@@ -180,9 +177,6 @@ class ACLGraphWrapper:
                 # shape. E.g. we only log it for the first subgraph in
                 # piecewise mode.
                 logger.debug("Capturing ACL graph (%s, %s)", self.runtime_mode.name, entry.batch_descriptor)
-            # validate that aclgraph capturing is legal at this point.
-            validate_cudagraph_capturing_enabled()
-
             input_addresses = [x.data_ptr() for x in args if isinstance(x, torch.Tensor)]
             entry.input_addresses = input_addresses
             aclgraph = UpdatableGraph()
@@ -244,21 +238,8 @@ class ACLGraphWrapper:
                     raise
 
             if self.enable_super_kernel:
-                aclgraph.super_kernel_optimize(
-                    optimize_options={
-                        "dcci_after_kernel_end": [".*"],
-                    },
-                )
+                aclgraph.super_kernel_optimize()
                 logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
-
-            # here we always use weak ref for the workspaces
-            # to save memory
-            global _graph_params
-            global _draft_graph_params
-            global _draft_graph_prefill_params
-            weak_ref_workspaces(_graph_params)
-            weak_ref_workspaces(_draft_graph_params)
-            weak_ref_workspaces(_draft_graph_prefill_params)
 
             # here we always use weak ref for the output
             # to save memory
@@ -294,7 +275,7 @@ class ACLGraphWrapper:
         need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
         if not self.enable_enpu and need_sync:
             torch.npu.current_stream().synchronize()
-        if self.runtime_mode == CUDAGraphMode.FULL and use_updatable_graph(self.attn_backend):
+        if self.runtime_mode == CUDAGraphMode.FULL and entry.aclgraph.tasks:
             self._updatable_graph_replay(forward_context, entry.aclgraph)
         else:
             entry.aclgraph.replay()
@@ -317,124 +298,3 @@ class ACLGraphWrapper:
         else:
             graph.replay()
             graph.update(self.update_stream, resolved_tasks)
-
-
-def weak_ref_workspaces(params):
-    if params is None:
-        return
-    for num_tokens in params.workspaces:
-        if params.workspaces[num_tokens] is None:
-            continue
-        params.workspaces[num_tokens] = weak_ref_tensors(params.workspaces[num_tokens])
-
-
-def update_full_graph_params(
-    attn_backend,
-    update_stream,
-    forward_context,
-    num_tokens,
-    vllm_config,
-    speculative_config=None,
-    draft_attn_metadatas=None,
-):
-    if use_updatable_graph(attn_backend):
-        return
-
-    # vLLM >= 0.27.1 (main) makes get_current_vllm_config() raise
-    # AssertionError outside set_current_vllm_config(); the SFA backend
-    # resolution in get_impl_cls() needs the config.
-    from vllm.config import set_current_vllm_config
-
-    with set_current_vllm_config(vllm_config):
-        impl_cls = attn_backend.get_impl_cls()
-        impl_cls.update_graph_params(
-            update_stream,
-            forward_context,
-            num_tokens,
-            vllm_config,
-            speculative_config,
-            draft_attn_metadatas=draft_attn_metadatas,
-        )
-
-
-@dataclass
-class GraphParams:
-    events: dict[int, list[torch.npu.ExternalEvent]]
-    workspaces: dict[int, torch.Tensor]
-    handles: dict[int, list[torch_npu._C._NPUTaskGroupHandle]]
-    attn_params: dict[int, list[tuple]]
-
-
-_graph_params: GraphParams | None = None
-
-
-def set_graph_params(aclgraph_capture_sizes: list[int]):
-    global _graph_params
-    if _graph_params is not None:
-        raise ValueError("Graph parameters have already been set!")
-    _graph_params = GraphParams(
-        {size: [] for size in aclgraph_capture_sizes},
-        {size: None for size in aclgraph_capture_sizes},
-        {size: [] for size in aclgraph_capture_sizes},
-        {size: [] for size in aclgraph_capture_sizes},
-    )
-
-
-def update_graph_params_workspaces(num_tokens: int, workspace: torch.Tensor):
-    global _graph_params
-    if _graph_params is not None:
-        _graph_params.workspaces[num_tokens] = workspace
-
-
-def get_graph_params():
-    return _graph_params
-
-
-_draft_graph_params: GraphParams | None = None
-
-
-def set_draft_graph_params(aclgraph_capture_sizes: list[int]):
-    global _draft_graph_params
-    if _draft_graph_params is not None:
-        raise ValueError("DraftGraph parameters have already been set!")
-    _draft_graph_params = GraphParams(
-        {size: [] for size in aclgraph_capture_sizes},
-        {size: None for size in aclgraph_capture_sizes},
-        {size: [] for size in aclgraph_capture_sizes},
-        {size: [] for size in aclgraph_capture_sizes},
-    )
-
-
-def update_draft_graph_params_workspaces(num_tokens: int, workspace: Any):
-    global _draft_graph_params
-    if _draft_graph_params is not None:
-        _draft_graph_params.workspaces[num_tokens] = workspace
-
-
-def get_draft_graph_params():
-    return _draft_graph_params
-
-
-_draft_graph_prefill_params: GraphParams | None = None
-
-
-def set_draft_graph_prefill_params(aclgraph_capture_sizes: list[int]):
-    global _draft_graph_prefill_params
-    if _draft_graph_prefill_params is not None:
-        raise ValueError("DraftGraph preill parameters have already been set!")
-    _draft_graph_prefill_params = GraphParams(
-        {size: [] for size in aclgraph_capture_sizes},
-        {size: None for size in aclgraph_capture_sizes},
-        {size: [] for size in aclgraph_capture_sizes},
-        {size: [] for size in aclgraph_capture_sizes},
-    )
-
-
-def update_draft_graph_prefill_params_workspaces(num_tokens: int, workspace: Any):
-    global _draft_graph_prefill_params
-    if _draft_graph_prefill_params is not None:
-        _draft_graph_prefill_params.workspaces[num_tokens] = workspace
-
-
-def get_draft_graph_prefill_params():
-    return _draft_graph_prefill_params

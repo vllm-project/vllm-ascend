@@ -1,0 +1,9 @@
+pr: 25342
+entries:
+  - category: breaking
+    text: >-
+      The Ascend model-level `torch.compile` path now emits a startup deprecation
+      warning and is planned for removal in the next vLLM Ascend release.
+      Model compilation remains available in this release.
+      For supported workloads, set `VLLM_USE_BREAKABLE_CUDAGRAPH=1`
+      to try Breakable ACLGraph before upgrading.

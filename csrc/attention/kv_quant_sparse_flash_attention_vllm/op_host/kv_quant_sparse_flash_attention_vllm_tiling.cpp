@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include "../op_kernel/arch35/qsfa_a5_address_precompute.h"
 #include <map>
 #include <vector>
 #include <numeric>
@@ -31,6 +32,16 @@ using std::pair;
 using namespace ge;
 using namespace AscendC;
 namespace optiling {
+
+namespace {
+constexpr uint64_t KV_WORKSPACE_LIMIT_BYTES = 256ULL * 1024 * 1024;
+constexpr uint64_t MIN_KV_ROW_REUSE = 8;
+
+constexpr uint64_t PreparedKvRowBytes(uint32_t ropeHeadDim)
+{
+    return (512 + ropeHeadDim) * sizeof(uint16_t);
+}
+} // namespace
 
 inline std::string QSFAShapeToString(const gert::Shape &shape)
 {
@@ -404,7 +415,7 @@ void QSFAMlaTiling::InitParams()
     perfMode_ = QSFAPerfMode::V_TEMPLATE_MODE;
     coreNum_ = aicNum_;
 
-    // The kernel pads absent RoPE lanes internally; retain the original UB/workspace layout.
+    // Retain the existing UB/workspace capacity; arch22 no-RoPE computes 512 dimensions.
     headDimAlign_ = Align(MLA_NOPE_HEAD_DIM + MLA_ROPE_HEAD_DIM, BYTE_BLOCK);
     ZeroTensorProcess();
 }
@@ -469,6 +480,24 @@ void QSFAMlaTiling::Split()
 
 void QSFAMlaTiling::FillTilingBaseParamsMla()
 {
+    const auto &info = *qsfaInfo_;
+    const uint64_t physicalRows = static_cast<uint64_t>(info.totalBlockNum) * info.blockSize;
+    const uint64_t sparseReads = static_cast<uint64_t>(info.s1Size) * info.sparseBlockCount;
+    const uint64_t minSparseReads = MIN_KV_ROW_REUSE * physicalRows;
+    // Only prepare packed INT8 KV when reuse can amortize the extra GM traffic.
+    const bool prepareKv = info.npuArch == NpuArch::DAV_2201 &&
+        info.qLayout == QSFALayout::TND && info.kvLayout == QSFALayout::PA_BSND &&
+        info.inputQType == ge::DT_BF16 && info.inputKvType == ge::DT_INT8 &&
+        (info.ropeHeadDim == 0 || info.ropeHeadDim == 64) &&
+        info.n2Size == 1 && info.gSize == 64 && info.quantScaleRepoMode == 1 && info.keyQuantMode == 2 &&
+        info.tileSize == 128 && info.blockSize == 128 && info.sparseBlockSize == 1 &&
+        info.maxBlockNumPerBatch <= 256 && info.sparseBlockCount <= 2560 && sInnerSize_ == 512 &&
+        perfMode_ == QSFAPerfMode::V_TEMPLATE_MODE && physicalRows > 0 &&
+        physicalRows <= KV_WORKSPACE_LIMIT_BYTES / PreparedKvRowBytes(info.ropeHeadDim) &&
+        sparseReads >= minSparseReads;
+    tilingData_.baseParams.set_kvWorkspacePages(prepareKv ? info.totalBlockNum : 0U);
+    tilingData_.baseParams.set_kvWorkspaceMinReads(prepareKv ? static_cast<uint32_t>(minSparseReads) : 0U);
+
     tilingData_.baseParams.set_batchSize(qsfaInfo_->bSize);
     tilingData_.baseParams.set_seqSize(qsfaInfo_->s2Size);
     tilingData_.baseParams.set_qSeqSize(qsfaInfo_->s1Size);
@@ -554,12 +583,23 @@ void QSFAMlaTiling::GetWorkspaceSize()
         workspaceSize_ = libapiSize_;
         constexpr uint32_t TRIPLE_BUFFER_NUM = 3;
         constexpr uint32_t S2_BASE_SIZE = 128;            // S2轴基本块大小
-        constexpr uint32_t D_SIZE = 576;
+        const uint32_t dSize = qsfaInfo_->qHeadDim;
         auto ascendcPlatform = platform_ascendc::PlatformAscendC(qsfaInfo_->platformInfo);
         uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
         if (qsfaInfo_->gSize > 64) { // G大于64时核间切G，V0结果出核，需申请GM空间
-            workspaceSize_ += (S2_BASE_SIZE * D_SIZE * GetTypeSize(qsfaInfo_->inputQType) \
+            workspaceSize_ += (S2_BASE_SIZE * dSize * GetTypeSize(qsfaInfo_->inputQType) \
                 * TRIPLE_BUFFER_NUM * (aicNum >> 1));
+        }
+        const bool noRope = qsfaInfo_->dSizeVInput == qsfa_a5::kNoRopePackedBytes;
+        if (qsfaInfo_->kvLayout == QSFALayout::PA_BSND &&
+            qsfa_a5::SupportsAddressPrecomputeKv(qsfaInfo_->inputKvType == ge::DT_INT8,
+                qsfaInfo_->inputKvType == ge::DT_FLOAT8_E4M3FN, noRope) &&
+            qsfa_a5::CanPrecomputeAddresses(qsfaInfo_->blockSize, qsfaInfo_->maxBlockNumPerBatch,
+                qsfaInfo_->sparseBlockCount, qsfaInfo_->sparseMode,
+                qsfaInfo_->gSize > 64, noRope)) {
+            const uint64_t queryRows = qsfaInfo_->qLayout == QSFALayout::TND ? qsfaInfo_->s1Size :
+                static_cast<uint64_t>(qsfaInfo_->bSize) * qsfaInfo_->s1Size;
+            workspaceSize_ += qsfa_a5::PhysicalAddressTableBytes(queryRows, qsfaInfo_->sparseBlockCount);
         }
     } else {
         uint32_t mmResElemSize = 4;         // 4:fp32
@@ -589,11 +629,24 @@ void QSFAMlaTiling::GetWorkspaceSize()
         workspaceSize_ += 4 * 128 * 4 * (2 * actCoreNum); // 4:缓存有效mte2 size的长度 128:份数  4:512B对齐的长度  2:aiv核数
     }
 
+    workspaceSize_ += static_cast<uint64_t>(tilingData_.baseParams.get_kvWorkspacePages()) *
+                      qsfaInfo_->blockSize * PreparedKvRowBytes(qsfaInfo_->ropeHeadDim);
     CalcFDWorkSpace(actCoreNum);
 }
 
 void QSFAMlaTiling::CalcBlockDim()
 {
+    // Reduce idle launches on arch22 for both RoPE and no-RoPE paths.
+    if (qsfaInfo_->npuArch == NpuArch::DAV_2201) {
+        uint64_t taskNum = qsfaInfo_->s1Size;
+        if (qsfaInfo_->qLayout != QSFALayout::TND) {
+            taskNum = static_cast<uint64_t>(qsfaInfo_->bSize) * qsfaInfo_->s1Size;
+        }
+        if (taskNum > 0 && taskNum < usedCoreNum_) {
+            usedCoreNum_ = taskNum;
+            tilingData_.singleCoreParams.set_usedCoreNum(usedCoreNum_);
+        }
+    }
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(qsfaInfo_->platformInfo);
     auto aicNum = usedCoreNum_;
     auto aivNum = 2 * usedCoreNum_;
@@ -1256,19 +1309,10 @@ ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantShapeSizes() const
             "q_head_num must be divisible by kv_head_num."),
         return ge::GRAPH_FAILED);
 
-    if (isA5_) {
-        std::vector<uint32_t> gSizeSupportList = {1, 2, 4, 8, 16, 32, 48, 64, 128};
-        OP_CHECK_IF(std::find(gSizeSupportList.begin(), gSizeSupportList.end(), gSize_) == gSizeSupportList.end(),
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "group num", std::to_string(gSize_).c_str(),
-                "group num should be in 1, 2, 4, 8, 16, 32, 48, 64, 128."),
-            return ge::GRAPH_FAILED);
-    } else {
-        std::vector<uint32_t> gSizeSupportList = {1, 2, 4, 8, 16, 32, 64, 128};
-        OP_CHECK_IF(std::find(gSizeSupportList.begin(), gSizeSupportList.end(), gSize_) == gSizeSupportList.end(),
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "group num", std::to_string(gSize_).c_str(),
-                "group num should be in 1, 2, 4, 8, 16, 32, 64, 128."),
-            return ge::GRAPH_FAILED);
-    }
+    OP_CHECK_IF(gSize_ < 1U || gSize_ > 128U,
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "group num", std::to_string(gSize_).c_str(),
+            "group num should be in [1, 128]."),
+        return ge::GRAPH_FAILED);
 
     return ge::GRAPH_SUCCESS;
 }

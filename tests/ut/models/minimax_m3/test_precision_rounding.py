@@ -40,6 +40,11 @@ class TestM3Norm(unittest.TestCase):
                 self.assertTrue(torch.equal(x, before))
                 self.assertEqual(list(norm.state_dict()), ["weight"])
 
+    def test_mismatched_weight_device_fails_before_normalization(self):
+        norm = self.make_norm(torch.bfloat16)
+        with self.assertRaisesRegex(RuntimeError, "weight is on cpu, but input is on meta"):
+            norm(torch.empty(1, 64, device="meta", dtype=torch.bfloat16))
+
     def test_residual_rounding_and_inputs_unchanged(self):
         norm = self.make_norm(torch.bfloat16)
         x = torch.randn(5, 64, generator=torch.Generator().manual_seed(42)).bfloat16()

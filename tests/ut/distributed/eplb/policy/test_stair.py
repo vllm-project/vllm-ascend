@@ -451,7 +451,7 @@ class TestStairLoadStatistics(unittest.TestCase):
         current = np.array([[0, 1], [2, 3], [4, 5]])
         target = np.array([[2, 3], [0, 4], [1, 5]])
         expert_sources = [np.flatnonzero(np.any(current == expert, axis=1)).tolist() for expert in range(6)]
-        node_ids = np.zeros(3, dtype=np.int64)
+        node_ids: np.ndarray = np.zeros(3, dtype=np.int64)
 
         self.assertIsNone(StairEplbPolicy._migration_sources(current, target, 1, 1, expert_sources, node_ids))
         sources = StairEplbPolicy._migration_sources(current, target, 2, 1, expert_sources, node_ids)
@@ -506,7 +506,7 @@ class TestStairLoadStatistics(unittest.TestCase):
         target[:32] = 0
         target[41] = 1
         expert_sources = [np.where(current == expert)[0].tolist() for expert in range(42)]
-        node_ids = np.zeros(42, dtype=np.int64)
+        node_ids: np.ndarray = np.zeros(42, dtype=np.int64)
         node_ids[41] = 1
 
         sources = StairEplbPolicy._migration_sources(current, target, -1, -1, expert_sources, node_ids)
