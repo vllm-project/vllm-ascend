@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.models.qwen3 import Qwen3Attention
@@ -8,7 +10,7 @@ from vllm.model_executor.models.qwen3_vl import (
     pos_embed_interpolate_native,
 )
 
-from vllm_ascend.ops.rotary_embedding import AscendMRotaryEmbedding
+from vllm_ascend.ops.rotary_embedding import AscendApplyRotaryEmb, AscendMRotaryEmbedding
 from vllm_ascend.utils import enable_sp
 
 
@@ -85,6 +87,27 @@ def _fast_pos_embed_interpolate(self, grid_thw: list[list[int]]) -> torch.Tensor
 
 
 Qwen3_VisionTransformer.fast_pos_embed_interpolate = _fast_pos_embed_interpolate
+
+
+_original_rot_pos_emb = Qwen3_VisionTransformer.rot_pos_emb
+
+
+def _rot_pos_emb(self, grid_thw: Sequence[Sequence[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+    cos, sin = _original_rot_pos_emb(self, grid_thw)
+    # Only the standard Qwen3 blocks with the Ascend NeoX op consume full-width tables.
+    if type(self) is not Qwen3_VisionTransformer or not self.blocks:
+        return cos, sin
+    rotary = self.blocks[0].attn.apply_rotary_emb
+    if not isinstance(rotary, AscendApplyRotaryEmb) or not rotary.is_neox_style:
+        return cos, sin
+    if cos.shape[-1] * 2 != self.hidden_size // self.num_heads:
+        return cos, sin
+
+    # Eager execution and encoder graph replay both prepare these once per batch.
+    return torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
+
+
+Qwen3_VisionTransformer.rot_pos_emb = _rot_pos_emb
 
 
 def patch_qwen3_vl_moe_pp_layer_range():

@@ -803,7 +803,9 @@ class AscendApplyRotaryEmb(ApplyRotaryEmb):
         x, cos, sin, origin_shape, origin_dtype = self._pre_process(x, cos, sin)
 
         head_dim = x.shape[-1]
-        rotary_dim = cos.shape[-1] * 2
+        # Qwen3 vision shares full-width NeoX tables across encoder blocks.
+        expanded = self.is_neox_style and cos.shape[-1] == sin.shape[-1] == head_dim
+        rotary_dim = head_dim if expanded else cos.shape[-1] * 2
         if rotary_dim > head_dim:
             raise ValueError(f"rotary_dim ({rotary_dim}) must not exceed head_dim ({head_dim})")
 
@@ -816,10 +818,10 @@ class AscendApplyRotaryEmb(ApplyRotaryEmb):
                 output = torch.cat((output, x[..., rotary_dim:]), dim=-1)
             return self._post_process(output, origin_shape, origin_dtype)
 
-        # cos, sin: [seq_len, rotary_dim // 2]
         if self.is_neox_style:
-            cos = torch.cat((cos, cos), dim=-1)
-            sin = torch.cat((sin, sin), dim=-1)
+            if not expanded:
+                cos = torch.cat((cos, cos), dim=-1)
+                sin = torch.cat((sin, sin), dim=-1)
             rotary_mode = "half"
         else:
             # GPT-J/Kimi pairs adjacent dimensions and repeats each coefficient.
