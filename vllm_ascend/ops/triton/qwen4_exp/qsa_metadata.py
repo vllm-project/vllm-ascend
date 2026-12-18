@@ -46,6 +46,7 @@ def _build_qsa_token_metadata_kernel(
     token_idx = pid * TOKEN_BLOCK_SIZE + tl.arange(0, TOKEN_BLOCK_SIZE)
     store_mask = token_idx < num_tokens
     mapped = (token_idx < num_mapped_tokens) & (num_mapped_tokens > 0)
+    # Find the request that owns each token by searching the sorted query boundaries.
     search_token_idx = tl.minimum(token_idx, tl.maximum(num_mapped_tokens - 1, 0))
     request_idx = tl.zeros((TOKEN_BLOCK_SIZE,), tl.int32)
     for step in tl.range(0, num_search_steps):
