@@ -843,6 +843,31 @@ def test_v14e_quota_cooldown_uses_monotonic(monkeypatch):
     assert q.try_consume() is True
 
 
+def test_v14f_quota_cooldown_ignores_wall_clock_jump(monkeypatch):
+    """A forward wall-clock jump must not shorten the cooldown (monotonic clock).
+
+    With the old ``time.time()`` stamp, moving the clock forward by an hour
+    made the cooldown look expired; ``time.monotonic`` is immune to that, in
+    both directions (it can no longer be shortened *or* stretched by NTP).
+    """
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    wall = {"t": 1_700_000_000.0}
+    mono = {"t": 1000.0}
+    monkeypatch.setattr("vllm_ascend.observability.runtime_guard.state.time.time", lambda: wall["t"])
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.state.time.monotonic",
+        lambda: mono["t"],
+    )
+    q = DumpQuota(_quota_rc(max_times=5, cooldown=10.0))
+    assert q.try_consume() is True
+    wall["t"] += 3600.0  # NTP / manual clock jump forward
+    assert q.try_consume() is False
+    assert q.reject_reason() == "cooldown_active"
+    mono["t"] += 10.0  # only real elapsed time ends the cooldown
+    assert q.try_consume() is True
+
+
 # ---------------------------------------------------------------- V15 (P1-B'2)
 
 

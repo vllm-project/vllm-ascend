@@ -82,6 +82,7 @@ Throughput / µs budgets need Ascend hardware and are not gated here.
 | V12c2–c5 | — | logits_finite item_sync | Sync resolve-before-rewrite; async gate survives logits rewrite; `item_sync` bool validated; late stop-detect skip merges at resolve |
 | V13 | P0-2 | JSONC parsing | `//`, `/* */` comments + trailing commas accepted (string-aware) |
 | V14/14b | B'4 | DumpQuota | Atomic `try_consume` (cap + cooldown); blocked consume doesn't burn; `refund` |
+| V14e/14f | — | DumpQuota monotonic cooldown | Cooldown follows `time.monotonic` (inside → `cooldown_active`, past → allowed); a forward wall-clock jump does not shorten it |
 | V15/15b | B'2 | ReportWriter dedupe | `max_per_req` (default 1) + write-detect at cap; wave backoff (64,×2) between writes |
 | V16/16b | — | detector `clear_finished` | Per-req state (buf/history) fully dropped, no cross-request leaks |
 | V17 | B9 | spec_acceptance short batch | accepted shorter than req_ids: no IndexError |
