@@ -158,6 +158,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             "chunk_gated_delta_rule": {"side_effect": prefill},
             "gdn_recoverssm_verify": {"side_effect": lambda *args, **kwargs: args[6].clone()},
             "recurrent_gated_delta_rule": {"side_effect": lambda q, k, v, state, **kw: v.clone()},
+            "fused_recurrent_gated_delta_rule": {"side_effect": prefill},
             "causal_conv1d_fn": {"side_effect": lambda x, *args, **kw: x.clone()},
             "causal_conv1d_update": {"side_effect": lambda x, *args, **kw: x.clone()},
             "l2norm_fwd": {"side_effect": lambda x: x},
@@ -204,6 +205,23 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         torch.testing.assert_close(verify[2], b[decode_tokens])
     elif decode_tokens is None:
         mocks["recurrent_gated_delta_rule"].assert_not_called()
+    elif dtype == torch.float16:
+        mocks["recurrent_gated_delta_rule"].assert_not_called()
+        mocks["fused_recurrent_gated_delta_rule"].assert_called_once()
+        decode = mocks["fused_recurrent_gated_delta_rule"].call_args.kwargs
+        assert decode["initial_state"] is layer.kv_cache[1]
+        assert decode["inplace_final_state"]
+        torch.testing.assert_close(decode["beta"][0], expected_beta[decode_tokens])
+        torch.testing.assert_close(decode["g"][0], expected_g[decode_tokens])
+        if batch_kind == "mixed":
+            assert "num_accepted_tokens" not in decode
+            assert decode["ssm_state_indices"] is metadata.non_spec_state_indices_tensor
+            torch.testing.assert_close(decode["cu_seqlens"], torch.tensor([0, 1], dtype=torch.int32))
+        else:
+            conv = metadata.spec_decode_metadata.spec_causal_conv1d
+            assert decode["cu_seqlens"] is conv.query_start_loc
+            assert decode["num_accepted_tokens"] is conv.num_accepted_tokens
+            assert decode["ssm_state_indices"] is metadata.spec_state_indices_tensor
     else:
         mocks["recurrent_gated_delta_rule"].assert_called_once()
         decode = mocks["recurrent_gated_delta_rule"].call_args.kwargs
@@ -470,14 +488,22 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
     )
 
 
-@pytest.mark.parametrize("speculative,adaptive", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "speculative,adaptive,dtype",
+    [
+        (False, False, torch.float32),
+        (False, False, torch.float16),
+        (True, False, torch.float32),
+        (True, True, torch.float32),
+    ],
+)
 @pytest.mark.parametrize("recover", [False, True])
-def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):
+def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dtype):
     layer = _make_layer()
     layer.use_gdn_recoverssm = recover
     if recover:
         layer.kv_cache += (torch.empty(2, 1, 4, 5),)
-    packed = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    packed = torch.arange(24, dtype=dtype).reshape(4, 6)
     metadata = _make_mixed_metadata()
     metadata.num_prefills = 0
     metadata.num_prefill_tokens = 0
@@ -507,7 +533,9 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):
         conv_metadata.query_start_loc = torch.tensor([0, 1, 4], dtype=torch.int32)
         conv_metadata.num_accepted_tokens = torch.tensor([3, 2], dtype=torch.int32)
         metadata.spec_decode_metadata.actual_seq_lengths = torch.tensor([0, 1, 3], dtype=torch.int32)
-    output = torch.empty(4, 1, 2)
+    if not speculative:
+        metadata.non_spec_decode_metadata.causal_conv1d.query_start_loc = torch.arange(5, dtype=torch.int32)
+    output = torch.empty(4, 1, 2, dtype=dtype)
     context = ForwardContext(
         no_compile_layers={layer.prefix: layer},
         attn_metadata={layer.prefix: metadata},
@@ -526,9 +554,14 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):
         torch.testing.assert_close(q[0], packed[:, :2].reshape(4, 1, 2))
         torch.testing.assert_close(k[0], packed[:, 2:4].reshape(4, 1, 2))
         torch.testing.assert_close(v[0], packed[:, 4:].reshape(4, 1, 2))
-        assert kwargs["ssm_state_indices"] is metadata.spec_state_indices_tensor
-        assert kwargs["cu_seqlens"] is conv_metadata.query_start_loc
-        assert kwargs["num_accepted_tokens"].tolist() == [3, 2]
+        if speculative:
+            assert kwargs["ssm_state_indices"] is metadata.spec_state_indices_tensor
+            assert kwargs["cu_seqlens"] is conv_metadata.query_start_loc
+            assert kwargs["num_accepted_tokens"].tolist() == [3, 2]
+        else:
+            assert kwargs["ssm_state_indices"] is metadata.non_spec_state_indices_tensor
+            assert kwargs["cu_seqlens"] is metadata.non_spec_decode_metadata.causal_conv1d.query_start_loc
+            assert "num_accepted_tokens" not in kwargs
         return v.clone(), kwargs["initial_state"]
 
     def verify(
@@ -584,8 +617,9 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):
         AscendGatedDeltaNetAttention._forward_core(layer, packed, torch.zeros(4, 1), torch.zeros(4, 1), output)
     torch.testing.assert_close(output, packed[:, 4:].reshape(4, 1, 2))
     assert recovery.call_count == int(speculative and recover)
-    assert native.call_count == int(not speculative or (not recover and not adaptive))
-    assert upstream.call_count == int(speculative and adaptive and not recover)
+    expect_upstream = dtype == torch.float16 or (speculative and adaptive and not recover)
+    assert native.call_count == int(not expect_upstream and not (speculative and recover))
+    assert upstream.call_count == int(expect_upstream)
     if speculative:
         selected_conv = varlen_conv if adaptive else conv
         torch.testing.assert_close(

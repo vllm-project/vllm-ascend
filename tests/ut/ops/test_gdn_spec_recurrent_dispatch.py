@@ -16,8 +16,10 @@ from vllm_ascend.attention.gdn_attn_builder import (
 from .test_gdn_mixed_batch import _make_layer, _make_mixed_metadata
 
 
-@pytest.mark.parametrize(("window", "expect_upstream"), [(8, False), (9, False), (16, False)])
-def test_spec_recurrent_dispatches_by_window_width(window: int, expect_upstream: bool) -> None:
+@pytest.mark.parametrize("window", [4, 8, 9, 16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_spec_recurrent_dispatches_by_dtype_and_window(window: int, dtype: torch.dtype) -> None:
+    expect_upstream = dtype == torch.float16
     layer = _make_layer()
     metadata = _make_mixed_metadata()
     num_seqs = 2
@@ -54,8 +56,8 @@ def test_spec_recurrent_dispatches_by_window_width(window: int, expect_upstream:
         assert kwargs["num_accepted_tokens"] is num_accepted_tokens
         return v.clone(), kwargs["initial_state"]
 
-    packed = torch.zeros(num_tokens, 6)
-    output = torch.empty(num_tokens, 1, 2)
+    packed = torch.zeros(num_tokens, 6, dtype=dtype)
+    output = torch.empty(num_tokens, 1, 2, dtype=dtype)
     context = ForwardContext(
         no_compile_layers={layer.prefix: layer},
         attn_metadata={layer.prefix: metadata},

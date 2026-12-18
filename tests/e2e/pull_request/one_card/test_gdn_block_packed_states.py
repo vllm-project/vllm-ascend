@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare GDN updates on dense and block-interleaved mutable states."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -8,6 +10,7 @@ from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from fla_npu.ops.ascendc import recurrent_gated_delta_rule as native_recurrent_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 
+from vllm_ascend.attention.gdn import _fp16_recurrent_decode
 from vllm_ascend.attention.gdn_attn_builder import _build_actual_seq_lengths
 from vllm_ascend.models.qwen4_exp.cache_config import make_slab_view
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
@@ -144,6 +147,50 @@ def _reference_gdn_recurrent(q, k, v, g, beta, state, slots, lengths, accepted):
             state[slots[row, offset]] = h.to(state.dtype)
         start += length
     return output
+
+
+@pytest.mark.parametrize("mode", ["decode", "split", "spec"])
+def test_fp16_recurrent_updates_packed_states(states, mode):
+    """Check accepted slots, padding and mixed decode/prefill boundaries against FP32."""
+    _, _, ssm, _, reference_state = states
+    device = ssm.device
+    lengths = [1, 3] if mode == "spec" else [1, 1]
+    accepted = [4, 2] if mode == "spec" else [1, 1]
+    tokens = sum(lengths)
+    slots = torch.tensor([[8, 3, 1, 2, 0], [5, 4, 7, 6, 0], [0, 0, 0, 0, 0]], dtype=torch.int32, device=device)
+    q = torch.nn.functional.normalize(torch.randn((1, tokens, 4, 128), device=device), dim=-1).half()
+    k = torch.nn.functional.normalize(torch.randn((1, tokens, 4, 128), device=device), dim=-1).half()
+    v = torch.randn((1, tokens, 12, 128), dtype=torch.float16, device=device)
+    g = -torch.rand((1, tokens, 12), device=device)
+    beta = torch.rand((1, tokens, 12), dtype=torch.float16, device=device)
+    expected = _reference_gdn_recurrent(q, k, v, g, beta, reference_state, slots, lengths, accepted)
+    if mode == "spec":
+        output, _ = fused_recurrent_gated_delta_rule(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=ssm,
+            cu_seqlens=torch.tensor([0, 1, 4, 4], dtype=torch.int32, device=device),
+            ssm_state_indices=slots[:, :4],
+            num_accepted_tokens=torch.tensor([4, 2, 1], dtype=torch.int32, device=device),
+        )
+    else:
+        split = mode == "split"
+        starts = torch.tensor([0, 1, 2, 5 if split else 2], dtype=torch.int32, device=device)
+        metadata = SimpleNamespace(
+            num_decodes=2,
+            num_prefills=int(split),
+            non_spec_state_indices_tensor=slots[:, 0],
+            non_spec_decode_metadata=SimpleNamespace(causal_conv1d=SimpleNamespace(query_start_loc=starts)),
+        )
+        if split:
+            slots[2, 0] = 9
+            v = v.transpose(1, 2).contiguous().transpose(1, 2)
+        output = _fp16_recurrent_decode(q, k, v, g, beta, ssm, metadata)
+    torch.testing.assert_close(output, expected, rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(ssm, reference_state, rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.parametrize("states", [4, (4, torch.bfloat16)], indirect=True)
