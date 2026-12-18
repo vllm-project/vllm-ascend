@@ -294,7 +294,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp
     precision: int4
-    label: W4A8C8-mxfp (950DT PD)
+    label: W4A8C8 MXFP (950DT PD)
     vram_minimum_gb: 239
     supported_hardware: [ascend_950dt]
     supported_frontends: [python]
@@ -578,7 +578,7 @@ presets:
       `IFACE_NAME`. Prefill uses devices 0–7 and Decode uses devices 8–15.
 
   ascend_950dt_w4a8c8_pd:
-    label: 950DT W4A8C8-mxfp PD (two hosts)
+    label: 950DT W4A8C8 PD (two hosts)
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_w4a8c8_mxfp]
@@ -661,7 +661,7 @@ presets:
       Add `--ulimit memlock=-1` before the image name on both hosts.
       Prepare each host's own `/etc/hccl_rootinfo.json` and
       `/lib/route.conf` before launching the containers with read-only UB mounts.
-      Use the same W4A8C8-mxfp checkpoint revision and tokenizer
+      Use the same W4A8C8 checkpoint revision and tokenizer
       on both hosts. Confirm the runtime preserves MXFP8 KV scales during
       Mooncake V2 transfers. Check generated answers for repetition and
       accuracy with the procedure in section 5.5.4 before benchmarking.
@@ -1094,7 +1094,7 @@ presets:
       verify pool hits as described in section 5.9.
 
   ascend_950dt_memcache_pd:
-    label: 950DT W4A8C8-mxfp 1P1D MemCache
+    label: 950DT W4A8C8 1P1D MemCache
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_w4a8c8_mxfp]
@@ -1246,13 +1246,13 @@ presets:
       as described in section 5.8.
 
 notes:
-  - title: Use Mooncake for the 950DT W4A8C8-mxfp KV cache
+  - title: Use Mooncake for the 950DT W4A8C8 KV cache
     when:
       hardware: [ascend_950dt]
       strategies: [pd_cluster]
       variants: [ascend_w4a8c8_mxfp]
     body: >-
-      Select the 950DT W4A8C8-mxfp PD (two hosts) preset to use Ascend Router
+      Select the 950DT W4A8C8 PD (two hosts) preset to use Ascend Router
       and MooncakeConnectorV2. Avoid Baseline here. The v0.34.0rc1 Ascend
       backend rejects NIXL for this cache because it requires both the
       KV data and the MXFP8 scale tensors.
@@ -1285,15 +1285,14 @@ guide_sections:
 
     ### Prefill and Decode
 
-    Select the PD strategy and the matching preset after choosing W4A8,
-    A3 W4A8C8, or 950DT W4A8C8-mxfp. A checkpoint link alone can select a
-    colocated strategy.
+    Select the PD strategy and the matching preset after choosing W4A8
+    or W4A8C8. A checkpoint link alone can select a colocated strategy.
     The PD preset generates both workers and the Pull proxy.
     A2 and A3 use [W4A8 MTP](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp).
     On A2 use separate TP8 hosts with MooncakeConnectorV1. On A3 use
     MooncakeConnectorV2 with one host for TP8 Prefill and TP4 × DP2 Decode,
     or two hosts for TP16 Prefill and TP2 × DP8 Decode. The 950DT preset
-    uses [W4A8C8-mxfp](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp)
+    uses [W4A8C8 MXFP](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp)
     with MooncakeConnectorV2 on two hosts with TP8 Prefill and TP2 × DP4
     Decode. These presets fix MTP at three draft tokens.
 
@@ -1306,7 +1305,7 @@ guide_sections:
 
     The [pooled PD examples](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.5-397B-A17B.md#58-pooled-prefill-decode-disaggregation-950dt-products)
     in sections 5.8 and 5.9 describe the two hardware layouts. Select the corresponding
-    1P1D MemCache preset to reuse the two-host 950DT W4A8C8-mxfp, single-host A3 W4A8, or
+    1P1D MemCache preset to reuse the two-host 950DT, single-host A3 W4A8, or
     two-host A3 W4A8C8 layout. For 950DT, use the Prefill host for MetaService and
     keep layerwise prefetch enabled on Prefill only. The A3 W4A8C8 preset expects an
     existing pool prepared as described in section 5.9. On A3 use the same MegaMoE
