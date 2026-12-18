@@ -54,7 +54,7 @@ On each host, use `ip addr` or `ifconfig` to identify the host communication IP 
 
 Choose the tab for your hardware and run the commands on each participating host.
 
-The image tags below are fixed to the release that matches this guide. If your vLLM Ascend version differs, replace the tag with the one for your release; see [Using Docker](../../getting_started/installation.md#installation-prebuilt-image).
+Use the same image digest on all hosts of a distributed deployment. If your vLLM Ascend version differs, replace the tag with the one for your release; see [Using Docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 === "A2 series (W4A8)"
 
@@ -81,10 +81,10 @@ The image tags below are fixed to the release that matches this guide. If your v
 
 === "A3 series (W4A8)"
 
-    Run the following on each A3 host. Set the model path to the W4A8 checkpoint.
+    Set the model path to the W4A8 checkpoint on each A3 host. The nightly tag tracks the 0.35 release candidate branch.
 
     ```bash
-    export IMAGE="quay.io/ascend/vllm-ascend:minimax-m3.1-flash-a3-openeuler"
+    export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler"
     export CONTAINER_NAME=minimax_m31_flash
     export MODEL_DIR="<MINIMAX_M31_FLASH_W4A8_PATH>"
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
@@ -588,7 +588,7 @@ All Decode hosts use `DECODE_HEAD_IP` set to the D1 business IP and `DP_RPC_PORT
 
 Use one Prefill host and two hosts for the distributed Decode service (1P1D), each with all 16 NPUs and the W4A8 weights. Prefill uses DP1 × TP4 × PP4. Decode uses one global DP8 × TP4 × PP1 group across the two hosts: D1 runs global DP ranks 0–3 and D2 runs ranks 4–7, and each rank starts one TP4 replica on four local NPUs. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints. Use the same image and weights on all three hosts.
 
-The following values match the configurations in the Prefill and Decode scripts below and summarize the differences between the two roles.
+Use these defaults for direct PD and three-tier caching. For [4K Prefill](#a3-prefill-settings) and [128K Decode](#a3-decode-settings), apply the overrides on the indicated hosts before starting the services.
 
 | Parameter | Prefill | Decode |
 | --- | --- | --- |
@@ -599,12 +599,21 @@ The following values match the configurations in the Prefill and Decode scripts 
 | KV port | 24000 | 25000 + rank × 32 (D1); 26000 + local rank × 32 (D2) |
 | PP layer partition | 17,15,15,13 | — |
 | max-num-seqs | 16 | 128 per replica |
-| max-num-batched-tokens | 32768 | 2048 |
-| max-num-scheduled-tokens | 32768 | vLLM default |
-| long-prefill-token-threshold | 32768 | vLLM default |
-| gpu-memory-utilization | 0.86 | 0.92 |
+| max-num-batched-tokens | 16384 | 1024 |
+| max-num-scheduled-tokens | 16384 | vLLM default |
+| long-prefill-token-threshold | 16384 | vLLM default |
+| gpu-memory-utilization | 0.86 | 0.95 |
 | Execution mode | Eager | FULL_DECODE_ONLY with the default 512-token capture cap |
-| HCCL_BUFFSIZE (MB) | 2048 | 1024 |
+| HCCL_BUFFSIZE (MB) | 512 | 256 |
+| Target `--kv-cache-dtype` | `int8` | `int8` |
+| DSpark draft `kv_cache_dtype` | `bfloat16` | `bfloat16` |
+| Indexer DCP | Disabled | Enabled, interleave size `128` |
+| Dynamic EPLB redundant experts | 4 | 32 |
+| `enable_fused_mc2` | `3` | `3` |
+
+Use the W4A8 checkpoint with `fa_v.scale` tensors for INT8 KV caching (C8). Keep layers `0 1 2 57 58 59` in BF16 on all three hosts. For Indexer DCP, the `cann_ops_transformer` package on each Decode host must support `return_choice=2` in both `msa_index_score` and `msa_index_score_v2`.
+
+The A3 scripts use `M31_DRAFT_KV` and `M31_INDEXER_CP` as shell variables for `--speculative-config` and `--attention-config`. DSpark uses standard rejection sampling with seven draft tokens. Enable Indexer DCP only on D1 and D2, with the interleave size set to the KV block size of `128`.
 
 **950DT products deployment configuration**
 
@@ -895,6 +904,8 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
 
 === "A3 series (W4A8)"
 
+    Configure the scripts for your workload before starting P, D1 and D2. Each Decode script takes a local rank from `0` to `3`. The same local rank selects the same four NPU IDs on each host.
+
     **Prefill Node (P)**
 
     Save the following as `run_prefill.sh` on the Prefill node. The A3 Prefill and Decode scripts select CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and require `cann_ops_transformer` in every Prefill and Decode container.
@@ -911,15 +922,20 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
     KV_PORT=24000
     MAX_NUM_SEQS=16
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=32768
-    MAX_SCHEDULED_TOKENS=32768
-    LONG_PREFILL_TOKEN_THRESHOLD=32768
+    MAX_BATCHED_TOKENS=16384
+    MAX_SCHEDULED_TOKENS=16384
+    LONG_PREFILL_TOKEN_THRESHOLD=16384
     GPU_MEMORY_UTILIZATION=0.86
 
+    M31_DRAFT_KV=bfloat16
+    M31_INDEXER_CP=false
+
     # Fixed runtime configuration.
+    export VLLM_HOST_IP="$LOCAL_IP"
+    export PYTHONHASHSEED=0
     export VLLM_PP_LAYER_PARTITION=17,15,15,13
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=2048
+    export HCCL_BUFFSIZE=512
     export HCCL_IF_IP="$LOCAL_IP"
     unset HCCL_INTRA_ROCE_ENABLE
     export HCCL_OP_EXPANSION_MODE=AIV
@@ -935,13 +951,15 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
         --port "$SERVICE_PORT" \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --hf-overrides '{"architectures":["MiniMaxM3SparseForCausalLM"]}' \
-        --language-model-only \
+        --limit-mm-per-prompt '{"image":8,"video":0}' \
+        --enable-request-id-headers \
         --quantization ascend \
         --dtype bfloat16 \
         --tensor-parallel-size 4 \
         --pipeline-parallel-size 4 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{"num_redundant_experts":4,"window_size":200,"step_interval":200,"use_async":true}' \
         --distributed-executor-backend mp \
         --seed 1024 \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -950,16 +968,25 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
         --max-num-scheduled-tokens "$MAX_SCHEDULED_TOKENS" \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --block-size 128 \
-        --kv-cache-dtype bfloat16 \
+        --kv-cache-dtype int8 \
+        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "rejection_sample_method":"standard",
+            "enforce_eager":true,
+            "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
+        }' \
+        --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 1 \
         --enforce-eager \
         --long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD" \
         --additional-config '{
+            "eplb_config":{"mode":"dynamic","load_collection_phase":"all"},
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
@@ -972,31 +999,54 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
             "kv_role":"kv_producer",
             "kv_port":'"$KV_PORT"',
             "engine_id":"m31flash-p-dp0",
+            "kv_load_failure_policy":"fail",
             "kv_connector_extra_config":{
                 "use_ascend_direct":true,
+                "use_layerwise":false,
                 "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
                 "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
             }
         }'
     ```
 
-    **A3 Prefill with 4K inputs**
+    **A3 Prefill settings for 4K input**
+    {: #a3-prefill-settings }
 
-    For 4K inputs, set `MAX_BATCHED_TOKENS`, `MAX_SCHEDULED_TOKENS`, and `LONG_PREFILL_TOKEN_THRESHOLD` to `2048`. Replace the standalone `--enforce-eager` flag in `run_prefill.sh` with the following option to enable piecewise graph capture.
+    !!! note "4K input on P"
 
-    ```bash
-    --compilation-config '{"cudagraph_mode":"PIECEWISE","max_cudagraph_capture_size":2048}' \
-    ```
+        In `run_prefill.sh`, replace the three `16384` token limits with the following values. Keep `--enforce-eager` and leave both Decode scripts unchanged.
 
-    **A3 Prefill with 16K inputs**
-
-    For 16K inputs, set `MAX_BATCHED_TOKENS`, `MAX_SCHEDULED_TOKENS`, and `LONG_PREFILL_TOKEN_THRESHOLD` to `8192` in `run_prefill.sh`. These variables configure `--max-num-batched-tokens`, `--max-num-scheduled-tokens`, and `--long-prefill-token-threshold`, respectively.
+        ```bash
+        MAX_BATCHED_TOKENS=4096
+        MAX_SCHEDULED_TOKENS=4096
+        LONG_PREFILL_TOKEN_THRESHOLD=4096
+        ```
 
     Start the Prefill engine:
 
     ```bash
     nohup bash run_prefill.sh > prefill.log 2>&1 &
     ```
+
+    **A3 Decode settings for 128K input**
+    {: #a3-decode-settings }
+
+    !!! note "128K input tokens and 1K output tokens on D1 and D2"
+
+        In both `run_decode_d1.sh` and `run_decode_d2.sh`, replace the settings below before starting any Decode rank. Keep Prefill unchanged.
+
+        | Decode setting | Default | 128K input |
+        | --- | --- | --- |
+        | `MAX_NUM_SEQS` per DP engine | `128` | `28` |
+        | `MAX_BATCHED_TOKENS` | `1024` | `256` |
+        | `GPU_MEMORY_UTILIZATION` | `0.95` | `0.97` |
+        | `HCCL_BUFFSIZE` (MB) | `256` | `128` |
+
+        Replace `COMPILATION_CONFIG` with the following assignment. The largest graph covers 28 requests per DP engine with seven draft tokens each (`28 × (1 + 7) = 224`). Check the available KV cache capacity before increasing concurrency.
+
+        ```bash
+        COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[8,16,32,48,64,80,88,96,104,112,120,128,160,192,208,216,224]}'
+        ```
 
     **Decode Node 1 (D1, DP ranks 0–3)**
 
@@ -1010,18 +1060,29 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
     MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
-    DP_RANK=${1:-0}
+    LOCAL_RANK=${1:-}
+    if [[ ! "$LOCAL_RANK" =~ ^[0-3]$ ]]; then
+        echo "Usage: bash $0 <0|1|2|3>" >&2
+        exit 2
+    fi
+    DP_RANK=$LOCAL_RANK
     SERVICE_PORT=$((19200 + DP_RANK))
     DP_RPC_PORT=16920
     KV_PORT=$((25000 + DP_RANK*32))
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=2048
-    GPU_MEMORY_UTILIZATION=0.92
+    MAX_BATCHED_TOKENS=1024
+    GPU_MEMORY_UTILIZATION=0.95
+    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+
+    M31_DRAFT_KV=bfloat16
+    M31_INDEXER_CP=true
 
     # Fixed runtime configuration.
+    export VLLM_HOST_IP="$LOCAL_IP"
+    export PYTHONHASHSEED=0
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=1024
+    export HCCL_BUFFSIZE=256
     export HCCL_IF_IP="$LOCAL_IP"
     unset HCCL_INTRA_ROCE_ENABLE
     export HCCL_OP_EXPANSION_MODE=AIV
@@ -1036,13 +1097,15 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
         --port "$SERVICE_PORT" \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --hf-overrides '{"architectures":["MiniMaxM3SparseForCausalLM"]}' \
-        --language-model-only \
+        --limit-mm-per-prompt '{"image":8,"video":0}' \
+        --enable-request-id-headers \
         --quantization ascend \
         --dtype bfloat16 \
         --tensor-parallel-size 4 \
         --pipeline-parallel-size 1 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true}' \
         --distributed-executor-backend mp \
         --seed 1024 \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -1050,19 +1113,30 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --block-size 128 \
-        --kv-cache-dtype bfloat16 \
+        --kv-cache-dtype int8 \
+        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "rejection_sample_method":"standard",
+            "enforce_eager":false,
+            "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
+        }' \
+        --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$LOCAL_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --cp-kv-cache-interleave-size 128 \
+        --no-enable-batch-sharded-sampling \
+        --compilation-config "$COMPILATION_CONFIG" \
         --additional-config '{
+            "eplb_config":{"mode":"dynamic","load_collection_phase":"all"},
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
@@ -1075,8 +1149,10 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
             "kv_role":"kv_consumer",
             "kv_port":'"$KV_PORT"',
             "engine_id":"m31flash-d-dp'"$DP_RANK"'",
+            "kv_load_failure_policy":"fail",
             "kv_connector_extra_config":{
                 "use_ascend_direct":true,
+                "use_layerwise":false,
                 "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
                 "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
             }
@@ -1104,19 +1180,29 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     DECODE_HEAD_IP="<DECODE1_NODE_IP>"
-    LOCAL_RANK=${1:-0}
+    LOCAL_RANK=${1:-}
+    if [[ ! "$LOCAL_RANK" =~ ^[0-3]$ ]]; then
+        echo "Usage: bash $0 <0|1|2|3>" >&2
+        exit 2
+    fi
     DP_RANK=$((LOCAL_RANK + 4))
     SERVICE_PORT=$((19300 + LOCAL_RANK))
     DP_RPC_PORT=16920
     KV_PORT=$((26000 + LOCAL_RANK*32))
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=2048
-    GPU_MEMORY_UTILIZATION=0.92
+    MAX_BATCHED_TOKENS=1024
+    GPU_MEMORY_UTILIZATION=0.95
+    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+
+    M31_DRAFT_KV=bfloat16
+    M31_INDEXER_CP=true
 
     # Fixed runtime configuration.
+    export VLLM_HOST_IP="$LOCAL_IP"
+    export PYTHONHASHSEED=0
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=1024
+    export HCCL_BUFFSIZE=256
     export HCCL_IF_IP="$LOCAL_IP"
     unset HCCL_INTRA_ROCE_ENABLE
     export HCCL_OP_EXPANSION_MODE=AIV
@@ -1131,13 +1217,15 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
         --port "$SERVICE_PORT" \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --hf-overrides '{"architectures":["MiniMaxM3SparseForCausalLM"]}' \
-        --language-model-only \
+        --limit-mm-per-prompt '{"image":8,"video":0}' \
+        --enable-request-id-headers \
         --quantization ascend \
         --dtype bfloat16 \
         --tensor-parallel-size 4 \
         --pipeline-parallel-size 1 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true}' \
         --distributed-executor-backend mp \
         --seed 1024 \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -1145,19 +1233,30 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --block-size 128 \
-        --kv-cache-dtype bfloat16 \
+        --kv-cache-dtype int8 \
+        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "rejection_sample_method":"standard",
+            "enforce_eager":false,
+            "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
+        }' \
+        --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --cp-kv-cache-interleave-size 128 \
+        --no-enable-batch-sharded-sampling \
+        --compilation-config "$COMPILATION_CONFIG" \
         --additional-config '{
+            "eplb_config":{"mode":"dynamic","load_collection_phase":"all"},
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
@@ -1170,8 +1269,10 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
             "kv_role":"kv_consumer",
             "kv_port":'"$KV_PORT"',
             "engine_id":"m31flash-d-dp'"$DP_RANK"'",
+            "kv_load_failure_policy":"fail",
             "kv_connector_extra_config":{
                 "use_ascend_direct":true,
+                "use_layerwise":false,
                 "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
                 "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
             }
@@ -1870,7 +1971,7 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
 
     **1. Prefill node**
 
-    Save as `run_prefill.sh` alongside `mooncake.json`. The A3 Prefill and Decode pooling scripts select CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and require `cann_ops_transformer` in every Prefill and Decode container. Apply the same 4K and 16K input overrides from [Section 5.3](#53-pd-disaggregation-1p1d). For 16K inputs, set `MAX_BATCHED_TOKENS`, `MAX_SCHEDULED_TOKENS`, and `LONG_PREFILL_TOKEN_THRESHOLD` to `8192` in this script.
+    Save as `run_prefill.sh` alongside `mooncake.json`. The A3 Prefill and Decode pooling scripts select CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and require `cann_ops_transformer` in every Prefill and Decode container. For 4K inputs, apply the [A3 Prefill settings](#a3-prefill-settings) to this script.
 
     ```bash
     #!/usr/bin/env bash
@@ -1884,15 +1985,19 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
     KV_PORT=24000
     MAX_NUM_SEQS=16
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=32768
-    MAX_SCHEDULED_TOKENS=32768
-    LONG_PREFILL_TOKEN_THRESHOLD=32768
+    MAX_BATCHED_TOKENS=16384
+    MAX_SCHEDULED_TOKENS=16384
+    LONG_PREFILL_TOKEN_THRESHOLD=16384
     GPU_MEMORY_UTILIZATION=0.86
 
+    M31_DRAFT_KV=bfloat16
+    M31_INDEXER_CP=false
+
     # Fixed runtime configuration.
+    export VLLM_HOST_IP="$LOCAL_IP"
     export VLLM_PP_LAYER_PARTITION=17,15,15,13
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=2048
+    export HCCL_BUFFSIZE=512
     export HCCL_IF_IP="$LOCAL_IP"
     unset HCCL_INTRA_ROCE_ENABLE
     export HCCL_OP_EXPANSION_MODE=AIV
@@ -1925,13 +2030,15 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
         --port "$SERVICE_PORT" \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --hf-overrides '{"architectures":["MiniMaxM3SparseForCausalLM"]}' \
-        --language-model-only \
+        --limit-mm-per-prompt '{"image":8,"video":0}' \
+        --enable-request-id-headers \
         --quantization ascend \
         --dtype bfloat16 \
         --tensor-parallel-size 4 \
         --pipeline-parallel-size 4 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{"num_redundant_experts":4,"window_size":200,"step_interval":200,"use_async":true}' \
         --distributed-executor-backend mp \
         --seed 1024 \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -1940,16 +2047,25 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
         --max-num-scheduled-tokens "$MAX_SCHEDULED_TOKENS" \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --block-size 128 \
-        --kv-cache-dtype bfloat16 \
+        --kv-cache-dtype int8 \
+        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "rejection_sample_method":"standard",
+            "enforce_eager":true,
+            "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
+        }' \
+        --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 1 \
         --enforce-eager \
         --long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD" \
         --additional-config '{
+            "eplb_config":{"mode":"dynamic","load_collection_phase":"all"},
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
@@ -1969,6 +2085,7 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
+                            "use_layerwise": false,
                             "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
@@ -1988,7 +2105,7 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
 
     **2. First Decode node**
 
-    Save as `run_decode_d1.sh` alongside `mooncake.json`.
+    Save as `run_decode_d1.sh` alongside `mooncake.json`. For 128K inputs, apply the [A3 Decode settings](#a3-decode-settings) to both `run_decode_d1.sh` and `run_decode_d2.sh`. Keep the Mooncake Store configuration unchanged.
 
     ```bash
     #!/usr/bin/env bash
@@ -1998,18 +2115,28 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
     MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
-    DP_RANK=${1:-0}
+    LOCAL_RANK=${1:-}
+    if [[ ! "$LOCAL_RANK" =~ ^[0-3]$ ]]; then
+        echo "Usage: bash $0 <0|1|2|3>" >&2
+        exit 2
+    fi
+    DP_RANK=$LOCAL_RANK
     SERVICE_PORT=$((19200 + DP_RANK))
     DP_RPC_PORT=16920
     KV_PORT=$((25000 + DP_RANK*32))
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=2048
-    GPU_MEMORY_UTILIZATION=0.92
+    MAX_BATCHED_TOKENS=1024
+    GPU_MEMORY_UTILIZATION=0.95
+    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+
+    M31_DRAFT_KV=bfloat16
+    M31_INDEXER_CP=true
 
     # Fixed runtime configuration.
+    export VLLM_HOST_IP="$LOCAL_IP"
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=1024
+    export HCCL_BUFFSIZE=256
     export HCCL_IF_IP="$LOCAL_IP"
     unset HCCL_INTRA_ROCE_ENABLE
     export HCCL_OP_EXPANSION_MODE=AIV
@@ -2041,13 +2168,15 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
         --port "$SERVICE_PORT" \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --hf-overrides '{"architectures":["MiniMaxM3SparseForCausalLM"]}' \
-        --language-model-only \
+        --limit-mm-per-prompt '{"image":8,"video":0}' \
+        --enable-request-id-headers \
         --quantization ascend \
         --dtype bfloat16 \
         --tensor-parallel-size 4 \
         --pipeline-parallel-size 1 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true}' \
         --distributed-executor-backend mp \
         --seed 1024 \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -2055,19 +2184,30 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --block-size 128 \
-        --kv-cache-dtype bfloat16 \
+        --kv-cache-dtype int8 \
+        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "rejection_sample_method":"standard",
+            "enforce_eager":false,
+            "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
+        }' \
+        --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$LOCAL_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --cp-kv-cache-interleave-size 128 \
+        --no-enable-batch-sharded-sampling \
+        --compilation-config "$COMPILATION_CONFIG" \
         --additional-config '{
+            "eplb_config":{"mode":"dynamic","load_collection_phase":"all"},
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
@@ -2087,6 +2227,7 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
+                            "use_layerwise": false,
                             "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
@@ -2117,19 +2258,28 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     DECODE_HEAD_IP="<DECODE1_NODE_IP>"
-    LOCAL_RANK=${1:-0}
+    LOCAL_RANK=${1:-}
+    if [[ ! "$LOCAL_RANK" =~ ^[0-3]$ ]]; then
+        echo "Usage: bash $0 <0|1|2|3>" >&2
+        exit 2
+    fi
     DP_RANK=$((LOCAL_RANK + 4))
     SERVICE_PORT=$((19300 + LOCAL_RANK))
     DP_RPC_PORT=16920
     KV_PORT=$((26000 + LOCAL_RANK*32))
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=2048
-    GPU_MEMORY_UTILIZATION=0.92
+    MAX_BATCHED_TOKENS=1024
+    GPU_MEMORY_UTILIZATION=0.95
+    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+
+    M31_DRAFT_KV=bfloat16
+    M31_INDEXER_CP=true
 
     # Fixed runtime configuration.
+    export VLLM_HOST_IP="$LOCAL_IP"
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=1024
+    export HCCL_BUFFSIZE=256
     export HCCL_IF_IP="$LOCAL_IP"
     unset HCCL_INTRA_ROCE_ENABLE
     export HCCL_OP_EXPANSION_MODE=AIV
@@ -2161,13 +2311,15 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
         --port "$SERVICE_PORT" \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --hf-overrides '{"architectures":["MiniMaxM3SparseForCausalLM"]}' \
-        --language-model-only \
+        --limit-mm-per-prompt '{"image":8,"video":0}' \
+        --enable-request-id-headers \
         --quantization ascend \
         --dtype bfloat16 \
         --tensor-parallel-size 4 \
         --pipeline-parallel-size 1 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true}' \
         --distributed-executor-backend mp \
         --seed 1024 \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -2175,19 +2327,30 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --block-size 128 \
-        --kv-cache-dtype bfloat16 \
+        --kv-cache-dtype int8 \
+        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "rejection_sample_method":"standard",
+            "enforce_eager":false,
+            "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
+        }' \
+        --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --cp-kv-cache-interleave-size 128 \
+        --no-enable-batch-sharded-sampling \
+        --compilation-config "$COMPILATION_CONFIG" \
         --additional-config '{
+            "eplb_config":{"mode":"dynamic","load_collection_phase":"all"},
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
@@ -2207,6 +2370,7 @@ Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-dir
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
+                            "use_layerwise": false,
                             "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
