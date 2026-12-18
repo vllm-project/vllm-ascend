@@ -1467,7 +1467,7 @@ class _UnionConfig:
 
     bindings: tuple[tuple[str, int, weakref.ReferenceType[torch.Tensor]], ...]
     candidate_slots: int
-    geometry: tuple[int, int, int, str]
+    gbsa_metadata_config: tuple[int, int, int, str]
 
     def matches(self, context, layer_names: list[str]) -> bool:
         # MRV2 can replace a cache directly. Guard against tuple id reuse without retaining old pages.
@@ -1483,7 +1483,7 @@ class _UnionConfig:
 
 
 def _resolve_union_config(context, layer_names: list[str], candidate_slots: int) -> _UnionConfig | None:
-    geometry = None
+    gbsa_metadata_config = None
     bindings = []
     for index, name in enumerate(layer_names):
         member = context.get(name)
@@ -1495,14 +1495,14 @@ def _resolve_union_config(context, layer_names: list[str], candidate_slots: int)
         # C4/C8 restore preserves the page/head axes. Use the logical head dimension,
         # since the packed MXFP4 cache stores two values per byte.
         kv_heads, layout = resolve_qsa_kv_layout(cache[0])
-        current = (member.num_heads, kv_heads, member.head_dim, layout)
-        if geometry is not None and geometry != current:
+        layer_gbsa_metadata_config = (member.num_heads, kv_heads, member.head_dim, layout)
+        if gbsa_metadata_config is not None and gbsa_metadata_config != layer_gbsa_metadata_config:
             return None
-        geometry = current
+        gbsa_metadata_config = layer_gbsa_metadata_config
         bindings.append((name, id(cache), weakref.ref(cache[0])))
-    if geometry is None:
+    if gbsa_metadata_config is None:
         return None
-    return _UnionConfig(tuple(bindings), candidate_slots, geometry)
+    return _UnionConfig(tuple(bindings), candidate_slots, gbsa_metadata_config)
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -1666,7 +1666,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             compressed_metadata.seq_lens,
             main_metadata.block_table,
             candidate_slots=candidate_slots,
-            geometry=config.geometry if config is not None else None,
+            gbsa_metadata_config=config.gbsa_metadata_config if config is not None else None,
         )
         self._prepare_request_layout(layer, main_metadata, attn_metadata)
         prepared_metadata_ids.add(id(main_metadata))

@@ -194,7 +194,7 @@ def test_metadata_builder_uses_phase_flags_for_prefill(builder):
         (qsa.QSAMXFP4Spec, torch.uint8, (1, 1, 128, 128), "PA_BNBD"),
     ],
 )
-def test_union_schedule_reuses_geometry_only_while_bound(builder, monkeypatch, spec, dtype, shape, layout):
+def test_union_schedule_reuses_gbsa_metadata_config_only_while_bound(builder, monkeypatch, spec, dtype, shape, layout):
     builder.kv_cache_spec = Mock(spec=spec) if spec else None
     config = builder.vllm_config
     config.kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
@@ -239,7 +239,7 @@ def test_union_schedule_reuses_geometry_only_while_bound(builder, monkeypatch, s
         builder.prepare_step_metadata(metadata, list(layers), sum(lengths), set())
         return main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata
 
-    # Each step schedules its own groups, even when both layers reuse the same geometry.
+    # Each step schedules its own groups, even when both layers reuse the same GBSA metadata configuration.
     torch.testing.assert_close(prepare([9]), torch.tensor([[3, 3]], dtype=torch.int32))
     torch.testing.assert_close(prepare([3, 17]), torch.full((1, 4), 5, dtype=torch.int32))
     assert resolve.call_count == 2 and schedule.call_count == 2
