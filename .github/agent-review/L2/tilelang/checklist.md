@@ -56,6 +56,9 @@ finding to a changed line and a concrete input or execution path.
   supported. Otherwise, verify that the variants are bounded and documented.
   For each reachable graph bucket, verify a warmed key or a safe fallback.
   Trace a runtime call to the executable prepared during warmup.
+  Check that tests use compilation counts or traces to show that calls with
+  warmed keys trigger no new compilation. Include ACL Graph replay where
+  applicable.
   With the standard launcher, check that eager functions and lazy factories
   reuse the same JIT object and native cache entry as warmup. If the wrapper
   creates a JIT object per key, check whether each key selects a distinct

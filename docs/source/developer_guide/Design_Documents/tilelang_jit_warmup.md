@@ -172,7 +172,7 @@ A contiguous vector copy uses the same indexing for every length. With 128 threa
 
 This example assumes a worker has selected the device and verified TileLang support. Construct the wrapper once during worker-side initialization and share it across compatible callers. The wrapper defers the TileLang import until the first call to `kernel()` and reuses the resulting JIT object.
 
-The caller supplies a validated upper bound on the vector length for the device's launch and indexing limits. Use separate source and destination buffers.
+The caller supplies a validated upper bound on the vector length for the device's launch and indexing limits. At runtime, use separate source and destination buffers.
 
 ```python
 from dataclasses import dataclass
@@ -265,7 +265,7 @@ class CopyKernel(AscendTileLangJitKernel["CopyKernel.CompileKey"]):
         return (), (source, destination, dtype)
 ```
 
-The one-element descriptor supplies the rank and dtype without allocating storage. The explicit `dtype` argument selects the native specialization. The tensor length stays dynamic. The example uses `()` for `kernel_args` because every call goes to the same JIT object.
+Both arguments are contiguous vectors of the same dtype, so `warmup_inputs()` reuses the same one-element descriptor for `source` and `destination`. The descriptor allocates no storage. The explicit `dtype` argument selects the native specialization. The tensor length stays dynamic. The example uses `()` for `kernel_args` because every call goes to the same JIT object.
 
 ### Verify reuse and fallback
 
