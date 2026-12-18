@@ -56,6 +56,24 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     )
 
 
+def is_qwen_27b_gdn_target(config: "VllmConfig") -> bool:
+    """Match the dense Qwen3.8-27B GDN layout independently of checkpoint names."""
+    model = config.model_config
+    spec = config.speculative_config
+    if model is None or spec is None or model is getattr(spec, "draft_model_config", None):
+        return False
+    hf = getattr(model, "hf_text_config", None)
+    return (
+        getattr(spec, "method", None) in ("mtp", "qwen3_5_mtp")
+        and getattr(model, "architecture", None) in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM")
+        and getattr(hf, "model_type", None) == "qwen3_5_text"
+        and getattr(hf, "linear_num_key_heads", None) == 16
+        and getattr(hf, "linear_num_value_heads", None) == 48
+        and getattr(hf, "linear_key_head_dim", None) == 128
+        and getattr(hf, "linear_value_head_dim", None) == 128
+    )
+
+
 def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     spec = vllm_config.speculative_config
     num_spec = spec.num_speculative_tokens if spec is not None else 0

@@ -12,10 +12,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from tests.ut.model_executor.warmup.helpers import make_mock_worker
+from tests.ut.model_executor.warmup.helpers import make_mock_worker, make_registry
 from vllm_ascend.ops.tilelang import gdn_recoverssm as pkg
 from vllm_ascend.ops.tilelang.gdn_recoverssm import GDNRecoverSSMContract, resolve_tilelang_ops
+from vllm_ascend.ops.tilelang.gdn_recoverssm._jit import _GDNTileLangJitKernel
 from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import (
+    GenericCommitJitKernel,
     PlanJitKernel,
     StateCommitJitKernel,
     _default_commit_kernels,
@@ -159,3 +161,40 @@ def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
             torch.arange(batch + 1, dtype=torch.int32),
         )
     compiler.assert_not_called()
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_qwen_27b_registered_kernels_lower_with_dynamic_scalars(monkeypatch, tp):
+    tilelang = pytest.importorskip("tilelang")
+    monkeypatch.setattr(pkg, "HAS_TILELANG", True)
+    expected = {
+        ChunkedVerifyJitKernel: ["rows", "pages"],
+        PlanJitKernel: ["batch", "width", "table_stride0", "requests", "pages"],
+        CompactJitKernel: ["batch", "pages"],
+        StateCommitJitKernel: ["batch", "pages"],
+        GenericCommitJitKernel: ["batch", "pages"],
+    }
+
+    # Lower one real registration per wrapper without launching anything on device.
+    def lower_once(wrapper, jit_impl, args, kwargs):
+        tail = expected.pop(type(wrapper), None)
+        if tail is not None:
+            func = jit_impl.get_tir(*args, **kwargs)
+            assert [str(p.name) for p in func.params][-len(tail) :] == tail
+            assert tilelang.lower(func, target="ascend").kernel_source
+
+    monkeypatch.setattr(_GDNTileLangJitKernel, "launch", lower_once)
+    registry = make_registry()
+    hk, hv = 16 // tp, 48 // tp
+    layout = dict(
+        _WARMUP_KW,
+        checkpoint_stride=(hv * 16384, 16384, 128, 1),
+        replay_stride=(hv * 4 * 257, 4 * 257, 257, 1),
+        conv_channels=(2 * hk + hv) * 128,
+    )
+    with registry.activate():
+        for contract in (GDNRecoverSSMContract(hk, hv, "bfloat16"), GDNRecoverSSMContract(hk, hv, "float32")):
+            kernels = resolve_tilelang_ops(contract)
+            kernels.register_warmup(**layout)
+    registry.warmup()
+    assert not expected
