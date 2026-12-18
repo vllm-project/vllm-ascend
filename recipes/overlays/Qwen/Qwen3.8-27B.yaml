@@ -629,7 +629,9 @@ guide_sections:
     it. On A2, A3 and 950PR use W8A8; on A2 and A3 W8A8C8 adds the INT8 KV
     cache; on 950DT and 950PR 8x use the MXFP8 builds. BF16 is listed because
     it is the core recipe's base checkpoint, but the Ascend tutorial does not
-    validate a BF16 serving configuration.
+    validate a BF16 serving configuration. Spec Decoding uses the tutorial's
+    `qwen3_5_mtp` method on every Ascend profile; the builder labels that
+    method MTP.
 
     On A2 the three Preset entries are one per checkpoint: BF16 with the
     Python frontend, W8A8 at 133120 tokens, and W8A8C8 with TP2 and INT8 KV
