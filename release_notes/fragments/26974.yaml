@@ -1,0 +1,4 @@
+pr: 26974
+entries:
+  - category: bugfix
+    text: Runtime Guard config validation now treats dump.manual_dump null as disabled instead of silently arming a manual dump, rejects non-integer floats for report.max_prompt_token_ids / report.max_output_token_ids instead of truncating them, and rejects non-object actions.defaults at load time instead of crashing during incident action resolution.

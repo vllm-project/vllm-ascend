@@ -681,3 +681,130 @@ def test_loads_jsonc_escaped_quote_in_string():
 
     raw = r'{ "msg": "say \"hi\"", }'
     assert loads_jsonc(raw) == {"msg": 'say "hi"'}
+
+
+# ---- Regression: issue #26877 (dump.manual_dump null must mean disabled) ----
+
+
+def test_manual_dump_null_normalized_to_disabled():
+    from copy import deepcopy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import manual_dump_active, validate_runtime_config
+
+    data = deepcopy(_DEFAULTS)
+    data["dump"]["manual_dump"] = None
+    data["dump"]["auto_max_times"] = 2
+    # null must validate (no mutual-exclusion error) and normalize to off.
+    validate_runtime_config(data)
+    assert data["dump"]["manual_dump"] is False
+    assert manual_dump_active(data["dump"]["manual_dump"]) is False
+    # The hot-path helper itself must also treat raw None as disabled.
+    assert manual_dump_active(None) is False
+
+
+def test_manual_dump_null_startup_overlay_reports_off(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        startup_overlay={"dump": {"manual_dump": None}},
+    )
+    assert cfg.dump_enabled() is False
+    assert cfg.manual_dump_armed() is False
+    assert cfg.is_fully_off() is True
+
+
+def test_manual_dump_bool_and_watermark_behavior_unchanged():
+    from vllm_ascend.observability.runtime_config.config import manual_dump_active
+
+    assert manual_dump_active(True) is True
+    assert manual_dump_active(3) is True
+    assert manual_dump_active(False) is False
+    assert manual_dump_active(0) is False
+
+
+# ---- Regression: issue #26883 (report token-id limits reject truncated floats) ----
+
+
+@pytest.mark.parametrize("max_key", ["max_prompt_token_ids", "max_output_token_ids"])
+@pytest.mark.parametrize("bad_val", [2.7, True, False, "100", float("nan"), float("inf"), -1, -2.5])
+def test_report_token_id_limits_invalid_rejected(max_key: str, bad_val):
+    from copy import deepcopy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    data = deepcopy(_DEFAULTS)
+    data["report"][max_key] = bad_val
+    with pytest.raises(ValueError, match=f"report.{max_key}"):
+        validate_runtime_config(data)
+
+
+@pytest.mark.parametrize("max_key", ["max_prompt_token_ids", "max_output_token_ids"])
+@pytest.mark.parametrize("good_val, expected", [(0, 0), (4096, 4096), (4096.0, 4096)])
+def test_report_token_id_limits_valid_normalized_to_int(max_key: str, good_val, expected: int):
+    from copy import deepcopy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    data = deepcopy(_DEFAULTS)
+    data["report"][max_key] = good_val
+    validate_runtime_config(data)
+    assert data["report"][max_key] == expected
+    assert isinstance(data["report"][max_key], int)
+
+
+# ---- Regression: issue #26887 (actions.defaults must be an object) ----
+
+
+@pytest.mark.parametrize("bad_defaults", ["report", ["report"], 3, 2.5, True])
+def test_actions_defaults_non_object_rejected(bad_defaults):
+    from copy import deepcopy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    data = deepcopy(_DEFAULTS)
+    data["actions"]["defaults"] = bad_defaults
+    with pytest.raises(ValueError, match="actions.defaults"):
+        validate_runtime_config(data)
+
+
+def test_actions_defaults_bad_startup_overlay_falls_back(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        startup_overlay={"actions": {"defaults": "report"}},
+    )
+    # Bad overlay must fall back to defaults, not raise AttributeError later.
+    assert cfg.actions_default_on_trigger() == ["report"]
+
+
+def test_actions_defaults_bad_hot_reload_keeps_previous(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+        startup_overlay={"actions": {"defaults": {"on_trigger": ["report", "dump_kv"]}}},
+    )
+    cfg._reload_interval = 0.01  # UT: avoid waiting fixed 3s
+    assert cfg.actions_default_on_trigger() == ["report", "dump_kv"]
+    _write(cfg_path, {"actions": {"defaults": "report"}})
+    time.sleep(0.02)
+    assert cfg.reload(force=True) is False
+    assert cfg.actions_default_on_trigger() == ["report", "dump_kv"]
+    # A valid string on_trigger still works after a good reload.
+    _write(cfg_path, {"actions": {"defaults": {"on_trigger": "report"}}})
+    time.sleep(0.02)
+    assert cfg.reload(force=True) is True
+    assert cfg.actions_default_on_trigger() == ["report"]
