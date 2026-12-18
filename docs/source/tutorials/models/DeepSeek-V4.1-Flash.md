@@ -32,7 +32,7 @@ performance and used in the examples below. The 950DT examples use the
 official MXFP checkpoint.
 
 DeepSeek-V4.1-Flash is supported in **vLLM Ascend v0.30.0rc1 and later**.
-Starting with **vLLM Ascend v0.34.0rc1**, this guide includes configurations for
+Starting with **v0.34.0**, this guide includes configurations for
 Prefill EPLB, MegaMoE with shared-expert fusion, and layer-wise KV cache
 storage with Memcache on Prefill.
 This guide follows the deployment configurations on the vLLM Ascend
