@@ -1269,6 +1269,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if fused is not None:
             return fused
         else:
+            # TODO: Extend MLA query fusion to other NoPE/RoPE dimension splits.
             # Fall back for prefill, mixed or empty batches, NoPE, no SSMax or a split other than 64 + 64.
             # Fusion also requires contiguous BF16 Q with 1 to 16 tokens and 1 to 64 local heads.
             # Both RoPE tables must be BF16 with one row per token, width 64 and last stride 1.
@@ -1315,6 +1316,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if fused is not None:
             return fused
         else:
+            # TODO: Support KV layouts beyond the 512 + 64 split in fused key RoPE.
             # Fall back for eager or piecewise execution, prefill, mixed or empty batches,
             # non-E4M3 caches or KV dimensions other than 512 + 64. Fusion also requires
             # contiguous BF16 KV with 1 to 128 tokens and BF16 cos/sin with one row per token.
@@ -1346,6 +1348,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if fused is not None:
             return fused
         else:
+            # TODO: Extend indexer query fusion to head counts other than 32.
             # Query-only calls fall back. Fusion requires sparse C8 with an FP8 E4M3 cache,
             # 64-wide RoPE, unfused SSMax, PCP = DCP = 1 and all of the following inputs:
             # - Contiguous BF16 Q [T, 32, 128] with T > 0.
