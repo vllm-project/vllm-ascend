@@ -17,13 +17,12 @@
 # This file is a part of the vllm-ascend project.
 #
 import copy
-import inspect
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.v1.worker.gpu.spec_decode import init_speculator as init_upstream_speculator
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
@@ -93,34 +92,20 @@ def init_speculator(
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
 
     target_qualname = _UPSTREAM_TO_ASCEND_SPECULATOR.get(qualname)
-    if target_qualname is not None:
-        factory = cast(Callable[..., Any], resolve_obj_by_qualname(target_qualname))
-        if qualname in (_NGRAM_SPECULATOR_QUALNAME, _SUFFIX_SPECULATOR_QUALNAME):
-            if req_states is None:
-                method_name = "suffix" if qualname == _SUFFIX_SPECULATOR_QUALNAME else "n-gram"
-                raise ValueError(f"MRV2 {method_name} speculative decoding requires request states")
-            # Both speculators consume history maintained by MRV2
-            # postprocess through the current request states.
+    if qualname in (_NGRAM_SPECULATOR_QUALNAME, _SUFFIX_SPECULATOR_QUALNAME) and req_states is None:
+        method_name = "suffix" if qualname == _SUFFIX_SPECULATOR_QUALNAME else "n-gram"
+        raise ValueError(f"MRV2 {method_name} speculative decoding requires request states")
+
+    if target_qualname is not None and target_qualname != qualname:
+        factory = resolve_obj_by_qualname(target_qualname)
+        if qualname == _SUFFIX_SPECULATOR_QUALNAME:
             return factory(vllm_config, device, req_states)
         return factory(vllm_config, device)
 
-    custom_method = getattr(speculative_config, "custom_method", None)
-    if custom_method is not None:
-        from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
-
-        speculator_cls = resolve_obj_by_qualname(qualname)
-        if not (isinstance(speculator_cls, type) and issubclass(speculator_cls, BaseSpeculator)):
-            raise TypeError(
-                f"speculator_class '{qualname}' of {type(speculator_config).__name__} "
-                f"must be a subclass of {BaseSpeculator.__module__}."
-                f"{BaseSpeculator.__qualname__}."
-            )
-        factory = cast(Callable[..., Any], speculator_cls)
-        if "req_states" in inspect.signature(factory).parameters:
-            if req_states is None:
-                raise ValueError(f"MRV2 {custom_method} speculative decoding requires request states")
-            return factory(vllm_config, device, req_states=req_states)
-        return factory(vllm_config, device)
+    if target_qualname == qualname or speculative_config.custom_method is not None:
+        # The runner supplies request state. The upstream factory only forwards
+        # it to constructors that take it.
+        return init_upstream_speculator(vllm_config, device, cast("RequestState", req_states))
 
     raise NotImplementedError(
         f"Speculator class '{qualname}' (method='{speculative_config.method}') is not supported on Ascend MRV2 yet."

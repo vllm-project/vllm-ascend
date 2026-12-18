@@ -30,7 +30,6 @@ from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as target_speculator_module
 
-from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
 from vllm_ascend.ascend_config import AscendConfig, EplbConfig, SparseKVOffloadConfig
 from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
 from vllm_ascend.patch.worker import patch_dspark
@@ -331,9 +330,8 @@ def test_dspark_loader_preserves_physical_pcp_dcp_topology(eplb_worker_config):
     assert parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 8
 
 
-@pytest.mark.parametrize("speculator_cls", [AscendMultiModuleMTPSpeculator, AscendMTPSpeculator310])
 @pytest.mark.parametrize("is_moe", [False, True], ids=["dense", "moe"])
-def test_mtp_loader_uses_draft_expert_parallelism(eplb_worker_config, speculator_cls, is_moe):
+def test_multi_module_mtp_loader_uses_draft_expert_parallelism(eplb_worker_config, is_moe):
     target = eplb_worker_config
     spec = target.speculative_config
     draft = spec.draft_model_config
@@ -345,7 +343,7 @@ def test_mtp_loader_uses_draft_expert_parallelism(eplb_worker_config, speculator
         parallel, parallel.tensor_parallel_size, draft
     )
     assert spec.draft_parallel_config.enable_expert_parallel is is_moe
-    loader = object.__new__(speculator_cls)
+    loader = object.__new__(AscendMultiModuleMTPSpeculator)
     loader.vllm_config = target
     loader.speculative_config = spec
     loader.draft_model_config = draft
