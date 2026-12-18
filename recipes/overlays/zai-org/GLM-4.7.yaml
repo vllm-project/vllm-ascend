@@ -527,3 +527,213 @@ presets:
           LD_LIBRARY_PATH: '/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH'
           VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE: '1'
           VLLM_ASCEND_ENABLE_FUSED_MC2: '1'
+hardware_notes:
+  ascend_910c:
+    title: Quantized checkpoint requires a minimal config rewrite
+    body: >-
+      The ModelScope checkpoint `Eco-Tech/GLM-4.7-W8A8-floatmtp` ships a
+      `config.json` whose `quantization_config` lacks the `quant_method`
+      sub-key required by current engine versions; the original file is
+      rejected at startup on all image generations we tried (v0.23.0,
+      v0.30.0 and nightly; verified 2026-12-04). Serve the checkpoint with a
+      minimally rewritten `config.json` (weight shards stay byte-identical;
+      the quantization info lives in the checkpoint's
+      `quant_model_description.json`).
+
+meta:
+  date_updated: "2026-12-12"
+  # Ascend is the default variant on both profiles: selecting only the
+  # hardware lands on the tutorial's checkpoint, not on the GPU variants
+  # pinned above for installability only.
+  default_variant:
+    ascend_910c: ascend_w8a8_floatmtp
+    ascend_910b: ascend_w8a8_floatmtp
+  hardware:
+    # The first-party runs used nightly-main-a3 (single node) and v0.23.0-a3
+    # (PD), not the pinned v0.23.0.post1-a3 image; that image has not been
+    # re-validated end-to-end, so this profile is declared supported rather
+    # than verified (Qwen3.5-397B-A17B overlay precedent).
+    ascend_910c: supported
+    # The A2 lane (tutorial section 5.2, dual Atlas 800 A2 nodes) is
+    # transcribed from the tutorial and rendering-verified; it has not been
+    # validated end-to-end on A2 hardware.
+    ascend_910b: supported
+
+notes:
+  - title: Use the W8A8 MTP float (ASCEND) variant
+    when: { hardware: [ascend_910c, ascend_910b] }
+    body: |
+      The default / fp8 / nvfp4 checkpoints above are GPU/ROCm checkpoints
+      that are not validated on Ascend (they are pinned to an Ascend image
+      for installability only). The deployment to use on either Ascend
+      profile is the **W8A8 MTP float (ASCEND)** variant (DP2 x TP8 + MTP),
+      the default variant on both; on the ascend_910c profile the same
+      checkpoint serves the PD preset below.
+  - title: Version axes differ between the base recipe and the Ascend image
+    when: { hardware: [ascend_910c, ascend_910b] }
+    body: |
+      The base recipe's `min_vllm_version` (0.24.0) is the upstream vLLM
+      release floor for the BF16 checkpoint on NVIDIA GPUs. The pinned
+      `v0.23.0.post1` images (vLLM 0.23.0) carry the `glm47` parsers per the
+      v0.23.0 tutorial; the accuracy figures in the guide were measured on
+      `nightly-main-a3` (single-node) and `v0.23.0-a3` (PD disaggregation).
+      The builder's Install header is driven by the base recipe's 0.24.0
+      floor and may therefore show a higher version than the pinned image.
+  - title: Two-node data parallel runs on Atlas 800 A2 (ascend_910b profile)
+    when: { hardware: [ascend_910b], strategies: [multi_node_tp_dp] }
+    body: |
+      The tutorial's dual-node lane (section 5.2) is documented on Atlas 800
+      A2 (64 GB x 8) nodes and is the **W8A8 MTP float two-node (A2)** preset
+      on the ascend_910b profile, applied by default on `multi_node_tp_dp`.
+      It has not been validated first-party. The lane pins its own served
+      name (`glm47`), port (8004) and `--max-model-len 140000` (the model's
+      native context is 133000; 140000 follows the tutorial's published
+      example), and the tutorial itself notes that earlier documentation
+      advises against multi-node deployment on the Atlas 800 A2 platform.
+      Picking **Baseline** drops the preset: the plain pool then runs without
+      the tutorial's network-identity variables and rendezvous port, and with
+      the variant's single-node serving values instead of the lane's own.
+  - title: Prefill/decode separation on Ascend 910C
+    when: { hardware: [ascend_910c], strategies: [pd_cluster] }
+    body: |
+      The **W8A8 MTP float PD (2P2D)** preset is applied by default on
+      `pd_cluster`: four Atlas 800 A3 nodes (one DP4 x TP8 prefill pool and
+      one DP8 x TP4 decode pool, each spanning two nodes) with Mooncake, per
+      tutorial section 5.3 — which runs its two prefill nodes as independent
+      DP2 x TP8 replica groups; the preset runbook lists the rendering
+      differences. Picking **Baseline** drops the preset and renders the
+      base recipe's generic topology (NixlConnector KV transfer behind a
+      vLLM router), which is not the tutorial's route. The first-party run
+      followed the tutorial's per-node launcher scripts (launch_online_dp.py
+      / run_dp_template.sh) and its request proxy on the prefill master
+      node; the images it used are listed in the guide's accuracy reference.
+
+guide_sections:
+  ascend: |
+    ### Huawei Ascend 910C (Atlas 800 A3)
+
+    The [official tutorial](https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/GLM4.x.html)
+    deploys GLM-4.7 on one Atlas 800 A3 node (16 x 64 GB NPUs) with DP2 x
+    TP8 and MTP speculative decoding, and documents a two-node Atlas 800 A2
+    lane (section 5.2) and a four-node 2P2D PD disaggregation lane
+    (section 5.3) in the same tutorial. The builder carries all three as
+    presets, each applied by default on its hardware and strategy (picking
+    Baseline drops it): **W8A8 MTP float single node (A3)** and **W8A8 MTP
+    float PD (2P2D)** on the ascend_910c profile, **W8A8 MTP float
+    two-node (A2)** on the ascend_910b profile.
+    The W8A8 MTP float (ASCEND) variant is the default variant on both
+    profiles; the inherited GPU/ROCm variants are not validated for Ascend.
+
+    - **Weights:** all three tiers serve `Eco-Tech/GLM-4.7-W8A8-floatmtp`
+      from ModelScope (100 files, about 378 GB) and require the minimal
+      `config.json` rewrite described in the hardware note.
+    - **Image:** `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3` on A3; the A2
+      lane uses the suffix-less `quay.io/ascend/vllm-ascend:v0.23.0.post1`.
+    - **Served name:** the single-node and PD lanes register `glm`; the A2
+      two-node lane pins `glm47` (per tutorial section 5.2).
+    - **MTP:** the quantized checkpoint ships float MTP heads; the launch
+      command enables 3-token MTP with `enforce_eager` enabled per the
+      tutorial spec config (the PD lane runs 1 token on prefill and 3 on
+      decode).
+
+    #### Launch command (single node)
+
+    ```bash
+    export HCCL_BUFFSIZE=512
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=1
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export VLLM_ASCEND_BALANCE_SCHEDULING=1
+    export VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE=1
+
+    vllm serve /path/to/GLM-4.7-W8A8-floatmtp \
+        --data-parallel-size 2 \
+        --tensor-parallel-size 8 \
+        --enable-expert-parallel \
+        --seed 1024 \
+        --served-model-name glm \
+        --max-model-len 133000 \
+        --max-num-batched-tokens 8192 \
+        --max-num-seqs 16 \
+        --quantization ascend \
+        --trust-remote-code \
+        --gpu-memory-utilization 0.9 \
+        --speculative-config '{"num_speculative_tokens": 3, "method":"mtp", "enforce_eager": true}' \
+        --compilation-config '{"cudagraph_capture_sizes": [1,2,4,8,16,32,64,128,256,512], "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+        --additional-config '{"enable_shared_expert_dp": true, "ascend_fusion_config": {"fusion_ops_gmmswigluquant": false}}'
+    ```
+
+    #### Two-node data parallel on Atlas 800 A2 (section 5.2 lane)
+
+    Two Atlas 800 A2 (64 GB x 8) nodes serve one DP2 pool at TP8 per node
+    (all 8 NPUs of each node). Both nodes export the four network-identity
+    variables (`HCCL_IF_IP=<local ip>` and
+    `GLOO_SOCKET_IFNAME`/`TP_SOCKET_IFNAME`/`HCCL_SOCKET_IFNAME=<nic name>`
+    from `ifconfig`) in addition to the single-node exports above. Node 0
+    serves on port 8004 with `--data-parallel-rpc-port 13389`; node 1 adds
+    `--headless` and `--data-parallel-start-rank 1` while pointing
+    `--data-parallel-address` at node 0. The lane adds `--enable-auto-tool-choice
+    --reasoning-parser glm45 --tool-call-parser glm47` and pins
+    `--max-model-len 140000` (the model's native context is 133000; 140000
+    follows the tutorial's published example). Send requests to node 0 on
+    port 8004 with `"model": "glm47"`. The tutorial itself notes that earlier
+    documentation advises against multi-node deployment on the Atlas 800 A2
+    platform, and this lane has not been validated first-party. The
+    **W8A8 MTP float two-node (A2)** preset (the default on the ascend_910b
+    profile) renders both node commands.
+
+    #### PD disaggregation (section 5.3 lane)
+
+    Four Atlas 800 A3 nodes in a 2P2D shape: two prefill nodes each running
+    an independent DP2 x TP8 replica group, and one decode pool of
+    DP8 x TP4 spanning two nodes (four DP ranks per node), with
+    MooncakeConnectorV1 KV transfer. Mooncake is a prerequisite (both roles
+    export the Mooncake `LD_LIBRARY_PATH` entry and `ASCEND_A3_ENABLE=1`).
+    The **W8A8 MTP float PD (2P2D)** preset (applied by default on
+    `pd_cluster`) renders the two pools; note:
+
+    - **Placeholders:** the pool commands carry `$PREFILL_NODE_1` /
+      `$DECODE_NODE_1` (each pool's first node IP, the rendezvous address),
+      `$PREFILL_NODE_2` / `$DECODE_NODE_2` (the second node's own IP, its
+      `HCCL_IF_IP`), `$PREFILL_DP_RPC_PORT` / `$DECODE_DP_RPC_PORT` (the
+      rendezvous ports) and `$IFACE_NAME` (the NIC owning the local IP), to
+      be substituted with each host's own values, as in the preset runbook.
+    - **Pool shape:** the tutorial runs the two prefill nodes as independent
+      DP2 x TP8 replica groups; the preset renders them as one DP4 x TP8 pool
+      spanning both nodes (KV metadata `prefill.dp_size` 4), and renders one
+      command per node for each pool (engine ports 8001 / 8002) where the
+      tutorial's launcher starts one engine per DP rank — see the preset
+      runbook.
+    - **KV transfer:** MooncakeConnectorV1; the tutorial's producer ports
+      are 30000 (prefill node 0) and 30100 (prefill node 1), folded to
+      30000 for the rendered prefill pool; the decode pool consumes on
+      port 30200.
+    - **MTP:** 1 speculative token on prefill (with `--enforce-eager`) and
+      3 on decode (FULL_DECODE_ONLY cudagraph with capture sizes
+      [1,2,4,6,8,10,12,14,16,18,20,24,26,28,30,32,64,128,256,512]).
+    - **Role environment:** prefill runs `HCCL_BUFFSIZE=256`; decode runs
+      `HCCL_BUFFSIZE=512` plus `TASK_QUEUE_ENABLE=1`,
+      `VLLM_ASCEND_ENABLE_FUSED_MC2=1` and
+      `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=480`.
+    - **Launcher scripts:** the tutorial orchestrates per-node DP ranks
+      with `launch_online_dp.py` / `run_dp_template.sh` (engines from
+      port 9300) and forwards requests through a load-balance proxy on
+      port 8000; send requests with `"model": "glm"`.
+
+    #### Accuracy reference
+
+    First-party gsm8k (AISBench, 1319 items, 4-shot CoT chat template via the
+    chat endpoint): single-node 97.04%
+    (`quay.io/ascend/vllm-ascend:nightly-main-a3`, 2026-11-24, batch 16,
+    max_out_len 65536, zero task failures); 4-node PD disaggregation
+    (2 prefill + 2 decode nodes, 12 engines, load-balance proxy,
+    `quay.io/ascend/vllm-ascend:v0.23.0-a3`, 2026-12-06, max_out_len 8192)
+    96.59% (1274/1319, zero empty responses; 3 items hit the output cap and
+    none of the three completed reasoning, so this figure is a lower bound).
+    A re-run of the PD leg with the output limit lowered to 4096 scored
+    96.51%. Both runs used images other than the pinned
+    `v0.23.0.post1-a3`, which has not been run end-to-end first-party. The
+    model repository's README self-reports 96.66% on a different engine
+    generation (conditions undisclosed) — close, not claimed as a
+    reproduction.
