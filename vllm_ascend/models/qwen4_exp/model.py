@@ -477,9 +477,7 @@ class AscendQwen4ExpForConditionalGeneration(
     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Greedy target tokens via the language model's local-argmax head."""
         language_model = self.language_model
-        return language_model.logits_processor.get_top_tokens(
-            language_model.lm_head, hidden_states
-        )
+        return language_model.logits_processor.get_top_tokens(language_model.lm_head, hidden_states)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
