@@ -88,7 +88,7 @@ features:
         args:
           - '--use-replayssm'
           - '--speculative-config'
-          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark-preview","num_speculative_tokens":3,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}'
+          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark","num_speculative_tokens":3,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}'
 
 hardware_notes:
   ascend_950dt:
@@ -280,7 +280,7 @@ presets:
       DECODE_NODE_8 to the data-network IPs, and IFACE_NAME to the network
       interface. Start P0 first; P1-P3 are headless and share P0:29501.
       P0 serves port 8000. Use the ModelScope target and
-      Inferact/Kimi-K3.1-Pro-DSpark-preview draft on every host.
+      the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on every host.
 
       Decode uses DP64 / TP1 / EP64 / DCP1 / PCP1 / PP1. Each host runs eight
       local DP ranks with external multi-port load balancing. Start D0 first,
@@ -657,7 +657,7 @@ presets:
       Set `IFACE_NAME` to the host's data interface.
 
       Use the [950DT target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp)
-      and the [DSpark preview draft](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) on all hosts.
+      and the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on all hosts.
       For a local target directory,
       mount it at the same container path on every host and use that path in each
       worker command.
@@ -665,7 +665,7 @@ presets:
       The selected variant uses ModelScope for the target checkpoint and
       mounts the ModelScope cache on every worker. Hub selection applies
       to the whole vLLM process, including external drafts and tokenizers.
-      The speculative configuration resolves `Inferact/Kimi-K3.1-Pro-DSpark-preview`
+      The speculative configuration resolves `Inferact/Kimi-K3.1-Pro-DSpark`
       through ModelScope as well.
 
       The four Prefill hosts form one PP4 instance with PCP8, TP1, DCP8,
@@ -1010,9 +1010,9 @@ guide_sections:
 
     Use the [platform-specific RC1 image](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Kimi-K3.1-Pro.html#41-docker-image-installation)
     on every host. The [Ascend tutorial](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L33-L54)
-    pairs [A3 W4A8](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
-    or [950DT W4A8 MXFP](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp)
-    with the same [DSpark draft](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview).
+    covers [A3 W4A8](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
+    and [950DT W4A8 MXFP](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp).
+    Use the [DSpark preview draft](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) on A3 and the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on 950DT.
     The direct commands resolve both checkpoints through ModelScope. To use
     local copies, mount them at identical paths on every node and update both
     the serve path and the draft `model` in `--speculative-config`.
