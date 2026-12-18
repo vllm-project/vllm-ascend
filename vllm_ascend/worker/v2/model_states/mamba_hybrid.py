@@ -157,6 +157,12 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 if len(mamba_block_sizes) == 1:
                     self.cache_config.mamba_block_size = mamba_block_sizes.pop()
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.recoverssm is not None:
+            from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm
+
+            # The V2 runner keeps the registry active across the entire upstream
+            # initialization. Mamba cache views now have their final strides.
+            prepare_gdn_recoverssm(self.vllm_config, kv_cache_config)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;

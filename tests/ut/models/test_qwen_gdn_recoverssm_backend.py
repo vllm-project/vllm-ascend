@@ -9,22 +9,24 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext, prepare_gdn_recoverssm
+from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as provider
 
 
-def _config(tp=8):
+def _config(tp=8, *, dense=False):
+    architecture = "Qwen3_5ForConditionalGeneration" if dense else "Qwen4ExpForConditionalGeneration"
     hf = NS(
-        model_type="qwen4_exp_text",
+        model_type="qwen3_5_text" if dense else "qwen4_exp_text",
         linear_num_key_heads=16,
-        linear_num_value_heads=64,
+        linear_num_value_heads=48 if dense else 64,
         linear_key_head_dim=128,
         linear_value_head_dim=128,
     )
     return NS(
-        model_config=NS(architecture="Qwen4ExpForConditionalGeneration", hf_text_config=hf, dtype=torch.bfloat16),
+        attention_config=NS(hisparse_config=None),
+        model_config=NS(architecture=architecture, hf_text_config=hf, dtype=torch.bfloat16),
         cache_config=NS(
             use_replayssm=True,
             mamba_cache_dtype="auto",
@@ -33,33 +35,45 @@ def _config(tp=8):
             enable_prefix_caching=True,
         ),
         parallel_config=NS(tensor_parallel_size=tp),
-        speculative_config=NS(num_speculative_tokens=3),
+        speculative_config=NS(num_speculative_tokens=3, method="mtp" if dense else None),
     )
 
 
+@pytest.mark.parametrize("dense,tp", [(False, 8), (True, 1), (True, 2)], ids=["qwen4", "27b-tp1", "27b-tp2"])
 @pytest.mark.parametrize(
     "device_type,has_tilelang",
-    [(AscendDeviceType.A5, True), (AscendDeviceType.A5, False), (AscendDeviceType.A2, True)],
+    [
+        (AscendDeviceType.A5, True),
+        (AscendDeviceType.A5, False),
+        (AscendDeviceType.A3, True),
+        (AscendDeviceType.A2, True),
+    ],
 )
-def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_tilelang):
+def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_tilelang, dense, tp):
+    """Warmup must see the final cache views exactly once per group on both model-state paths."""
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(provider, "HAS_TILELANG", has_tilelang)
-    cfg = _config()
-    conv = torch.empty(4, 6, 1536, dtype=torch.bfloat16)
-    checkpoint = torch.empty(4, 8, 128, 128, dtype=torch.bfloat16)
-    replay = torch.empty(4, 8, 4, 257)
+    cfg = _config(tp, dense=dense)
+    hk, hv = 16 // tp, (48 if dense else 64) // tp
+    conv = torch.empty(4, 6, (2 * hk + hv) * 128, dtype=torch.bfloat16)
+    checkpoint = torch.empty(4, hv, 128, 128, dtype=torch.bfloat16)
+    replay = torch.empty(4, hv, 4, 257)
     layer = NS(
         vllm_config=cfg,
         use_gdn_recoverssm=True,
         num_k_heads=16,
-        tp_size=8,
-        kv_cache=(conv.transpose(1, 2) if is_conv_state_dim_first() else conv, checkpoint, replay),
-        A_log=torch.zeros(8),
-        dt_bias=torch.zeros(8, dtype=torch.bfloat16),
+        tp_size=tp,
+        kv_cache=(),
+        A_log=torch.zeros(hv),
+        dt_bias=torch.zeros(hv, dtype=torch.bfloat16),
     )
-    cfg.compilation_config = NS(static_forward_context={"gdn": layer, "ple": NS()})
+    cfg.compilation_config = NS(static_forward_context={"gdn": layer, "full_attn": NS()})
     cfg.scheduler_config = NS(max_num_seqs=16)
     tilelang, triton = Mock(), Mock()
     resolve = Mock(return_value=tilelang)
@@ -69,15 +83,23 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
     monkeypatch.setattr(provider, "prepare_commit_plan", triton.plan)
     monkeypatch.setattr(provider, "compact_conv_state", triton.compact)
     monkeypatch.setattr(provider, "_tilelang_ops", lru_cache(provider._tilelang_ops.__wrapped__))
+
+    def bind_pages(self, kv_cache_config, block_tables):
+        layer.kv_cache = (conv.transpose(1, 2) if is_conv_state_dim_first() else conv, checkpoint, replay)
+
+    monkeypatch.setattr(MambaHybridModelState, "initialize_kv_cache", bind_pages)
+    state = object.__new__(AscendMambaHybridModelState if dense else AscendQwen4ExpModelState)
+    state.vllm_config = cfg
+    state.recoverssm = Mock()
     # Main stores the block size on the group, vLLM 0.34 on its spec.
     for group in (NS(block_size=1024), NS(kv_cache_spec=NS(block_size=512))):
-        group.layer_names = ["gdn", "ple"]
-        prepare_gdn_recoverssm(cfg, NS(kv_cache_groups=[group]))
+        group.layer_names = ["gdn", "full_attn"]
+        state.initialize_kv_cache(NS(kv_cache_groups=[group], hisparse_host_num_blocks=None), Mock())
 
-    packed = torch.empty(1, 4, 12, 128, dtype=torch.bfloat16)
-    q, k, v = packed.split((2, 2, 8), dim=2)
+    packed = torch.empty(1, 4, 2 * hk + hv, 128, dtype=torch.bfloat16)
+    q, k, v = packed.split((hk, hk, hv), dim=2)
     out = torch.empty_like(v, memory_format=torch.contiguous_format)
-    gates = torch.empty(4, 8, dtype=torch.bfloat16)
+    gates = torch.empty(4, hv, dtype=torch.bfloat16)
     indices, offsets, accepted = (torch.tensor(values, dtype=torch.int32) for values in ([1], [0, 4], [2]))
     selected = tilelang if device_type == AscendDeviceType.A5 and has_tilelang else triton
     tilelang.can_use_chunked_verify.return_value = True
@@ -108,12 +130,13 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
         # With CPU tensors, leave both defaults to the operator contract.
         resolve.assert_called_once()
         options = resolve.call_args.args[0]
-        assert (options["local_num_k_heads"], options["local_num_v_heads"]) == (2, 8)
+        assert (options["local_num_k_heads"], options["local_num_v_heads"]) == (hk, hv)
         assert options["state_dtype"] == "bfloat16"
         assert "max_cube_blocks" not in options and "max_vector_blocks" not in options
         calls = tilelang.register_warmup.call_args_list
         assert [call.kwargs["block_sizes"] for call in calls] == [(1024,), (512,)]
         assert all(call.kwargs["replay_stride"] == replay.stride() for call in calls)
+        assert all(call.kwargs["conv_channels"] == conv.shape[-1] and call.kwargs["num_layers"] == 1 for call in calls)
         assert tilelang.commit.call_args.args[0] is tilelang.prepare_commit.return_value
         assert tilelang.commit.call_args.kwargs["mapping"] is mapping
         assert not tilelang.commit.call_args.kwargs["commit_conv"]
@@ -134,26 +157,60 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
         triton.compact.assert_not_called()
 
 
-def test_short_windows_use_tilelang_for_bf16(monkeypatch):
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("model_config.architecture", "Qwen3_5MoeForConditionalGeneration"),
+        ("model_config.hf_text_config.model_type", "qwen3_5_moe_text"),
+        ("model_config.hf_text_config.linear_num_value_heads", 32),
+        ("model_config.hf_text_config.linear_num_key_heads", 8),
+        ("model_config.hf_text_config.linear_key_head_dim", 64),
+        ("model_config.hf_text_config.linear_value_head_dim", 64),
+        ("speculative_config.method", "dflash"),
+        ("cache_config.use_replayssm", False),
+    ],
+)
+def test_only_dense_27b_mtp_targets_use_tilelang(monkeypatch, field, value):
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     monkeypatch.setattr(provider, "HAS_TILELANG", True)
-    config = _config()
-    state = torch.empty(1, 8, 128, 128, dtype=torch.bfloat16)
+    cfg = _config(1, dense=True)
+    assert provider.uses_tilelang_gdn_recovery(cfg)
+    obj = cfg
+    *path, name = field.split(".")
+    for component in path:
+        obj = getattr(obj, component)
+    setattr(obj, name, value)
+    assert not provider.uses_tilelang_gdn_recovery(cfg)
+
+
+@pytest.mark.parametrize("dense,hk,hv", [(False, 2, 8), (True, 16, 48)])
+def test_short_windows_use_tilelang_for_bf16(monkeypatch, dense, hk, hv):
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(provider, "HAS_TILELANG", True)
+    config = _config(16 // hk, dense=dense)
+    state = torch.empty(1, hv, 128, 128, dtype=torch.bfloat16)
     monkeypatch.setattr(provider, "_tilelang_ops", lambda *args: "selected")
     for drafts in (1, 2):
         config.speculative_config.num_speculative_tokens = drafts
         assert provider.uses_tilelang_gdn_recovery(config)
-        assert provider._resolve_ops(state, 2, drafts + 1) == "selected"
-        assert provider._resolve_ops(state.float(), 2, drafts + 1) is None
+        assert provider._resolve_ops(state, hk, drafts + 1) == "selected"
+        assert provider._resolve_ops(state.float(), hk, drafts + 1) is None
     config.speculative_config.num_speculative_tokens = 4
     assert not provider.uses_tilelang_gdn_recovery(config)
     config.speculative_config.num_speculative_tokens = 3
+    assert provider._resolve_ops(state.float(), hk, 4) == "selected"
+    if dense:
+        config.speculative_config.method = "qwen3_5_mtp"
+    assert provider.uses_tilelang_gdn_recovery(config)
+    config.speculative_config.draft_model_config = config.model_config
+    assert not provider.uses_tilelang_gdn_recovery(config)
+    config.speculative_config.draft_model_config = None
     config.model_config.architecture = "Qwen3NextForCausalLM"
     config.model_config.hf_text_config.model_type = "qwen3_next"
     assert not provider.uses_tilelang_gdn_recovery(config)
     monkeypatch.setattr(provider, "HAS_TILELANG", False)
     for window in (2, 3):
-        assert provider._resolve_ops(state, 2, window) is None
+        assert provider._resolve_ops(state, hk, window) is None
 
 
 def test_checkpoint_contract_and_invalid_geometry(monkeypatch):
