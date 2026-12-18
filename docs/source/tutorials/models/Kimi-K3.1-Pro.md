@@ -35,6 +35,7 @@ Refer to the [feature guide](../../user_guide/feature_guide/index.md) for featur
 | Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | PD separation:<br>1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), 8 Atlas 800I A3 servers total, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
 | Kimi K3.1 Pro target model (950DT Products)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | Basic, 1M, and pooled PD separation:<br>1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), 8 950DT servers total.<br>High-throughput PD ([Section 5.4](#54-high-throughput-decode)):<br>1 Prefill instance (4 nodes) + 1 Decode instance (8 nodes), 12 950DT servers total.<br>Each node has 8 NPUs with 96 GB per device (96 GB × 8). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for 950DT Products with `--quantization ascend`. See the [950DT server specifications](https://www.hiascend.com/hardware/ai-server) and the host RAM/storage planning guidance below. |
 | Kimi K3.1 Pro DSpark draft (A3 and 950DT Products)<br>`Kimi-K3.1-Pro-DSpark-preview` | Atlas 800I A3 and 950DT Products | [Hugging Face](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) | The same draft checkpoint supports both A3 and 950DT Products. Download it in addition to the platform-specific target model. |
+| Kimi K3.1 Pro DSpark sliding-window draft (A3 and 950DT Products)<br>`Kimi-K3.1-Pro-DSpark` | Atlas 800I A3 and 950DT Products | [ModelScope](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) | The same draft checkpoint supports both A3 and 950DT Products. Download it in addition to the platform-specific target model. |
 
 The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the Kimi K3.1 Pro release. DSpark is a speculative decoding method: a draft model proposes candidate tokens, which the target model then verifies. For DSpark in PD separation or pooled PD deployment, prepare a draft checkpoint compatible with the platform and target model and specify its local directory.
 
@@ -2345,6 +2346,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export VLLM_ENGINE_READY_TIMEOUT_S=7200
     export HCCL_EXEC_TIMEOUT=2040
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_BUFFSIZE=2000
@@ -2363,11 +2365,14 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_PP_LAYER_PARTITION=24,24,24,21
     export VLLM_SSM_CONV_STATE_LAYOUT=SD
+    export VLLM_KV_CACHE_LAYOUT=BLHNC
 
     vllm serve "$MODEL_PATH" \
         --use-replayssm \
         --host 0.0.0.0 \
         --port "$API_PORT" \
+        --distributed-executor-backend mp \
+        --data-parallel-backend mp \
         --data-parallel-size "1" \
         --tensor-parallel-size "1" \
         --prefill-context-parallel-size 8 \
@@ -2385,11 +2390,11 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --trust-remote-code \
         --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
         --enable-expert-parallel \
+        --enable-ep-weight-filter \
         --max-num-seqs 64 \
         --max-model-len 1048576 \
-        --max-num-batched-tokens 24576 \
+        --max-num-batched-tokens 12288 \
         --gpu-memory-utilization 0.90 \
-        --num-gpu-blocks-override 246 \
         --enable-prefix-caching \
         --kv-cache-dtype fp8 \
         --quantization ascend \
@@ -2400,6 +2405,8 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --tool-call-parser kimi_k3 \
         --mm-processor-cache-gb 0 \
         --mm-encoder-tp-mode data \
+        --skip-mm-profiling \
+        --no-mm-device-do-normalize \
         --enforce-eager \
         --additional-config '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
         --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
@@ -2462,7 +2469,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
     export VLLM_ENGINE_READY_TIMEOUT_S=7200
     export HCCL_EXEC_TIMEOUT=2040
     export HCCL_CONNECT_TIMEOUT=1200
-    export HCCL_BUFFSIZE=800
+    export HCCL_BUFFSIZE=512
     export HCCL_OP_EXPANSION_MODE=CCU_SCHED
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -2470,6 +2477,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
     export TASK_QUEUE_ENABLE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_SSM_CONV_STATE_LAYOUT=SD
+    export VLLM_KV_CACHE_LAYOUT=HND
 
     SPECULATIVE_CONFIG="$(
         printf \
@@ -2500,7 +2508,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --served-model-name kimi-k3.1-pro \
         --allowed-local-media-path / \
         --trust-remote-code \
-        --max-num-seqs 8 \
+        --max-num-seqs 9 \
         --max-model-len 1048576 \
         --max-num-batched-tokens 128 \
         --kv-cache-memory-bytes 35433480192 \
@@ -2520,7 +2528,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --reasoning-parser kimi_k3 \
         --tool-call-parser kimi_k3 \
         --use-replayssm \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":32}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":40}' \
         --speculative-config "$SPECULATIVE_CONFIG" \
         --additional-config '{
             "finegrained_tp_config": {
