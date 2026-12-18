@@ -1,4 +1,7 @@
 pr: 26865
 entries:
   - category: bugfix
-    text: Users can now serve Qwen4-35B-A3B with a DFlash2 draft on vLLM 0.34.0; engine startup previously failed with `ValueError: Qwen4 QSA hybrid cache layout is incomplete ... SlidingWindowSpec`.
+    text: >-
+      Users can now serve Qwen4-35B-A3B with a DFlash2 draft on vLLM 0.34.0;
+      engine startup previously failed with `ValueError: Qwen4 QSA hybrid cache
+      layout is incomplete ... SlidingWindowSpec`.
