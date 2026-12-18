@@ -354,9 +354,72 @@ kill_npu_processes() {
   sleep 4
 }
 
+# Reclaim fragmented host memory before the test starts.
+#
+# Ascend drivers back host pinned memory (aclrtHostRegisterV2 /
+# aclrtMallocHost, errno 207001 / EL0018) with 2 MB compound pages. On a
+# node that runs whole-box jobs, leftover page cache and 4 KB fragments can
+# exhaust the supply of 2 MB blocks even when `free -g` reports plenty of
+# free memory, which makes the first large pinned allocation fail.
+#
+# Following the official FAQ (docs.vllm.ai/projects/ascend -> faqs ->
+# host pinned memory 207001):
+#   1. report the free 2 MB block count from /proc/buddyinfo (Normal zone)
+#   2. optionally drop clean file cache (vm.drop_caches=3)
+#   3. merge fragmented 4 KB pages back into 2 MB blocks (vm.compact_memory=1)
+#
+# Controlled by PREP_HOST_PINNED_MEMORY ("true"/"false", default "false").
+# The sysctl writes require a privileged container; when they fail the
+# helper degrades to a warning instead of aborting the run.
+prep_host_pinned_memory() {
+  if [ "${PREP_HOST_PINNED_MEMORY:-false}" != "true" ]; then
+    return 0
+  fi
+
+  echo "====> Preparing host pinned memory (2MB compound pages)"
+
+  # Free 2 MB blocks in every Normal zone. The buddy order follows the page
+  # size: 4 KB pages use order 9, 64 KB pages (common on ARM64) use order 5.
+  count_free_2mb_blocks() {
+    local ps order
+    ps=$(getconf PAGESIZE 2>/dev/null || echo 4096)
+    order=0
+    while [ $(( (1 << order) * ps )) -lt 2097152 ]; do
+      order=$(( order + 1 ))
+    done
+    awk -v o="$order" '$4 == "Normal" {s += $(5 + o)} END {print s + 0}' /proc/buddyinfo
+  }
+
+  local blocks_before blocks_after
+  blocks_before=$(count_free_2mb_blocks)
+  echo "Free 2MB blocks (Normal zone) before: ${blocks_before}"
+
+  # Drop clean file cache. Releases only page cache / dentries / inodes;
+  # process memory and pinned memory are not affected.
+  if ! echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; then
+    echo "WARNING: drop_caches failed (unprivileged container?), continuing" >&2
+  fi
+
+  # Ask the kernel to merge fragmented 4 KB pages back into 2 MB blocks.
+  if ! echo 1 > /proc/sys/vm/compact_memory 2>/dev/null; then
+    echo "WARNING: compact_memory failed (unprivileged container?), continuing" >&2
+  fi
+
+  # Compaction may need seconds to minutes; poll briefly for it to settle.
+  local waited=0
+  blocks_after=$(count_free_2mb_blocks)
+  while [ "$blocks_after" -le "$blocks_before" ] && [ "$waited" -lt 30 ]; do
+    sleep 5
+    waited=$(( waited + 5 ))
+    blocks_after=$(count_free_2mb_blocks)
+  done
+  echo "Free 2MB blocks (Normal zone) after: ${blocks_after} (waited ${waited}s)"
+}
+
 run_tests_with_log() {
     set +e
     kill_npu_processes
+    prep_host_pinned_memory
     mkdir -p "${LOG_PREFIX}"
     echo "====> Run pytest entry: $MULTI_NODE_TEST_PATH"
     local log_file="${LOG_PREFIX}/node_${LWS_WORKER_INDEX:-?}_pytest.log"
