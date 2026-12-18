@@ -159,10 +159,23 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 else 1
             ),
         )
+        # vLLM validates that a non-default --mamba-block-size requires
+        # --enable-prefix-caching. AscendStoreConnector aligns mamba blocks
+        # in-place after that validation (see
+        # patch_mamba_config.align_mamba_blocks_for_kv_store), so the target
+        # carries an aligned mamba_block_size while HBM prefix caching stays
+        # disabled. The draft head has no Mamba layers, so drop the aligned
+        # value from the copy before replace() re-validates the config.
+        draft_cache_config = replace(self.vllm_config.cache_config)
+        if (
+            draft_cache_config.mamba_block_size is not None
+            and not draft_cache_config.enable_prefix_caching
+        ):
+            draft_cache_config.mamba_block_size = None
         draft_config = replace(
             self.vllm_config,
             parallel_config=parallel_config,
-            cache_config=replace(self.vllm_config.cache_config),
+            cache_config=draft_cache_config,
         )
         # V1 parity: swap in the draft model config after validation —
         # re-validating would reject the dense head (fine-grained TP is MoE-only).

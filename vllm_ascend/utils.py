@@ -978,8 +978,22 @@ def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
 
 
 def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
-    """Expose the legacy mode to Ascend layout consumers."""
-    return "align" if cache_config.enable_prefix_caching else "none"
+    """Expose the legacy mode to Ascend layout consumers.
+
+    vLLM 0.34 folded the legacy ``--mamba-cache-mode align`` into
+    ``enable_prefix_caching``. AscendStoreConnector, however, needs aligned
+    Mamba checkpoints for external prefix reuse even when HBM prefix caching
+    is disabled (see ``patch_mamba_config.align_mamba_blocks_for_kv_store``),
+    so consumers must keep seeing "align" whenever the Mamba block size was
+    aligned to the attention block size for the store path.
+    """
+    if cache_config.enable_prefix_caching:
+        return "align"
+    mamba_block_size = cache_config.mamba_block_size
+    block_size = cache_config.block_size
+    if mamba_block_size is not None and block_size is not None and mamba_block_size <= block_size:
+        return "align"
+    return "none"
 
 
 def get_kv_cache_tensor_layers(kv_cache_tensor) -> list[str]:
