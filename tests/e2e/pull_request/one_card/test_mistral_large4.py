@@ -5,6 +5,7 @@
 import json
 import math
 from typing import Any, TypedDict
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -92,16 +93,30 @@ class MistralLarge4Worker:
 
     model_runner: Any  # Supplied by the worker extension host at runtime.
 
+    def init_worker_extension(self):
+        from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+
+        from vllm_ascend.ops.rotary_embedding import refresh_cos_and_sin_cache_interleaved
+
+        # Dummy weights bypass ML4's load_weights hook. Publish LeRoPE before
+        # graph capture, which runs before the first collective RPC.
+        load_weights = DummyModelLoader.load_weights
+
+        def load_and_register(loader, model, model_config):
+            load_weights(loader, model, model_config)
+            rotary = model.model.rotary_emb
+            refresh_cos_and_sin_cache_interleaved(rotary, rotary.cos_sin_cache)
+
+        self.patches = pytest.MonkeyPatch()
+        self.patches.setattr(DummyModelLoader, "load_weights", load_and_register)
+
+    def destroy_worker_extension(self):
+        self.patches.undo()
+
     def check_mistral_large4_paths(self) -> bool:
         from vllm_ascend.models.mistral_large4 import AscendMistralMLAAttention
 
         model = self.model_runner.model
-        # DummyModelLoader skips the model's load_weights hook, which normally
-        # publishes the final LeRoPE table for the Ascend metadata builder.
-        from vllm_ascend.ops.rotary_embedding import refresh_cos_and_sin_cache_interleaved
-
-        rotary_emb = model.model.rotary_emb
-        refresh_cos_and_sin_cache_interleaved(rotary_emb, rotary_emb.cos_sin_cache)
         layers = model.model.layers
         attentions = [layer.self_attn for layer in layers]
 
@@ -168,6 +183,72 @@ class MistralLarge4Worker:
         return mode.decode_mode() == CUDAGraphMode.FULL, str(mode)
 
 
+FUSION_BATCH = 17
+
+
+class MistralFusionWorker(MistralLarge4Worker):
+    """Record device-side hits so capture or eager warmup alone cannot pass."""
+
+    def init_worker_extension(self):
+        from vllm_ascend.device.device_op import DeviceOperator
+        from vllm_ascend.ops import rotary_embedding
+        from vllm_ascend.ops.triton.mistral import indexer_q, mla_k_rope, mla_q
+
+        self.fusion_hits = torch.zeros(3, device="npu", dtype=torch.int32)
+        MistralLarge4Worker.init_worker_extension(self)
+        indexer = DeviceOperator.mistral_indexer_query
+        fused_indexer = indexer_q.fused_indexer_query
+        key_rope = mla_k_rope.slice_k_rope
+        native_rope = rotary_embedding.apply_mla_rope
+        fused_query = mla_q.ssmax_split_rope
+
+        def capturing(x):
+            return x.shape[0] == FUSION_BATCH and torch.npu.is_current_stream_capturing()
+
+        def check_indexer(query, weights, *args, **kwargs):
+            if not capturing(query) or not kwargs["allow_fusion"]:
+                return indexer(query, weights, *args, **kwargs)
+            assert weights is not None and weights.shape == (FUSION_BATCH, 32)
+            fused: tuple[torch.Tensor, torch.Tensor] | None = None
+
+            def track_result(*inputs):
+                nonlocal fused
+                fused = fused_indexer(*inputs)
+                return fused
+
+            with patch.object(indexer_q, "fused_indexer_query", track_result):
+                result = indexer(query, weights, *args, **kwargs)
+            assert fused is not None and result[0] is fused[0] and result[1] is fused[1]
+            self.fusion_hits[0].add_(1)
+            return result
+
+        def record_key(kv, cos, sin):
+            result = key_rope(kv, cos, sin)
+            if capturing(kv):
+                self.fusion_hits[1].add_(1)
+            return result
+
+        def record_native_query(q, cos, sin):
+            if capturing(q):
+                self.fusion_hits[2].add_(1)
+            return native_rope(q, cos, sin)
+
+        def reject_fused_query(q, *args):
+            assert not capturing(q)
+            return fused_query(q, *args)
+
+        self.patches.setattr(DeviceOperator, "mistral_indexer_query", staticmethod(check_indexer))
+        self.patches.setattr(mla_k_rope, "slice_k_rope", record_key)
+        self.patches.setattr(rotary_embedding, "apply_mla_rope", record_native_query)
+        self.patches.setattr(mla_q, "ssmax_split_rope", reject_fused_query)
+
+    def reset_fusion_hits(self):
+        self.fusion_hits.zero_()
+
+    def get_fusion_hits(self):
+        return self.fusion_hits.tolist()
+
+
 def _write_model(destination, config: dict[str, Any] = CONFIG) -> None:
     destination.mkdir()
     (destination / "config.json").write_text(json.dumps(config))
@@ -219,7 +300,7 @@ def _write_model(destination, config: dict[str, Any] = CONFIG) -> None:
     (destination / "params.json").write_text(json.dumps(params))
 
 
-def _generate(runner: VllmRunner) -> list[tuple[list[int], list[dict]]]:
+def _generate(runner: VllmRunner, offsets: tuple[int, ...] = PROMPT_OFFSETS) -> list[tuple[list[int], list[dict]]]:
     params = SamplingParams(
         temperature=0,
         max_tokens=OUTPUT_TOKENS,
@@ -228,7 +309,7 @@ def _generate(runner: VllmRunner) -> list[tuple[list[int], list[dict]]]:
         detokenize=False,
     )
     prompts = [
-        {"prompt_token_ids": [(7 * i + offset) % VOCAB_SIZE for i in range(PROMPT_LENGTH)]} for offset in PROMPT_OFFSETS
+        {"prompt_token_ids": [(7 * i + offset) % VOCAB_SIZE for i in range(PROMPT_LENGTH)]} for offset in offsets
     ]
     outputs = runner.model.generate(prompts, params, use_tqdm=False)
     return [(list(output.outputs[0].token_ids), output.outputs[0].logprobs) for output in outputs]
@@ -285,3 +366,37 @@ def test_mistral_large4_dummy_forward_and_logprob_replay(tmp_path, enforce_eager
         if enforce_eager:
             assert runner.model.collective_rpc("shared_kv_cache_was_checked") == [True]
     _assert_replay_matches(baseline, replay)
+
+
+@wait_until_npu_memory_free()
+def test_mistral_fp8_fusion_replay(tmp_path):
+    model = tmp_path / "model"
+    _write_model(model, {**CONFIG, "index_n_heads": 32})
+    with VllmRunner(
+        str(model),
+        load_format="dummy",
+        config_format="mistral",
+        skip_tokenizer_init=True,
+        worker_extension_cls=f"{__name__}.MistralFusionWorker",
+        dtype="bfloat16",
+        kv_cache_dtype="fp8",
+        attention_config={"indexer_kv_dtype": "fp8"},
+        max_model_len=1024,
+        max_num_seqs=FUSION_BATCH,
+        max_num_batched_tokens=2048,
+        enable_prefix_caching=False,
+        gpu_memory_utilization=0.5,
+        seed=0,
+        compilation_config={
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [1, FUSION_BATCH - 1, FUSION_BATCH],
+        },
+    ) as runner:
+        assert runner.model.collective_rpc("check_mistral_large4_paths") == [True]
+        assert runner.model.collective_rpc("decode_graphs_captured")[0][0]
+        runner.model.collective_rpc("reset_fusion_hits")
+        outputs = _generate(runner, tuple(range(1, FUSION_BATCH + 1)))
+        assert len(outputs) == FUSION_BATCH
+        assert all(len(tokens) == OUTPUT_TOKENS for tokens, _ in outputs)
+        indexer, key, native_query = runner.model.collective_rpc("get_fusion_hits")[0]
+        assert indexer > 0 and key > 0 and native_query > 0, (indexer, key, native_query)
