@@ -147,6 +147,106 @@ def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
     assert worker._host_pool_regions == {source_backing.data_ptr(): source_backing.nbytes}
 
 
+@pytest.mark.parametrize("heads", [2, 4])
+def test_hisparse_registers_token_major_attention_planes(heads):
+    spec = make_full_spec(16, heads)
+    planes = tuple(torch.empty(4, 16, heads, 8, dtype=spec.dtype)[::2] for _ in range(2))
+    page_bytes = sum(plane[0].nbytes for plane in planes)
+    flat = torch.empty(2, page_bytes, dtype=torch.uint8)
+    config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_groups=[KVCacheGroupSpec(["attention"], spec)],
+        kv_cache_tensors=[KVCacheTensor(flat.nbytes, ["attention"], flat.nbytes, page_bytes)],
+    )
+    worker = make_consumer_worker(config, {"attention": NS(kv_cache=planes)}, qsa=True)
+    worker._register_transfer_buffers = MagicMock()
+    caches = {"attention": flat}
+    worker._prepare_destination_caches(caches, {0})
+    config.kv_cache_layout = "BLNHC"
+    MooncakeBaseConnectorWorker.register_kv_caches(worker, caches)
+    assert worker.xfer_handshake_metadata.block_shapes == [[(16, heads, 8)] * 2]
+    assert worker.xfer_handshake_metadata.block_strides == [
+        [plane.stride(0) * plane.element_size() for plane in planes]
+    ]
+
+
+@pytest.mark.parametrize("heads", [2, 4])
+@pytest.mark.parametrize("mode", ["pull", "push"])
+def test_hisparse_token_major_attention_bytes(heads, mode):
+    tokens, width = 4, 8
+    spec = make_full_spec(tokens, heads)
+    source = [
+        torch.arange(4 * heads * tokens * width, dtype=spec.dtype).reshape(4, heads, tokens, width) + n * 1000
+        for n in range(2)
+    ]
+    backing = [torch.full((8, tokens, heads, width), -1, dtype=spec.dtype) for _ in range(2)]
+    target = [plane[::2] for plane in backing]
+    source_meta = make_transfer_metadata(
+        layer_names=["attention"],
+        layer_block_sizes=[tokens],
+        block_size_scales=[[1, 1]],
+        block_shapes=[[(heads, tokens, width)] * 2],
+        block_lens=[[plane[0].nbytes for plane in source]],
+        block_strides=[[plane.stride(0) * plane.element_size() for plane in source]],
+        base_addrs=[[plane.data_ptr() for plane in source]],
+    )
+    dest_meta = make_pp_metadata(
+        layer_names=["attention"],
+        layer_block_sizes=[tokens],
+        block_size_scales=[[1, 1]],
+        block_shapes=[[(tokens, heads, width)] * 2],
+        block_lens=[[plane[0].nbytes for plane in target]],
+        block_strides=[[plane.stride(0) * plane.element_size() for plane in target]],
+    )
+    dest_meta = replace(dest_meta, hisparse_host_layers=("host-source",))
+    if mode == "push":
+        worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+        worker.transfer_metadata = source_meta
+        worker.layer_name_to_spec_index = {"attention": 0}
+        worker.kv_cache_specs = [spec]
+        worker.tp_size = worker.pcp_size = worker.dcp_size = 1
+        worker.tp_rank = 0
+        assert worker._compute_transfer_partition(
+            "attention", make_metadata_groups(pp_metadata=dest_meta), (0, 0, 0)
+        ) == (0, 0, heads)
+        batch = NS(layer_name="attention", requests=[_push_request((2, 0), (1, 3), 1, 7)])
+        src, dst, lengths = worker._build_attention_transfer_arrays(
+            batch, 0, 0, dest_meta, NS(kv_caches_base_addr=[[plane.data_ptr() for plane in target]]), spec
+        )
+        row_ranges = [(1, 4), (0, 3)]
+    else:
+        thread = make_thread(thread_cls=_QSAHiSparsePullThread)
+        thread.tp_size, thread.tp_rank = 1, 0
+        thread.kv_cache_specs = [spec]
+        thread.kv_cache_config.kv_cache_groups[0].host_resident = False
+        thread.block_shapes = dest_meta.block_shapes
+        thread.block_lens = dest_meta.block_lens
+        thread.block_strides = dest_meta.block_strides
+        thread.kv_caches_base_addr = [[plane.data_ptr() for plane in target]]
+        peer = make_pp_metadata(
+            layer_block_sizes=[tokens],
+            block_size_scales=[[1, 1]],
+            block_shapes=source_meta.block_shapes,
+            block_lens=source_meta.block_lens,
+            block_strides=source_meta.block_strides,
+            tp_base_addrs={0: source_meta.kv_caches_base_addr},
+        )
+        assert thread._get_layer_remote_tp_rank_groups(0, 0, spec, peer, 1, 1, 1) == [[0]]
+        local, remote, sizes = [], [], []
+        thread._append_spec_transfer_addresses(
+            0, 0, 0, 1, 1, 1, {(0, 0): [("r", [1, 3], [2, 0])]}, peer, local, remote, sizes
+        )
+        dst, src, lengths = _flatten_chunks(local, remote, sizes)
+        row_ranges = [(0, 4), (0, 4)]
+    for src_addr, dst_addr, length in zip(src, dst, lengths, strict=True):
+        ctypes.memmove(int(dst_addr), int(src_addr), int(length))
+    for original, actual in zip(source, backing, strict=True):
+        expected = torch.full_like(actual, -1)
+        for src_id, dst_id, (start, stop) in zip((2, 0), (1, 3), row_ranges, strict=True):
+            expected[2 * dst_id, start:stop] = original[src_id, :, start:stop].transpose(0, 1)
+        assert torch.equal(actual, expected)
+
+
 def pull_layout(cls=_HiSparsePullThread):
     thread = cls.__new__(cls)
     thread.layer_names = ["attention"]
