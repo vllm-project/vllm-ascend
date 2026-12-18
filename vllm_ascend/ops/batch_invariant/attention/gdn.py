@@ -5,8 +5,8 @@ import torch
 from fla_npu.ops.ascendc import recurrent_gated_delta_rule
 
 from vllm_ascend.attention import gdn
-from vllm_ascend.attention.batch_invariant import validate_attention_config
 from vllm_ascend.device import device_config
+from vllm_ascend.ops.batch_invariant.attention import validate_attention_config
 from vllm_ascend.ops.batch_invariant.gdn import recurrent_prefill_op
 
 

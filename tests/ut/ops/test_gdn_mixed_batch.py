@@ -63,7 +63,7 @@ def test_layer_prefill_op_owns_only_prefill_suffix(batch_kind):
 
 def _check_prefill_dispatch(batch_kind, backend, *, override=False):
     if override:
-        from vllm_ascend.attention.batch_invariant import gdn as bi_gdn
+        from vllm_ascend.ops.batch_invariant.attention import gdn as bi_gdn
 
     layer = _make_layer()
     layer.dt_bias.fill_(1.75)
