@@ -20,6 +20,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash import speculator as upstream_dflash
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadataBuilder
+from vllm_ascend.attention.dsa_v41 import DeepseekV41StateBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.patch.worker import patch_model_runner
@@ -99,42 +100,6 @@ def test_adaptive_tail_dummy_run_balances_moe_routing(adaptive_verification, con
     assert observed == [expected]
     runner.eplb.step.assert_called_once_with(is_dummy=True, is_profile=False)
     assert get_mrv2_in_profile_run() is False
-
-
-@pytest.mark.parametrize(
-    ("adaptive_verification", "context_len", "is_idle_dp", "expected"),
-    [
-        (object(), 8192, False, True),
-        (object(), 8192, True, False),
-        (object(), 0, False, False),
-        (None, 8192, False, False),
-    ],
-)
-def test_adaptive_tail_dummy_run_scopes_c2_calibration(adaptive_verification, context_len, is_idle_dp, expected):
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.kv_block_zeroer = None
-    runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
-    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
-    runner.debugger = None
-    runner.adaptive_verification = adaptive_verification
-    runner.ascend_config = SimpleNamespace(xlite_graph_config=SimpleNamespace(enabled=False))
-    runner.eplb = Mock()
-    runner.eplb.idle_dummy_recording.return_value = nullcontext()
-    runner.model_state = SimpleNamespace(is_runtime_idle_dp_run=False, is_c2_calibration_run=False)
-    observed = []
-
-    def fake_dummy_run(*args, **kwargs):
-        observed.append(runner.model_state.is_c2_calibration_run)
-        return None, None
-
-    with (
-        patch.object(GPUModelRunner, "_dummy_run", side_effect=fake_dummy_run),
-        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
-    ):
-        runner._dummy_run(256, context_len=context_len, is_idle_dp=is_idle_dp)
-
-    assert observed == [expected]
-    assert runner.model_state.is_c2_calibration_run is False
 
 
 @pytest.mark.parametrize(
@@ -240,6 +205,47 @@ def _attn_group(backend, builder):
         kv_cache_spec=Mock(),
         layer_names=[backend.__name__],
     )
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_c2_calibration_scopes_scratch_pages_without_replacing_step_timing(monkeypatch, fail):
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.model_state = SimpleNamespace(c2_calibration=None)
+    runner.attn_groups = [[_attn_group(DeepseekV41StateBackend, Mock())]]
+    runner.extensible_kv_cache = None
+    runner.kv_cache_config = SimpleNamespace(num_blocks=3)
+    timings = []
+    collector = Mock()
+    collector.collect.return_value = nullcontext(timings)
+    runner.step_timing = collector
+    runner.cudagraph_manager = Mock()
+    runner.adaptive_verification = manager = Mock()
+    manager.batches_to_profile.return_value = [{"num_tokens": 4}, {"num_tokens": 6}]
+    seen = []
+
+    def run(num_tokens, **kwargs):
+        count = num_tokens // 2
+        seen.append(count)
+        table = torch.arange(count, dtype=torch.int32).view(-1, 1)
+        assert runner.step_timing is collector
+        calibration = runner.model_state.c2_calibration
+        assert calibration is not None
+        calibration.prepare((table,), count)
+        assert table.flatten().tolist() == ([1, 2] if count == 2 else [0, 0, 0])
+        if fail:
+            raise RuntimeError("dummy forward failed")
+
+    monkeypatch.setattr(runner, "_dummy_run", run)
+    if fail:
+        with pytest.raises(RuntimeError, match="dummy forward failed"):
+            runner.profile_adaptive_verification()
+        manager.set_initial_cost_curves.assert_not_called()
+    else:
+        runner.profile_adaptive_verification()
+        assert seen == [2, 3]
+        manager.set_initial_cost_curves.assert_called_once_with(timings)
+    assert runner.step_timing is collector
+    assert runner.model_state.c2_calibration is None
 
 
 def _adaptive_manager_kwargs(groups, enabled=True, steps=3):

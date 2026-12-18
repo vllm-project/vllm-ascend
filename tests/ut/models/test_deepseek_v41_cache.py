@@ -17,7 +17,6 @@ pytest.importorskip(
 )
 
 
-import numpy as np
 import torch
 import torch_npu
 from vllm import envs as vllm_envs
@@ -32,6 +31,7 @@ from vllm.v1.attention.backends.utils import (
 # vLLM #61183 moved the KV-cache planning helpers to `kv_cache_planning` on main.
 from vllm.v1.core import kv_cache_planning, kv_cache_utils
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.gpu.input_batch import set_dummy_context
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -76,9 +76,11 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_swa_cache_spec,
     validate_producer_dcp_cache_layout,
 )
+from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
@@ -1942,192 +1944,99 @@ def test_v41_query_bound_without_speculation():
     assert AscendDSAV41MetadataBuilder.get_varlen_cudagraph_max_query_len(config, object()) == 1
 
 
-def _make_v41_calibration_state(runtime, *, is_c2_calibration_run: bool, is_runtime_idle_dp_run: bool = False):
-    state = AscendModelState.__new__(AscendModelState)
-    state.model = None
-    state.vllm_config = runtime
-    state.model_config = runtime.model_config
-    state.pcp_manager = None
-    state.kvpp_runtime = None
-    state.kvpp_is_dummy_run = False
-    state.device_metadata = None
-    state.decoder_replay = None
-    state.is_runtime_idle_dp_run = is_runtime_idle_dp_run
-    state.is_c2_calibration_run = is_c2_calibration_run
-    state._check_finegrained_tp_idle_graph_step = lambda mode: None
-    state._prepare_decoder_replay = lambda *args, **kwargs: None
-    state.with_idle_dp_attn_metadata = lambda m: m
-    return state
-
-
-def test_c2_calibration_prepare_attn_assigns_scratch_pages_and_staged_lengths(runtime, monkeypatch):
-    monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None)
-    monkeypatch.setattr(dsa_v41, "get_cos_and_sin_dsa", lambda *args, **kwargs: ({}, {}))
-    monkeypatch.setattr("vllm_ascend.worker.v2.model_states.default._is_capturing_npu_stream", lambda: False)
-    specs = collect_specs(runtime)
-    long_name = "model.layers.2.self_attn.long_kv_cache"
-    state_name = "model.layers.2.self_attn.compressor.state_cache"
-    long_spec = specs[long_name]
-    state_spec = specs[state_name]
-    long_builder = AscendDSAV41MetadataBuilder(long_spec, [long_name], runtime, torch.device("cpu"))
-    state_builder = AscendDSAV41MetadataBuilder(state_spec, [state_name], runtime, torch.device("cpu"))
-
-    kv_cache_config = SimpleNamespace(
-        num_blocks=8,
-        num_blocks_per_group=lambda n: [n, n],
-        kv_cache_groups=[
-            SimpleNamespace(layer_names=[long_name], kv_cache_spec=long_spec),
-            SimpleNamespace(layer_names=[state_name], kv_cache_spec=state_spec),
-        ],
-    )
-    attn_groups = [
-        [
-            AttentionGroup(
-                backend=dsa_v41.DeepseekV41AttentionBackend,
-                layer_names=[long_name],
-                kv_cache_spec=long_spec,
-                kv_cache_group_id=0,
-                metadata_builders=[long_builder],
-            )
-        ],
-        [
-            AttentionGroup(
-                backend=dsa_v41.DeepseekV41StateBackend,
-                layer_names=[state_name],
-                kv_cache_spec=state_spec,
-                kv_cache_group_id=1,
-                metadata_builders=[state_builder],
-            )
-        ],
-    ]
-    # Model upstream set_dummy_context(): 128 history tokens + 2 query tokens
-    # for 2 active requests plus 1 padded row, while seq_lens_np still holds 2.
-    # Upstream execute_model passes for_capture=True for FULL calibration replays.
-    input_batch = SimpleNamespace(
-        is_dummy=True,
-        num_reqs=2,
-        num_reqs_after_padding=3,
-        num_tokens=4,
-        num_tokens_after_padding=6,
-        max_query_len=2,
-        num_scheduled_tokens=np.array([2, 2], dtype=np.int32),
-        query_start_loc=torch.tensor([0, 2, 4, 4], dtype=torch.int32),
-        query_start_loc_np=np.array([0, 2, 4, 4], dtype=np.int32),
-        seq_lens=torch.tensor([130, 130, 0], dtype=torch.int32),
-        seq_lens_cpu_upper_bound=torch.tensor([130, 130, 0], dtype=torch.int32),
-        seq_lens_np=np.array([2, 2, 0], dtype=np.int32),
-        positions=torch.tensor([128, 129, 128, 129, 0, 0], dtype=torch.int64),
-        is_prefilling_np=np.array([False, False, False], dtype=bool),
-        prefill_runs_as_decode_np=np.array([False, False, False], dtype=bool),
-        num_computed_tokens_np=np.array([128, 128, 0], dtype=np.int32),
-        dcp_local_seq_lens=None,
-        attn_state=None,
-        req_ids=["dummy_0", "dummy_1"],
-    )
-    long_block_table = torch.tensor([[0, 1, 2], [3, 4, 5], [0, 0, 0]], dtype=torch.int32)
-    long_block_table_expected = long_block_table.clone()
-    state_block_table = torch.tensor([[0], [1], [0]], dtype=torch.int32)
-    slot_mappings = torch.full((2, 6), -1, dtype=torch.int64)
-
-    state = _make_v41_calibration_state(runtime, is_c2_calibration_run=True)
-    with patch("vllm_ascend.worker.v2.model_states.default.expert_offload.prepare_capture"):
-        metadata = state.prepare_attn(
-            input_batch,
-            CUDAGraphMode.FULL,
-            (long_block_table, state_block_table),
-            slot_mappings,
-            attn_groups,
-            kv_cache_config,
-            for_capture=True,
-        )
-
-    long_meta = metadata[long_name]
-    state_meta = metadata[state_name]
-    assert long_meta.cache_seq_lens.tolist() == [65, 65, 0]
-    assert long_meta.max_cache_seq_len == 65
-    torch.testing.assert_close(long_block_table, long_block_table_expected)
-    assert (slot_mappings == -1).all()
-    assert state_block_table[:, 0].tolist() == [1, 2, 0]
-    assert state_meta.c2_ring_metadata[1].tolist() == [2, 2, 0]
-    assert state_meta.c2_ring_metadata[4].tolist() == [1, 2, 0]
-    assert state_meta.c2_complete_mask.tolist() == [False, True, False, True, False, False]
-
-
 @pytest.mark.parametrize(
-    ("is_c2_calibration_run", "is_runtime_idle_dp_run", "is_capturing", "num_blocks"),
+    "mode,history,tokens,expected",
     [
-        (False, False, False, 8),
-        (True, True, False, 8),
-        (True, False, True, 8),
-        (True, False, False, 2),
+        (CUDAGraphMode.FULL, 128, 4, [65, 65]),
+        (CUDAGraphMode.PIECEWISE, 129, 3, [65, 65]),
+        (CUDAGraphMode.NONE, 8192, 3, [64, 65]),
     ],
 )
-def test_c2_calibration_skips_scratch_pages_for_idle_dp_and_capture(
-    runtime, monkeypatch, is_c2_calibration_run, is_runtime_idle_dp_run, is_capturing, num_blocks
-):
+def test_c2_calibration_history_and_ring_pages(runtime, monkeypatch, mode, history, tokens, expected):
     monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None)
     monkeypatch.setattr(dsa_v41, "get_cos_and_sin_dsa", lambda *args, **kwargs: ({}, {}))
-    monkeypatch.setattr("vllm_ascend.worker.v2.model_states.default._is_capturing_npu_stream", lambda: is_capturing)
-    state_name = "model.layers.2.self_attn.compressor.state_cache"
-    state_spec = collect_specs(runtime)[state_name]
-    state_builder = AscendDSAV41MetadataBuilder(state_spec, [state_name], runtime, torch.device("cpu"))
-    kv_cache_config = SimpleNamespace(
-        num_blocks=num_blocks,
-        num_blocks_per_group=lambda n: [n],
-        kv_cache_groups=[SimpleNamespace(layer_names=[state_name], kv_cache_spec=state_spec)],
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_states.default.get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None)
     )
-    attn_groups = [
-        [
-            AttentionGroup(
-                backend=dsa_v41.DeepseekV41StateBackend,
-                layer_names=[state_name],
-                kv_cache_spec=state_spec,
-                kv_cache_group_id=0,
-                metadata_builders=[state_builder],
-            )
-        ]
-    ]
-    input_batch = SimpleNamespace(
-        is_dummy=True,
-        num_reqs=2,
-        num_reqs_after_padding=3,
-        num_tokens=4,
-        num_tokens_after_padding=6,
-        max_query_len=2,
-        num_scheduled_tokens=np.array([2, 2], dtype=np.int32),
-        query_start_loc=torch.tensor([0, 2, 4, 4], dtype=torch.int32),
-        query_start_loc_np=np.array([0, 2, 4, 4], dtype=np.int32),
-        seq_lens=torch.tensor([2, 2, 0], dtype=torch.int32),
-        seq_lens_cpu_upper_bound=torch.tensor([2, 2, 0], dtype=torch.int32),
-        seq_lens_np=np.array([2, 2, 0], dtype=np.int32),
-        positions=torch.tensor([0, 1, 0, 1, 0, 0], dtype=torch.int64),
-        is_prefilling_np=np.array([False, False, False], dtype=bool),
-        prefill_runs_as_decode_np=np.array([False, False, False], dtype=bool),
-        num_computed_tokens_np=np.array([0, 0, 0], dtype=np.int32),
-        dcp_local_seq_lens=None,
-        attn_state=None,
-        req_ids=["dummy_0", "dummy_1"],
+    runtime.model_config.max_model_len = 131 if history == 129 else 130
+    specs = collect_specs(runtime)
+    runtime.speculative_config = SimpleNamespace(enable_adaptive_verification=True, num_speculative_tokens=2)
+    state = AscendModelState.__new__(AscendModelState)
+    state.model = state.decoder_replay = None
+    state.vllm_config = runtime
+    state.model_config = runtime.model_config
+    prefix = "model.layers.2.self_attn."
+    roles = (
+        ("long_kv_cache", dsa_v41.DeepseekV41AttentionBackend, dsa_v41.AscendDSAV41AttentionMetadataBuilder),
+        ("indexer.k_cache", dsa_v41.DeepseekV41IndexerBackend, dsa_v41.AscendDSAV41IndexerMetadataBuilder),
+        ("swa_cache", dsa_v41.DeepseekV41SWABackend, dsa_v41.AscendDSAV41SWAMetadataBuilder),
+        ("compressor.state_cache", dsa_v41.DeepseekV41StateBackend, dsa_v41.AscendDSAV41StateMetadataBuilder),
     )
-    state_block_table = torch.zeros((3, 1), dtype=torch.int32)
-    slot_mappings = torch.full((1, 6), -1, dtype=torch.int64)
-    state = _make_v41_calibration_state(
-        runtime,
-        is_c2_calibration_run=is_c2_calibration_run,
-        is_runtime_idle_dp_run=is_runtime_idle_dp_run,
-    )
-    with patch("vllm_ascend.worker.v2.model_states.default.expert_offload.prepare_capture"):
-        metadata = state.prepare_attn(
-            input_batch,
-            CUDAGraphMode.FULL,
-            (state_block_table,),
-            slot_mappings,
-            attn_groups,
-            kv_cache_config,
-            for_capture=True,
+    groups, attn_groups = [], []
+    for i, (suffix, backend, builder_cls) in enumerate(roles):
+        name = prefix + suffix
+        spec = specs[name]
+        groups.append(SimpleNamespace(layer_names=[name], kv_cache_spec=spec))
+        builder = builder_cls(spec, [name], runtime, torch.device("cpu"))
+        attn_groups.append(
+            [
+                AttentionGroup(
+                    backend=backend,
+                    layer_names=[name],
+                    kv_cache_spec=spec,
+                    kv_cache_group_id=i,
+                    metadata_builders=[builder],
+                )
+            ]
         )
+    config = SimpleNamespace(num_blocks=5, kv_cache_groups=groups)
+    buffers = AscendInputBuffers(4, 8, torch.device("cpu"))
+    full = mode == CUDAGraphMode.FULL
+    padded = full and not vllm_version_is("0.35.0")
+    if mode == CUDAGraphMode.PIECEWISE and not vllm_version_is("0.35.0"):
+        buffers.dummy_batch_shape = (2, tokens)
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(
+            3 if padded else 2,
+            5 if padded or buffers.dummy_batch_shape else tokens,
+            buffers,
+            max_query_len=2,
+            uniform_token_count=2 if padded else None,
+        )
+    tables = tuple(torch.zeros((batch.num_reqs_after_padding, width), dtype=torch.int32) for width in (3, 3, 3, 1))
+    slots = torch.full((4, batch.num_tokens_after_padding), -1, dtype=torch.int64)
 
-    state_meta = metadata[state_name]
-    assert state_block_table[:, 0].tolist() == [0, 0, 0]
-    assert state_meta.c2_ring_metadata[1].tolist() == [0, 0, 0]
-    assert state_meta.c2_ring_metadata[4].tolist() == [0, 0, 0]
-    assert not state_meta.c2_complete_mask.any()
+    def build():
+        with patch("vllm_ascend.worker.v2.model_states.default.expert_offload.prepare_capture"):
+            return state.prepare_attn(batch, mode, tables, slots, attn_groups, config, for_capture=full)
+
+    build()
+    scheduled = batch.num_scheduled_tokens.copy()
+    set_dummy_context(
+        batch,
+        SimpleNamespace(block_sizes=[64, 64, 64, 32]),
+        history,
+        5 if vllm_version_is("0.35.0") else [5] * 4,
+        state.max_model_len,
+        input_block_tables=tables,
+    )
+    state.c2_calibration = C2Calibration((3,), 5)
+    metadata = build()
+    assert batch.num_scheduled_tokens.tolist() == scheduled.tolist()
+    assert batch.seq_lens_np.tolist() == batch.seq_lens.tolist()
+    for suffix in ("long_kv_cache", "indexer.k_cache"):
+        cache = metadata[prefix + suffix]
+        assert cache.cache_seq_lens.tolist() == expected + [0] * padded
+        assert cache.max_cache_seq_len == max(expected)
+    ring = metadata[prefix + "compressor.state_cache"]
+    assert ring.c2_ring_metadata[1].tolist() == scheduled.tolist() + [0] * padded
+    assert ring.c2_ring_metadata[4].tolist() == [3, 4] + [0] * padded
+    assert ring.c2_complete_mask.tolist() == (batch.positions % 2 == 1).tolist()
+    assert all(table.max() < 3 for table in tables[:-1])
+    swa = metadata[prefix + "swa_cache"]
+    assert (slots == -1).all() and (swa.flat_slot_mapping == -1).all()
+    if full:
+        state.c2_calibration = None
+        tables[-1].zero_()
+        idle = build()
+        assert not idle[prefix + "compressor.state_cache"].c2_complete_mask.any()

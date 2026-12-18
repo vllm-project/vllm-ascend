@@ -768,6 +768,20 @@ class NPUModelRunner(GPUModelRunner):
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
 
+    def profile_adaptive_verification(self) -> None:
+        # Scope writable state to Core's timing loop, after graph capture.
+        from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
+
+        calibration = C2Calibration.for_runner(self)
+        if calibration is None:
+            return super().profile_adaptive_verification()
+
+        self.model_state.c2_calibration = calibration
+        try:
+            super().profile_adaptive_verification()
+        finally:
+            self.model_state.c2_calibration = None
+
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
@@ -1426,19 +1440,6 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             model_state.is_runtime_idle_dp_run = previous
 
-    @contextmanager
-    def _c2_calibration_context(self, enabled: bool):
-        model_state = getattr(self, "model_state", None)
-        if model_state is None:
-            yield
-            return
-        previous = getattr(model_state, "is_c2_calibration_run", False)
-        model_state.is_c2_calibration_run = enabled
-        try:
-            yield
-        finally:
-            model_state.is_c2_calibration_run = previous
-
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,
@@ -1472,7 +1473,6 @@ class NPUModelRunner(GPUModelRunner):
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
         with (
             self._runtime_idle_dp_context(is_idle_dp),
-            self._c2_calibration_context(profile_adaptive_tail and not is_idle_dp),
             load_balance_ctx,
             recording_ctx,
         ):
