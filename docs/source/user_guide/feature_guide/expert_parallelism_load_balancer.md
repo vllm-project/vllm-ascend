@@ -166,14 +166,10 @@ Constraints:
 
 #### EPLB Communicator Selection
 
-Automatic selection requires the same HIXL binding class on every EPLB rank:
-each rank resolves either the official `hixl` Python package distributed with
-CANN HIXL or vllm_ascend's ctypes binding, which drives the local toolkit
-libraries directly (`libcann_hixl.so`, for CANN distributions that ship the
-library without the package). The ranks reach a group-wide consensus at
-startup; if any rank has no usable HIXL binding, or the binding classes
-differ between ranks, the whole group falls back to `torch_gloo` CPU staging
-and the decision is logged.
+Automatic selection requires the official `hixl` Python package, distributed
+with CANN HIXL, on every EPLB rank. The ranks reach a group-wide consensus at
+startup; if any rank cannot import the package, the whole group falls back to
+`torch_gloo` CPU staging and the decision is logged.
 
 STAIR leaves both per-rank and cross-node migration limits unrestricted by
 default (`-1`) so that HIXL can use the available bandwidth. When the
