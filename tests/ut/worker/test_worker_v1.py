@@ -11,12 +11,25 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
 from tests.ut.base import TestBase
-from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from tests.ut.kvpp_utils import (
+    layer_name,
+    make_dspark_kvpp_case,
+    make_kvpp_config,
+    make_kvpp_specs,
+    make_layer_cache_configs,
+)
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
+from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_plan
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_potential_max_tokens, vllm_version_is
+from vllm_ascend.worker import worker as worker_module
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -346,7 +359,10 @@ class TestNPUWorker(TestBase):
         mock_ops,
         mock_adapt_patch,
     ):
-        """NPUWorker init maps cache_dtype; default fp16 and custom float32."""
+        """Worker initialization sets cache dtype and decode capacity before runner construction."""
+        self.vllm_config_mock.is_mm_encoder_only = False
+        self.vllm_config_mock.scheduler_config = SimpleNamespace(max_num_seqs=128)
+        self.vllm_config_mock.compilation_config.cudagraph_capture_sizes = []
         cases = (
             # (cache_dtype_str, str_to_torch_map, expected_dtype, enable_sleep_mode)
             (None, {"fp16": torch.float16}, torch.float16, False),
@@ -381,7 +397,10 @@ class TestNPUWorker(TestBase):
 
                 from vllm_ascend.worker.worker import NPUWorker
 
-                with patch("vllm.utils.torch_utils.STR_DTYPE_TO_TORCH_DTYPE", dtype_map or {}):
+                with (
+                    patch("vllm.utils.torch_utils.STR_DTYPE_TO_TORCH_DTYPE", dtype_map or {}),
+                    patch("vllm_ascend.utils._potential_max_tokens", None),
+                ):
                     worker = NPUWorker(
                         vllm_config=self.vllm_config_mock,
                         local_rank=self.local_rank,
@@ -389,6 +408,7 @@ class TestNPUWorker(TestBase):
                         distributed_init_method=self.distributed_init_method,
                         is_driver_worker=self.is_driver_worker,
                     )
+                    self.assertEqual(get_potential_max_tokens(), 128)
 
                 self.assertEqual(worker.cache_dtype, expected_dtype)
                 mock_adapt_patch.assert_called()
@@ -399,22 +419,6 @@ class TestNPUWorker(TestBase):
                 mock_check_ascend_device_type.assert_called_once()
                 # Profiler is lazily initialized - not created during __init__ (RFC #6954)
                 mock_profiler_wrapper.assert_not_called()
-
-    def test_initialize_cache(self):
-        """Test initialize_cache method"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Create a simple worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.cache_config = MagicMock()
-
-            # Test initialize_cache
-            worker.initialize_cache(100, 50)
-
-            # Verify parameter setting
-            self.assertEqual(worker.cache_config.num_gpu_blocks, 100)
-            self.assertEqual(worker.cache_config.num_cpu_blocks, 50)
 
     @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
     @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", side_effect=[(100, 200), (150, 200)])
@@ -560,37 +564,6 @@ class TestNPUWorker(TestBase):
 
         mock_allocator.wake_up.assert_called_once_with(["kv_cache"])
         mock_synchronize_device.assert_called_once_with()
-
-    def test_synchronize_device_waits_for_npu_work(self):
-        """The barrier must delegate to the NPU synchronize primitive.
-
-        ``torch.npu`` is swapped out whole rather than patching its nested
-        ``synchronize``: on some torch_npu builds ``torch.npu`` resolves to a
-        lazily built proxy, so a nested patch never reaches the call site and the
-        assertion silently sees zero calls.
-        """
-        from vllm_ascend.worker.worker import NPUWorker
-
-        calls: list[str] = []
-        fake_npu = SimpleNamespace(synchronize=lambda: calls.append("sync"))
-
-        worker = NPUWorker.__new__(NPUWorker)
-        with patch.object(torch, "npu", fake_npu, create=True):
-            worker.synchronize_device()
-
-        self.assertEqual(calls, ["sync"])
-
-    def test_synchronize_device_is_defined_on_the_npu_worker(self):
-        """Ascend must carry the barrier itself on vLLM releases without it.
-
-        vLLM #52914 added ``WorkerBase.synchronize_device``, but ``wake_up`` calls
-        the barrier unconditionally while vLLM releases predating #52914 (v0.28.0
-        among them) define no ``WorkerBase.synchronize_device``, so the wake path
-        cannot be left to inheritance.
-        """
-        from vllm_ascend.worker.worker import NPUWorker
-
-        self.assertIn("synchronize_device", NPUWorker.__dict__)
 
     @staticmethod
     def _make_unquantized_moe_model():
@@ -752,8 +725,10 @@ class TestNPUWorker(TestBase):
                     )
                 ),
             ),
-            patch("vllm_ascend.worker.worker.init_workspace_manager"),
-            patch("vllm_ascend.worker.worker.report_usage_stats") as report_usage_stats,
+            patch(
+                "vllm.v1.worker.gpu_worker.Worker._init_workspace_and_model_runner",
+                new=lambda self: setattr(self, "model_runner", self._make_model_runner()),
+            ),
             patch("vllm_ascend.worker.v2.utils.torch_cuda_wrapper", wrapper),
             patch("vllm.v1.worker.mm_encoder_model_runner.MMEncoderModelRunner") as mm_encoder_runner,
         ):
@@ -767,7 +742,6 @@ class TestNPUWorker(TestBase):
         wrapper_context.__enter__.assert_called_once_with()
         mm_encoder_runner.assert_called_once_with(worker.vllm_config, device)
         self.assertIs(worker.model_runner, mm_encoder_runner.return_value)
-        report_usage_stats.assert_not_called()
 
     def test_memory_utilization_resolves_default_and_preserves_explicit_budget(self):
         from vllm_ascend.worker.worker import NPUWorker
@@ -1033,6 +1007,7 @@ class TestNPUWorker(TestBase):
         worker = NPUWorker.__new__(NPUWorker)
         worker._kvpp_cache_allocation_plan = None
         worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=8192)
+        worker.parallel_config = SimpleNamespace(data_parallel_size=2)
         worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
         worker.init_snapshot = SimpleNamespace(free_memory=16384)
         worker._scale_kv_cache_memory_for_multi_group = MagicMock(return_value=6144)
@@ -1048,10 +1023,11 @@ class TestNPUWorker(TestBase):
         worker.model_runner = MagicMock()
         worker.model_runner.profile_run.side_effect = record_active_config
 
-        result = worker.determine_available_memory()
+        with patch("vllm.envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS", True):
+            result = worker.determine_available_memory()
 
         self.assertEqual(result, 4096)
-        worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=False)
+        worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=True)
         worker._scale_kv_cache_memory_for_multi_group.assert_called_once_with(8192)
         worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(6144)
         self.assertEqual(profile_run_configs, [worker.vllm_config])
@@ -1112,7 +1088,7 @@ class TestNPUWorker(TestBase):
             # non_kv = 1000 + (9000-0) + 500 = 10500; upstream no longer clamps to 0
             ("negative_result", 1000, 9000, 9000, 0.8, 8500, 2000, int(8000 - 10500)),
             # AOT compilation resets the raw peak on main, but the tracker retains the earlier peak.
-            ("pre_compile_peak", 1000, 3200, 2000, 0.8, 8000, 6500, 4500 if vllm_version_is("0.34.0") else 3300),
+            ("pre_compile_peak", 1000, 3200, 2000, 0.8, 8000, 6500, 4500 if vllm_version_is("0.35.0") else 3300),
         )
         for name, non_torch, tracked_peak, raw_peak, gpu_util, init_free, after_free, expected in cases:
             with self.subTest(case=name):
@@ -1152,7 +1128,7 @@ class TestNPUWorker(TestBase):
                     result = worker.determine_available_memory()
 
                 worker.model_runner.profile_run.assert_called_once()
-                self.assertEqual(worker.peak_activation_memory, raw_peak if vllm_version_is("0.34.0") else tracked_peak)
+                self.assertEqual(worker.peak_activation_memory, raw_peak if vllm_version_is("0.35.0") else tracked_peak)
                 self.assertEqual(result, expected)
                 worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
 
@@ -1374,7 +1350,8 @@ class TestNPUWorker(TestBase):
             mock_allocator = MagicMock()
             mock_allocator.get_current_usage.return_value = 0
             mock_context = MagicMock()
-            mock_allocator.use_memory_pool.return_value = mock_context
+            runtime_context = MagicMock()
+            mock_allocator.use_memory_pool.side_effect = [mock_context, runtime_context]
             mock_allocator_class.get_instance.return_value = mock_allocator
 
             # Test load_model
@@ -1382,9 +1359,16 @@ class TestNPUWorker(TestBase):
 
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
-            mock_allocator.get_current_usage.assert_called_once()
-            mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
-            worker.model_runner.load_model.assert_called_once()
+            if vllm_version_is("0.35.0"):
+                mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
+                mock_context.__enter__.assert_called_once()
+                worker.model_runner.load_model.assert_called_once_with()
+            else:
+                assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
+                mock_context.__enter__.assert_not_called()
+                worker.model_runner.load_model.assert_called_once_with(
+                    weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
+                )
 
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
     def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):
@@ -1406,30 +1390,6 @@ class TestNPUWorker(TestBase):
 
             worker.model_runner.load_model.assert_called_once()
             join_nz.assert_not_called()
-
-    @patch("vllm_ascend.worker.worker.CaMemAllocator")
-    def test_load_model_sleep_mode_assertion_error(self, mock_allocator_class):
-        """Test load_model method - assertion error in sleep mode"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Create worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-            worker.vllm_config = MagicMock()
-            worker.vllm_config.model_config = MagicMock()
-            worker.vllm_config.model_config.enable_sleep_mode = True
-
-            # Setup allocator mock - current usage is not 0
-            mock_allocator = MagicMock()
-            mock_allocator.get_current_usage.return_value = 100  # Non-zero value
-            mock_allocator_class.get_instance.return_value = mock_allocator
-
-            # Test should throw assertion error
-            with self.assertRaises(AssertionError) as cm:
-                worker.load_model()
-
-            self.assertIn("Sleep mode can only be", str(cm.exception))
 
     @patch("vllm_ascend.worker.worker.set_random_seed")
     @patch("vllm_ascend.worker.worker.get_current_hardware_profile")
@@ -1617,26 +1577,15 @@ class TestNPUWorker(TestBase):
     def test_acl_graph_sleep_wakeup_manager_sleep_resets_acl_graph_state(self):
         from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager
 
-        model_runner = MagicMock()
-        model_runner.use_aclgraph = True
-        graph_manager = MagicMock()
-        graph_manager.graphs = MagicMock()
-        graph_manager.pool = None
-        model_runner.cudagraph_manager = graph_manager
+        graph_manager = MagicMock(spec=["release_graphs"])
+        model_runner = SimpleNamespace(cudagraph_manager=graph_manager)
         saver = AclGraphSleepWakeupManager(MagicMock(), lambda: model_runner)
-        with (
-            patch(
-                "vllm_ascend.device_allocator.sleep_mem_optimized.AclGraphSleepWakeupManager"
-                ".clear_all_attention_workspaces"
-            ) as mock_clear,
-            patch(
-                "vllm_ascend.device_allocator.sleep_mem_optimized.AclGraphSleepWakeupManager.reset_all_graph_params"
-            ) as mock_reset,
-        ):
+        with patch(
+            "vllm_ascend.device_allocator.sleep_mem_optimized.AclGraphSleepWakeupManager.reset_graph"
+        ) as mock_reset_graph:
             saver.sleep()
-        mock_clear.assert_called_once()
-        mock_reset.assert_called_once()
-        graph_manager.graphs.clear.assert_called_once()
+        mock_reset_graph.assert_called_once()
+        graph_manager.release_graphs.assert_called_once_with()
 
     def test_hccl_sleep_wakeup_manager_sleep_waits_and_destroys(self):
         from vllm_ascend.device_allocator.sleep_mem_optimized import HcclSleepWakeupManager
@@ -1723,6 +1672,62 @@ class TestNPUWorker(TestBase):
             )
             worker.model_runner._init_kv_zero_meta.assert_called_once_with()
 
+    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
+    def test_initialize_from_config_syncs_kv_cache_layout_to_draft_copies(self, mock_ensure_kv_transfer):
+        """Detached draft CacheConfig copies receive the worker's resolved layout."""
+        import vllm.envs as envs_vllm
+
+        from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
+        from vllm_ascend.worker.worker import NPUWorker
+
+        worker = object.__new__(NPUWorker)
+        worker.cache_config = SimpleNamespace(
+            kv_cache_layout=None,
+            cache_dtype="auto",
+            hash_block_size=128,
+            cache_hit_alignment_tokens=128,
+        )
+        draft_speculator_cache_config = SimpleNamespace(kv_cache_layout=None, cache_dtype="auto")
+        draft_layer_cache_config = SimpleNamespace(kv_cache_layout=None, cache_dtype="fp8")
+
+        draft_impl = object.__new__(AscendAttentionBackendImpl)
+        draft_impl.vllm_config = SimpleNamespace(cache_config=draft_layer_cache_config)
+        target_impl = object.__new__(AscendAttentionBackendImpl)
+        target_impl.vllm_config = SimpleNamespace(cache_config=worker.cache_config)
+
+        speculator = SimpleNamespace(
+            draft_vllm_config=SimpleNamespace(cache_config=draft_speculator_cache_config),
+        )
+        worker.model_runner = MagicMock(speculator=speculator)
+        worker.vllm_config = SimpleNamespace(
+            cache_config=worker.cache_config,
+            speculative_config=None,
+            kv_transfer_config=None,
+            model_config=SimpleNamespace(enable_sleep_mode=False),
+            compilation_config=SimpleNamespace(
+                static_forward_context={
+                    "model.layers.0.self_attn.attn": SimpleNamespace(impl=target_impl),
+                    "draft.layers.0.self_attn.attn": SimpleNamespace(impl=draft_impl),
+                }
+            ),
+        )
+        kv_cache_config = SimpleNamespace(
+            kv_cache_layout="LBHNC",
+            needs_kv_cache_zeroing=False,
+            hash_block_size=128,
+            cache_hit_alignment_tokens=128,
+        )
+
+        with patch.object(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None):
+            worker.initialize_from_config(kv_cache_config)
+
+            self.assertEqual(worker.cache_config.kv_cache_layout, "LBHNC")
+            self.assertEqual(draft_speculator_cache_config.kv_cache_layout, "LBHNC")
+            self.assertEqual(draft_layer_cache_config.kv_cache_layout, "LBHNC")
+            self.assertEqual(draft_layer_cache_config.cache_dtype, "fp8")
+            self.assertTrue(target_impl.use_bnsd_kv_cache)
+            self.assertTrue(draft_impl.use_bnsd_kv_cache)
+
 
 class TestNPUWorkerWeightUpdate(TestBase):
     def _make_worker(self, engine=None):
@@ -1750,11 +1755,6 @@ class TestNPUWorkerWeightUpdate(TestBase):
         return worker
 
     def _model_refresh_hook(self, worker):
-        # The inherited finish hook refreshes the model runner after the base
-        # weights land: the release install resets LoRA state, vLLM main
-        # notifies the runner that the target weights were replaced.
-        if vllm_version_is("0.34.0"):
-            return worker.model_runner.reset_lora_state
         return worker.model_runner.on_target_weights_replaced
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
@@ -1909,8 +1909,6 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_failed_finish_can_recover(self, mock_get_ascend_config):
-        from vllm.v1.worker import gpu_worker
-
         mock_get_ascend_config.return_value.weight_nz_mode = 0
         for mode in ("layerwise", "direct"):
             with self.subTest(mode=mode), patch.dict("os.environ", {"VLLM_RELOAD_MODE": mode}):
@@ -1925,12 +1923,9 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
                 refresh.assert_not_called()
                 # vLLM #68041 ends a failed update session in either reload mode.
-                if not vllm_version_is("0.34.0") or (mode == "direct" and hasattr(gpu_worker, "direct_reload_enabled")):
-                    self.assertFalse(worker._weight_update_active)
-                    self.assertTrue(worker.has_incomplete_weight_update())
-                    worker.start_weight_update()
-                else:
-                    self.assertTrue(worker._weight_update_active)
+                self.assertFalse(worker._weight_update_active)
+                self.assertTrue(worker.has_incomplete_weight_update())
+                worker.start_weight_update()
                 worker.finish_weight_update()
                 self.assertFalse(worker._weight_update_active)
                 refresh.assert_called_once_with()
@@ -2009,63 +2004,80 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
 
 class TestKVPPWorkerBudget(TestBase):
-    def test_complete_spec_and_logical_planner_budget(self):
-        from tests.ut.kvpp_utils import layer_name, make_kvpp_config, make_kvpp_specs
-        from vllm_ascend.worker import worker as worker_module
-
-        specs = make_kvpp_specs()
+    def get_specs(self, config, specs, drafts, pcp_rank, tp_rank):
+        # NPUWorker construction registers device operators. Start at its CPU
+        # cache declaration boundary with the declarations a loaded runner returns.
         worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
-        worker.vllm_config = make_kvpp_config()
+        worker.vllm_config = config
         worker.model_runner = SimpleNamespace(
             get_kv_cache_spec=lambda: specs,
-            get_kv_cache_layer_configs=lambda: make_layer_cache_configs(specs),
-            speculator=SimpleNamespace(draft_attn_layer_names={layer_name(17)}),
+            get_kv_cache_layer_configs=lambda: make_layer_cache_configs(specs, drafts),
+            speculator=SimpleNamespace(draft_attn_layer_names=set(drafts)),
         )
         worker._kvpp_cache_allocation_plan = None
-        ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
         with (
-            patch.object(worker_module, "get_tp_group", return_value=SimpleNamespace(rank_in_group=1)),
+            patch.object(worker_module, "get_tp_group", return_value=SimpleNamespace(rank_in_group=tp_rank)),
+            patch.object(worker_module, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=pcp_rank)),
             patch.object(worker_module, "get_pp_group", return_value=SimpleNamespace(is_last_rank=True)),
-            patch.object(worker_module, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)),
-            patch.object(worker_module, "get_ascend_config", return_value=ascend_config),
-        ):
-            self.assertEqual(worker.get_kv_cache_spec(), specs)
-        plan = worker._kvpp_cache_allocation_plan
-        assert plan is not None
-        self.assertEqual(plan.logical_cache_spec, specs)
-        for available, expected in ((1175, 952), (1176, 1428)):
-            with self.subTest(available=available):
-                self.assertEqual(worker._apply_kvpp_memory_budget(available), expected)
-                self.assertEqual(worker.available_kv_cache_memory_bytes, available)
-        worker._kvpp_cache_allocation_plan = None
-        self.assertEqual(worker._apply_kvpp_memory_budget(1176), 1176)
-        self.assertEqual(worker.available_kv_cache_memory_bytes, 1176)
-
-    def test_allocation_plan_uses_pcp_tp_kvpp_rank(self):
-        from tests.ut.kvpp_utils import layer_name, make_kvpp_config, make_kvpp_specs
-        from vllm_ascend.worker import worker as worker_module
-
-        specs = make_kvpp_specs()
-        worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
-        worker.vllm_config = make_kvpp_config(tp=2, pcp=2)
-        worker.model_runner = SimpleNamespace(
-            get_kv_cache_spec=lambda: specs,
-            get_kv_cache_layer_configs=lambda: make_layer_cache_configs(specs),
-            speculator=SimpleNamespace(draft_attn_layer_names={layer_name(17)}),
-        )
-        worker._kvpp_cache_allocation_plan = None
-        ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
-        allocation_plan = MagicMock()
-        with (
-            patch.object(worker_module, "get_tp_group", return_value=SimpleNamespace(rank_in_group=0)),
-            patch.object(worker_module, "get_pp_group", return_value=SimpleNamespace(is_last_rank=True)),
-            patch.object(worker_module, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=1)),
-            patch.object(worker_module, "get_ascend_config", return_value=ascend_config),
             patch.object(
-                worker_module, "create_kvpp_cache_allocation_plan", return_value=allocation_plan
-            ) as create_plan,
+                worker_module,
+                "get_ascend_config",
+                return_value=SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
+            ),
         ):
-            self.assertEqual(worker.get_kv_cache_spec(), specs)
+            return worker, worker.get_kv_cache_spec()
 
-        create_plan.assert_called_once_with(worker.vllm_config, specs, 2)
-        self.assertIs(worker._kvpp_cache_allocation_plan, allocation_plan)
+    def test_worker_converts_physical_budget_for_its_pcp_tp_owner(self):
+        # Logical bytes include every layer. Physical bytes include two scratch
+        # buffers, the MTP cache and only the target layers assigned to this rank.
+        for tp, pcp, pcp_rank, tp_rank, cost in ((3, 1, 0, 1, 392), (2, 2, 1, 0, 360), (2, 2, 1, 1, 328)):
+            with self.subTest(tp=tp, pcp=pcp, pcp_rank=pcp_rank, tp_rank=tp_rank):
+                specs = make_kvpp_specs()
+                worker, returned = self.get_specs(make_kvpp_config(tp, pcp), specs, [layer_name(17)], pcp_rank, tp_rank)
+                self.assertEqual(returned, specs)
+                self.assertEqual(worker._kvpp_cache_allocation_plan.logical_cache_spec, specs)
+                for available, expected in ((cost * 3 - 1, 952), (cost * 3, 1428)):
+                    self.assertEqual(worker._apply_kvpp_memory_budget(available), expected)
+                    self.assertEqual(worker.available_kv_cache_memory_bytes, available)
+
+    def test_dspark_windowed_drafts_use_full_layout_only_for_kvpp(self):
+        for rank in range(3):
+            for block_size in (1, 2):
+                for enabled in (False, True):
+                    with self.subTest(rank=rank, block_size=block_size, enabled=enabled):
+                        config, specs, drafts = make_dspark_kvpp_case()
+                        full = create_kvpp_cache_allocation_plan(config, specs, rank)
+                        config.additional_config["enable_kvpp"] = enabled
+                        for name in drafts:
+                            specs[name] = SlidingWindowSpec(
+                                block_size=block_size,
+                                num_kv_heads=2,
+                                head_size=8,
+                                dtype=torch.float16,
+                                sliding_window=4,
+                            )
+                        worker, returned = self.get_specs(config, specs, drafts, 0, rank)
+                        for name in drafts:
+                            self.assertIsInstance(specs[name], SlidingWindowSpec)
+                            self.assertEqual((specs[name].block_size, specs[name].sliding_window), (block_size, 4))
+                        plan = worker._kvpp_cache_allocation_plan
+                        if not enabled:
+                            self.assertIsNone(plan)
+                            self.assertEqual(returned.keys(), specs.keys())
+                            for name, spec in specs.items():
+                                self.assertIs(returned[name], spec)
+                            self.assertEqual(worker._apply_kvpp_memory_budget(1176), 1176)
+                            self.assertEqual(worker.available_kv_cache_memory_bytes, 1176)
+                            continue
+                        self.assertIsNot(returned, specs)
+                        self.assertEqual(plan.logical_cache_spec, returned)
+                        self.assertEqual(plan.layer_owner_ranks, full.layer_owner_ranks)
+                        self.assertEqual(plan.tensor_sizes, full.tensor_sizes)
+                        self.assertEqual(plan.get_num_blocks(8192), full.get_num_blocks(8192))
+                        for name, spec in returned.items():
+                            if name in drafts:
+                                self.assertIsInstance(spec, FullAttentionSpec)
+                                self.assertEqual(spec.block_size, 2)
+                                self.assertNotIn(name, plan.layer_owner_ranks)
+                            else:
+                                self.assertIs(spec, specs[name])
