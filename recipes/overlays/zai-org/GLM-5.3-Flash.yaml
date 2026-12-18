@@ -859,18 +859,10 @@ presets:
           Memcache uses device_sdma and requires LingQu Computing Network 1.5 or later.
           Check the HDK and CANN versions, fastokens, memfabric-hybrid and memcache-hybrid on both hosts.
           Set MODEL_PATH and MEMCACHE_CONFIG_DIR to local absolute paths.
-          Before starting either container, save the fixed layerwise proxy from
-          https://raw.githubusercontent.com/vllm-project/vllm-ascend/ce59f5c5777074c25d0ed974e6c08d40a7748f50/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py
-          as /opt/ascend-proxy/ce59f5c5/load_balance_proxy_layerwise_server_example.py
-          on both hosts. Both containers mount the file, but only Prefill runs the proxy.
         host_prep: |
-          printf '%s  %s\n' f5c699f5c192ed9153b55a82e227225662c16caf910107d876cabce00c09b1af \
-            /opt/ascend-proxy/ce59f5c5/load_balance_proxy_layerwise_server_example.py | sha256sum -c - || exit 1
           test -d "${MODEL_PATH}" || { echo "Missing W8A8 model directory" >&2; exit 1; }
           mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: |
-          printf '%s  %s\n' f5c699f5c192ed9153b55a82e227225662c16caf910107d876cabce00c09b1af \
-            /opt/ascend-proxy/ce59f5c5/load_balance_proxy_layerwise_server_example.py | sha256sum -c - || exit 1
           test -d "${MODEL_PATH}" || { echo "Missing W8A8 model directory" >&2; exit 1; }
           test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing Memcache configuration directory" >&2; exit 1; }
         volumes:
@@ -878,7 +870,6 @@ presets:
           - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
           - ${MODEL_PATH}:${MODEL_PATH}:ro
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
-          - /opt/ascend-proxy/ce59f5c5/load_balance_proxy_layerwise_server_example.py:/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py:ro
         passthrough_env: [MEMCACHE_CONFIG_DIR, MODEL_PATH]
       pool_config:
         - id: meta
@@ -1086,13 +1077,11 @@ presets:
       memcache_hybrid subdirectory under the Location from `pip show memcache_hybrid` and
       PYTHON_LIB_DIR to the output of `python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'`.
       Reserve DRAM for vLLM and the OS before sizing the two providers. Keep vLLM client capacity at 0 GB.
-      The mounted proxy includes the [recompute fix](https://github.com/vllm-project/vllm-ascend/pull/26099).
-      When Decode requests recomputation, the proxy dispatches Prefill again with a new request ID.
       Start MetaService, both providers, all 16 Decode ranks, then Prefill.
       Wait for Prefill port 9081 and Decode ports 9900–9915. In a separate shell on the Prefill host,
       run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy` before starting
       the layerwise proxy on port 8081. Set HOST_P to a Prefill IPv4 address reachable from Decode.
-      With the default four proxy workers, allow callbacks from Decode on ports 8082–8085.
+      For a four-worker proxy, allow callbacks from Decode on ports 8082–8085.
       Mooncake pushes KV cache layer by layer over MemFabric on both roles.
       Only Prefill uses layerwise Memcache access. Decode keeps Store lookup disabled.
       Keep chunked prefill, prefix caching and the hybrid KV cache manager enabled for aligned SSM state.
