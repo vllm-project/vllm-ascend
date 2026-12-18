@@ -945,6 +945,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
     def _get_kv_cache_view(self, key: torch.Tensor, value: torch.Tensor):
         block_size = self._get_kv_cache_block_size(key)
+        # A layer slice of a shared KV allocation can retain a stride between blocks.
+        # FIA requires dense caches. Already-contiguous tensors reuse their storage.
+        key, value = key.contiguous(), value.contiguous()
         if not self.use_bnsd_kv_cache:
             num_block = key.shape[0]
             key = key.view(num_block, block_size, -1)

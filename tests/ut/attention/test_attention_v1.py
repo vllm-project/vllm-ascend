@@ -274,6 +274,25 @@ def test_pcp_metadata_keeps_expanded_slot_mapping() -> None:
     assert metadata.attn_state == AscendAttentionState.ChunkedPrefill
 
 
+@pytest.mark.parametrize("layout", ["BLNHC", "BLHNC"])
+@pytest.mark.parametrize("layers", [1, 3], ids=["dense", "strided-layer-slice"])
+def test_fia_kv_cache_view_is_dense(layout, layers):
+    impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=layout))
+    shape = (4, 2, 8) if layout == "BLNHC" else (2, 4, 8)
+    key, value = torch.arange(2 * 3 * layers * 64).view(2, 3, layers, *shape)[:, :, 0].unbind()
+
+    k, v, block_size = impl._get_kv_cache_view(key, value)
+
+    assert block_size == 4
+    for result, source in ((k, key), (v, value)):
+        assert result.is_contiguous()
+        expected = source.flatten(2) if layout == "BLNHC" else source
+        torch.testing.assert_close(result, expected)
+        if layers == 1:
+            assert result.data_ptr() == source.data_ptr()
+
+
 @pytest.mark.parametrize("cache_write_error", [False, True], ids=["success", "cache-write-error"])
 def test_pcp_cache_write_uses_gathered_inputs_and_restores_metadata(cache_write_error) -> None:
     impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)

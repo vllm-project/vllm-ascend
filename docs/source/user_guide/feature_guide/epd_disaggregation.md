@@ -11,6 +11,8 @@ transport setups. Choose the setup for your hardware, start a single-host
 **1E + 1PD** service, then add shared caching and a second Encoder. The serving
 commands use the `ascend` Mooncake protocol in both setups.
 
+For Store-based E to P transfer, see [Using Mooncake Store for the E to P transfer](#using-mooncake-store-for-the-e-to-p-transfer).
+
 ## Deployment overview
 
 ```text
@@ -811,6 +813,65 @@ For Ascend P-to-D deployment, use the
 and [Ascend EPD example](https://github.com/vllm-project/vllm-ascend/tree/main/examples/epd_disaggregated).
 Those examples are separate deployment paths; do not assume their proxy flags
 implement this guide's Mooncake EC routing contract.
+
+## Using Mooncake Store for the E to P transfer
+
+Choose `EMoonCakeStoreConnector` when E should publish embeddings to a shared
+Store and P should fetch them by feature hash. This replaces the direct EC
+transfer in the example above. Configure the P to D KV connector separately.
+
+Use a running Mooncake master and point both services at the same Store.
+Use BF16 encoder outputs and size the staging buffer on both sides for the
+largest feature. The default `aligned_tensor_size` of 100 holds 100 × 1024 ×
+1024 BF16 elements (200 MiB). In the independent transfer engine setup with
+a nonzero `global_segment_size`, set `local_buffer_size` in the Store JSON in
+bytes (for example, 268435456 for 256 MiB). This is separate from the NPU
+staging buffer.
+
+### Same-host containers with shared memory
+
+For the memfd path, E must be able to open the exporting process's file
+descriptor through `/proc/<pid>/fd`. Sharing IPC alone does not provide PID
+visibility. Launch P first and have E join its PID namespace. Only share
+this namespace between trusted services. Recreate E if P is recreated.
+
+The following Bash example assumes `IMAGE`, an absolute `STORE_JSON` path,
+and arrays `P_FLAGS` and `E_FLAGS` containing your Docker device, model mount
+and network options. Set `P_CMD` and `E_CMD` to arrays containing the respective
+serving commands and arguments without the EC configuration.
+
+```bash
+store_flags=(
+  --mount "type=bind,src=$STORE_JSON,dst=/etc/store.json,readonly"
+  --env MOONCAKE_CONFIG_PATH=/etc/store.json
+  --env MC_ASCEND_USE_SHMEM=1 --env ASCEND_USE_SHMEM=1
+)
+docker run -d --name epd-p "${store_flags[@]}" "${P_FLAGS[@]}" "$IMAGE" \
+  "${P_CMD[@]}" --ec-transfer-config '{"ec_connector":"EMoonCakeStoreConnector","ec_role":"ec_consumer"}'
+docker run -d --name epd-e --pid=container:epd-p "${store_flags[@]}" "${E_FLAGS[@]}" "$IMAGE" \
+  "${E_CMD[@]}" --ec-transfer-config '{"ec_connector":"EMoonCakeStoreConnector","ec_role":"ec_producer"}'
+
+docker exec epd-p readlink /proc/self/ns/pid
+docker exec epd-e readlink /proc/self/ns/pid
+```
+
+Check that both namespace IDs match. If `put_from` fails with status
+`-800`, check the exporting PID and descriptor visibility from the other
+container as well as access permissions and Store capacity.
+
+### Proxy integration
+
+The E scheduler returns `ec_transfer_params` keyed by feature hash. Each entry
+contains the modality, all matching item indices and available placeholder
+metadata (for example, `image_grid_thw`). A proxy that supports metadata
+rewriting can use these fields to avoid forwarding raw images to P and D.
+Keep the raw media fallback when required metadata is missing. The example
+`disagg_epd_proxy.py` does not perform this rewrite automatically.
+
+The E response can precede completion of the Store write. P checks for the
+feature before loading it. Verify the rewrite with a fresh image by checking
+the E response, the downstream request payloads and the change in P and D
+multimodal cache query counters.
 
 ## Related guides
 

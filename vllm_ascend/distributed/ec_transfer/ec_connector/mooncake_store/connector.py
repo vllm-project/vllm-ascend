@@ -3,7 +3,7 @@
 import queue
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 import torch
@@ -17,6 +17,7 @@ from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     ECExampleConnectorMetadata,
     MMMeta,
 )
+from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver, collect_ec_item_metadata
 from vllm.logger import logger
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -34,6 +35,12 @@ class EMoonCakeStoreConnector(ECConnectorBase):
 
     def __init__(self, vllm_config: "VllmConfig", role: ECConnectorRole):
         super().__init__(vllm_config=vllm_config, role=role)
+        self._metadata_resolver = (
+            PlaceholderMetadataResolver(vllm_config.model_config)
+            if self.is_producer and role == ECConnectorRole.SCHEDULER
+            else None
+        )
+
         # req_id -> index
         self._mm_datas_need_loads: dict[str, int] = {}
         transfer_config = vllm_config.ec_transfer_config
@@ -147,6 +154,13 @@ class EMoonCakeStoreConnector(ECConnectorBase):
             except Exception as e:
                 logger.error("Failed to get tensor %s from store: %s", mm_data.mm_hash, e)
                 raise
+
+    def request_finished(self, request: "Request") -> tuple[bool, dict[str, Any] | None]:
+        """Return placeholder metadata for proxy rewriting while publication can still be in flight."""
+        if self._metadata_resolver is None or not request.mm_features:
+            return False, None
+        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
+        return False, items or None
 
     def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
         """
