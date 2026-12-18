@@ -1,0 +1,6 @@
+pr: 27058
+entries:
+  - category: dependency
+    text: >-
+      Builds and installations now require memfabric-hybrid and memcache-hybrid
+      1.5.0.dev20261218, up from 1.5.0.dev20261213.
