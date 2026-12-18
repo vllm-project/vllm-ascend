@@ -5764,7 +5764,10 @@ class TestLazyInitGate(unittest.TestCase):
 
                 with (
                     patch(self.PW + ".backend_map", {backend_name: {"path": "fake_backend", "name": class_name}}),
-                    patch(self.PW + ".importlib", SimpleNamespace(import_module=lambda _path: fake_module)),
+                    patch(
+                        self.PW + ".importlib",
+                        SimpleNamespace(import_module=lambda _path, module=fake_module: module),
+                    ),
                 ):
                     worker._init_backend(parallel_config=parallel_config, extra_config={})
 
