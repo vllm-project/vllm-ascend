@@ -1,6 +1,6 @@
 # Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md
 meta:
-  date_updated: 2026-12-16
+  date_updated: 2026-12-18
   default_variant:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8
@@ -12,7 +12,9 @@ hardware_notes:
   ascend_950dt:
     title: Docker setup for Ascend 950DT
     body: >-
-      Use the vLLM Ascend `v0.34.0rc1-a5` image shown in the Docker tab.
+      For DeepInfer, use `quay.io/ascend/vllm-ascend:nightly-main-a5` with
+      DeepInfer, DeepSelect and DeepGEMM preinstalled. For other presets,
+      use the vLLM Ascend `v0.34.0rc1-a5` image shown in the Docker tab.
       Mount the checkpoint at the same absolute path on every node and use
       that path in each serving command. Check the driver and verify
       that `cann_ops_transformer` and `fastokens>=0.3.5` are available in
@@ -796,6 +798,132 @@ presets:
       revision: &dsv41_950dt_dp8_revision 4e3ea9db6b7a13a9ca2347a68ddd3f6f6b0f74be
     runbook: >-
       By default the supervisor starts eight endpoints per role on
+      ports 7100–7107. The separate DP groups each use RPC port 12321.
+      Prefill and Decode start KV transfer at ports 26010 and 27010,
+      respectively. Check every worker's /health endpoint before starting the
+      Ascend proxy. Add `--workers 4` to the generated proxy command.
+  ascend_950dt_deepinfer:
+    label: DeepInfer 1P1D(DP8/TP1 + DP8/TP1)
+    hardware: ascend_950dt
+    strategy: pd_cluster
+    variants: [fp8_1214]
+    image: quay.io/ascend/vllm-ascend:nightly-main-a5
+    router_port: 1999
+    description: Run DeepInfer with DeepGEMM and DeepSelect on two eight-NPU nodes.
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+      features:
+        reasoning: true
+        tool_calling: true
+        spec_decoding: true
+        encoder_parallel: false
+      kv_offload: 'off'
+    args:
+      - '--served-model-name'
+      - dsv41
+      - '--renderer-num-workers'
+      - '4'
+      - '--port'
+      - '7100'
+      - '--data-parallel-rpc-port'
+      - '12321'
+      - '--enable-prefix-caching'
+      - '--attention-backend'
+      - FLASHMLA_MEGA_ATTN_DSV41
+      - '--linear-backend'
+      - deep_gemm
+      - '--sparse-indexer-topk-backend'
+      - deep_select
+    remove_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S, VLLM_USE_V2_MODEL_RUNNER]
+    env:
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      OMP_NUM_THREADS: '1'
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+    roles:
+      prefill:
+        instances: [{ engine_id: prefill-0 }]
+        nodes: 1
+        parallelism: dep
+        data_parallel_lb: external
+        dp: 8
+        tp: 1
+        pp: 1
+        args:
+          - '--host'
+          - $PREFILL_NODE_1
+          - '--max-num-batched-tokens'
+          - '8192'
+          - '--max-num-seqs'
+          - '16'
+          - '--swa-bounded-replay'
+          - '--enforce-eager'
+          - '--enable-eplb'
+        env:
+          VLLM_HOST_IP: $PREFILL_NODE_1
+          HCCL_IF_IP: $PREFILL_NODE_1
+          HCCL_BUFFSIZE: '1024'
+        json_args:
+          '--speculative-config':
+            enforce_eager: true
+          '--additional-config':
+            multistream_engram_overlap: false
+          '--kernel-config':
+            moe_backend: deep_gemm_mega_moe
+          '--eplb-config':
+            window_size: 64
+            step_interval: 128
+            policy: stair
+            num_redundant_experts: 16
+          '--kv-transfer-config':
+            kv_port: 26010
+            kv_connector_extra_config: null
+      decode:
+        instances: [{ engine_id: decode-0 }]
+        nodes: 1
+        parallelism: dep
+        data_parallel_lb: external
+        dp: 8
+        tp: 1
+        pp: 1
+        args:
+          - '--host'
+          - $DECODE_NODE_1
+          - '--max-num-batched-tokens'
+          - '1024'
+          - '--max-num-seqs'
+          - '86'
+          - '--gpu-memory-utilization'
+          - '0.92'
+          - '--no-swa-bounded-replay'
+        env:
+          VLLM_HOST_IP: $DECODE_NODE_1
+          HCCL_IF_IP: $DECODE_NODE_1
+        json_args:
+          '--compilation-config':
+            cudagraph_mode: FULL_DECODE_ONLY
+            max_decode_cudagraph_capture_requests: 86
+          '--kernel-config':
+            moe_backend: deep_gemm_mega_moe_opt
+            enable_jit_warmup: false
+          '--additional-config':
+            multistream_engram_overlap: false
+            combine_quant_mode: 4
+            scheduler_config:
+              recompute_scheduler_enable: true
+          '--kv-transfer-config':
+            kv_port: 27010
+            kv_connector_extra_config: null
+    source:
+      label: 950DT DeepInfer 1P1D
+      href: https://github.com/vllm-project/vllm-ascend/blob/3e1dd33a014034601115fd43da0e20b85dacbec8/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1014-L1468
+      revision: 3e1dd33a014034601115fd43da0e20b85dacbec8
+    runbook: >-
+      The recipe uses one multi-port supervisor per host instead of the
+      tutorial's per-rank launcher. Both expose eight endpoints per role on
       ports 7100–7107. The separate DP groups each use RPC port 12321.
       Prefill and Decode start KV transfer at ports 26010 and 27010,
       respectively. Check every worker's /health endpoint before starting the
