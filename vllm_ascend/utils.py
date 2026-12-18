@@ -1100,7 +1100,7 @@ def oproj_tp_enable() -> bool:
 def dspark_mlp_tp_enable(vllm_config: VllmConfig) -> bool:
     """Qwen3-based DSpark dense MLPs share the O-projection TP group."""
     speculative = getattr(vllm_config, "speculative_config", None)
-    if speculative is None or speculative.method != "dspark" or not oproj_tp_enable():
+    if speculative is None or getattr(speculative, "method", None) != "dspark" or not oproj_tp_enable():
         return False
     draft = getattr(speculative, "draft_model_config", None)
     architectures = getattr(getattr(draft, "hf_config", None), "architectures", None) or ()

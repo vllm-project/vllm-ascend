@@ -21,7 +21,7 @@ def get_dspark_aux_layer_ids(vllm_config: VllmConfig) -> tuple[int, ...]:
     context backend, not to this shared configuration utility.
     """
     speculative = getattr(vllm_config, "speculative_config", None)
-    if speculative is not None and speculative.method == "dspark":
+    if speculative is not None and getattr(speculative, "method", None) == "dspark":
         layer_ids = get_eagle3_aux_layers_from_config(speculative)
     else:
         transfer = getattr(vllm_config, "kv_transfer_config", None)
