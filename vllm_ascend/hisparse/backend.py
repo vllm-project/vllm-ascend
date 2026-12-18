@@ -50,6 +50,7 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
         max_union_rows=runtime.max_union_rows,
         device=runtime.device,
         max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
+        overlap=getattr(runtime.index_group, "_ascend_c8_plan", False),
     )
 
 
