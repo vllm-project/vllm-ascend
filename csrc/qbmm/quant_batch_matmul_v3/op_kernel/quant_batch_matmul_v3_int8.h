@@ -125,6 +125,10 @@ public:
     __aicore__ inline void Process();
 
 private:
+    __aicore__ inline void ProcessPrefillTiles(
+        uint32_t cbStart, uint32_t cbRange, uint32_t mSize, uint32_t mAligned,
+        uint64_t weightBase, uint64_t outputBase);
+
     __aicore__ inline void LoadTokenScales(uint32_t gmOffset, uint32_t count);
 
     __aicore__ inline void X1ChunkMte2(LocalTensor<int8_t> ubDst, uint64_t gmSrcOff,

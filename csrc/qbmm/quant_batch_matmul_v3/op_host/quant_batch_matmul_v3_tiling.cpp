@@ -56,6 +56,11 @@ static void BuildKbCandidates(uint32_t K, std::vector<uint32_t> &out);
 //
 // Selection: fills all cores > fewer colBatches > larger baseM.
 // ============================================================
+struct CoreGrid {
+    uint32_t MCoreNum;
+    uint32_t NCoreNum;
+};
+
 struct Int8TilingResult {
     uint32_t baseM;
     uint32_t baseN;
@@ -63,11 +68,7 @@ struct Int8TilingResult {
     uint32_t phaseXChunk;
     uint32_t wChunkKPasses;   // kPasses fetched per MTE2 into wL1 ping/pong
     bool residentWeight = false;
-};
-
-struct CoreGrid {
-    uint32_t MCoreNum;
-    uint32_t NCoreNum;
+    CoreGrid grid{0, 0};  // Set when the tile and core partition were ranked together.
 };
 
 static CoreGrid PickCoreGrid(uint32_t aicNum, uint32_t fracM, uint32_t fracN,
@@ -112,6 +113,62 @@ static uint32_t ComputeWChunkKPasses(uint32_t baseM, uint32_t baseN,
     if (fit < 1) fit = 1;
     if (fit > kPasses) fit = kPasses;
     return static_cast<uint32_t>(fit);
+}
+
+// Enumerate full grids over the candidates already checked against UB, L1
+// and L0A/B. Every active core needs two column tiles for ProcessPrefillTiles.
+static Int8TilingResult SolvePrefill(const std::vector<Int8TilingResult>& candidates,
+                                     const ProblemShape& shape, uint32_t cores, uint64_t l0cSize)
+{
+    Int8TilingResult best{};
+    double bestTime = 0;
+    for (const auto& c : candidates) {
+        if (c.baseN < 128 || 2ULL * c.baseM * c.baseN * sizeof(int32_t) > l0cSize) continue;
+        const uint32_t rows = (shape.M + c.baseM - 1) / c.baseM;
+        const uint32_t cols = (shape.N + c.baseN - 1) / c.baseN;
+        const uint32_t coalesce = ComputeScaleCoalesce(shape.Q, c.baseN, shape.N,
+                                                       shape.isPerTensor, shape.scaleType);
+        const TilingCandidate tile{c.baseM, c.baseN, c.baseK, c.phaseXChunk, c.wChunkKPasses, coalesce};
+        for (uint32_t nc = 1; nc <= cores && nc <= cols / 2; ++nc) {
+            if (cores % nc != 0) continue;
+            const uint32_t mc = cores / nc;
+            if (rows < mc) continue;
+            const double time = EstimatePrefillTime(tile, shape, (rows + mc - 1) / mc, (cols + nc - 1) / nc);
+            if (best.baseM == 0 || time < bestTime) {
+                best = c;
+                best.grid = {mc, nc};
+                bestTime = time;
+            }
+        }
+    }
+    return best;
+}
+
+// The prefill fit assumes that cores can reuse weight stripes from L2.
+// For larger matrices require fewer X scatters across the grid without
+// increasing either full weight passes or the number of W DMA commands.
+static bool ReducesStreamingTraffic(const Int8TilingResult& proposed, const Int8TilingResult& current,
+                                    const ProblemShape& shape)
+{
+    const auto xChunks = [&shape](const Int8TilingResult& c) {
+        return static_cast<uint64_t>(c.grid.NCoreNum) * ((shape.K + c.phaseXChunk - 1) / c.phaseXChunk);
+    };
+    if (xChunks(proposed) >= xChunks(current)) return false;
+
+    const auto rows = [&shape](const Int8TilingResult& c) {
+        return (shape.M + c.baseM - 1) / c.baseM;
+    };
+    if (rows(proposed) > rows(current)) return false;
+
+    const auto weightCopies = [&shape, &rows](const Int8TilingResult& c) {
+        // Use the host width as a conservative lower bound on copy count.
+        // Narrowing the current tile in Process() can only add column tiles.
+        const uint32_t cols = (shape.N + c.baseN - 1) / c.baseN;
+        const uint32_t steps = (shape.K + c.baseK - 1) / c.baseK;
+        const uint32_t chunks = (steps + c.wChunkKPasses - 1) / c.wChunkKPasses;
+        return static_cast<uint64_t>(rows(c)) * cols * chunks;
+    };
+    return weightCopies(proposed) <= weightCopies(current);
 }
 
 static Int8TilingResult ComputeInt8Tiling(
@@ -349,6 +406,16 @@ static Int8TilingResult ComputeInt8Tiling(
     shape.isPerTensor = (isPerTensor != 0);
     shape.scaleType   = scaleType;
 
+    // Let the solver consider aligned dynamic projections at any M. Fall back
+    // to the general picker if no double-buffered grid fits.
+    const bool solvePrefill = considerSinglePass && K >= 2048 && N >= 2048 &&
+                              K % 64 == 0 && N % COL_ALIGN == 0 && N <= qbmv3::BLOCKED_ZN_N_ELEMS;
+    const bool fitsL2 = static_cast<uint64_t>(K) * N <= qbmv3::L2_HEADROOM_BYTES;
+    if (solvePrefill && fitsL2) {
+        const auto prefill = SolvePrefill(candidates, shape, aicNum, l0cSize);
+        if (prefill.baseM != 0) return prefill;
+    }
+
     const auto costTile = [&shape](const Int8TilingResult& c) {
         const uint32_t coalesce = ComputeScaleCoalesce(shape.Q, c.baseN, shape.N,
                                                        shape.isPerTensor, shape.scaleType);
@@ -483,6 +550,14 @@ static Int8TilingResult ComputeInt8Tiling(
         if (best.baseN >= pick.baseN || bestColumnTilesPerCore <= 1 ||
             bestColumnTilesPerCore < best.baseN / COL_ALIGN) {
             pick = best;
+        }
+    }
+    if (solvePrefill && !fitsL2 && !pick.residentWeight) {
+        const auto prefill = SolvePrefill(candidates, shape, aicNum, l0cSize);
+        if (prefill.baseM != 0) {
+            pick.grid = PickCoreGrid(aicNum, (M + pick.baseM - 1) / pick.baseM,
+                                     (N + pick.baseN - 1) / pick.baseN, costTile(pick), shape);
+            if (ReducesStreamingTraffic(prefill, pick, shape)) return prefill;
         }
     }
     return pick;
@@ -766,8 +841,11 @@ ASCENDC_EXTERN_C ge::graphStatus TilingQBM(gert::TilingContext* context) {
     gridShape.hasPertoken = (hasPertoken != 0);
     gridShape.isPerTensor = (isPerTensor != 0);
     gridShape.scaleType = scaleType;
-    CoreGrid grid = t.residentWeight ? CoreGrid{1, std::min(aicNum, totalColBatch)}
-                                     : PickCoreGrid(aicNum, virtualM, totalColBatch, gridTile, gridShape);
+    CoreGrid grid = t.grid;
+    if (grid.MCoreNum == 0) {
+        grid = t.residentWeight ? CoreGrid{1, std::min(aicNum, totalColBatch)}
+                                : PickCoreGrid(aicNum, virtualM, totalColBatch, gridTile, gridShape);
+    }
     uint32_t gridCores = grid.MCoreNum * grid.NCoreNum;
     uint32_t usedCoreNum = std::min(gridCores, std::max(1U, totalWork));
 

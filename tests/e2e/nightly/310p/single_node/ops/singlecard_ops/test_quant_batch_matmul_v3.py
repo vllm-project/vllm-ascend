@@ -79,6 +79,46 @@ def test_dynamic_projection_matches_cpu(token_shape, k, n):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("m", "k", "n"),
+    [
+        (2048, 2560, 16640),  # odd number of column tiles
+        (2048, 2560, 18432),  # even number of column tiles
+        (257, 2560, 18432),  # tails on M, N and the last MMAD
+        (1025, 4096, 4096),  # narrower N, coalesced scales and a short final row tile
+        (2048, 2560, 10240),  # coalesced QKV, more K steps than vector stripes
+        (1, 4096, 2560),  # single token with multiple column tiles per core
+        (1, 2112, 2064),  # single token with partial N and K tiles
+        (16, 1536, 2816),  # small K uses the general picker
+        (16, 2560, 2816),  # uneven distribution of column tiles
+        (128, 4096, 2560),  # short projection partitioned across both axes
+        (193, 4096, 2560),  # one row in the last M tile
+        (255, 4096, 2560),  # partial final row tile
+        (256, 4096, 2560),  # full final row tile
+        (448, 4096, 2560),  # partition the output across both grid axes
+        (577, 4096, 2560),  # partial final row tile
+        (2560, 4096, 2560),  # multiple row tiles per core with a short last tile
+        (704, 9216, 2560),  # retain the wider M tile when W would need more passes
+    ],
+)
+def test_dynamic_prefill_alternating_outputs(m, k, n):
+    # The last accumulator and output slot must drain before the next row tile.
+    rng = torch.Generator().manual_seed(17641)
+    basis = torch.randint(-7, 8, (16, k), dtype=torch.int8, generator=rng)
+    rows = torch.randint(0, len(basis), (m,), generator=rng)
+    weight = torch.randint(-7, 8, (n, k), dtype=torch.int8, generator=rng)
+    scale = torch.randint(-8, 9, (n,), generator=rng).float() / 64
+    pt = torch.randint(-8, 9, (m,), generator=rng).float() / 16
+
+    actual = quant_batch_matmul(basis[rows].npu(), nd_to_zn(weight.npu()), scale.npu(), pertoken_scale=pt.npu()).cpu()
+    # Compute each distinct dot product once and check every output row.
+    dots = basis.float() @ weight.float().T
+    for start in range(0, m, 128):
+        tile = slice(start, start + 128)
+        expected = (dots[rows[tile]] * scale * pt[tile, None]).half()
+        torch.testing.assert_close(actual[tile], expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(("x_stride", "scale_stride"), [(1, 1), (2, 1), (1, 2)])
 def test_shared_weight_with_strided_inputs(x_stride, scale_stride):
     m, k, n = 13, 96, 80

@@ -311,6 +311,36 @@ uint64_t EstimatePerCoreWall(const TilingCandidate& tile,
     return std::max(mte2_total, non_mte2_total);
 }
 
+double EstimatePrefillTime(const TilingCandidate& tile, const ProblemShape& shape,
+                           uint32_t rowsPerCore, uint32_t colsPerCore)
+{
+    // Core (0, 0) owns the largest intervals on both axes. Clip the last
+    // tile only if this core also owns the end of the corresponding axis.
+    const double m = std::min<double>(static_cast<double>(rowsPerCore) * tile.baseM,
+                                      AlignUpU(shape.M, CUBE_M0));
+    const double n = std::min<double>(static_cast<double>(colsPerCore) * tile.baseN, shape.N);
+    const double tiles = static_cast<double>(rowsPerCore) * colsPerCore;
+    const uint32_t kSteps = (shape.K + tile.baseK - 1) / tile.baseK;
+    const uint32_t wChunks = (kSteps + tile.wChunkKPasses - 1) / tile.wChunkKPasses;
+    const uint32_t xChunks = (shape.K + tile.phaseXChunk - 1) / tile.phaseXChunk;
+    const double weightBytes = rowsPerCore * n * shape.K;
+    const double l0Bytes = weightBytes + colsPerCore * m * shape.K;
+    const double macs = m * n * shape.K;
+    const double scaleBytes = rowsPerCore * (tile.scaleCoalesce ? shape.N : n) * sizeof(float);
+
+    // Nonnegative ridge fit to 310P3 W8A8 prefill timings (us). Phase X
+    // precedes the column pipeline. Each X chunk issues one GM copy per
+    // row tile and one UB -> L1 scatter per aligned row, even on L2 hits.
+    const double phaseX = xChunks * (0.02333 * m + 1.065 * rowsPerCore) + 3.082e-5 * m * shape.K;
+    const double weights = 1.503e-6 * weightBytes + 0.9376 * tiles * wChunks;
+    const double compute = 8.007e-7 * l0Bytes + 5.285e-8 * macs + 0.05258 * tiles * kSteps;
+    const double busy = 7.728e-5 * std::max(macs / 8192.0, l0Bytes / 96.0);
+    // Per-column output setup plus one exposed stripe at pipeline drain.
+    const double output = 0.266 * tiles + 0.004199 * m * colsPerCore +
+                          1.753e-4 * m * tile.baseN + 2.042e-4 * scaleBytes;
+    return phaseX + weights + compute + busy + output;
+}
+
 uint64_t EstimatePerCoreCriticalPath(const TilingCandidate& tile,
                                       const ProblemShape& shape,
                                       uint32_t aicNum)

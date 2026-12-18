@@ -21,10 +21,213 @@
 
 namespace QBM {
 
+// Pipeline consecutive column tiles of one row tile. The current MMAD,
+// the previous tile's vector epilogue and an older MTE3 store can overlap.
+// Slot parity is local to this core, even when cbStart is odd.
+template <int SCALE_TYPE>
+__aicore__ inline void QBMInt8Compute<SCALE_TYPE>::ProcessPrefillTiles(
+    uint32_t cbStart, uint32_t cbRange, uint32_t mSize, uint32_t mAligned,
+    uint64_t weightBase, uint64_t outputBase)
+{
+    const uint32_t turns = mAligned / CUBE_M0;
+    const uint32_t stripeElems = mAligned * CUBE_N0;
+    const uint32_t tileElems = mAligned * baseN_;
+    auto x = xL1Buf_.Get<int8_t>();
+    auto a = l0aBuf_.Get<int8_t>();
+    auto b = l0bBuf_.Get<int8_t>();
+    auto c = l0cBuf_.Get<int32_t>();
+    auto weighted = rawAccumulator_.ReinterpretCast<float>();
+    DataCopyEnhancedParams rawCopy;
+    rawCopy.blockMode = BlockMode::BLOCK_MODE_MATRIX;
+    rawCopy.deqScale = DeqScale::DEQ_NONE;
+
+    // X is already in L1. Only Vector uses the two work stripes, so they
+    // can be reused independently of the two output tiles being stored.
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    if (scaleCoalesce_) {
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID7);
+        DataCopy(scaleFp32StagingLT_, scaleGmFp32_, N_);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
+    } else {
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    }
+
+    uint32_t wSlot = 0;
+    uint32_t prevCols = 0;
+    uint32_t prevStart = 0;
+    for (uint32_t i = 0; i <= cbRange; ++i) {
+        const bool compute = i < cbRange;
+        const bool drain = i > 0;
+        const bool odd = (i & 1U) != 0;
+        const event_t slot = odd ? EVENT_ID1 : EVENT_ID0;
+        const event_t prev = odd ? EVENT_ID0 : EVENT_ID1;
+        const uint32_t cOff = odd ? tileElems : 0U;
+        const uint32_t prevOff = odd ? 0U : tileElems;
+        const uint32_t cb = cbStart + i;
+        const uint32_t nStart = cb * baseN_;
+        const uint32_t cols = compute ? Min(baseN_, N_ - nStart) : 0U;
+        const uint32_t stripes = prevCols / CUBE_N0;
+
+        // Signal scale readiness before issuing the next weight DMA. The
+        // encoded-scale slots are available to dynamic FP32 scales here.
+        if (compute && !scaleCoalesce_) {
+            auto scale = (odd ? scaleU64PongLT_ : scaleU64PingLT_).ReinterpretCast<float>();
+            WaitFlag<HardEvent::V_MTE2>(slot);
+            DataCopy(scale, scaleGmFp32_[nStart], cols);
+            SetFlag<HardEvent::MTE2_V>(slot);
+        }
+        auto factors = scaleFp32StagingLT_;
+        auto out = odd ? outPing_ : outPong_;
+        if (drain) {
+            WaitFlag<HardEvent::M_V>(odd ? EVENT_ID3 : EVENT_ID4);
+            if (scaleCoalesce_) {
+                if (i == 1) {
+                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
+                }
+                factors = scaleFp32StagingLT_[prevStart];
+            } else {
+                WaitFlag<HardEvent::MTE2_V>(prev);
+                factors = (odd ? scaleU64PingLT_ : scaleU64PongLT_).ReinterpretCast<float>();
+            }
+            WaitFlag<HardEvent::MTE3_V>(prev);
+        }
+
+        // K steps and N stripes need not have the same count. Finish the
+        // longer stream independently, including a final vector-only turn.
+        uint32_t chunkStart = 0;
+        uint32_t chunkEnd = 0;
+        const uint32_t passes = compute ? kPasses_ : 0U;
+        const uint32_t steps = passes > stripes ? passes : stripes;
+        for (uint32_t kp = 0; kp < steps; ++kp) {
+            if (kp < passes) {
+                if (kp == chunkEnd) {
+                    chunkStart = kp;
+                    chunkEnd = Min(kp + wChunkKPasses_, kPasses_);
+                    WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
+                    const bool sameTile = chunkEnd < kPasses_;
+                    if (sameTile || i + 1 < cbRange) {
+                        const uint32_t nk = sameTile ? chunkEnd * baseK_ : 0U;
+                        const uint32_t nb = sameTile ? cb : cb + 1;
+                        const uint32_t nextCols = sameTile ? cols : Min(baseN_, N_ - nb * baseN_);
+                        WaitFlag<HardEvent::MTE1_MTE2>(wSlot ? EVENT_ID0 : EVENT_ID1);
+                        PrefetchWeightToL1(0, nb, nk, Min(wChunkKPasses_ * baseK_, Kq_ - nk),
+                                           weightBase, nextCols, wSlot != 0);
+                        SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
+                    }
+                }
+                const event_t ab = (kp & 1U) ? EVENT_ID1 : EVENT_ID0;
+                const uint32_t aOff = (kp & 1U) ? qbmv3::L0A_HALF_BYTES : 0U;
+                const uint32_t bOff = (kp & 1U) ? qbmv3::L0B_HALF_BYTES : 0U;
+                auto w = wSlot ? wL1Pong_.Get<int8_t>() : wL1Ping_.Get<int8_t>();
+                const uint32_t kSize = Min(baseK_, Kq_ - kp * baseK_);
+                const uint32_t fracs = kSize / CUBE_K0_INT8;
+                WaitFlag<HardEvent::M_MTE1>(ab);
+                for (uint32_t t = 0; t < turns; ++t) {
+                    LoadData(a[aOff + t * CUBE_M0 * kSize],
+                             x[t * l0aTurnStride_ + kp * l0aKpStride_],
+                             {0, static_cast<uint8_t>(fracs), 1, 0, 0, false, 0});
+                }
+                LoadData(b[bOff], w[(kp - chunkStart) * baseK_ * cols],
+                         {0, static_cast<uint8_t>(fracs * (cols / CUBE_N0)), 1, 0, 0, false, 0});
+                SetFlag<HardEvent::MTE1_M>(ab);
+                if (kp + 1 == chunkEnd) {
+                    SetFlag<HardEvent::MTE1_MTE2>(wSlot ? EVENT_ID1 : EVENT_ID0);
+                    wSlot ^= 1U;
+                }
+                WaitFlag<HardEvent::MTE1_M>(ab);
+                if (kp == 0) {
+                    WaitFlag<HardEvent::V_M>(slot);
+                }
+                PipeBarrier<PIPE_M>();
+                Mmad(c[cOff], a[aOff], b[bOff],
+                     {static_cast<uint16_t>(mAligned), static_cast<uint16_t>(cols),
+                      static_cast<uint16_t>(kSize), 0, false, kp == 0});
+                SetFlag<HardEvent::M_MTE1>(ab);
+            }
+
+            // Cast directly to packed ND. Vector repeat counts are 8-bit.
+            if (kp < stripes) {
+                DataCopy(rawAccumulator_, c[prevOff + kp * stripeElems],
+                         {1, static_cast<uint16_t>(turns), 0, 0}, rawCopy);
+                PipeBarrier<PIPE_V>();
+                Cast(fp32Stripe_, rawAccumulator_, RoundMode::CAST_NONE, stripeElems);
+                PipeBarrier<PIPE_V>();
+                for (uint32_t row = 0; row < mAligned; row += 255U) {
+                    const uint8_t rows = static_cast<uint8_t>(Min(mAligned - row, 255U));
+                    Mul(weighted[row * CUBE_N0], fp32Stripe_[row * CUBE_N0],
+                        factors[kp * CUBE_N0], CUBE_N0, rows, {1, 1, 1, 2, 2, 0});
+                }
+                PipeBarrier<PIPE_V>();
+                Mul(fp32Stripe_, weighted, tokenScaleStripe_, stripeElems);
+                PipeBarrier<PIPE_V>();
+                for (uint32_t row = 0; row < mAligned; row += 255U) {
+                    const uint8_t rows = static_cast<uint8_t>(Min(mAligned - row, 255U));
+                    Cast(out[row * prevCols + kp * CUBE_N0], fp32Stripe_[row * CUBE_N0],
+                         RoundMode::CAST_NONE, CUBE_N0, rows, {1, 1, static_cast<uint8_t>(stripes), 2});
+                }
+                PipeBarrier<PIPE_V>();
+            }
+        }
+        if (compute) {
+            SetFlag<HardEvent::M_V>(odd ? EVENT_ID4 : EVENT_ID3);
+        }
+        if (drain) {
+            SetFlag<HardEvent::V_M>(prev);
+            if (!scaleCoalesce_) {
+                SetFlag<HardEvent::V_MTE2>(prev);
+            }
+            SetFlag<HardEvent::V_MTE3>(prev);
+            WaitFlag<HardEvent::V_MTE3>(prev);
+            const uint32_t stride = N1_ - stripes;
+            if (stride <= 65535U) {
+                DataCopyParams copy = {static_cast<uint16_t>(mSize), static_cast<uint16_t>(stripes),
+                                       0, static_cast<uint16_t>(stride)};
+                DataCopy(yGm_[outputBase + prevStart], out, copy);
+            } else {
+                for (uint32_t row = 0; row < mSize; ++row) {
+                    DataCopy(yGm_[outputBase + prevStart + static_cast<uint64_t>(row) * N_],
+                             out[row * prevCols], prevCols);
+                }
+            }
+            SetFlag<HardEvent::MTE3_V>(prev);
+        }
+        prevCols = cols;
+        prevStart = nStart;
+    }
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    if (scaleCoalesce_) {
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID7);
+    } else {
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    }
+}
+
 template <int SCALE_TYPE>
 __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
     {
         if (coreIdx_ >= coreNum_) return;
+
+        // An incomplete MMAD step is fine. A compact, partial K0 fractal
+        // has a different byte layout and stays on the original path.
+        const bool pipeline = hasPertoken_ && Q_ == 1 && !hasBias_ && !isPerTensor_ &&
+                              scaleType_ != SCALE_UINT64 && !residentWeight_ && kTail_ == 0;
+        // Keep the host's M partition and L1 allocation. If two accumulators
+        // do not fit, narrow only the column step, before partitioning N.
+        // Never change a blocked weight layout or a resident stripe.
+        if (pipeline && !dbL0c_ && !weightBlockN1_ && nTileCntL2_ == 1 && nTileBlock_ > NCoreNum_) {
+            constexpr uint32_t halfElems = qbmv3::L0C_TOTAL_BYTES / (2 * sizeof(int32_t));
+            const uint32_t groups = halfElems / (baseM_ * CUBE_N0);
+            if (groups > 0) {
+                baseNG_ = Min(baseNG_, groups);
+                baseN_ = baseNG_ * CUBE_N0;
+                nTileBlock_ = (N_ + baseN_ - 1) / baseN_;
+                dbL0c_ = 1;
+            }
+        }
 
         uint32_t totalMTiles = (M_ + baseM_ - 1) / baseM_;
         uint32_t totalColBatch = (N_ + baseN_ - 1) / baseN_;
@@ -458,6 +661,16 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
                 Duplicate<int32_t>(scaleI32, scaleBits, evenMask,
                                    static_cast<uint8_t>(reps), 1, 1);
                 PipeBarrier<PIPE_V>();
+            }
+
+            if (pipeline && dbL0c_ && cbRange >= 2) {
+                ProcessPrefillTiles(cbStart, cbRange, mSize, mAligned, x2BatchOff,
+                                    yBatchOff + static_cast<uint64_t>(mStart) * N_);
+                if (!pertokenCoalesce_) {
+                    SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
+                }
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID5);
+                continue;
             }
 
             // ColBatch loop:

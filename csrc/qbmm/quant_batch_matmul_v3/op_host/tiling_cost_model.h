@@ -51,6 +51,11 @@ struct PipeBreakdown {
     uint64_t scalar;
 };
 
+// Relative time on the busiest core of a double-buffered dynamic prefill.
+// Compare only candidates for the same shape. The common launch cost is omitted.
+double EstimatePrefillTime(const TilingCandidate& tile, const ProblemShape& shape,
+                           uint32_t rowsPerCore, uint32_t colsPerCore);
+
 // Per-pipe cycle totals for processing one mTile's worth of work.
 // Covers Phase X (once), the full (colBatches * Q channels) inner loop,
 // the cb-count scatter + CopyOut, and the sync-overhead estimate.
