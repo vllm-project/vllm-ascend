@@ -192,8 +192,8 @@ extra:
   release_triton_ascend_version: "3.6.0.post2"
   release_fla_npu_version: "26.11.0.dev20261210"
   release_mooncake_version: "0.3.14.post1"
-  release_memfabric_hybrid_version: "1.5.0.dev20261213"
-  release_memcache_hybrid_version: "1.5.0.dev20261213"
+  release_memfabric_hybrid_version: "1.3.1"
+  release_memcache_hybrid_version: "1.3.1"
   # ================== Current main development stack ==========================
   # The compatibility policy and CPU-only build instructions use these values.
   # docs/hooks/macros_main.py reads framework versions from requirements.txt.
