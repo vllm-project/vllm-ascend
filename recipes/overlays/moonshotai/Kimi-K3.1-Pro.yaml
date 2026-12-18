@@ -83,7 +83,7 @@ features:
         args:
           - '--use-replayssm'
           - '--speculative-config'
-          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark-preview","num_speculative_tokens":3,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
+          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark","num_speculative_tokens":3,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
       ascend_950dt:
         args:
           - '--use-replayssm'
@@ -485,7 +485,7 @@ presets:
       interface. For openEuler, use `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3-openeuler`.
 
       Use the [A3 target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
-      and [DSpark preview checkpoint](https://modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark-preview)
+      and the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark)
       on every worker. The variant uses ModelScope for both checkpoints.
       Mount any local checkpoint directories at the same container path on
       every host.
@@ -1012,7 +1012,7 @@ guide_sections:
     on every host. The [Ascend tutorial](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L33-L54)
     covers [A3 W4A8](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
     and [950DT W4A8 MXFP](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp).
-    Use the [DSpark preview draft](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) on A3 and the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on 950DT.
+    Use the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on both platforms.
     The direct commands resolve both checkpoints through ModelScope. To use
     local copies, mount them at identical paths on every node and update both
     the serve path and the draft `model` in `--speculative-config`.
