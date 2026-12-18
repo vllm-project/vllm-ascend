@@ -29,8 +29,7 @@
 
 - The current supported candidate input contract requires `0 <= local_idx < 2**20` for valid token IDs, for both BF16 and FP32 scores. `local_idx` is the token index within a rank before local-to-global mapping, not its position in the K-candidate array. Negative IDs remain invalid-candidate sentinels. Callers must guarantee this bound; the wrapper does not perform a runtime range validation. This local-ID requirement is separate from the backend's global model-length bound below.
 - DCP/stripe sizes are positive; all ranks use identical collective tile boundaries. The owning backend requires complete replicated indexer heads and `max_model_len <= 2**24` for exact FP32 ID comparison.
-- K2048 has fused preparation/merge. Outside K2048 and the K16 case below, merge retains native stable sorting. Fused preparation uses one inline stable radix algorithm for BF16 and FP32, with 16 and 32 score-key bits respectively. The public wrapper rejects other score dtypes before allocation or launch; the kernel receives `SCORE_BITS` as a compile-time parameter. BF16 values widen exactly to FP32 for transport; FP32 scores retain all their bits.
-- Local/global K16 also uses the merge kernel when all gathered candidates fit its 2048-entry bound. It sorts all ranks in one power-of-two tile, without device-name restrictions.
+- K2048 has fused preparation/merge. Other supported K values retain native stable sorting. Fused preparation uses one inline stable radix algorithm for BF16 and FP32, with 16 and 32 score-key bits respectively. The public wrapper rejects other score dtypes before allocation or launch; the kernel receives `SCORE_BITS` as a compile-time parameter. BF16 values widen exactly to FP32 for transport; FP32 scores retain all their bits.
 - Owner-prefix merge requires `presorted=True`, `owner_sharded=True`, `K_local=topk=2048`, and a valid local rank. Other calls use full selection.
 - For up to 24 DCP ranks, owner-prefix merge skips peers whose first sorted candidate is invalid. The active-rank mask is exact in FP32 and is computed once per row. Candidate exchange and the comparison rules are unchanged.
 - Non-power-of-two rank tiles clamp padded peer addresses before masked loads; this prevents A3 GM faults without changing any valid peer or selection result.
@@ -56,6 +55,10 @@ At 224 rows on 950DT, 16 rows per program amortized indexing and DMA setup
 better than 4 or 8 in the single-card tile sweep. Without page limits the
 shared pack keeps its existing tiling and sorting rules. The pack kernel
 uses `do_not_specialize` for the runtime row and token counts.
+
+After AllGather, MiniMax uses [`merge_index_pages`](msa_m3_index_topk.md)
+to select ordered pages directly from the gathered heads. Generic K16
+callers use the shared stable-sort path.
 
 ## Fused candidate sorting
 
