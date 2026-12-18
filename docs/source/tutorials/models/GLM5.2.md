@@ -1,4 +1,4 @@
-﻿# GLM-5.2 & GLM-5.3
+# GLM-5.2 & GLM-5.3
 
 ## 1 Introduction
 
