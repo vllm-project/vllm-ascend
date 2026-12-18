@@ -118,7 +118,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --tensor-parallel-size 8 \
         --data-parallel-size 1 \
         --enable-expert-parallel \
-        --max-model-len 131072 \
+        --max-model-len 1048576 \
         --max-num-seqs 32 \
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.85 \
@@ -210,7 +210,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             "dp_shared_memory": true
         }' \
         --max-num-seqs 128 \
-        --max-model-len 262144 \
+        --max-model-len 1048576 \
         --max-num-batched-tokens 4096 \
         --enable-expert-parallel \
         --trust-remote-code \
@@ -307,7 +307,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             "dp_shared_memory": true
         }' \
         --max-num-seqs 128 \
-        --max-model-len 262144 \
+        --max-model-len 1048576 \
         --max-num-batched-tokens 4096 \
         --enable-expert-parallel \
         --trust-remote-code \
@@ -546,7 +546,7 @@ done
 
 ### 7.2 Text Evaluation
 
-The following results use the TP8 + EP service with FP8 weights, BF16 computation, FP8 KV, and DFly 5, with prefix caching and asynchronous scheduling enabled.
+The following results use the TP8 + EP service with FP8 weights, BF16 computation, FP8 KV, and DFly 5, with prefix caching and asynchronous scheduling enabled. They were collected with `max-model-len 131072`; the deployment examples now use `1048576`, so raise the limit for longer-context evaluation.
 
 | Dataset | Hardware | Score | max-model-len | max-num-seqs | max_out_len | batch_size | generation_kwargs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -588,7 +588,7 @@ vllm bench serve \
 | Configuration | Single Node | Prefill | Decode |
 | --- | --- | --- | --- |
 | TP / DP | 8 / 1 | 1 / 4 | 1 / 4 |
-| max-model-len | 131072 | 262144 | 262144 |
+| max-model-len | 1048576 | 1048576 | 1048576 |
 | max-num-seqs | 32 | 128 | 128 |
 | max-num-batched-tokens | 4096 | 4096 | 4096 |
 | gpu-memory-utilization | 0.85 | 0.85 | 0.85 |
