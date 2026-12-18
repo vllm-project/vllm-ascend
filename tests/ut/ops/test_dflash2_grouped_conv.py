@@ -21,6 +21,7 @@ def test_can_use_ascend_kernel_guards() -> None:
     class _FakeNpuTensor:
         def __init__(self, shape, last_stride=1):
             self.shape = shape
+            self.ndim = len(shape)
             self.device = SimpleNamespace(type="npu")
             self._last_stride = last_stride
 
@@ -32,13 +33,29 @@ def test_can_use_ascend_kernel_guards() -> None:
     fb = _FakeNpuTensor((2, 2048))
     assert mod._can_use_ascend_kernel(fx, fd, fb, block_size=8, group_size=16) is True
     # Partial tail blocks (num_rows % block_size != 0) are supported via HAS_TAIL=True.
-    assert mod._can_use_ascend_kernel(_FakeNpuTensor((63, 2048)), fd, fb, block_size=8, group_size=16) is True
+    assert (
+        mod._can_use_ascend_kernel(_FakeNpuTensor((63, 2048)), _FakeNpuTensor((63, 2, 128)), fb, 8, 16)
+        is True
+    )
     assert mod._can_use_ascend_kernel(fx, fd, fb, block_size=7, group_size=16) is True
-    # taps != 2, block_size > 16, non-pow2 groups, oversized channels, or non-contiguous last dim fall back.
+    # Mismatched ndim/shapes, taps != 2, block_size > 16, non-pow2 groups, oversized channels, or non-contiguous.
+    assert mod._can_use_ascend_kernel(fx, _FakeNpuTensor((64, 128)), fb, block_size=8, group_size=16) is False
+    assert mod._can_use_ascend_kernel(fx, _FakeNpuTensor((63, 2, 128)), fb, block_size=8, group_size=16) is False
+    assert mod._can_use_ascend_kernel(fx, fd, _FakeNpuTensor((2, 1024)), block_size=8, group_size=16) is False
     assert mod._can_use_ascend_kernel(fx, fd, _FakeNpuTensor((3, 2048)), block_size=8, group_size=16) is False
     assert mod._can_use_ascend_kernel(fx, fd, fb, block_size=17, group_size=16) is False
-    assert mod._can_use_ascend_kernel(_FakeNpuTensor((64, 3072)), fd, fb, block_size=8, group_size=16) is False
-    assert mod._can_use_ascend_kernel(_FakeNpuTensor((64, 8192)), fd, fb, block_size=8, group_size=16) is False
+    assert (
+        mod._can_use_ascend_kernel(
+            _FakeNpuTensor((64, 3072)), _FakeNpuTensor((64, 2, 192)), _FakeNpuTensor((2, 3072)), 8, 16
+        )
+        is False
+    )
+    assert (
+        mod._can_use_ascend_kernel(
+            _FakeNpuTensor((64, 8192)), _FakeNpuTensor((64, 2, 512)), _FakeNpuTensor((2, 8192)), 8, 16
+        )
+        is False
+    )
     assert (
         mod._can_use_ascend_kernel(_FakeNpuTensor((64, 2048), last_stride=2), fd, fb, block_size=8, group_size=16)
         is False

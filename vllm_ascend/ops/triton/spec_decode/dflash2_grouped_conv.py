@@ -107,6 +107,8 @@ def _can_use_ascend_kernel(
     block_size: int,
     group_size: int,
 ) -> bool:
+    if x.ndim != 2 or delta.ndim != 3 or base.ndim != 2:
+        return False
     num_rows, num_channels = x.shape
     if num_rows == 0 or group_size <= 0 or block_size <= 0:
         return False
@@ -115,7 +117,8 @@ def _can_use_ascend_kernel(
     num_groups = num_channels // group_size
     return (
         x.device.type == "npu"
-        and base.shape[0] == 2
+        and base.shape == (2, num_channels)
+        and delta.shape == (num_rows, 2, num_groups)
         and _is_pow2(num_groups)
         and _is_pow2(group_size)
         and num_channels <= _MAX_UB_CHANNELS
