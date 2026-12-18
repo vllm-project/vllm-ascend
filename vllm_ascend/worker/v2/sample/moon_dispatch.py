@@ -4,11 +4,12 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import get_ident
+from typing import Any
 
 import numpy as np
 import torch
 
-_active = ContextVar("moon_route", default=None)
+_active: ContextVar[tuple[torch.device, int] | None] = ContextVar("moon_route", default=None)
 
 
 def eligible(states, mapping):
@@ -16,8 +17,8 @@ def eligible(states, mapping):
         return False
     if not 1 <= mapping.size <= 128:
         return False
-    ks = getattr(getattr(states, "top_k", None), "np", None)
-    ps = getattr(getattr(states, "top_p", None), "np", None)
+    ks: Any = getattr(getattr(states, "top_k", None), "np", None)
+    ps: Any = getattr(getattr(states, "top_p", None), "np", None)
     if not all(isinstance(a, np.ndarray) and a.ndim == 1 for a in (ks, ps)):
         return False
     if ks.dtype.kind not in "iu" or ps.dtype != np.float32 or mapping.min() < 0:
