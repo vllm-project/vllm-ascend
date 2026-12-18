@@ -331,7 +331,18 @@ class MooncakePushConnector(MooncakeBaseConnector):
     def _create_worker(self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig") -> MooncakePushConnectorWorker:
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
+        if (transfer.kv_connector_extra_config or {}).get("transfer_backend") == "mooncake":
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hisparse_pd import (
+                MooncakeHiSparsePushSourceWorker,
+                MooncakeHiSparsePushWorker,
+            )
+
+            if transfer.is_kv_consumer and kv_cache_config.hisparse_host_num_blocks is not None:
+                return MooncakeHiSparsePushWorker(vllm_config, str(self.engine_id), kv_cache_config)
+            return MooncakeHiSparsePushSourceWorker(vllm_config, str(self.engine_id), kv_cache_config)
         if not _uses_memfabric(transfer):
+            if transfer.is_kv_consumer and kv_cache_config.hisparse_host_num_blocks is not None:
+                raise ValueError("HiSparse Push requires explicit transfer_backend='mooncake' or 'memfabric'")
             return MooncakePushConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
 
         from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
@@ -387,6 +398,9 @@ class MooncakeConnectorV2(MooncakeBaseConnector):
     @staticmethod
     def _get_connector_cls(transfer: KVTransferConfig, *, use_hisparse: bool = False) -> type[MooncakeBaseConnector]:
         extra_config = transfer.kv_connector_extra_config or {}
+        if use_hisparse and extra_config.get("transfer_backend") == "mooncake":
+            if not extra_config.get("use_layerwise", False):
+                raise ValueError("Mooncake HiSparse PD requires use_layerwise=True; Pull is not supported")
         if extra_config.get("use_layerwise", False):
             return MooncakePushConnector
         if use_hisparse:

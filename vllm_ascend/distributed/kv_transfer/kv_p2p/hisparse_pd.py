@@ -432,8 +432,8 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
         return super()._create_recving_thread(ready_event)
 
 
-class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
-    """Send restored and newly computed P pages while AscendStore holds the layer slot."""
+class _HiSparsePushLayoutWorker(MooncakePushConnectorWorker):
+    """Transport-independent Main Host/Indexer HBM Push address planning."""
 
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         remote = super()._get_remote_metadata(params)
@@ -648,13 +648,21 @@ def _append_page_writes(
         append_page(-1, 0, tail)
 
 
-class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
+class _MemFabricPushWorker(_MemFabricTransport, _HiSparsePushLayoutWorker):
+    """Existing MemFabric transport with the shared HiSparse Push planner."""
+
+
+class _HiSparsePushDestination(_HiSparseDestinationCaches):
     """Publish only the D Host Source owner and each rank's NPU Indexer."""
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         validate_hisparse_pd_config(self.kv_transfer_config, self.kv_cache_config)
         super().register_kv_caches(kv_caches)
         self._set_host_handshake_layout()
+
+
+class _HiSparsePushWorker(_HiSparsePushDestination, _MemFabricPushWorker):
+    """Existing MemFabric Decode worker; preserve its selection and behavior."""
 
 
 def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> None:

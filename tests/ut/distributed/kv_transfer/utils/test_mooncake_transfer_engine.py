@@ -87,23 +87,27 @@ class TestGlobalTE(unittest.TestCase):
             engine.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "ascend", "")
 
     def test_hbm_retry_replaces_registered_engine(self):
-        old, new = MagicMock(), MagicMock()
-        for engine in (old, new):
-            engine.initialize.return_value = 0
-            engine.register_memory.return_value = 0
-        global_te = self.global_te_cls()
-        with patch("mooncake.engine.TransferEngine", side_effect=[old, new]):
-            self.assertIs(global_te.get_transfer_engine("localhost", None), old)
-            global_te.register_buffer([4096], [512])
-            old.unregister_memory.return_value = 0
-            global_te.unregister_buffer()
-            global_te.register_buffer([8192], [1024])
-            self.assertEqual(global_te.release_engine_and_registrations(), [(4096, 512)])
-            self.assertFalse(global_te._unregistered_ptrs)
-            self.assertEqual(global_te.registered_buffers, [])
-            self.assertIs(global_te.get_transfer_engine("localhost", None), new)
-            global_te.register_buffer([4096], [512])
-            new.register_memory.assert_called_once_with(4096, 512)
+        for accessible in (None, False, True):
+            with self.subTest(remote_accessible=accessible):
+                old, new = MagicMock(), MagicMock()
+                for engine in (old, new):
+                    engine.initialize.return_value = 0
+                    engine.register_memory.return_value = 0
+                global_te = self.global_te_cls()
+                with patch("mooncake.engine.TransferEngine", side_effect=[old, new]):
+                    self.assertIs(global_te.get_transfer_engine("localhost", None), old)
+                    options = {} if accessible is None else {"locations": ["npu:0"], "remote_accessible": [accessible]}
+                    global_te.register_buffer([4096], [512], **options)
+                    old.unregister_memory.return_value = 0
+                    global_te.unregister_buffer()
+                    global_te.register_buffer([8192], [1024])
+                    self.assertEqual(global_te.release_engine_and_registrations(), [(4096, 512)])
+                    self.assertFalse(global_te._unregistered_ptrs)
+                    self.assertEqual(global_te.registered_buffers, [])
+                    self.assertIs(global_te.get_transfer_engine("localhost", None), new)
+                    global_te.register_buffer([4096], [512])
+                    expected = (4096, 512) if accessible is None else (4096, 512, "npu:0", accessible)
+                    new.register_memory.assert_called_once_with(*expected)
 
     def test_failed_initialization_is_not_retried(self):
         for failure in (-1, RuntimeError("native initialization failed")):
@@ -216,6 +220,127 @@ class TestGlobalTE(unittest.TestCase):
 
         self.assertEqual(global_te._unregistered_ptrs, set())
         self.assertEqual(global_te.transfer_engine.register_memory.call_count, 4)
+
+    def test_mapped_registration_options_survive_sleep_wake_and_retry(self):
+        cases = (
+            (False, ["npu:3", "*"], [False, True]),
+            (True, ["*", "npu:3"], [True, False]),
+        )
+        for fail_second, locations, accessible in cases:
+            with self.subTest(fail_second=fail_second):
+                backend = self.global_te_cls()
+                engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+                engine.register_memory.return_value = engine.unregister_memory.return_value = 0
+                backend.transfer_engine = engine
+                backend.register_buffer([0x1000, 0x2000], [128, 256], locations=locations, remote_accessible=accessible)
+                # A later connector must not overwrite the original MR options.
+                backend.register_buffer([0x1000], [128])
+                backend.unregister_buffer()
+                if fail_second:
+                    engine.register_memory.side_effect = [0, -1]
+                    with self.assertRaisesRegex(RuntimeError, "ptr=0x2000"):
+                        backend.reregister_buffer()
+                    self.assertEqual(backend._unregistered_ptrs, {0x2000})
+                    self.assertEqual(engine.unregister_memory.call_count, 2)
+                    engine.register_memory.side_effect = None
+                backend.reregister_buffer()
+                first = call(0x1000, 128, "npu:3", False) if not fail_second else call(0x1000, 128)
+                second = call(0x2000, 256, "npu:3", False) if fail_second else call(0x2000, 256)
+                expected = [first, second] * 2
+                if fail_second:
+                    expected.append(second)
+                self.assertEqual(engine.register_memory.call_args_list, expected)
+                self.assertEqual(backend._unregistered_ptrs, set())
+
+    def test_registration_batch_failure_rolls_back_and_restores_options(self):
+        ptrs, sizes = [0x1000, 0x2000], [128, 256]
+        for recovering in (False, True):
+            for failure in (-1, RuntimeError("native registration failed")):
+                with self.subTest(recovering=recovering, failure=failure):
+                    backend = self.global_te_cls()
+                    if recovering:
+                        previous = MagicMock(spec_set=["register_memory", "unregister_memory"])
+                        previous.register_memory.return_value = previous.unregister_memory.return_value = 0
+                        backend.transfer_engine = previous
+                        backend.register_buffer(ptrs, sizes, locations=["npu:1", "*"], remote_accessible=[False, True])
+                        backend.unregister_buffer()
+                        self.assertEqual(backend.release_engine_and_registrations(), list(zip(ptrs, sizes)))
+                    previous_options = backend._registration_options.copy()
+                    engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+                    engine.register_memory.side_effect = [0, failure]
+                    engine.unregister_memory.return_value = 0
+                    backend.transfer_engine = engine
+
+                    with self.assertRaises(RuntimeError):
+                        backend.register_buffer(
+                            ptrs, sizes, locations=["npu:3", "npu:3"], remote_accessible=[True, True]
+                        )
+
+                    engine.unregister_memory.assert_called_once_with(ptrs[0])
+                    self.assertEqual(backend.registered_buffers, [])
+                    self.assertEqual(backend._registration_options, previous_options)
+                    self.assertEqual(backend._unregistered_ptrs, set())
+                    self.assertFalse(backend._registration_rollback_failed)
+                    engine.register_memory.side_effect = None
+                    engine.register_memory.return_value = 0
+                    backend.register_buffer(ptrs, sizes)
+                    expected = (
+                        [call(ptrs[0], sizes[0], "npu:1", False), call(ptrs[1], sizes[1])]
+                        if recovering
+                        else [call(ptr, size) for ptr, size in zip(ptrs, sizes)]
+                    )
+                    self.assertEqual(engine.register_memory.call_args_list[-2:], expected)
+                    self.assertEqual(backend.registered_buffers, list(zip(ptrs, sizes)))
+
+    def test_failed_registration_rollback_retains_cleanup_and_blocks_reuse(self):
+        for rollback_failure in (-1, RuntimeError("native unregister failed")):
+            with self.subTest(rollback_failure=rollback_failure):
+                backend = self.global_te_cls()
+                engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+                engine.register_memory.side_effect = [0, -1]
+                engine.unregister_memory.side_effect = [rollback_failure, 0]
+                backend.transfer_engine = engine
+                with self.assertRaisesRegex(RuntimeError, "rollback failed.*restart"):
+                    backend.register_buffer([0x1000, 0x2000], [128, 256], locations=["npu:3", "npu:3"])
+                self.assertEqual(backend.registered_buffers, [(0x1000, 128)])
+                self.assertEqual(backend._registration_options, {})
+                self.assertTrue(backend._registration_rollback_failed)
+                for operation in (
+                    lambda backend=backend: backend.register_buffer([0x1000], [128]),
+                    backend.reregister_buffer,
+                    backend.release_engine_and_registrations,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "restart"):
+                        operation()
+                self.assertEqual(engine.register_memory.call_count, 2)
+                backend.unregister_buffer()
+                self.assertEqual(engine.unregister_memory.call_args_list, [call(0x1000), call(0x1000)])
+                with self.assertRaisesRegex(RuntimeError, "restart"):
+                    backend.register_buffer([0x1000], [128])
+
+    def test_registration_rollback_cleans_all_successful_ranges_in_reverse_order(self):
+        for rollback_fails in (False, True):
+            with self.subTest(rollback_fails=rollback_fails):
+                backend = self.global_te_cls()
+                engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+                engine.register_memory.side_effect = [0, 0, -1]
+                engine.unregister_memory.side_effect = [-1 if rollback_fails else 0, 0]
+                backend.transfer_engine = engine
+                with self.assertRaises(RuntimeError):
+                    backend.register_buffer([0x1000, 0x2000, 0x3000], [128, 256, 512])
+                self.assertEqual(engine.unregister_memory.call_args_list, [call(0x2000), call(0x1000)])
+                self.assertEqual(backend.registered_buffers, [(0x2000, 256)] if rollback_fails else [])
+                self.assertEqual(backend._registration_options, {})
+                self.assertEqual(backend._registration_rollback_failed, rollback_fails)
+
+    def test_registration_option_counts_must_match(self):
+        backend = self.global_te_cls()
+        backend.transfer_engine = MagicMock()
+        for kwargs in ({"sizes": []}, {"locations": []}, {"remote_accessible": []}):
+            args = {"ptrs": [0x1000], "sizes": [64], **kwargs}
+            with self.assertRaises(ValueError):
+                backend.register_buffer(**args)
+        backend.transfer_engine.register_memory.assert_not_called()
 
     def test_unregister_failure_leaves_completed_buffers_unregistered(self):
         global_te = self.global_te_cls()
