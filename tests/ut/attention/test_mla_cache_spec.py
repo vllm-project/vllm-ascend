@@ -18,6 +18,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, A
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
 from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec, SlidingWindowMLASpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.utils import vllm_version_is
 
 
 def _mock_parent_cache_spec(monkeypatch, source):
