@@ -247,3 +247,11 @@ def test_copy_kv_cache_blocks_copies_combined_kv_with_leading_pair_axis(num_bloc
         copy_kv_cache_blocks_inplace([cache], num_blocks, copies)
 
         torch.testing.assert_close(raw_storage, expected, rtol=0, atol=0)
+
+
+def test_strided_copy_preserves_padding_and_rejects_aliases():
+    from vllm_ascend.worker.utils import _kv_page_byte_segments
+
+    assert _kv_page_byte_segments((2, 4), (8, 1), 16, 2) == ((0, 16), 8)
+    assert _kv_page_byte_segments((2, 4), (2, 1), 16, 2) is None
+    assert _kv_page_byte_segments((2, 4), (8, 1), 8, 2) is None

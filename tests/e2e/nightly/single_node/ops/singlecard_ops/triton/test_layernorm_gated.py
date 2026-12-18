@@ -153,3 +153,19 @@ def test_layer_norm_fwd_npu_rejects_invalid_group_size():
 
     with pytest.raises(AssertionError):
         layer_norm_fwd_npu(x, weight, None, 1e-5, group_size=6)
+
+
+@pytest.mark.parametrize("tokens", [1, 7, 832, 856, 1452, 2496])
+@pytest.mark.parametrize("norm_before_gate", [False, True])
+@pytest.mark.parametrize("padded", [False, True])
+@torch.inference_mode()
+def test_gated_rms_inference_matches_training_kernel(tokens, norm_before_gate, padded):
+    from vllm_ascend.ops.layernorm import LayerNormFn
+
+    torch.manual_seed(13)
+    x = torch.randn(tokens * 32, 128, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.randn(128, dtype=x.dtype, device=DEVICE)
+    z = torch.randn(tokens * 32, 256 if padded else 128, dtype=x.dtype, device=DEVICE)[:, :128]
+    expected = LayerNormFn.apply(x, weight, None, z, 1e-6, None, norm_before_gate, True, "swish")
+    actual = torch.ops.vllm.ascend_gated_rms_inference(x, z, weight, 1e-6, norm_before_gate, "swish")
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

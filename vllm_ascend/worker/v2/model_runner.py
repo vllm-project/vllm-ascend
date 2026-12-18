@@ -132,7 +132,7 @@ from vllm_ascend.utils import (
     should_skip_allreduce_across_dp_group,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import disable_compilation
+from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
@@ -519,6 +519,7 @@ class NPUModelRunner(GPUModelRunner):
     ) -> None:
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
+        self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
         kv_cache_config = deepcopy(kv_cache_config)
         sparse_cfg = self.ascend_config.sparse_kv_offload_config
         configure_dspark_kv_transfer(
@@ -817,6 +818,7 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
+        self.model_state._ascend_tail_checkpoints = getattr(scheduler_output, "_ascend_tail_checkpoints", None)
         # Reduced LMHead padding needs synchronized token buckets for V2,
         # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
         # DCP>1 retains full capacity and the original coordination policy.
@@ -936,6 +938,18 @@ class NPUModelRunner(GPUModelRunner):
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
+
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if not scheduler_output.kv_cache_block_copies:
+            return super().update_requests(scheduler_output)
+        with defer_grouped_kv_cache_copies(
+            scheduler_output,
+            getattr(self, "kv_cache_config", None),
+            getattr(self, "kv_caches_by_layer", None),
+            getattr(self, "replayssm_block_copy_tensors", None),
+            getattr(self, "_cow_page_views", None),
+        ):
+            super().update_requests(scheduler_output)
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)

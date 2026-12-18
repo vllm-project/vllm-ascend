@@ -445,16 +445,22 @@ KV transfer configurations and legacy EAGLE/MTP block dropping without
 lookahead hashes fall back to existing prefill scheduling: the scheduler and
 worker cannot safely assume the same internal checkpoint boundary in these modes.
 
-Checkpoint-bearing prefill uses the existing Triton recurrence instead of the
-AscendC FwdH implementation to export only selected FP32 chunk-start states.
+With a BF16 SSM cache and a native FLA operator that supports
+`return_intermediate_states`, the fused prefill can provide checkpoint states.
+On A5 with CHUNK32 support, `--prefix-match-unit 32` and no speculative decoding,
+eligible layers advertise 32-token checkpoint alignment. Other configurations
+keep 64-token checkpoint alignment. A smaller alignment improves reuse only
+when the exported boundary lies within the shared token prefix.
+
+The Triton fallback exports selected FP32 chunk-start states.
 Convolution history and recurrent state are written through the shared upstream
-checkpoint exporter. Enabled layers use the same Triton recurrence for cold
+checkpoint exporter. On this fallback, layers use the same recurrence for cold
 prefills and cache-hit tails, including tails without a new checkpoint. At an
 exported boundary, the cold FP32 accumulator is rounded to the configured SSM
 cache dtype before continuing, matching the state restored by a cache hit.
 Decode is unchanged. This backend change needs numerical
 and performance qualification; skipping a model forward does not guarantee a
-net speedup. A persistent FP32 scratch buffer is allocated during profiling, of size
+net speedup. The Triton path uses an FP32 scratch buffer of size
 `max_num_seqs * local_value_heads * 128 * 128 * 4` bytes. Eligible layers
 with the same VllmConfig, device and state shape share it; ubatching is excluded.
 Checkpoint export retains a view of the pre-convolution input; the pinned FLA
