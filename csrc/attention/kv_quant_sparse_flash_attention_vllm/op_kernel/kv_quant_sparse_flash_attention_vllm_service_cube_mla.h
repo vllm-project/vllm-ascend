@@ -835,14 +835,22 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm2(const RunInfo& info,
             // 此处必须先初始化kL0Size, 再求kL0Loops, 否则由于循环会改变kL0Size大小, 导致kL0Loops错误
             kL0Loops = (kL1Size + kL0Size - 1) / kL0Size;
             kL0SizeAlign = kL0Size;
-            for (uint32_t qsfaKL1 = qsfaKOffset; qsfaKL1 < kL0Loops + qsfaKOffset; qsfaKL1++) { // 128 循环搬pa
-                if (qsfaKL1 == qsfaKOffset + kL0Loops - 1) {
-                    // 尾块
-                    kL0Size = kL1Size - (kL0Loops - 1) * kL0Size;
-                    kL0SizeAlign = QSFAAlign(kL0Size, 16U);
-                }
-                if constexpr (TEMPLATE_MODE == V_TEMPLATE) {
-                    CopyInMm2KVToL1(bL1Tensor, info, nL1, qsfaKL1, qsfaKOffset, kL0Size, kL0SizeAlign, nL1Size);
+            // A full NZ tile fits in one L1 slot. Keep the 128-row L0 transfers
+            // and select their row windows within the same 256-row source.
+            static_assert(256 * N_SPLIT_SIZE <= L1_BLOCK_OFFSET, "MM2 KV tile exceeds its L1 slot");
+            const bool combinedKv = QSFAT::noRope && TEMPLATE_MODE == V_TEMPLATE && kL1Size == 256;
+            if (combinedKv) {
+                CopyInMm2KVToL1(bL1Tensor, info, nL1, qsfaKOffset, qsfaKOffset, kL1Size, kL1SizeAlign, nL1Size);
+            } else {
+                for (uint32_t qsfaKL1 = qsfaKOffset; qsfaKL1 < kL0Loops + qsfaKOffset; qsfaKL1++) { // 128 循环搬pa
+                    if (qsfaKL1 == qsfaKOffset + kL0Loops - 1) {
+                        // 尾块
+                        kL0Size = kL1Size - (kL0Loops - 1) * kL0Size;
+                        kL0SizeAlign = QSFAAlign(kL0Size, 16U);
+                    }
+                    if constexpr (TEMPLATE_MODE == V_TEMPLATE) {
+                        CopyInMm2KVToL1(bL1Tensor, info, nL1, qsfaKL1, qsfaKOffset, kL0Size, kL0SizeAlign, nL1Size);
+                    }
                 }
             }
             SetFlag<HardEvent::MTE2_MTE1>(mte21KVIds[qsfaKb]);
@@ -883,7 +891,7 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm2(const RunInfo& info,
                     LocalTensor<K_ROPE_T> bL0Tensor =
                         bL0TensorPingPong[(abL0BufIter % 2) * (L0B_PP_SIZE / sizeof(K_ROPE_T))];
                     LoadData3DParamsV2<K_ROPE_T> loadData3DParamsForB;
-                    loadData3DParamsForB.l1H = kL0SizeAlign / 16; // 源操作数height
+                    loadData3DParamsForB.l1H = (combinedKv ? kL1SizeAlign : kL0SizeAlign) / 16;
                     loadData3DParamsForB.l1W = 16;                // 源操作数weight=16，目的height=l1H*L1W
                     loadData3DParamsForB.padList[0] = 0;
                     loadData3DParamsForB.padList[1] = 0;
@@ -892,7 +900,7 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm2(const RunInfo& info,
 
                     loadData3DParamsForB.mExtension = kL0SizeAlign; // 在目的操作数height维度的传输长度
                     loadData3DParamsForB.kExtension = nL1SizeAlign; // 在目的操作数width维度的传输长度
-                    loadData3DParamsForB.mStartPt = 0;              // 卷积核在目的操作数width维度的起点
+                    loadData3DParamsForB.mStartPt = combinedKv ? qsfaKL0 * qsfaBaseK : 0;
                     loadData3DParamsForB.kStartPt = 0;              // 卷积核在目的操作数height维度的起点
                     loadData3DParamsForB.strideH = 1;
                     loadData3DParamsForB.strideW = 1;
@@ -907,8 +915,8 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm2(const RunInfo& info,
                     loadData3DParamsForB.fMatrixCtrl = 0;
                     // 源操作数的通道数。膨胀系数为1时，目的weight为filterW*filterH*channelSize
                     loadData3DParamsForB.channelSize = nL1SizeAlign;
-                    LoadData<K_ROPE_T, LOAD3DV2_CONFIG>(bL0Tensor, bL1Tensor[qsfaKL0 * qsfaBaseK * qsfaBaseN],
-                                                        loadData3DParamsForB);
+                    const uint32_t bOffset = combinedKv ? 0 : qsfaKL0 * qsfaBaseK * qsfaBaseN;
+                    LoadData<K_ROPE_T, LOAD3DV2_CONFIG>(bL0Tensor, bL1Tensor[bOffset], loadData3DParamsForB);
                     LocalTensor<K_ROPE_T> aL0Tensor =
                         aL0TensorPingPong[(abL0BufIter % 2) * (L0A_PP_SIZE / sizeof(K_ROPE_T))];
                     LoadData3DParamsV2<K_ROPE_T> loadData3DParamsForA;
