@@ -228,11 +228,14 @@ def _hook_fused_in_proj_refresh(layer: nn.Module) -> None:
         owners = {id(proj): layer}
 
         @wraps(orig_proc)
-        def process_and_refresh_fused(target_layer, *args, _orig=orig_proc, _owners=owners, **kwargs):
-            result = _orig(target_layer, *args, **kwargs)
-            owner = _owners.get(id(target_layer))
-            if owner is not None:
-                _refresh_fused_in_proj_qkvz_ba(owner)
+        def process_and_refresh_fused(*args, _orig=orig_proc, _owners=owners, **kwargs):
+            result = _orig(*args, **kwargs)
+            target_layer = next(
+                (arg for arg in (*args, *kwargs.values()) if isinstance(arg, nn.Module) and id(arg) in _owners),
+                None,
+            )
+            if target_layer is not None:
+                _refresh_fused_in_proj_qkvz_ba(_owners[id(target_layer)])
             return result
 
         process_and_refresh_fused._fused_in_proj_owners = owners  # type: ignore[attr-defined]
@@ -718,6 +721,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 fused_w_t = getattr(self, "_fused_in_proj_qkvz_ba_weight_t", None)
                 if (
                     fused_w_t is not None
+                    and not torch.compiler.is_compiling()
                     and hidden_states.ndim == 2
                     and 0 < hidden_states.size(0) <= _FUSED_IN_PROJ_MAX_TOKENS
                     and hidden_states.dtype == fused_w_t.dtype
