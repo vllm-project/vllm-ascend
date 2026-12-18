@@ -40,6 +40,7 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 
@@ -238,35 +239,7 @@ class AscendPCPManager(PCPManager):
         # size is shared by all drafts and says nothing about their aux rows.
         self._is_draft_prefill_sharded = isinstance(speculator, TargetDependentARSpeculator)
 
-    # TODO(vllm-project/vllm#69512): Remove the local short-prefill
-    # classification, dispatch sizing, and PCP partitioning overrides
-    # once all supported vLLM versions provide equivalent behavior.
-    def prepare_pcp_batch_req_state(self, batch_state):
-        """Classify cached one-token prompt tails as PCP decode work.
-
-        Request lifecycle state remains in ``is_prefilling_np``. The separate
-        mask controls graph dispatch and PCP partitioning for every attention
-        backend, without making a fresh one-token prompt use decode.
-        This classification only applies to PCP-only decode request sharding.
-        """
-        if batch_state is None or not self.shard_decode_requests or not batch_state.has_prefill:
-            return batch_state
-
-        num_new_tokens = batch_state.num_scheduled_tokens
-        num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
-        if num_draft_tokens is not None:
-            num_new_tokens = num_new_tokens - num_draft_tokens
-        one_token_ext = (num_new_tokens == 1) & (batch_state.num_computed_prefill_tokens_np > 0)
-        prefill_runs_as_decode = batch_state.is_prefilling_np & one_token_ext
-        if not prefill_runs_as_decode.any():
-            return batch_state
-        decode_graph_eligible = bool((prefill_runs_as_decode | ~batch_state.is_prefilling_np).all())
-        return batch_state._replace(
-            prefill_runs_as_decode_np=prefill_runs_as_decode,
-            decode_graph_eligible=decode_graph_eligible,
-        )
-
-    def set_dispatch_batch_req_state(self, batch_state) -> None:
+    def set_dispatch_batch_req_state(self, batch_state: "BatchReqState | None") -> None:
         """Keep dispatch classification in the runner's final request order.
 
         FlashMLA can reorder requests after PCP classification. Dispatch must
@@ -482,6 +455,8 @@ class AscendPCPManager(PCPManager):
             local_batch.num_scheduled_tokens,
             local_batch.num_scheduled_tokens,
             kv_cache_config=self.kv_cache_config,
+            is_prefilling=local_batch.is_prefilling_np,
+            prefill_runs_as_decode=local_batch.prefill_runs_as_decode_np,
         )
         return local_batch
 

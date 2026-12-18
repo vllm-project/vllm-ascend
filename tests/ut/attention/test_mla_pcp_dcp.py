@@ -327,7 +327,10 @@ class TestMLAChunkLayout(TestCase):
         self.assertIsNone(_build_chunks([0, 0], 128, dcp_size=2))
         with self.assertRaisesRegex(ValueError, "fit one aligned chunk"):
             _build_chunks([1], 127, dcp_size=2)
-        self.assertEqual(_build_chunks([1], 128, dcp_size=2).chunk_seq_lens.tolist(), [[1]])
+        with patch.object(AscendMlaDCPMetadataBuilder, "_get_pcp_prefill_kv_inputs") as pcp_inputs:
+            metadata = _build_chunks([1], 128, dcp_size=2)
+        pcp_inputs.assert_not_called()
+        self.assertEqual(metadata.chunk_seq_lens.tolist(), [[1]])
 
 
 @pytest.mark.parametrize(
@@ -377,6 +380,34 @@ def test_pcp_dcp_chunk_plan_packs_requests_within_budget(workspace_size):
     assert all(t * 16 <= workspace_size // 2 for t in metadata.seq_tot)
     assert all(t <= workspace_size for t in metadata.chunk_seq_lens.sum(1).tolist())
     assert len(metadata.seq_tot) > 1
+
+
+@pytest.mark.parametrize("has_prefill", [False, True])
+def test_pcp_dcp_prefill_plan_excludes_cached_tail(has_prefill):
+    builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
+    builder.num_decodes = 1
+    builder.num_prefills = 2 if has_prefill else 0
+    table = torch.tensor([[7, 8], [9, 10]], dtype=torch.int32)
+    context = SimpleNamespace(
+        global_batch=SimpleNamespace(
+            num_reqs=2,
+            is_prefilling_np=np.array([has_prefill, True]),
+            prefill_runs_as_decode_np=np.array([False, True]),
+            seq_lens_np=np.array([24, 1024]),
+        ),
+        local_to_global_req_indices=(1, 0, 0) if has_prefill else None,
+        global_block_tables=(table,),
+    )
+
+    common = SimpleNamespace(pcp_context=context, pcp_cache_group_idx=0)
+    lengths, local_rows, block_table = builder._get_pcp_prefill_kv_inputs(common)
+
+    if has_prefill:
+        assert lengths.tolist() == [24, 0]
+        assert local_rows == [0, 0]
+        torch.testing.assert_close(block_table, table)
+    else:
+        assert lengths is local_rows is block_table is None
 
 
 @pytest.mark.parametrize("contexts", [[128] * 513, [0, 513, 0, 129, 128, 7], [1] * 513])

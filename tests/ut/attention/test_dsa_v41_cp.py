@@ -541,6 +541,10 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         rows = [[0]] + [[] for _ in range(world - 1)]
         lengths, computed, flags = [1], [3], [True]
         local_lengths = [1, 0] if rank == 0 else [0, 0]
+    elif scenario == "fresh_with_decode":
+        lengths, computed, flags = [1, 1], [0, 8], [True, False]
+        rows = [[i for i in range(2) if not decode_sharded or i % world == peer] for peer in range(world)]
+        local_lengths = [1] * len(rows[rank]) or [0]
     else:
         assert scenario in {"decode", "dummy"}
         if decode_sharded:
@@ -595,6 +599,9 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         attn_state=scenario,
         is_dummy=scenario == "dummy",
     )
+    if scenario == "fresh_with_decode":
+        global_batch.prefill_runs_as_decode_np = np.array([True, False])
+        global_batch.num_computed_prefill_tokens_np = np.array(computed, dtype=np.int32)
     # First occurrence selects a single copy of replicated decode tokens.
     gathered_rows = torch.full((world, local_padded), -1, dtype=torch.int64)
     for peer, ids in enumerate(rows):
@@ -623,9 +630,9 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         dtype=torch.int32,
     )
     local_tables = tables.repeat_interleave(2, dim=0)[: len(local_lengths)]
-    if scenario in {"decode", "dummy"}:
+    if scenario in {"decode", "dummy", "fresh_with_decode"}:
         local_flags = [False] * len(local_lengths)
-        if decode_sharded:
+        if decode_sharded or scenario == "fresh_with_decode":
             local_tables = tables[local_ids] if local_ids else torch.zeros_like(tables[:1])
     elif scenario == "mixed":
         local_flags = ([False] if len(local_lengths) == 3 else []) + [True, True]
@@ -1209,12 +1216,12 @@ class TestPCPBatchLifecycle:
             for layer, _, weight in switches
             for part in weight.gather_parts.values()
         ]
-        for scenario in ("prefill", "decode", "dummy", "mixed", "decode", "empty", "prefill"):
+        for scenario in ("prefill", "fresh_with_decode", "decode", "dummy", "mixed", "decode", "empty", "prefill"):
             state.events.clear()
             batch, _ = state.run(scenario)
-            needs_global_metadata = scenario not in {"decode", "dummy"} or decode_sharded
+            has_prefill = scenario not in {"decode", "dummy", "fresh_with_decode"}
+            needs_global_metadata = has_prefill or decode_sharded
             assert state.events.count("cache_gather") == int(needs_global_metadata)
-            has_prefill = scenario not in {"decode", "dummy"}
             exchanges = sharding and decode_sharded and not has_prefill
             assert state.events.count("weights") == 2 * int(sharding and has_prefill)
             assert state.events.count("reduce") == int(sharding and not has_prefill)

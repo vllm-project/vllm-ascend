@@ -2115,11 +2115,9 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     @staticmethod
     def _has_pcp_prefill_for_o_proj(attn_metadata: M) -> bool:
-        # A short prefill shard can look like decode locally.
-        return attn_metadata.pcp_has_global_prefill or attn_metadata.attn_state not in {
-            AscendAttentionState.DecodeOnly,
-            AscendAttentionState.SpecDecoding,
-        }
+        # Speculative decode can use a causal prefill kernel. All PCP ranks
+        # select the projection from the global execution phase.
+        return attn_metadata.pcp_has_global_prefill
 
     def forward(
         self,

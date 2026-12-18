@@ -26,8 +26,9 @@ from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
-from vllm import SamplingParams
+from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
+from vllm.outputs import RequestOutput
 from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.conftest import DPVllmRunner, VllmRunner, wait_until_npu_memory_free
@@ -460,10 +461,60 @@ def test_dsv3_2_sfa_pcp_pp_mtp_model_runner_v2_graph() -> None:
     _run_inference_case(DSV3_2_SFA_PCP_PP_MTP_CASE)
 
 
+def _check_fresh_one_token_prompt(llm: LLM, token_ids: list[int], case: AccuracyCase) -> None:
+    # Raw IDs avoid an implicit BOS. Only one of the four DCP ranks owns the first key.
+    fresh_ids = token_ids[:1]
+    fresh = TokensPrompt(prompt_token_ids=fresh_ids)
+    params = SamplingParams(temperature=0.0, max_tokens=case.max_tokens, ignore_eos=True)
+    solo = llm.generate([fresh], params, use_tqdm=False)[0]
+    assert solo.prompt_token_ids == fresh_ids and solo.num_cached_tokens == 0
+    generated = solo.outputs[0].token_ids
+    assert solo.finished and len(generated) == case.max_tokens
+
+    # Replay the first prediction as a second prompt token. Regular prefill
+    # must give it the highest logprob (allowing ties) and the same continuation.
+    control_ids = [fresh_ids[0], generated[0]]
+    control = llm.generate(
+        [TokensPrompt(prompt_token_ids=control_ids)],
+        SamplingParams(temperature=0.0, max_tokens=case.max_tokens - 1, ignore_eos=True, prompt_logprobs=1),
+        use_tqdm=False,
+    )[0]
+    assert control.prompt_token_ids == control_ids and control.num_cached_tokens == 0
+    assert control.prompt_logprobs is not None
+    scores = control.prompt_logprobs[1]
+    assert scores is not None
+    assert scores[generated[0]].logprob == max(score.logprob for score in scores.values())
+    assert control.finished and control.outputs[0].token_ids == generated[1:]
+
+    # A fresh prompt gets MTP placeholders only when a decode is already running.
+    (live_id,) = llm.enqueue([TokensPrompt(prompt_token_ids=token_ids)], params, use_tqdm=False)
+    llm.llm_engine.step()
+    (fresh_id,) = llm.enqueue([fresh], params, use_tqdm=False)
+    executor = llm.llm_engine.model_executor
+    with patch.object(executor, "execute_model", wraps=executor.execute_model) as execute:
+        live, mixed = llm.wait_for_completion(output_type=RequestOutput, use_tqdm=False)
+
+    # Inspect admission only. Later decode steps can also contain placeholder drafts.
+    admissions = [
+        call.args[0]
+        for call in execute.call_args_list
+        if any(req.req_id == fresh_id for req in call.args[0].scheduled_new_reqs)
+    ]
+    assert len(admissions) == 1, "Expected one admission of the fresh prompt during decode"
+    step = admissions[0]
+    num_drafts = case.runner_kwargs["speculative_config"]["num_speculative_tokens"]
+    assert live_id in step.scheduled_cached_reqs.req_ids and live_id in step.num_scheduled_tokens
+    assert step.num_scheduled_tokens[fresh_id] == 1 + num_drafts
+    assert step.scheduled_spec_decode_tokens[fresh_id] == [-1] * num_drafts
+    assert live.finished and live.prompt_token_ids == token_ids
+    assert mixed.prompt_token_ids == fresh_ids and mixed.num_cached_tokens == 0
+    assert mixed.finished and mixed.outputs[0].token_ids == generated
+
+
 @pytest.mark.e2e_model(DSV3_2_MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
-    feature="sfa_pcp,mtp",
+    feature="sfa_pcp,mtp,prefix_caching",
     parallel="TP,EP,PCP,DCP",
     deploy="pd_mix",
     hardware="A3",
@@ -474,6 +525,8 @@ def test_dsv3_2_sfa_pcp_pp_mtp_model_runner_v2_graph() -> None:
     os.environ,
     {
         "VLLM_BATCH_INVARIANT": "1",
+        # Step the scheduler in-process while the four NPU workers still use spawn.
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_BUFFSIZE": "768",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -481,7 +534,7 @@ def test_dsv3_2_sfa_pcp_pp_mtp_model_runner_v2_graph() -> None:
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
-    """Guard MRV2 SFA PCP+DCP+MTP full-decode-only graph accuracy."""
+    """Guard SFA PCP+DCP+MTP graph accuracy for fresh and cached one-token prefills."""
     case = DSV3_2_SFA_PCP_DCP_CASE
     with VllmRunner(case.model, **case.runner_kwargs) as runner:
         # Nine uncached tokens on PCP2 split into head/tail lengths (3, 1) and (3, 2).
@@ -494,6 +547,23 @@ def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
         )
         assert outputs[1].prompt_token_ids == token_ids
         assert outputs[1].num_cached_tokens == 0
+
+        _check_fresh_one_token_prompt(runner.model, token_ids, case)
+
+        # One DCP block leaves a one-token tail plus five MTP slots, or a two-token prefill.
+        prefix_len = case.runner_kwargs["block_size"] * case.runner_kwargs["decode_context_parallel_size"]
+        params = SamplingParams(temperature=0.0, max_tokens=case.max_tokens, ignore_eos=True)
+        for tail_len in (1, 2):
+            # Use distinct prefixes and replay each full prompt for MTP's lookahead hash.
+            prompt_ids = [1000 * tail_len + i for i in range(prefix_len + tail_len)]
+            prompt = TokensPrompt(prompt_token_ids=prompt_ids)
+            cold = runner.model.generate([prompt], params, use_tqdm=False)[0]
+            warm = runner.model.generate([prompt], params, use_tqdm=False)[0]
+            assert cold.num_cached_tokens == 0
+            assert warm.prompt_token_ids == prompt_ids
+            assert warm.num_cached_tokens == prefix_len
+            assert warm.finished and len(warm.outputs[0].token_ids) == case.max_tokens
+            assert warm.outputs[0].token_ids == cold.outputs[0].token_ids
 
     texts = [(prompt + output.outputs[0].text).strip() for prompt, output in zip(case.prompts, outputs, strict=True)]
     assert texts in DSV3_2_SFA_DCP_GOLDENS

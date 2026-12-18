@@ -356,6 +356,7 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
     runner.model._expert_offload_manager = manager
     runner.model_state = SimpleNamespace(finish_execution=Mock())
     runner.vllm_config = object()
+    runner.dcp_size = 1
     runner.pcp_manager = None
     runner._target_uses_flashmla = False
     runner._start_dump_data = Mock()

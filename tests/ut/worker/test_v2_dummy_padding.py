@@ -34,6 +34,7 @@ def runner(buffers):
     runner.debugger = None
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE)
     runner.decode_query_len = 2
+    runner.dcp_size = 1
     runner.pcp_manager = None
     runner.ubatch_runner = None
     runner.model_config = SimpleNamespace(is_hybrid=False)
