@@ -1002,3 +1002,46 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
         pytest.raises(NotImplementedError, match="divides every attention cache block size"),
     ):
         runner._adjust_kernel_block_sizes(config)
+
+
+@pytest.mark.parametrize("mode", ["disabled", "sleep", "lora", "unsupported", "untouched", "compacted"])
+def test_single_nz_vocab_memory_and_reload(mode):
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.model = object()
+    runner.model_memory_usage = 1024
+    runner.ascend_config = SimpleNamespace(multistream_overlap_shared_expert=False)
+    runner.vllm_config = _make_vllm_config(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                enable_310p_single_nz_vocab=mode != "disabled",
+                model_type="other" if mode == "unsupported" else "qwen3_5",
+            ),
+            enable_sleep_mode=mode == "sleep",
+        ),
+        lora_config=object() if mode == "lora" else None,
+        weight_transfer_config=None,
+        offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=0), prefetch=SimpleNamespace(offload_group_size=0)
+        ),
+        load_config=SimpleNamespace(load_format="auto"),
+    )
+    with (
+        patch.object(NPUModelRunner, "load_model"),
+        patch.object(NPUModelRunner, "reload_weights") as reload,
+        patch.object(
+            model_runner_module,
+            "compact_vocab_weights",
+            return_value=(0, False) if mode == "untouched" else (256, True),
+        ) as compact,
+    ):
+        runner.load_model()
+        assert compact.called == (mode in ("untouched", "compacted"))
+        if mode == "compacted":
+            assert runner.model_memory_usage == 768
+            with pytest.raises(NotImplementedError, match="single-NZ"):
+                runner.reload_weights()
+            reload.assert_not_called()
+        else:
+            assert runner.model_memory_usage == 1024
+            runner.reload_weights()
+            reload.assert_called_once()

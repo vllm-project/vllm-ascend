@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+import torch_npu
+from vllm.logger import logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
@@ -24,7 +26,32 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 
 from vllm_ascend.ops.vocab_parallel_embedding import AscendParallelLMHead, AscendVocabParallelEmbedding
-from vllm_ascend.utils import maybe_trans_nz
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
+
+_NZ_TILE = 16
+
+
+class _NZLookup:
+    """Read FP16 FRACTAL_NZ tiles without materializing a second vocabulary."""
+
+    def __init__(self, weight: torch.Tensor, view: torch.Tensor):
+        # The storage constructed from a raw pointer does not retain its owner.
+        self.weight = weight
+        vocab_size, hidden_size = weight.shape
+        num_tiles = hidden_size // _NZ_TILE
+        self.blocks = view.view(num_tiles, vocab_size, _NZ_TILE)
+        self.offsets = torch.arange(num_tiles, dtype=torch.int32, device=weight.device) * vocab_size
+
+    def __call__(self, ids: torch.Tensor) -> torch.Tensor:
+        shape = (*ids.shape, self.weight.shape[1])
+        if ids.numel() == 1:
+            # A single token is already contiguous in tile order during decode.
+            return self.blocks.index_select(1, ids.reshape(-1)).reshape(shape)
+
+        # Physical row (tile, token) = tile * vocab_size + token. Gather in
+        # output order to avoid a second full-size tensor for transpose + copy.
+        indices = ids.reshape(-1, 1).int() + self.offsets
+        return self.blocks.view(-1, _NZ_TILE).index_select(0, indices.flatten()).view(shape)
 
 
 class AscendUnquantizedEmbeddingMethod310(UnquantizedEmbeddingMethod):
@@ -34,6 +61,12 @@ class AscendUnquantizedEmbeddingMethod310(UnquantizedEmbeddingMethod):
             layer.weight_nz = None
             return
         layer.weight_nz = maybe_trans_nz(layer.weight)
+
+    def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        lookup = getattr(layer, "_nz_lookup", None)
+        if lookup is None:
+            return super().embedding(layer, input_)
+        return lookup(input_)
 
     def apply(
         self,
@@ -99,3 +132,85 @@ class AscendParallelLMHead310(AscendParallelLMHead):
 
         if quant_config is None and quant_method is None:
             self.quant_method = AscendUnquantizedEmbeddingMethod310()
+
+
+def _make_nz_lookup(weight: torch.Tensor) -> _NZLookup | None:
+    """Borrow the NZ allocation with ordinary contiguous tile metadata."""
+    vocab_size, hidden_size = weight.shape
+    if vocab_size % _NZ_TILE or hidden_size % _NZ_TILE or weight.numel() // _NZ_TILE > torch.iinfo(torch.int32).max:
+        return None
+    storage = weight.untyped_storage()
+    if storage.nbytes() != weight.numel() * weight.element_size():
+        return None
+
+    make_storage = getattr(torch_npu._C, "_construct_storage_from_data_pointer", None)
+    make_tensor = getattr(torch_npu._C, "_construct_NPU_Tensor_From_Storage_And_Metadata", None)
+    if make_storage is None or make_tensor is None:
+        return None
+    shape = (hidden_size // _NZ_TILE, vocab_size // _NZ_TILE, _NZ_TILE, _NZ_TILE)
+    metadata = {
+        "dtype": weight.dtype,
+        "size": shape,
+        "stride": (vocab_size * _NZ_TILE, _NZ_TILE**2, _NZ_TILE, 1),
+        "storage_offset": 0,
+        "npu_format": int(torch_npu.Format.ND),
+    }
+    try:
+        view = make_tensor(metadata, make_storage(storage.data_ptr(), weight.device, storage.nbytes()))
+    except (TypeError, RuntimeError) as exc:
+        logger.warning("Cannot construct a 310P NZ lookup view, keeping ND weights: %s", exc)
+        return None
+    if view.data_ptr() != weight.data_ptr() or view.shape != shape or view.dtype != weight.dtype:
+        return None
+    return _NZLookup(weight, view)
+
+
+def _is_npu_nz(weight: torch.Tensor) -> bool:
+    return weight.device.type == "npu" and int(torch_npu.get_npu_format(weight)) == ACL_FORMAT_FRACTAL_NZ
+
+
+def compact_vocab_weights(model: torch.nn.Module) -> tuple[int, bool]:
+    """Drop the original LM-head ND storage after ordinary loading finishes."""
+    language_model = getattr(model, "language_model", model)
+    embedding = getattr(getattr(language_model, "model", None), "embed_tokens", None)
+    head = getattr(language_model, "lm_head", None)
+    if type(embedding) is not AscendVocabParallelEmbedding310 or type(head) is not AscendParallelLMHead310:
+        return 0, False
+    if type(embedding.quant_method) is not AscendUnquantizedEmbeddingMethod310:
+        return 0, False
+    if type(head.quant_method) is not AscendUnquantizedEmbeddingMethod310:
+        return 0, False
+
+    weight, nz = head.weight, getattr(head, "weight_nz", None)
+    if (
+        nz is None
+        or weight.device != nz.device
+        or weight.dtype != torch.float16
+        or nz.dtype != weight.dtype
+        or nz.shape != weight.shape
+        or weight.ndim != 2
+        or not weight.is_contiguous()
+        or not nz.is_contiguous()
+        or weight.storage_offset()
+        or nz.storage_offset()
+        or weight.untyped_storage().nbytes() != weight.numel() * weight.element_size()
+        or nz.data_ptr() == weight.data_ptr()
+        or not _is_npu_nz(nz)
+    ):
+        return 0, False
+
+    tied = weight is embedding.weight
+    released_bytes = weight.untyped_storage().nbytes()
+    if tied:
+        lookup = _make_nz_lookup(nz)
+        if lookup is None:
+            return 0, False
+        embedding._nz_lookup = lookup
+        released_bytes -= lookup.offsets.untyped_storage().nbytes()
+    elif weight.untyped_storage().data_ptr() == embedding.weight.untyped_storage().data_ptr():
+        return 0, False
+
+    # Preserve Parameter identity, including the tie between embedding and head.
+    weight.data = nz
+    head.weight_nz = None
+    return released_bytes, tied
