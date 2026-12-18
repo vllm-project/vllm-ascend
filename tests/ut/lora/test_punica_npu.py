@@ -206,7 +206,7 @@ def test_single_slot_linear_mixed_input_or_padding(input_dtype, padding):
 
 
 def test_linear_warmup_skips_repeated_layer_shapes():
-    seen = set()
+    seen: set[tuple] = set()
     x = torch.empty(16, 128, dtype=torch.bfloat16)
     y = x.new_empty(16, 256)
     expand, shrink = Mock(), Mock()
