@@ -45,6 +45,21 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
 )
 
 
+@pytest.mark.parametrize("with_hook", [False, True])
+def test_mtp_propose_prepares_target_only_when_draft_provides_hook(with_hook):
+    speculator = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    speculator.model = SimpleNamespace()
+    if with_hook:
+        speculator.model.prepare_target_hidden_states = lambda x: x + 1
+    hidden = torch.arange(8).reshape(2, 4)
+    with patch.object(AscendTargetDependentARSpeculator, "propose", side_effect=lambda *args: args[3]):
+        result = speculator.propose(None, {}, {}, hidden)
+    if with_hook:
+        torch.testing.assert_close(result, hidden + 1)
+    else:
+        assert result is hidden
+
+
 def test_calc_next_seq_lens_cpu():
     """Test calculation of the next CPU sequence lengths."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
