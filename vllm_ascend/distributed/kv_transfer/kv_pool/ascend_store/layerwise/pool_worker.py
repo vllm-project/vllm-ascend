@@ -14,6 +14,7 @@ from vllm.distributed import (
     get_tp_group,
 )
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -1193,7 +1194,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _validate_window_endpoint(
         request: ReqMeta, group: int, ids: Sequence[int] | np.ndarray, window: slice, *, private_tail: bool = False
     ) -> None:
-        if (window.start < window.stop or private_tail) and (window.stop > len(ids) or ids[window.stop - 1] == 0):
+        if (window.start < window.stop or private_tail) and (
+            window.stop > len(ids) or ids[window.stop - 1] == NULL_BLOCK_ID
+        ):
             raise ValueError(f"Window endpoint has no allocated page: request={request.req_id} group={group}")
 
     def _apply_sliding_window_masks(
@@ -1204,7 +1207,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         *,
         include_checkpoint: bool,
     ) -> None:
-        """Select allocated live-window pages and optionally retain checkpoint pages."""
+        """Select logical save candidates or allocated live-window pages for loading."""
         private_tail = include_checkpoint and (
             request.target_token_len > len(request.block_hashes) * self.hash_block_size
         )
@@ -1216,7 +1219,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 checkpoint = masks[group]
                 limit = min(len(ids), request.save_end_token // block_size)
                 if checkpoint is None:
-                    np.not_equal(ids[:limit], 0, out=mask[:limit])
+                    mask[:limit] = True
                 else:
                     limit = min(limit, len(checkpoint))
                     # Skip checkpoint pages before the save range used by allocation and transfer tasks.
@@ -1227,9 +1230,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         mask[start:limit] = np.fromiter(
                             checkpoint[start:limit] if start else checkpoint, dtype=np.bool_, count=limit - start
                         )
-                        mask[start:limit] &= np.not_equal(ids[start:limit], 0)
-
-            np.not_equal(ids[window], 0, out=mask[window])
+                mask[window] = True
+            else:
+                np.not_equal(ids[window], NULL_BLOCK_ID, out=mask[window])
             masks[group] = cast(Sequence[bool], mask)
 
     def _compute_reachable_store_masks(
@@ -1268,15 +1271,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         result: list[Sequence[bool] | None] = list(masks) if masks is not None else [None] * self.num_kv_cache_groups
         if windows:
             self._apply_sliding_window_masks(request, windows, result, include_checkpoint=True)
-        # Mamba align slots can be null even when their token range is
-        # reachable. They do not contain a state snapshot. Do not allocate
-        # readable pool keys or copy block zero for these holes; the
-        # non-layerwise path applies the same skip_null_blocks rule.
         for group_id, uses_align in enumerate(align_groups):
             if not uses_align:
                 continue
-            block_ids = request.block_ids_by_group[group_id]
             original_mask = result[group_id]
+            if original_mask is None:
+                continue
             num_blocks = request.save_end_token // self.grouped_block_size[group_id]
             if self.layerwise_offload:
                 num_blocks = self._layerwise_save_full_end(request, self.grouped_block_size[group_id], None)
@@ -1289,30 +1289,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 and (self.layerwise_offload or request.save_end_token % self.cache_transfer_granularity == 0)
                 and 0 < request.target_token_len < request.num_prompt_tokens
             )
-            if request.transfer.block_ids_by_group_np is not None:
-                block_ids_array = request.transfer.block_ids_by_group_np[group_id]
-                present = min(num_blocks, len(block_ids_array))
+            # Extend the logical mask for offload. The write path checks physical allocation.
+            if chunk_checkpoint or len(original_mask) < num_blocks:
                 reachable: np.ndarray = np.zeros(num_blocks, dtype=np.bool_)
-                if original_mask is None:
-                    reachable[:present] = True
-                else:
-                    mask_end = min(present, len(original_mask))
-                    reachable[:mask_end] = original_mask[:mask_end]
-                    if chunk_checkpoint and num_blocks == present:
-                        reachable[num_blocks - 1] = True
-                reachable[:present] &= block_ids_array[:present] != 0
+                mask_end = min(num_blocks, len(original_mask))
+                reachable[:mask_end] = original_mask[:mask_end]
+                if chunk_checkpoint:
+                    reachable[-1] = True
                 result[group_id] = cast(Sequence[bool], reachable)
-                continue
-            result[group_id] = [
-                index < len(block_ids)
-                and block_ids[index] != 0
-                and (
-                    original_mask is None
-                    or (index < len(original_mask) and original_mask[index])
-                    or (chunk_checkpoint and index == num_blocks - 1)
-                )
-                for index in range(num_blocks)
-            ]
         return tuple(result)
 
     def _process_load_for_layer_batch(
@@ -1578,7 +1562,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             mask = [False] * len(block_ids)
             full_blocks, tail_tokens = divmod(cached_tokens, self.grouped_block_size[group_id])
             last_full_block = full_blocks - 1
-            if tail_tokens == 0 and 0 <= last_full_block < len(block_ids) and block_ids[last_full_block] != 0:
+            if (
+                tail_tokens == 0
+                and 0 <= last_full_block < len(block_ids)
+                and block_ids[last_full_block] != NULL_BLOCK_ID
+            ):
                 mask[last_full_block] = True
             result[group_id] = mask
         return tuple(result)

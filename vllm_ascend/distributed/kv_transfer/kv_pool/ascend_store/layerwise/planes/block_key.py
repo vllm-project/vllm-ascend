@@ -19,6 +19,7 @@ from copy import copy
 from typing import TYPE_CHECKING
 
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, RSWASpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
@@ -128,7 +129,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         request.transfer.save_key_block_offset = start_block
         request.transfer.save_block_keys = [None] * max(0, end_block - start_block)
         key_slots: list[tuple[str, int | None, int]] = []
-        for block_index in range(start_block, min(end_block, len(group_block_hashes))):
+        for block_index in range(start_block, min(end_block, len(group_block_hashes), len(request.block_ids))):
+            if request.block_ids[block_index] == NULL_BLOCK_ID:
+                continue
             key = worker._make_layerwise_full_key(0, block_hash_to_str(group_block_hashes[block_index]))
             key_slots.append((key, block_index - start_block, block_index))
 
@@ -216,7 +219,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
         load_entries = worker._layerwise_session_tracker.prepare_load_entries(request.req_id, current_entries)
         valid_entries = [
-            (key, block_index) for key, block_index in load_entries if 0 <= block_index < len(request.block_ids)
+            (key, block_index)
+            for key, block_index in load_entries
+            if 0 <= block_index < len(request.block_ids) and request.block_ids[block_index] != NULL_BLOCK_ID
         ]
         if not valid_entries:
             return []
@@ -316,7 +321,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     entries = [
                         (name, index)
                         for name, index in entries
-                        if start <= index < load_end and selected(load_mask, index)
+                        if start <= index < load_end and selected(load_mask, index) and ids[index] != NULL_BLOCK_ID
                     ]
                     view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
                     for name, index in entries:
@@ -332,13 +337,11 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 view.transfer.save_block_keys = [None] * max(0, end - start)
                 if not request.can_save or not worker._is_layerwise_save_owner(group):
                     continue
-                # A reachable Mamba boundary can be a null slot. Opening a PUT
-                # for block zero would publish a checkpoint that was never saved.
-                uses_align_state = worker.group_uses_align_state[group]
+                # The store mask selects logical blocks that may still map to null blocks.
                 key_indices = [
                     (key(index), index)
                     for index in range(start, end)
-                    if selected(store_mask, index) and (not uses_align_state or ids[index] != 0)
+                    if selected(store_mask, index) and ids[index] != NULL_BLOCK_ID
                 ]
                 save_mask = worker._layerwise_save_mask((name for name, _ in key_indices), group)
                 if save_mask is not None:

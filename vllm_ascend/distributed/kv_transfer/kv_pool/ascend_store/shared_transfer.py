@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 
 import torch
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
@@ -277,7 +278,7 @@ def _exclusive_group_blocks(requests):
     for request in requests:
         for gid, blocks in enumerate(request.block_ids_by_group):
             for block in blocks:
-                if block > 0 and owners.setdefault(block, gid) != gid:
+                if block != NULL_BLOCK_ID and owners.setdefault(block, gid) != gid:
                     return False
     return True
 
@@ -572,8 +573,8 @@ class SharedPoolTransfer:
                     block = blocks[index]
                 if hash_index >= len(request.block_hashes):
                     raise ValueError("Shared object has no committed prefix hash")
-                if block <= 0:
-                    if layout.state and writing and block == 0:
+                if block == NULL_BLOCK_ID:
+                    if layout.state and writing:
                         # Align mode retains only materialized checkpoints.
                         # A null historical slot must never be published using
                         # the bytes of the current live state.

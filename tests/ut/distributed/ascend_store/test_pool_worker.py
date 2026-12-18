@@ -2243,7 +2243,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         req = ReqMeta(
             req_id="r1",
             token_len_chunk=16,
-            block_ids=[0],
+            block_ids=[1],
             block_hashes=["h0"],
             load_spec=load_spec,
         )
@@ -2275,7 +2275,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         req = ReqMeta(
             req_id="projected-empty-group",
             token_len_chunk=16,
-            block_ids_by_group=[[0], [0]],
+            block_ids_by_group=[[1], [1]],
             block_hashes=["h0"],
             kv_cache_group_ids=[0, 1],
             load_spec=LoadSpec(0, 16, can_load=True, token_len=16),
@@ -2286,7 +2286,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.start_load_kv(meta)
 
         keys, addrs, sizes = worker.m_store.get.call_args.args
-        self.assertEqual((len(keys), addrs, sizes), (1, [[1000]], [[160]]))
+        self.assertEqual((len(keys), addrs, sizes), (1, [[1160]], [[160]]))
 
     def test_sync_load_failure_is_reported_by_worker(self):
         for ret in ([1], None):
@@ -2340,9 +2340,10 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
 
     def test_start_load_kv(self):
         cases = [
-            (16, [0], ["h0"], LoadSpec(0, 16, True, token_len=16), True),
+            (16, [0], ["h0"], LoadSpec(0, 16, True, token_len=16), False),
+            (16, [1], ["h0"], LoadSpec(0, 16, True, token_len=16), True),
             (64, [99], ["h0", "h1", "h2", "h3"], LoadSpec(0, 64, True, token_len=64), True),
-            (16, [0], ["h0"], None, False),
+            (16, [1], ["h0"], None, False),
         ]
         for token_len, block_ids, hashes, load_spec, should_load in cases:
             with self.subTest(token_len=token_len, block_ids=block_ids, load_spec=load_spec):
@@ -4145,11 +4146,11 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             save_end_token=16,
             target_token_len=20,
             num_prompt_tokens=32,
-            block_ids=[0, 1],
+            block_ids=[1, 2],
             block_hashes=["h0"],
             can_save=True,
-            block_ids_np=np.asarray([0, 1], dtype=np.int64),
-            block_ids_by_group_np=[np.asarray([0, 1], dtype=np.int64)],
+            block_ids_np=np.asarray([1, 2], dtype=np.int64),
+            block_ids_by_group_np=[np.asarray([1, 2], dtype=np.int64)],
         )
         worker._data_plane._alloc_gvas_for_save([save_request])
         worker._process_save_for_layer_batch([save_request], 1)
@@ -4175,7 +4176,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             token_len_chunk=16,
             target_token_len=24,
             num_prompt_tokens=32,
-            block_ids=[0, 1],
+            block_ids=[1, 2],
             block_hashes=["h0"],
             load_spec=LoadSpec(
                 vllm_cached_tokens=20,
@@ -4183,8 +4184,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 can_load=True,
                 layerwise_previous_step=True,
             ),
-            block_ids_np=np.asarray([0, 1], dtype=np.int64),
-            block_ids_by_group_np=[np.asarray([0, 1], dtype=np.int64)],
+            block_ids_np=np.asarray([1, 2], dtype=np.int64),
+            block_ids_by_group_np=[np.asarray([1, 2], dtype=np.int64)],
         )
         worker._data_plane._prepare_load_gvas([load_request])
         worker._process_load_for_layer_batch([load_request], 0)
@@ -4321,7 +4322,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
     @staticmethod
     def _make_hash_save_request(block_hashes, num_groups=1, req_id="hash-save", *, block_size=16):
-        block_ids: np.ndarray = np.arange(len(block_hashes), dtype=np.int64)
+        block_ids: np.ndarray = np.arange(1, len(block_hashes) + 1, dtype=np.int64)
         return ReqMeta(
             req_id=req_id,
             token_len_chunk=block_size * len(block_hashes),
@@ -5200,9 +5201,9 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         ids = np.asarray([10, 11, 12, 0, 14, 15, 16])
         checkpoint = [True, True, False, True, True, True]
         for start, end, previous_step, selected in (
-            (16, 80, False, [4, 5, 6]),  # External prefix clamps the save start.
-            (16, 80, True, [1, 4, 5, 6]),  # Continuation keeps its own save start.
-            (0, 144, True, [0, 1, 4, 5, 6]),  # Clip to the checkpoint and block table.
+            (16, 80, False, [3, 4, 5, 6]),  # External prefix clamps the save start.
+            (16, 80, True, [1, 3, 4, 5, 6]),  # Continuation keeps its own save start.
+            (0, 144, True, [0, 1, 3, 4, 5, 6]),  # Clip to the checkpoint and block table.
             (80, 80, True, [5, 6]),  # Empty save range still retains the live window.
         ):
             with self.subTest(start=start, end=end, previous_step=previous_step):
@@ -5224,8 +5225,8 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         request = self._make_request(save_end_token=32)
         windows = [(0, 16, np.asarray([10, 0, 0, 13]), slice(2, 4))]
         for include_checkpoint, checkpoint, expected in (
-            (True, None, [True, False, False, True]),
-            (True, [], [False, False, False, True]),
+            (True, None, [True, True, True, True]),
+            (True, [], [False, False, True, True]),
             (False, [True] * 4, [False, False, False, True]),
         ):
             with self.subTest(include_checkpoint=include_checkpoint, checkpoint=checkpoint):
@@ -5274,7 +5275,10 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         worker.cache_coordinator = object()
         worker.cache_transfer_granularity = 4352
         worker.grouped_block_size = [4352]
+        worker.hash_block_size = 4352
+        worker.layerwise_offload = False
         worker.group_uses_align_state = [True]
+        worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
         for prompt, target, end, ids, original, expected in [
             (8705, 4352, 4352, [3], [False], [True]),  # Preserve an intermediate checkpoint.
             (8705, 4352, 4352, [0], [False], [False]),  # Never publish a null state.
@@ -5292,9 +5296,11 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                     save_end_token=end,
                     num_prompt_tokens=prompt,
                 )
-                np.testing.assert_array_equal(worker._compute_reachable_store_masks(request)[0], expected)
-                request.transfer.block_ids_by_group_np = None
-                self.assertEqual(worker._compute_reachable_store_masks(request), (expected,))
+                request.transfer.store_masks = worker._compute_reachable_store_masks(request)
+                worker._data_plane._alloc_gvas_for_save([request])
+                allocated = request.transfer.block_gvas_by_group_np[0]
+                np.testing.assert_array_equal(allocated[: len(expected)] > 0, expected)
+                self.assertFalse(allocated[len(expected) :].any())
 
     def test_alloc_gvas_for_save_respects_store_mask(self):
         worker = self._make_worker(pcp_size=2, pcp_rank=1, dcp_size=2, dcp_rank=1, tp_size=2, tp_rank=1)
@@ -5308,16 +5314,16 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         self.assertEqual(request.transfer.save_keys, keys)
         self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [0, 101, 0, 103])
 
-    def test_alloc_gvas_for_save_without_mask_allocates_all(self):
+    def test_alloc_gvas_for_save_without_mask_skips_null_blocks(self):
         worker = self._make_worker()
-        worker.m_store.batch_alloc.return_value = [101, 102, 103, 104]
-        request = self._make_request()
+        worker.m_store.batch_alloc.return_value = [101, 103, 104]
+        request = self._make_request(block_ids=[10, 0, 12, 13])
 
         worker._data_plane._alloc_gvas_for_save([request])
 
         keys = worker.m_store.batch_alloc.call_args.args[0]
-        self.assertEqual(len(keys), 4)
-        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [101, 102, 103, 104])
+        self.assertEqual(keys, ["llama-7b@h0@0", "llama-7b@h2@0", "llama-7b@h3@0"])
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [101, 0, 103, 104])
 
     def test_pcp_allocates_masked_shared_prefix_and_partial_once(self):
         written: list[str] = []

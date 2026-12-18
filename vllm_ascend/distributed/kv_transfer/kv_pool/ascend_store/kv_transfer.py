@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
@@ -232,7 +233,7 @@ class KVTransferThread(threading.Thread):
                 if len(request.block_ids_by_group) == 1
                 for group in request.block_ids_by_group
                 for block_id in group
-                if block_id > 0
+                if block_id != NULL_BLOCK_ID
             )
 
     def get_and_clear_failed_requests(self) -> set[str]:
@@ -480,13 +481,6 @@ class KVTransferThread(threading.Thread):
             events = self.kv_events.copy()
             self.kv_events.clear()
         return events
-
-    @staticmethod
-    def _skip_null_blocks(req_meta: ReqMeta, group_id: int, cache_role: str = "kv") -> bool:
-        if cache_role != "kv":
-            return False
-        skip_flags = req_meta.skip_null_blocks_by_group
-        return group_id < len(skip_flags) and skip_flags[group_id] if skip_flags else False
 
     def _prepare_value(
         self,
@@ -1084,7 +1078,6 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             keys: list[str] = []
             key_block_ids: list[int] = []
             block_ids = req_meta.block_ids_by_group[group_id]
-            skip_null_blocks = self._skip_null_blocks(req_meta, group_id)
             align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
             # Align-state slots below the saved extent can become valid later.
             save_start = 0 if align_state_group else save_start_token
@@ -1106,18 +1099,12 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 req_meta.block_hashes,
                 block_ids,
                 kv_cache_group_id=group_id,
-                skip_null_blocks=skip_null_blocks,
                 chunk_filter=chunk_filter,
                 shard_rank=shard_rank,
                 shard_size=shard_size,
                 chunk_mask=group_store_mask,
             )
             for start, end, key, _block_hash, block_id in iterator:
-                # SWA may have freed an older block before this asynchronous
-                # save runs. Its slot is then the null block (id 0), whose
-                # address must never be published under the old key.
-                if block_id <= 0:
-                    continue
                 starts.append(start)
                 ends.append(end)
                 keys.append(key)
@@ -1376,7 +1363,6 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     block_ids,
                     mask_num,
                     kv_cache_group_id=group_id,
-                    skip_null_blocks=self._skip_null_blocks(req_meta, group_id),
                     chunk_filter=chunk_filter,
                     tail_key_boundary=tail_boundaries.get(group_id),
                 )

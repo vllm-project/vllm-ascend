@@ -583,12 +583,13 @@ class TestGLM53Store(unittest.TestCase):
         worker.prepare_layerwise_step(metadata)
         expected = {2: [False, True, False], 3: [True, False, False], 4: [False, False, True]}
         for group_id, mask in expected.items():
-            np.testing.assert_array_equal(request.transfer.store_masks[group_id], mask)
             for index, valid in enumerate(mask):
                 key = worker._make_layerwise_full_key(group_id, hashes[index].hex())
                 self.assertEqual(key in request.transfer.save_keys, valid)
-        for tasks in worker.layer_save_tasks:
-            for task in tasks:
-                if task.group_id in expected:
-                    for block_range in task.block_ranges:
-                        self.assertTrue(all(expected[task.group_id][block_range.start_block : block_range.end_block]))
+        transfer_blocks = {
+            task.group_id: task.shared_block_data.block_ids_arr.tolist()
+            for tasks in worker.layer_save_tasks
+            for task in tasks
+            if task.group_id in expected and task.shared_block_data is not None
+        }
+        self.assertEqual(transfer_blocks, {2: [5], 3: [6], 4: [7]})

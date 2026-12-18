@@ -247,7 +247,7 @@ class TestMooncakeHybrid(unittest.TestCase):
             "save",
             token_len_chunk=64,
             save_start_token=32,
-            block_ids_by_group=[[1, 2, 3, 4], [1, 2], [0, 0, 3, 0], [7]],
+            block_ids_by_group=[[1, 2, 0, 4], [1, 2], [0, 0, 3, 0], [7]],
             block_hashes=[b"h0", b"h1", b"h2", b"h3"],
             can_save=True,
             is_last_chunk=True,
@@ -258,6 +258,7 @@ class TestMooncakeHybrid(unittest.TestCase):
 
         self.assertIn(worker._make_layerwise_full_key(2, b"h2".hex()), store.objects)
         self.assertNotIn(worker._make_layerwise_full_key(2, b"h3".hex()), store.objects)
+        self.assertNotIn(worker._make_layerwise_full_key(0, b"h2".hex()), store.objects)
         self.assertIn(worker._make_layerwise_full_key(0, b"h3".hex()), store.objects)
 
     def test_mla_dedup_preserves_every_tp_rank_kda_snapshot(self):
@@ -383,11 +384,13 @@ class TestMooncakeHybrid(unittest.TestCase):
             array.fill(0)
         worker.kv_role = "kv_consumer"
         meta = AscendConnectorMetadata(set())
+        # The producer stored h1, but this consumer has no destination for it.
+        load_ids = [[1, 0, 3, 4], *request.block_ids_by_group[1:]]
         meta.add_request(
             ReqMeta(
                 "load",
                 token_len_chunk=64,
-                block_ids_by_group=request.block_ids_by_group,
+                block_ids_by_group=load_ids,
                 block_hashes=request.block_hashes,
                 load_spec=LoadSpec(0, 64, can_load=True),
                 is_last_chunk=True,
@@ -403,7 +406,7 @@ class TestMooncakeHybrid(unittest.TestCase):
             if "tail_cache" in name:
                 self.assertFalse(actual.any(), "Request-owned tail must never be loaded from another request")
                 continue
-            slots = [4] if "state" in name else [1, 2] if "c4" in name else [1, 2, 3, 4]
+            slots = [4] if "state" in name else [1, 2] if "c4" in name else [1, 3, 4]
             np.testing.assert_array_equal(actual[slots], saved[name][slots])
             self.assertFalse(actual[0].any(), "Null block must stay untouched")
             if "state" in name:
