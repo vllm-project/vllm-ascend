@@ -28,6 +28,7 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get feature
 |------------------|-----------------------|----------------|
 | `Qwen3.6-35B-A3B` (BF16 version) | 1 950DT Products (96GB x 8) node, 1 A3 series (64GB x 16) node, 1 A2 series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.6-35B-A3B) |
 | `Qwen3.6-35B-A3B-w8a8` (quantized version) | 1 A3 series (64GB x 16) node, 1 A2 series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8) |
+| `Qwen3.6-35B-A3B-w4a8c8` (quantized version) | A3 series (64 GB per die) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8c8) |
 | `Qwen3.6-35B-A3B-w8a8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8) |
 | `Qwen3.6-35B-A3B-w8a8c8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8) |
 | `Qwen3.6-35B-A3B-w4a8-mxfp` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp) |
@@ -321,7 +322,7 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 
 For other deployments, use their configured API port. The Atlas 300I Duo example listens on `127.0.0.1:8080`, so run its check on the serving node or container. A healthy service returns HTTP `200`. If the check fails, inspect the startup log for errors and wait for initialization to finish. After the health check passes, use [Section 6](#6-functional-verification) to verify that the model generates a response.
 
-### 5.2 Prefill-Decode Disaggregation (950DT Products)
+### 5.2 Prefill-Decode Disaggregation (950DT Products) {: #52-prefill-decode-disaggregation-950dt-products }
 
 This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a single 950DT host. Each service uses one NPU with TP=1 and DP=1: physical device 0 runs P and device 1 runs D. P processes the prompt and produces the KV cache; D retrieves it through `MooncakeConnectorV2` and generates the output. Clients send requests through the standard Pull proxy.
 
@@ -532,7 +533,7 @@ INFO:     Application startup complete.
 
 If D does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30050`, Mooncake port `56460`, and the `/etc/hixlep` resources.
 
-#### 5.2.3 Proxy and Functional Verification
+#### 5.2.3 Proxy and Functional Verification {: #523-proxy-and-functional-verification }
 
 After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in a third terminal in the container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. With the bind mount above, enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
 
@@ -572,288 +573,191 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 - P sets `--max-num-batched-tokens 65535` and D sets `300`. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
 - Both use Model Runner V2 and MTP. P uses `PIECEWISE` with `npugraph_ex` disabled; D uses `FULL_DECODE_ONLY` with `npugraph_ex` enabled.
 
-### 5.3 Prefill-Decode Disaggregation
+### 5.3 Prefill-Decode Disaggregation {: #53-prefill-decode-disaggregation }
 
 === "A3 Series"
 
-    This example deploys one Prefill (P) and one Decode (D) service on four NPUs of a single A3 host. Each service uses two NPUs with TP=2 and DP=1: physical devices 4,5 run P and devices 6,7 run D. P processes the prompt and produces the KV cache; D retrieves it through `MooncakeConnectorV2` and generates the output. Clients send requests through the standard Pull proxy.
+    This example serves `Eco-Tech/Qwen3.6-35B-A3B-w4a8c8` with INT8 KV cache on
+    two NPUs of one A3 host. Prefill uses both dies of one NPU with TP2/DP1.
+    Decode uses both dies of a second NPU with TP1 and internal DP2, exposing
+    one HTTP endpoint. Decode pulls KV cache from Prefill through
+    `MooncakeConnectorV2`.
 
-    | Service | Physical NPU | TP | DP | HTTP port | Mooncake port |
-    | ------- | ------------ | -- | -- | --------- | ------------- |
-    | Prefill | 4,5 | 2 | 1 | 30060 | 55440 |
-    | Decode | 6,7 | 2 | 1 | 30050 | 56460 |
+    | Service | Die IDs | TP | DP | HTTP port | Mooncake base port | Graph mode |
+    | ------- | ------- | -- | -- | --------- | ------------------ | ---------- |
+    | Prefill | 4,5 | 2 | 1 | 30060 | 55440 | `PIECEWISE` |
+    | Decode | 6,7 | 1 | 2 | 30050 | 56460 | `FULL_DECODE_ONLY` |
 
-    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). The 950PR/950DT HIXL endpoint files and `ascend_local_comm_res_path` are not needed for this A3 example. Use matching vLLM, vLLM Ascend, CANN, and Mooncake versions on both sides.
-
-    Start an A3 container that can access devices 4,5,6,7, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mounts to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
+    Start an A3 container with access to dies `4,5,6,7` using
+    [Section 4.1](#41-docker-image-installation). Use an image that supports
+    the W4A8C8 checkpoint's INT8 KV cache format and prepare the A3 network
+    according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md).
+    For the Pull proxy, add this bind mount to the container using a host
+    checkout that matches the installed vLLM Ascend version:
 
     ```bash
-    -v /path/to/vllm-ascend:/workspace/vllm-ascend \
-    -v /path/to/weights:/mnt/weight:ro \
+    -v /path/to/vllm-ascend:/workspace/vllm-ascend
     ```
 
-    Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and `/mnt/weight/Qwen3.6-35B-A3B-w8a8` model; their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name` and `local_ip` to values for the host. Download the W8A8 weights from Section 3.1 into the mounted weight directory first. Both services use Model Runner V2. Keep all service ports available; the Mooncake base ports are above the reserved A3 transport range `20000-35999`.
+    By default, the launchers load the
+    [W4A8C8 checkpoint on ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8c8).
+    To use a local copy, mount its host directory
+    (for example, `-v /path/to/weights:/mnt/weight:ro`) and set `MODEL` to
+    the checkpoint's absolute container path in all worker shells. Use the
+    same checkpoint revision and tokenizer for Prefill and Decode.
+
+    Save the following as `a3-pd-env.sh` inside the container. Replace
+    `<LOCAL_SERVICE_IP>` and `<SERVICE_NIC>` with the host's service IP and
+    network interface. Use the same working directory for all worker shells.
+    Keep the HTTP, Mooncake, and Decode DP RPC ports available.
+
+    ```bash
+    LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
+    SERVICE_NIC="<SERVICE_NIC>"
+    MODEL="${MODEL:-Eco-Tech/Qwen3.6-35B-A3B-w4a8c8}"
+
+    if [[ "$MODEL" = /* ]]; then
+      if [[ ! -d "$MODEL" ]]; then
+        printf 'Checkpoint directory not found: %s\n' "$MODEL" >&2
+        return 1
+      fi
+      unset VLLM_USE_MODELSCOPE
+    else
+      export VLLM_USE_MODELSCOPE=True
+    fi
+
+    export IP_ADDRESS="$LOCAL_SERVICE_IP"
+    export VLLM_HOST_IP="$LOCAL_SERVICE_IP"
+    export HCCL_IF_IP="$LOCAL_SERVICE_IP"
+    export NETWORK_CARD_NAME="$SERVICE_NIC"
+    export GLOO_SOCKET_IFNAME="$SERVICE_NIC"
+    export TP_SOCKET_IFNAME="$SERVICE_NIC"
+    export HCCL_SOCKET_IFNAME="$SERVICE_NIC"
+    export HCCL_BUFFSIZE=1024 HCCL_EXEC_TIMEOUT=204 HCCL_CONNECT_TIMEOUT=120
+    export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_KV_CACHE_LAYOUT=HND
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_PROC_BIND=false OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+    export TASK_QUEUE_ENABLE=1
+
+    if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
+       [[ ! -d "$mooncake_dir" ]]; then
+      printf 'Mooncake is unavailable in the serving Python environment.\n' >&2
+      return 1
+    fi
+    export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+    common_args=(
+      --host "$LOCAL_SERVICE_IP"
+      --served-model-name qwen3.6
+      --trust-remote-code
+      --quantization ascend
+      --kv-cache-dtype int8
+      --distributed-executor-backend mp
+      --max-model-len 135168
+      --max-num-seqs 128
+      --gpu-memory-utilization 0.90
+      --seed 1024
+      --no-disable-hybrid-kv-cache-manager
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+      --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
+    )
+
+    mooncake_config() {
+      printf '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"%s","kv_port":"%s","engine_id":"%s","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2},"decode":{"dp_size":2,"tp_size":1}}}' \
+        "$1" "$2" "$3"
+    }
+
+    kv_config() {
+      mooncake_config "$@"
+    }
+    ```
+
+    Both launchers use the same Mooncake topology. Prefill advertises TP2/DP1,
+    and Decode advertises TP1/DP2. Each service has its own engine ID and port.
 
     #### 5.3.1 Prefill Service
 
-    Create `run_p.sh` inside the A3 container and set its NIC and IP. This service uses devices 4,5, TP=2, DP=1, and HTTP port `30060`.
+    Save this as `run_p.sh` and start it with `bash run_p.sh`.
 
     ```bash
     #!/usr/bin/env bash
-    set -eo pipefail
+    set -euo pipefail
+    source ./a3-pd-env.sh
 
-    if command -v conda >/dev/null 2>&1 && [ "${CONDA_SHLVL:-0}" -gt 0 ]; then
-      conda deactivate
-    fi
-
-    nic_name="<SERVICE_NIC>"
-    local_ip="<LOCAL_SERVICE_IP>"
-
-    export VLLM_USE_FASTOKENS=1
     export ASCEND_RT_VISIBLE_DEVICES=4,5
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export OMP_PROC_BIND=false
-    export OMP_NUM_THREADS=1
-    export OPENBLAS_NUM_THREADS=1
-    export TASK_QUEUE_ENABLE=1
-
-    export IP_ADDRESS="$local_ip"
-    export NETWORK_CARD_NAME="$nic_name"
-    export HCCL_IF_IP="$local_ip"
-    export GLOO_SOCKET_IFNAME="$nic_name"
-    export TP_SOCKET_IFNAME="$nic_name"
-    export HCCL_SOCKET_IFNAME="$nic_name"
-    export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
-    export HCCL_CONNECT_TIMEOUT=120
-    export VLLM_HOST_IP="$local_ip"
-    export VLLM_KV_CACHE_LAYOUT=HND
-    if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
-       [ ! -d "$mooncake_dir" ]; then
-      printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
-      exit 1
-    fi
-    export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-
-    vllm serve /mnt/weight/Qwen3.6-35B-A3B-w8a8 \
-      --host "$local_ip" \
+    exec vllm serve "$MODEL" "${common_args[@]}" \
       --port 30060 \
-      --served-model-name qwen3.6 \
-      --tokenizer /mnt/weight/Qwen3.6-35B-A3B-w8a8 \
-      --trust-remote-code \
-      --quantization ascend \
       --tensor-parallel-size 2 \
       --data-parallel-size 1 \
-      --max-model-len 135168 \
-      --max-num-seqs 128 \
-      --max-num-batched-tokens 16384 \
-      --gpu-memory-utilization 0.90 \
-      --seed 1024 \
-      --enable-prefix-caching \
-      --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
-      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
-      --additional-config '{
-        "enable_cpu_binding": true,
-        "enable_fused_mc2": 0,
-        "enable_flashcomm1": false,
-        "multistream_overlap_shared_expert": true,
-        "ascend_compilation_config": {
-          "enable_npugraph_ex": true,
-          "enable_static_kernel": false,
-          "enable_super_kernel": false
-        }
-      }' \
-      --distributed-executor-backend mp \
-      --no-disable-hybrid-kv-cache-manager \
-      --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV2",
-        "kv_buffer_device": "npu",
-        "kv_role": "kv_producer",
-        "kv_port": "55440",
-        "engine_id": "4",
-        "kv_connector_extra_config": {
-          "prefill": {"dp_size": 1, "tp_size": 2},
-          "decode": {"dp_size": 1, "tp_size": 2}
-        }
-      }'
+      --max-num-batched-tokens 32768 \
+      --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
+      --kv-transfer-config "$(kv_config kv_producer 55440 p0)"
     ```
-
-    Run the script in the first terminal:
-
-    ```bash
-    bash run_p.sh
-    ```
-
-    If the Prefill service starts successfully, information similar to the following example is displayed (the process ID varies):
-
-    ```output
-    INFO:     Started server process [44611]
-    INFO:     Waiting for application startup.
-    INFO:     Application startup complete.
-    ```
-
-    In another terminal, replace `<LOCAL_SERVICE_IP>` with the configured service IP and check the Prefill HTTP endpoint:
-
-    ```bash
-    curl -fsS -o /dev/null -w '%{http_code}\n' "http://<LOCAL_SERVICE_IP>:30060/health"
-    ```
-
-    A ready service returns HTTP `200`. This checks process readiness only; verify generation and KV transfer through the proxy in Section 5.3.3. If P does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30060`, Mooncake port `55440`, and A3 communication setup.
 
     #### 5.3.2 Decode Service
 
-    Create `run_d.sh` inside the same A3 container. Set the same NIC and IP as P. D uses devices 6,7, TP=2, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
+    Save this as `run_d.sh` and start it with `bash run_d.sh` in a second terminal.
+    Both DP ranks run locally and share the same API server.
 
     ```bash
     #!/usr/bin/env bash
-    set -eo pipefail
+    set -euo pipefail
+    source ./a3-pd-env.sh
 
-    if command -v conda >/dev/null 2>&1 && [ "${CONDA_SHLVL:-0}" -gt 0 ]; then
-      conda deactivate
-    fi
-
-    nic_name="<SERVICE_NIC>"
-    local_ip="<LOCAL_SERVICE_IP>"
-
-    export VLLM_USE_FASTOKENS=1
     export ASCEND_RT_VISIBLE_DEVICES=6,7
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export OMP_PROC_BIND=false
-    export OMP_NUM_THREADS=1
-    export OPENBLAS_NUM_THREADS=1
-    export TASK_QUEUE_ENABLE=1
-
-    export IP_ADDRESS="$local_ip"
-    export NETWORK_CARD_NAME="$nic_name"
-    export HCCL_IF_IP="$local_ip"
-    export GLOO_SOCKET_IFNAME="$nic_name"
-    export TP_SOCKET_IFNAME="$nic_name"
-    export HCCL_SOCKET_IFNAME="$nic_name"
-    export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
-    export HCCL_CONNECT_TIMEOUT=120
-    export VLLM_HOST_IP="$local_ip"
-    export VLLM_KV_CACHE_LAYOUT=HND
-    if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
-       [ ! -d "$mooncake_dir" ]; then
-      printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
-      exit 1
-    fi
-    export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-
-    vllm serve /mnt/weight/Qwen3.6-35B-A3B-w8a8 \
-      --host "$local_ip" \
+    exec vllm serve "$MODEL" "${common_args[@]}" \
       --port 30050 \
-      --served-model-name qwen3.6 \
-      --tokenizer /mnt/weight/Qwen3.6-35B-A3B-w8a8 \
-      --trust-remote-code \
-      --quantization ascend \
-      --tensor-parallel-size 2 \
-      --data-parallel-size 1 \
-      --max-model-len 135168 \
-      --max-num-seqs 128 \
-      --max-num-batched-tokens 16384 \
-      --gpu-memory-utilization 0.90 \
-      --seed 1024 \
-      --enable-prefix-caching \
-      --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
-      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
-      --additional-config '{
-        "enable_cpu_binding": true,
-        "enable_fused_mc2": 0,
-        "enable_flashcomm1": false,
-        "multistream_overlap_shared_expert": true,
-        "ascend_compilation_config": {
-          "enable_npugraph_ex": true,
-          "enable_static_kernel": false,
-          "enable_super_kernel": false
-        }
-      }' \
-      --distributed-executor-backend mp \
-      --no-disable-hybrid-kv-cache-manager \
-      --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV2",
-        "kv_buffer_device": "npu",
-        "kv_role": "kv_consumer",
-        "kv_port": "56460",
-        "engine_id": "6",
-        "kv_connector_extra_config": {
-          "prefill": {"dp_size": 1, "tp_size": 2},
-          "decode": {"dp_size": 1, "tp_size": 2}
-        }
-      }'
+      --tensor-parallel-size 1 \
+      --data-parallel-size 2 \
+      --data-parallel-size-local 2 \
+      --data-parallel-address "$LOCAL_SERVICE_IP" \
+      --data-parallel-rpc-port 39550 \
+      --api-server-count 1 \
+      --max-num-batched-tokens 512 \
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+      --kv-transfer-config "$(kv_config kv_consumer 56460 d0)"
     ```
 
-    Run the script in the second terminal:
+    #### 5.3.3 Proxy and Functional Verification {: #533-proxy-and-functional-verification }
+
+    In a third terminal, set the same service IP. Wait for the Prefill and
+    Decode HTTP endpoints to respond before starting the Pull proxy.
 
     ```bash
-    bash run_d.sh
-    ```
-
-    If the Decode service starts successfully, information similar to the following example is displayed (the process ID varies):
-
-    ```output
-    INFO:     Started server process [44612]
-    INFO:     Waiting for application startup.
-    INFO:     Application startup complete.
-    ```
-
-    In another terminal, replace `<LOCAL_SERVICE_IP>` with the configured service IP and check the Decode HTTP endpoint:
-
-    ```bash
-    curl -fsS -o /dev/null -w '%{http_code}\n' "http://<LOCAL_SERVICE_IP>:30050/health"
-    ```
-
-    A ready service returns HTTP `200`. This checks process readiness only; verify generation and KV transfer through the proxy in Section 5.3.3. If D does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30050`, Mooncake port `56460`, and A3 communication setup.
-
-    #### 5.3.3 Proxy and Functional Verification
-
-    After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in a third terminal in the container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. With the bind mount above, enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
-
-    ```bash
-    cd /workspace/vllm-ascend/examples/disaggregated_prefill_v1
     LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
+    export no_proxy="localhost,127.0.0.1,$LOCAL_SERVICE_IP"
+    export NO_PROXY="$no_proxy"
 
+    for port in 30060 30050; do
+      curl --noproxy '*' -fsS "http://$LOCAL_SERVICE_IP:$port/health" || exit 1
+    done
+
+    cd /workspace/vllm-ascend/examples/disaggregated_prefill_v1
     python3 load_balance_proxy_server_example.py \
-      --prefiller-hosts "$LOCAL_SERVICE_IP" \
-      --prefiller-ports 30060 \
-      --decoder-hosts "$LOCAL_SERVICE_IP" \
-      --decoder-ports 30050 \
-      --host "$LOCAL_SERVICE_IP" \
-      --port 8000
+      --host "$LOCAL_SERVICE_IP" --port 8000 \
+      --prefiller-hosts "$LOCAL_SERVICE_IP" --prefiller-ports 30060 \
+      --decoder-hosts "$LOCAL_SERVICE_IP" --decoder-ports 30050
     ```
 
-    Send client requests to `http://<LOCAL_SERVICE_IP>:8000`. The proxy backends use the P and D **HTTP ports**, not the Mooncake KV transfer ports.
-
-    Check all three HTTP endpoints, then send a generation request through the proxy:
+    Set `LOCAL_SERVICE_IP` in a client shell and send a request through the proxy:
 
     ```bash
-    curl -f "http://<LOCAL_SERVICE_IP>:30060/health"
-    curl -f "http://<LOCAL_SERVICE_IP>:30050/health"
-    curl -f "http://<LOCAL_SERVICE_IP>:8000/healthcheck"
-
-    curl "http://<LOCAL_SERVICE_IP>:8000/v1/completions" \
+    curl --noproxy '*' -fsS "http://$LOCAL_SERVICE_IP:8000/v1/completions" \
       -H "Content-Type: application/json" \
       -d '{"model":"qwen3.6","prompt":"The future of AI is","max_tokens":50,"temperature":0}'
     ```
 
-    HTTP health checks confirm only that the processes are ready; they do not verify KV transfer. First check that a short, non-streaming request returns nonempty, coherent output. Then test repeated requests, concurrency, streaming, and an accuracy baseline. Inspect the P, D, and proxy logs for transfer errors and the responses for empty results or abnormal repetition.
+    Check for nonempty generated text, then send repeated requests and inspect
+    the Prefill, Decode, and proxy logs to verify request routing and KV
+    transfer. Validate generation, accuracy, and capacity on the target A3
+    host before using this configuration for production.
 
-    **Key settings in this example:**
+    For optional profiling, export `VLLM_SERVER_DEV_MODE=1` and add
+    `--profiler-config` to the worker you want to profile. Use a separate,
+    writable `torch_profiler_dir` for each service you profile.
 
-    - Both services use `--served-model-name qwen3.6`, matching the request and evaluation examples in Sections 6 and 7.2. They use `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`, consistent with Sections 5.1 and 9.3.
-    - P and D each use DP=1 and TP=2, so both `kv_connector_extra_config` blocks specify `prefill: DP1/TP2` and `decode: DP1/TP2`. P is the `kv_producer`; D is the `kv_consumer`.
-    - Both use `--max-num-batched-tokens 16384` as an initial PD setting. The A2/A3 colocated example in Section 5.1 uses `4096`. Both PD services enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
-    - Both disable FlashComm1. FlashComm1 sequence parallelism for this MoE model requires TP greater than 1, PP=1, and expert parallelism. These PD services run with TP=2 and leave expert parallelism disabled.
-    - Both use Model Runner V2 and MTP. Both retain the colocated `FULL_AND_PIECEWISE` mode with `enable_npugraph_ex=true` and the hybrid KV cache manager enabled.
-
-    Profiling is optional. To collect traces, export `VLLM_SERVER_DEV_MODE=1` and add `--profiler-config` to the relevant service command with a writable, service-specific `torch_profiler_dir`. Mount that output directory into the container. Validate this example on A3 hardware before relying on it; no PD performance result is implied by the starting parameters.
-
-### 5.4 Pooled Prefill-Decode Disaggregation
+### 5.4 Pooled Prefill-Decode Disaggregation {: #54-pooled-prefill-decode-disaggregation }
 
 !!! warning "Validation only"
 
@@ -861,7 +765,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
 Add a shared MemCache DRAM KV cache pool to the ordinary PD deployment for your hardware. Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV from P through `MooncakeConnectorV2`.
 
-#### 5.4.1 Prepare MemCache
+#### 5.4.1 Prepare MemCache {: #541-prepare-memcache }
 
 Both examples run P, D, and one MetaService in a single container on one host. Prepare the container from [Section 5.3](#53-prefill-decode-disaggregation) for A3 or [Section 5.2](#52-prefill-decode-disaggregation-950dt-products) for 950DT, and check the hardware requirements in the corresponding tab below. Use the same checkpoint revision and tokenizer for P and D. Check that the selected vLLM Ascend image has compatible MemCache and MemFabric packages, each at least version 1.3.0.
 
@@ -1050,16 +954,17 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
 === "A3 Series"
 
-    This tab extends the W8A8 A3 deployment in [Section 5.3](#53-prefill-decode-disaggregation).
+    This validation example adds a MemCache pool to the W4A8C8 deployment in
+    [Section 5.3](#53-prefill-decode-disaggregation). Reuse its container,
+    checkpoint, and worker placement. Allow enough host DRAM for both
+    services and the pool.
 
-    | Service | Physical NPUs | TP | DP | HTTP port | Mooncake KV port | MemCache lookup |
-    | ------- | ------------- | -- | -- | --------- | ---------------- | --------------- |
+    | Service | Die IDs | TP | DP | HTTP port | Mooncake base port | MemCache lookup |
+    | ------- | ------- | -- | -- | --------- | ------------------ | --------------- |
     | Prefill | 4,5 | 2 | 1 | 30060 | 55440 | Enabled |
-    | Decode | 6,7 | 2 | 1 | 30050 | 56460 | Disabled |
+    | Decode | 6,7 | 1 | 2 | 30050 | 56460 | Disabled |
 
     ##### Prepare LocalService
-
-    Prepare the container, W8A8 weights, service NIC and IP, and Pull proxy as described in the linked A3 PD deployment example. The container needs access to physical NPUs `4,5,6,7` and enough host DRAM for both serving processes and the pool.
 
     This example uses `device_sdma` for HCCS and requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for A3 requirements.
 
@@ -1078,123 +983,88 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     Copy the file to `mmc-local-standalone.conf` and set the copy's `dram.size` to the desired pool capacity on this host, for example `160GB`. Check available host memory with `free -h` and leave memory for vLLM and the operating system. Source `memcache-env.sh` and follow the [standalone deployment instructions](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment) to start the provider after MetaService and before P and D.
 
-    ##### Update the P and D launchers
+    ##### Enable MemCache in the shared launcher environment
 
-    Reuse `run_p.sh` and `run_d.sh` from [Section 5.3](#53-prefill-decode-disaggregation). Keep the model settings, device assignments, service endpoints, and local prefix caching from those launchers. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
+    Reuse `run_p.sh` and `run_d.sh` from [Section 5.3](#53-prefill-decode-disaggregation).
+    Append the following block to `a3-pd-env.sh` after the existing functions.
+    Replace `<MEMCACHE_CONFIG_DIR>` with the directory prepared above.
+    This enables prefix caching and replaces the direct Mooncake configuration
+    with `MultiConnector`, preserving the original Mooncake ports and topology.
 
     ```bash
     source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ACL_OP_INIT_MODE=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    ```
+    common_args+=(--enable-prefix-caching)
 
-    Replace the existing `--kv-transfer-config` argument in each launcher with the corresponding JSON object below, enclosed in single quotes. `MultiConnector` groups the original Mooncake configuration with AscendStore. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
+    kv_config() {
+      python3 - "$(mooncake_config "$@")" <<'PY'
+    import json
+    import sys
 
-    **Prefill (`run_p.sh`)**
-
-    ```json
-    {
-      "kv_connector": "MultiConnector",
-      "kv_role": "kv_producer",
-      "kv_load_failure_policy": "fail",
-      "kv_port": "55440",
-      "engine_id": "4",
-      "kv_connector_extra_config": {
-        "connectors": [
-          {
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_buffer_device": "npu",
-            "kv_role": "kv_producer",
-            "kv_port": "55440",
-            "engine_id": "4",
-            "kv_connector_extra_config": {
-              "prefill": {
-                "dp_size": 1,
-                "tp_size": 2
-              },
-              "decode": {
-                "dp_size": 1,
-                "tp_size": 2
-              }
-            }
-          },
-          {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": "kv_producer",
-            "kv_connector_extra_config": {
-              "backend": "memcache",
-              "lookup_rpc_port": "47",
-              "use_layerwise": false,
-              "enable_lookup": true
-            }
-          }
-        ]
-      }
+    mooncake = json.loads(sys.argv[1])
+    engine_id = mooncake.pop("engine_id")
+    kv_role = mooncake["kv_role"]
+    lookup_port = {"p0": "47", "d0": "49"}[engine_id]
+    store = {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": kv_role,
+        "kv_connector_extra_config": {
+            "backend": "memcache",
+            "lookup_rpc_port": lookup_port,
+            "use_layerwise": False,
+            "enable_lookup": kv_role == "kv_producer",
+        },
+    }
+    print(json.dumps({
+        "kv_connector": "MultiConnector",
+        "kv_role": kv_role,
+        "kv_load_failure_policy": "fail",
+        "kv_port": mooncake["kv_port"],
+        "engine_id": engine_id,
+        "kv_connector_extra_config": {"connectors": [mooncake, store]},
+    }))
+    PY
     }
     ```
 
-    **Decode (`run_d.sh`)**
-
-    ```json
-    {
-      "kv_connector": "MultiConnector",
-      "kv_role": "kv_consumer",
-      "kv_load_failure_policy": "fail",
-      "kv_port": "56460",
-      "engine_id": "6",
-      "kv_connector_extra_config": {
-        "connectors": [
-          {
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_buffer_device": "npu",
-            "kv_role": "kv_consumer",
-            "kv_port": "56460",
-            "engine_id": "6",
-            "kv_connector_extra_config": {
-              "prefill": {
-                "dp_size": 1,
-                "tp_size": 2
-              },
-              "decode": {
-                "dp_size": 1,
-                "tp_size": 2
-              }
-            }
-          },
-          {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": "kv_consumer",
-            "kv_connector_extra_config": {
-              "backend": "memcache",
-              "lookup_rpc_port": "48",
-              "use_layerwise": false,
-              "enable_lookup": false
-            }
-          }
-        ]
-      }
-    }
-    ```
+    The child connectors inherit the parent engine ID. Keep the lookup socket
+    IDs distinct between Prefill and Decode. AscendStore
+    also scopes each lookup socket by the local DP rank.
 
 #### 5.4.3 Start and verify the pooled service
 
-1. For this verification, export `VLLM_SERVER_DEV_MODE=1` in the Prefill terminal before starting Prefill. Wait for MetaService to be ready.
-
-    For MemCache deployments on A3, also wait for the standalone provider to register its DRAM.
-
-    Run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or at the configured MetaService metrics endpoint.
-
-2. Check both P and D `/health` endpoints on the service IP and HTTP ports `30060` and `30050`. Once both respond successfully, follow [Section 5.3.3](#533-proxy-and-functional-verification) for A3 or [Section 5.2.3](#523-proxy-and-functional-verification) for 950DT to start the Pull proxy and send a short generation request. Check that the request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
-3. Send a long prompt to model `qwen3.6` through the proxy. Wait for the Prefill logs to confirm that the prefix has been saved to MemCache.
-4. Clear the local NPU prefix cache by sending the following request directly to Prefill. Replace `<PREFILL_IP>` with the Prefill service IP. `reset_external=false` preserves the stored prefix in the shared DRAM pool.
+1. Wait for MetaService to be ready. On A3, also wait for the standalone
+   provider to register its DRAM. Export `VLLM_SERVER_DEV_MODE=1` in the
+   Prefill terminal for the verification below.
+2. Run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Follow the
+   health checks and proxy instructions in
+   [Section 5.3.3](#533-proxy-and-functional-verification) for A3 or
+   [Section 5.2.3](#523-proxy-and-functional-verification) for 950DT.
+   Verify LocalService registration and DRAM capacity in the MemCache logs
+   or at the MetaService metrics endpoint. Send a short request and check the
+   worker logs for successful Mooncake KV transfer.
+3. Send a long prompt to model `qwen3.6` through the proxy. Wait for the
+   Prefill logs to confirm that the prefix has been saved to MemCache.
+4. Clear Prefill's local NPU prefix cache. Set `LOCAL_SERVICE_IP` to the
+   worker service IP. The `reset_external=false` flag preserves the shared
+   DRAM pool. If the reset fails, wait for in-flight requests and KV
+   transfers to finish before retrying this block.
 
     ```bash
-    curl --noproxy '*' --fail --silent --show-error -X POST \
-      'http://<PREFILL_IP>:30060/reset_prefix_cache?reset_external=false'
+    if ! response=$(curl --noproxy '*' -fsS -X POST \
+      "http://$LOCAL_SERVICE_IP:30060/reset_prefix_cache?reset_external=false") ||
+      ! python3 -c 'import json, sys; sys.exit(json.load(sys.stdin).get("success") is not True)' <<< "$response"; then
+      printf 'Prefill prefix cache reset failed.\n' >&2
+      exit 1
+    fi
     ```
 
-5. After the reset succeeds, send another request through the proxy with the same long token prefix and a different suffix. Verify that the request returns generated text, the Prefill logs report positive `kvpool hit tokens` and `need to load` counts, and the MemCache logs show a successful read.
+5. Send another request through the proxy with the same long prefix and a
+   different suffix. Check for generated text, positive `kvpool hit tokens`
+   and `need to load` counts on Prefill, and a successful read
+   in the MemCache logs.
 
 ## 6 Functional Verification
 
@@ -1231,14 +1101,19 @@ to download [AI-ModelScope/MMMU](https://modelscope.cn/datasets/AI-ModelScope/MM
 
 Refer to [Using lm_eval](../../developer_guide/evaluation/using_lm_eval.md) for installation and usage details. When using online serving, set `base_url` to the endpoint started in [Section 5](#5-online-service-deployment).
 
-Set `model` to the server's `--served-model-name`. Set `TOKENIZER_PATH` to the directory on the machine running `lm_eval` that contains the tokenizer files for the served checkpoint from Section 3.1. For example, when running in the A3 PD container from Section 5.3, use `/mnt/weight/Qwen3.6-35B-A3B-w8a8`.
+Set `model` to the server's `--served-model-name`. Set `TOKENIZER_PATH` to the directory on the machine running `lm_eval` that contains the tokenizer files for the served checkpoint from Section 3.1. For example, when using mounted W4A8C8 weights for A3 PD in Section 5.3, use the local checkpoint directory, such as `/mnt/weight/Qwen3.6-35B-A3B-w4a8c8`.
+
+For A3 PD, set `LOCAL_SERVICE_IP` to the Pull proxy's service IP from
+[Section 5.3.3](#533-proxy-and-functional-verification). For other deployments,
+adjust the host and port to match the serving endpoint.
 
 ```shell
+LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
 TOKENIZER_PATH="/path/to/local/checkpoint"
 
 lm_eval \
   --model local-completions \
-  --model_args "model=qwen3.6,tokenizer=${TOKENIZER_PATH},tokenizer_backend=huggingface,base_url=http://127.0.0.1:8000/v1/completions,tokenized_requests=False,trust_remote_code=True" \
+  --model_args "model=qwen3.6,tokenizer=${TOKENIZER_PATH},tokenizer_backend=huggingface,base_url=http://${LOCAL_SERVICE_IP}:8000/v1/completions,tokenized_requests=False,trust_remote_code=True" \
   --tasks gsm8k \
   --output_path ./
 ```

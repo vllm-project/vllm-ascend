@@ -495,7 +495,7 @@ presets:
       to match the tutorial.
 
   ascend_a3_memcache_pd:
-    label: A3 W8A8 1P1D MemCache (validation only)
+    label: A3 W8A8 1P1D MemCache (legacy validation)
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8_a3]
@@ -643,7 +643,6 @@ presets:
                   kv_buffer_device: npu
                   kv_role: kv_producer
                   kv_port: '55440'
-                  engine_id: '4'
                   kv_connector_extra_config:
                     prefill: { dp_size: 1, tp_size: 2 }
                     decode: { dp_size: 1, tp_size: 2 }
@@ -676,7 +675,6 @@ presets:
                   kv_buffer_device: npu
                   kv_role: kv_consumer
                   kv_port: '56460'
-                  engine_id: '6'
                   kv_connector_extra_config:
                     prefill: { dp_size: 1, tp_size: 2 }
                     decode: { dp_size: 1, tp_size: 2 }
@@ -691,10 +689,9 @@ presets:
       Use one A3 host with LingQu Computing Network 1.5 or later. Check free
       host memory and adjust the example 160 GB standalone pool before starting
       LocalService. Keep both embedded clients at 0 GB.
-      Section 5.4 sets `engine_id` on both MultiConnector and its Mooncake
-      child (4 for Prefill and 6 for Decode). If RC1 reports a duplicate
-      `engine_id` keyword at startup, remove only the child field in each
-      command so the child inherits the outer ID.
+      This preset follows the W8A8 1P1D example in the v0.34.0rc tutorial.
+      The Mooncake child inherits the outer MultiConnector's `engine_id`
+      (4 for Prefill and 6 for Decode).
       Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
       on each host. Load the Mooncake, MemCache and MemFabric library paths
       in each shell. After startup, repeat a long prefix and verify pool hits
@@ -896,7 +893,14 @@ guide_sections:
     the same service IP for `PREFILL_NODE_1` and `DECODE_NODE_1`.
     On 950DT, prepare `/etc/hixlep` before launching Docker.
 
-    To test section 5.4, choose the matching 1P1D MemCache preset on the
-    W8A8 (A3) or W8A8 MXFP8 (950DT) checkpoint. It places both workers on the same host and
-    routes through port 8000. Source `memcache-env.sh` in each shell. Use
-    the pooled presets only for validation.
+    For MemCache validation on A3, the
+    [legacy W8A8 1P1D preset](?hardware=ascend_910c&variant=ascend_w8a8_a3&strategy=pd_cluster&preset=ascend_a3_memcache_pd)
+    follows the v0.34.0rc tutorial with TP2/DP1 on each side. For A3 W4A8C8
+    with INT8 KV cache, use [the W4A8C8 MemCache tutorial](https://docs.vllm.ai/projects/ascend/en/main/tutorials/models/Qwen3.6-35B-A3B.html#54-pooled-prefill-decode-disaggregation).
+    It uses TP2/DP1 Prefill and TP1/internal-DP2 Decode, each on both dies of its own NPU.
+
+    On 950DT, select the
+    [W8A8 MXFP8 1P1D preset](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=pd_cluster&preset=ascend_950dt_memcache_pd)
+    for MemCache validation. The 1P1D presets place the workers on one host
+    and route requests through port 8000. Source `memcache-env.sh` in each
+    worker shell.
