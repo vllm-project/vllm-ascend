@@ -112,25 +112,27 @@ def test_mistral_native_inputs(use_rope, shares_kv):
 
 
 @pytest.mark.parametrize(
-    "dcp,pcp,sparse,cache_dtype,rope_dim,ssmax_kind,expected",
+    "dcp,pcp_size,sparse,cache_dtype,rope_dim,ssmax_kind,expected",
     [
-        (1, False, True, torch.float8_e4m3fn, 64, "plain", True),
-        (2, False, True, torch.float8_e4m3fn, 64, "plain", False),
-        (1, True, True, torch.float8_e4m3fn, 64, "plain", False),
-        (1, False, False, torch.float8_e4m3fn, 64, "plain", False),
-        (1, False, True, torch.bfloat16, 64, "plain", False),
-        (1, False, True, torch.float8_e4m3fn, 32, "plain", False),
-        (1, False, True, torch.float8_e4m3fn, 64, "none", False),
-        (1, False, True, torch.float8_e4m3fn, 64, "fused", False),
+        (1, 1, True, torch.float8_e4m3fn, 64, "plain", True),
+        (2, 1, True, torch.float8_e4m3fn, 64, "plain", False),
+        (1, 2, True, torch.float8_e4m3fn, 64, "plain", False),
+        (1, 1, False, torch.float8_e4m3fn, 64, "plain", False),
+        (1, 1, True, torch.bfloat16, 64, "plain", False),
+        (1, 1, True, torch.float8_e4m3fn, 32, "plain", False),
+        (1, 1, True, torch.float8_e4m3fn, 64, "none", False),
+        (1, 1, True, torch.float8_e4m3fn, 64, "fused", False),
     ],
 )
-def test_indexer_default_preserves_existing_eligibility(dcp, pcp, sparse, cache_dtype, rope_dim, ssmax_kind, expected):
+def test_indexer_default_preserves_existing_eligibility(
+    dcp, pcp_size, sparse, cache_dtype, rope_dim, ssmax_kind, expected
+):
     class Backend:
         def __init__(self, _indexer, dimension):
             self.enable_sparse_li_c8 = sparse
             self.c8_k_cache_dtype = cache_dtype
             self.qk_rope_head_dim = dimension
-            self.use_pcp = pcp
+            self.pcp_size = pcp_size
 
     relative = "vllm_ascend/models/mistral_large4/model.py"
     tree = ast.parse((ROOT / relative).read_text(encoding="utf-8"))

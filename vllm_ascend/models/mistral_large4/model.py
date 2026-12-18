@@ -457,7 +457,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
             and self.qk_rope_head_dim == 64
             and self.ssmax is not None
             and not self.ssmax.fused
-            and not self.use_pcp
+            and self.pcp_size == 1
             and get_current_vllm_config().parallel_config.decode_context_parallel_size == 1
         )
 
@@ -468,7 +468,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
             self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.float8_e4m3fn
             and self.head_dim == 128
-            and not self.use_pcp
+            and self.pcp_size == 1
             and config.parallel_config.decode_context_parallel_size == 1
             and config.lora_config is None
             and get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)

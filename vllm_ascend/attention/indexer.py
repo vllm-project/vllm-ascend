@@ -1384,7 +1384,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._track_fp8_decode_tokens = (
-            not self.use_pcp
+            self.pcp_size == 1
             and vllm_config.parallel_config.decode_context_parallel_size == 1
             and getattr(kv_cache_spec, "cache_sparse_li_c8", False)
             and kv_cache_spec.dtype == torch.float8_e4m3fn
