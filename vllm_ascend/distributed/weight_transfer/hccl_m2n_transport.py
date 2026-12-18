@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import prod
 from typing import TYPE_CHECKING
 
 import torch
@@ -37,6 +38,20 @@ def _rank_regions(
     return local_shape, regions
 
 
+def _sender_offset(intersections: list[tuple[int, int, int]], replicas: int, param_index: int) -> int:
+    """Keep equal-sized tiles on stable peers only if every replica gets the same count."""
+    if replicas == 1 or not intersections:
+        return 0
+    counts = [0] * replicas
+    for first, size, elements in intersections:
+        if elements != intersections[0][2]:
+            return param_index
+        # Complete cycles contribute equally, including for nonadjacent tiles.
+        for i in range(size % replicas):
+            counts[(first + i) % replicas] += 1
+    return 0 if min(counts) == max(counts) else param_index
+
+
 def plan_rank_transfers(
     shape: tuple[int, ...],
     source: M2NLayout,
@@ -46,6 +61,10 @@ def plan_rank_transfers(
     param_index: int = 0,
 ) -> tuple[TransferPiece, ...]:
     """Intersect logical shards and pick one source replica per destination tile."""
+    if max(source.mesh.start_rank, destination.mesh.start_rank) < min(
+        source.mesh.start_rank + source.mesh.size, destination.mesh.start_rank + destination.mesh.size
+    ):
+        raise ValueError("HCCL M2N source and destination meshes overlap")
     src_shape, src_regions = _rank_regions(source, shape)
     dst_shape, dst_regions = _rank_regions(destination, shape)
     sending = source.mesh.start_rank <= rank < source.mesh.start_rank + source.mesh.size
@@ -55,30 +74,37 @@ def plan_rank_transfers(
         raise ValueError(f"Rank {rank} is outside both HCCL M2N meshes")
 
     pieces = []
-    for dst_index, (dst_origin, dst_ranks) in enumerate(dst_regions.items()):
-        if not sending and rank not in dst_ranks:
-            continue
-        # Give each (destination shard, replica) a distinct ordinal before
-        # rotating the source replicas across parameters.
-        sender_offset = param_index + dst_index * len(dst_ranks)
-        for src_origin, src_ranks in src_regions.items():
-            start = tuple(max(src, dst) for src, dst in zip(src_origin, dst_origin))
+    for src_origin, src_ranks in src_regions.items():
+        # Derive the policy from all overlaps, retaining slices only for this rank.
+        intersections = []
+        local = []
+        for dst_index, (dst_origin, dst_ranks) in enumerate(dst_regions.items()):
+            if not sending and rank not in dst_ranks and len(src_ranks) == 1:
+                continue
+            start = tuple(map(max, src_origin, dst_origin))
             stop = tuple(
                 min(src + src_size, dst + dst_size)
                 for src, src_size, dst, dst_size in zip(src_origin, src_shape, dst_origin, dst_shape)
             )
             if any(lo >= hi for lo, hi in zip(start, stop)):
                 continue
-            local_origin = src_origin if sending else dst_origin
-            local_slice = tuple(slice(lo - base, hi - base) for lo, hi, base in zip(start, stop, local_origin))
-            if not sending:
-                replica = dst_ranks.index(rank)
-                src_rank = src_ranks[(sender_offset + replica) % len(src_ranks)]
-                pieces.append(TransferPiece(src_rank, local_slice))
+            first = dst_index * len(dst_ranks)
+            if len(src_ranks) > 1:
+                intersections.append((first, len(dst_ranks), prod(hi - lo for lo, hi in zip(start, stop))))
+            if not sending and rank not in dst_ranks:
                 continue
+            origin = src_origin if sending else dst_origin
+            local_slice = tuple(slice(lo - base, hi - base) for lo, hi, base in zip(start, stop, origin))
+            local.append((first, dst_ranks, local_slice))
+
+        offset = _sender_offset(intersections, len(src_ranks), param_index)
+        for first, dst_ranks, local_slice in local:
             for replica, dst_rank in enumerate(dst_ranks):
-                if rank == src_ranks[(sender_offset + replica) % len(src_ranks)]:
+                src_rank = src_ranks[(offset + first + replica) % len(src_ranks)]
+                if sending and rank == src_rank:
                     pieces.append(TransferPiece(dst_rank, local_slice))
+                elif not sending and rank == dst_rank:
+                    pieces.append(TransferPiece(src_rank, local_slice))
     return tuple(sorted(pieces, key=lambda piece: piece.peer))
 
 
@@ -89,16 +115,17 @@ def transfer_parameter(
     pieces: tuple[TransferPiece, ...],
     *,
     send: bool,
+    keepalive: list[torch.Tensor],
     sync: bool = True,
-    keepalive: list[torch.Tensor] | None = None,
 ) -> None:
-    """Transfer one parameter. Stage only views that are not contiguous.
+    """Transfer an ND-format parameter. Contiguity alone does not establish NPU format.
 
-    The caller retains ``keepalive`` until a successful stream drain, including
-    when a synchronous transfer raises.
+    The caller retains keepalive through a successful drain, including after
+    synchronous errors. Empty plans submit nothing and leave prior work to
+    the session's drain.
     """
-    if not sync and keepalive is None:
-        raise ValueError("asynchronous HCCL transfer requires keepalive")
+    if keepalive is None:
+        raise ValueError("HCCL transfer requires keepalive")
     if not pieces:
         return
 
@@ -124,10 +151,9 @@ def transfer_parameter(
                 buffer = view.new_empty(view.shape)
                 staged.append((view, buffer))
             buffers.append((piece.peer, buffer))
-        if keepalive is not None:
-            keepalive.append(tensor)
-            keepalive.extend(send_buffers.values())
-            keepalive.extend(buffer for _, buffer in staged)
+        keepalive.append(tensor)
+        keepalive.extend(send_buffers.values())
+        keepalive.extend(buffer for _, buffer in staged)
         # Raw HCCL pointers are invisible to PyTorch's allocator. Keep tensors
         # alive through the stream drain, including when HCCL reports an error.
         try:

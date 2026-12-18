@@ -103,13 +103,17 @@ def test_reshard_moves_each_piece_to_its_destination(monkeypatch, src_dim, dst_l
     stream = _FakeStream()
     for rank, shard in enumerate(tensor.chunk(2, dim=src_dim)):
         pieces = plan_rank_transfers(tuple(tensor.shape), source, dst_layout, rank)
-        transfer_parameter(cast(Any, _MemoryP2P(rank, queues)), cast(Any, stream), shard, pieces, send=True)
+        transfer_parameter(
+            cast(Any, _MemoryP2P(rank, queues)), cast(Any, stream), shard, pieces, send=True, keepalive=[]
+        )
 
     expected_shards = [tensor] * 4 if dst_dim is None else tensor.chunk(4, dim=dst_dim)
     for rank, expected in enumerate(expected_shards, start=2):
         pieces = plan_rank_transfers(tuple(tensor.shape), source, dst_layout, rank)
         received = torch.full(expected.shape, -1, dtype=expected.dtype)
-        transfer_parameter(cast(Any, _MemoryP2P(rank, queues)), cast(Any, stream), received, pieces, send=False)
+        transfer_parameter(
+            cast(Any, _MemoryP2P(rank, queues)), cast(Any, stream), received, pieces, send=False, keepalive=[]
+        )
         torch.testing.assert_close(received, expected)
     assert all(queue.empty() for queue in queues.values())
 
@@ -154,6 +158,53 @@ def test_replicated_source_balances_destination_shards_and_replicas(src_dp):
     assert totals == [4] * src.mesh.size
 
 
+@pytest.mark.parametrize(
+    "src_dp,dst_dp,dst_tp,axis,stable,peer_count",
+    [
+        (4, 4, 2, 0, True, 1),
+        (2, 4, 2, 0, True, 2),
+        (4, 2, 2, 1, True, 1),
+        (4, 1, 2, 0, False, 1),
+        (2, 1, 3, 0, False, 2),
+    ],
+)
+def test_sender_rotation_depends_on_intersection_bytes(src_dp, dst_dp, dst_tp, axis, stable, peer_count):
+    src = M2NLayout(M2NMesh((src_dp, 2), 0), (-1, 0))
+    n = src.mesh.size
+    dst = M2NLayout(M2NMesh((dst_dp, dst_tp), n), (-1, axis))
+    totals = [0] * n
+    peers = set()
+    first = None
+    for step in range(8):
+        weight = torch.arange(144).reshape(12, 12) + step
+        plans = [plan_rank_transfers((12, 12), src, dst, r, param_index=step) for r in range(n + dst.mesh.size)]
+        if first is None:
+            first = plans
+        elif step == 1:
+            assert (plans == first) == stable
+        peers.update(piece.peer for piece in plans[0])
+        sends = {(r, piece.peer): piece for r in range(n) for piece in plans[r]}
+        for r in range(n, len(plans)):
+            expected = weight.chunk(dst_tp, dim=axis)[(r - n) % dst_tp]
+            received = torch.full_like(expected, -1)
+            for piece in plans[r]:
+                send = sends.pop((piece.peer, r))
+                tile = weight.chunk(2)[piece.peer % 2][send.local_slice]
+                totals[piece.peer] += tile.nbytes
+                received[piece.local_slice] = tile
+            torch.testing.assert_close(received, expected)
+        assert not sends
+    assert len(peers) == peer_count
+    assert len(set(totals)) == 1
+
+
+def test_mesh_overlap_and_adjacent_ranges():
+    src = M2NLayout(M2NMesh((2, 1), 1), None)
+    with pytest.raises(ValueError, match="overlap"):
+        plan_rank_transfers((4, 4), src, M2NLayout(M2NMesh((2, 1), 2), None), 1)
+    assert plan_rank_transfers((4, 4), src, M2NLayout(M2NMesh((2, 1), 3), None), 1)
+
+
 def test_replicated_source_distributes_load_across_params():
     src = M2NLayout(M2NMesh((4, 1), 0), None)
     dst = M2NLayout(M2NMesh((1, 1), 4), None)
@@ -165,7 +216,7 @@ def test_replicated_source_distributes_load_across_params():
             assert len(pieces) == (1 if rank == sender else 0)
 
 
-def test_hccl_batch_uses_element_counts_and_validates_inputs():
+def test_hccl_batch_uses_element_counts_and_validates_inputs(monkeypatch):
     missing_lib = HCCLLibrary.__new__(HCCLLibrary)
     missing_lib.lib, missing_lib._funcs = SimpleNamespace(), {}
     with pytest.raises(RuntimeError, match="HcclBatchSendRecv"):
@@ -199,6 +250,12 @@ def test_hccl_batch_uses_element_counts_and_validates_inputs():
         with pytest.raises(ValueError, match=match):
             group.batch_send_recv(bad_buffers, send=True, stream=stream)
 
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda _: stream), raising=False)
+    group.batch_send_recv([(1, data)], send=False)
+    assert native_batch.call_args.args[3].value == 42
+    with pytest.raises(TypeError, match="npu_stream"):
+        group.batch_send_recv([(1, data)], send=True, stream=cast(Any, object()))
+
     group.disabled = True
     with pytest.raises(RuntimeError, match="unavailable"):
         group.batch_send_recv([(1, data)], send=True, stream=stream)
@@ -208,7 +265,7 @@ def test_transfer_parameter_keepalive_and_sync_on_error(monkeypatch):
     _patch_fake_npu(monkeypatch)
     tensor = torch.arange(16, dtype=torch.float32).reshape(4, 4)
     pieces = plan_rank_transfers((4, 4), M2NLayout(M2NMesh((1, 1), 0), None), M2NLayout(M2NMesh((1, 2), 1), (-1, 1)), 0)
-    with pytest.raises(ValueError, match="requires keepalive"):
+    with pytest.raises(TypeError, match="keepalive"):
         transfer_parameter(Mock(), cast(Any, _FakeStream()), tensor, pieces, send=True, sync=False)
     keepalive: list[torch.Tensor] = []
     stream = _FakeStream()
@@ -232,5 +289,13 @@ def test_transfer_parameter_keepalive_and_sync_on_error(monkeypatch):
             pieces,
             send=True,
             sync=True,
+            keepalive=keepalive,
         )
     assert err_stream.synced == 1
+    err_stream.synchronize = Mock(side_effect=RuntimeError("drain failed"))
+    keepalive.clear()
+    with pytest.raises(RuntimeError, match="drain failed"):
+        transfer_parameter(Mock(), cast(Any, err_stream), tensor, pieces, send=True, keepalive=keepalive)
+    assert len(keepalive) == 3 and keepalive[0] is tensor
+    transfer_parameter(Mock(), cast(Any, err_stream), tensor, (), send=True, keepalive=keepalive)
+    err_stream.synchronize.assert_called_once()
