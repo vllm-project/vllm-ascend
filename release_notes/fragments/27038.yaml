@@ -1,0 +1,4 @@
+pr: 27038
+entries:
+  - category: performance
+    text: Qwen4Exp can replay compiled backbone segments in PIECEWISE mode while reading PLE and QSA metadata for the current request.
