@@ -18,9 +18,9 @@ This tutorial covers preparation, deployment, verification, and evaluation on A2
 
 See [supported features](../../user_guide/support_matrix/supported_features.md) for feature availability and the [Feature Guide](../../user_guide/feature_guide/index.md) for configuration details.
 
-## 3 Prerequisites
+## 3 Prerequisites {: #3-prerequisites }
 
-### 3.1 Model Weight
+### 3.1 Model Weight {: #31-model-weight }
 
 | Weight Version | Hardware Requirements | Download Links |
 | --- | --- | --- |
@@ -36,9 +36,9 @@ The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, 
     - **vLLM Ascend v0.35.0rc1 (`{{ vllm_ascend_version }}` / latest release or nightly images):** Use the W4A8C8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products) or the updated W4A8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8-mtp` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp` on 950DT products) listed in the table above.
     - **Initial 0-day images (`quay.io/ascend/vllm-ascend:qwen4-35b-a3b`, `qwen4-35b-a3b-a3`, `qwen4-35b-a3b-a5`):** Pair only with the earlier 0-day W4A8 checkpoints — [`Eco-Tech/Qwen4-35B-A3B-w4a8`](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8) (A2 / A3 series) and [`Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp`](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp) (950DT products). Do not mix the initial 0-day images with the updated `*-mtp` or `w4a8c8*` checkpoints.
 
-## 4 Installation
+## 4 Installation {: #4-installation }
 
-### 4.1 Docker Image Installation
+### 4.1 Docker Image Installation {: #41-docker-image-installation }
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
@@ -141,7 +141,7 @@ python -c "import cann_ops_transformer; from vllm_ascend.ops.gbsa import generic
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
-### 5.1 Single-Node Online Deployment
+### 5.1 Single-Node Online Deployment {: #51-single-node-online-deployment }
 
 Prefill and Decode run in the same service. Select the hardware tab below.
 
@@ -324,7 +324,7 @@ curl --fail "http://127.0.0.1:18440/v1/models"
 
 The response should list the configured model name. After startup, use [Section 6](#6-functional-verification) to verify generation.
 
-### 5.2 Basic PD Separation Deployment
+### 5.2 Basic PD Separation Deployment {: #52-basic-pd-separation-deployment }
 
 Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
 
@@ -825,7 +825,7 @@ This section extends the PD separation deployment in [Section 5.2](#52-basic-pd-
 
 !!! important "Enable `--enable-prefix-caching` on both Prefill and Decode nodes"
 
-    Unlike non-pooled direct PD separation in [Section 5.2](#52-basic-pd-separation-deployment) (where Decode disables local prefix caching), **both Prefill and Decode nodes must enable `--enable-prefix-caching`** when KV cache pooling (`AscendStoreConnector`) is enabled on `Qwen4-35B-A3B`. Disabling prefix caching on Decode causes Mamba/GDN hybrid cache alignment (`mamba_cache_mode="align"`) and pooling validation to fail.
+    Unlike non-pooled direct PD separation in [Section 5.2](#52-basic-pd-separation-deployment) (where Decode passes `--no-enable-prefix-caching` on A3 series and 950DT products), **both Prefill and Decode nodes must enable `--enable-prefix-caching`** when KV cache pooling (`AscendStoreConnector`) is enabled on `Qwen4-35B-A3B`. Disabling prefix caching on Decode causes Mamba/GDN hybrid cache alignment (`mamba_cache_mode="align"`) and pooling validation to fail.
 
 **Container and dedicated storage device prerequisites (all platforms):**
 
@@ -930,6 +930,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export HCCL_SOCKET_IFNAME="${nic_name}"
     export HCCL_NPU_SOCKET_PORT_RANGE=63000-63099
     export HCCL_INTRA_ROCE_ENABLE=1
+    export VLLM_SERVER_DEV_MODE=1
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export HCCL_BUFFSIZE=512
     export HCCL_BUFFSIZE_EP=512
@@ -990,6 +991,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export HCCL_SOCKET_IFNAME="${nic_name}"
     export HCCL_NPU_SOCKET_PORT_RANGE=63100-63199
     export HCCL_INTRA_ROCE_ENABLE=1
+    export VLLM_SERVER_DEV_MODE=1
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export HCCL_BUFFSIZE=768
     export HCCL_BUFFSIZE_EP=768
@@ -1459,6 +1461,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     python examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
         --host "${local_ip}" \
         --port 8110 \
+        --workers 1 \
         --prefiller-hosts "${local_ip}" \
         --prefiller-ports 8111 \
         --decoder-hosts "${local_ip}" \
@@ -1501,7 +1504,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     | `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
     | `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
 
-## 6 Functional Verification
+## 6 Functional Verification {: #6-functional-verification }
 
 The examples below use the colocated service (`http://localhost:8000`, `qwen4-35B`). For PD separation in [Section 5.2](#52-basic-pd-separation-deployment) or KV cache pooling in [Section 5.3](#53-pd-separation-with-kv-cache-pool), replace the endpoint and `model` value with the matching row below. Section 5.2 and Section 5.3 reuse default proxy and backend ports (`18510` and `18511`/`18513` on A2, `18510` and `18347`/`18348` on A3, `8110` and `8111`/`8112` on 950DT) as mutually exclusive deployment modes — stop one mode before starting the other on the same host. On A3 and 950DT Section 5.3 deployments, `load_balance_proxy_layerwise_server_example.py` exposes `/healthcheck` and generation routes rather than `/v1/models`; query `/health` and `/v1/models` on the Prefill and Decode ports directly first, and follow the two-tier external hit verification (plus the optional experimental third-tier SSD check when enabled) in [Section 5.3](#53-pd-separation-with-kv-cache-pool).
 
