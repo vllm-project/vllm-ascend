@@ -327,6 +327,9 @@ a5:
       - name: singlecard-ops-a5
         os: linux-aarch64-a5-fed-8
         tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
+      - name: nova-kv-decode-a5
+        os: linux-aarch64-a5-fed-8
+        tests: tests/e2e/nightly/single_node/ops/tilelang/test_nova_kv_decode.py
       - name: Qwen3.8-Flash-Next-w4a8-mxfp-A5
         os: linux-aarch64-a5-8
         config_file_path: Qwen3.8-Flash-Next-w4a8-mxfp-A5.yaml

@@ -244,8 +244,10 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         elif full_attention and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
-        # A draft can share the same backend but have a different effective dtype.
-        if full_attention and getattr(attn_module, "kv_cache_dtype", None) == NOVA_KV_CACHE_DTYPE:
+        # Dispatch and allocation must agree on the layer's physical format.
+        if getattr(attn_module, "kv_cache_dtype", None) == NOVA_KV_CACHE_DTYPE:
+            if not full_attention or type(spec) is not FullAttentionSpec:
+                raise ValueError(f"NOVA-KV requires unpacked full attention for {layer_name}")
             spec = NovaKVGQACacheSpec.from_spec(spec)
         kv_cache_spec[layer_name] = spec
         is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
@@ -1832,6 +1834,7 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
+
             if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
                 kv_caches[layer_name] = _reshape_packed_attention_cache(
                     kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size

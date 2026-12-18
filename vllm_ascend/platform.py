@@ -474,8 +474,9 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
-        # The selector carries the effective layer dtype, including draft overrides.
-        if getattr(attn_selector_config, "kv_cache_dtype", None) == NOVA_KV_CACHE_DTYPE:
+        # Check the effective layer dtype without bypassing required backend selection.
+        nova = getattr(attn_selector_config, "kv_cache_dtype", None) == NOVA_KV_CACHE_DTYPE
+        if nova:
             if selected_backend is not None and getattr(selected_backend, "name", selected_backend) != "CUSTOM":
                 raise ValueError("NOVA-KV conflicts with an explicitly selected attention backend")
             if any(
@@ -483,9 +484,9 @@ class NPUPlatform(Platform):
                 for flag in ("use_mla", "use_sparse", "use_compress", "use_pcp")
             ):
                 raise ValueError("NOVA-KV requires dense decoder attention without context parallelism")
-            backend = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
-        else:
-            backend = cls._select_attn_backend_cls(attn_selector_config)
+        backend = cls._select_attn_backend_cls(attn_selector_config)
+        if nova and backend != "vllm_ascend.attention.attention_v1.AscendAttentionBackend":
+            raise ValueError(f"NOVA-KV requires the native Ascend GQA backend, got {backend}")
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls
         # (vllm/platforms/rocm.py:594). Ascend selects its backend with a lookup
@@ -944,9 +945,6 @@ class NPUPlatform(Platform):
 
         # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
         _update_compilation_modes(vllm_config, ascend_config)
-        from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv
-
-        validate_nova_kv(vllm_config)
 
         # 7.Recompute cudagraph sizes and setup compile backend (vllm_config).
         _setup_compile_backend(
@@ -954,6 +952,10 @@ class NPUPlatform(Platform):
             compile_backend=cls.get_compile_backend(),
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
         )
+        if vllm_config.cache_config.cache_dtype == NOVA_KV_CACHE_DTYPE:
+            from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv
+
+            validate_nova_kv(vllm_config)
 
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)

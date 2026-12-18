@@ -2,21 +2,26 @@
 import pytest
 import torch
 
-from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import NovaCacheLayout, NovaKVGQACacheSpec, NovaVectorSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import NovaKVGQACacheSpec
 from vllm_ascend.worker.v2.attn_utils import _reshape_packed_attention_cache
 
 
-def test_single_vector_geometry():
-    layout = NovaCacheLayout((NovaVectorSpec(512),))
-    assert layout.payload_bytes == 130
-    shapes, types = layout.components(1, 128)
-    assert shapes == ((1, 128, 128), (1, 1, 128))
-    assert types == (torch.uint8, torch.bfloat16)
-    with pytest.raises(ValueError):
-        NovaVectorSpec(255)
+@pytest.mark.parametrize(
+    "layout,reason",
+    [
+        ({"block_size": 192}, "divisible by 128"),
+        ({"block_size": 128, "num_head_slots": 1}, "one slot per KV head"),
+        ({"block_size": 128, "tokens_per_state": 2}, "one state per token"),
+    ],
+)
+def test_reject_incompatible_cache_before_allocation(layout, reason):
+    dense = FullAttentionSpec(num_kv_heads=2, head_size=256, dtype=torch.bfloat16, **layout)
+    with pytest.raises(ValueError, match=reason):
+        NovaKVGQACacheSpec.from_spec(dense)
 
 
-def test_mtp_kernel_blocks_preserve_plane_offsets_and_padding():
+def test_kernel_blocks_preserve_plane_offsets_and_padding():
     page = 128 * 2 * 134 + 64
     spec = NovaKVGQACacheSpec(
         block_size=6144,

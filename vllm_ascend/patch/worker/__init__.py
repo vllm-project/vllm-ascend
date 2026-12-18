@@ -25,7 +25,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 if HAS_TRITON:
     import vllm_ascend.patch.worker.patch_ascend_ops  # noqa
 
-
 # Apply before model construction on every device, including 310P.
 
 import vllm_ascend.patch.worker.patch_distributed  # noqa

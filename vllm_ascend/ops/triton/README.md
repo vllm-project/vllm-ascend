@@ -202,7 +202,8 @@ calls shared normalization, activation and attention-gate operators directly.
 | [triton_utils.py](triton_utils.py) | Model/attention primitive or shared utility |
 | [nova_kv/cache.py](nova_kv/cache.py) | [NOVA-KV page writes](docs/nova_kv.md) |
 | [nova_kv/encode.py](nova_kv/encode.py) | [NOVA-KV decode-time encoding](docs/nova_kv.md) |
-| [nova_kv/metadata.py](nova_kv/metadata.py) | [NOVA-KV causal bounds](docs/nova_kv.md) |
+| [nova_kv/metadata.py](nova_kv/metadata.py) | [NOVA-KV decode bounds](docs/nova_kv.md) |
+| [nova_kv/prefill.py](nova_kv/prefill.py) | [NOVA-KV prefill merge](docs/nova_kv.md) |
 | [nova_kv/query.py](nova_kv/query.py) | [NOVA-KV query projection](docs/nova_kv.md) |
 | [turboquant_finalize.py](turboquant_finalize.py) | Model/attention primitive or shared utility |
 

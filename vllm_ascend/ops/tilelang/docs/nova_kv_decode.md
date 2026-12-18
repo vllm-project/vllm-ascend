@@ -2,54 +2,98 @@
 
 ## Description
 
-`NovaKVDecodeKernel` runs split attention over paged NOVA-KV vectors on
-Ascend 950. Each tile reconstructs normalized K/V groups from the selected
-codebook rows and rescales them by their saved RMS. The kernel evaluates
-`softmax(scale * Q Kᵀ) V` in the transformed basis and combines nonempty
-splits using their log-sum-exp values. The attention backend maps the result
-back to the model basis. No persistent dense history is allocated.
+`NovaKVDecode` computes GQA over paged NOVA-KV history on Ascend 950.
+The caller projects each query into the key basis and restores the result
+to the original value basis. All rows for one request see a common token
+interval. This covers single-token decode and the history portion of short
+prefill chunks. The caller computes attention over the current prefill
+chunk separately.
 
 ## Parameters
 
+`B` is the request count, `H` the local KV head count, `G` the number
+of grouped query rows per head, `P` the physical page count and `N` the
+tokens per kernel page.
+
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `query` | Input | Projected queries | FP32 | Grouped projection |
-| `mean` | Input | Key mean contribution | FP32 | Per query row |
-| `views` | Input | Two index planes and one scale plane | UINT8, BF16 | [pages, heads, 64 or 3, page size] |
-| `books` | Input | Independent K/V center tables | FP16 | [2 × heads, 64, 256, 4] or packed [2, heads, 64, 4, 2, 128] |
-| `pipelined` | Attribute | Use packed byte planes for single-token GQA6 | bool | Scalar |
-| `table` | Input | Logical to physical pages | INT32 | [batch, blocks] |
-| `starts`, `ends` | Input | Half-open visible ranges | INT32 | [batch] |
-| `query_ends` | Input | Optional causal limits for MTP | INT32 | [batch, query tile] |
-| Output, log-sum-exp | Output | Rotated values and normalization | FP32 | Per query row |
+| `query` | Input | Projected queries | FP32 | [B, H, G, 256] |
+| `mean` | Input | Query dot key mean, before scaling | FP32 | [B, H, G] |
+| `views[0]`, `views[1]` | Input | K and V indices | UINT8 | [P, H, 64, N] |
+| `views[2]` | Input | K and V RMS and one reserved lane | BF16 | [P, H, 3, N] |
+| `books` | Input | K then V centers | FP16 | [2 × H, 64, 256, 4] |
+| `table` | Input | Page IDs in [0, P) for visible positions | INT32 | [B, blocks] |
+| `starts`, `ends` | Input | Half-open visible interval | INT32 | [B] |
+| `scale` | Attribute | Positive attention scale | float | Scalar |
+| Output | Output | Attention in the value basis | FP32 | [B, H, G, 256] |
+| Log-sum-exp | Output | Softmax normalization | FP32 | [B, H, G] |
 
 ## Constraints
 
-Use head size 256, page sizes divisible by 128 and the same page strides
-during capture and replay. The graph owns fixed-size scratch buffers.
-Update device sequence lengths and page tables before each replay. Empty
-rows return zero output and negative infinity for log-sum-exp.
+- Use 1 to 32 requests, 1 to 6 query heads per KV head, at most 16 grouped
+  rows and at most 262,144 context tokens. Each request must have
+  `0 <= start <= end <= max_tokens`. Empty intervals produce zero output
+  and negative infinity for the log-sum-exp.
+- Use contiguous planes inside each page. Each page contains a positive
+  multiple of 128 tokens. K and V have the same physical stride, including
+  padding. The block table must cover the configured context. The wrapper
+  compacts padded table rows in reserved storage. Other inputs are dense.
+- All tensors belong to one worker device. Reserved buffers are shared
+  between ordered layers in a workspace slot. Consume or copy the results
+  before the next invocation in that slot. The native attention entry owns
+  the compiled graph boundary. This wrapper does not expose an independent
+  torch.compile operator.
+
+### Workspace and warmup
+
+Create the wrapper before memory profiling. It reserves FP16 queries, FP32
+bias, partials, log-sum-exp and outputs, and an INT32 table buffer through
+the worker workspace manager. The largest partial allocation is the maximum
+of `B × H × ceil(max_tokens / split_tokens) × 16 × 257 × 4` bytes over all
+supported batches. For context limits of at least 65,536, batches of four
+or more use 4,096-token splits. Batch-invariant mode uses that split at
+every batch for these long contexts. Other cases use 1,024-token splits.
+
+Register all single-token graph buckets after KV binding. The registry
+compiles three stages without allocating tensors. Preparation specializes
+on B × H and G. The attention stage specializes on B, H, page shape and
+strides, compact table width, split count and width, and scale. Merge uses
+B × H, G and split count. Batch sizes fix the launch grid and scratch
+geometry. Sequence lengths, page IDs and token bounds vary on each replay.
+Short prefill is eager and can materialize extra G variants on first use.
 
 ## Origin and Differences
 
-The implementation reconstructs dual vector-quantized history on chip.
-Both the current decode token and earlier tokens use compressed pages.
-The [pipelined specialization](nova_kv_pipelined_decode.md) restores K and V
-with the same FP32 RMS multiplication and FP16 rounding as the generic
-kernel. Both use 128-token online softmax tiles and the same logical split
-size for a given batch and context limit.
+This Ascend implementation reconstructs independent four-dimensional K
+and V vectors in on-chip memory. Vector cores gather FP16 centers, multiply
+by the saved RMS in FP32, round to FP16 and stage the result in NZ order.
+Cube computes QK and PV in two 128-channel stripes. Online softmax operates
+on 128-token tiles and masks the partial first and last tiles. The final
+kernel merges FP32 partials in logical split order using log-sum-exp.
+The wrapper never allocates a dense copy of the full KV history.
 
 ## Test Cases
 
-`tests/e2e/pull_request/one_card/test_nova_kv_decode.py` compares dense
-reconstruction against eager and captured execution for batches of one
-and four with padded and unpadded pages.
+The PR test compares against independently reconstructed dense attention
+during graph replay. The nightly test uses uniform attention with a
+different value for every page to check addressing, empty intervals,
+production split boundaries and short prefill. The CPU tests check
+workspace reuse, launch descriptors and invalid input rejection.
+
+```bash
+pytest -q tests/ut/model_executor/warmup/test_nova_kv_decode.py
+pytest -q tests/e2e/pull_request/one_card/test_nova_kv_decode.py
+pytest -q tests/e2e/nightly/single_node/ops/tilelang/test_nova_kv_decode.py
+```
 
 ## Example
 
 ```python
-from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecodeKernel
+from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
 
-work = NovaKVDecodeKernel(max_tokens, heads, groups, views, table, device, batch=batch)
-out, lse = work(query, mean, views, books, table, starts, ends)
+decoder = NovaKVDecode(max_tokens, max_batch, heads, groups, device, scale)
+with registry.activate():
+    decoder.register_warmup(views, graph_sizes)
+# The worker runs registry.warmup() before capturing any graph.
+out, lse = decoder(query, mean, views, books.decode_books, table, starts, ends)
 ```

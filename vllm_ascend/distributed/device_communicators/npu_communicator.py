@@ -17,7 +17,6 @@
 
 import torch
 import torch.distributed as dist
-from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
 from vllm.logger import logger
 
@@ -26,21 +25,6 @@ from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
     QuantizedAllReduce,
 )
 from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8AllReduce
-from vllm_ascend.quantization.quant_type import NOVA_KV_CACHE_DTYPE
-
-_NOVA_MTP_GATHER_BYTES = 256 * 1024
-
-
-def _use_chunked_nova_gather(unique_name: str, world_size: int) -> bool:
-    if world_size != 2 or unique_name.partition(":")[0] != "tp":
-        return False
-    config = get_current_vllm_config_or_none()
-    return (
-        config is not None
-        and getattr(config.cache_config, "cache_dtype", None) == NOVA_KV_CACHE_DTYPE
-        and config.speculative_config is not None
-        and config.speculative_config.method == "mtp"
-    )
 
 
 class _NpuAll2AllManager:
@@ -183,7 +167,6 @@ class NPUCommunicator(DeviceCommunicatorBase):
             use_all2all=use_all2all,
         )
         self.device = torch.npu.current_device()
-        self._chunk_nova_gather = _use_chunked_nova_gather(unique_name, self.world_size)
         self.ca_comm = None
         # vLLM #53576 reads this CUDA-only communicator during graph capture.
         # Keep the shared coordinator protocol available without enabling the
@@ -235,22 +218,6 @@ class NPUCommunicator(DeviceCommunicatorBase):
             else:
                 self.all2all_manager = None
         return super().retire_device_collectives()
-
-    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        # Large TP2 gathers can hang during Qwen MTP profiling on Ascend 950.
-        # Bound each rank's payload to keep HCCL on its small-message path.
-        if not self._chunk_nova_gather or input_.nbytes <= _NOVA_MTP_GATHER_BYTES:
-            return super().all_gather(input_, dim)
-
-        width = _NOVA_MTP_GATHER_BYTES // input_.element_size()
-        parts = []
-        for chunk in input_.contiguous().view(-1).split(width):
-            parts.append(super().all_gather(chunk, 0).view(self.world_size, -1))
-        # Each collective returns rank-major chunks. Restore each rank's full
-        # tensor before concatenating along the caller's (possibly negative) axis.
-        ranks = torch.cat(parts, dim=1).view(self.world_size, *input_.shape)
-        axis = dim if dim >= 0 else dim + input_.ndim
-        return ranks.movedim(0, axis).flatten(axis, axis + 1)
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         if self.world_size == 1:

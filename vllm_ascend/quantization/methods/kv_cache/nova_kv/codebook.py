@@ -9,10 +9,10 @@ from pathlib import Path
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.quantization.methods.kv_cache.nova_kv import CODEBOOK_SIZE, GROUP_SIZE
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import CODEBOOK_SIZE, GROUP_SIZE, HEAD_DIM, NUM_GROUPS
+from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
 FORMAT_VERSION = 2
-_GQA_FIELDS = ("key_mean", "key_transform", "key_inverse", "value_transform", "codebooks", "value_codebooks")
 
 
 @dataclass(frozen=True)
@@ -24,20 +24,40 @@ class NovaCodebook:
     mean: torch.Tensor | None = None
     inverse: torch.Tensor | None = None
 
-    def __post_init__(self):
-        if self.transform.ndim != 3:
-            raise ValueError("Invalid NOVA-KV transform geometry")
-        heads, dim, width = self.transform.shape
-        if heads < 1 or dim < GROUP_SIZE or dim % GROUP_SIZE or width != dim:
-            raise ValueError("Invalid NOVA-KV vector geometry")
-        if self.centers.shape != (heads, dim // GROUP_SIZE, CODEBOOK_SIZE, GROUP_SIZE):
-            raise ValueError("Invalid NOVA-KV codebook geometry")
-        if self.centers.dtype != torch.float16:
+
+def _head_slice(total_heads: int, rank: int, tp_size: int, heads: int) -> slice:
+    """Match vLLM KV head sharding, including replication when TP exceeds the KV head count."""
+    if not 0 <= rank < tp_size or heads < 1 or total_heads < 1:
+        raise ValueError("Invalid NOVA-KV tensor parallel geometry")
+    if total_heads == tp_size * heads:
+        start = rank * heads
+    elif heads == 1 and tp_size % total_heads == 0:
+        start = rank // (tp_size // total_heads)
+    else:
+        raise ValueError("NOVA-KV artifact does not match tensor parallel geometry")
+    return slice(start, start + heads)
+
+
+def _gqa_tensors(data: dict, heads: int) -> dict[str, torch.Tensor]:
+    transform = (heads, HEAD_DIM, HEAD_DIM)
+    centers = (heads, NUM_GROUPS, CODEBOOK_SIZE, GROUP_SIZE)
+    shapes = {
+        "key_mean": (heads, HEAD_DIM),
+        "key_transform": transform,
+        "key_inverse": transform,
+        "value_transform": transform,
+        "codebooks": centers,
+        "value_codebooks": centers,
+    }
+    tensors = {}
+    for name, shape in shapes.items():
+        tensor = data.get(name)
+        if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point() or tensor.shape != shape:
+            raise ValueError(f"Expected NOVA-KV {name} to be a floating tensor with shape {shape}")
+        if name in ("codebooks", "value_codebooks") and tensor.dtype != torch.float16:
             raise ValueError("NOVA-KV requires direct FP16 codebooks")
-        if self.mean is not None and self.mean.shape != (heads, dim):
-            raise ValueError("Invalid NOVA-KV mean geometry")
-        if self.inverse is not None and self.inverse.shape != self.transform.shape:
-            raise ValueError("Invalid NOVA-KV inverse transform geometry")
+        tensors[name] = tensor
+    return tensors
 
 
 @dataclass(frozen=True)
@@ -46,35 +66,38 @@ class GQACodebooks:
     value: NovaCodebook
     decode_books: torch.Tensor
 
-    def pack_decode_planes(self) -> torch.Tensor:
-        """Split each FP16 component into two byte planes without changing any bits."""
-        heads = self.key.centers.shape[0]
-        # Two K/V tables per layer. Each 256-byte plane fits one lookup register.
-        components = self.decode_books.view(2, heads, 64, 256, 4).transpose(3, 4).contiguous()
-        planes = components.view(torch.uint8).reshape(2, heads, 64, 4, 256, 2).transpose(-1, -2).contiguous()
-        return planes.view(torch.float16)
-
     @classmethod
     def from_tensors(cls, key_mean, key_transform, key_inverse, value_transform, codebooks, value_codebooks):
-        if codebooks.dtype != torch.float16 or value_codebooks.dtype != torch.float16:
-            raise ValueError("NOVA-KV requires FP16 centers")
-        if codebooks.shape != value_codebooks.shape or key_transform.shape != value_transform.shape:
-            raise ValueError("Incompatible NOVA-KV GQA geometry")
+        if key_mean.ndim != 2 or key_mean.shape[0] == 0:
+            raise ValueError("Invalid NOVA-KV mean geometry")
+        _gqa_tensors(
+            dict(
+                key_mean=key_mean,
+                key_transform=key_transform,
+                key_inverse=key_inverse,
+                value_transform=value_transform,
+                codebooks=codebooks,
+                value_codebooks=value_codebooks,
+            ),
+            key_mean.shape[0],
+        )
         # The fused kernel consumes one tensor. The encoder retains only views.
         packed = torch.cat((codebooks, value_codebooks), dim=0).contiguous()
         k, v = packed.chunk(2)
         return cls(NovaCodebook(key_transform, k, key_mean, key_inverse), NovaCodebook(value_transform, v), packed)
 
     @classmethod
-    def load(cls, path: str, device: torch.device, rank: int, tp_size: int, heads: int):
+    def load(
+        cls, path: str | Path, device: torch.device | str, rank: int, tp_size: int, heads: int, *, total_heads: int
+    ) -> "GQACodebooks":
         try:
             data = torch.load(path, map_location="cpu", weights_only=True)
-            return cls._from_artifact(data, device, rank, tp_size, heads)
+            return cls._from_artifact(data, device, rank, tp_size, heads, total_heads)
         except (ValueError, RuntimeError) as exc:
             raise ValueError(f"Invalid NOVA-KV artifact {path}: {exc}") from exc
 
     @classmethod
-    def _from_artifact(cls, data, device, rank, tp_size, heads):
+    def _from_artifact(cls, data, device, rank, tp_size, heads, total_heads):
         if not isinstance(data, dict) or data.get("format_version") != FORMAT_VERSION:
             raise ValueError("Expected a NOVA-KV v2 artifact. Recalibrate legacy scalar-value artifacts.")
         if (
@@ -85,27 +108,14 @@ class GQACodebooks:
             or "vvq_gain" in data
         ):
             raise ValueError("Expected symmetric K/V vector quantization with direct FP16 centers")
-        for name in _GQA_FIELDS:
-            tensor = data.get(name)
-            if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point() or tensor.ndim == 0:
-                raise ValueError(f"Invalid NOVA-KV artifact tensor: {name}")
-        if data["key_mean"].ndim != 2:
-            raise ValueError("Invalid NOVA-KV mean geometry")
-        total_heads = data["key_mean"].shape[0]
-        if tp_size < 1 or not 0 <= rank < tp_size or heads < 1:
-            raise ValueError("Invalid NOVA-KV tensor parallel geometry")
-        if total_heads >= tp_size and total_heads == tp_size * heads:
-            start = rank * heads
-        elif total_heads > 0 and tp_size % total_heads == 0 and heads == 1:
-            start = rank // (tp_size // total_heads)
-        else:
-            raise ValueError("NOVA-KV artifact does not match tensor parallel geometry")
-        tensors = {}
-        for name in _GQA_FIELDS:
-            tensor = data[name]
-            if tensor.shape[0] != total_heads or not torch.isfinite(tensor).all():
-                raise ValueError(f"Invalid NOVA-KV artifact tensor: {name}")
-            shard = tensor[start : start + heads]
+        # Check against the model's global geometry before accepting a replicated
+        # TP shard. A local shape of one head alone is ambiguous.
+        tensors = _gqa_tensors(data, total_heads)
+        local = _head_slice(total_heads, rank, tp_size, heads)
+        for name, tensor in tensors.items():
+            if not torch.isfinite(tensor).all():
+                raise ValueError(f"Nonfinite NOVA-KV artifact tensor: {name}")
+            shard = tensor[local]
             if name not in ("codebooks", "value_codebooks"):
                 # Match the calibrated inference boundary. Keep the centers in FP16.
                 shard = shard.bfloat16().float()
@@ -122,10 +132,20 @@ def weight_identity(directory: Path) -> dict:
         return {}
     raw = description.read_bytes()
     recipe = json.loads(raw)
+    if not isinstance(recipe, dict):
+        raise ValueError("Invalid ModelSlim quantization description")
     methods = sorted({v for k, v in recipe.items() if k.endswith(".weight") and isinstance(v, str) and v != "FLOAT"})
     if not methods or not set(methods) <= {"W8A8", "W8A8_DYNAMIC"}:
         raise ValueError(f"Unsupported NOVA-KV weight quantization: {methods}")
-    if recipe.get("kv_cache_type") or recipe.get("fa_quant_type"):
+    # Also check the original checkpoint when the runtime quantization
+    # configuration has not been populated yet.
+    if (
+        recipe.get("kv_cache_type")
+        or recipe.get("fa_quant_type")
+        or any(
+            key.endswith(".self_attn.quant_type") and value not in (None, "", "FLOAT") for key, value in recipe.items()
+        )
+    ):
         raise ValueError("NOVA-KV conflicts with a main KV/FA quantization recipe")
     shards = sorted(directory.glob("*.safetensors"))
     if not shards:
@@ -158,6 +178,8 @@ def validate_artifacts(model, directory: Path, expected: set[str]) -> None:
         )
     manifest = directory / "artifact_manifest.json"
     weights = weight_identity(Path(model.model))
+    if getattr(model, "quantization", None) == ASCEND_QUANTIZATION_METHOD and not weights:
+        raise ValueError("NOVA-KV ModelSlim weights require quant_model_description.json")
     if not manifest.exists():
         if weights:
             raise ValueError("NOVA-KV W8A8 requires a matching artifact manifest")

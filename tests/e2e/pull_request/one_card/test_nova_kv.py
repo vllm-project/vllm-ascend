@@ -1,26 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 """NOVA-KV lifecycle, cache writes and graph replay against reconstructed KV."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
+from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
 pytest.importorskip("torch_npu")
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionState, AscendMetadata
+from vllm_ascend.attention.nova_kv import NovaKVAttention
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.ops.triton.nova_kv.cache import read_history, read_vector, write_vector
+from vllm_ascend.ops.triton.nova_kv.cache import write_vector
 from vllm_ascend.ops.triton.nova_kv.encode import encode_vector
-from vllm_ascend.ops.triton.nova_kv.prefill import merge_history
-from vllm_ascend.ops.triton.nova_kv.query import transform
 from vllm_ascend.quantization.methods.kv_cache.nova_kv.codebook import GQACodebooks
-from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import NovaKVGQA, merge_attention_segments, prefill_writes
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import NovaKVGQA
 
 pytestmark = pytest.mark.skipif(
     not HAS_TILELANG or not torch.npu.is_available() or not is_950(), reason="requires Ascend 950 and TileLang"
 )
+
+
+@pytest.fixture(autouse=True)
+def worker_workspace():
+    pytest.importorskip("tilelang.ascend")
+    torch.npu.set_device(0)
+    reset_workspace_manager()
+    init_workspace_manager(torch.device("npu", 0))
+    yield
+    torch.npu.synchronize()
+    reset_workspace_manager()
 
 
 def _views(pages, heads, device):
@@ -43,7 +52,7 @@ def _write(views, slots, k, v, scales):
 
 
 def _reconstruct(books, k, v, scales):
-    # Identity transforms in these two graph tests. Reconstruct independently.
+    # The test uses identity transforms. Reconstruct independently.
     result = []
     for i, (codes, centers) in enumerate(((k, books.key.centers), (v, books.value.centers))):
         index = codes.long() + torch.arange(64, device=k.device) * 256
@@ -52,37 +61,12 @@ def _reconstruct(books, k, v, scales):
     return result[0] + books.key.mean, result[1]
 
 
-@pytest.mark.parametrize("dim,rows", [(256, 0), (256, 1), (256, 5), (256, 127), (256, 128), (256, 257), (512, 32)])
-def test_vector_quantization(dim, rows):
-    torch.manual_seed(143)
-    x = torch.randn(rows, 1, dim)
-    centers = torch.randn(1, dim // 4, 256, 4).half()
-    centers[:, 0].zero_()
-    matrix = torch.eye(dim).unsqueeze(0)
-    codes, rms = encode_vector(x.npu(), matrix.npu(), centers.npu())
-    if rows == 0:
-        assert codes.numel() == rms.numel() == 0
-        return
-    exact_scale = x.square().mean(-1).sqrt().clamp_min(1e-8)
-    normalized = (x / exact_scale[..., None]).reshape(rows, 1, dim // 4, 1, 4)
-    dists = (normalized - centers.float()).square().sum(-1)
-    torch.testing.assert_close(rms.cpu(), exact_scale, atol=2e-6, rtol=2e-6)
-    selected = dists.gather(-1, codes.cpu().long().unsqueeze(-1)).squeeze(-1)
-    torch.testing.assert_close(selected, dists.amin(-1), atol=5e-6, rtol=2e-5)
-    assert not codes.cpu()[..., 0].any()
-    plane = torch.zeros(3, 1, dim // 4, 128, device="npu", dtype=torch.uint8)
-    scales = torch.zeros(3, 1, 1, 128, device="npu", dtype=torch.bfloat16)
-    slots = torch.arange(rows, device="npu")
-    write_vector(plane, scales, slots, codes, rms, 0)
-    decoded = read_vector(plane, scales, torch.arange(3, dtype=torch.int32, device="npu"), centers.npu(), 0, 0, rows)
-    ref = centers[0, torch.arange(dim // 4), codes.cpu().long()].reshape(rows, 1, dim)
-    torch.testing.assert_close(decoded.cpu(), (ref.float() * rms.cpu().bfloat16().float()[..., None]).bfloat16())
-
-
 @pytest.mark.parametrize("batch", [1, 2, 4])
 def test_windowless_replay_writes_live_slots_only(batch):
+    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
+
     torch.manual_seed(319)
-    device, heads, groups, dim, capacity = "npu:0", 1, 6, 256, 768
+    device, heads, groups, dim, capacity = torch.device("npu", 0), 1, 6, 256, 768
     identity = torch.eye(dim, device=device)[None]
     books = GQACodebooks.from_tensors(
         torch.randn(heads, dim, device=device) * 0.1,
@@ -94,12 +78,8 @@ def test_windowless_replay_writes_live_slots_only(batch):
     )
     history_key = torch.randn(batch, capacity, heads, dim, device=device, dtype=torch.bfloat16)
     history_value = torch.randn_like(history_key)
-    impl = object.__new__(NovaKVGQA)
-    impl.head_size, impl.num_kv_heads, impl.num_heads = dim, heads, heads * groups
-    impl.scale = 1 / 16
-    impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=capacity))
-    impl.books = books
-    impl._decode_planes = books.pack_decode_planes()
+    decoder = NovaKVDecode(capacity, batch, heads, groups, device, 1 / 16)
+    impl = NovaKVAttention(NovaKVGQA(books), decoder, heads, groups, 1 / 16)
     query = torch.randn(batch, heads * groups, dim, device=device, dtype=torch.bfloat16)
     key, value, output = (
         history_key[:, 0].clone().contiguous(),
@@ -110,7 +90,7 @@ def test_windowless_replay_writes_live_slots_only(batch):
     encoded = _encode(books, history_key.flatten(0, 1), history_value.flatten(0, 1))
     _write(views, torch.arange(batch * capacity, device=device), *encoded)
     reconstructed = _reconstruct(books, *encoded)
-    metadata = SimpleNamespace(
+    metadata = AscendMetadata(
         seq_lens_list=[1] * batch,
         seq_lens_gpu=torch.ones(batch, dtype=torch.int32, device=device),
         block_tables=torch.arange(batch * 6, dtype=torch.int32, device=device).reshape(batch, 6),
@@ -119,7 +99,7 @@ def test_windowless_replay_writes_live_slots_only(batch):
     )
 
     def run():
-        return impl.forward(SimpleNamespace(), query, key, value, views, metadata, output=output)
+        return impl.forward(query, key, value, views, metadata, output, decode_only=True)
 
     run()
     graph = torch.npu.NPUGraph()
@@ -169,111 +149,43 @@ def test_windowless_replay_writes_live_slots_only(batch):
         torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.01)
 
 
-def test_mtp3_verification_is_causal():
-    torch.manual_seed(714)
-    device = "npu:0"
-    identity = torch.eye(256, device=device)[None]
-    books = GQACodebooks.from_tensors(
-        torch.zeros(1, 256, device=device),
-        identity,
-        identity,
-        identity,
-        torch.randn(1, 64, 256, 4, device=device).half(),
-        torch.randn(1, 64, 256, 4, device=device).half(),
-    )
-    impl = object.__new__(NovaKVGQA)
-    impl.head_size, impl.num_kv_heads, impl.num_heads, impl.scale = 256, 1, 6, 1 / 16
-    impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=2048))
-    impl.books = books
-    views = _views(16, 1, device)
-    query = torch.randn(4, 6, 256, device=device, dtype=torch.bfloat16)
-    k = torch.randn(130, 1, 256, device=device, dtype=torch.bfloat16)
-    v = torch.randn_like(k)
-    packets = _encode(books, k, v)
-    slots = torch.arange(130, device=device)
-    _write(views, slots, *packets)
-    table = torch.arange(16, device=device, dtype=torch.int32)[None]
-    ends = torch.tensor([130], device=device, dtype=torch.int32)
-    output = impl._verify_compressed(query, books, views, table, ends, slots[-4:], 4, torch.empty_like(query))
-    dense_k, dense_v = _reconstruct(books, *packets)
-    for i in range(4):
-        length = 127 + i
-        scores = (query[i].float() @ dense_k[:length, 0].T) / 16
-        expected = scores.softmax(-1) @ dense_v[:length, 0]
-        torch.testing.assert_close(output[i].float(), expected, rtol=0.02, atol=0.01)
+@pytest.mark.parametrize("rows", [3, 129])
+def test_prefill_attends_to_compressed_prefix_and_current_causal_chunk(rows):
+    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
 
-
-def test_prefill_permuted_partial_pages_and_padding():
-    torch.manual_seed(74)
-    # A non-zero base address and a gap at the end of every physical page.
-    plane = torch.randint(0, 256, (4, 2 * 64 * 128 + 32), device="npu", dtype=torch.uint8)[:, 16:-16].view(
-        4, 2, 64, 128
-    )
-    rms = torch.rand(4, 2, 3, 128, device="npu", dtype=torch.bfloat16)
-    table = torch.tensor([3, 1, 0, 2], device="npu", dtype=torch.int32)
-    centers = torch.randn(2, 64, 256, 4, device="npu", dtype=torch.float16)
-    for start, stop in ((0, 1), (0, 127), (0, 128), (128, 387), (15, 257)):
-        expected = read_vector(plane, rms, table, centers, 1, start, stop)
-        out = read_history(plane, rms, table, centers, 1, start, stop)
-        assert out.is_contiguous()
-        torch.testing.assert_close(out, expected, rtol=0, atol=0)
-
-
-def test_prefill_merge_partial_tile_and_empty_rows():
-    torch.manual_seed(1)
-    a = torch.randn(1, 3, 31, 256, device="npu")
-    b = torch.randn_like(a).bfloat16()
-    la = torch.randn(1, 3, 31, device="npu")
-    lb = torch.randn_like(la)
-    la[:, 0, :] = -torch.inf
-    lb[:, :, 0] = -torch.inf
-    actual = merge_history(a, la, b, lb)
-    expected = merge_attention_segments(a, la, b.float(), lb)
-    torch.testing.assert_close(actual, expected, atol=3e-6, rtol=3e-6)
-
-
-def test_prefill_grouped_transform_and_mean():
-    torch.manual_seed(37)
-    x = torch.randn(131, 2, 6, 256).bfloat16()
-    matrix = torch.randn(2, 256, 256).bfloat16().float() / 16
-    mean = torch.randn(2, 256) / 16
-    y, bias = transform(x.npu(), matrix.npu(), correction=mean.npu(), transpose=True)
-    expected = torch.einsum("thgd,hkd->thgk", x.float(), matrix)
-    torch.testing.assert_close(y.cpu(), expected, atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(bias.cpu(), (x.float() * mean[None, :, None]).sum(-1), atol=1e-5, rtol=1e-5)
-
-
-def test_prefill_writes_complete_before_next_step():
     torch.manual_seed(222)
-    eye = torch.eye(256, device="npu").unsqueeze(0)
-    center = torch.randn(1, 64, 256, 4, device="npu", dtype=torch.float16)
-    books = GQACodebooks.from_tensors(torch.zeros(1, 256, device="npu"), eye, eye, eye, center, center)
-    impl = object.__new__(NovaKVGQA)
-    impl.head_size, impl.num_kv_heads, impl.num_heads, impl.scale = 256, 1, 1, 1 / 16
-    impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=1024), speculative_config=None)
-    impl.books = books
-    slots = torch.arange(512, device="npu")
-    metadata = SimpleNamespace(
-        attn_state=AscendAttentionState.ChunkedPrefill,
-        seq_lens_list=[512],
-        actual_seq_lengths_q=[512],
-        num_actual_tokens=512,
-        slot_mapping=slots,
-        block_tables=torch.arange(4, device="npu", dtype=torch.int32)[None],
-    )
-    key = torch.randn(512, 1, 256, device="npu", dtype=torch.bfloat16)
+    device = torch.device("npu", 0)
+    prefix, capacity, groups, dim = 137, 384, 6, 256
+    eye = torch.eye(dim, device=device)[None]
+    centers = torch.randn(1, 64, 256, 4, device=device, dtype=torch.float16)
+    books = GQACodebooks.from_tensors(torch.randn(1, dim, device=device) / 8, eye, eye, eye, centers, -centers)
+    decoder = NovaKVDecode(capacity, 1, 1, groups, device, 1 / 16)
+    owner = NovaKVAttention(NovaKVGQA(books), decoder, 1, groups, 1 / 16)
+    views = _views(3, 1, device)
+    key = torch.randn(prefix + rows, 1, dim, device=device, dtype=torch.bfloat16)
     value = torch.randn_like(key)
-    query = torch.randn_like(key)
-    expected = _views(4, 1, "npu")
-    _write(expected, slots, *_encode(books, key, value))
-    views = [_views(4, 1, "npu") for _ in range(2)]
-    outputs = [torch.empty_like(query) for _ in views]
-    with prefill_writes():
-        for cache, out in zip(views, outputs):
-            impl._forward_compressed(None, query, key, value, cache, metadata, out)
-        key.zero_()
-        value.zero_()
-        slots.fill_(-1)
-    for cache in views:
-        torch.testing.assert_close(cache, expected, atol=0, rtol=0)
-    torch.testing.assert_close(outputs[0], outputs[1])
+    query = torch.randn(rows, groups, dim, device=device, dtype=torch.bfloat16)
+    slots = torch.arange(prefix + rows, device=device)
+    encoded = _encode(books, key[:prefix], value[:prefix])
+    _write(views, slots[:prefix], *encoded)
+    meta = AscendMetadata(
+        seq_lens_list=[prefix + rows],
+        actual_seq_lengths_q=[rows],
+        num_actual_tokens=rows,
+        slot_mapping=slots[prefix:],
+        block_tables=torch.arange(3, device=device, dtype=torch.int32)[None],
+        attn_mask=torch.ones((2048, 2048), dtype=torch.bool, device=device).triu_(1),
+    )
+    out = torch.empty_like(query)
+    owner.forward(query, key[prefix:], value[prefix:], views, meta, out, decode_only=False)
+    dense_key, dense_value = _reconstruct(books, *encoded)
+    keys = torch.cat((dense_key, key[prefix:].float()))[:, 0].cpu()
+    values = torch.cat((dense_value, value[prefix:].float()))[:, 0].cpu()
+    scores = (query.cpu().float() @ keys.T) / 16
+    causal = torch.arange(prefix + rows)[None, :] > (prefix + torch.arange(rows))[:, None]
+    expected = scores.masked_fill(causal[:, None, :], -torch.inf).softmax(-1) @ values
+    torch.testing.assert_close(out.float().cpu(), expected, atol=0.015, rtol=0.02)
+    # Synchronous prefill must publish the current chunk before the next step.
+    for plane, reference in zip(views, _encode(books, key[prefix:], value[prefix:]), strict=True):
+        written = plane.permute(0, 3, 1, 2).reshape(capacity, 1, -1)[prefix : prefix + rows]
+        torch.testing.assert_close(written, reference, atol=0, rtol=0)

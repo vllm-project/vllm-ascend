@@ -45,9 +45,9 @@ def test_nova_kv_2bit_registration():
     assert get_kv_quant_mode(NOVA_KV_CACHE_DTYPE) == KVQuantMode.CUSTOM
 
 
-def test_nova_kv_engine_args():
+def test_nova_kv_engine_args(tmp_path):
     from vllm.engine.arg_utils import EngineArgs, FlexibleArgumentParser
 
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
-    args = EngineArgs.from_cli_args(parser.parse_args(["--model", "/model", "--kv-cache-dtype", "nova_kv_2bit"]))
+    args = EngineArgs.from_cli_args(parser.parse_args(["--model", str(tmp_path), "--kv-cache-dtype", "nova_kv_2bit"]))
     assert args.kv_cache_dtype == "nova_kv_2bit"

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NOVA-KV vector encoding for prefill, decode and speculative verification."""
+"""NOVA-KV vector encoding for synchronous prefill and decode."""
 
 import torch
 from vllm.triton_utils import tl, triton

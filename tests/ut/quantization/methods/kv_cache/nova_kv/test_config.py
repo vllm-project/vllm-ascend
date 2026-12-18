@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
 import json
-from copy import copy
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +14,8 @@ from vllm_ascend.quantization.methods.kv_cache.nova_kv.codebook import weight_id
 
 @pytest.fixture
 def config(tmp_path, monkeypatch):
+    monkeypatch.setattr(nova_config, "HAS_TRITON", True)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang", SimpleNamespace(HAS_TILELANG=True))
     monkeypatch.setattr(nova_config, "enable_sp", lambda config: False)
     monkeypatch.setattr(nova_config, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda cap: True))
     (tmp_path / "nova_kv").mkdir()
@@ -101,25 +103,45 @@ def test_unsupported_hardware(config, monkeypatch):
         nova_config.validate_nova_kv(config)
 
 
+@pytest.mark.parametrize("triton,tilelang", [(False, True), (True, False)])
+def test_missing_operators_fail_at_startup(config, monkeypatch, triton, tilelang):
+    monkeypatch.setattr(nova_config, "HAS_TRITON", triton)
+    monkeypatch.setattr(sys.modules["vllm_ascend.ops.tilelang"], "HAS_TILELANG", tilelang)
+    with pytest.raises(ValueError, match="Triton and Ascend TileLang"):
+        nova_config.validate_nova_kv(config)
+
+
 def test_no_partial_quantization(config):
     config.cache_config.kv_cache_dtype_skip_layers = ["1"]
     with pytest.raises(ValueError, match="skipped"):
         nova_config.validate_nova_kv(config)
-    config.cache_config.kv_cache_dtype_skip_layers = []
-    config.quant_config = SimpleNamespace(enable_c8_quant=True)
-    with pytest.raises(ValueError, match="C8"):
+
+
+@pytest.mark.parametrize("flag", ["enable_c8_quant", "enable_fa_quant", "enable_qfa_int8_quant"])
+def test_no_second_attention_quantizer(config, flag):
+    config.quant_config = SimpleNamespace(**{flag: True})
+    with pytest.raises(ValueError, match="another attention quantizer"):
         nova_config.validate_nova_kv(config)
 
 
-def test_draft_configuration(config):
-    config.speculative_config = SimpleNamespace(method="ngram")
-    with pytest.raises(ValueError, match="Qwen MTP"):
+@pytest.mark.parametrize("method", ["mtp", "ngram"])
+def test_no_speculative_decoding(config, method):
+    config.speculative_config = SimpleNamespace(method=method)
+    with pytest.raises(ValueError, match="speculative decoding"):
         nova_config.validate_nova_kv(config)
-    config.speculative_config = SimpleNamespace(method="mtp", kv_cache_dtype=None)
+
+
+def test_decode_capture_uses_resolved_buckets(config):
+    compilation = config.compilation_config
+    compilation.cudagraph_capture_sizes = [1, 64]
+    # Eager execution ignores graph sizes.
     nova_config.validate_nova_kv(config)
-    config.speculative_config.kv_cache_dtype = NOVA_KV_CACHE_DTYPE
-    with pytest.raises(ValueError, match="BF16 MTP"):
+    compilation.cudagraph_mode.name = "FULL_DECODE_ONLY"
+    with pytest.raises(ValueError, match="capture sizes"):
         nova_config.validate_nova_kv(config)
+    compilation.decode_cudagraph_capture_request_sizes = [1, 4, 32]
+    nova_config.validate_nova_kv(config)
+    assert nova_config.decode_capture_sizes(config) == (1, 4, 32)
 
 
 def test_local_directory_required(config):
@@ -128,8 +150,25 @@ def test_local_directory_required(config):
         nova_config.validate_nova_kv(config)
 
 
+def test_modelslim_cannot_fall_back_to_legacy_bf16(config):
+    config.model_config.quantization = "ascend"
+    with pytest.raises(ValueError, match="quant_model_description.json"):
+        nova_config.validate_nova_kv(config)
+
+
+@pytest.mark.parametrize(
+    "field,recipe", [("kv_cache_type", "C8"), ("model.layers.1.self_attn.quant_type", "QK_INT8_DYNAMIC_V_INT8")]
+)
+def test_checkpoint_has_kv_recipe(config, tmp_path, field, recipe):
+    description = {"q_proj.weight": "W8A8_DYNAMIC", field: recipe}
+    (tmp_path / "quant_model_description.json").write_text(json.dumps(description))
+    with pytest.raises(ValueError, match="KV/FA quantization recipe"):
+        nova_config.validate_nova_kv(config)
+
+
 @pytest.mark.parametrize("method", ["W8A8", "W8A8_DYNAMIC"])
 def test_require_matching_quantized_weights(config, tmp_path, method):
+    config.model_config.quantization = "ascend"
     (tmp_path / "quant_model_description.json").write_text(json.dumps({"q_proj.weight": method}))
     weights = tmp_path / "model.safetensors"
     weights.write_bytes(b"quantized")
@@ -163,13 +202,10 @@ def test_manifest_checks(config, tmp_path):
         nova_config.validate_nova_kv(config)
 
 
-def test_draft_cache_does_not_mutate_target(config):
-    config.cache_config.kv_cache_layout = "LBNHC"
-    config.additional_config = {"enable_flashcomm1": False}
-    draft = copy(config)
-    nova_config.configure_nova_kv_draft(config, draft)
-    assert draft.cache_config.cache_dtype == "bfloat16"
-    assert draft.cache_config.kv_cache_layout == "LBNHC"
-    assert draft.additional_config == {"enable_flashcomm1": False}
-    assert config.cache_config.cache_dtype == NOVA_KV_CACHE_DTYPE
-    nova_config.validate_nova_kv(draft)
+def test_full_attention_layer_coverage(config):
+    text = config.model_config.hf_text_config
+    text.layer_types = None
+    text.full_attention_interval = 2
+    text.num_hidden_layers = 4
+    with pytest.raises(ValueError, match="missing.*layer_03.pt"):
+        nova_config.validate_nova_kv(config)

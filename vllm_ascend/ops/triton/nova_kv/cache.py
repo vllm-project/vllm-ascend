@@ -5,6 +5,44 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
+def _validate_planes(plane, scales, index):
+    """Validate the two views before passing raw page addresses to Triton."""
+    if plane.ndim != 4 or scales.ndim != 4:
+        raise ValueError("Invalid NOVA-KV history layout")
+    pages, heads, groups, page = plane.shape
+    channels = scales.shape[2]
+    if (
+        page < 1
+        or groups not in (64, 128)
+        or plane.dtype != torch.uint8
+        or scales.dtype != torch.bfloat16
+        or plane.device != scales.device
+        or scales.shape != (pages, heads, channels, page)
+        or not 0 <= index < channels
+        or plane.stride()[1:] != (groups * page, page, 1)
+        or scales.stride()[1:] != (channels * page, page, 1)
+        or plane.stride(0) < heads * groups * page
+        or scales.stride(0) < heads * channels * page
+    ):
+        raise ValueError("Invalid NOVA-KV history layout")
+
+
+def _validate_history(plane, scales, table, centers, index, start, stop):
+    _validate_planes(plane, scales, index)
+    _, heads, groups, page = plane.shape
+    if table.ndim != 1 or start < 0 or stop <= start or stop > table.numel() * page:
+        raise ValueError("Invalid NOVA-KV history interval")
+    if (
+        table.dtype not in (torch.int32, torch.int64)
+        or table.device != plane.device
+        or centers.shape != (heads, groups, 256, 4)
+        or centers.dtype != torch.float16
+        or centers.device != plane.device
+        or not centers.is_contiguous()
+    ):
+        raise ValueError("Invalid NOVA-KV history layout")
+
+
 @triton.jit
 def _write_vector(
     CODES,
@@ -36,8 +74,16 @@ def _write_vector(
 
 
 def write_vector(plane, scales, slots, codes, rms, index, *, clear_last=False):
+    _validate_planes(plane, scales, index)
     rows, heads, groups = codes.shape
-    if slots.numel() != rows or not slots.is_contiguous() or rms.shape != (rows, heads):
+    if (
+        slots.numel() != rows
+        or slots.dtype not in (torch.int32, torch.int64)
+        or codes.dtype != torch.uint8
+        or rms.dtype != torch.float32
+        or rms.shape != (rows, heads)
+        or any(t.device != plane.device or not t.is_contiguous() for t in (slots, codes, rms))
+    ):
         raise ValueError("Expected one contiguous slot per token and one RMS per vector")
     if plane.shape[1:3] != (heads, groups) or not 0 <= index < scales.shape[2] - int(clear_last):
         raise ValueError("Invalid NOVA-KV cache component")
@@ -93,11 +139,8 @@ def _read_vector(
 
 def read_vector(plane, scales, table, centers, index, start, stop):
     """Decode only the requested prefix tile, in the transformed space."""
+    _validate_history(plane, scales, table, centers, index, start, stop)
     _, heads, groups, page = plane.shape
-    if table.ndim != 1 or start < 0 or stop <= start or stop > table.numel() * page:
-        raise ValueError("Invalid NOVA-KV history interval")
-    if centers.shape != (heads, groups, 256, 4) or not 0 <= index < scales.shape[2]:
-        raise ValueError("Invalid NOVA-KV history layout")
     output = torch.empty((stop - start, heads, groups * 4), device=plane.device, dtype=torch.bfloat16)
     _read_vector[(stop - start, heads)](
         plane.data_ptr(),
@@ -169,13 +212,10 @@ def _read_history(
 
 def read_history(plane, scales, table, centers, index, start, stop):
     """Gather a whole page at a time and emit contiguous TND for prefill FIA."""
+    _validate_history(plane, scales, table, centers, index, start, stop)
     _, heads, groups, page = plane.shape
-    if start % 128 or page % 128 or groups % 16:
+    if start % 128 or page % 128:
         return read_vector(plane, scales, table, centers, index, start, stop)
-    if table.ndim != 1 or start < 0 or stop <= start or stop > table.numel() * page:
-        raise ValueError("Invalid NOVA-KV history interval")
-    if centers.shape != (heads, groups, 256, 4) or not centers.is_contiguous():
-        raise ValueError("Invalid NOVA-KV history layout")
     count = stop - start
     output = torch.empty((count, heads, groups * 4), device=plane.device, dtype=torch.bfloat16)
     _read_history[(triton.cdiv(count, 128), heads, groups // 16)](

@@ -45,13 +45,24 @@ def _reference(query, mean, views, books, table, starts, ends):
     return torch.stack(outputs), torch.stack(lses)
 
 
-@pytest.mark.parametrize(
-    "batch,heads,pipelined", [(1, 2, False), (4, 2, False), (1, 2, True), (4, 2, True), (1, 1, True)]
-)
-@pytest.mark.parametrize("padded", [False, True])
-def test_paged_attention_and_dynamic_graph_replay(batch, heads, pipelined, padded):
-    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecodeKernel
-    from vllm_ascend.quantization.methods.kv_cache.nova_kv.codebook import GQACodebooks
+@pytest.fixture
+def workspace():
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    torch.npu.set_device(0)
+    reset_workspace_manager()
+    init_workspace_manager(torch.device("npu", 0))
+    try:
+        yield
+    finally:
+        reset_workspace_manager()
+
+
+@pytest.mark.parametrize("batch,heads,padded", [(1, 2, False), (4, 2, True)])
+def test_paged_attention_and_dynamic_graph_replay(workspace, batch, heads, padded):
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+
+    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
 
     torch.manual_seed(9413)
     device = torch.device("npu:0")
@@ -85,19 +96,15 @@ def test_paged_attention_and_dynamic_graph_replay(batch, heads, pipelined, padde
     mean = torch.randn((batch, heads, groups), device=device).mul_(0.1)
     starts = torch.full((batch,), 64, dtype=torch.int32, device=device)
     ends = torch.full_like(starts, 700)
-    work = NovaKVDecodeKernel(
-        768, heads, groups, views, table, device, batch=batch, split_tokens=512, pipelined=pipelined
-    )
-    kernel_books = books
-    if pipelined:
-        generic = NovaKVDecodeKernel(768, heads, groups, views, table, device, batch=batch, split_tokens=512)
-        eye = torch.eye(256, device=device).expand(heads, -1, -1)
-        kv = GQACodebooks.from_tensors(torch.zeros(heads, 256, device=device), eye, eye, eye, *books.chunk(2))
-        kernel_books = kv.pack_decode_planes()
-    work(query, mean, views, kernel_books, table, starts, ends)
+    work = NovaKVDecode(768, batch, heads, groups, device, 1 / 16)
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        work.register_warmup(views, (batch,))
+    registry.warmup()
+    # First launch during capture must use the warmed keys and reserved storage.
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        output, lse = work(query, mean, views, kernel_books, table, starts, ends)
+        output, lse = work(query, mean, views, books, table, starts, ends)
     for end in (700, 513, 512, 257, 129, 128, 65, 64, 0):
         query.normal_(0, 0.3)
         ends.fill_(end)
@@ -107,12 +114,6 @@ def test_paged_attention_and_dynamic_graph_replay(batch, heads, pipelined, padde
             ends[-1] = 64
         graph.replay()
         torch.npu.synchronize()
-        if pipelined:
-            # A dense tolerance alone misses small rounding changes amplified
-            # by later layers. Both kernels must reconstruct and reduce alike.
-            baseline, baseline_lse = generic(query, mean, views, books, table, starts, ends)
-            torch.testing.assert_close(output, baseline, rtol=0, atol=0)
-            torch.testing.assert_close(lse, baseline_lse, rtol=0, atol=0)
         expected, expected_lse = _reference(query, mean, views, books, table, starts.cpu(), ends.cpu())
         torch.testing.assert_close(output.cpu(), expected, atol=3e-4, rtol=5e-3)
         torch.testing.assert_close(lse.cpu(), expected_lse, atol=1e-5, rtol=1e-5)
