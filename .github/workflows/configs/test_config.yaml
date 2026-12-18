@@ -74,6 +74,66 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
     - tests/e2e/pull_request/one_card/test_mistral_large4.py
     - tests/e2e/pull_request/two_card/test_mistral_large4.py
+    # Single-card operators that require Ascend 950.
+    - tests/e2e/pull_request/two_card/ops/test_deepseek_v41_mega_mhc_a5.py
+    - tests/e2e/pull_request/two_card/ops/test_gmm_swiglu_oai_mx_quant.py
+    - tests/e2e/pull_request/two_card/ops/test_grouped_matmul_situ_quant.py
+    - tests/e2e/pull_request/two_card/ops/test_hy4_kv_quant_sparse_flash_attention.py
+    - tests/e2e/pull_request/two_card/ops/test_indexer_region_score.py
+    - tests/e2e/pull_request/two_card/ops/test_sparse_flash_attention.py
+    - tests/e2e/pull_request/two_card/ops/test_swiglu_group_quant_mxfp_tail.py
+    - tests/e2e/pull_request/two_card/ops/tilelang/test_candidate_block_max.py
+    - tests/e2e/pull_request/two_card/ops/tilelang/test_candidate_compact_lengths.py
+    - tests/e2e/pull_request/two_card/ops/tilelang/test_restore_candidate_indices.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_build_window_indices.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_dsv41_flashmla_prefill.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_c8_sparse_attention.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_build_reuse_indices.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_compact_c8_rows.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_dual_rms_concat.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_gated_residual.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_paged_c8_attention.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_rounded_add_rms_norm.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_engram_gate.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_engram_hash.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_engram_lookup.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_gate_dynamic_mx_quant.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_gather_paged_field.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_indexpool_scores.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_native_ihc.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_native_model.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_select_indexpool.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hy4_write_c8_rows.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_minimax_qknorm_rope_cache_fp8.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_msa_m3_index_topk.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_packed_cache_slot_mapping.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_paged_mqa_rows.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_quantize_mxfp4_indexer.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_union_cache.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_step5_append_current_region.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_step5_fused_add_rms_norm.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_step5_fused_qknorm_rope.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_step5_gated_scale.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_step5_indexer_qkz_norm_rope.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_step5_summary_update.py
+    # Mixed files also contain A5-only cases. Keep their default A3 routing.
+    - tests/e2e/pull_request/two_card/ops/test_add_rms_norm_bias.py
+    - tests/e2e/pull_request/two_card/ops/test_hisparse_resolve_residency.py
+    - tests/e2e/pull_request/two_card/ops/test_kv_quant_sparse_flash_attention_vllm.py
+    - tests/e2e/pull_request/two_card/ops/test_moe_gating_top_k_hash.py
+    - tests/e2e/pull_request/two_card/ops/test_quant_lightning_indexer_v2.py
+    - tests/e2e/pull_request/two_card/ops/test_scatter_nd_update_sk.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_dcp_a2a.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_engram_gate.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_engram_host_lookup.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_engram_offload_lookup.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_glm5next_cann_keypool.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_hisparse.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_kda_state_copy_integration.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_minimax_m3_sparse_attn.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_ple_quant_lookup.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_qsa.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_rope.py
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -138,6 +198,94 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
+  # These single-card kernels require Ascend 950 instead of the default A3 pool.
+  tests/e2e/pull_request/two_card/ops/test_deepseek_v41_mega_mhc_a5\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/test_gmm_swiglu_oai_mx_quant\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/test_grouped_matmul_situ_quant\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/test_hy4_kv_quant_sparse_flash_attention\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/test_indexer_region_score\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/test_sparse_flash_attention\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/test_swiglu_group_quant_mxfp_tail\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/tilelang/test_candidate_block_max\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/tilelang/test_candidate_compact_lengths\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/tilelang/test_restore_candidate_indices\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_build_window_indices\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_dsv41_flashmla_prefill\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_c8_sparse_attention\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_build_reuse_indices\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_compact_c8_rows\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_dual_rms_concat\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_gated_residual\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_paged_c8_attention\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_rounded_add_rms_norm\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_engram_gate\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_engram_hash\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_engram_lookup\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_gate_dynamic_mx_quant\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_gather_paged_field\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_indexpool_scores\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_native_ihc\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_native_model\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_select_indexpool\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_hy4_write_c8_rows\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_minimax_qknorm_rope_cache_fp8\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_msa_m3_index_topk\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_packed_cache_slot_mapping\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_paged_mqa_rows\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_quantize_mxfp4_indexer\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_union_cache\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_step5_append_current_region\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_step5_fused_add_rms_norm\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_step5_fused_qknorm_rope\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_step5_gated_scale\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_step5_indexer_qkz_norm_rope\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_step5_summary_update\.py$:
+    default: a5-4
+  # These two files use the historical _v310 suffix for 310P-only kernels.
+  tests/e2e/pull_request/two_card/ops/test_causal_conv1d_v310\.py$:
+    default: 310p-2
+  tests/e2e/pull_request/two_card/ops/test_recurrent_gated_delta_rule_v310\.py$:
+    default: 310p-2
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two devices on the smallest available A5 runner.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
