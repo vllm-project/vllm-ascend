@@ -199,6 +199,8 @@ class HardwareCapability(Enum):
     NPUGRAPH_EX = auto()
     # Use ``torch_npu.npu_top_k_top_p`` for sampling instead of pytorch fallback.
     NPU_TOP_K_TOP_P = auto()
+    # Use Ascend 3-level zero-sort pyramid Triton top-k/top-p kernel on A2/A3/A5.
+    TRITON_TOPK_TOPP_PYRAMID = auto()
     # Allow shared paged-attention decode when graph mode, shape, and model checks pass.
     PAGED_ATTENTION = auto()
     # Use eight-row Qwen4Exp HC gate-mix tiles for large prefill batches.
@@ -474,6 +476,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,
+                HardwareCapability.TRITON_TOPK_TOPP_PYRAMID,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
                 # quant paths (arch22 kernel, e.g.
@@ -510,6 +513,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
+                HardwareCapability.TRITON_TOPK_TOPP_PYRAMID,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
             },
         ),
@@ -592,6 +596,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,
                     HardwareCapability.GRAPH_NORM_QUANT_FUSION,
                     HardwareCapability.LOCAL_KV_COMM_RESOURCE,
+                    HardwareCapability.TRITON_TOPK_TOPP_PYRAMID,
                     HardwareCapability.LORA_CUSTOM_OPS,
                     HardwareCapability.MC2_HIERARCHY_COMM,
                     HardwareCapability.MLA_FLASH,
