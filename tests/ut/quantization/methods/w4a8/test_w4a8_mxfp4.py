@@ -387,26 +387,6 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
                 self.assertIs(current, original)
                 torch.testing.assert_close(current, target)
 
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
-    def test_direct_reload_reuses_padded_scale_storage(self, mock_use_cann_megamoe, mock_vllm):
-        layer = self._make_moe_layer()
-        layer.w2_weight_scale = nn.Parameter(torch.zeros(8, 128, 9, dtype=torch.uint8), requires_grad=False)
-        scale = layer.w2_weight_scale
-        scale._ckpt = object()
-        self.scheme.process_weights_after_loading(layer)
-        ptr = scale.data_ptr()
-        # Restore the checkpoint view over the first 9/10 of the allocation.
-        scale.data = scale.data.transpose(1, 2).flatten()[: 8 * 128 * 9].view(8, 128, 9)
-        scale.fill_(17)
-        layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2).flatten(2)
-        del layer._already_called_process_weights_after_loading
-        self.scheme.process_weights_after_loading(layer)
-        self.assertEqual(layer.w2_weight_scale.data_ptr(), ptr)
-        actual = scale.transpose(1, 2).reshape(8, 128, 10)
-        self.assertTrue(torch.all(actual[..., :9] == 17))
-        self.assertTrue(torch.all(actual[..., 9] == 0))
-
     @staticmethod
     def _make_moe_layer():
         layer = nn.Module()

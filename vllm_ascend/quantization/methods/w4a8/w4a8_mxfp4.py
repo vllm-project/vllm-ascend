@@ -22,7 +22,6 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
@@ -387,10 +386,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             # (e.g. moe_intermediate_size=2304, group_size=32, tp_size=8 -> 9 groups).
             # The runtime consumes scale groups in pairs, so append one zero group;
             # the weight columns it would correspond to are already out of range.
-            # On direct reload the unpadded view still owns the original
-            # padded allocation. Reuse it to keep the graph's scale pointer.
-            padded = torch.nn.functional.pad(layer.w2_weight_scale.data, (0, 1), mode="constant", value=0)
-            replace_parameter(layer, "w2_weight_scale", padded)
+            layer.w2_weight_scale.data = torch.nn.functional.pad(
+                layer.w2_weight_scale.data, (0, 1), mode="constant", value=0
+            )
             k += 1
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g, n, k // 2, 2)
 
