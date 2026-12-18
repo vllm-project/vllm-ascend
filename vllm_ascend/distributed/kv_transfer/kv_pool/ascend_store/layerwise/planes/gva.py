@@ -101,17 +101,10 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._wait_for_ssd_prefetch = self.use_scheduler_lookup and memcache_meta_prefetch_configured()
         self._ssd_pending: dict[str, _ProbeState] = {}
-        self._ssd_probe_client = None
-        if self._wait_for_ssd_prefetch and self.enable_lookup:
-            assert self.layerwise_backend is not None
-            self._ssd_probe_client = self.layerwise_backend.create_scheduler_client(vllm_config.parallel_config)
 
     def close_lookup_resources(self) -> None:
         for request_id in list(self._ssd_pending):
             self._finish_probe(request_id)
-        if self._ssd_probe_client is not None:
-            self._ssd_probe_client.close()
-            self._ssd_probe_client = None
 
     def _get_scheduler_key_info(self, keys: list[str]) -> list[Any] | None:
         if self._wait_for_ssd_prefetch:
@@ -126,12 +119,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         # A late remove could consume another request's reference after expiry.
         if time.monotonic() >= state.deadline - _SSD_WAIT_SECONDS + LAYERWISE_READ_LEASE_TTL_MS / 1000:
             return
-        try:
-            status = self._ssd_probe_client.batch_remove_lease(release)
-            if status != 0:
-                logger.warning("MemCache probe release returned %s for %d keys", status, len(release))
-        except Exception:
-            logger.warning("MemCache probe release failed for %d keys", len(release), exc_info=True)
+        self._release_scheduler_read_keys(release)
 
     def _finish_probe(self, request_id: str) -> None:
         state = self._ssd_pending.pop(request_id, None)
@@ -139,16 +127,34 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
             self._release_probe_keys(state, state.held)
 
     def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
-        try:
+        if not self._ssd_pending:
             return super()._prepare_scheduler_read_lease(metadata)
+
+        now = time.monotonic()
+        for state in self._ssd_pending.values():
+            if state.held and now >= state.deadline:
+                self._release_probe_keys(state, state.held)
+
+        # Transfer exactly one reference per public key from admitted requests.
+        owners: dict[str, _ProbeState] = {}
+        for request in metadata.requests:
+            state = self._ssd_pending.get(request.req_id)
+            if state is not None:
+                for key in state.held:
+                    if key not in owners or state.deadline < owners[key].deadline:
+                        owners[key] = state
+        try:
+            held_since = {key: state.deadline - _SSD_WAIT_SECONDS for key, state in owners.items()}
+            lease = self._build_scheduler_read_lease(metadata, held_since)
+            if lease is not None:
+                for key in lease.key_gva_map:
+                    if key in owners:
+                        owners[key].held.remove(key)
+            return lease
         finally:
-            # The formal client now owns successful pins. Workers resolve any missing keys.
+            # Release duplicates, unused keys and pins without a valid address.
             for request in metadata.requests:
                 self._finish_probe(request.req_id)
-            now = time.monotonic()
-            for state in self._ssd_pending.values():
-                if state.held and now >= state.deadline:
-                    self._release_probe_keys(state, state.held)
 
     def _ssd_prefetch_pending(self, state: _ProbeState, required: set[str]) -> bool:
         self._release_probe_keys(state, state.held - required)
@@ -164,10 +170,10 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
             for key, info in zip(keys, infos, strict=True)
             if info is not None and info.size() > 0 and ssd_media_type in info.type_list()
         ]
-        if not ssd_keys or self._ssd_probe_client is None:
+        if not ssd_keys:
             return False
 
-        results = self._ssd_probe_client.batch_add_lease(ssd_keys, LAYERWISE_READ_LEASE_TTL_MS)
+        results = self.store_scheduler.batch_add_lease(ssd_keys, LAYERWISE_READ_LEASE_TTL_MS)
         if results is None or len(results) != len(ssd_keys):
             return False
         state.held.update(key for key, status in zip(ssd_keys, results, strict=True) if status == 0)
