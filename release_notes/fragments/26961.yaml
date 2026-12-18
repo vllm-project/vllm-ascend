@@ -1,0 +1,9 @@
+pr: 26961
+entries:
+  - category: performance
+    text: >-
+      Added an Ascend-native zero-gather Triton kernel (`ascend_dflash2_grouped_conv`)
+      for DFlash2 two-tap grouped convolution and wired `DFlashGroupedConv._convolve`
+      to use it with automatic fallback. Eliminates scalar indirect gather on Ascend
+      vector cores with bitwise parity (`0.0` max abs diff) and `8.0x-22.2x` in-graph
+      kernel speedup on Atlas A3.
