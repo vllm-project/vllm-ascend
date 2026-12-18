@@ -311,7 +311,7 @@ def test_graph_provider_selects_maskless_single_token_decode():
 
 def test_graph_provider_selects_maskless_for_single_token_draft_decode():
     # Draft-model metadata is DecodeOnly with one query token, so it takes the
-    # same maskless replay path as any other single-token DecodeOnly batch.
+    # same maskless replay path as any other single-token batch.
     metadata = _make_metadata(AscendAttentionState.DecodeOnly, query_len=1)
     provider = FIAParamProvider("layer", None, is_draft_model=True)
 

@@ -831,7 +831,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         # adaptive-verification batches, chunked prefill). Capture keeps a
         # static right-aligned causal mask (sparse_mode=3), which is valid for
         # every replay shape. FIAParamProvider.resolve may select maskless
-        # parameters for single-token DecodeOnly replay; skipping the mask at
+        # parameters for single-token replay; skipping the mask at
         # capture would corrupt multi-token replay and spec-decode acceptance
         # rates (test_dynamic dspark/dflash, cf. #17948).
         query = torch.randn(2, 8, 64)

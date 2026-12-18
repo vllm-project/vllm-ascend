@@ -502,9 +502,9 @@ class FIAParamProvider:
         # Replay-time mask choice (cf. PR #17682 review, issue #16889):
         # Capture keeps the right-aligned causal mask (sparse_mode=3), so
         # multi-token replay shapes retain a valid mask. For genuine
-        # single-token DecodeOnly batches causal masking is implicit, so
-        # replay can select maskless parameters (atten_mask=None,
-        # sparse_mode=0) to avoid redundant mask construction.
+        # single-token batches (max_query_len == 1, non-sliding-window),
+        # causal masking is implicit, so replay can select maskless parameters
+        # (atten_mask=None, sparse_mode=0) to avoid redundant mask construction.
         # Sliding-window and multi-token replays (speculative-decode
         # verification, draft expansion, chunked prefill) keep the mask.
         if self.sliding_window is None and getattr(metadata, "max_query_len", 0) == 1:
