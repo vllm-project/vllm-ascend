@@ -1,0 +1,7 @@
+pr: 27104
+entries:
+  - category: feature
+    text: >-
+      Ascend decode instances can now combine HiSparse with pipeline parallelism,
+      including unequal stage partitions, on supported verified vLLM versions.
+      Each sparse stage must have a nonempty cache allocation.
