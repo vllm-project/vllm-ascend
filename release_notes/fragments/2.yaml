@@ -1,0 +1,11 @@
+pr: 2
+entries:
+  - category: performance
+    hardware: [A3]
+    text: >-
+      Qwen DFlash2 on Ascend A3 now loads one convolution coefficient per
+      16 channels for BF16 drafts with two taps, eight query tokens per request
+      and a hidden size divisible by 1,024.
+      In a single-card Qwen3.8-27B-DFlash2 microbenchmark at 32 requests,
+      median grouped convolution time fell from 607.81 to 14.94 microseconds.
+      When upgrading in place, use a fresh `VLLM_CACHE_ROOT` to recompile cached draft graphs.

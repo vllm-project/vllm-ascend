@@ -31,6 +31,7 @@ from torch import nn
 from vllm.config import AttentionConfig, CacheConfig, ParallelConfig, SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 
+from vllm_ascend.models import qwen3_dflash2 as dflash2
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer, DFlashQwen3DecoderLayer
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
@@ -174,6 +175,24 @@ def test_decoder_layer_prefers_num_query_tokens_when_available(
         vllm_cfg, layer_cfg = _make_cfg(7, top_flag=True, subpath="dflash2.config", cls_name="DFlash2SpeculatorConfig")
         layer = DFlash2Qwen3DecoderLayer(vllm_cfg, config=layer_cfg, layer_idx=0)
     assert layer.attention_conv.block_size == layer.mlp_conv.block_size == num_query_tokens
+
+
+@pytest.mark.parametrize(
+    "target_type,device,expected",
+    [("qwen3_5_text", "A3", True), ("qwen3", "A5", False), ("llama", "A3", False)],
+)
+def test_qwen_dflash2_grouped_conv_dispatch(monkeypatch, target_type, device, expected):
+    _patch_deps(monkeypatch)
+    cfg, draft = _make_cfg(7, subpath="dflash2.config", cls_name="DFlash2SpeculatorConfig")
+    cfg.speculative_config.target_model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type=target_type))
+    monkeypatch.setattr(dflash2, "get_ascend_device_type", lambda: getattr(dflash2.AscendDeviceType, device))
+    layer = DFlash2Qwen3DecoderLayer(cfg, config=draft, layer_idx=0)
+    monkeypatch.setattr(dflash2, "ascend_grouped_conv", lambda x, *args: x + 1)
+    monkeypatch.setattr(dflash2, "dflash2_grouped_conv", lambda x, *args: x)
+    x = torch.zeros(8, 8)
+    for conv in (layer.attention_conv, layer.mlp_conv):
+        hidden, delta = conv.prepare(x)
+        torch.testing.assert_close(conv.finish(hidden, delta), x + 2 * int(expected))
 
 
 def test_decoder_layer_query_width_validation_and_missing_draft_fallback(
