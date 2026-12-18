@@ -17,7 +17,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 _QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 
 if _QWEN4_RL_ALIGNMENT:
-    import q4_capped_textgr
+    from vllm_ascend.qwen4_alignment import q4_capped_textgr
 from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual

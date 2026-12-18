@@ -244,7 +244,7 @@ class ModelWithContext(nn.Module):
             try:
                 if self.device_metadata is not None:
                     self.device_metadata.begin_forward()
-                from q4_dense_decode import decode_scope
+                from vllm_ascend.qwen4_alignment.q4_dense_decode import decode_scope
                 token = decode_scope.set({})
                 try:
                     return self.original_model(*args, **kwargs)

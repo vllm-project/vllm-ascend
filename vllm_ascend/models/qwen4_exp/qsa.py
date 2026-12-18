@@ -1268,7 +1268,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         if _QWEN4_RL_ALIGNMENT:
             if batches is None and key_cache.dtype == torch.bfloat16 and compact_indices.shape[1] == 515:
-                from q4_gbsa import ordered_qsa
+                from vllm_ascend.qwen4_alignment.q4_gbsa import ordered_qsa
                 assert not getattr(attn_metadata, "pcp_full_graph", False)
                 is_fg = bool(
                     _qsa_full_graph_replay.get()
@@ -1280,8 +1280,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                         and not layer.indexer.skip_topk and cu is not None
                         and compact_indices.shape[1] == 515 and isinstance(bound, int) and bound > 0
                         and cu.numel() == seq_lens.numel() + 1 and attn_metadata.block_table.shape[0] == seq_lens.numel()):
-                    from q4_gbsa import qsa_gbsa_attention as aligned_gbsa_attention
-                    from q4_sparse_attention import sparse_rows
+                    from vllm_ascend.qwen4_alignment.q4_gbsa import qsa_gbsa_attention as aligned_gbsa_attention
+                    from vllm_ascend.qwen4_alignment.q4_sparse_attention import sparse_rows
                     if not getattr(self, "_q4_packed_prefill_reported", False):
                         self._q4_packed_prefill_reported = True
                         logger.info("Q4_PACKED_STABLE_PREFILL rows=%s requests=%s bound=%s", num_tokens, seq_lens.numel(), bound)
@@ -1289,9 +1289,9 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     table = attn_metadata.block_table[:, :(bound + 127) // 128]
                     groups = getattr(attn_metadata, "q4_prefill_rows", None)
                     if groups is not None:
-                        from q4_prefill_rows import run_groups
+                        from vllm_ascend.qwen4_alignment.q4_prefill_rows import run_groups
                         if num_tokens < 256 and groups[0] is not None:
-                            from q4_gbsa import _ordered_qsa_gbsa
+                            from vllm_ascend.qwen4_alignment.q4_gbsa import _ordered_qsa_gbsa
                             _ordered_qsa_gbsa(q,key_cache,value_cache,compact_indices,table,r,p,seq_lens,out,dense_only=True)
                             groups=(None,groups[1],groups[2])
                         return run_groups(groups,q,key_cache,value_cache,compact_indices,table,p,out)
@@ -1301,36 +1301,36 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     if bound > 2048:
                         sparse_rows(q, key_cache, value_cache, compact_indices, table, r, p, seq_lens, out)
                     return out
-                from q4_dense_decode import decode_scope, dense_decode
+                from vllm_ascend.qwen4_alignment.q4_dense_decode import decode_scope, dense_decode
                 bank = decode_scope.get()
                 if (bank is not None and is_fg and num_tokens > 0 and not layer.indexer.skip_topk
                         and compact_indices.shape[1] == 515 and key_cache.shape[1] == 128):
-                    from q4_sparse_attention import sparse_rows
+                    from vllm_ascend.qwen4_alignment.q4_sparse_attention import sparse_rows
                     q = query[:num_tokens]
                     r, p = token_to_req[:num_tokens], logical_positions[:num_tokens]
                     out = output[:num_tokens]
-                    from q4_decode_classes import long_capture
-                    from q4_decode_classes import capture_key, captured_geometry
+                    from vllm_ascend.qwen4_alignment.q4_decode_classes import long_capture
+                    from vllm_ascend.qwen4_alignment.q4_decode_classes import capture_key, captured_geometry
                     active = capture_key.get()
                     if active is not None and torch.npu.is_current_stream_capturing():
                         captured_geometry.add((active, id(layer)))
                     only_long = long_capture.get()
                     if not only_long:
                         dense_decode(q, key_cache, value_cache, attn_metadata.block_table, r, p, seq_lens, out, bank)
-                    from q4_decode_classes import dense_capture
+                    from vllm_ascend.qwen4_alignment.q4_decode_classes import dense_capture
                     if not dense_capture.get():
                         sparse_rows(q, key_cache, value_cache, compact_indices, attn_metadata.block_table,
                                     r, p, seq_lens, out, compact=True, long_only=only_long)
                     return out
-                from q4_decode_classes import dense_capture
-                from q4_decode_classes import long_capture
+                from vllm_ascend.qwen4_alignment.q4_decode_classes import dense_capture
+                from vllm_ascend.qwen4_alignment.q4_decode_classes import long_capture
                 if long_capture.get() and is_fg and not layer.indexer.skip_topk and compact_indices.shape[1] == 515:
-                    from q4_sparse_attention import sparse_rows
+                    from vllm_ascend.qwen4_alignment.q4_sparse_attention import sparse_rows
                     out = output[:num_tokens]
                     return sparse_rows(query[:num_tokens], key_cache, value_cache, compact_indices, attn_metadata.block_table,
                                        token_to_req[:num_tokens], logical_positions[:num_tokens], seq_lens, out, compact=True, long_only=True)
                 if dense_capture.get() and is_fg and not layer.indexer.skip_topk and compact_indices.shape[1] == 515:
-                    from q4_gbsa import _ordered_qsa_gbsa
+                    from vllm_ascend.qwen4_alignment.q4_gbsa import _ordered_qsa_gbsa
                     return _ordered_qsa_gbsa(
                         query[:num_tokens], key_cache, value_cache, compact_indices,
                         attn_metadata.block_table, token_to_req[:num_tokens],
@@ -1751,14 +1751,14 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         metadata.qsa_request_plan = None
         metadata.qsa_qli_decode = for_capture
         if _QWEN4_RL_ALIGNMENT:
-            from q4_decode_classes import eager_bound
+            from vllm_ascend.qwen4_alignment.q4_decode_classes import eager_bound
             metadata.q4_eager_length_bound = eager_bound.get() or common_attn_metadata.max_seq_len
             # A packed query segment is the causal suffix of its request. Graph
             # padding and PCP sharding can break that relationship.
             if not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
                 n = common_attn_metadata.num_reqs
                 starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
-                from q4_prefill_rows import prompt_spans as scheduler_spans
+                from vllm_ascend.qwen4_alignment.q4_prefill_rows import prompt_spans as scheduler_spans
                 spans = scheduler_spans.get()
                 sparse_prompt = spans is not None and any(start < cut and start+count > 2048
                                                             for start,count,cut in spans)
@@ -1772,8 +1772,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     and all(end > start for start, end in zip(starts, starts[1:]))
                 ):
                     metadata.qsa_request_cu_q = common_attn_metadata.query_start_loc[: n + 1].to(torch.int64)
-                    from q4_prefill_rows import prompt_spans as scheduler_spans
-                    from q4_prefill_rows import make_groups
+                    from vllm_ascend.qwen4_alignment.q4_prefill_rows import prompt_spans as scheduler_spans
+                    from vllm_ascend.qwen4_alignment.q4_prefill_rows import make_groups
                     metadata.q4_prefill_rows = make_groups(scheduler_spans.get(), metadata.num_actual_tokens,
                                                             metadata.qsa_request_cu_q.device)
         if pcp_context is None and (for_capture or full_graph_mode):

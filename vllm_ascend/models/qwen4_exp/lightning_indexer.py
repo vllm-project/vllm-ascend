@@ -414,9 +414,9 @@ def qsa_select_paged_tokens_lightning_v2(
     requests = attn_metadata.seq_lens.shape[0]
     lengths = attn_metadata.seq_lens[:requests]
     if _QWEN4_RL_ALIGNMENT:
-        from q4_decode_classes import dense_capture
+        from vllm_ascend.qwen4_alignment.q4_decode_classes import dense_capture
         if dense_capture.get() and compress_ratio == 4 and token_topk == 2048 and not quant_mode:
-            from q4_dense_decode import decode_scope
+            from vllm_ascend.qwen4_alignment.q4_dense_decode import decode_scope
             bank = decode_scope.get()
             key = ("dense_groups", query.device)
             if bank is None or key not in bank:

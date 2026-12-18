@@ -1355,9 +1355,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         if _QWEN4_RL_ALIGNMENT:
             if (num_prefills and prefill_query_start_loc is not None and prefill_query_start_loc_cpu is not None
                     and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")):
-                from q4_recurrent import prefill_layout
+                from vllm_ascend.qwen4_alignment.q4_recurrent import prefill_layout
                 attn_metadata.q4_recur_layout = prefill_layout(prefill_query_start_loc, int(prefill_query_start_loc_cpu[-1]))
-                from q4_phase_gdn import make_plan, scheduler_spans
+                from vllm_ascend.qwen4_alignment.q4_phase_gdn import make_plan, scheduler_spans
                 spans = scheduler_spans.get()
                 if spans is not None:
                     attn_metadata.q4_phase_plan = make_plan(spans, prefill_query_start_loc_cpu.diff().tolist(),

@@ -256,7 +256,7 @@ class Qwen4ExpPreparedInputAdapter:
                     continue
                 # Skip replay preparation only when this exact graph and layer
                 # were observed using the private geometry during capture.
-                from q4_decode_classes import captured_geometry, replay_key, dense_replay_metadata
+                from vllm_ascend.qwen4_alignment.q4_decode_classes import captured_geometry, replay_key, dense_replay_metadata
                 active = replay_key.get()
                 private = active is not None and (active, id(layer)) in captured_geometry
                 if private and dense_replay_metadata.get() and not _layer_indexer_quant_mode(layer):

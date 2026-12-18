@@ -1214,7 +1214,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     a_non_spec = a_non_spec[num_decode_tokens:]
                     b_non_spec = b_non_spec[num_decode_tokens:]
 
-                from q4_phase_gdn import packet_forward
+                from vllm_ascend.qwen4_alignment.q4_phase_gdn import packet_forward
                 core_attn_out_non_spec = packet_forward(
                     query_non_spec, key_non_spec, value_non_spec, a_non_spec, b_non_spec,
                     prefill_query_start_loc, prefill_state_indices, prefill_has_initial_state,
