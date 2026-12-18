@@ -2434,7 +2434,7 @@ layerwise setting and topology.
     export VLLM_USE_FASTOKENS=1
     export VLLM_PP_LAYER_PARTITION="20,20,20,18"
 
-    vllm serve "$MODEL_PATH" \
+    exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -2545,7 +2545,7 @@ layerwise setting and topology.
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
 
-    vllm serve "$MODEL_PATH" \
+    exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
       --port "$2" \
       --data-parallel-size "$3" \
@@ -4271,7 +4271,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     export LD_LIBRARY_PATH="${MEMCACHE_ROOT}/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}"
     export PYTHONPATH="${PYTHON_LIB_DIR}:${PYTHONPATH:-}"
 
-    vllm serve "$MODEL_PATH" \
+    exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -4389,7 +4389,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     export LD_LIBRARY_PATH="${MEMCACHE_ROOT}/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}"
     export PYTHONPATH="${PYTHON_LIB_DIR}:${PYTHONPATH:-}"
 
-    vllm serve "$MODEL_PATH" \
+    exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
       --port "$2" \
       --data-parallel-size "$3" \
@@ -6234,8 +6234,8 @@ Select the tab that matches your deployment hardware.
     Prefill splits the 78 layers as `20,20,20,18`. DCP spans the eight
     PCP ranks on each Prefill stage and the four TP ranks in each Decode
     engine. Both roles use a KV block size and interleave size of 128.
-    Prefill enables prefix caching and uses one MTP token. Decode disables
-    prefix caching and uses three MTP tokens.
+    Both roles enable prefix caching. Prefill uses one MTP token and
+    Decode uses three.
 
     P0 hosts the Prefill API on port 8000. P1-P3 are headless. Each Decode
     node serves ports 8000 and 8001. The proxy listens on port 1999.
@@ -6296,7 +6296,7 @@ Select the tab that matches your deployment hardware.
     export VLLM_USE_FASTOKENS=1
     export VLLM_PP_LAYER_PARTITION="20,20,20,18"
 
-    vllm serve "$MODEL_PATH" \
+    exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -6411,7 +6411,7 @@ Select the tab that matches your deployment hardware.
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
 
-    vllm serve "$MODEL_PATH" \
+    exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
       --port "$2" \
       --data-parallel-size "$3" \
@@ -6434,7 +6434,7 @@ Select the tab that matches your deployment hardware.
       --max-num-batched-tokens 320 \
       --gpu-memory-utilization 0.92 \
       --enable-chunked-prefill \
-      --no-enable-prefix-caching \
+      --enable-prefix-caching \
       --async-scheduling \
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
