@@ -695,7 +695,7 @@ def test_allgather_token_dispatch_mxfp4_keeps_prequantized_scale():
 )
 def test_allgather_mxfp4_routing_without_scale(tokens, local_experts, scale_alg, expected_mode):
     dispatcher = TokenDispatcherWithAllGather(top_k=8, num_local_experts=local_experts)
-    states = torch.empty(tokens, 4096, dtype=torch.bfloat16, device="meta")
+    states = torch.empty(4128, tokens, dtype=torch.bfloat16, device="meta").T
     dispatch_input = build_token_dispatch_input_fixture(
         hidden_states=states,
         topk_weights=torch.empty(tokens, 8, device="meta"),
@@ -707,7 +707,6 @@ def test_allgather_mxfp4_routing_without_scale(tokens, local_experts, scale_alg,
     module = "vllm_ascend.ops.fused_moe.token_dispatcher"
     scales = torch.empty(0)
     with (
-        patch(f"{module}.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A5)),
         patch(f"{module}.get_ep_group", return_value=SimpleNamespace(rank_in_group=0)),
         patch(f"{module}.get_dynamic_mx_quant_scale_alg", return_value=scale_alg),
         patch(
