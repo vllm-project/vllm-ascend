@@ -54,6 +54,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/update_daily_issue.py
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'

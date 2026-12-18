@@ -68,12 +68,14 @@ jobs:
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_ref || 'main' }}
           fetch-depth: 0
 
       - name: Checkout coverage helper from main
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: main
           path: workflow-src
           fetch-depth: 1
