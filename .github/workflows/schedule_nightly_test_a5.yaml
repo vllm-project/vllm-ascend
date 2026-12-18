@@ -402,7 +402,7 @@ jobs:
     if: >-
       always() &&
       needs.setup-vars.result == 'success' &&
-      needs.multi-node-tests.result != 'skipped' &&
+      needs.multi-node-tests.outputs.cluster_launched == 'true' &&
       needs.setup-vars.outputs.profile_parse == 'true'
     strategy:
       fail-fast: false
@@ -414,7 +414,7 @@ jobs:
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a5${{ inputs.image_tag_suffix }}"
       prefix: nightly-profiling/${{ github.repository }}/${{ github.run_id }}/${{ github.run_attempt }}/multi-node/${{ matrix.vllm_ascend_branch }}-${{ matrix.test_config.name }}
       should_run: >-
-        ${{ needs.parse-trigger.outputs.filter == 'all' ||
+        ${{ (needs.parse-trigger.outputs.filter == 'all' && matrix.test_config['run-on-recipe'] != true) ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name)) }}
     secrets:
       HW_OBS_PROFILE_AK: ${{ secrets.HW_OBS_PROFILE_AK }}
@@ -448,7 +448,7 @@ jobs:
   clear-pre-logs:
     runs-on: linux-aarch64-a5-0
     needs: [multi-node-tests]
-    if: needs.multi-node-tests.result != 'skipped'
+    if: needs.multi-node-tests.outputs.cluster_launched == 'true'
     steps:
       - name: Clear pre-logs on pvc
         env:

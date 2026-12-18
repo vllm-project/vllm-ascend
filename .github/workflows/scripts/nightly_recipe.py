@@ -371,12 +371,20 @@ def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[st
             for key, value in templates[index]["envs"].items()
             if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy", "ld_library_path"}
         }
+        role_env = {key: placeholders.get(value, value) for key, value in env.items()}
+        role_env.update(extra_env)
+        # A self-reference needs the target node's SIT value, not the CI runner's environment.
+        comm_key = "ASCEND_LOCAL_COMM_RES"
+        if role_env.get(comm_key) in ("$ASCEND_LOCAL_COMM_RES", "${ASCEND_LOCAL_COMM_RES}"):
+            resource = templates[index]["envs"].get(comm_key)
+            if not resource or ENV_REFERENCE_PATTERN.fullmatch(resource):
+                raise ValueError(f"Cannot resolve {role} {comm_key} from the SIT template")
+            role_env[comm_key] = resource
         templates[index] = {
             "node_index": index,
             "envs": {
                 **sit_env,
-                **{key: placeholders.get(value, value) for key, value in env.items()},
-                **extra_env,
+                **role_env,
                 "ASCEND_RT_VISIBLE_DEVICES": "${VISIBLE_DEVICES}",
             },
             "server_cmd_template": [placeholders.get(arg, arg) for arg in argv[3:]],

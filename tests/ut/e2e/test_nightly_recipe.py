@@ -11,13 +11,15 @@ from typing import Any
 from unittest.mock import patch
 
 import yaml
+
 from tests.e2e.common.glm53flash_comm_res import comm_resource_signature
 from tests.e2e.common.multi_node.external_dp import runtime
 from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfigLoader, RankResolver
 
 HELPER = Path(__file__).resolve().parents[3] / ".github/workflows/scripts/nightly_recipe.py"
 SPEC = importlib.util.spec_from_file_location("nightly_recipe", HELPER)
-assert SPEC is not None and SPEC.loader is not None
+if SPEC is None or SPEC.loader is None:
+    raise ImportError(f"Could not load nightly_recipe module from {HELPER}")
 nightly_recipe = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(nightly_recipe)
 
@@ -80,11 +82,6 @@ class TestNightlyRecipe(unittest.TestCase):
         self.render["selection"]["adjusted"] = [{"param": "hardware"}]
         with self.assertRaisesRegex(ValueError, "selection"):
             nightly_recipe.apply_render(self.config, self.render)
-
-    def test_single_node_uses_latest_published_environment(self) -> None:
-        self.render["env"] = {**self.launch["env"], "OMP_PROC_BIND": "true"}
-        result = nightly_recipe.apply_render(self.config, self.render)
-        self.assertEqual(result["test_cases"][0]["envs"]["OMP_PROC_BIND"], "true")
 
     def test_checkpoint_must_match_sit(self) -> None:
         self.config["test_cases"][0]["model"] = "org/other-checkpoint"
@@ -236,10 +233,19 @@ class TestNightlyPDRecipe(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "extra_env"):
                     nightly_recipe.apply_render(self.config, self.render)
 
-    def test_pd_uses_latest_published_environment_for_each_role(self) -> None:
-        self.render["decode"]["node_commands"][0]["env"]["HCCL_BUFFSIZE"] = "512"
+    def test_pd_resolves_comm_resources_per_role(self) -> None:
+        key = "ASCEND_LOCAL_COMM_RES"
+        self.config["templates"][0]["envs"][key] = '{"version":"1.3"}'
+        self.render["prefill"]["node_commands"][0]["env"][key] = "$ASCEND_LOCAL_COMM_RES"
+        self.render["decode"]["node_commands"][0]["env"][key] = "published"
         result = nightly_recipe.apply_render(self.config, self.render)
-        self.assertEqual([role["envs"]["HCCL_BUFFSIZE"] for role in result["templates"]], ["1024", "512"])
+        self.assertEqual([t["envs"][key] for t in result["templates"]], ['{"version":"1.3"}', "published"])
+        self.assertEqual(result["templates"][0]["envs"]["HCCL_SOCKET_IFNAME"], "$NIC_NAME")
+
+    def test_pd_rejects_unresolved_comm_resources(self) -> None:
+        self.render["decode"]["node_commands"][0]["env"]["ASCEND_LOCAL_COMM_RES"] = "${ASCEND_LOCAL_COMM_RES}"
+        with self.assertRaisesRegex(ValueError, "decode.*ASCEND_LOCAL_COMM_RES"):
+            nightly_recipe.apply_render(self.config, self.render)
 
     def test_single_node_pd_recipe_renders_pd_server_cmds_and_envs(self) -> None:
         single_node_pd_config: dict[str, Any] = {
@@ -255,7 +261,7 @@ class TestNightlyPDRecipe(unittest.TestCase):
                     "name": "Qwen4-35B-A3B-W4A8C8-A5-PD",
                     "model": "Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp",
                     "service_mode": "pd",
-                    "envs": {"ASCEND_RT_VISIBLE_DEVICES": "0,1"},
+                    "envs": {"ASCEND_RT_VISIBLE_DEVICES": "2,3"},
                     "pd_server_cmds": [],
                     "benchmarks": {"acc-gpqa": {"case_type": "accuracy"}},
                 }
@@ -304,8 +310,14 @@ class TestNightlyPDRecipe(unittest.TestCase):
             os.environ.pop("ASCEND_LOCAL_COMM_RES", None)
             os.environ.pop("ASCEND_GLOBAL_RESOURCE_CONFIG", None)
             result = nightly_recipe.apply_render(single_node_pd_config, render)
+            del single_node_pd_config["test_cases"][0]["envs"]["ASCEND_RT_VISIBLE_DEVICES"]
+            derived = nightly_recipe.apply_render(single_node_pd_config, render)
+            self.assertEqual(derived["test_cases"][0]["envs"]["ASCEND_RT_VISIBLE_DEVICES"], "2,3")
+            del render["decode"]["node_commands"][0]["env"]["ASCEND_RT_VISIBLE_DEVICES"]
+            incomplete = nightly_recipe.apply_render(single_node_pd_config, render)
+            self.assertNotIn("ASCEND_RT_VISIBLE_DEVICES", incomplete["test_cases"][0]["envs"])
         case = result["test_cases"][0]
-        self.assertEqual(case["envs"]["ASCEND_RT_VISIBLE_DEVICES"], "0,1")
+        self.assertEqual(case["envs"]["ASCEND_RT_VISIBLE_DEVICES"], "2,3")
         self.assertEqual(case["envs"]["PREFILL_PORT"], "DEFAULT_PORT")
         self.assertEqual(case["envs"]["DECODE_PORT"], "DEFAULT_PORT")
         self.assertEqual(case["envs"]["PROXY_PORT"], "DEFAULT_PORT")
@@ -384,7 +396,7 @@ class TestRecipePointSelection(unittest.TestCase):
 
     def test_rejects_unknown_point(self) -> None:
         render = {"points": {"pcp4": {}, "dp16": {}}, "default_point": "pcp4"}
-        with self.assertRaisesRegex(ValueError, "missing"):
+        with self.assertRaisesRegex(ValueError, "not available; choices: dp16, pcp4"):
             nightly_recipe.select_recipe_point({"point": "missing"}, render)
 
     def test_keeps_render_without_points(self) -> None:

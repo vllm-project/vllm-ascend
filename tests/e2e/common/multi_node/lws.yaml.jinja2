@@ -135,7 +135,7 @@ spec:
                 name: shared-volume
 {% if recipe_configmap | default("") %}
               - &recipe-scripts-mount
-                mountPath: /root/.cache/tests
+                mountPath: "{{ script_dir | default('/root/.cache/tests') }}"
                 name: pd-recipe
                 readOnly: true
               - &recipe-config-mount

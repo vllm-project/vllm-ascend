@@ -2,6 +2,10 @@ name: 'e2e nightly test multi_node'
 
 on:
   workflow_call:
+    outputs:
+      cluster_launched:
+        description: Whether the multi-node cluster was successfully submitted
+        value: ${{ jobs.e2e.outputs.cluster_launched }}
     inputs:
       soc_version:
         required: true
@@ -188,6 +192,8 @@ permissions:
 
 jobs:
   e2e:
+    outputs:
+      cluster_launched: ${{ steps.launch.outputs.cluster_launched }}
     name: ${{ inputs.run_on_recipe && inputs.name || inputs.config_file_path || inputs.name || inputs.tests }}
     # Stream logs enforces the test-run budget (120 min for scheduled runs,
     # 240 min or 1440 min with AOP for PR runs). The job timeout is the overall
@@ -323,6 +329,7 @@ jobs:
           cp tests/e2e/common/multi_node/external_dp/{external_dp_config,runtime}.py "$recipe_dir/external_dp/"
 
       - name: Launch cluster
+        id: launch
         env:
           SCRIPT_DIR: ${{ steps.prepare-scripts.outputs.script_dir }}
           RUN_ON_RECIPE: ${{ inputs.run_on_recipe }}
@@ -448,6 +455,7 @@ jobs:
 
           python3 -m tools.profiling.capture initialize --root "$LOG_PREFIX/profile_artifact"
           kubectl apply -f ./lws.yaml
+          echo "cluster_launched=true" >> "$GITHUB_OUTPUT"
 
       - name: Wait for pods ready
         run: |
