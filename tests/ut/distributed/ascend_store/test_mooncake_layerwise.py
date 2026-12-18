@@ -106,12 +106,12 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
         self.assertEqual(payload["results"], [30, -1])
 
     def test_key_major_ranges_use_full_object_offsets(self):
-        request = ReqMeta("r1", block_ids=[2], block_hashes=[])
-        request.transfer.save_block_keys = ["key"]
+        request = ReqMeta("r1", block_ids=[2, 3], block_hashes=[])
+        request.transfer.save_block_keys = ["a", "b"]
         task = LayerTransferTask(
             layer_id=1,
             layer_idx_in_group=1,
-            block_ranges=[LayerBlockRange(request, 0, 1)],
+            block_ranges=[LayerBlockRange(request, 0, 2)],
             use_key_major_ranges=True,
         )
         builder = LayerBatchBuilder(make_token_database(), page_size_bytes=60, num_layers=2)
@@ -120,11 +120,13 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
 
         self.assertIsInstance(result, LayerRangeReqMeta)
         assert isinstance(result, LayerRangeReqMeta)
-        self.assertEqual(result.keys, ["key"])
-        self.assertEqual(result.block_ids, [2])
-        self.assertEqual(result.all_buffers, [[3600]])
-        self.assertEqual(result.all_sizes, [[30]])
-        self.assertEqual(result.all_offsets, [[30]])
+        self.assertEqual(result.keys, ["a", "b"])
+        self.assertEqual(result.block_ids, [2, 3])
+        self.assertEqual(result.all_buffers, [[3600], [3900]])
+        self.assertEqual(result.all_sizes, [[30], [30]])
+        self.assertEqual(result.all_offsets, [[30], [30]])
+        self.assertIs(result.all_sizes[0], result.all_sizes[1])
+        self.assertIs(result.all_offsets[0], result.all_offsets[1])
 
     def test_range_metadata_preserves_complete_segments(self):
         buffers, sizes, offsets = [[100], [200]], [[25], [5]], [[1000], [2000]]
@@ -134,12 +136,19 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
 
     def test_range_metadata_omits_zero_segments_and_rejects_invalid_rows(self):
         self.assertEqual(
-            KVTransferThread._normalize_transfer_ranges(["k0"], [[100, 200]], [[0, 25]], [[0, 10]]),
-            ([[200]], [[25]], [[10]]),
+            KVTransferThread._normalize_transfer_ranges(["a", "b"], [[1, 2], [3, 4]], [[0, 7]] * 2, [[0, 9]] * 2),
+            ([[2], [4]], [[7], [7]], [[9], [9]]),
         )
-        for buffers, sizes, offsets in [([], [[1]], [[0]]), ([[100]], [[1, 2]], [[0]]), ([[100]], [[-1]], [[0]])]:
-            with self.subTest(buffers=buffers, sizes=sizes, offsets=offsets), self.assertRaises(ValueError):
-                KVTransferThread._normalize_transfer_ranges(["k0"], buffers, sizes, offsets)
+        for buffers, sizes, error in [
+            ([], [[1]], "one buffer"),
+            ([[100]], [[1, 2]], "must align"),
+            ([[100]], [[-1]], "non-negative"),
+            ([[1], []], [[7]] * 2, "must align"),
+            ([[1]] * 3, [[7]] * 2 + [[-1]], "non-negative"),
+        ]:
+            keys = [f"k{i}" for i in range(len(sizes))]
+            with self.subTest(buffers=buffers, sizes=sizes), self.assertRaisesRegex(ValueError, error):
+                KVTransferThread._normalize_transfer_ranges(keys, buffers, sizes, [[0]] * len(keys))
 
 
 class TestMooncakeLayerSaveSession(unittest.TestCase):
