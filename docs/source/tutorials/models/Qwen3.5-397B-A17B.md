@@ -422,7 +422,9 @@ Prefill and Decode use the same service NIC and IP because they run on the same 
 
 We recommend using Mooncake for deployment. Refer to [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow. This example uses `MooncakeConnectorV2` with the standard Pull proxy in [Section 5.7](#57-request-forwarding).
 
-#### 5.4.1 Prefill Service Group
+Sections 5.4.1–5.4.3 cover this single-host W4A8-MTP example; Sections 5.4.4–5.4.6 cover the two-host W4A8C8 example.
+
+#### 5.4.1 W4A8-MTP Prefill Service Group
 
 Create `run_p.sh` on the A3 host. Set `nic_name`, `local_ip`, and `MODEL_PATH` for the local environment.
 
@@ -528,7 +530,7 @@ INFO:     Application startup complete.
 
 Common Issues Tip: If the Prefill service does not become ready, confirm that devices 0-7 are available, port 30060 and Mooncake port 55220 are unused, and `local_ip` belongs to `nic_name`.
 
-#### 5.4.2 Decode Service Group
+#### 5.4.2 W4A8-MTP Decode Service Group
 
 Create `run_d.sh` on the same host. Use the same `nic_name`, `local_ip`, and checkpoint revision as Prefill.
 
@@ -638,7 +640,7 @@ INFO:     Application startup complete.
 
 Common Issues Tip: If Decode fails to initialize, confirm that devices 8-15 are available and that `--data-parallel-size 2`, `--data-parallel-size-local 2`, `--tensor-parallel-size 4`, and the Mooncake topology describe the same TP4/DP2 layout. Ports 30050, 6884, and 56010 must be available.
 
-#### 5.4.3 Proxy {: #543-proxy }
+#### 5.4.3 W4A8-MTP Proxy {: #543-proxy }
 
 After both services report ready, start the standard Pull proxy on the same A3 host. Because this is a single-host 1P1D topology, Prefill, Decode, and the proxy use the same `local_ip` and are distinguished by their ports.
 
@@ -674,14 +676,14 @@ Send client requests to `http://<LOCAL_SERVICE_IP>:8000`.
 - `--max-num-batched-tokens 300` and `--max-num-seqs 100` are Decode scheduler limits applied to each DP engine by vLLM.
 - Prefix caching and asynchronous scheduling are enabled on both service groups in this validated case. Revalidate output correctness if either setting or the connector version changes.
 
-The A3 W4A8C8 example below deploys 1P1D on two 16-NPU hosts. Prefill uses one host with TP16/DP1, and Decode uses the other host with TP2 x DP8. It uses the `Qwen3.5-397B-A17B-w4a8c8` checkpoint with `--kv-cache-dtype int8`.
+#### 5.4.4 W4A8C8 Prefill Service Group {: #544-w4a8c8-prefill-service-group }
+
+The A3 W4A8C8 example deploys 1P1D on two 16-NPU hosts. Prefill uses one host with TP16/DP1, and Decode uses the other host with TP2 x DP8. It uses the `Qwen3.5-397B-A17B-w4a8c8` checkpoint with `--kv-cache-dtype int8`.
 
 | Service group | Host | Physical devices | TP | DP | EP world size |
 |---------------|------|------------------|----|----|---------------|
 | Prefill | Prefill host | 0-15 | 16 | 1 | 16 |
 | Decode | Decode host | 0-15 | 2 | 8 | 16 |
-
-#### 5.4.4 W4A8C8 Prefill Service Group {: #544-w4a8c8-prefill-service-group }
 
 Create `run_p.sh` on the Prefill host. Set `nic_name`, `local_ip`, and `MODEL_PATH` for that host.
 
@@ -1402,7 +1404,7 @@ Equal TP sizes do not make these connectors interchangeable. For unequal TP, ver
 
 Use the complete proxy command for the selected deployment:
 
-- A3 single-host W4A8-MTP 1P1D in [Section 5.4.3](#543-proxy): P and D use the same service IP and different HTTP ports. Use the same proxy for the [single-host A3 W4A8 pooled deployment](#59-pooled-prefill-decode-disaggregation-a3).
+- A3 single-host W4A8-MTP 1P1D in [Section 5.4.3](#543-proxy): P and D use the same service IP and different HTTP ports. Use the same proxy for the [single-host A3 W4A8-MTP pooled deployment](#59-pooled-prefill-decode-disaggregation-a3).
 - A3 W4A8C8 two-host 1P1D in [Section 5.4.6](#546-w4a8c8-proxy): P and D use their respective service IPs. Use the same proxy for the [A3 W4A8C8 pooled deployment](#594-w4a8c8-pooled-deployment-validation-only).
 - 950DT two-host 1P1D in [Section 5.5.3](#553-proxy): P and D use their respective high-speed service IPs; the D backend is HTTP port `30050`. Use the same proxy for [pooled 950DT deployment](#58-pooled-prefill-decode-disaggregation-950dt-products).
 - A2 two-host 1P1D in [Section 5.6.3](#563-proxy): P and D use their respective service IPs and the HTTP ports passed to the launcher scripts.
@@ -1684,7 +1686,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
 ### 5.9 Pooled Prefill-Decode Disaggregation (A3) {: #59-pooled-prefill-decode-disaggregation-a3 }
 
-This example adds a shared MemCache DRAM pool to the single-host A3 deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3). Both service groups run on one 16-NPU host. Use the same W4A8 checkpoint revision and tokenizer for both groups. [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) describes the validation-only two-host W4A8C8 variant.
+This example adds a shared MemCache DRAM pool to the single-host A3 deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3). Both service groups run on one 16-NPU host. Use the same W4A8-MTP checkpoint revision and tokenizer for both groups. [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) describes the validation-only two-host W4A8C8 variant.
 
 | Role | Physical devices | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
