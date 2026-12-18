@@ -95,6 +95,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     plan_sparse_kv_offload_memory,
 )
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.ops.direct_meta_aiv import prepare_direct_meta_aiv_ready
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
@@ -301,6 +302,7 @@ class NPUWorker(WorkerBase):
         if cleanup_enabled:
             self.sleep_wakeup_manager.wakeup(tags)
         self.synchronize_device()
+        prepare_direct_meta_aiv_ready(getattr(self, "device", None))
 
     def _check_weight_transfer_engine(self) -> None:
         if self.weight_transfer_engine is None:
@@ -492,6 +494,7 @@ class NPUWorker(WorkerBase):
         set_random_seed(self.model_config.seed)
         # Initialize device properties used by triton kernels.
         init_device_properties_triton()
+        prepare_direct_meta_aiv_ready(device)
 
         return device
 
@@ -906,6 +909,7 @@ class NPUWorker(WorkerBase):
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
+            prepare_direct_meta_aiv_ready(getattr(self, "device", None))
             npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.

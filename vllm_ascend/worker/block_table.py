@@ -12,6 +12,10 @@ from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.utils import get_decode_context_model_parallel_world_size
+from vllm_ascend.ops.direct_meta_aiv import (
+    is_direct_meta_aiv_enabled,
+    try_direct_slot_mapping_groups,
+)
 from vllm_ascend.ops.triton.compute_slot_mapping import (
     _compute_slot_mapping_kernel,
     _next_power_of_2,
@@ -466,6 +470,21 @@ class MultiGroupBlockTable:
         for block_table in self.block_tables:
             block_table.swap_row(src, tgt)
 
+    def _get_direct_meta_slot_args(
+        self,
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[int, ...], tuple[int, ...]]:
+        args = getattr(self, "_direct_meta_slot_args", None)
+        if args is None:
+            active_block_tables = [bt for bt in self.block_tables if not bt.is_mamba_group]
+            args = (
+                tuple(table.block_table.gpu for table in active_block_tables),
+                tuple(table.slot_mapping.gpu for table in active_block_tables),
+                tuple(table.block_size for table in active_block_tables),
+                tuple(int(table.is_circular) for table in active_block_tables),
+            )
+            self._direct_meta_slot_args = args
+        return args
+
     def compute_slot_mapping(
         self,
         num_reqs: int,
@@ -476,6 +495,16 @@ class MultiGroupBlockTable:
     ) -> None:
         num_tokens = positions.shape[0]
         if self._can_fuse_slot_mapping and not positions_compressed_list and not req_indices_compressed_list:
+            if is_direct_meta_aiv_enabled() and try_direct_slot_mapping_groups(
+                num_reqs,
+                num_tokens,
+                self._fused_max_num_batched_tokens,
+                query_start_loc,
+                positions,
+                *self._get_direct_meta_slot_args(),
+                pad_id=PAD_SLOT_ID,
+            ):
+                return
             compute_slot_mapping_fused_groups(
                 self._fused_slot_mapping_group_count,
                 num_reqs,
