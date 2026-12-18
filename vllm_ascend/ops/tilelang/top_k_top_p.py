@@ -82,14 +82,19 @@ def inclusive_scan(dtype: Any, buf_ub: T.Buffer, n_aligned: T.int32) -> None:
         carry_vec[0] = T.simd.vdupv(scan_vecs[SCAN_STEPS], mask, "POS_HIGHEST")
 
 
-@tilelang.jit(
-    target="ascend",
-    pass_configs={
-        tilelang.PassConfigKey.TIR_DISABLE_VECTORIZE: True,
-        tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
-    },
-)
-def top_k_top_p_tl(
+def make_top_k_top_p_jit():
+    """Give each worker its own lazy factory and native call cache."""
+    return tilelang.jit(
+        target="ascend",
+        execution_backend="tvm_ffi",
+        pass_configs={
+            tilelang.PassConfigKey.TIR_DISABLE_VECTORIZE: True,
+            tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
+        },
+    )(_build_top_k_top_p)
+
+
+def _build_top_k_top_p(
     vocab_size: int,
     has_top_p: bool = True,
     has_top_k: bool = True,
@@ -865,3 +870,7 @@ def top_k_top_p_tl(
                 T.copy(work_ub[:length], output[row, chunk_base : chunk_base + length])
 
     return _top_k_top_p
+
+
+# Preserve the standalone DSL entry for direct operator benchmarks.
+top_k_top_p_tl = make_top_k_top_p_jit()
