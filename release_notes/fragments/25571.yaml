@@ -1,0 +1,13 @@
+pr: 25571
+entries:
+  - category: feature
+    text: >-
+      Ascend 950 users can opt into fused ordinary GLM-5.3-Flash
+      RecoverSSM Verify with additional_config.kda_verify_backend="flashinfer"
+      (FlashInfer-Ascend flashinfer.glm.glm_kda_pd_verify, supporting TP 1/2/4/8
+      with 12/24/48/96 local heads and MTP 0-15 / W=1-16) or "fla" (FLA NPU
+      npu_glm_kda_pd_verify, H96 / MTP 5). Eligible pure speculative batches use
+      BF16 projections, 1-16 requests and PCP=1, with FP32 or BF16 recurrent
+      state. History, checkpoint and four Verify records support non-contiguous
+      outer dimensions with a contiguous last dimension. Triton remains the
+      default.
