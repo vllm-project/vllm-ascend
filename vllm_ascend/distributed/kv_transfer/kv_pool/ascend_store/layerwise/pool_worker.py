@@ -1561,11 +1561,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             mask = [False] * len(block_ids)
             full_blocks, tail_tokens = divmod(cached_tokens, self.grouped_block_size[group_id])
             last_full_block = full_blocks - 1
-            if (
-                tail_tokens == 0
-                and 0 <= last_full_block < len(block_ids)
-                and block_ids[last_full_block] != NULL_BLOCK_ID
-            ):
+            if tail_tokens == 0 and 0 <= last_full_block < len(block_ids):
                 mask[last_full_block] = True
             result[group_id] = mask
         return tuple(result)
