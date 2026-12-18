@@ -14,7 +14,7 @@ Qwen3.8-27B delivers substantial gains over Qwen3.5/Qwen3.6 across coding, profe
 
 This document focuses on text serving on Ascend NPUs. It describes the main validation steps for the model, including supported features, prerequisites, installation, online service deployment, Prefill-Decode (PD) disaggregation, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-Qwen3.8-27B is first supported in **vLLM-Ascend v0.23.0**. This document is validated and written based on **vLLM-Ascend v0.34.0rc1**; the A2/A3 C8 INT8 KV cache requires a v0.34 release-branch build with FlashInfer support (a later build than RC1). To use the latest features, it is recommended to use the latest release candidate or official version.
+Qwen3.8-27B is first supported in **vLLM-Ascend v0.23.0**. This document is validated and written based on **vLLM-Ascend v0.34.0**; the A2/A3 C8 INT8 KV cache requires the same release with FlashInfer support. To use the latest features, it is recommended to use the latest release candidate or official version.
 
 ## 2 Supported Features
 
