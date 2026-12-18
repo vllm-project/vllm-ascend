@@ -1296,8 +1296,8 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             kv_cache_group_id=0,
             metadata_builders=[builder],
         )
-        group = KVCacheGroup({"layer_0": self.kv_cache_spec}, FullAttentionManager.config(), 16)
-        cache_config = KVCacheConfig(1, [], [group])
+        kv_group = KVCacheGroup({"layer_0": self.kv_cache_spec}, FullAttentionManager.config(), 16)
+        cache_config = KVCacheConfig(1, [], [kv_group])
         with (
             patch(
                 "vllm_ascend.worker.v2.model_states.default.get_ascend_config",
