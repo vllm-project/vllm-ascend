@@ -477,7 +477,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.register_buffer("q_hadamard", None, persistent=False)
         self.register_buffer("k_hadamard", None, persistent=False)
         hf_config = vllm_config.model_config.hf_config
-        self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
+        self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(hf_config, "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
 

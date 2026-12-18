@@ -1181,17 +1181,18 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.transformers_utils.config._CONFIG_REGISTRY["kimi_k31"]`
 #    Why:
-#       Expose the K3.1 config identity and Ascend DSA constraints. Native
-#       vLLM #66030 consumes a KimiLinearDSAConfig.
+#       Resolve K3.1 checkpoints to the Kimi config class that carries the
+#       Ascend draft/transfer capabilities.
 #    How:
-#       Register the existing platform config subclass once and delegate the
-#       dataclass construction, layer lookup and serialization to native
-#       KimiLinearConfig.
+#       Register the K3.1 config subclass once. Native vLLM #66030 consumes
+#       the KimiLinearDSAConfig; DSA validation and the index fields used by
+#       the shared sparse path are applied by the model-config hook in
+#       `vllm_ascend/models/config.py`.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/66030
 #    Future Plan:
 #       Remove this registration/subclass when native kimi_k31 registration
-#       provides the required config identity and Ascend DSA validation.
+#       provides the required Ascend capabilities.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
