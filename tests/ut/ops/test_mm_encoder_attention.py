@@ -9,8 +9,11 @@ from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderA
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from tests.ut.base import TestBase
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.mm_encoder_attention import (
     MAX_PAD_SIZE,
+    NATIVE_D72_MAX_SEQ_LEN,
     AscendMMEncoderAttention,
 )
 from vllm_ascend.worker import encoder_acl_graph
@@ -44,10 +47,23 @@ class FIAMockMixin(TestBase):
             num_kv_heads=num_kv_heads,
         )
 
+    def _make_d72_layer(self, *, enabled=True, device=AscendDeviceType.A5):
+        with (
+            patch("vllm_ascend.ops.mm_encoder_attention.get_ascend_config") as config,
+            patch(
+                "vllm_ascend.ops.mm_encoder_attention.get_current_hardware_profile",
+                return_value=get_hardware_profile(device),
+            ),
+        ):
+            config.return_value.enable_mm_encoder_native_head_size = enabled
+            return self._make_layer(num_heads=16, num_kv_heads=16, scale=72**-0.5)
+
     def _fake_fia(self, **kwargs):
         self.captured = {
             "mode": "functional",
             "q_shape": kwargs["query"].shape,
+            "kv_dims": (kwargs["key"].shape[-1], kwargs["value"].shape[-1]),
+            "scale": kwargs["scale"],
             "input_layout": kwargs["input_layout"],
             "actual_seq_lengths": kwargs["actual_seq_lengths"],
         }
@@ -116,6 +132,36 @@ class TestAscendMMEncoderAttentionEager(FIAMockMixin):
     def setUp(self):
         self._install_vllm_config_mock()
         self._install_fia_mocks(capture=False)
+
+    def test_native_d72_eager_dispatch(self):
+        for enabled, device, dtype, expected_dim in (
+            (True, AscendDeviceType.A5, torch.bfloat16, 72),
+            (False, AscendDeviceType.A5, torch.bfloat16, MAX_PAD_SIZE),
+            (True, AscendDeviceType.A3, torch.bfloat16, MAX_PAD_SIZE),
+            (True, AscendDeviceType.A5, torch.float16, MAX_PAD_SIZE),
+        ):
+            with self.subTest(enabled=enabled, device=device, dtype=dtype):
+                layer = self._make_d72_layer(enabled=enabled, device=device)
+                q, k, v = torch.randn(1, 12, 3, 16, 72, dtype=dtype).unbind(dim=2)
+                out = layer.forward_oot(q, k, v, cu_seqlens=torch.tensor([0, 4, 12]))
+                self.assertEqual(out.shape, q.shape)
+                self.assertEqual(self.captured["q_shape"], (12, 16, expected_dim))
+                self.assertEqual(self.captured["kv_dims"], (expected_dim, expected_dim))
+                self.assertEqual(self.captured["actual_seq_lengths"], [4, 12])
+                self.assertEqual(self.captured["scale"], 72**-0.5)
+
+    def test_native_d72_limits_each_packed_sequence(self):
+        limit = NATIVE_D72_MAX_SEQ_LEN
+        for endpoints, total, expected in (
+            ([limit, limit + 4], limit + 4, True),
+            ([4, limit + 5], limit + 5, False),
+            ([limit + 1, limit + 5], limit + 5, False),
+            ([4, 4], 4, False),
+            ([4], 8, False),
+            ([], 0, False),
+        ):
+            with self.subTest(endpoints=endpoints):
+                self.assertEqual(AscendMMEncoderAttention._supports_native_d72_lengths(endpoints, total), expected)
 
     def test_cpu_metadata_factory_and_eager_fia(self):
         # Exercise the upstream OOT dispatch too: calling only the Ascend
@@ -204,6 +250,14 @@ class TestAscendMMEncoderAttentionCapture(FIAMockMixin):
     def tearDown(self):
         encoder_acl_graph._encoder_graph_params = None
         encoder_acl_graph._reset_encoder_forward_context()
+
+    def test_native_d72_opt_in_keeps_capture_padded(self):
+        layer = self._make_d72_layer()
+        x = torch.randn(1, 4, 16, 72, dtype=torch.bfloat16)
+        with set_encoder_forward_context(2048, True):
+            out = layer.forward_oot(x, x, x)
+        self.assertEqual(self.captured["key"].shape[-1], MAX_PAD_SIZE)
+        self.assertEqual(out.shape, x.shape)
 
     def test_forward_oot_basic(self):
         layer = self._make_layer(num_heads=4, num_kv_heads=4, head_size=72)
