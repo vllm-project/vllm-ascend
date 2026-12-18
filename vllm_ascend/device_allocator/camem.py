@@ -55,10 +55,10 @@ def unmap_and_release(allocation_handle: HandleType) -> None:
     python_unmap_and_release(*allocation_handle)
 
 
-# Marks tensors registered with aclrtHostRegisterV2; is_pinned() does not cover them.
 ACL_MEMCPY_HOST_TO_DEVICE = 1
 ACL_MEMCPY_DEVICE_TO_HOST = 2
 
+# Marks tensors registered with aclrtHostRegisterV2; is_pinned() does not cover them.
 _PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
 
 
@@ -69,17 +69,6 @@ def get_pluggable_allocator(
     init_module(python_malloc_fn, python_free_func)
     new_alloc = torch.npu.memory.NPUPluggableAllocator(lib_name, "my_malloc", "my_free")
     return new_alloc
-
-
-@contextmanager
-def use_memory_pool_with_allocator(
-    python_malloc_fn: Callable[[HandleType], None],
-    python_free_func: Callable[[int], HandleType],
-):
-    new_alloc = get_pluggable_allocator(python_malloc_fn, python_free_func)
-    mem_pool = torch.npu.memory.MemPool(new_alloc._allocator)
-    with torch.npu.memory.use_mem_pool(mem_pool):
-        yield mem_pool, new_alloc
 
 
 class CaMemAllocator(CuMemAllocator):
@@ -153,16 +142,17 @@ class CaMemAllocator(CuMemAllocator):
     def _copy(self, src_ptr: int, dst_ptr: int, nbytes: int) -> None:
         """Copy `nbytes` bytes from `src_ptr` to `dst_ptr`."""
         kind = ACL_MEMCPY_DEVICE_TO_HOST if src_ptr in self.pointer_to_data else ACL_MEMCPY_HOST_TO_DEVICE
-        dest_max = dst_ptr + nbytes * 2
-        memcpy(dst_ptr, dest_max, src_ptr, nbytes, kind)
+        memcpy(dst_ptr, nbytes, src_ptr, nbytes, kind)
 
     def _get_pluggable_allocator(self) -> torch.npu.memory.NPUPluggableAllocator:
         return get_pluggable_allocator(self.python_malloc_callback, self.python_free_callback)
 
     @contextmanager
     def _use_memory_pool_with_allocator(self):
-        with use_memory_pool_with_allocator(self.python_malloc_callback, self.python_free_callback) as data:
-            yield data
+        new_alloc = self._get_pluggable_allocator()
+        mem_pool = torch.npu.memory.MemPool(new_alloc._allocator)
+        with torch.npu.memory.use_mem_pool(mem_pool):
+            yield mem_pool, new_alloc
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
