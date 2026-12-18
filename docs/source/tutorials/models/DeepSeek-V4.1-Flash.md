@@ -200,6 +200,8 @@ separate images.
     Verify that the image includes DeepInfer, DeepSelect and DeepGEMM.
     If the tag below still points to an earlier release, set `IMAGE` to the
     matching v0.35.0rc A5 image before pulling it.
+    Keep the default container entrypoint so that both workers load the
+    CANN environment before starting vLLM.
     Set `MODEL_ROOT` to the parent directory of the checkpoint.
 
     ```bash
