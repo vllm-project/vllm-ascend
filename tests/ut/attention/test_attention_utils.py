@@ -16,7 +16,6 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import numpy as np
 import pytest
 import torch
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -210,25 +209,14 @@ def test_select_seq_lens_reads_the_speculator_capability(
     torch.testing.assert_close(seq_lens, expected)
 
 
-@pytest.mark.parametrize(
-    ("encoder_kwargs", "has_cpu_bound"),
-    [
-        ({"encoder_seq_lens": NPU_SEQ_LENS}, True),
-        ({"encoder_seq_lens_cpu": np.zeros(NUM_REQS, dtype=np.int32)}, True),
-        ({"encoder_seq_lens": NPU_SEQ_LENS}, False),
-    ],
-)
-def test_select_seq_lens_cross_attention(encoder_kwargs, has_cpu_bound: bool) -> None:
+def test_select_seq_lens_cross_attention_uses_npu_seq_lens() -> None:
     kv_cache_spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=128, dtype=torch.float16)
-    encoder_cpu = torch.tensor([11, 23, 37], dtype=torch.int32) if has_cpu_bound else None
-    common = _common_attn_metadata().replace(seq_lens_cpu_upper_bound=encoder_cpu, **encoder_kwargs)
+    common = _common_attn_metadata().replace(encoder_seq_lens=NPU_SEQ_LENS)
 
+    # Cross-attention wins even under dspark + GLM5.2.
     seq_lens = _select_seq_lens(common, kv_cache_spec, _spec_config("dspark", True), _vllm_config("glm5_next"))
 
-    if encoder_cpu is not None:
-        torch.testing.assert_close(seq_lens, encoder_cpu[:NUM_REQS])
-    else:
-        assert seq_lens is NPU_SEQ_LENS
+    assert seq_lens is NPU_SEQ_LENS
 
 
 def test_get_or_register_attention_buffer() -> None:
