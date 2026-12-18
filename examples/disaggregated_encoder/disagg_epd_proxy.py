@@ -42,7 +42,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(levelname)s: %(message)s")
 logger = logging.getLogger("proxy")
 
-app = FastAPI()
+# Keep the interactive docs opt-in: the OpenAPI schema also exposes the
+# internal management endpoints (/start_profile, /stop_profile, ...).
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 encode_session: aiohttp.ClientSession | None = None
 prefill_session: aiohttp.ClientSession | None = None
 decode_session: aiohttp.ClientSession | None = None
@@ -720,8 +722,20 @@ if __name__ == "__main__":
         default="single",
         help="Encoder dispatch mode: single (one request) or fanout (per-MM-item)",
     )
+    parser.add_argument(
+        "--enable-docs",
+        action="store_true",
+        help="Expose the FastAPI docs endpoints (/docs, /redoc, /openapi.json). "
+        "Disabled by default because they also list internal management endpoints; "
+        "enable only on trusted networks.",
+    )
 
     args = parser.parse_args()
+    if args.enable_docs:
+        app.docs_url = "/docs"
+        app.redoc_url = "/redoc"
+        app.openapi_url = "/openapi.json"
+        app.setup()
     app.state.e_urls = [u.strip() for u in args.encode_servers_urls.split(",") if u.strip()]
     app.state.d_urls = [u.strip() for u in args.decode_servers_urls.split(",") if u.strip()]
     # handle prefill instances

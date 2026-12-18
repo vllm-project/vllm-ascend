@@ -1,0 +1,4 @@
+pr: 26795
+entries:
+  - category: bugfix
+    text: Example disaggregated-serving and load-balancing proxies no longer expose the FastAPI interactive docs (/docs, /redoc, /openapi.json) by default, which previously published internal management endpoints such as instance management and profiling. Pass --enable-docs to opt in when debugging on a trusted network.

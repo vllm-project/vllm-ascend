@@ -261,6 +261,11 @@ python load_balance_proxy_server_example.py \
 | --prefiller-ports | All prefiller ports |
 | --decoder-ports | All decoder ports |
 
+The FastAPI interactive docs (`/docs`, `/redoc`, `/openapi.json`) are disabled
+by default because the OpenAPI schema also lists internal management endpoints
+such as instance management and profiling. Pass `--enable-docs` to serve them
+when debugging on a trusted network.
+
 ## 8. Verify the Deployment
 
 ### 8.1 Decode health probes without a prefill service

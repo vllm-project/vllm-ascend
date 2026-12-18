@@ -20,6 +20,13 @@ OpenAI-compatible requests across them. It can run in two modes:
 - `hybrid_proxy_server.py` — the FastAPI proxy server that uses the algorithm to
   route requests to the backend servers.
 
+## Interactive API docs
+
+The FastAPI interactive docs (`/docs`, `/redoc`, `/openapi.json`) are disabled
+by default because the OpenAPI schema also lists internal management endpoints
+such as instance management and profiling. Pass `--enable-docs` to serve them
+when debugging on a trusted network.
+
 ## How It Works
 
 1. **Static bucketing by length.** Each request is first mapped to its *standard
