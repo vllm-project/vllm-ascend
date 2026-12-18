@@ -178,7 +178,7 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 | `/ci presmoke <chip>...` | Build the selected chips: `a2`, `a3`, `310p`, `a5` |
 | `/ci presmoke all` | Build every chip |
 | `/ci presmoke ... --branch <name>` | Choose the branch whose standard tag is built (default `main`) |
-| `/ci presmoke ... --publish` | Also publish into the standard nightly image repositories (maintain/admin only) |
+| `/ci presmoke ... --publish` | Also publish into the standard nightly image repositories (write+ only) |
 | `/ci presmoke ... --os ubuntu\|openeuler` | Build only the selected OS variant instead of both (`all`, the default) |
 | `/ci presmoke ... --module <name>` | Append a module suffix to the published image tag, e.g. `nightly-ci-main-a2-cann`. `<name>` uses lowercase letters, digits, and hyphens only and must start with a letter or digit; omit the option to keep the standard tag. Names `openeuler` and `openeuler-*` are reserved for the openEuler variant |
 
@@ -191,13 +191,13 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 # Build every chip
 /ci presmoke all
 
-# Publish into the standard nightly image repositories (maintain/admin only)
+# Publish into the standard nightly image repositories (write+ only)
 /ci presmoke all --publish
 ```
 
 Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/ci presmoke` dispatches nothing. The build is full-scale (ubuntu and openEuler on amd64 and arm64) unless `--os` selects a single variant. Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
 
-By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires maintain/admin on top of the triage+ the command itself needs.
+By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires write+ on top of the triage+ the command itself needs (a write member can already merge code, so publishing the image is not a higher risk).
 
 To run nightly tests on top of the presmoke images, add the nightly-only `--presmoke` flag to `/ci nightly` (for example `/ci nightly test_custom_op --presmoke`); the flag only switches the image source, and `/ci presmoke` is the command that builds those images. Add `--module <name>` to both commands to build and test a module-suffixed image tag (for example `/ci presmoke a2 --module cann` followed by `/ci nightly test_custom_op --presmoke --module cann`); on `/ci nightly`, `--module` is only valid together with `--presmoke`.
 
@@ -333,9 +333,10 @@ opens from the `submitter-dev` fork. The command only acts on the PR it is
 commented on, and refuses personal `main2main` PRs whose author is not
 `submitter-dev`.
 
-**Permission:** the PR author, a user listed in the repository variable
+**Permission:** a user listed in the repository variable
 `MAIN2MAIN_OPERATORS` (ask a repository admin to be added), or a user with
-triage+ permission.
+triage+ permission. The PR author has no exception — eligible PRs are authored
+by the `submitter-dev` flow account, which never comments.
 
 **Usage:**
 
@@ -464,7 +465,7 @@ The authoritative decision is made by the gate evaluator (`.github/workflows/scr
 
 ### /ci skip
 
-Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces the old `skip_ci` label triggers: adding the label alone neither starts a workflow run nor grants the waiver — a maintainer (`maintain+`) must explicitly comment `/ci skip`. The gate re-verifies all conditions live (revert title, `skip_ci` label applied by a write+ user, no protected `.github/` paths touched, and an active `maintain+` `/ci skip` comment) before writing `ci-gate` as waived.
+Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces the old `skip_ci` label triggers: adding the label alone neither starts a workflow run nor grants the waiver — a maintainer (write access or above) must explicitly comment `/ci skip`. The gate re-verifies all conditions live (revert title, `skip_ci` label applied by a write+ user, no protected `.github/` paths touched, and an active `write+` `/ci skip` comment) before writing `ci-gate` as waived.
 
 **Usage:**
 
@@ -485,7 +486,7 @@ Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces 
 
 Semantics:
 
-- Only users with **maintain** permission or above can use it (the `skip_ci` label itself must still be applied by a user with write access or higher).
+- Only users with **write** permission or above can use it (the `skip_ci` label itself must also be applied by a user with write access or higher).
 - An eligible revert PR is one whose title is `[Revert] ...` (or GitHub's auto-generated `Revert "..."` form), carries the `skip_ci` label, and does not touch protected `.github/` paths — a verified waiver lets the PR merge without any CI run, but a failed `/ci nightly` still blocks it.
 - The gate re-verifies every condition live before writing the `ci-gate` status: the command cannot grant a waiver the PR does not qualify for, and a later label removal or PR edit re-fails the gate on the next evaluation.
 - `/ci skip revoke` removes the `skip_ci` label and re-evaluates the gate, which then shows the regular CI requirement: comment `/ci run` to test the latest commit.
@@ -597,13 +598,13 @@ use the general dispatcher flow:
 | `/ci presmoke` | Users with triage+ permission on the repository only |
 | `/ci download` | Users with triage+ permission on the repository only |
 | `/ci ignore-owner` / `/ci ignore-owner clear` | Users with write+ permission on the repository only (no PR-author exception) |
-| `/ci skip` / `/ci skip revoke` | Users with maintain+ permission on the repository only (no PR-author exception) |
+| `/ci skip` / `/ci skip revoke` | Users with write+ permission on the repository only (no PR-author exception) |
 | `/image build` / `/image nightly` | PR author, or users with triage+ permission (requires `image-build` label) |
 | `/review` / `/review waive` | PR author, or users with triage+ permission (requires `ai-review` label) |
 | `/review restart` / `/review clean` / `/review stop` | Users with triage+ permission only (requires `ai-review` label) |
 | `/pr cherry-pick` | PR author, or users with triage+ permission on the repository |
 | `/pr revert` | PR author, or users with triage+ permission on the repository |
-| `/pr main2main` | PR author, users listed in `MAIN2MAIN_OPERATORS`, or users with triage+ permission on the repository |
+| `/pr main2main` | Users listed in `MAIN2MAIN_OPERATORS` or users with triage+ permission on the repository (no PR-author exception) |
 | `/issue wait-feedback` | Allowlisted users only (a fixed list in the handler workflow, not repository roles) |
 
 Commands that require a repository role verify it via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).

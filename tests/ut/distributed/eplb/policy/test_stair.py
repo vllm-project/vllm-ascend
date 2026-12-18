@@ -447,6 +447,12 @@ class TestStairLoadStatistics(unittest.TestCase):
                 backtrack_limit=0,
             )
 
+    def test_plan_layer_rejects_invalid_rank_nodes_with_unlimited_transfers(self):
+        with self.assertRaisesRegex(ValueError, "rank_node_ids"):
+            StairEplbPolicy.plan_layer(
+                np.ones((1, 3)), np.array([1]), np.array([[0, 2], [0, 1]]), np.array([0, -1]), StairConfig()
+            )
+
     def test_migration_sources_enforce_rank_transfer_limit(self):
         current = np.array([[0, 1], [2, 3], [4, 5]])
         target = np.array([[2, 3], [0, 4], [1, 5]])
@@ -710,6 +716,21 @@ class TestStairLoadStatistics(unittest.TestCase):
                 StairConfig(),
             )
         )
+
+    def test_plan_layer_resolves_sources_only_within_mean_tolerance(self):
+        # Replicating expert 2 gives the best mean but costs two moves. Expert 4
+        # is 0.8e-9 worse with one move. Keeping expert 3 is 1.2e-9 worse, outside the tie.
+        samples = 1e9 + np.array([[0, 0, 0, 6, 8]])
+        current = np.array([[4, 2, 3], [0, 1, 3]])
+        with patch.object(StairEplbPolicy, "_migration_sources", wraps=StairEplbPolicy._migration_sources) as sources:
+            plan = StairEplbPolicy.plan_layer(
+                samples, np.array([1]), current, np.array([0, 1]), StairConfig(replica_search_beam_size=3)
+            )
+
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        np.testing.assert_array_equal(plan.placement.rank_expert_ids, [[4, 2, 3], [0, 1, 4]])
+        self.assertEqual(sources.call_count, 2)
 
     def test_plan_layer_breaks_mean_tie_by_migration_count(self):
         plan = StairEplbPolicy.plan_layer(
@@ -1064,3 +1085,165 @@ class TestStairLoadStatistics(unittest.TestCase):
             StairEplbPolicy.weighted_moments(np.ones((2, 2)), np.array([1.0, 1.0]))
         with self.assertRaises(ValueError):
             StairEplbPolicy.placement_imbalance(np.ones((1, 2)), np.array([0]), np.array([[0], [1]]))
+
+    def test_unlimited_lpt_placement_skips_feasibility_helper(self):
+        current = np.array([[0, 1, 4], [0, 2, 3]])
+        samples = np.array([[10.0, 8.0, 2.0, 1.0, 9.0], [9.0, 7.0, 3.0, 2.0, 8.0]])
+        means, variances, covariance = StairEplbPolicy.weighted_moments(samples, np.array([1, 1]))
+        with patch.object(
+            StairEplbPolicy,
+            "_has_feasible_migration_sources",
+            side_effect=AssertionError("unlimited path should not run feasibility search"),
+        ):
+            placement = StairEplbPolicy.lpt_placement(
+                means,
+                variances,
+                covariance,
+                np.array([2, 1, 1, 1, 1]),
+                num_ranks=2,
+                z_score=1.0,
+                current_rank_expert_ids=current,
+                rank_node_ids=np.array([0, 1]),
+                rank_transfer_limit=-1,
+                cross_node_transfer_limit=-1,
+                backtrack_limit=4,
+            )
+            plan = StairEplbPolicy.plan_layer(
+                samples,
+                np.array([1, 1]),
+                current,
+                np.array([0, 1]),
+                StairConfig(rank_transfer_limit=-1, cross_node_transfer_limit=-1),
+            )
+
+        self.assertIsNotNone(placement)
+        self.assertIsNotNone(plan)
+
+    def test_batched_unlimited_plan_layer_matches_scalar_exact(self):
+        def scalar_plan_layer(load_samples, sample_counts, current, node_ids, cfg):
+            with patch.object(StairEplbPolicy, "_batched_lpt_placements_unlimited", return_value=None):
+                return StairEplbPolicy.plan_layer(load_samples, sample_counts, current, node_ids, cfg)
+
+        # Includes tie-heavy integer load cases sensitive to NumPy reduction order,
+        # plus skewed multi-node workloads with redundant experts.
+        rng_tie = np.random.default_rng(83)
+        tie_samples = rng_tie.integers(0, 4, (2, 3, 128))[1]
+        cases: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        for num_ranks, redundant, node_ids in (
+            (4, 8, np.zeros(4, dtype=np.int64)),
+            (4, 8, np.array([0, 0, 1, 1], dtype=np.int64)),
+            (8, 8, np.zeros(8, dtype=np.int64)),
+        ):
+            total_slots = 128 + redundant
+            slots_per_rank = total_slots // num_ranks
+            ranks_list: list[list[int]] = [[] for _ in range(num_ranks)]
+            for expert in range(128):
+                ranks_list[expert % num_ranks].append(expert)
+            for idx in range(redundant):
+                extra = 127 - idx
+                for offset in range(num_ranks):
+                    rank = (extra + 1 + offset) % num_ranks
+                    if len(ranks_list[rank]) < slots_per_rank and extra not in ranks_list[rank]:
+                        ranks_list[rank].append(extra)
+                        break
+            current = np.array(ranks_list, dtype=np.int64)
+            cases.append((tie_samples, np.ones(3, dtype=np.int64), current, node_ids))
+
+        cfg = StairConfig(replica_search_beam_size=16, rank_transfer_limit=-1, cross_node_transfer_limit=-1)
+        for idx, (samples, counts, current, node_ids) in enumerate(cases):
+            with self.subTest(case=idx):
+                batched = StairEplbPolicy.plan_layer(samples, counts, current, node_ids, cfg)
+                scalar = scalar_plan_layer(samples, counts, current, node_ids, cfg)
+                self.assertEqual(batched is None, scalar is None)
+                if batched is not None and scalar is not None:
+                    np.testing.assert_array_equal(batched.placement.rank_expert_ids, scalar.placement.rank_expert_ids)
+                    np.testing.assert_array_equal(batched.placement.source_rank_ids, scalar.placement.source_rank_ids)
+                    np.testing.assert_array_equal(batched.placement.source_slot_ids, scalar.placement.source_slot_ids)
+                    self.assertEqual(batched.predicted_imbalance, scalar.predicted_imbalance)
+
+    def test_batched_unlimited_falls_back_on_greedy_dead_end(self):
+        current = np.array([[0, 1, 2], [3, 4, 0]])
+        samples = np.array([[0.0, 1.0, 0.0, 3.0, 16.0]])
+        counts: np.ndarray = np.ones(1, dtype=np.int64)
+        node_ids: np.ndarray = np.zeros(2, dtype=np.int64)
+        dead_end_replicas = np.array([1, 1, 2, 1, 1], dtype=np.int64)
+        normal_replicas = np.array([1, 1, 1, 2, 1], dtype=np.int64)
+
+        means, variances, covariance = StairEplbPolicy.weighted_moments(samples, counts)
+        batched = StairEplbPolicy._batched_lpt_placements_unlimited(
+            means,
+            variances,
+            covariance,
+            [dead_end_replicas, normal_replicas],
+            num_ranks=2,
+            z_score=StairConfig().z_score,
+            slots_per_rank=current.shape[1],
+        )
+        self.assertIsNotNone(batched)
+        assert batched is not None
+        _, dead_end_mask = batched
+        self.assertTrue(dead_end_mask[0])
+        self.assertFalse(dead_end_mask[1])
+
+        cfg_rescued = StairConfig(
+            rank_transfer_limit=-1,
+            cross_node_transfer_limit=-1,
+            placement_search_backtrack_limit=2,
+        )
+        cfg_no_backtrack = StairConfig(
+            rank_transfer_limit=-1,
+            cross_node_transfer_limit=-1,
+            placement_search_backtrack_limit=0,
+        )
+        with patch.object(
+            StairEplbPolicy,
+            "incremental_replica_candidates",
+            return_value=[dead_end_replicas, normal_replicas],
+        ):
+            plan_batched = StairEplbPolicy.plan_layer(samples, counts, current, node_ids, cfg_rescued)
+            plan_no_bt = StairEplbPolicy.plan_layer(samples, counts, current, node_ids, cfg_no_backtrack)
+            with patch.object(StairEplbPolicy, "_batched_lpt_placements_unlimited", return_value=None):
+                plan_scalar = StairEplbPolicy.plan_layer(samples, counts, current, node_ids, cfg_rescued)
+
+        self.assertIsNotNone(plan_batched)
+        self.assertIsNotNone(plan_scalar)
+        self.assertIsNotNone(plan_no_bt)
+        assert plan_batched is not None and plan_scalar is not None and plan_no_bt is not None
+        # Verifies dead-end candidate is genuinely rescued (mean 1.6) rather than dropped (mean 1.75).
+        self.assertAlmostEqual(plan_batched.predicted_imbalance.mean_ratio, 1.6)
+        self.assertGreater(plan_no_bt.predicted_imbalance.mean_ratio, plan_batched.predicted_imbalance.mean_ratio)
+        np.testing.assert_array_equal(plan_batched.placement.rank_expert_ids, plan_scalar.placement.rank_expert_ids)
+        np.testing.assert_array_equal(plan_batched.placement.source_rank_ids, plan_scalar.placement.source_rank_ids)
+        np.testing.assert_array_equal(plan_batched.placement.source_slot_ids, plan_scalar.placement.source_slot_ids)
+        self.assertEqual(plan_batched.predicted_imbalance, plan_scalar.predicted_imbalance)
+
+    def test_batched_unlimited_returns_none_on_indefinite_covariance(self):
+        result = StairEplbPolicy._batched_lpt_placements_unlimited(
+            np.zeros(2),
+            np.full(2, 1e-30),
+            np.array([[1e-30, -1e-15], [-1e-15, 1e-30]]),
+            [np.ones(2, dtype=np.int64), np.ones(2, dtype=np.int64)],
+            num_ranks=1,
+            z_score=1.0,
+            slots_per_rank=2,
+        )
+        self.assertIsNone(result)
+
+    def test_batched_unlimited_falls_back_on_risk_overflow(self):
+        samples = np.array([np.zeros(7), np.full(7, 1e154)])
+        counts: np.ndarray = np.ones(2, dtype=np.int64)
+        current = np.array([[0, 1, 2, 3], [4, 5, 6, 0]])
+        node_ids: np.ndarray = np.zeros(2, dtype=np.int64)
+        cfg = StairConfig(rank_transfer_limit=-1, cross_node_transfer_limit=-1, replica_search_beam_size=8)
+
+        with np.errstate(over="ignore"):
+            batched = StairEplbPolicy.plan_layer(samples, counts, current, node_ids, cfg)
+            with patch.object(StairEplbPolicy, "_batched_lpt_placements_unlimited", return_value=None):
+                scalar = StairEplbPolicy.plan_layer(samples, counts, current, node_ids, cfg)
+
+        self.assertEqual(batched is None, scalar is None)
+        if batched is not None and scalar is not None:
+            np.testing.assert_array_equal(batched.placement.rank_expert_ids, scalar.placement.rank_expert_ids)
+            np.testing.assert_array_equal(batched.placement.source_rank_ids, scalar.placement.source_rank_ids)
+            np.testing.assert_array_equal(batched.placement.source_slot_ids, scalar.placement.source_slot_ids)
+            self.assertEqual(batched.predicted_imbalance, scalar.predicted_imbalance)

@@ -375,7 +375,7 @@ jobs:
         if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' }}
         env:
           NPU_TYPE: ${{ matrix.group.npu_type }}
-        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b2"
+        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b3"
 
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
