@@ -68,9 +68,9 @@ def _pool_manager(backend: str, case_name: str):
                 meta_service_port=get_open_port(),
                 config_store_port=get_open_port(),
                 config={
-                    "meta": {"ock.mmc.log_level": "info"},
+                    "meta": {"ock.mmc.log_level": "debug"},
                     "local": {
-                        "ock.mmc.log_level": "info",
+                        "ock.mmc.log_level": "debug",
                         "ock.mmc.local_service.world_size": 256,
                         "ock.mmc.local_service.protocol": "device_urma",
                         "ock.mmc.local_service.dram.size": "16GB",
@@ -117,6 +117,14 @@ def _qwen_leg(backend: str, use_pool: bool, case_name: str):
             ):
                 server_envs["ASCEND_LOCAL_COMM_RES"] = '{"version":"1.3"}'
             stack.enter_context(patch.dict(os.environ, server_envs))
+            # Debug aid: prove the transport overrides reach the engine env.
+            print(
+                f"[kv_pool_env] backend={backend} "
+                f"FULL_MESH={os.environ.get('TEST_MF_TRANSPORT_FULL_MESH')} "
+                f"HYBM_4K_PAGE={os.environ.get('MF_HYBM_ENABLE_4K_PAGE')} "
+                f"LOCAL_COMM_RES={os.environ.get('ASCEND_LOCAL_COMM_RES')}",
+                flush=True,
+            )
             kwargs["kv_transfer_config"] = {
                 "kv_connector": "AscendStoreConnector",
                 "kv_role": "kv_both",
