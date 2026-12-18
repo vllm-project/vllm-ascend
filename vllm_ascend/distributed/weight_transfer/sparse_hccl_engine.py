@@ -164,6 +164,11 @@ class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngin
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
     ) -> "SparseHCCLTrainerWeightTransferEngine":
+        if not vllm_version_is("0.35.0") and init_info.use_load_plan:
+            if not init_info.metadata:
+                raise ValueError("Sparse HCCL use_load_plan requires metadata")
+            raise NotImplementedError("Sparse HCCL does not support use_load_plan")
+
         engine = cls(client=client, source=source, is_sender=init_info.is_sender)
         if not vllm_version_is("0.35.0"):
             engine._apply_pause_config(init_info)
