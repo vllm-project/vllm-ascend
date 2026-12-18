@@ -1,0 +1,11 @@
+pr: 26732
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash MTP5 decoding with FP32 RecoverSSM state uses TileLang on
+      Ascend 950 when available. On one Ascend 950DT with mixed accepted
+      lengths of 1 to 6 tokens, verification and state updates across 34 layers
+      took about 60% less time at batch size 16 and 62% less at batch size 60
+      compared with Triton.
+    model: GLM-5.3-Flash
+    hardware: [A5]

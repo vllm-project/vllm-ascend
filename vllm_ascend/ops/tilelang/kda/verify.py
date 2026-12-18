@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kimi TileLang RecoverSSM Verify, including its public ABI and Cube/Vector kernel."""
+"""TileLang KDA RecoverSSM Verify for Kimi and GLM."""
 
 # Evaluate PrimFunc annotations in factory scope so dynamic buffer extents
 # remain available to TileLang; postponed annotations lose those local names.
@@ -8,17 +8,23 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.kda_recoverssm import TILELANG_COMMIT_ATTRIBUTE
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
+from vllm_ascend.ops.tilelang.kda.commit import WINDOW as GLM_WINDOW
+from vllm_ascend.ops.tilelang.kda.commit import CommitKernel, CommitLayout
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify as _fallback_verify
+
+if TYPE_CHECKING:
+    from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 
 BETA_ALIGNMENT = 16  # BF16 MTE rows start on a 32-byte UB boundary.
 HEAD_DIM = 128
@@ -27,7 +33,6 @@ SIMT_THREADS = 128
 
 VERIFY_SLOTS = 2
 VERIFY_SUBCORES = 2
-VERIFY_QKV_PROJECTIONS = 3
 MAX_VERIFY_HEADS = 128  # Bound the beta staging buffers for the model-specific fast path.
 MAX_INDEX = torch.iinfo(torch.int32).max
 VERIFY_OWNER_ATTRIBUTE = "_ascend_tilelang_kda_verify"
@@ -42,15 +47,13 @@ class VerifyLayout:
     window: int
     state_row_stride: int
     cube_cores: int
+    record_dtype: torch.dtype
 
 
 @dataclass(frozen=True)
 class VerifyCompileKey:
-    """Only modes and strides that change the generated program belong here."""
+    """Modes that change the Verify program for a bound layout."""
 
-    packed: bool
-    index_stride: int
-    gate_stride: int
     bounded: bool
 
 
@@ -82,9 +85,7 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
                 state_row_stride=layout.state_row_stride,
                 use_lower_bound=key.bounded,
                 num_cube_cores=layout.cube_cores,
-                packed_qkv=key.packed,
-                index_stride=key.index_stride,
-                gate_token_stride=key.gate_stride,
+                fp32_records=layout.record_dtype == torch.float32,
             )
             self._compiled_cache[key] = tilelang.compile(
                 primitive,
@@ -113,14 +114,24 @@ class KDAParallelVerify:
     Its storage is independent of other operators' growable worker scratch.
     """
 
-    def __init__(self, capacity: int, heads: int, window: int, device: torch.device):
+    def __init__(
+        self,
+        capacity: int,
+        heads: int,
+        window: int,
+        device: torch.device,
+        *,
+        record_dtype: torch.dtype = torch.bfloat16,
+    ):
+        self.record_dtype = record_dtype
         self.capacity, self.heads, self.window = capacity, heads, window
         self.device = device
         self.cube_cores = int(torch.npu.get_device_properties(self.device).cube_core_num)
         self.kernel: VerifyKernel | None = None
         # Reserve the full worker bound before memory profiling/graph capture.
         # All head counts and request capacities can share this allocation.
-        self._workspace()
+        if self.record_dtype != torch.float32:
+            self._workspace()
         self._output_buffer()
 
     def _output_buffer(self) -> torch.Tensor:
@@ -131,21 +142,12 @@ class KDAParallelVerify:
             ),
         )
 
-    def output(self, value: torch.Tensor) -> torch.Tensor | None:
+    def output(self, value: torch.Tensor) -> torch.Tensor:
         """Borrow output storage until the next Verify in this execution slot.
 
-        Kimi consumes the result on the model stream before the next layer.
+        Callers consume the result on the model stream before the next layer.
         Workspace lanes and ubatches retain separate addresses for replay.
         """
-        if (
-            value.ndim != 4
-            or value.shape[0] != 1
-            or value.shape[2:] != (self.heads, HEAD_DIM)
-            or not 0 < value.shape[1] <= self.capacity * self.window
-            or value.device != self.device
-            or value.dtype != torch.bfloat16
-        ):
-            return None
         return self._output_buffer()[:, : value.shape[1]]
 
     def _workspace(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -175,7 +177,14 @@ class KDAParallelVerify:
         # The reference's scalar row arithmetic uses signed 32-bit indices.
         if rows > MAX_INDEX:
             return None
-        return VerifyLayout(self.device, self.heads, self.window, state.stride(0) // HEAD_DIM, self.cube_cores)
+        return VerifyLayout(
+            self.device,
+            self.heads,
+            self.window,
+            state.stride(0) // HEAD_DIM,
+            self.cube_cores,
+            self.record_dtype,
+        )
 
     def bind(self, state: torch.Tensor, kernels: dict[VerifyLayout, VerifyKernel]) -> None:
         layout = self.layout(state)
@@ -189,11 +198,7 @@ class KDAParallelVerify:
     def register_warmup(self, bounded: bool) -> None:
         if self.kernel is None:
             return
-        # Kimi conv1d produces packed QKV; staged state rows have one column.
-        # The window-strided view also covers eager/spec metadata variants.
-        self.kernel.register_warmup(
-            tuple(VerifyCompileKey(True, stride, self.heads * HEAD_DIM, bounded) for stride in (1, self.window))
-        )
+        self.kernel.register_warmup((VerifyCompileKey(bounded=bounded),))
 
     def __call__(
         self,
@@ -214,37 +219,30 @@ class KDAParallelVerify:
         decay,
         normalized_key,
     ):
-        layout = self.layout(state)
-        if layout is None or not self._eligible(
+        kernel = self.kernel
+        if kernel is None or kernel.layout != self.layout(state):
+            return None
+        if not self._eligible(
             q, k, v, raw_g, beta, a_log, bias, correction, kg, starts, indices, out, decay, normalized_key
         ):
             return None
-        kernel = self.kernel
-        if kernel is None or kernel.layout != layout:
-            if torch.npu.is_current_stream_capturing():
-                return None
-            self.kernel = kernel = VerifyKernel(layout)
-        batch, tokens = indices.shape[0], q.shape[1]
-        packed = q.stride(1) == VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM
-        key = VerifyCompileKey(packed, indices.stride(0), raw_g.stride(1), lower_bound is not None)
+        batch = indices.shape[0]
+        key = VerifyCompileKey(bounded=lower_bound is not None)
         executor = kernel.executor(key)
         if executor is None:
             return None
-        if packed:
-            q = q.as_strided(
-                (1, tokens, VERIFY_QKV_PROJECTIONS * self.heads, HEAD_DIM),
-                (
-                    tokens * VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM,
-                    VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM,
-                    HEAD_DIM,
-                    1,
-                ),
-            )
-            k = v = q
-        total_rows = (state.shape[0] - 1) * layout.state_row_stride + self.heads * HEAD_DIM
+        if out is None:
+            out = self.output(v)
+        total_rows = (state.shape[0] - 1) * kernel.layout.state_row_stride + self.heads * HEAD_DIM
         state_flat = state.as_strided((total_rows, HEAD_DIM), (HEAD_DIM, 1))
-        cores = min(self.cube_cores, (batch * self.heads + 1) // VERIFY_SUBCORES)
-        probes, projected = self._workspace()
+        if self.record_dtype == torch.float32:
+            # GLM exchanges both tensors on chip. The two unused JIT arguments share an existing buffer.
+            probes = projected = a_log
+        else:
+            cores = min(self.cube_cores, (batch * self.heads + 1) // VERIFY_SUBCORES)
+            probes, projected = self._workspace()
+            probes = probes[: cores * VERIFY_SUBCORES]
+            projected = projected[: cores * VERIFY_SUBCORES]
         executor(
             q,
             k,
@@ -261,8 +259,8 @@ class KDAParallelVerify:
             normalized_key[:batch],
             starts,
             indices,
-            probes[: cores * VERIFY_SUBCORES],
-            projected[: cores * VERIFY_SUBCORES],
+            probes,
+            projected,
             lower_bound or 0.0,
             NULL_BLOCK_ID,
         )
@@ -287,10 +285,15 @@ class KDAParallelVerify:
             or bias.numel() != heads * HEAD_DIM
             or correction.shape != (self.capacity, heads, window, HEAD_DIM)
             or kg.shape != (self.capacity, heads, window, 2 * HEAD_DIM)
-            or out.shape != v.shape
         ):
             return False
-        tensors = (q, k, v, raw_g, beta, kg, out, decay, normalized_key)
+        if any(t is None or t.device != self.device or t.dtype != self.record_dtype for t in (decay, normalized_key)):
+            return False
+        if out is not None and (
+            out.shape != v.shape or out.device != v.device or out.dtype != v.dtype or not out.is_contiguous()
+        ):
+            return False
+        tensors = (q, k, v, raw_g, beta, kg)
         if any(t is None or t.device != self.device or t.dtype != torch.bfloat16 for t in tensors):
             return False
         if any(t.device != self.device or t.dtype != torch.float32 for t in (a_log, bias, correction)):
@@ -301,25 +304,17 @@ class KDAParallelVerify:
             return False
         if starts.dtype != torch.int32 or starts.stride(0) != 1 or indices.dtype != torch.int32:
             return False
-        if not all(t.is_contiguous() for t in (beta, a_log, bias, correction, kg, out, decay, normalized_key)):
+        if indices.stride(0) <= 0 or raw_g.stride(1) < heads * HEAD_DIM:
+            return False
+        if beta.stride(2) != 1 or beta.stride(1) < heads:
+            return False
+        if self.record_dtype == torch.bfloat16 and beta.stride(1) != heads:
+            return False
+        if not all(t.is_contiguous() for t in (a_log, bias, correction, kg, decay, normalized_key)):
             return False
         if decay.shape != correction.shape or normalized_key.shape != correction.shape:
             return False
-        token_stride = heads * HEAD_DIM
-        if q.stride(1) == token_stride:
-            return k.stride(1) == v.stride(1) == token_stride
-        if (
-            q.stride(1) != VERIFY_QKV_PROJECTIONS * token_stride
-            or k.stride(1) != q.stride(1)
-            or v.stride(1) != q.stride(1)
-        ):
-            return False
-        storage = q.untyped_storage().data_ptr()
-        return (
-            k.untyped_storage().data_ptr() == storage == v.untyped_storage().data_ptr()
-            and k.data_ptr() - q.data_ptr() == token_stride * q.element_size()
-            and v.data_ptr() - q.data_ptr() == 2 * token_stride * q.element_size()
-        )
+        return q.stride(1) == k.stride(1) == v.stride(1) and q.stride(1) >= heads * HEAD_DIM
 
 
 def _launch_kda_recoverssm_verify(
@@ -337,13 +332,13 @@ def _launch_kda_recoverssm_verify(
     query_start_loc: torch.Tensor,
     state_indices: torch.Tensor,
     spec_query_len: int,
-    out: torch.Tensor,
+    out: torch.Tensor | None,
     decay_cache: torch.Tensor | None = None,
     normalized_key_cache: torch.Tensor | None = None,
     *,
     owner: KDAParallelVerify,
 ) -> torch.Tensor | None:
-    """Launch TileLang Verify, or return None for the Kimi caller to fall back.
+    """Launch TileLang Verify, or return None for the caller to fall back.
 
     Unsupported inputs and capture-time specialization misses leave the
     checkpoint and per-layer records untouched. Scratch belongs to the worker.
@@ -376,7 +371,11 @@ def prepare_kda_verify(layers: Sequence[object]) -> None:
     The correction tensor owns the prepared object for its lifetime. Runtime
     only reads this private attribute; tensor values and layout are unchanged.
     """
-    if not (HAS_TILELANG and is_950() and find_spec("tilelang.ascend") is not None):
+    if not (
+        HAS_TILELANG
+        and get_current_hardware_profile().supports(HardwareCapability.SUPPORT_TILELANG)
+        and find_spec("tilelang.ascend") is not None
+    ):
         return
     for layer in layers:
         records = getattr(layer, "recoverssm_records", None)
@@ -384,21 +383,31 @@ def prepare_kda_verify(layers: Sequence[object]) -> None:
             continue
         correction = records.correction
         capacity, heads, window, dim = correction.shape
+        record_dtype = torch.float32 if window == GLM_WINDOW else torch.bfloat16
+        decay = getattr(records, "decay_cache", None)
+        normalized_key = getattr(records, "normalized_key_cache", None)
         if (
             correction.dtype != torch.float32
             or records.key_gate.dtype != torch.bfloat16
             or dim != HEAD_DIM
             or not 0 < heads <= MAX_VERIFY_HEADS
-            or window not in (4, 8)
+            or window not in (4, GLM_WINDOW, 8)
+            or (decay is not None and decay.dtype != record_dtype)
+            or (normalized_key is not None and normalized_key.dtype != record_dtype)
         ):
             continue
         if getattr(correction, VERIFY_OWNER_ATTRIBUTE, None) is None:
-            setattr(correction, VERIFY_OWNER_ATTRIBUTE, KDAParallelVerify(capacity, heads, window, correction.device))
+            setattr(
+                correction,
+                VERIFY_OWNER_ATTRIBUTE,
+                KDAParallelVerify(capacity, heads, window, correction.device, record_dtype=record_dtype),
+            )
 
 
 def register_kda_verify(layers: Mapping[str, Any], *, warmup: bool = True) -> None:
     """Bind final KV layouts and register keys in the worker's active window."""
     kernels: dict[VerifyLayout, VerifyKernel] = {}
+    commits: dict[CommitLayout, CommitKernel] = {}
     for layer in layers.values():
         correction = getattr(getattr(layer, "recoverssm_records", None), "correction", None)
         owner = getattr(correction, VERIFY_OWNER_ATTRIBUTE, None)
@@ -407,11 +416,22 @@ def register_kda_verify(layers: Mapping[str, Any], *, warmup: bool = True) -> No
         cache = getattr(layer, "kv_cache", None)
         if not isinstance(cache, (tuple, list)) or len(cache) != 2:
             raise RuntimeError("TileLang KDA Verify requires KV binding before registration.")
+        if hasattr(correction, TILELANG_COMMIT_ATTRIBUTE):
+            delattr(correction, TILELANG_COMMIT_ATTRIBUTE)
         owner.bind(cache[1], kernels)
         if owner.kernel is None:
             logger.warning_once("TileLang KDA Verify checkpoint layout is unsupported; using the existing verifier.")
-        elif warmup:
+            continue
+        if warmup:
             owner.register_warmup(layer.gate_lower_bound is not None)
+        if owner.record_dtype == torch.float32:
+            cores = int(torch.npu.get_device_properties(owner.device).vector_core_num)
+            layout = CommitLayout(owner.heads, cores, owner.capacity, cache[1].shape[0])
+            if layout not in commits:
+                commits[layout] = CommitKernel(layout)
+                if warmup:
+                    commits[layout].register_warmup((layout,))
+            setattr(correction, TILELANG_COMMIT_ATTRIBUTE, commits[layout])
 
 
 def kda_recoverssm_verify(
@@ -433,6 +453,7 @@ def kda_recoverssm_verify(
     out: torch.Tensor | None = None,
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
+    chunked_workspace: "KDAChunkedVerifyWorkspace | None" = None,
 ) -> torch.Tensor:
     """Verify with the prepared worker backend or the Triton fallback.
 
@@ -459,23 +480,21 @@ def kda_recoverssm_verify(
     )
     owner = getattr(correction_cache, VERIFY_OWNER_ATTRIBUTE, None)
     if owner is not None:
-        if out is None:
-            out = owner.output(v)
-        if out is not None:
-            result = _launch_kda_recoverssm_verify(
-                *arguments,
-                out=out,
-                decay_cache=decay_cache,
-                normalized_key_cache=normalized_key_cache,
-                owner=owner,
-            )
-            if result is not None:
-                return result
+        result = _launch_kda_recoverssm_verify(
+            *arguments,
+            out=out,
+            decay_cache=decay_cache,
+            normalized_key_cache=normalized_key_cache,
+            owner=owner,
+        )
+        if result is not None:
+            return result
     return _fallback_verify(
         *arguments,
         out=out,
         decay_cache=decay_cache,
         normalized_key_cache=normalized_key_cache,
+        chunked_workspace=chunked_workspace,
     )
 
 
@@ -749,19 +768,62 @@ def _make_kda_verify_kernel(
     state_row_stride: int,
     use_lower_bound: bool,
     num_cube_cores: int,
-    packed_qkv: bool = False,
-    index_stride: int = 1,
-    gate_token_stride: int = 0,
+    fp32_records: bool = False,
 ):
     import tilelang.ascend.language as T
+    from tilelang.layout.ascend import make_ascend_compact_nz_layout
+
+    @T.macro
+    def _solve(akk, aqk, diag, beta, head, values, projections, corrections, outputs):
+        # Each dot product has one partial sum per 64-column half. Broadcast
+        # their sum directly from UB instead of reading it on the Scalar pipe.
+        with T.SimdVF():
+            c = T.simd.alloc_local((window_size, 2), "float32")
+            out = T.simd.alloc_local((2,), "float32")
+            for t in T.unroll(window_size, explicit=True):
+                for half in T.unroll(2, explicit=True):
+                    value = T.simd.vld(values[t, half * 64])
+                    projected = T.simd.vld(projections[t, half * 64])
+                    c[t, half] = T.simd.vsub(value, projected)
+                    out[half] = T.simd.vld(projections[window_size + t, half * 64])
+                for j in T.unroll(window_size, explicit=True):
+                    if j < t:
+                        offset = t * (t - 1) // 2 + j
+                        kk = T.simd.vadd(
+                            T.simd.vld(akk[offset], dist="BRC_B32"), T.simd.vld(akk[32 + offset], dist="BRC_B32")
+                        )
+                        qk = T.simd.vadd(
+                            T.simd.vld(aqk[offset], dist="BRC_B32"), T.simd.vld(aqk[32 + offset], dist="BRC_B32")
+                        )
+                        negative_kk = T.simd.vmuls(kk, -1.0)
+                        for half in T.unroll(2, explicit=True):
+                            T.simd.vmula(c[t, half], c[j, half], negative_kk)
+                            T.simd.vmula(out[half], c[j, half], qk)
+                scale = T.simd.vld(beta[t, head], dist="BRC_B32")
+                diagonal = T.simd.vadd(T.simd.vld(diag[t], dist="BRC_B32"), T.simd.vld(diag[8 + t], dist="BRC_B32"))
+                for half in T.unroll(2, explicit=True):
+                    c[t, half] = T.simd.vmul(c[t, half], scale)
+                    T.simd.vmula(out[half], c[t, half], diagonal)
+                    T.simd.vsts(corrections[t, half * 64], c[t, half])
+                    T.simd.vsts(outputs[t, half * 64], out[half])
 
     @T.macro
     def _cast(dst, src, count):
         dst_flat = T.reshape(dst, (count,))
         src_flat = T.reshape(src, (count,))
-        with T.SimtVF(threads=SIMT_THREADS):
-            for i in T.Parallel(count):
-                dst_flat[i] = T.Cast(dst.dtype, src_flat[i])
+        if fp32_records and count % 64 == 0:
+            with T.SimdVF():
+                for i in T.serial(count // 64):
+                    if dst.dtype == "float32":
+                        value = T.simd.vld(src_flat[i * 64], dist="UNPK_B16")
+                        T.simd.vsts(dst_flat[i * 64], T.simd.vcvt(value, "float32"))
+                    else:
+                        value = T.simd.vld(src_flat[i * 64])
+                        T.simd.vsts(dst_flat[i * 64], T.simd.vcvt(value, "bfloat16"), dist="PK_B32")
+        else:
+            with T.SimtVF(threads=SIMT_THREADS):
+                for i in T.Parallel(count):
+                    dst_flat[i] = T.Cast(dst.dtype, src_flat[i])
 
     @T.macro
     def _fill(dst, value):
@@ -788,7 +850,30 @@ def _make_kda_verify_kernel(
             for i in T.Parallel(count):
                 dst_flat[i] = 1 / (1 + T.exp(-src_flat[i]))
 
-    assert window_size in (4, 8) and num_heads > 0 and state_row_stride >= num_heads * HEAD_DIM
+    @T.macro
+    def _store_record(src, dst, request, head, length):
+        if length == window_size:
+            T.copy(src, dst[request, head, 0:window_size, 0:HEAD_DIM])
+        else:
+            for t in T.serial(window_size):
+                if t < length:
+                    T.copy(src[t, 0:HEAD_DIM], dst[request, head, t, 0:HEAD_DIM])
+
+    projection_pipe = "PIPE_V" if fp32_records else "PIPE_MTE2"
+    probe_pipe = "PIPE_MTE1" if fp32_records else "PIPE_MTE2"
+
+    @T.macro
+    def _load_state(checkpoint, first, state_tile, slot):
+        if fp32_records:
+            # Release each head as soon as its DMA completes. Waiting behind
+            # the next pair of prefetches serializes MTE1 with MTE2.
+            T.copy(checkpoint[first : first + HEAD_DIM, 0:HEAD_DIM], state_tile, l2_cache_ctrl="NOTALLOC_KEEP")
+            T.ascend_set_flag("MTE2_MTE1", slot)
+        else:
+            T.copy(checkpoint[first : first + HEAD_DIM, 0:HEAD_DIM], state_tile)
+
+    record_dtype = "float32" if fp32_records else "bfloat16"
+    assert window_size in (4, GLM_WINDOW, 8) and num_heads > 0 and state_row_stride >= num_heads * HEAD_DIM
     state_total_rows = T.dynamic("state_total_rows")
     batch_size = T.dynamic("batch_size")
     total_tasks = batch_size * num_heads
@@ -801,16 +886,12 @@ def _make_kda_verify_kernel(
     rem_pairs = pairs_total % num_cube_cores
     # Odd head counts require a runtime tail guard for odd batches.
     even_tasks = num_heads % 2 == 0
+    skip_empty_pairs = fp32_records and even_tasks
     scalar_pitch = (num_heads + BETA_ALIGNMENT - 1) // BETA_ALIGNMENT * BETA_ALIGNMENT
-    qkv_heads = 3 * num_heads if packed_qkv else num_heads
-    k_head_off = num_heads if packed_qkv else 0
-    v_head_off = 2 * num_heads if packed_qkv else 0
     PACK_SOURCE = _make_record_pack_source(window_size)
     PREPROCESS_SOURCE = _make_preprocess_source(window_size, use_lower_bound)
     GRAM_SOURCE = _make_gram_source(window_size)
-    SOLVE_SOURCE = _make_correction_solve_source(window_size)
     source = ""
-    gate_token_stride = gate_token_stride or num_heads * HEAD_DIM
     source = source + _source_function(
         "kda_pack_records",
         PACK_SOURCE,
@@ -843,45 +924,56 @@ def _make_kda_verify_kernel(
             ("diag", "float"),
         ],
     )
-    source = source + _source_function(
-        "kda_solve",
-        SOLVE_SOURCE,
-        [
-            ("akk", "float"),
-            ("aqk", "float"),
-            ("diag", "float"),
-            ("beta_cur", "float"),
-            ("v_f", "float"),
-            ("Y_ub", "float"),
-            ("c_ub", "float"),
-            ("o_ub", "float"),
-        ],
-    )
+    if not fp32_records:
+        source = source + _source_function(
+            "kda_solve",
+            _make_correction_solve_source(window_size),
+            [
+                ("akk", "float"),
+                ("aqk", "float"),
+                ("diag", "float"),
+                ("beta_cur", "float"),
+                ("v_f", "float"),
+                ("Y_ub", "float"),
+                ("c_ub", "float"),
+                ("o_ub", "float"),
+            ],
+        )
     total_tokens = T.dynamic("total_tokens")
+    index_stride = T.dynamic("index_stride")
+    qkv_token_stride = T.dynamic("qkv_token_stride")
+    qkv_shape = (1, total_tokens, num_heads, HEAD_DIM)
+    qkv_strides = (total_tokens * qkv_token_stride, qkv_token_stride, HEAD_DIM, 1)
+    gate_token_stride = T.dynamic("gate_token_stride")
+    # GLM uses a merged projection in pure decode and gathered rows in mixed batches.
+    beta_stride = T.dynamic("beta_stride") if fp32_records else num_heads
+    scratch_shape = (num_heads,) if fp32_records else (actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM)
 
     @T.prim_func
     def kda_recoverssm_verify_cube(
-        q_ptr: T.Tensor((1, total_tokens, qkv_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
-        k_ptr: T.Tensor((1, total_tokens, qkv_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
-        v_ptr: T.Tensor((1, total_tokens, qkv_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
+        q_ptr: T.StridedTensor(qkv_shape, qkv_strides, "bfloat16"),  # type: ignore[valid-type]
+        k_ptr: T.StridedTensor(qkv_shape, qkv_strides, "bfloat16"),  # type: ignore[valid-type]
+        v_ptr: T.StridedTensor(qkv_shape, qkv_strides, "bfloat16"),  # type: ignore[valid-type]
         raw_gate_ptr: T.StridedTensor(  # type: ignore[valid-type]
             (1, total_tokens, num_heads, HEAD_DIM),
             (total_tokens * gate_token_stride, gate_token_stride, HEAD_DIM, 1),
             "bfloat16",
         ),
-        raw_beta_ptr: T.Tensor((1, total_tokens, num_heads), "bfloat16"),  # type: ignore[valid-type]
+        raw_beta_ptr: T.StridedTensor(  # type: ignore[valid-type]
+            (1, total_tokens, num_heads), (total_tokens * beta_stride, beta_stride, 1), "bfloat16"
+        ),
         a_log_ptr: T.Tensor((num_heads,), "float32"),  # type: ignore[valid-type]
         dt_bias_ptr: T.Tensor((num_heads, HEAD_DIM), "float32"),  # type: ignore[valid-type]
         checkpoint_ptr: T.Tensor((state_total_rows, HEAD_DIM), "float32"),  # type: ignore[valid-type]
         correction_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "float32"),  # type: ignore[valid-type]
         key_gate_ptr: T.Tensor((batch_size, num_heads, window_size, 2 * HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
         out_ptr: T.Tensor((1, total_tokens, num_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
-        decay_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
-        normalized_key_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
+        decay_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), record_dtype),  # type: ignore[valid-type]
+        normalized_key_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), record_dtype),  # type: ignore[valid-type]
         query_start_ptr: T.Tensor((batch_size + 1,), "int32"),  # type: ignore[valid-type]
         state_indices_ptr: T.StridedTensor((batch_size,), (index_stride,), "int32"),  # type: ignore[valid-type]
-        probe_workspace_ptr: T.Tensor((actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM), "float32"),  # type: ignore[valid-type]
-        projection_workspace_ptr: T.Tensor((actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM), "float32"),  # type: ignore[valid-type]
+        probe_workspace_ptr: T.Tensor(scratch_shape, "float32"),  # type: ignore[valid-type]
+        projection_workspace_ptr: T.Tensor(scratch_shape, "float32"),  # type: ignore[valid-type]
         lower_bound: T.float32,
         null_block_id: T.int32,
     ):
@@ -890,6 +982,8 @@ def _make_kda_verify_kernel(
             T.import_source(source)
             P_l1_0 = T.alloc_l1((PROBE_ROWS, HEAD_DIM), "float32")
             P_l1_1 = T.alloc_l1((PROBE_ROWS, HEAD_DIM), "float32")
+            P_l1_2 = T.alloc_l1((PROBE_ROWS, HEAD_DIM), "float32")
+            P_l1_3 = T.alloc_l1((PROBE_ROWS, HEAD_DIM), "float32")
             S_l1_0 = T.alloc_l1((HEAD_DIM, HEAD_DIM), "float32")
             S_l1_1 = T.alloc_l1((HEAD_DIM, HEAD_DIM), "float32")
             S_l1_2 = T.alloc_l1((HEAD_DIM, HEAD_DIM), "float32")
@@ -923,7 +1017,11 @@ def _make_kda_verify_kernel(
             g_raw = T.alloc_shared((window_size, HEAD_DIM), "float32")
             G_ub = T.alloc_shared((window_size, HEAD_DIM), "float32")
             P_ub = T.alloc_shared((PROBE_ROWS, HEAD_DIM), "float32")
+            # The extra row pads the NZ stride for the UB-to-L1 transfer.
+            P_nz = T.alloc_shared((PROBE_ROWS + 1, HEAD_DIM), "float32")
+            T.annotate_layout({P_nz: make_ascend_compact_nz_layout(P_nz)})
             Y_ub = T.alloc_shared((PROBE_ROWS, HEAD_DIM), "float32")
+            Y_ub_alt = T.alloc_shared((PROBE_ROWS, HEAD_DIM), "float32")
             c_ub = T.alloc_shared((window_size, HEAD_DIM), "float32")
             o_ub = T.alloc_shared((window_size, HEAD_DIM), "float32")
             akk_0 = T.alloc_shared((64,), "float32")
@@ -947,25 +1045,25 @@ def _make_kda_verify_kernel(
                 ps0_0 = state_indices_ptr[pt0_0 // num_heads]
                 if ps0_0 > null_block_id:
                     r0_0 = ps0_0 * state_row_stride + pt0_0 % num_heads * HEAD_DIM
-                    T.copy(checkpoint_ptr[r0_0 : r0_0 + HEAD_DIM, 0:HEAD_DIM], S_l1_0)
+                    _load_state(checkpoint_ptr, r0_0, S_l1_0, 0)
                 pt1_0 = pt0_0 + 1
                 if even_tasks or pt1_0 < total_tasks:
                     ps1_0 = state_indices_ptr[pt1_0 // num_heads]
                     if ps1_0 > null_block_id:
                         r1_0 = ps1_0 * state_row_stride + pt1_0 % num_heads * HEAD_DIM
-                        T.copy(checkpoint_ptr[r1_0 : r1_0 + HEAD_DIM, 0:HEAD_DIM], S_l1_1)
+                        _load_state(checkpoint_ptr, r1_0, S_l1_1, 1)
                 if my_pairs > 1:
                     pt0_1 = 2 * (pair_start + 1)
                     ps0_1 = state_indices_ptr[pt0_1 // num_heads]
                     if ps0_1 > null_block_id:
                         r0_1 = ps0_1 * state_row_stride + pt0_1 % num_heads * HEAD_DIM
-                        T.copy(checkpoint_ptr[r0_1 : r0_1 + HEAD_DIM, 0:HEAD_DIM], S_l1_2)
+                        _load_state(checkpoint_ptr, r0_1, S_l1_2, 2)
                     pt1_1 = pt0_1 + 1
                     if even_tasks or pt1_1 < total_tasks:
                         ps1_1 = state_indices_ptr[pt1_1 // num_heads]
                         if ps1_1 > null_block_id:
                             r1_1 = ps1_1 * state_row_stride + pt1_1 % num_heads * HEAD_DIM
-                            T.copy(checkpoint_ptr[r1_1 : r1_1 + HEAD_DIM, 0:HEAD_DIM], S_l1_3)
+                            _load_state(checkpoint_ptr, r1_1, S_l1_3, 3)
                 for p in T.serial(my_pairs):
                     buffer_slot = p % 2
                     tid0 = 2 * (pair_start + p)
@@ -981,23 +1079,27 @@ def _make_kda_verify_kernel(
                             False,
                         )
                     )
-                    if buffer_slot == 0:
-                        T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 0)
-                    else:
-                        T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 1)
-                    if valid0:
+                    # Even head pairs share a page. Null pairs have no GEMM to order the two cross-core signals.
+                    if not skip_empty_pairs or valid0:
+                        if buffer_slot == 0:
+                            T.ascend_cross_core_wait_flag(2, probe_pipe, 0)
+                        else:
+                            T.ascend_cross_core_wait_flag(2, probe_pipe, 1)
+                    if not fp32_records and valid0:
                         T.copy(probe_workspace_ptr[cube_id * 2, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM], P_l1_0)
                         T.ascend_set_flag("MTE2_MTE1", 0)
-                    if valid1:
+                    if not fp32_records and valid1:
                         T.copy(probe_workspace_ptr[cube_id * 2 + 1, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM], P_l1_1)
                         T.ascend_set_flag("MTE2_MTE1", 1)
                     if valid0:
-                        T.ascend_wait_flag("MTE2_MTE1", 0)
+                        T.ascend_wait_flag("MTE2_MTE1", 2 * buffer_slot + 0 if fp32_records else 0)
                         T.ascend_wait_flag("FIX_M", 0)
                         if buffer_slot == 0:
                             T.gemm(P_l1_0, S_l1_0, Y_l0_0, transpose_B=True, clear_accum=True)
                         else:
-                            T.gemm(P_l1_0, S_l1_2, Y_l0_0, transpose_B=True, clear_accum=True)
+                            T.gemm(
+                                P_l1_2 if fp32_records else P_l1_0, S_l1_2, Y_l0_0, transpose_B=True, clear_accum=True
+                            )
                         T.ascend_set_flag("MTE1_MTE2", 0)
                         T.ascend_set_flag("M_FIX", 0)
                         T.ascend_wait_flag("MTE1_MTE2", 0)
@@ -1007,20 +1109,28 @@ def _make_kda_verify_kernel(
                         if ns0 > null_block_id:
                             nr0 = ns0 * state_row_stride + ntid0 % num_heads * HEAD_DIM
                             if buffer_slot == 0:
-                                T.copy(checkpoint_ptr[nr0 : nr0 + HEAD_DIM, 0:HEAD_DIM], S_l1_0)
+                                _load_state(checkpoint_ptr, nr0, S_l1_0, 0)
                             else:
-                                T.copy(checkpoint_ptr[nr0 : nr0 + HEAD_DIM, 0:HEAD_DIM], S_l1_2)
+                                _load_state(checkpoint_ptr, nr0, S_l1_2, 2)
                     if valid0:
                         T.ascend_wait_flag("M_FIX", 0)
-                        T.copy(Y_l0_0, projection_workspace_ptr[cube_id * 2, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM])
+                        if fp32_records:
+                            if buffer_slot == 0:
+                                T.copy(Y_l0_0, Y_ub, sub_blockid=0)
+                            else:
+                                T.copy(Y_l0_0, Y_ub_alt, sub_blockid=0)
+                        else:
+                            T.copy(Y_l0_0, projection_workspace_ptr[cube_id * 2, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM])
                         T.ascend_set_flag("FIX_M", 0)
                     if valid1:
-                        T.ascend_wait_flag("MTE2_MTE1", 1)
+                        T.ascend_wait_flag("MTE2_MTE1", 2 * buffer_slot + 1 if fp32_records else 1)
                         T.ascend_wait_flag("FIX_M", 1)
                         if buffer_slot == 0:
                             T.gemm(P_l1_1, S_l1_1, Y_l0_1, transpose_B=True, clear_accum=True)
                         else:
-                            T.gemm(P_l1_1, S_l1_3, Y_l0_1, transpose_B=True, clear_accum=True)
+                            T.gemm(
+                                P_l1_3 if fp32_records else P_l1_1, S_l1_3, Y_l0_1, transpose_B=True, clear_accum=True
+                            )
                         T.ascend_set_flag("MTE1_MTE2", 1)
                         T.ascend_set_flag("M_FIX", 1)
                         T.ascend_wait_flag("MTE1_MTE2", 1)
@@ -1031,17 +1141,26 @@ def _make_kda_verify_kernel(
                             if ns1 > null_block_id:
                                 nr1 = ns1 * state_row_stride + ntid1 % num_heads * HEAD_DIM
                                 if buffer_slot == 0:
-                                    T.copy(checkpoint_ptr[nr1 : nr1 + HEAD_DIM, 0:HEAD_DIM], S_l1_1)
+                                    _load_state(checkpoint_ptr, nr1, S_l1_1, 1)
                                 else:
-                                    T.copy(checkpoint_ptr[nr1 : nr1 + HEAD_DIM, 0:HEAD_DIM], S_l1_3)
+                                    _load_state(checkpoint_ptr, nr1, S_l1_3, 3)
                     if valid1:
                         T.ascend_wait_flag("M_FIX", 1)
-                        T.copy(Y_l0_1, projection_workspace_ptr[cube_id * 2 + 1, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM])
+                        if fp32_records:
+                            if buffer_slot == 0:
+                                T.copy(Y_l0_1, Y_ub, sub_blockid=1)
+                            else:
+                                T.copy(Y_l0_1, Y_ub_alt, sub_blockid=1)
+                        else:
+                            T.copy(
+                                Y_l0_1, projection_workspace_ptr[cube_id * 2 + 1, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM]
+                            )
                         T.ascend_set_flag("FIX_M", 1)
-                    if buffer_slot == 0:
-                        T.ascend_cross_core_set_flag(2, "PIPE_FIX", 2)
-                    else:
-                        T.ascend_cross_core_set_flag(2, "PIPE_FIX", 3)
+                    if not skip_empty_pairs or valid0:
+                        if buffer_slot == 0:
+                            T.ascend_cross_core_set_flag(2, "PIPE_FIX", 2)
+                        else:
+                            T.ascend_cross_core_set_flag(2, "PIPE_FIX", 3)
                 T.ascend_wait_flag("FIX_M", 0)
                 T.ascend_wait_flag("FIX_M", 1)
             with T.Vector(2) as vector_id:
@@ -1092,8 +1211,8 @@ def _make_kda_verify_kernel(
                         T.copy(dt_bias_ptr[h_init : h_init + 1, 0:HEAD_DIM], dt_ub_0)
                         if qlen_init == window_size:
                             T.copy(q_ptr[0, bos_init : bos_init + window_size, h_init, 0:HEAD_DIM], q_bf_0)
-                            T.copy(k_ptr[0, bos_init : bos_init + window_size, h_init + k_head_off, 0:HEAD_DIM], k_bf_0)
-                            T.copy(v_ptr[0, bos_init : bos_init + window_size, h_init + v_head_off, 0:HEAD_DIM], v_bf_0)
+                            T.copy(k_ptr[0, bos_init : bos_init + window_size, h_init, 0:HEAD_DIM], k_bf_0)
+                            T.copy(v_ptr[0, bos_init : bos_init + window_size, h_init, 0:HEAD_DIM], v_bf_0)
                             T.copy(raw_gate_ptr[0, bos_init : bos_init + window_size, h_init, 0:HEAD_DIM], g_bf_0)
                         else:
                             _fill(q_bf_0, 0)
@@ -1105,12 +1224,8 @@ def _make_kda_verify_kernel(
                             for t in T.serial(window_size):
                                 if t < qlen_init:
                                     T.copy(q_ptr[0, bos_init + t, h_init, 0:HEAD_DIM], q_bf_0[t, 0:HEAD_DIM])
-                                    T.copy(
-                                        k_ptr[0, bos_init + t, h_init + k_head_off, 0:HEAD_DIM], k_bf_0[t, 0:HEAD_DIM]
-                                    )
-                                    T.copy(
-                                        v_ptr[0, bos_init + t, h_init + v_head_off, 0:HEAD_DIM], v_bf_0[t, 0:HEAD_DIM]
-                                    )
+                                    T.copy(k_ptr[0, bos_init + t, h_init, 0:HEAD_DIM], k_bf_0[t, 0:HEAD_DIM])
+                                    T.copy(v_ptr[0, bos_init + t, h_init, 0:HEAD_DIM], v_bf_0[t, 0:HEAD_DIM])
                                     T.copy(raw_gate_ptr[0, bos_init + t, h_init, 0:HEAD_DIM], g_bf_0[t, 0:HEAD_DIM])
                         T.ascend_set_flag("MTE2_V", 0)
                         if qlen_init == window_size:
@@ -1213,7 +1328,7 @@ def _make_kda_verify_kernel(
                                                 k_ptr[
                                                     0,
                                                     next_start : next_start + window_size,
-                                                    next_head + k_head_off,
+                                                    next_head,
                                                     0:HEAD_DIM,
                                                 ],
                                                 k_bf_1,
@@ -1222,7 +1337,7 @@ def _make_kda_verify_kernel(
                                                 v_ptr[
                                                     0,
                                                     next_start : next_start + window_size,
-                                                    next_head + v_head_off,
+                                                    next_head,
                                                     0:HEAD_DIM,
                                                 ],
                                                 v_bf_1,
@@ -1247,11 +1362,11 @@ def _make_kda_verify_kernel(
                                                         q_bf_1[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
-                                                        k_ptr[0, next_start + t, next_head + k_head_off, 0:HEAD_DIM],
+                                                        k_ptr[0, next_start + t, next_head, 0:HEAD_DIM],
                                                         k_bf_1[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
-                                                        v_ptr[0, next_start + t, next_head + v_head_off, 0:HEAD_DIM],
+                                                        v_ptr[0, next_start + t, next_head, 0:HEAD_DIM],
                                                         v_bf_1[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
@@ -1271,7 +1386,7 @@ def _make_kda_verify_kernel(
                                                 k_ptr[
                                                     0,
                                                     next_start : next_start + window_size,
-                                                    next_head + k_head_off,
+                                                    next_head,
                                                     0:HEAD_DIM,
                                                 ],
                                                 k_bf_0,
@@ -1280,7 +1395,7 @@ def _make_kda_verify_kernel(
                                                 v_ptr[
                                                     0,
                                                     next_start : next_start + window_size,
-                                                    next_head + v_head_off,
+                                                    next_head,
                                                     0:HEAD_DIM,
                                                 ],
                                                 v_bf_0,
@@ -1305,11 +1420,11 @@ def _make_kda_verify_kernel(
                                                         q_bf_0[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
-                                                        k_ptr[0, next_start + t, next_head + k_head_off, 0:HEAD_DIM],
+                                                        k_ptr[0, next_start + t, next_head, 0:HEAD_DIM],
                                                         k_bf_0[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
-                                                        v_ptr[0, next_start + t, next_head + v_head_off, 0:HEAD_DIM],
+                                                        v_ptr[0, next_start + t, next_head, 0:HEAD_DIM],
                                                         v_bf_0[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
@@ -1360,54 +1475,56 @@ def _make_kda_verify_kernel(
                                         )
                                     )
                                     T.ascend_set_flag("V_MTE2", 2)
+                                if fp32_records:
+                                    T.copy(P_ub, P_nz[0:PROBE_ROWS, :])
                                 T.ascend_set_flag("V_MTE3", 1)
                                 T.ascend_wait_flag("V_MTE3", 1)
-                                T.copy(
-                                    P_ub,
-                                    probe_workspace_ptr[cube_id * 2 + vector_id, cur_slot, 0:PROBE_ROWS, 0:HEAD_DIM],
-                                )
+                                if fp32_records:
+                                    if cur_slot == 0:
+                                        if vector_id == 0:
+                                            T.copy(P_nz[0:PROBE_ROWS, :], P_l1_0)
+                                        else:
+                                            T.copy(P_nz[0:PROBE_ROWS, :], P_l1_1)
+                                    else:
+                                        if vector_id == 0:
+                                            T.copy(P_nz[0:PROBE_ROWS, :], P_l1_2)
+                                        else:
+                                            T.copy(P_nz[0:PROBE_ROWS, :], P_l1_3)
+                                else:
+                                    T.copy(
+                                        P_ub,
+                                        probe_workspace_ptr[
+                                            cube_id * 2 + vector_id, cur_slot, 0:PROBE_ROWS, 0:HEAD_DIM
+                                        ],
+                                    )
                                 T.ascend_set_flag("MTE3_V", 1)
                                 if cur_slot == 0:
                                     T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 0)
                                 else:
                                     T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 1)
-                                # Publish converted BF16 records only after the VF has retired.
-                                _cast(decay_bf, G_ub, window_size * HEAD_DIM)
-                                T.ascend_set_flag("V_MTE3", 6)
-                                T.ascend_wait_flag("V_MTE3", 6)
-                                if current_length == window_size:
-                                    T.copy(
-                                        decay_bf,
-                                        decay_ptr[current_request, current_head, 0:window_size, 0:HEAD_DIM],
+                                if fp32_records:
+                                    _store_record(G_ub, decay_ptr, current_request, current_head, current_length)
+                                    _store_record(
+                                        k_hat, normalized_key_ptr, current_request, current_head, current_length
                                     )
                                 else:
-                                    for t in T.serial(window_size):
-                                        if t < current_length:
-                                            T.copy(
-                                                decay_bf[t, 0:HEAD_DIM],
-                                                decay_ptr[current_request, current_head, t, 0:HEAD_DIM],
-                                            )
-                                _cast(key_bf, k_hat, window_size * HEAD_DIM)
-                                T.ascend_set_flag("V_MTE3", 6)
-                                T.ascend_wait_flag("V_MTE3", 6)
-                                if current_length == window_size:
-                                    T.copy(
-                                        key_bf,
-                                        normalized_key_ptr[current_request, current_head, 0:window_size, 0:HEAD_DIM],
+                                    _cast(decay_bf, G_ub, window_size * HEAD_DIM)
+                                    T.ascend_set_flag("V_MTE3", 6)
+                                    T.ascend_wait_flag("V_MTE3", 6)
+                                    _store_record(decay_bf, decay_ptr, current_request, current_head, current_length)
+                                    _cast(key_bf, k_hat, window_size * HEAD_DIM)
+                                    T.ascend_set_flag("V_MTE3", 6)
+                                    T.ascend_wait_flag("V_MTE3", 6)
+                                    _store_record(
+                                        key_bf, normalized_key_ptr, current_request, current_head, current_length
                                     )
-                                else:
-                                    for t in T.serial(window_size):
-                                        if t < current_length:
-                                            T.copy(
-                                                key_bf[t, 0:HEAD_DIM],
-                                                normalized_key_ptr[current_request, current_head, t, 0:HEAD_DIM],
-                                            )
                                 T.ascend_set_flag("MTE3_V", 3)
                             else:
-                                if cur_slot == 0:
-                                    T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 0)
-                                else:
-                                    T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 1)
+                                if not skip_empty_pairs:
+                                    if cur_slot == 0:
+                                        T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 0)
+                                    else:
+                                        T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 1)
                                 if s_meta[1] == T.int32(0):
                                     _fill(zero_bf, 0)
                                     T.ascend_set_flag("V_MTE3", 4)
@@ -1440,10 +1557,14 @@ def _make_kda_verify_kernel(
                         prev_p = step - 1
                         prev_slot = prev_p % 2
                         prev_tid = 2 * (pair_start + prev_p) + vector_id
-                        if prev_slot == 0:
-                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 2)
-                        else:
-                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 3)
+                        if (
+                            not skip_empty_pairs
+                            or state_indices_ptr[T.min(prev_tid, total_tasks - 1) // num_heads] > null_block_id
+                        ):
+                            if prev_slot == 0:
+                                T.ascend_cross_core_wait_flag(2, projection_pipe, 2)
+                            else:
+                                T.ascend_cross_core_wait_flag(2, projection_pipe, 3)
                         if even_tasks or prev_tid < total_tasks:
                             previous_request = prev_tid // num_heads
                             previous_head = prev_tid % num_heads
@@ -1451,15 +1572,16 @@ def _make_kda_verify_kernel(
                             if previous_page > null_block_id:
                                 previous_start = query_start_ptr[previous_request]
                                 previous_length = query_start_ptr[previous_request + 1] - previous_start
-                                T.ascend_wait_flag("V_MTE2", 1)
-                                T.copy(
-                                    projection_workspace_ptr[
-                                        cube_id * 2 + vector_id, prev_slot, 0:PROBE_ROWS, 0:HEAD_DIM
-                                    ],
-                                    Y_ub,
-                                )
-                                T.ascend_set_flag("MTE2_V", 1)
-                                T.ascend_wait_flag("MTE2_V", 1)
+                                if not fp32_records:
+                                    T.ascend_wait_flag("V_MTE2", 1)
+                                    T.copy(
+                                        projection_workspace_ptr[
+                                            cube_id * 2 + vector_id, prev_slot, 0:PROBE_ROWS, 0:HEAD_DIM
+                                        ],
+                                        Y_ub,
+                                    )
+                                    T.ascend_set_flag("MTE2_V", 1)
+                                    T.ascend_wait_flag("MTE2_V", 1)
                                 T.ascend_wait_flag("MTE3_V", 2)
                                 if prev_slot == 0:
                                     T.ascend_wait_flag("V_S", 3)
@@ -1490,44 +1612,54 @@ def _make_kda_verify_kernel(
                                     T.ascend_set_flag("V_S", 0)
                                     T.ascend_wait_flag("V_S", 0)
                                     s_meta[0] = previous_request
-                                for t in T.serial(window_size):
-                                    if t < previous_length:
-                                        beta_cur[t] = beta_b_sig[t, previous_head]
+                                if fp32_records:
+                                    if prev_slot == 0:
+                                        _solve(akk_0, aqk_0, diag_0, beta_b_sig, previous_head, v_f_0, Y_ub, c_ub, o_ub)
+                                        T.ascend_set_flag("S_V", 3)
                                     else:
-                                        beta_cur[t] = T.float32(0.0)
-                                if prev_slot == 0:
-                                    T.evaluate(
-                                        T.call_extern(
-                                            "handle",
-                                            "kda_solve",
-                                            T.access_ptr(akk_0, "rw"),
-                                            T.access_ptr(aqk_0, "rw"),
-                                            T.access_ptr(diag_0, "rw"),
-                                            T.access_ptr(beta_cur, "rw"),
-                                            T.access_ptr(v_f_0, "rw"),
-                                            T.access_ptr(Y_ub, "rw"),
-                                            T.access_ptr(c_ub, "rw"),
-                                            T.access_ptr(o_ub, "rw"),
+                                        _solve(
+                                            akk_1, aqk_1, diag_1, beta_b_sig, previous_head, v_f_1, Y_ub_alt, c_ub, o_ub
                                         )
-                                    )
-                                    T.ascend_set_flag("S_V", 3)
+                                        T.ascend_set_flag("S_V", 4)
                                 else:
-                                    T.evaluate(
-                                        T.call_extern(
-                                            "handle",
-                                            "kda_solve",
-                                            T.access_ptr(akk_1, "rw"),
-                                            T.access_ptr(aqk_1, "rw"),
-                                            T.access_ptr(diag_1, "rw"),
-                                            T.access_ptr(beta_cur, "rw"),
-                                            T.access_ptr(v_f_1, "rw"),
-                                            T.access_ptr(Y_ub, "rw"),
-                                            T.access_ptr(c_ub, "rw"),
-                                            T.access_ptr(o_ub, "rw"),
+                                    for t in T.serial(window_size):
+                                        if t < previous_length:
+                                            beta_cur[t] = beta_b_sig[t, previous_head]
+                                        else:
+                                            beta_cur[t] = T.float32(0.0)
+                                    if prev_slot == 0:
+                                        T.evaluate(
+                                            T.call_extern(
+                                                "handle",
+                                                "kda_solve",
+                                                T.access_ptr(akk_0, "rw"),
+                                                T.access_ptr(aqk_0, "rw"),
+                                                T.access_ptr(diag_0, "rw"),
+                                                T.access_ptr(beta_cur, "rw"),
+                                                T.access_ptr(v_f_0, "rw"),
+                                                T.access_ptr(Y_ub, "rw"),
+                                                T.access_ptr(c_ub, "rw"),
+                                                T.access_ptr(o_ub, "rw"),
+                                            )
                                         )
-                                    )
-                                    T.ascend_set_flag("S_V", 4)
-                                T.ascend_set_flag("V_MTE2", 1)
+                                        T.ascend_set_flag("S_V", 3)
+                                    else:
+                                        T.evaluate(
+                                            T.call_extern(
+                                                "handle",
+                                                "kda_solve",
+                                                T.access_ptr(akk_1, "rw"),
+                                                T.access_ptr(aqk_1, "rw"),
+                                                T.access_ptr(diag_1, "rw"),
+                                                T.access_ptr(beta_cur, "rw"),
+                                                T.access_ptr(v_f_1, "rw"),
+                                                T.access_ptr(Y_ub, "rw"),
+                                                T.access_ptr(c_ub, "rw"),
+                                                T.access_ptr(o_ub, "rw"),
+                                            )
+                                        )
+                                        T.ascend_set_flag("S_V", 4)
+                                    T.ascend_set_flag("V_MTE2", 1)
                                 T.ascend_set_flag("V_MTE3", 2)
                                 _cast(o_bf, o_ub, window_size * HEAD_DIM)
                                 T.ascend_set_flag("V_MTE3", 3)

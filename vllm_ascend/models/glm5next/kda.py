@@ -40,8 +40,13 @@ from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
-from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+
+if HAS_TILELANG:
+    from vllm_ascend.ops.tilelang.kda.verify import kda_recoverssm_verify
+else:
+    from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
@@ -348,8 +353,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     defer_hybrid_cache_alignment = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
-    # Ascend RecoverSSM only implements the Triton commit path; the upstream
-    # metadata builder reads this attribute when creating the commit context.
+    # Select the Ascend commit plan through the upstream metadata builder.
+    # The plan can dispatch ordinary GLM state updates to TileLang.
     recoverssm_backend = "triton"
 
     tp_size: int
@@ -862,11 +867,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Prefill copies its output and speculative dispatch scatters both token
         # groups. Recurrent writeback handles decode padding without a pre-clear.
         if use_spec:
+            verify_out = None
             if self.use_recoverssm:
                 records = self.recoverssm_records
                 assert records is not None
                 # One paged checkpoint per request; verification only records
                 # compact updates. MRV2 commits after rejection sampling.
+                verify_out = core_attn_out[:, : v_spec.shape[0]] if q_ns is None else None
                 spec_output = kda_recoverssm_verify(
                     rearrange(q_spec),
                     rearrange(k_spec),
@@ -882,6 +889,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     spec_query_start_loc,
                     spec_state_indices_tensor[:, 0],
                     self.num_spec + 1,
+                    out=verify_out,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
                     chunked_workspace=records.chunked_workspace,
@@ -902,10 +910,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     num_accepted_tokens,
                     use_upstream_recurrent=spec_meta.use_upstream_recurrent,
                 )
-            if spec_token_indx is None:
-                core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
-            else:
-                core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
+            if spec_output is not verify_out:
+                if spec_token_indx is None:
+                    core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
+                else:
+                    core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
 
         if q_ns is None:
             maybe_save_kv_layer_to_connector(self.prefix, [])

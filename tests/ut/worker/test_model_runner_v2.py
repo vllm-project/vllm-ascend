@@ -944,7 +944,7 @@ def test_sample_tokens_closes_dump_cycle_on_last_rank():
 def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights, with_kda):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
-    layers = {"kda": SimpleNamespace(_requires_kda_state_copy=True)} if with_kda else {}
+    layers = {"kda": SimpleNamespace(recoverssm_records=object())} if with_kda else {}
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL, static_forward_context=layers)
     runner.device = torch.device("cpu")
     runner.model_memory_usage = 1000
@@ -953,7 +953,7 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights,
     with (
         patch.object(GPUModelRunner, "load_model") as parent_load_model,
         patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
-        patch("vllm_ascend.ops.tilelang.kimi.kda_recoverssm.prepare_kda_verify") as prepare_verify,
+        patch("vllm_ascend.ops.tilelang.kda.verify.prepare_kda_verify") as prepare_verify,
         patch.object(torch.npu, "memory_allocated", side_effect=[100, 148]) as memory_allocated,
         patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", return_value=aux_layers),
         patch("vllm_ascend.model_executor.warmup.nz_warmup.start_nz_warm_thread") as start_nz,
@@ -1860,10 +1860,11 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
 
 
 @pytest.mark.parametrize("warmup_enabled", [False, True])
-def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled):
+@pytest.mark.parametrize("requires_state_copy", [False, True])
+def test_initialize_kv_cache_registers_kda_verify_after_binding(warmup_enabled, requires_state_copy):
     """The runner supplies the bound layout and warmup flag to the backend."""
     runner = _make_runner()
-    layer = SimpleNamespace(_requires_kda_state_copy=True)
+    layer = SimpleNamespace(_requires_kda_state_copy=requires_state_copy, recoverssm_records=object())
     layers = {"kda": layer}
     runner.compilation_config = SimpleNamespace(static_forward_context=layers)
     runner.vllm_config = SimpleNamespace(
@@ -1901,9 +1902,7 @@ def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled)
             "vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy",
             side_effect=lambda *_args: order.append("state_copy"),
         ),
-        patch(
-            "vllm_ascend.ops.tilelang.kimi.kda_recoverssm.register_kda_verify", side_effect=register
-        ) as register_verify,
+        patch("vllm_ascend.ops.tilelang.kda.verify.register_kda_verify", side_effect=register) as register_verify,
         patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager", return_value="acl"),
         patch("vllm_ascend.worker.v2.model_runner.KVPPRuntime.create_from_kv_cache", return_value="kvpp"),
     ):

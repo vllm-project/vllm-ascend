@@ -11,7 +11,7 @@ from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata,
 
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
-from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
+from vllm_ascend.ops.kda_recoverssm import KDARecoverSSMCommitContext
 
 
 @pytest.mark.parametrize("graph_mode", [False, True])

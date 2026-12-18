@@ -537,6 +537,11 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
         calls.append("recover_verify")
         # RecoverSSM verification records compact updates without mutating the
         # persistent checkpoint. The accepted updates are committed later.
+        assert beta.stride(1) == (projection.stride(1) if spec_only else beta.shape[-1])
+        if spec_only:
+            assert kwargs["out"].data_ptr() == out.data_ptr()
+            return kwargs["out"].copy_(q * 2)
+        assert kwargs["out"] is None
         return q * 2
 
     monkeypatch.setattr(model_kda, "kda_recoverssm_verify", verify)
@@ -546,7 +551,9 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
     query = query + torch.arange(128, dtype=torch.bfloat16)[None, :] / 128
     qkv = torch.cat((query, query + 8, query + 16), dim=-1)
     out = torch.full((1, tokens + 1, 1, 128), float("nan"), dtype=torch.bfloat16)
-    layer._forward_core(qkv, torch.zeros(1, tokens, 1, 128), torch.zeros(1, tokens, 1), out)
+    projection = torch.zeros(1, tokens, qkv.shape[1] + 1 + 2 * 128, dtype=qkv.dtype)
+    beta = projection[..., qkv.shape[1] : qkv.shape[1] + 1]
+    layer._forward_core(qkv, torch.zeros(1, tokens, 1, 128), beta, out)
     expected = query * 3
     recurrent_tokens = 2 if speculative else 1
     expected[:recurrent_tokens] = query[:recurrent_tokens] * 2
