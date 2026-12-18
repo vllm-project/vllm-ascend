@@ -4049,8 +4049,18 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     1. Start the MemCache metadata service and standalone pool before vLLM.
     2. Start P0, P1, D0, and D1 with the commands in
-       [Start the Engines](#glm53-pool-a3-start). Both Prefill scripts
-       already specify port 8000.
+       [Start the Engines](#glm53-pool-a3-start). Only P0 serves the Prefill
+       API. P1 runs with `--headless`. Check its startup logs instead of
+       sending it HTTP requests. From the proxy host, check P0 with:
+
+        ```shell
+        P0_IP="<P0_IP>"
+        curl --noproxy '*' --fail --max-time 10 "http://${P0_IP}:8000/v1/models"
+        ```
+
+        This checks API reachability only. Send generation requests to the
+        proxy in step 4 and verify pool hits in the logs.
+
     3. Once P0 and all sixteen Decode APIs are healthy, start the layerwise
        proxy on a separate host. Set `PROXY_IP` to an address reachable
        from all four A3 nodes. See the [proxy guide](../features/pd_disaggregation_mooncake_multi_node.md#7-example-proxy-for-deployment)
