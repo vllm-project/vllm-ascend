@@ -19,7 +19,7 @@ def _mx_groups(x):
 
 
 @triton.jit(do_not_specialize=["tokens", "pages"])
-def _prepare_kernel(
+def _qfa_prepare_kernel(
     q, k, v, reciprocal, slots, quant_q, q_scale, key_cache, scale_cache, value_cache,
     tokens, pages, KV_HEADS: tl.constexpr, PITCH: tl.constexpr, DECODE: tl.constexpr,
     TILE: tl.constexpr,
@@ -97,7 +97,7 @@ def prepare_qfa(q, k, v, reciprocal, slots, cache, decode):
     shape = (kv_heads, tokens, 8, 4, 2) if decode else (tokens, heads, 4, 2)
     scales = torch.empty(shape, dtype=torch.uint8, device=q.device)
     tile = 4
-    _prepare_kernel[(triton.cdiv(tokens, tile), heads + kv_heads)](
+    _qfa_prepare_kernel[(triton.cdiv(tokens, tile), heads + kv_heads)](
         q, k, v, reciprocal, slots, out.view(torch.uint8), scales,
         kc.view(torch.uint8), ks.view(torch.uint8), vc.view(torch.uint8),
         tokens, pages, kv_heads, kc.stride(0), decode, tile,
@@ -106,7 +106,7 @@ def prepare_qfa(q, k, v, reciprocal, slots, cache, decode):
 
 
 @triton.jit(do_not_specialize=["size"])
-def _gate_kernel(x, gate, out, size, BLOCK: tl.constexpr):
+def _qfa_sigmoid_mul_kernel(x, gate, out, size, BLOCK: tl.constexpr):
     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = index < size
     values = tl.load(x + index, mask=valid, other=0.0)
@@ -123,7 +123,7 @@ def gate_qfa_output(x, gate, out):
         out[: x.shape[0]].copy_(x * gate[: x.shape[0]].view_as(x).sigmoid())
         return
     if x.numel():
-        _gate_kernel[(triton.cdiv(x.numel(), block),)](x, gate, out, x.numel(), block)
+        _qfa_sigmoid_mul_kernel[(triton.cdiv(x.numel(), block),)](x, gate, out, x.numel(), block)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
