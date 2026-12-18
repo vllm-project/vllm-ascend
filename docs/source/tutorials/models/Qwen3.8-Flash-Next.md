@@ -12,7 +12,7 @@ Qwen3.8-Flash-Next is a multimodal Mixture-of-Experts (MoE) model and an experim
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated, PD separation, and MemCache three-tier pooling deployment.
 
-`Qwen3.8-Flash-Next` was first supported in **vLLM Ascend v0.26.0rc**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for PD separation (Section 5.2 W4A8C8 direct transfer on A3 series and 950DT products) and Memcache KV cache pooling (Section 5.5 on A2 series, A3 series W4A8C8, and 950DT products W4A8-MXFP). The examples use W4A8 and W4A8C8 checkpoints (MXFP variants on 950DT products). To use the latest features and achieve the best performance, it is recommended to use **vLLM Ascend v0.35.0rc1** or later.
+`Qwen3.8-Flash-Next` was first supported in **vLLM Ascend v0.26.0rc**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for PD separation (Section 5.2 W4A8C8 direct transfer on A3 series and 950DT products) and Memcache KV cache pooling (Section 5.5 on A2 series, A3 series W4A8C8, and 950DT products W4A8C8-MXFP). The examples use W4A8 and W4A8C8 checkpoints (MXFP variants on 950DT products). To use the latest features and achieve the best performance, it is recommended to use **vLLM Ascend v0.35.0rc1** or later.
 
 !!! note
 
@@ -951,7 +951,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     This single-host example uses a Qwen3.8-Flash-Next W4A8C8 checkpoint, MXFP8 KV cache, BF16 SSM states, and two MTP draft tokens. MooncakeConnectorV2 transfers KV directly between roles. MindIE Coordinator routes requests on port `28087`.
 
-    For W4A8-MXFP with three-tier MemCache pooling on 950DT, prepare the SSD and container in [Section 4.3](#43-docker-for-three-tier-pd-pooling) and use the pool configuration and launch commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool).
+    For W4A8C8-MXFP with MemCache pooling on 950DT, prepare the container (and optional dedicated SSD) in [Section 4.3](#43-docker-for-three-tier-pd-pooling) and use the pool configuration and launch commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool).
 
     | Setting | Prefill | Decode |
     | --- | --- | --- |
@@ -2790,7 +2790,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
 === "950DT products"
 
-    This single-host 950DT pooling example uses TP2 × DP2 (EP4) per role, with Prefill on devices `0–3` and Decode on devices `4–7`, using `Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp` (`served-model-name: qwen38-a5-pipeline`) routed by `load_balance_proxy_layerwise_server_example.py` on port `8100`. Unlike the Section 5.2 `W4A8C8-MXFP` direct P-to-D deployment (MindIE Coordinator on port `28087`), both `MooncakeConnectorV2` (Prefill and Decode) and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`) over `device_urma`.
+    This single-host 950DT W4A8C8 pooling example uses TP2 × DP2 (EP4) per role, with Prefill on devices `0–3` and Decode on devices `4–7`, using `Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp` (`--kv-cache-dtype mxfp8`, `--block-size 1792`, `--kv-cache-dtype-skip-layers 48`, two MTP draft tokens, `served-model-name: qwen38-a5-pipeline`) routed by `load_balance_proxy_layerwise_server_example.py` on port `8100`. Unlike the Section 5.2 `W4A8C8-MXFP` direct P-to-D deployment (MindIE Coordinator on port `28087`), both `MooncakeConnectorV2` (Prefill and Decode) and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`) over `device_urma`, and both Prefill and Decode enable `--enable-prefix-caching`.
 
     **Prepare `mmc-meta.conf` and `mmc-local.conf` in `<MEMCACHE_CONFIG_DIR>`:**
 
@@ -2844,7 +2844,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
     Wait until ports `5017`, `6017`, and `8017` are listening (`ss -lntp`), then start Prefill and Decode in separate terminals.
 
-    **Prefill (950DT, devices `0–3`, TP2 × DP2):**
+    **Prefill (950DT W4A8C8, devices `0–3`, TP2 × DP2):**
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
@@ -2886,13 +2886,16 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export HCCL_IF_BASE_PORT=62000
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
       --host 0.0.0.0 \
       --port 18347 \
       --served-model-name qwen38-a5-pipeline \
       --generation-config auto \
       --trust-remote-code \
       --quantization ascend \
+      --kv-cache-dtype mxfp8 \
+      --block-size 1792 \
+      --kv-cache-dtype-skip-layers 48 \
       --tensor-parallel-size 2 \
       --pipeline-parallel-size 1 \
       --data-parallel-size 2 \
@@ -2900,9 +2903,9 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --data-parallel-rpc-port 19345 \
       --master-addr "${local_ip}" \
       --master-port 29450 \
-      --max-model-len 143360 \
-      --max-num-seqs 64 \
-      --max-num-batched-tokens 16384 \
+      --max-model-len 141312 \
+      --max-num-seqs 128 \
+      --max-num-batched-tokens 8192 \
       --gpu-memory-utilization 0.9 \
       --enable-prefix-caching \
       --async-scheduling \
@@ -2910,8 +2913,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --mamba-ssm-cache-dtype bfloat16 \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --compilation-config '{"cudagraph_mode":"NONE"}' \
-      --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+      --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":false,"enable_static_kernel":false,"enable_super_kernel":false}}' \
+      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":2}' \
       --api-server-count 1 \
       --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
     ```
@@ -2920,7 +2923,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
         When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only.
 
-    **Decode (950DT, devices `4–7`, TP2 × DP2):**
+    **Decode (950DT W4A8C8, devices `4–7`, TP2 × DP2):**
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
@@ -2962,13 +2965,16 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export HCCL_IF_BASE_PORT=63000
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
       --host 0.0.0.0 \
       --port 18348 \
       --served-model-name qwen38-a5-pipeline \
       --generation-config auto \
       --trust-remote-code \
       --quantization ascend \
+      --kv-cache-dtype mxfp8 \
+      --block-size 1792 \
+      --kv-cache-dtype-skip-layers 48 \
       --tensor-parallel-size 2 \
       --pipeline-parallel-size 1 \
       --data-parallel-size 2 \
@@ -2976,9 +2982,9 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --data-parallel-rpc-port 19346 \
       --master-addr "${local_ip}" \
       --master-port 29460 \
-      --max-model-len 143360 \
-      --max-num-seqs 64 \
-      --max-num-batched-tokens 4096 \
+      --max-model-len 141312 \
+      --max-num-seqs 128 \
+      --max-num-batched-tokens 8192 \
       --gpu-memory-utilization 0.9 \
       --enable-prefix-caching \
       --async-scheduling \
@@ -2987,7 +2993,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false},"scheduler_config":{"recompute_scheduler_enable":true}}' \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":2,"enforce_eager":false}' \
       --api-server-count 1 \
       --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_d","use_layerwise":false}}]}}'
     ```
@@ -3062,7 +3068,7 @@ Verify generation through `/v1/chat/completions`, using the API address and mode
 | 950DT products W4A8-MXFP PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
 | 950DT products image-and-text 10k PD proxy | `http://127.0.0.1:8246` | `qwen38-megamoe-sp-pd` |
 | 950DT products long-context PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
-| 950DT products W4A8-MXFP pooling layerwise proxy (Section 5.5) | `http://<LOCAL_SERVICE_IP>:8100` | `qwen38-a5-pipeline` |
+| 950DT products W4A8C8-MXFP pooling layerwise proxy (Section 5.5) | `http://<LOCAL_SERVICE_IP>:8100` | `qwen38-a5-pipeline` |
 
 For PD, first complete the matching startup and proxy checks in [Section 5.2](#52-basic-pd-separation-deployment), [Section 5.3](#53-image-and-text-10k-pd-separation-deployment), [Section 5.4](#54-long-context-pd-separation-deployment), or [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). On A3 and 950DT pooling deployments, `load_balance_proxy_layerwise_server_example.py` (`8100`) provides `/healthcheck` and generation routes rather than `/v1/models`; query `/v1/models` on the Prefill/Decode ports directly. Pooling deployments also require the external DRAM hit check and, when third-tier UBS IO storage is enabled, the SSD eviction/restore check in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool).
 
@@ -3297,8 +3303,8 @@ Use the configuration for your hardware and deployment mode. The table summarize
 | 950DT products | Decode (long-context) | 4–7 | 2 × 1 × 2 (EP4) | 1010000 | 64 | 4096 |
 | A3 series | Prefill (W4A8C8 three-tier pooling) | 0–7 | 2 × 4 × 1 (EP2) | 143360 | 32 | 8192 |
 | A3 series | Decode (W4A8C8 three-tier pooling) | 8–15 | 2 × 1 × 4 (EP8) | 143360 | 32 | 8192 |
-| 950DT products | Prefill (W4A8-MXFP pooling) | 0–3 | 2 × 1 × 2 (EP4) | 143360 | 64 | 16384 |
-| 950DT products | Decode (W4A8-MXFP pooling) | 4–7 | 2 × 1 × 2 (EP4) | 143360 | 64 | 4096 |
+| 950DT products | Prefill (W4A8C8-MXFP pooling) | 0–3 | 2 × 1 × 2 (EP4) | 141312 | 128 | 8192 |
+| 950DT products | Decode (W4A8C8-MXFP pooling) | 4–7 | 2 × 1 × 2 (EP4) | 141312 | 128 | 8192 |
 
 Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY`; static kernels are enabled on basic PD and A3 pooling Decode, and disabled by default (`enable_static_kernel: false`) on 950DT pooling Decode.
 
