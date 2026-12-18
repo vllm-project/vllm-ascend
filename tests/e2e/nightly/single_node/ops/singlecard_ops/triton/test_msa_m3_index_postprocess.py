@@ -102,6 +102,7 @@ def test_indexer_dcp_group_slots_on_graph_replay(shards, rank, pages_per_rank):
     [
         (4, [131072 + 4] * 7, 8, 0, 1),  # A5 decode, crossing a page boundary.
         (4, [131072] * 12, 8, 0, 1),  # A3 decode.
+        (4, [131072], 1, 0, 1),  # Same TP4 kernel with a single query token.
         (2, [129], 1, 0, 0),  # Partial pack tile and fewer than 16 pages.
         (2, [1, 131072], 1, 1, 1),  # Overlapping and disjoint forced pages.
     ],

@@ -420,7 +420,7 @@ def _index_topk_postprocess_kernel(
     tl.store(select_num_idx_ptr + pid_h * stride_select_h + pid_b * stride_select_b, valid_count)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens", "query_len"])
 def _merge_index_pages_kernel(
     pairs_ptr,
     seq_lens_ptr,
