@@ -1558,7 +1558,6 @@ def test_init_model_state_input_layout_and_dispatch(diffusion, offset_count, dec
         patch.object(model_runner, "torch_cuda_wrapper", return_value=nullcontext()),
         patch.object(GPUModelRunner, "__init__", parent_init),
         patch.object(model_runner, "AscendEPLBController"),
-        patch.object(model_runner, "AscendRequestState"),
         patch.object(model_runner, "set_cos_and_sin"),
         patch.object(model_runner, "set_mc2_tokens_capacity"),
         patch.object(model_runner, "set_mc2_mask"),
