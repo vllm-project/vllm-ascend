@@ -14,7 +14,7 @@ Qwen3.6-35B-A3B is a sparse MoE model in the Qwen3.6 family, with 35B total para
 
 This document describes the main validation steps for the model, including supported features, prerequisites, installation, single-node online deployment, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-The `Qwen3.6-35B-A3B` model has been supported since vLLM Ascend `v0.18.0rc1`. For 950DT Products, use `v0.34.0` or later. This guide's deployment examples target vLLM Ascend `v0.34.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
+The `Qwen3.6-35B-A3B` model has been supported since vLLM Ascend `v0.18.0rc1`. For 950DT Products, use `v0.30.0` or later. This guide's deployment examples target vLLM Ascend `v0.34.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
 
 ## 2 Supported Features
 
