@@ -1,0 +1,21 @@
+e2e-upstream_pr: []
+e2e-upstream_singlecard:
+  - name: tests/detokenizer/test_decode_stream_seed.py
+    estimated_time: 20
+  - name: tests/entrypoints/pooling/embed/test_online_dual_encoder.py
+    estimated_time: 20
+  - name: tests/models/multimodal/processing/test_lfm3_omni.py
+    estimated_time: 20
+  - name: tests/models/multimodal/processing/test_opencua.py
+    estimated_time: 20
+  - name: tests/models/multimodal/processing/test_video_budget.py
+    estimated_time: 20
+  - name: tests/models/multimodal/processing/test_opencua.py
+    estimated_time: 20
+  - name: tests/models/multimodal/processing/test_video_budget.py
+    estimated_time: 20
+  - name: tests/models/multimodal/processing/test_video_budget.py
+    estimated_time: 20
+e2e-upstream_online_1: []
+e2e-upstream_a2_2: []
+e2e-upstream_a2_4: []
