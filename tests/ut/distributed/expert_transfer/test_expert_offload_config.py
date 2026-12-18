@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import TypeAdapter
 
-from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig
+from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig, HiSparseEvictionConfig
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
     validate_expert_offload_config,
@@ -188,6 +188,7 @@ def test_pool_validation_keeps_native_routing_when_parameters_are_omitted(offloa
 
 def test_pool_validation_runs_during_config_derivation():
     _, vc, ac = make_pool_configs(protected=0)
+    ac.hisparse_eviction_config = HiSparseEvictionConfig()
     with pytest.raises(ValueError, match="protected_positions"):
         AscendConfig.derive_and_validate(ac, vc)
 
