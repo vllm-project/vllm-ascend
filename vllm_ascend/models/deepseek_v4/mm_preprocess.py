@@ -237,29 +237,6 @@ def build_image_block_pad_free(n_llm_h: int, n_llm_w: int):
     return build_image_block(n_llm_h, n_llm_w, COMPRESS_PAD_TO - 1)
 
 
-def _split_image_sentinel_blocks(token_ids: Sequence[int]) -> list[tuple[int, int]]:
-    """Find each complete image block, including its leading alignment pads."""
-    blocks = []
-    start = None
-    for i, token in enumerate(token_ids):
-        kind = token - IMAGE_SENTINEL_BASE_ID
-        if kind == IMAGE_START:
-            if start is not None:
-                raise ValueError("Nested image start in a pre-expanded prompt")
-            start = i
-            while start and token_ids[start - 1] == IMAGE_SENTINEL_BASE_ID + IMAGE_PAD:
-                start -= 1
-        elif start is not None:
-            if kind == IMAGE_END:
-                blocks.append((start, i + 1))
-                start = None
-            elif kind not in (IMAGE, IMAGE_PAD, IMAGE_NEW_LINE):
-                raise ValueError("Unexpected token inside a pre-expanded image block")
-    if start is not None:
-        raise ValueError("Incomplete image block in a pre-expanded prompt")
-    return blocks
-
-
 class DeepseekV4VLImageProcessor:
     """Per-image transform (the PIL-input equivalent of the reference
     ``load_image``)."""
@@ -510,40 +487,6 @@ class DeepseekV4VLMultiModalProcessor(BaseMultiModalProcessor[DeepseekV4VLProces
         first use its supported base implementation, then prepend each image
         block's compressor-alignment padding and rebuild placeholder offsets.
         """
-        image_updates = mm_prompt_updates.get("image", [])
-        if image_updates:
-            # verl continuous-token prompts can arrive already expanded: the
-            # image placeholder is replaced by the full sentinel block ahead of
-            # time (verl processing_deepseek_v4.py IMAGE_SENTINEL_BASE_ID), so
-            # there is no placeholder token left to replace. Build the
-            # placeholders directly from the in-vocab sentinel runs; every
-            # sentinel embedding is overwritten by the model before decoding.
-            placeholder_id = self.info.get_image_placeholder_token_id()
-            if placeholder_id not in token_ids:
-                validate_image_sentinel_ids(self.info.get_tokenizer())
-                image_embed_id = IMAGE_SENTINEL_BASE_ID + IMAGE
-                blocks = _split_image_sentinel_blocks(token_ids)
-                if len(blocks) != len(image_updates):
-                    raise ValueError(
-                        "DeepSeek-V4 pre-expanded prompt: found "
-                        f"{len(blocks)} image sentinel blocks but "
-                        f"{len(image_updates)} images were provided."
-                    )
-                return token_ids, {
-                    "image": [
-                        PlaceholderFeaturesInfo(
-                            modality="image",
-                            item_idx=item_idx,
-                            start_idx=start,
-                            tokens=token_ids[start:end],
-                            is_embed=torch.tensor(
-                                [t == image_embed_id for t in token_ids[start:end]],
-                                dtype=torch.bool,
-                            ),
-                        )
-                        for item_idx, (start, end) in enumerate(blocks)
-                    ]
-                }
         new_token_ids, base_placeholders = super()._apply_prompt_updates(
             token_ids,
             mm_prompt_updates,

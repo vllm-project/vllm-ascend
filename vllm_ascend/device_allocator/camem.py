@@ -28,26 +28,6 @@ from acl.rt import memcpy  # type: ignore # noqa: F401
 from vllm.logger import logger
 
 
-def _copy_with_staging(device_ptr, host_tensor, staging, to_host):
-    """Keep full backups pageable and bound each pinned DMA transfer."""
-    if staging is None:
-        staging = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device="cpu", pin_memory=True)
-    for offset in range(0, host_tensor.numel(), staging.numel()):
-        count = min(staging.numel(), host_tensor.numel() - offset)
-        chunk = staging[:count]
-        if to_host:
-            rc = memcpy(chunk.data_ptr(), count, device_ptr + offset, count, 2)
-            if rc != 0:
-                raise RuntimeError(f"CaMem staged D2H failed: rc={rc}, offset={offset}, bytes={count}")
-            host_tensor[offset : offset + count].copy_(chunk, non_blocking=False)
-        else:
-            chunk.copy_(host_tensor[offset : offset + count], non_blocking=False)
-            rc = memcpy(device_ptr + offset, count, chunk.data_ptr(), count, 1)
-            if rc != 0:
-                raise RuntimeError(f"CaMem staged H2D failed: rc={rc}, offset={offset}, bytes={count}")
-    return staging
-
-
 def find_loaded_library(lib_name) -> str | None:
     """
     According to according to https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html,
@@ -197,15 +177,13 @@ class CaMemAllocator:
             data.cpu_backup_tensor = None
         return data.handle
 
-    def sleep(self, offload_tags: tuple[str, ...] | str | None = None, *, pageable: bool = False) -> None:
+    def sleep(self, offload_tags: tuple[str, ...] | str | None = None) -> None:
         """
         Put the allocator in sleep mode.
         All data in the memory allocation with the specified tag will be
         offloaded to CPU memory, and others will be discarded.
         :param offload_tags: The tags of the memory allocation that will be
             offloaded. The rest of the memory allocation will be discarded.
-        :param pageable: Store backups in pageable memory and reuse a pinned
-            staging buffer for transfers.
         """
         if offload_tags is None:
             # by default, allocated tensors are offloaded
@@ -228,7 +206,6 @@ class CaMemAllocator:
         # avoids rtMemcpy errors observed when releasing the mappings too early.
         torch.npu.synchronize()
 
-        staging = None
         for ptr, data in self.pointer_to_data.items():
             if data.tag == CaMemAllocator.sleep_persistent_tag:
                 # This memory is not offloaded or released during sleep.
@@ -236,11 +213,11 @@ class CaMemAllocator:
             handle = data.handle
             if data.tag in offload_tags:
                 size_in_bytes = handle[1]
-                cpu_backup_tensor = torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=not pageable)
-                if pageable:
-                    staging = _copy_with_staging(ptr, cpu_backup_tensor, staging, to_host=True)
-                else:
-                    memcpy(cpu_backup_tensor.data_ptr(), size_in_bytes, ptr, size_in_bytes, 2)
+                cpu_backup_tensor = torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+                cpu_ptr = cpu_backup_tensor.data_ptr()
+                ACL_MEMCPY_DEVICE_TO_HOST = 2
+                dest_max = cpu_ptr + size_in_bytes * 2
+                memcpy(cpu_ptr, dest_max, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
                 data.cpu_backup_tensor = cpu_backup_tensor
             unmap_and_release(handle)
 
@@ -259,7 +236,6 @@ class CaMemAllocator:
             len(self.pointer_to_data),
             tags or "all",
         )
-        staging = None
         for ptr, data in self.pointer_to_data.items():
             if data.tag == CaMemAllocator.sleep_persistent_tag:
                 # It was never released in sleep(), so there is nothing to remap.
@@ -269,12 +245,13 @@ class CaMemAllocator:
                 create_and_map(handle)
                 if data.cpu_backup_tensor is not None:
                     cpu_backup_tensor = data.cpu_backup_tensor
-                    if cpu_backup_tensor.is_pinned():
-                        size = cpu_backup_tensor.numel()
-                        memcpy(ptr, size, cpu_backup_tensor.data_ptr(), size, 1)
-                    else:
-                        staging = _copy_with_staging(ptr, cpu_backup_tensor, staging, to_host=False)
-                    data.cpu_backup_tensor = None
+                    if cpu_backup_tensor is not None:
+                        size_in_bytes = cpu_backup_tensor.numel() * cpu_backup_tensor.element_size()
+                        cpu_ptr = cpu_backup_tensor.data_ptr()
+                        ACL_MEMCPY_HOST_TO_DEVICE = 1
+                        dest_max = ptr + size_in_bytes * 2
+                        memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
+                        data.cpu_backup_tensor = None
 
     @contextmanager
     def use_allocation_tag(self, tag: str):
