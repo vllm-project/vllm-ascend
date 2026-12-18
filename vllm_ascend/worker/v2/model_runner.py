@@ -169,7 +169,7 @@ class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
     has_routed_expert_lora: bool | None = None
-    _idle_lora_shape: tuple[int, int] | None = None
+    _defer_idle_lora_mapping: bool = False
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
@@ -1354,14 +1354,12 @@ class NPUModelRunner(GPUModelRunner):
             input_batch,
             valid_state_slots=valid_state_slots,
         )
-        if self._idle_lora_shape is not None:
-            # Graph replay reads device indices and masks, including the padded
-            # rows. Cover them even when dispatch selects a LoRA-enabled graph.
-            num_reqs, num_tokens = self._idle_lora_shape
-            padded_reqs = input_batch.num_reqs_after_padding
-            padded_tokens = input_batch.num_tokens_after_padding
-            if padded_reqs > num_reqs or padded_tokens > num_tokens:
-                self._set_active_loras((0,) * max(num_reqs, padded_reqs), (0,) * max(num_tokens, padded_tokens), set())
+        if self._defer_idle_lora_mapping:
+            # Set the final mapping once so repeated padded steps can reuse
+            # metadata. Even unpadded steps must clear the previous batch's IDs.
+            self._set_active_loras(
+                (0,) * input_batch.num_reqs_after_padding, (0,) * input_batch.num_tokens_after_padding, set()
+            )
         prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
         slot_mappings = self._maybe_extend_slot_mappings(input_batch, slot_mappings)
         return block_tables, slot_mappings
@@ -1471,12 +1469,12 @@ class NPUModelRunner(GPUModelRunner):
 
     @contextmanager
     def _idle_lora_scope(self, enabled: bool):
-        previous = self._idle_lora_shape
-        self._idle_lora_shape = (0, 0) if enabled else None
+        previous = self._defer_idle_lora_mapping
+        self._defer_idle_lora_mapping = enabled
         try:
             yield
         finally:
-            self._idle_lora_shape = previous
+            self._defer_idle_lora_mapping = previous
 
     @contextmanager
     def maybe_dummy_run_with_lora(
@@ -1488,18 +1486,10 @@ class NPUModelRunner(GPUModelRunner):
         num_active_loras: int = 0,
         mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
     ):
-        if (
-            self._idle_lora_shape is not None
-            and mapping_type == LoRAMappingType.LANGUAGE
-            and num_sampled_tokens is None
-        ):
-            # v0.34.0 dummy runs use one sampler row per request, even when
-            # speculative decoding schedules multiple query tokens per request.
-            self._idle_lora_shape = (len(num_scheduled_tokens), int(num_scheduled_tokens.sum()))
-            with self.maybe_select_dummy_loras(
-                lora_config, num_scheduled_tokens, mapping_type, num_sampled_tokens, num_active_loras=0
-            ):
-                yield
+        if self._defer_idle_lora_mapping and mapping_type == LoRAMappingType.LANGUAGE and num_sampled_tokens is None:
+            # v0.34.0 dispatches dummy graphs using max_loras + 1 independently
+            # of the mapping, so it can wait until prepare_dummy_attn().
+            yield
             return
         # Explicit sample counts can differ from request counts. Padding must
         # not overwrite the parent's sampler mapping on this path.

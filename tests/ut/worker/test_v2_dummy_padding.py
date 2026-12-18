@@ -373,7 +373,7 @@ def test_idle_lora_exclusions(lora_runner):
 
 @pytest.mark.parametrize(
     "mode,capture_size,padded_reqs",
-    [(CUDAGraphMode.PIECEWISE, 4, 1), (CUDAGraphMode.FULL_DECODE_ONLY, 6, 2)],
+    [(CUDAGraphMode.PIECEWISE, 4, 1), (CUDAGraphMode.FULL_DECODE_ONLY, 3, 1), (CUDAGraphMode.FULL_DECODE_ONLY, 6, 2)],
 )
 def test_speculative_idle_lora_mapping(buffers, lora_runner, mode, capture_size, padded_reqs):
     runner = lora_runner
@@ -386,6 +386,7 @@ def test_speculative_idle_lora_mapping(buffers, lora_runner, mode, capture_size,
     runner.eplb.suppress.return_value = nullcontext()
     runner.compilation_config.cudagraph_mode = mode
     graphs = _make_graph_manager(buffers, mode, 3, capture_size, runner.lora_config.max_loras)
+    set_adapters = runner.lora_manager.set_active_adapters
 
     def execute(scheduler_output, **kwargs):
         assert list(scheduler_output.num_scheduled_tokens.values()) == [3]
@@ -394,23 +395,25 @@ def test_speculative_idle_lora_mapping(buffers, lora_runner, mode, capture_size,
         assert desc.num_active_loras == runner.lora_config.max_loras + 1
         assert desc.cg_mode == mode.decode_mode()
         batch = AscendInputBatch.make_dummy(desc.num_reqs or 1, desc.num_tokens, buffers, desc.max_query_len)
+        set_adapters.assert_not_called()
         runner.prepare_dummy_attn(batch)
 
     with (
         patch.object(runner, "execute_model", side_effect=execute),
         patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
     ):
-        runner._dummy_run(3, uniform_decode=True, is_idle_dp=True)
+        for _ in range(2):
+            set_adapters.reset_mock()
+            runner._dummy_run(3, uniform_decode=True, is_idle_dp=True)
+            set_adapters.assert_called_once()
+            adapters, mapping = set_adapters.call_args.args
+            assert adapters == set()
+            assert mapping.prompt_mapping == (0,) * padded_reqs
+            assert mapping.index_mapping == (0,) * capture_size
 
-    initial, padded = runner.lora_manager.set_active_adapters.call_args_list
-    assert initial.args[0] == padded.args[0] == set()
-    assert initial.args[1].prompt_mapping == (0,)
-    assert initial.args[1].index_mapping == (0,) * 3
-    assert padded.args[1].prompt_mapping == (0,) * padded_reqs
-    assert padded.args[1].index_mapping == (0,) * capture_size
     runner.lora_manager.add_dummy_lora.assert_not_called()
     runner.lora_manager.remove_all_adapters.assert_not_called()
-    assert runner._idle_lora_shape is None
+    assert not runner._defer_idle_lora_mapping
 
 
 @pytest.mark.parametrize(
@@ -429,7 +432,7 @@ def test_idle_lora_fallback_preserves_parent_mapping(lora_runner, mapping_type, 
             raise RuntimeError("forward failed")
         parent.assert_called_once_with(*args)
         runner.lora_manager.set_active_adapters.assert_not_called()
-        assert runner._idle_lora_shape == (0, 0)
+        assert runner._defer_idle_lora_mapping
 
 
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])
