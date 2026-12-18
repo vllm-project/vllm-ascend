@@ -348,9 +348,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     defer_hybrid_cache_alignment = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
-    # Ascend RecoverSSM only implements the Triton commit path; the upstream
-    # metadata builder reads this attribute when creating the commit context.
-    recoverssm_backend = "triton"
 
     tp_size: int
     head_dim: int
