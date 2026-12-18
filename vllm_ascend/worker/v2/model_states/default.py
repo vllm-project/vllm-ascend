@@ -23,6 +23,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 import torch.distributed as dist
 from vllm.config.compilation import CUDAGraphMode
@@ -53,7 +54,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reset_sparse_kv_offload_request_owners,
     update_sparse_kv_offload_metadata,
 )
-from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group, vllm_version_is
+from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
@@ -272,7 +273,7 @@ class AscendModelState(DefaultModelState):
         common_by_group = self._decoder_replay_common_metadata
         real_batch = input_batch.num_reqs > 0 and bool(common_by_group)
         trims = False
-        kept_lens = np.empty(0, dtype=np.int32)
+        kept_lens: npt.NDArray[np.int32] = np.empty(0, dtype=np.int32)
         self._decoder_replay_num_actual_tokens = input_batch.num_tokens
         if real_batch:
             num_reqs = input_batch.num_reqs
@@ -485,10 +486,8 @@ class AscendModelState(DefaultModelState):
         if set_embedding_num_tokens_padded is not None:
             set_embedding_num_tokens_padded(input_batch.num_tokens_after_padding)
         if (
-            not vllm_version_is("0.34.0")
-            and (set_embedding_num_tokens_padded is not None or getattr(self, "supports_mm_inputs", False))
-            and input_batch.num_tokens == 0
-        ):
+            set_embedding_num_tokens_padded is not None or getattr(self, "supports_mm_inputs", False)
+        ) and input_batch.num_tokens == 0:
             # vLLM #64435 skips embedding lookup for empty local PCP batches.
             # Ascend must still join the padded token exchange with busy peers.
             empty_ids = input_batch.input_ids[:0]
@@ -587,11 +586,17 @@ class AscendModelState(DefaultModelState):
             # Piecewise cudagraphs and eager use the actual request count.
             num_reqs = input_batch.num_reqs
 
+        # A draft-only forward uses the restored batch even when it shares
+        # the target's PCP manager. Resolve its layout once, as in hybrid attention.
+        pcp_context = None
+        if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups):
+            pcp_context = self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
+
         # TODO: Remove the PIECEWISE dummy condition once the common metadata
         # path handles padded attention inputs separately from logical queries.
         if (
             cudagraph_mode == CUDAGraphMode.FULL
-            or self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+            or pcp_context is not None
             or (cudagraph_mode == CUDAGraphMode.PIECEWISE and input_batch.is_dummy)
         ):
             # Token-shaped metadata must match the padded model inputs.
@@ -717,13 +722,7 @@ class AscendModelState(DefaultModelState):
         max_query_len = input_batch.max_query_len
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
-        pcp_context = (
-            self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
-            if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups)
-            else None
-        )
-        # attn_metadata is needed when for UpdatableGraph task resolution, but no way can get it now.
-        # Temporarily store it in model_state.
+        # Retain this forward's inputs for UpdatableGraph task resolution.
         self.block_tables = block_tables
         self.slot_mappings = slot_mappings
         self.kv_cache_config = kv_cache_config

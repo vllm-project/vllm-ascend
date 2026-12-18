@@ -128,7 +128,7 @@ def test_int8_resolver_refill_attention(capture, clip_capacity):
     runtime.hot_block_table = table
     runtime.request_state_indices = torch.zeros(1, dtype=torch.int32, device="npu")
     runtime.max_union_rows = hot_size
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         runtime.region_stride = hot_size
     else:
         runtime.hot_buffer_stride = hot_size
@@ -147,7 +147,7 @@ def test_int8_resolver_refill_attention(capture, clip_capacity):
     )
     resident_handle = SimpleNamespace(block_table=resident, view=runtime.hot)
 
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         launch_residency_kernel = runtime._resolve_residency
         handle_arg = {"resident": resident_handle}
     else:

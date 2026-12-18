@@ -111,7 +111,7 @@ jobs:
         with:
           path: .csrc-cache-workflow
           sparse-checkout: |
-            .github/workflows/scripts/csrc_cache_targets.json
+            .github/workflows/configs/csrc_cache_targets.json
             .github/workflows/scripts/resolve_csrc_cache_targets.py
           sparse-checkout-cone-mode: false
 

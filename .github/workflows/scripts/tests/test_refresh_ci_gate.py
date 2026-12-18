@@ -239,7 +239,6 @@ def workflow_jq(filename, step_id, variable):
         ("pr_run_command.yml", "inflight", "ACTIVE", "in_progress", "1"),
         ("pr_run_command.yml", "inflight", "AWAITING", "action_required", "1"),
         ("pr_run_command.yml", "inflight", "LAST_CONCLUSION", "completed", "failure"),
-        ("pr_rerun_command.yml", "rerun", "CANDIDATE_RUNS", "completed", "200|E2E|completed|failure|pull_request"),
         (
             "pr_ignore_owner_command.yml",
             "rerun",

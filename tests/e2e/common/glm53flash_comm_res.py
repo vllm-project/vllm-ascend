@@ -167,13 +167,16 @@ def read_endpoints(log_dir):
                 entry = dict(
                     zip(("protocol", "comm_id", "placement", "plane", "dst_eid", "net_instance_id"), match.groups()[1:])
                 )
-                # This test uses the single-node device mesh.
-                # Fail on a different schema/protocol rather than invent fields.
                 assert entry["protocol"] == "ub_ctp" and entry["placement"] == "device", entry
-                assert entry["comm_id"] and entry["dst_eid"] and entry["net_instance_id"], entry
+                assert entry["comm_id"] and entry["net_instance_id"], entry
+                assert entry["dst_eid"] or entry["plane"] in ("plane_pg_0", "plane_pg_1"), entry
                 entries[index] = entry
     assert entries and sorted(entries) == list(range(len(entries))), f"Incomplete endpoint logs: {log_dir}"
-    return [entries[index] for index in range(len(entries))]
+    # HIXL can also log switch planes without a specific peer. Check the original
+    # indices before excluding those planes from the single-node mesh.
+    mesh = [entries[index] for index in range(len(entries)) if entries[index]["dst_eid"]]
+    assert mesh, f"No direct mesh endpoints in {log_dir}"
+    return mesh
 
 
 def mesh_pair_count(left, right):
