@@ -16,6 +16,7 @@ pytest.importorskip(
 
 import torch
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.hy4_dfly_test_utils import assert_float_close
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup import gather_flash_engram_rows, try_gather_decode_engram_rows
@@ -271,7 +272,7 @@ def test_lookup_norm_matches_reference(kind, tokens):
         rows.masked_fill_(ids[..., None] < 0, 0)
         inverse = (rows.square().mean(-1, keepdim=True) + eps).rsqrt() if kind == "inverse" else None
         actual_lookup = engram_lookup_ops.apply_lookup_norm(rows, weights, torch.bfloat16, eps, inverse=inverse)
-    torch.testing.assert_close(actual_lookup.cpu(), expected_lookup, rtol=2**-6, atol=2**-6)
+    assert_float_close(actual_lookup, expected_lookup)
 
 
 @pytest.mark.parametrize("mode,precomputed", [("rsqrt", False), ("corrected_reciprocal", False), ("rsqrt", True)])
@@ -303,5 +304,5 @@ def test_grouped_rms_mask_and_optional_inverse(mode, precomputed):
     )
     assert mean is None and rstd is None
     assert actual.data_ptr() == out.data_ptr()
-    torch.testing.assert_close(out, expected, rtol=2**-6, atol=2**-6)
+    assert_float_close(out, expected.cpu())
     assert torch.count_nonzero(out[:, ::2]) == 0

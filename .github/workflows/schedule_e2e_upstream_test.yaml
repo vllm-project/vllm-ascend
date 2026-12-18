@@ -177,12 +177,13 @@ jobs:
               uv pip install msguard openpyxl
               uv pip install --no-deps mhc==0.5.5
               uv pip install "smg-grpc-servicer==0.16.0"
+              uv pip install --no-deps botocore boto3 s3transfer
 
           - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
               uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
-              uv pip install --no-deps flashinfer-ascend-a2===0.1.0.dev0
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b2
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -294,7 +295,7 @@ jobs:
             run: |
               set -euo pipefail
               uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
-              uv pip install --no-deps flashinfer-ascend-a2===0.1.0.dev0
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b2
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -405,7 +406,7 @@ jobs:
             run: |
               set -euo pipefail
               uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
-              uv pip install --no-deps flashinfer-ascend-a2===0.1.0.dev0
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b2
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
