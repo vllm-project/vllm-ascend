@@ -19,6 +19,7 @@ def _flash_hash_and_store(
     offsets,
     output,
     num_tokens,
+    num_reqs,
     vocab_size,
     pad_id,
     pad_token_id,
@@ -33,7 +34,12 @@ def _flash_hash_and_store(
     VISUAL_IDS: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
-    current = tl.load(input_ids + token, valid, other=-1)
+    max_token = tl.maximum(num_tokens - 1, 0)
+    max_req = tl.maximum(num_reqs - 1, 0)
+    max_vocab = tl.maximum(vocab_size - 1, 0)
+    safe_token = tl.minimum(tl.maximum(token, 0), max_token)
+    safe_req = tl.minimum(tl.maximum(req, 0), max_req)
+    current = tl.load(input_ids + safe_token, valid, other=-1)
     invalid = ~valid | (current < 0) | (current >= vocab_size) | (current == pad_token_id)
     for visual_id in tl.static_range(len(VISUAL_IDS)):
         invalid |= current == VISUAL_IDS[visual_id]
@@ -45,16 +51,22 @@ def _flash_hash_and_store(
     for shift in tl.static_range(MAX_NGRAM):
         index = token - shift
         in_batch = index >= start
-        previous = tl.load(input_ids + index, valid & in_batch, other=-1)
-        history_index = start - 1 - index
-        history = tl.load(
-            lookback + req * (MAX_NGRAM - 1) + history_index,
-            valid & ~in_batch,
-            other=-1,
-        )
-        ids = tl.where(in_batch, previous, history)
+        safe_index = tl.minimum(tl.maximum(index, 0), max_token)
+        previous = tl.load(input_ids + safe_index, valid & in_batch, other=-1)
+        if shift == 0:
+            ids = previous
+        else:
+            history_index = start - 1 - index
+            safe_history_index = tl.minimum(tl.maximum(history_index, 0), MAX_NGRAM - 2)
+            history = tl.load(
+                lookback + safe_req * (MAX_NGRAM - 1) + safe_history_index,
+                valid & ~in_batch,
+                other=-1,
+            )
+            ids = tl.where(in_batch, previous, history)
         blocked |= (ids < 0) | (ids >= vocab_size)
-        source = tl.load(token_map + ids, valid & ~blocked, other=pad_id).to(tl.int64)
+        safe_ids = tl.minimum(tl.maximum(ids, 0), max_vocab)
+        source = tl.load(token_map + safe_ids, valid & ~blocked, other=pad_id).to(tl.int64)
         multiplier = tl.load(multipliers + layer * MAX_NGRAM + shift)
         rolling ^= source * multiplier
         if shift > 0:
@@ -64,7 +76,11 @@ def _flash_hash_and_store(
             remainder = rolling[:, None] % prime[None, :]
             result = tl.where(remainder < 0, remainder + prime[None, :], remainder) + offset[None, :]
             result = tl.where(invalid[:, None], -1, result).to(tl.int32)
-            tl.store(output + (layer * num_tokens + token[:, None]) * width + col[None, :], result, store_mask[:, None])
+            tl.store(
+                output + (layer * num_tokens + safe_token[:, None]) * width + col[None, :],
+                result,
+                store_mask[:, None],
+            )
 
 
 @triton.jit(do_not_specialize=["num_tokens", "num_reqs", "num_valid"])
@@ -92,8 +108,10 @@ def _flash_prefill_hash_kernel(
     token = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     layer = tl.program_id(1)
     valid = token < num_valid
-    req = tl.load(req_ids + token, valid, other=0)
-    start = tl.load(starts + req, valid & (req < num_reqs), other=0)
+    safe_token = tl.minimum(tl.maximum(token, 0), tl.maximum(num_tokens - 1, 0))
+    req = tl.load(req_ids + safe_token, valid, other=0)
+    safe_req = tl.minimum(tl.maximum(req, 0), tl.maximum(num_reqs - 1, 0))
+    start = tl.load(starts + safe_req, valid & (req < num_reqs), other=0)
     _flash_hash_and_store(
         input_ids,
         lookback,
@@ -103,6 +121,7 @@ def _flash_prefill_hash_kernel(
         offsets,
         output,
         num_tokens,
+        num_reqs,
         vocab_size,
         pad_id,
         pad_token_id,
@@ -143,7 +162,7 @@ def _flash_prefill_hash_by_request(
     layer = tl.program_id(2)
     padding = req >= num_reqs
     start = tl.load(starts + req)
-    stop = tl.load(starts + req + 1, not padding, other=num_tokens)
+    stop = tl.load(starts + tl.minimum(req + 1, num_reqs), not padding, other=num_tokens)
     token = start + tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     valid = (token < stop) & ~padding
     _flash_hash_and_store(
@@ -155,6 +174,7 @@ def _flash_prefill_hash_by_request(
         offsets,
         output,
         num_tokens,
+        num_reqs,
         vocab_size,
         pad_id,
         pad_token_id,

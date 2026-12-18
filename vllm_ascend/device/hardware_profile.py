@@ -115,6 +115,12 @@ class HardwareCapability(Enum):
     DEEPGEMM_MEGA_MHC = auto()
     # Node-local shared INT8 Engram tables can use the A3 Host VMM backend.
     ENGRAM_LOCAL_HOST_VMM = auto()
+    # HY4 Flash unquantized FP16 compute with FP16 paged caches.
+    HY4_FLASH_FP16 = auto()
+    # HY4 Flash per-channel INT8 weights and per-token dynamic INT8 activations.
+    HY4_FLASH_W8A8 = auto()
+    # Emulate HY4 Flash IndexPool Hadamard and E4M3FN rounding in FP32 when native FP8 kernels are unavailable.
+    HY4_FLASH_FP32_INDEXPOOL = auto()
     # Enable dynamic-MX norm fusion and the associated ``wo_a`` weight-layout contract.
     DYNAMIC_MX_QUANT_FUSION = auto()
     # Select DynamicMxQuantV3 ``scale_alg=1`` for model paths that require it.
@@ -478,6 +484,9 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 # not implement.
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
+                HardwareCapability.HY4_FLASH_FP16,
+                HardwareCapability.HY4_FLASH_W8A8,
+                HardwareCapability.HY4_FLASH_FP32_INDEXPOOL,
             },
         ),
         AscendDeviceType.A3: HardwareProfile(

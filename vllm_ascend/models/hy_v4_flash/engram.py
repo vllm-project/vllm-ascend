@@ -687,7 +687,9 @@ class FlashEmbedding(nn.Module):
             leaf = "scale"
         else:
             expected = (self.num_embeddings, self.dim) if is_weight else (self.num_embeddings,)
-            dtypes = (torch.bfloat16, torch.float8_e4m3fn, torch.int8) if is_weight else (torch.bfloat16,)
+            dtypes = (
+                (torch.bfloat16, torch.float16, torch.float8_e4m3fn, torch.int8) if is_weight else (torch.bfloat16,)
+            )
             storage_dtype = torch.uint8 if value.dtype == torch.float8_e4m3fn else value.dtype
             leaf = "weight" if is_weight else "weight_scale_inv"
         if tuple(value.shape) != expected or value.dtype not in dtypes:

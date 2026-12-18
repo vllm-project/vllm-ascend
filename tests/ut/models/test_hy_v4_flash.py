@@ -2109,3 +2109,329 @@ def test_nested_and_failed_scopes_reset():
             raise RuntimeError("metadata failure")
         assert attention_backend._metadata_batch_fields.get() is outer
     assert attention_backend._metadata_batch_fields.get() is None
+
+
+def _make_a2_runtime_config(*, dtype=torch.bfloat16, quantization=None, cache_dtype="auto", quant_config_dict=None):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            enforce_eager=True,
+            dtype=dtype,
+            quantization=quantization,
+            model_arch_config=SimpleNamespace(quantization_config=quant_config_dict),
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            use_sequence_parallel_moe=False,
+            enable_eplb=False,
+            enable_dbo=False,
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        quant_config=None,
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        engram_config=SimpleNamespace(
+            cpu_offload=True, disk_offload=False, dp_shared_memory=False, embedding_across_dp=False
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        lora_config=None,
+    )
+
+
+@pytest.mark.parametrize("activation_strategy", ["token", "tensor"])
+def test_a2_w8a8_checkpoint_requires_dynamic_per_token_activations(activation_strategy):
+    from vllm_ascend.device.device_config import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    common = {"type": "int", "num_bits": 8, "symmetric": True}
+    group = {
+        "weights": dict(common, strategy="channel", dynamic=False),
+        "input_activations": dict(common, strategy=activation_strategy, dynamic=True),
+    }
+    quant_cfg = {"format": "int-quantized", "config_groups": {"group_0": group}}
+    cfg = _make_a2_runtime_config(
+        dtype=torch.bfloat16,
+        quantization="compressed-tensors",
+        cache_dtype="auto",
+        quant_config_dict=quant_cfg,
+    )
+    a2_profile = get_hardware_profile(AscendDeviceType.A2)
+    a5_profile = get_hardware_profile(AscendDeviceType.A5)
+    with (
+        patch(
+            "vllm_ascend.models.hy_v4_flash.model.get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)
+        ),
+        patch("vllm_ascend.models.hy_v4_flash.model.get_current_hardware_profile", return_value=a2_profile),
+    ):
+        if activation_strategy == "token":
+            validate_runtime(cfg)
+        else:
+            with pytest.raises(ValueError, match="dynamic token activations"):
+                validate_runtime(cfg)
+    if activation_strategy == "token":
+        with (
+            patch(
+                "vllm_ascend.models.hy_v4_flash.model.get_ascend_config",
+                return_value=SimpleNamespace(enable_fused_mc2=0),
+            ),
+            patch("vllm_ascend.models.hy_v4_flash.model.get_current_hardware_profile", return_value=a5_profile),
+            pytest.raises(ValueError, match="BF16 compute"),
+        ):
+            validate_runtime(cfg)
+
+
+def test_a2_fp16_runtime_validation_and_cache_dtype():
+    from vllm_ascend.device.device_config import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    a2_profile = get_hardware_profile(AscendDeviceType.A2)
+    a5_profile = get_hardware_profile(AscendDeviceType.A5)
+    with (
+        patch(
+            "vllm_ascend.models.hy_v4_flash.model.get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)
+        ),
+        patch("vllm_ascend.models.hy_v4_flash.model.get_current_hardware_profile", return_value=a2_profile),
+    ):
+        validate_runtime(_make_a2_runtime_config(dtype=torch.float16, cache_dtype="auto"))
+        validate_runtime(_make_a2_runtime_config(dtype=torch.float16, cache_dtype="float16"))
+        with pytest.raises(ValueError, match="FP16 KV cache"):
+            validate_runtime(_make_a2_runtime_config(dtype=torch.float16, cache_dtype="bfloat16"))
+        with pytest.raises(ValueError, match="unquantized weights"):
+            validate_runtime(_make_a2_runtime_config(dtype=torch.float16, quantization="fp8", cache_dtype="float16"))
+        with pytest.raises(ValueError, match="BF16 or FP8 KV cache"):
+            validate_runtime(_make_a2_runtime_config(dtype=torch.bfloat16, cache_dtype="float16"))
+    with (
+        patch(
+            "vllm_ascend.models.hy_v4_flash.model.get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)
+        ),
+        patch("vllm_ascend.models.hy_v4_flash.model.get_current_hardware_profile", return_value=a5_profile),
+        pytest.raises(ValueError, match="BF16 compute"),
+    ):
+        validate_runtime(_make_a2_runtime_config(dtype=torch.float16, cache_dtype="float16"))
+
+
+def test_absorbed_w8a8_kv_b_weights_matches_scaled_local_projection():
+    from vllm_ascend.models.hy_v4_flash import attention_utils
+
+    checkpoint = torch.arange(-9, 9, dtype=torch.int8).reshape(6, 3)
+    scales = torch.tensor([0.125, 0.25, 0.5, 1.0, 2.0, 4.0])
+    mixin = attention_utils.HY4MLACacheMixin()
+    mixin.kv_b_proj = cast(Any, SimpleNamespace(weight=checkpoint.T.contiguous(), weight_scale_fp32=scales))
+    mixin.local_heads = 2
+    mixin.latent_dim = 3
+    mixin.nope_dim = 1
+    mixin.v_dim = 2
+    with patch.object(attention_utils.torch_npu, "get_npu_format", return_value=attention_utils.ACL_FORMAT_ND):
+        wk, wv = mixin._kv_b_weights()
+    expected = (checkpoint.float() * scales[:, None]).reshape(2, 3, 3).bfloat16()
+    torch.testing.assert_close(wk, expected[:, :1])
+    torch.testing.assert_close(wv, expected[:, 1:])
+
+
+def test_missing_w8a8_projection_scale_rejected_at_end_of_weight_stream():
+    from vllm_ascend.models.hy_v4_flash.model import AscendFlashModel
+
+    model = AscendFlashModel.__new__(AscendFlashModel)
+    nn.Module.__init__(model)
+    model.local_engram_layer_ids = []
+    model.w8a8 = True
+    model.proj = nn.Module()
+    model.proj.weight = nn.Parameter(torch.zeros(3, 2, dtype=torch.int8), requires_grad=False)
+    model.loaded_parts = {"proj.weight": {None}}
+    with pytest.raises(ValueError, match=r"proj\.weight_scale"):
+        model.verify_loaded_parts()
+    model.loaded_parts["proj.weight_scale"] = {None}
+    model.verify_loaded_parts()
+
+
+def test_symmetric_w8a8_checkpoint_initializes_dense_and_expert_zero_points():
+    from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashModel
+
+    from vllm_ascend.models.hy_v4_flash.model import AscendFlashModel
+
+    model = AscendFlashModel.__new__(AscendFlashModel)
+    nn.Module.__init__(model)
+    model.w8a8 = True
+    model.proj = nn.Module()
+    stems = ("weight", "w13_weight", "w2_weight")
+    for stem in stems:
+        model.proj.register_parameter(stem + "_offset", nn.Parameter(torch.full((2,), 5.0), requires_grad=False))
+    scales = {"proj." + stem + "_scale" for stem in stems}
+    with patch.object(HYV4FlashModel, "load_weights", return_value=scales.copy()):
+        loaded = model.load_weights(iter(()))
+    assert loaded == scales | {"proj." + stem + "_offset" for stem in stems}
+    for param in model.proj.parameters():
+        torch.testing.assert_close(param, torch.zeros_like(param))
+
+
+def test_a2_indexpool_fp8_matches_reference_e4m3_after_hadamard():
+    from vllm_ascend.ops.triton.hy_v4_flash.encode_indexpool_fp8 import indexpool_fp8
+
+    generator = torch.Generator().manual_seed(9)
+    values = torch.randn((32, 128), generator=generator).bfloat16()
+    values[0].zero_()
+    values[1] *= 1e-7
+    torch.testing.assert_close(attention._a2_indexpool_fp8(values), indexpool_fp8(values), rtol=0, atol=0)
+
+
+def test_fp16_packed_cache_roundtrips_kv_and_bf16_index_rows():
+    from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows
+
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    nn.Module.__init__(layer)
+    layer.use_fp8_cache = False
+    layer.kv_storage_width = 4
+    layer.token_storage_width = 4 + 128 + 12
+    layer.cache_width = layer.token_storage_width
+
+    cache = torch.zeros((4, layer.cache_width), dtype=torch.float16)
+    slots = torch.tensor([1, 3], dtype=torch.int64)
+    kv = torch.tensor([[1.0, -2.5, 3.25, 0.5], [0.25, 4.0, -1.0, 2.0]], dtype=torch.float16)
+    keys = torch.randn((2, 128), dtype=torch.bfloat16)
+    positions = torch.tensor([7, 19], dtype=torch.int64)
+    write_packed_cache_rows(cache, slots, kv, keys, positions)
+
+    block_table = torch.tensor([0, 1], dtype=torch.int32)
+    read_keys, read_pos = layer._read_index_rows(cache, block_table, 2, torch.tensor([1, 3]), 1)
+    torch.testing.assert_close(read_keys, keys, rtol=0, atol=0)
+    assert read_pos.tolist() == [7, 19]
+
+
+def test_preserve_expert_clamp_disables_fused_activation_for_w8a8_dynamic():
+    from vllm_ascend.models.hy_v4_flash.moe import _use_clamped_experts
+    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
+
+    with patch.object(AscendW8A8DynamicFusedMoEMethod, "__init__", return_value=None):
+        routed = SimpleNamespace(quant_method=SimpleNamespace(quant_method=AscendW8A8DynamicFusedMoEMethod()))
+        mlp = SimpleNamespace(experts=SimpleNamespace(routed_experts=routed))
+        preserve_expert_clamp(mlp)
+        native_routed = SimpleNamespace(quant_method=SimpleNamespace(quant_method=AscendW8A8DynamicFusedMoEMethod()))
+        _use_clamped_experts(native_routed)
+    for scheme in (routed.quant_method.quant_method, native_routed.quant_method.quant_method):
+        assert isinstance(scheme, AscendW8A8DynamicFusedMoEMethod)
+        assert scheme.fused_activations == frozenset()
+    scheme = routed.quant_method.quant_method
+
+    values = torch.tensor([[20.0, -20.0, 30.0, -30.0]], dtype=torch.bfloat16)
+    inputs = SimpleNamespace(
+        activation=MoEActivation.SILU,
+        swiglu_limit=10.0,
+        quant=SimpleNamespace(is_quant=True),
+        lora_context=None,
+    )
+
+    def silu(value):
+        gate, up = value.chunk(2, -1)
+        return torch.nn.functional.silu(gate) * up
+
+    expected = silu(torch.tensor([[10.0, -20.0, 10.0, -10.0]], dtype=torch.bfloat16))
+    with (
+        patch.object(scheme, "apply_gmm1", return_value=values),
+        patch("torch_npu.npu_swiglu", side_effect=silu, create=True),
+        patch.object(scheme, "apply_act_quant", side_effect=lambda _, x: (x, None)),
+        patch.object(scheme, "apply_gmm2", side_effect=lambda _, x, scale: x),
+    ):
+        actual, _ = apply_moe_mlp(inputs, scheme)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_flash_prefill_hash_clamps_lookback_and_token_indices():
+    import inspect
+
+    from vllm_ascend.ops.triton.hy_v4_flash import engram_hash
+
+    src = inspect.getsource(engram_hash._flash_hash_and_store)
+    assert "safe_history_index = tl.minimum(tl.maximum(history_index, 0), MAX_NGRAM - 2)" in src
+    assert "safe_index = tl.minimum(tl.maximum(index, 0), max_token)" in src
+    assert "safe_ids = tl.minimum(tl.maximum(ids, 0), max_vocab)" in src
+    assert "if shift == 0:" in src
+    by_req_src = inspect.getsource(engram_hash._flash_prefill_hash_by_request)
+    assert "tl.minimum(req + 1, num_reqs)" in by_req_src
+
+
+def test_native_validate_runtime_accepts_a2_fp16_and_w8a8():
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models.hy_v4_flash import native_model
+
+    a2_profile = get_hardware_profile(AscendDeviceType.A2)
+    a5_profile = get_hardware_profile(AscendDeviceType.A5)
+    hf_text = SimpleNamespace(
+        validate_flash_config=lambda: None,
+        enable_ihc=True,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        swa_qk_rope_head_dim=64,
+        learnable_sink=True,
+        gated_mla=True,
+        gating_type="elementwise",
+        num_attention_heads=64,
+        swa_num_attention_heads=64,
+    )
+    w8a8_ckpt = {
+        "format": "int-quantized",
+        "quant_method": "compressed-tensors",
+        "config_groups": {
+            "group_0": {
+                "weights": {
+                    "num_bits": 8,
+                    "type": "int",
+                    "symmetric": True,
+                    "strategy": "channel",
+                    "dynamic": False,
+                },
+                "input_activations": {
+                    "num_bits": 8,
+                    "type": "int",
+                    "symmetric": True,
+                    "strategy": "token",
+                    "dynamic": True,
+                },
+            }
+        },
+    }
+
+    def _make_cfg(*, dtype, cache_dtype, quantization, checkpoint=None):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=hf_text,
+                enforce_eager=True,
+                dtype=dtype,
+                quantization=quantization,
+                model_arch_config=SimpleNamespace(quantization_config=checkpoint),
+            ),
+            cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                enable_eplb=False,
+                enable_dbo=False,
+                tensor_parallel_size=4,
+            ),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+            speculative_config=None,
+            kv_transfer_config=None,
+            lora_config=None,
+            quant_config=None,
+        )
+
+    fp16_cfg = _make_cfg(dtype=torch.float16, cache_dtype="float16", quantization=None)
+    w8a8_cfg = _make_cfg(
+        dtype=torch.bfloat16, cache_dtype="auto", quantization="compressed-tensors", checkpoint=w8a8_ckpt
+    )
+    ascend_cfg = SimpleNamespace(enable_fused_mc2=0, megamoe_shared_expert_fusion=False)
+    with (
+        patch.object(native_model, "get_ascend_config", return_value=ascend_cfg),
+        patch.object(native_model, "get_current_hardware_profile", return_value=a2_profile),
+    ):
+        native_model.validate_runtime(fp16_cfg)
+        native_model.validate_runtime(w8a8_cfg)
+    with (
+        patch.object(native_model, "get_ascend_config", return_value=ascend_cfg),
+        patch.object(native_model, "get_current_hardware_profile", return_value=a5_profile),
+    ):
+        for cfg in (fp16_cfg, w8a8_cfg):
+            with pytest.raises(ValueError):
+                native_model.validate_runtime(cfg)

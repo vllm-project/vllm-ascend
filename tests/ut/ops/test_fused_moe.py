@@ -4165,3 +4165,121 @@ def test_runtime_reduction_recognizes_already_fused_shared_shards(monkeypatch, r
     before = states.clone()
     torch.testing.assert_close(graph(states), before * 2, rtol=0, atol=0)
     reducer.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("swiglu_limit", "expected_mode", "supports_tuning", "expect_tuning_kwargs"),
+    [
+        (0.0, 0, False, False),
+        (0.0, 0, True, False),
+        (10.0, 1, False, False),
+        (10.0, 1, True, True),
+    ],
+)
+def test_int_shared_expert_uses_untuned_swiglu_mode_when_unclamped(
+    monkeypatch, swiglu_limit, expected_mode, supports_tuning, expect_tuning_kwargs
+):
+    shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.multistream_overlap = False
+    shared_experts.situ_activation = None
+    shared_experts.swiglu_limit = swiglu_limit
+    shared_experts.swiglu_alpha = 1.0
+    shared_experts.swiglu_beta = 0.0
+    shared_experts.quant_type = QuantType.W8A8
+    shared_experts.lora_context = None
+    hidden_states = torch.ones((2, 2), dtype=torch.bfloat16)
+    gate_up_width = 128
+    shared_experts.layer = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(
+            output_size_per_partition=gate_up_width,
+            weight_scale=torch.ones(gate_up_width),
+            weight_scale_fp32=torch.ones(gate_up_width),
+        ),
+        down_proj=SimpleNamespace(weight=torch.ones(2, 2, dtype=torch.int8), weight_scale=torch.ones(2)),
+    )
+    activation = MagicMock(return_value=(torch.ones(2, 2, dtype=torch.int8), torch.ones(2)))
+    monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
+    monkeypatch.setattr(
+        shared_experts_module,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda _: supports_tuning),
+    )
+    monkeypatch.setattr(
+        shared_experts_module.torch_npu, "npu_quant_matmul", MagicMock(return_value=hidden_states), raising=False
+    )
+    monkeypatch.setattr(
+        shared_experts_module.torch.ops,
+        "_C_ascend",
+        SimpleNamespace(npu_dequant_swiglu_quant=activation),
+    )
+    submitted = SubmittedSharedExpertGateUp(
+        hidden_states=hidden_states,
+        gate_up=torch.ones(2, gate_up_width, dtype=torch.int32),
+        gate_up_input_scale=torch.ones(2),
+        local_dp_metadata=None,
+        path=SharedExpertMLPPath.A8_INT_FUSED,
+    )
+    milestones = RoutedMoEMilestones(
+        shared_activation_overlap_start=MagicMock(),
+        routed_combine_start=MagicMock(),
+    )
+    shared_experts._finish_shared_mlp(submitted, milestones)
+    kwargs = activation.call_args.kwargs
+    assert kwargs["swiglu_mode"] == expected_mode
+    assert kwargs["clamp_limit"] == swiglu_limit
+    if expect_tuning_kwargs:
+        assert kwargs["glu_alpha"] == 1.0
+        assert kwargs["glu_bias"] == 0.0
+    else:
+        assert "glu_alpha" not in kwargs
+        assert "glu_bias" not in kwargs
+
+
+def test_shared_experts_init_clears_routed_swiglu_limit_for_plain_silu(monkeypatch):
+    from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
+
+    from vllm_ascend.ops.activation import AscendSiluAndMul
+
+    monkeypatch.setattr(
+        shared_experts_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(
+            multistream_overlap_shared_expert=False,
+            enable_shared_expert_dp=False,
+        ),
+    )
+    monkeypatch.setattr(shared_experts_module, "shared_expert_tp_enable", lambda: False)
+    monkeypatch.setattr(AscendSharedExperts, "_setup_megamoe_shared_fusion", lambda self: None)
+
+    def _build(act_fn):
+        layer = SimpleNamespace(
+            act_fn=act_fn,
+            gate_up_proj=SimpleNamespace(input_size=32, quant_method=None, output_size_per_partition=64),
+            down_proj=SimpleNamespace(quant_method=None),
+        )
+        moe_config = SimpleNamespace(
+            hidden_dim=32,
+            in_dtype=torch.bfloat16,
+            swiglu_limit=10.0,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            is_sequence_parallel=False,
+        )
+        return AscendSharedExperts(
+            layer=layer,
+            moe_config=moe_config,
+            quant_type=QuantType.W8A8,
+            quant_method=MagicMock(),
+        )
+
+    for plain_act in (SiluAndMul.__new__(SiluAndMul), AscendSiluAndMul.__new__(AscendSiluAndMul)):
+        se = _build(plain_act)
+        assert se.swiglu_limit == 0.0
+        assert se.swiglu_alpha == 1.0
+        assert se.swiglu_beta == 0.0
+
+    clamped_act = SiluAndMulWithClamp.__new__(SiluAndMulWithClamp)
+    clamped_se = _build(clamped_act)
+    assert clamped_se.swiglu_limit == 10.0
+    assert clamped_se.swiglu_alpha == 1.702
+    assert clamped_se.swiglu_beta == 1.0

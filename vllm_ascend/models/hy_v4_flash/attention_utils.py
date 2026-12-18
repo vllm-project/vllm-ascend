@@ -46,6 +46,13 @@ class HY4MLACacheMixin:
         weight = self.kv_b_proj.weight.data
         if torch_npu.get_npu_format(weight) != ACL_FORMAT_ND:
             weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_ND)
+        if weight.dtype == torch.int8:
+            # W8A8 post-processing transposes this TP shard to [latent_dim, local_outputs].
+            scales = getattr(self.kv_b_proj, "weight_scale_fp32", None)
+            outputs = self.local_heads * (self.nope_dim + self.v_dim)
+            if scales is None or scales.shape != (outputs,) or weight.shape != (self.latent_dim, outputs):
+                raise ValueError("HY4 Flash MLA requires a processed W8A8 KV projection with one scale per output.")
+            weight = (weight.T.float() * scales[:, None]).to(torch.bfloat16)
         return weight.reshape(self.local_heads, self.nope_dim + self.v_dim, self.latent_dim).split(
             (self.nope_dim, self.v_dim), dim=1
         )
