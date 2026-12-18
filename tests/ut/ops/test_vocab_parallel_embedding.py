@@ -998,8 +998,10 @@ def test_issue26735_qwen4exp_input_shards(monkeypatch, prefix, tp, enabled):
     class EmbeddingBuilt(Exception):
         pass
 
+    factory = upstream.VocabParallelEmbedding
+
     def build_embedding(*args, **kwargs):
-        assert upstream.VocabParallelEmbedding is build_embedding
+        assert upstream.VocabParallelEmbedding is factory
         assert kwargs["prefix"] == (f"{prefix}.embed_tokens" if prefix else "embed_tokens")
         layer = AscendVocabParallelEmbedding(*args, **kwargs)
         layer.weight_loader(layer.weight, reference)
@@ -1007,7 +1009,7 @@ def test_issue26735_qwen4exp_input_shards(monkeypatch, prefix, tp, enabled):
         # Stop before decoder construction and exercise cleanup on failure.
         raise EmbeddingBuilt
 
-    monkeypatch.setattr(upstream, "VocabParallelEmbedding", build_embedding)
+    monkeypatch.setattr(model, "VocabParallelEmbedding", build_embedding)
     for rank in range(tp * 2):
         _exchange_embedding(
             monkeypatch, VocabParallelMode.PCP_X_TP, tp_rank=rank // 2, tp_size=tp, exchange_rank=rank % 2
@@ -1015,7 +1017,8 @@ def test_issue26735_qwen4exp_input_shards(monkeypatch, prefix, tp, enabled):
         monkeypatch.setattr(vocab_parallel_embedding, "enable_pcp_embedding_lmhead_weight_sharding", lambda: enabled)
         with pytest.raises(EmbeddingBuilt):
             model.AscendQwen4ExpModel(vllm_config=config, prefix=prefix)
-        assert upstream.VocabParallelEmbedding is build_embedding
+        assert upstream.VocabParallelEmbedding is factory
+        assert model._pending_input.get() is None
         layer = shards[-1]
         assert layer.parallel_mode is (VocabParallelMode.PCP_X_TP if enabled else VocabParallelMode.STANDARD)
         expected = reference.chunk(tp * 2)[rank] if enabled else reference
