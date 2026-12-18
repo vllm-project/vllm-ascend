@@ -206,12 +206,16 @@ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
                 assert not local.seq_lens_cpu_upper_bound.any()
 
 
-@pytest.mark.parametrize("length,prompt_len,rows", [(16384, 16384, 4), (16384, 131072, 2), (16385, 16385, 2)])
-def test_glm_pcp_balances_capped_attention_for_complete_aligned_prefill(length, prompt_len, rows):
+@pytest.mark.parametrize(
+    "length,prompt_len,cache_dtype,expected_rows",
+    [(16384, 16384, "int8", 4), (16384, 131072, "int8", 2), (16385, 16385, "int8", 2), (16384, 16384, "auto", 2)],
+)
+def test_glm_pcp_balances_capped_attention_for_complete_aligned_prefill(length, prompt_len, cache_dtype, expected_rows):
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.model_config.hf_text_config.model_type = "glm_moe_dsa"
-    config.cache_config = SimpleNamespace(cache_dtype="int8")
+    config.cache_config = SimpleNamespace(cache_dtype=cache_dtype)
     config.parallel_config = ParallelConfig(prefill_context_parallel_size=16)
+    buffers = AscendInputBuffers(max_num_reqs=8, max_num_tokens=length, device=torch.device("cpu"))
     batch = _make_policy_batch([length], [True])
     batch.num_computed_tokens_np[:] = 0
     batch.prefill_len_np[:] = prompt_len
@@ -220,17 +224,21 @@ def test_glm_pcp_balances_capped_attention_for_complete_aligned_prefill(length, 
     batch.seq_lens_cpu_upper_bound.fill_(length)
     batch.seq_lens_np[:] = length
     positions = []
-    for rank in range(16):
+    for rank in range(config.parallel_config.prefill_context_parallel_size):
         manager = _make_factory_pcp_manager(config, rank, batch_capacity=length)
+        manager.set_runner_state(config, KVCacheConfig(0, [], []), buffers)
+        expected_tokens = manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np)
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             local = _partition_batch(manager, batch)
-        assert local.num_reqs == rows
+        assert local.num_reqs == expected_rows
+        assert local.num_tokens_after_padding == expected_tokens
         positions.append(local.positions[: local.num_tokens].clone())
 
     torch.testing.assert_close(torch.cat(positions).sort().values, batch.positions)
-    if rows == 4:
+    if expected_rows == 4:
         visible = torch.stack(positions) + 1
-        assert visible.clamp_max(2048).sum(1).unique().numel() == 1
+        topk = config.model_config.hf_text_config.index_topk
+        assert visible.clamp_max(topk).sum(1).unique().numel() == 1
         assert visible.sum(1).unique().numel() == 1
 
 
