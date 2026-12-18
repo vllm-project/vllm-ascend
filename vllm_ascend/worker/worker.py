@@ -62,6 +62,7 @@ from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_heap
+from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
@@ -167,8 +168,38 @@ def _build_pp_recv_specs(model_runner: Any) -> dict[str, Any] | None:
     )
 
 
+def _check_pp_recv_tensors(
+    tensors: dict[str, torch.Tensor],
+    specs: dict[str, Any],
+    num_tokens: int,
+    pcp_manager: "AscendPCPManager | None",
+) -> None:
+    pp_transport.check_intermediate_tensors(tensors, specs)
+    # The runner partitions PCP inputs after posting the receive, before this
+    # lazy callback. An empty PCP rank can legitimately receive zero rows.
+    if pcp_manager is not None:
+        local_batch = pcp_manager._local_batch
+        assert local_batch is not None
+        num_tokens = local_batch.num_tokens
+
+    # Upstream checks shape[1:] only. A short first dimension can broadcast
+    # one row or leave stale tokens in the persistent buffer. SP shards can
+    # carry extra rows when the previous stage padded to a larger graph.
+    for key, spec in specs.items():
+        required = num_tokens
+        if getattr(spec, "sequence_parallel", False):
+            required = cdiv(num_tokens, get_tp_group().world_size)
+        shape = tensors[key].shape
+        if not shape or shape[0] < required:
+            raise RuntimeError(
+                f"PP intermediate tensors: {key} has shape {tuple(shape)}, expected at least {required} rows"
+            )
+
+
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
+
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
 _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
@@ -1050,6 +1081,8 @@ class NPUWorker(GPUWorker):
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and not get_pp_group().is_first_rank:
+            if self._pp_recv_specs is None:
+                raise RuntimeError("Missing PP intermediate tensor specs on a receiving rank")
             if enable_sp(self.vllm_config):
                 all_gather_group = None
             else:
@@ -1058,10 +1091,17 @@ class NPUWorker(GPUWorker):
                 all_gather_group=all_gather_group
             )
             assert tensor_dict is not None
-            if (recv_specs := getattr(self, "_pp_recv_specs", None)) is not None:
-                # After the postprocessing that all-gathers and reshapes the tensors.
-                comm_postprocess = list(comm_postprocess) if comm_postprocess is not None else []
-                comm_postprocess.append(partial(pp_transport.check_intermediate_tensors, tensor_dict, recv_specs))
+            # Check the reconstructed tensors after any TP all-gather and reshape.
+            comm_postprocess = list(comm_postprocess or ())
+            comm_postprocess.append(
+                partial(
+                    _check_pp_recv_tensors,
+                    tensor_dict,
+                    self._pp_recv_specs,
+                    scheduler_output.total_num_scheduled_tokens,
+                    self.model_runner.pcp_manager,
+                )
+            )
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
                 comm_handles=comm_handles,
@@ -1084,8 +1124,13 @@ class NPUWorker(GPUWorker):
             all_gather_group = None
         else:
             all_gather_group = get_tp_group()
+        tensors = output.tensors
+        if len(tensors) > 1 and all_gather_group is not None and all_gather_group.world_size > 1:
+            # Receivers all-gather in metadata order. Match collective order
+            # across TP ranks even if their models inserted keys differently.
+            tensors = dict(sorted(tensors.items()))
         self._pp_send_work = get_pp_group().isend_tensor_dict(
-            output.tensors,
+            tensors,
             all_gather_group=all_gather_group,
         )
 

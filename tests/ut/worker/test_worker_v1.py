@@ -64,6 +64,9 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                     output = IntermediateTensors({"hidden_states": torch.ones(2, 4)})
                     output.kv_connector_output = None
                     worker.model_runner = MagicMock()
+                    worker.model_runner.intermediate_tensors = output
+                    worker.model_runner.pp_handler.sequence_parallel = frozenset()
+                    worker._pp_recv_specs = worker_module._build_pp_recv_specs(worker.model_runner)
                     worker.model_runner.execute_model.return_value = output
                     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=int(forward_pass))
 
@@ -1168,7 +1171,11 @@ class TestNPUWorker(TestBase):
             mock_get_pp_group.return_value = mock_pp_group
 
             # Setup tensor reception data
-            mock_pp_group.irecv_tensor_dict.return_value = ({"tensor": "data"}, None, None)
+            received = IntermediateTensors({"hidden_states": torch.ones(1, 4)})
+            worker.model_runner.intermediate_tensors = received
+            worker.model_runner.pp_handler.sequence_parallel = frozenset()
+            worker._pp_recv_specs = worker_module._build_pp_recv_specs(worker.model_runner)
+            mock_pp_group.irecv_tensor_dict.return_value = (received.tensors, None, None)
             mock_pp_group.isend_tensor_dict.return_value = []
 
             # Mock return IntermediateTensors - use real type

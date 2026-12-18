@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.config import CompilationMode
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -21,7 +22,6 @@ from vllm_ascend.models.step5.model import (
     AscendStep5Attention,
     AscendStep5DSAAttention,
     AscendStep5ForCausalLM,
-    AscendStep5Model,
     AscendStep5MoE,
     AscendStep5RMSNorm,
     _kv_cache_torch_dtype,
@@ -533,12 +533,27 @@ def test_update_physical_experts_metadata_updates_moe_layers():
 )
 @pytest.mark.parametrize("use_sequence_parallel", [False, True])
 def test_step5_make_empty_intermediate_tensors_preserves_residual_dtype_and_full_rows(
-    fp32_residual_connection, expected_dtype, use_sequence_parallel
+    monkeypatch, fp32_residual_connection, expected_dtype, use_sequence_parallel
 ):
-    model = object.__new__(AscendStep5Model)
-    model.config = SimpleNamespace(hidden_size=16)
-    model.fp32_residual_connection = fp32_residual_connection
-    model.use_sequence_parallel = use_sequence_parallel
+    # Construct a middle stage. The original bug was an instance attribute
+    # installed by __init__ that shadowed the inherited FP32 factory.
+    monkeypatch.setattr(step5_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False))
+    monkeypatch.setattr(step5_model, "make_layers", lambda *args, **kwargs: (1, 2, []))
+    config = SimpleNamespace(
+        hidden_size=16,
+        vocab_size=32,
+        num_hidden_layers=3,
+        moe_num_experts=2,
+        tie_word_embeddings=False,
+        fp32_residual_connection=fp32_residual_connection,
+    )
+    model = AscendStep5ForCausalLM(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=config),
+            parallel_config=SimpleNamespace(use_sequence_parallel_moe=use_sequence_parallel),
+            compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+        )
+    )
 
     intermediate = model.make_empty_intermediate_tensors(
         batch_size=6,
