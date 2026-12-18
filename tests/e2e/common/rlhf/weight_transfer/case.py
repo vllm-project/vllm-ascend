@@ -592,7 +592,12 @@ DEEPSEEK_V4_MTP_CASE = DraftWeightUpdateCase(
 DRAFT_MODEL_CASES = (QWEN3_EAGLE3_CASE, QWEN3_DFLASH_CASE, DEEPSEEK_V4_DSPARK_CASE, DEEPSEEK_V4_MTP_CASE)
 
 
-def pytest_model_cases(backend: str, *, model_cases: tuple[WeightUpdateModelCase, ...] = MODEL_CASES) -> list[Any]:
+def pytest_model_cases(
+    backend: str,
+    *,
+    model_cases: tuple[WeightUpdateModelCase, ...] = MODEL_CASES,
+    reload_modes: tuple[str, ...] = (),
+) -> list[Any]:
     """Select coverage and mark known limitations before entering a runner."""
     # Case data and adapters remain usable without importing pytest.
     import pytest
@@ -608,30 +613,11 @@ def pytest_model_cases(backend: str, *, model_cases: tuple[WeightUpdateModelCase
             reason = case.skip_reason or (PACKED_LANE_SKIP_REASON if packed else None)
             if reason:
                 marks.append(pytest.mark.skip(reason=f"{case.id}: {reason}"))
-            parameters.append(
-                pytest.param(case, packed, id=f"{'packed' if packed else 'unpacked'}-{case.id}", marks=marks)
-            )
+            case_id = f"{'packed' if packed else 'unpacked'}-{case.id}"
+            if not reload_modes:
+                parameters.append(pytest.param(case, packed, id=case_id, marks=marks))
+                continue
+            # Keep a single packed placeholder while packed transfers are skipped.
+            for mode in reload_modes[:1] if packed else reload_modes:
+                parameters.append(pytest.param(case, packed, mode, id=f"{case_id}-{mode}", marks=marks))
     return parameters
-
-
-def pytest_qwen_reload_cases(backend: str) -> list[Any]:
-    """Exercise both reload modes for unpacked Qwen transfer; keep the packed skip once."""
-    import pytest
-
-    cases = []
-    for parameter in pytest_model_cases(backend, model_cases=QWEN_CASES):
-        case, packed = parameter.values
-        for mode in ("layerwise",) if packed else ("layerwise", "direct"):
-            cases.append(pytest.param(case, packed, mode, marks=parameter.marks, id=f"{parameter.id}-{mode}"))
-    return cases
-
-
-def pytest_qwen38_flash_reload_cases(backend: str) -> list[Any]:
-    """Exercise layerwise unpacked reload for Qwen3.8-Flash-Next."""
-    import pytest
-
-    cases = []
-    for parameter in pytest_model_cases(backend, model_cases=(QWEN38_CASE,)):
-        case, packed = parameter.values
-        cases.append(pytest.param(case, packed, "layerwise", marks=parameter.marks, id=f"{parameter.id}-layerwise"))
-    return cases
