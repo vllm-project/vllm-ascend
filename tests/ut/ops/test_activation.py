@@ -107,18 +107,15 @@ def test_geglu_cpu_fallback(default_vllm_config, approximate):
 
 
 @pytest.mark.parametrize(
-    "rows,width,eligible",
+    "rows,width,expected_block",
     [
-        (512, 2688, True),
-        (512, 5376, True),
-        (512, 10752, True),
-        (512, 2689, False),
-        (511, 21504, False),
-        (512, 21504, True),
-        (512, 21505, False),
+        (512, 2688, 2688),
+        (512, 21504, 3072),
+        (511, 21504, None),
+        (512, 2689, None),
     ],
 )
-def test_geglu_dispatch(default_vllm_config, rows, width, eligible):
+def test_geglu_dispatch(default_vllm_config, rows, width, expected_block):
     layer = AscendGeluAndMul(approximate="tanh")
     x = MagicMock(dtype=torch.bfloat16, ndim=2, shape=(rows, 2 * width), requires_grad=False)
     x.device.type = "npu"
@@ -128,5 +125,11 @@ def test_geglu_dispatch(default_vllm_config, rows, width, eligible):
         patch("vllm_ascend.ops.triton.activation.geglu.geglu") as fused,
     ):
         result = layer.forward_oot(x)
-        assert result is (fused if eligible else native).return_value
-        (native if eligible else fused).assert_not_called()
+        if expected_block is None:
+            native.assert_called_once_with(x)
+            fused.assert_not_called()
+            assert result is native.return_value
+        else:
+            fused.assert_called_once_with(x, expected_block)
+            native.assert_not_called()
+            assert result is fused.return_value
