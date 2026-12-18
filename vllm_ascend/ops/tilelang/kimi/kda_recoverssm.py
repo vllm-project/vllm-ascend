@@ -257,8 +257,7 @@ class KDAParallelVerify:
             k,
             v,
             raw_g,
-            # TP8 splits beta from fused BFG. Pack token rows only after selecting a TileLang executor.
-            beta.contiguous(),
+            beta,
             a_log,
             bias.view(self.heads, HEAD_DIM),
             state_flat,
@@ -290,6 +289,8 @@ class KDAParallelVerify:
             or raw_g.shape != q.shape
             or beta.shape != (1, q.shape[1], heads)
             or beta.stride(2) != 1
+            or beta.stride(1) < heads
+            or (q.shape[1] - 1) * beta.stride(1) + heads > MAX_INDEX
             or starts.shape[0] != batch + 1
             or not 0 < q.shape[1] <= batch * window
             or a_log.shape != (heads,)
@@ -823,6 +824,8 @@ def _make_kda_verify_kernel(
                 dst_flat[i] = 1 / (1 + T.exp(-src_flat[i]))
 
     assert window_size in SUPPORTED_VERIFY_WINDOWS and num_heads > 0 and state_row_stride >= num_heads * HEAD_DIM
+    # Beta is dense after token selection or a view of the fused BFG projection.
+    beta_token_stride = T.dynamic("beta_token_stride")
     state_total_rows = T.dynamic("state_total_rows")
     batch_size = T.dynamic("batch_size")
     total_tasks = batch_size * num_heads
@@ -903,7 +906,9 @@ def _make_kda_verify_kernel(
             (total_tokens * gate_token_stride, gate_token_stride, HEAD_DIM, 1),
             "bfloat16",
         ),
-        raw_beta_ptr: T.Tensor((1, total_tokens, num_heads), "bfloat16"),  # type: ignore[valid-type]
+        raw_beta_ptr: T.StridedTensor(  # type: ignore[valid-type]
+            (1, total_tokens, num_heads), (total_tokens * beta_token_stride, beta_token_stride, 1), "bfloat16"
+        ),
         a_log_ptr: T.Tensor((num_heads,), "float32"),  # type: ignore[valid-type]
         dt_bias_ptr: T.Tensor((num_heads, HEAD_DIM), "float32"),  # type: ignore[valid-type]
         checkpoint_ptr: T.Tensor((state_total_rows, HEAD_DIM), "float32"),  # type: ignore[valid-type]

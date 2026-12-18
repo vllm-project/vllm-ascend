@@ -14,7 +14,7 @@
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `q`, `k`, `v`, `raw_g` | Input | Queries, keys, values, raw gate | BF16 | `[1,T,H,D]` |
-| `raw_beta` | Input | Pre-sigmoid update weight | BF16 | `[1,T,H]`, unit head stride. Strided token rows are packed only for a TileLang launch. |
+| `raw_beta` | Input | Pre-sigmoid update weight | BF16 | `[1,T,H]`, unit head stride. TileLang reads non-overlapping rows directly using the token stride. The addressed span must fit in signed int32. |
 | `A_log`, `dt_bias` | Input | Gate scale and bias | FP32 | `[H]`, `H*D` elements; contiguous |
 | `lower_bound` | Attribute | Bounded sigmoid gate; `None` selects negative softplus | float or None | Scalar |
 | `checkpoint_state` | Input | Read-only recurrent state | FP32 | `[P,H,D,D]` |
@@ -33,7 +33,7 @@
 - Two persistent FP32 workspaces of shape `[2*cube_cores,2,16,D]` and the output buffer are reserved before profiling and reused across layers through the worker workspace manager.
 - ACL Graph uses warmed executors; capture misses and unsupported layouts use the existing verifier. Standalone `torch.compile`/FakeTensor registration: N/A (internal Kimi helper).
 - Verify computes decay and normalized keys in FP32. It writes FP32 records directly and rounds only for BF16 buffers. Partial windows write only valid tokens.
-- JIT keys cover packed layout, index/gate strides, gate mode and record dtype. Batch size, checkpoint capacity and token count are dynamic. With `enable_jit_warmup`, each layer registers two packed QKV variants (index strides `1` and `W`) for its allocated record dtype. Layers with matching layouts and keys share executors across batches from `1` to `C`.
+- JIT keys cover packed layout, index/gate strides, gate mode and record dtype. Batch size, checkpoint capacity, token count and beta token stride are dynamic. With `enable_jit_warmup`, each layer registers two packed QKV variants (index strides `1` and `W`) for its allocated record dtype. Layers with matching layouts and keys share executors across batches from `1` to `C`.
 
 ## Origin and Differences
 

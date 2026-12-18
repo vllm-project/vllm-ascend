@@ -105,7 +105,7 @@ def make_case(heads, window, batch=3, *, record_dtype=torch.bfloat16, strided_be
     beta = torch.randn(1, starts[-1], heads, dtype=q.dtype, device=device)
     if strided_beta:
         # Match the TP8 beta view into the fused BFG projection.
-        bfg = beta.new_empty((1, starts[-1], heads * (1 + 2 * dim)))
+        bfg = beta.new_full((1, starts[-1], heads * (1 + 2 * dim)), float("nan"))
         beta = bfg[..., :heads].copy_(beta)
         assert not beta.is_contiguous()
     call = dict(
@@ -198,7 +198,7 @@ def check_replay(graph, cases):
 
 @pytest.mark.parametrize(
     "window,heads,second_batch",
-    [(2, 12, 1), (3, 12, 2), (4, 96, 1), (5, 12, 1), (6, 12, 2), (7, 12, 1), (8, 3, 2)],
+    [(2, 12, 1), (3, 12, 2), (4, 12, 2), (4, 96, 1), (5, 12, 1), (6, 12, 2), (7, 12, 1), (8, 3, 2)],
 )
 @pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()

@@ -80,7 +80,7 @@ def strided_beta(case):
 
 
 @pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])
-def test_tilelang_packs_strided_beta_at_launch(case, strided_beta, record_dtype, monkeypatch):
+def test_tilelang_reads_beta_without_copy(case, strided_beta, record_dtype, monkeypatch):
     owner, values = case
     for name in ("decay_cache", "normalized_key_cache"):
         values[name] = torch.empty_like(values[name], dtype=record_dtype)
@@ -90,13 +90,19 @@ def test_tilelang_packs_strided_beta_at_launch(case, strided_beta, record_dtype,
     monkeypatch.setattr(verify, "_fallback_verify", Mock(side_effect=AssertionError("Unexpected fallback")))
 
     assert verify.kda_recoverssm_verify(**values) is values["out"]
-    packed = launch.call_args.args[4]
-    assert packed.is_contiguous()
-    torch.testing.assert_close(packed, strided_beta)
-    values["raw_beta"] = packed
+    assert launch.call_args.args[4] is strided_beta
+    dense = strided_beta.contiguous()
+    values["raw_beta"] = dense
     assert verify.kda_recoverssm_verify(**values) is values["out"]
-    assert launch.call_args.args[4] is packed
+    assert launch.call_args.args[4] is dense
     assert launch.call_count == 2
+
+
+def test_overlapping_beta_rows_skip_tilelang(case):
+    owner, values = case
+    beta = values["raw_beta"]
+    values["raw_beta"] = beta[:, :1].expand_as(beta)
+    assert verify._launch_kda_recoverssm_verify(**values, owner=owner) is None
 
 
 @pytest.mark.parametrize("reason", ["unprepared", "unsupported_layout", "capture_miss"])
