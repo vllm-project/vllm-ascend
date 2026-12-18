@@ -1,25 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""V2 sampling through the shared Ascend TileLang warmup registry."""
-
-from functools import cached_property
-from importlib.util import find_spec
+"""Optional TileLang top-k/top-p filtering and its per-device JIT lifecycle."""
 
 import torch
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
-from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher
-from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 
 _Mode = tuple[bool, bool]  # (has_top_p, has_top_k)
-_MODES = ((False, True), (True, False), (True, True))
+_USE_TILELANG_TOP_K_TOP_P = HAS_TILELANG and get_current_hardware_profile().supports(
+    HardwareCapability.SUPPORT_TILELANG
+)
 
 
 class TopKTopPKernel(AscendTileLangJitKernel[_Mode]):
-    """One lazy TileLang factory per worker device and vocabulary."""
+    """One worker device and vocabulary share all three filter modes."""
 
     _by_device: dict[torch.device, "TopKTopPKernel"] = {}
 
@@ -27,107 +24,76 @@ class TopKTopPKernel(AscendTileLangJitKernel[_Mode]):
         super().__init__()
         self.device = device
         self.vocab_size = vocab_size
-        self._disabled: tuple[torch.Tensor, torch.Tensor] | None = None
         with torch.npu.device(device):
-            self._check_device()
+            # Optional inputs keep a stable descriptor when their variant does not read them.
+            self._disabled_top_p = torch.empty(1, dtype=torch.float32, device=device)
+            self._disabled_top_k = torch.empty(1, dtype=torch.int32, device=device)
 
-    @cached_property
-    def jit(self):
-        # Defer compiler import and UB checks until profiling or key expansion.
-        try:
-            from vllm_ascend.ops.tilelang.top_k_top_p import make_top_k_top_p_jit, supports_vocab_size
-        except ModuleNotFoundError as exc:
-            if exc.name not in {"tile_kernels", "tilelang", "tilelang.ascend", "tilelang.ascend.language"}:
-                raise
-            return None
-        with torch.npu.device(self.device):
-            return make_top_k_top_p_jit() if supports_vocab_size(self.vocab_size) else None
-
-    def kernel(self):
-        return self.jit
+    def _disabled_for_rows(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Contiguous placeholders sized to the launch rows, grown on demand."""
+        if self._disabled_top_p.numel() < rows:
+            self._disabled_top_p = torch.empty(rows, dtype=torch.float32, device=self.device)
+            self._disabled_top_k = torch.empty(rows, dtype=torch.int32, device=self.device)
+        return self._disabled_top_p[:rows], self._disabled_top_k[:rows]
 
     def get_warmup_keys(self) -> list[_Mode]:
-        # A previous configuration may still be registered with this runner.
-        if self._by_device.get(self.device) is not self or self.jit is None:
-            return []
-        return [mode for mode in _MODES if mode not in self._compiled_cache]
+        # The memory profile can run the combined mode before kernel_warmup().
+        modes = ((False, True), (True, False), (True, True))
+        return [mode for mode in modes if mode not in self._compiled_cache]
 
     def warmup_inputs(self, compile_key: _Mode):
-        return {"mode": compile_key}
-
-    @kernel_launcher
-    def __call__(self, mode: _Mode):
-        # The lazy JIT takes only static arguments and returns an executor.
-        return (), (self.vocab_size, *mode)
+        # The lazy factory returns an executor without a tensor launch.
+        return {}
 
     def compile(self, compile_key: _Mode) -> None:
         if compile_key in self._compiled_cache:
             return
-        with torch.npu.device(self.device):
-            super().compile(compile_key)
-            executor = self(compile_key)
-            # A cold TVM executable can still need host linking. A loaded
-            # disk module is already runnable. Neither path invokes main().
-            export = getattr(executor.adapter, "get_exportable_executable", None)
-            if callable(export):
-                link = getattr(export(), "jit", None)
-                if callable(link):
-                    link()
-            self._compiled_cache[compile_key] = executor
+        from vllm_ascend.ops.tilelang.top_k_top_p import top_k_top_p_tl
 
-    def run(self, logits: torch.Tensor, top_k: torch.Tensor | None, top_p: torch.Tensor | None) -> torch.Tensor | None:
-        self._check_device()
-        mode = (top_p is not None, top_k is not None)
-        executor = self._compiled_cache.get(mode)
-        cold = executor is None
-        if cold:
+        with torch.npu.device(self.device):
+            self._check_device()
             if torch.npu.is_current_stream_capturing():
                 raise RuntimeError("TileLang specialization was not warmed before ACL Graph capture.")
-            if self.jit is None:
-                return None
-            executor = self(mode)
+            has_top_p, has_top_k = compile_key
+            self._compiled_cache[compile_key] = top_k_top_p_tl(
+                vocab_size=self.vocab_size, has_top_p=has_top_p, has_top_k=has_top_k
+            )
 
+    def __call__(self, logits, top_p, top_k, output):
+        self._check_device()
+        executor = self._get_or_compile((top_p is not None, top_k is not None))
+        rows = logits.shape[0]
         if top_p is None or top_k is None:
-            rows = logits.shape[0]
-            if self._disabled is None or self._disabled[0].numel() < rows:
-                self._disabled = (logits.new_empty(rows), logits.new_empty(rows, dtype=torch.int32))
-            top_p = self._disabled[0][:rows] if top_p is None else top_p
-            top_k = self._disabled[1][:rows] if top_k is None else top_k
-        output = logits.new_empty(logits.shape)
+            disabled_p, disabled_k = self._disabled_for_rows(rows)
+            top_p = disabled_p if top_p is None else top_p
+            top_k = disabled_k if top_k is None else top_k
         executor(logits, top_p, top_k, output)
-        if cold:
-            self._compiled_cache[mode] = executor
-        return output
-
-
-def _sampling_enabled() -> bool:
-    if not HAS_TRITON or not HAS_TILELANG:
-        return False
-    if not get_current_hardware_profile().supports(HardwareCapability.SUPPORT_TILELANG):
-        return False
-    if find_spec("tile_kernels") is None:
-        return False
-    from vllm_ascend.triton_kernel_overrides import kernels_registered
-
-    return kernels_registered()
 
 
 def configure_top_k_top_p(
-    device: torch.device, vocab_size: int, jit_warmup_registry: JitWarmupRegistry | None = None
-) -> TopKTopPKernel | None:
+    device: torch.device,
+    vocab_size: int,
+    jit_warmup_registry: JitWarmupRegistry | None,
+) -> None:
+    if not _USE_TILELANG_TOP_K_TOP_P:
+        return
     if device.index is None:
         device = torch.device(device.type, torch.npu.current_device())
-    if not _sampling_enabled():
-        TopKTopPKernel._by_device.pop(device, None)
-        return None
-    kernel = TopKTopPKernel._by_device.get(device)
-    if kernel is None or kernel.vocab_size != vocab_size:
-        kernel = TopKTopPKernel(device, vocab_size)
-        TopKTopPKernel._by_device[device] = kernel
+    # Do not retain an obsolete executor when reconfiguring a worker.
+    TopKTopPKernel._by_device.pop(device, None)
+    try:
+        from vllm_ascend.ops.tilelang.top_k_top_p import supports_vocab_size
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"tile_kernels", "tilelang", "tilelang.ascend", "tilelang.ascend.language"}:
+            raise
+        return
+    if not supports_vocab_size(vocab_size):
+        return
+    kernel = TopKTopPKernel(device, vocab_size)
+    TopKTopPKernel._by_device[device] = kernel
     if jit_warmup_registry is not None:
         with jit_warmup_registry.activate():
             kernel.register_warmup()
-    return kernel
 
 
 def _valid_optional_tensor(value: torch.Tensor | None, rows: int, device: torch.device, dtype: torch.dtype) -> bool:
@@ -146,13 +112,12 @@ def try_apply_top_k_top_p(
     top_p: torch.Tensor | None,
 ) -> torch.Tensor | None:
     kernel = TopKTopPKernel._by_device.get(logits.device)
-    if kernel is None or logits.ndim != 2 or logits.dtype != torch.float32 or logits.shape[1] != kernel.vocab_size:
-        return None
-    # Empty views may have arbitrary strides. No tensor is read on this path.
-    if logits.shape[0] == 0:
-        return logits
     if (
-        logits.stride(1) != 1
+        kernel is None
+        or logits.ndim != 2
+        or logits.dtype != torch.float32
+        or logits.shape[1] != kernel.vocab_size
+        or logits.stride(1) != 1
         or logits.stride(0) < logits.shape[1]
         or not _valid_optional_tensor(top_p, logits.shape[0], logits.device, torch.float32)
         or not _valid_optional_tensor(top_k, logits.shape[0], logits.device, torch.int32)
@@ -160,30 +125,6 @@ def try_apply_top_k_top_p(
         return None
     if top_k is None and top_p is None:
         return logits
-    # MRv2 samples eagerly. Only tracing and tensor subclasses (including
-    # FakeTensor) need the dispatcher boundary around the mutable cache.
-    if torch.compiler.is_compiling() or type(logits) is not torch.Tensor:
-        return torch.ops.vllm_ascend.tilelang_top_k_top_p.default(logits, top_k, top_p)
-    return kernel.run(logits, top_k, top_p)
-
-
-@torch.library.custom_op("vllm_ascend::tilelang_top_k_top_p", mutates_args=())
-def _tilelang_top_k_top_p(logits: torch.Tensor, top_k: torch.Tensor | None, top_p: torch.Tensor | None) -> torch.Tensor:
-    kernel = TopKTopPKernel._by_device[logits.device]
-    if logits.shape[1] != kernel.vocab_size:
-        raise RuntimeError("TileLang sampling vocabulary changed after tracing.")
-    result = kernel.run(logits, top_k, top_p)
-    if result is None:
-        # A cold trace cannot inspect the UB limit. Only CANN-compatible
-        # FP32 inputs on Ascend 950 reach this custom op.
-        import torch_npu
-
-        return torch_npu.npu_top_k_top_p(logits, k=top_k, p=top_p)
-    return result
-
-
-@_tilelang_top_k_top_p.register_fake
-def _tilelang_top_k_top_p_fake(
-    logits: torch.Tensor, top_k: torch.Tensor | None, top_p: torch.Tensor | None
-) -> torch.Tensor:
-    return logits.new_empty(logits.shape)
+    output = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
+    kernel(logits, top_p, top_k, output)
+    return output
