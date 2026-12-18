@@ -25,7 +25,6 @@ from vllm_ascend.device_allocator.camem import (
     AllocationData,
     CaMemAllocator,
     create_and_map,
-    get_pluggable_allocator,
     unmap_and_release,
 )
 
@@ -93,9 +92,12 @@ class TestCaMem(PytestBase):
 
         mock_init_module.side_effect = side_effect_malloc_and_free
 
-        allocator = get_pluggable_allocator(dummy_malloc, dummy_free)
+        allocator = object.__new__(CaMemAllocator)
+        allocator.python_malloc_callback = dummy_malloc
+        allocator.python_free_callback = dummy_free
+        result = allocator._get_pluggable_allocator()
         mock_init_module.assert_called_once_with(dummy_malloc, dummy_free)
-        assert allocator == mock_allocator_instance
+        assert result == mock_allocator_instance
 
     def test_singleton_behavior(self):
         instance1 = CaMemAllocator.get_instance()
