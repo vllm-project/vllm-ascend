@@ -25,6 +25,31 @@ def assert_same_bits(out, ref):
     assert torch.equal(out.cpu().view(torch.int32), ref.cpu().view(torch.int32))
 
 
+@torch.inference_mode()
+def test_device_recovery(moon):
+    if torch.npu.get_device_name().removeprefix("Ascend") != "910_9382":
+        pytest.skip("Device recovery targets Ascend 910_9382")
+    op = torch.ops._C_ascend._moon_device
+    logits, k, p = inputs(4)
+    logits[0].zero_()
+    logits[1].fill_(-torch.inf)
+    logits[1, :4097] = 0
+    logits[1, :23] = 2
+    logits[2].fill_(-torch.inf)
+    logits[2, :3] = 0
+    k[1], k[2], k[3] = 24, 1, 31
+    p[1], p[2] = 0.030528903007507324, 1 / 3
+    original = logits.clone()
+    held = []
+    for probabilities in (None, p):
+        ref = apply_top_k_top_p(original.clone(), k=k, p=probabilities)
+        out, _ = op(logits, k, probabilities)
+        held.append((out, ref))
+    for out, ref in held:
+        assert_same_bits(out, ref)
+    assert_same_bits(logits, original)
+
+
 def inputs(rows):
     x = torch.randn(rows, 248320, generator=torch.Generator().manual_seed(7)).npu()
     k = torch.full((rows,), 20, dtype=torch.int32, device="npu")

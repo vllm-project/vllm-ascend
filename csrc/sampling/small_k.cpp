@@ -10,6 +10,11 @@
 extern "C" int launch_moon_filter(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, void*,
                                   uint32_t);
 
+#ifdef VLLM_ASCEND_MOON_DEVICE
+extern "C" int launch_moon_device(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, void*,
+                                 uint32_t);
+#endif
+
 namespace {
 constexpr int64_t kDmaAlignmentBytes = 32;
 constexpr int64_t kStatusWords = kDmaAlignmentBytes / sizeof(int32_t);
@@ -47,6 +52,7 @@ Result moon_meta(const at::Tensor& logits, const at::Tensor& k, const std::optio
   return {at::empty_like(logits), state};
 }
 
+template <auto launch>
 Result try_moon(const at::Tensor& logits, const at::Tensor& k, const std::optional<at::Tensor>& p) {
   const c10::OptionalDeviceGuard guard(logits.device());
   auto result = moon_meta(logits, k, p);
@@ -68,7 +74,7 @@ Result try_moon(const at::Tensor& logits, const at::Tensor& k, const std::option
   auto ps = p ? ptr(*p) : nullptr;
   uint32_t blocks = std::min<int64_t>(32 * rows, vector_cores());
   cmd.SetCustomHandler([=]() -> int {
-    return launch_moon_filter(input, output, state, ks, ps, rows, blocks, stream, 248320);
+    return launch(input, output, state, ks, ps, rows, blocks, stream, 248320);
   });
   cmd.Run();
   return result;
@@ -77,6 +83,11 @@ Result try_moon(const at::Tensor& logits, const at::Tensor& k, const std::option
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
   ops.def("_try_moon(Tensor logits, Tensor k, Tensor? p) -> (Tensor, Tensor)");
-  ops.impl("_try_moon", c10::DispatchKey::PrivateUse1, &try_moon);
+  ops.impl("_try_moon", c10::DispatchKey::PrivateUse1, &try_moon<launch_moon_filter>);
+#ifdef VLLM_ASCEND_MOON_DEVICE
+  ops.def("_moon_device(Tensor logits, Tensor k, Tensor? p) -> (Tensor, Tensor)");
+  ops.impl("_moon_device", c10::DispatchKey::PrivateUse1, &try_moon<launch_moon_device>);
+  ops.impl("_moon_device", c10::DispatchKey::Meta, &moon_meta);
+#endif
   ops.impl("_try_moon", c10::DispatchKey::Meta, &moon_meta);
 }

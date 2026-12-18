@@ -1395,6 +1395,25 @@ class NPUWorker(GPUWorker):
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
 
+        if hasattr(torch.ops._C_ascend, "_moon_device"):
+            from vllm import envs as vllm_envs
+
+            from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+            from vllm_ascend.worker.v2.sample.moon_dispatch import MoonRoute
+
+            if (
+                isinstance(self.model_runner, NPUModelRunner)
+                and not self.model_config.enforce_eager
+                and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+                and self.vllm_config.speculative_config is None
+                and self.vllm_config.parallel_config.world_size == 1
+                and not vllm_envs.VLLM_BATCH_INVARIANT
+                and self.model_config.get_vocab_size() == 248320
+                and enable_custom_op()
+                and torch.npu.get_device_name(self.device).removeprefix("Ascend") == "910_9382"
+            ):
+                self.model_runner._moon_graphs = MoonRoute(self.device)
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)

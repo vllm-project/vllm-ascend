@@ -5,10 +5,12 @@ from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from vllm_ascend.worker.v2.sample.moon import moon_or_stock
+from vllm_ascend.worker.v2.sample.moon_dispatch import MoonRoute, try_replay
 
 
 class TestMoon(TestCase):
@@ -117,3 +119,36 @@ class TestMoon(TestCase):
     def test_metadata(self):
         self.args[1].dtype = torch.int64
         self.check_bypass()
+
+    def test_device_route_uses_current_request_slots(self):
+        x, k, p = self.args
+        states = SimpleNamespace(
+            top_k=SimpleNamespace(np=np.array([31, 32, 1], dtype=np.int32)),
+            top_p=SimpleNamespace(np=np.array([0.95, 0.9, 1], dtype=np.float32)),
+        )
+        sampler = SimpleNamespace(sampling_states=states)
+        batch = SimpleNamespace(idx_mapping_np=np.array([2, 0]), num_draft_tokens=0)
+        with patch.object(self.npu, "current_stream", return_value=x, create=True):
+            route = MoonRoute(x.device)
+        self.ops._moon_device = Mock(return_value=(x, object()))
+        self.assertIsNone(try_replay(x, k, p))
+        with self.assertRaisesRegex(RuntimeError, "interrupted"), route.scope(sampler, batch):
+            self.assertIs(try_replay(x, k, p), x)
+            self.assertIsNone(try_replay(x, None, p))
+            batch.num_draft_tokens = 1
+            with route.scope(sampler, batch):
+                self.assertIsNone(try_replay(x, k, p))
+            batch.num_draft_tokens = 0
+            self.assertIs(try_replay(x, k, None), x)
+            raise RuntimeError("interrupted")
+        self.assertIsNone(try_replay(x, k, p))
+        for mapping in (None, [-1], np.array([0, 1]), np.array([-1, 0]), np.array([3, 0])):
+            batch.idx_mapping_np = mapping
+            with route.scope(sampler, batch):
+                self.assertIsNone(try_replay(x, k, p))
+        batch.idx_mapping_np = np.array([2, 2])
+        for top_k, top_p in ((0, 1), (32, 1), (248320, 0.95), (20, 0), (20, np.nan)):
+            states.top_k.np[2], states.top_p.np[2] = top_k, top_p
+            with route.scope(sampler, batch):
+                self.assertIsNone(try_replay(x, k, p))
+        self.assertEqual(self.ops._moon_device.call_count, 2)
