@@ -279,6 +279,16 @@ class TestAscendFusedMoEMethod(TestBase):
         self.assertEqual(layer.w13_weight_scale.quant_method, FusedMoeWeightScaleSupported.GROUP.value)
         self.assertEqual(layer.w2_weight_offset.quant_method, FusedMoeWeightScaleSupported.GROUP.value)
 
+        # block-wise quantization with a refined TP scale grid
+        self.mock_scheme.moe_scale_quant_method = FusedMoeWeightScaleSupported.BLOCK.value
+        self.mock_scheme.weight_scale_refine = (2, 2)
+        method = AscendFusedMoEMethod(self.mock_scheme, self.mock_moe_config)
+        self.assertEqual(method.weight_scale_refine, (2, 2))
+        self.method = method
+        layer = self.create_moe_weights()
+        self.assertEqual(layer.w13_weight_scale.quant_method, FusedMoeWeightScaleSupported.BLOCK.value)
+        self.assertEqual(layer.w2_weight_offset.quant_method, FusedMoeWeightScaleSupported.BLOCK.value)
+
     def create_moe_weights(self, intermediate_size_per_partition=256):
         layer = torch.nn.Module()
         self.method.create_weights(
