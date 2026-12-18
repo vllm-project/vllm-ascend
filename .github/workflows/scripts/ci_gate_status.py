@@ -667,15 +667,22 @@ def write_status(
     target_url: str,
     token: str,
     summary: str = "",
+    comment_url: str = "",
 ) -> None:
     """Write ``ci-gate`` as a GitHub Actions Check Run via the Checks API."""
     # Only the one-line title is length-capped; the full reason goes into the
     # report's Problems list (passed here as the summary) and the summary
     # fallback.
     title = status_description(verdict.description)
+    body = summary or verdict.description
+    # The check page has no path to the PR conversation; a permalink to the
+    # report comment (stable: the gate edits that comment in place) takes the
+    # reader from the Checks tab straight to the discussion.
+    if comment_url:
+        body = f"**Report comment:** [open the gate comment in the PR conversation]({comment_url})\n\n{body}"
     output = {
         "title": title,
-        "summary": (summary or verdict.description)[:65000],
+        "summary": body[:65000],
     }
     existing = find_gate_check_runs(repo, sha, token)
     in_progress_runs = [cr for cr in existing if cr.get("status") in ("queued", "in_progress")]
@@ -902,8 +909,14 @@ def render_report(
     return "\n".join(lines)
 
 
-def post_or_update_report(repo: str, pr_number: int, body: str, token: str) -> None:
-    """Update the bot's previous report comment, or create it once."""
+def post_or_update_report(repo: str, pr_number: int, body: str, token: str) -> str:
+    """Update the bot's previous report comment, or create it once.
+
+    Returns the permalink to the report comment — stable across evaluations
+    because the comment is edited in place — or "" when it could not be
+    resolved (the caller proceeds without the link).
+    """
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
     comments = gh_request(f"{API_ROOT}/repos/{repo}/issues/{pr_number}/comments?per_page=100", token)
     for comment in comments or []:
         if REPORT_MARKER in (comment.get("body") or ""):
@@ -914,11 +927,13 @@ def post_or_update_report(repo: str, pr_number: int, body: str, token: str) -> N
                     {"body": body},
                     method="PATCH",
                 )
-                return
+                return f"{server}/{repo}/pull/{pr_number}#issuecomment-{comment['id']}"
             except urllib.error.HTTPError as exc:
                 if exc.code not in (403, 404):
                     raise
-    gh_request(f"{API_ROOT}/repos/{repo}/issues/{pr_number}/comments", token, {"body": body}, method="POST")
+    created = gh_request(f"{API_ROOT}/repos/{repo}/issues/{pr_number}/comments", token, {"body": body}, method="POST")
+    comment_id = (created or {}).get("id")
+    return f"{server}/{repo}/pull/{pr_number}#issuecomment-{comment_id}" if comment_id else ""
 
 
 def gather_and_evaluate(
@@ -974,11 +989,18 @@ def gather_and_evaluate(
     )
     verdict = build_verdict(gate)
     report = render_report(verdict, gate, target_url, sha)
-    write_status(repo, sha, verdict, target_url, effective_check_token, summary=report)
+    # The comment comes first so the check-run summary can carry the comment's
+    # permalink; a comment failure must not cost the check run (the verdict's
+    # authoritative surface), so it degrades to a warning here.
+    comment_url = ""
+    try:
+        comment_url = post_or_update_report(repo, pr_number, report, effective_check_token) or ""
+    except Exception as error:  # noqa: BLE001 - the check run must not depend on comment delivery
+        print(f"::warning::could not post the gate report comment ({error}); the check run still carries the report.")
+    write_status(repo, sha, verdict, target_url, effective_check_token, summary=report, comment_url=comment_url)
     print(f"ci-gate {verdict.state}: {verdict.description}")
     for reason in verdict.reasons:
         print(f"::error::{reason}")
-    post_or_update_report(repo, pr_number, report, effective_check_token)
     return 0 if verdict.state != "failure" else 1
 
 

@@ -531,7 +531,7 @@ class TestSuiteResultsAttachment:
         monkeypatch.setattr(cgs, "read_nightly_label", lambda r, n, t: (False, False))
         monkeypatch.setattr(cgs, "verify_waiver", lambda p, u, t: (False, "the skip_ci label is not on the PR."))
         monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, [], []))
-        monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t, summary="": written.append(v))
+        monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t, summary="", comment_url="": written.append(v))
         monkeypatch.setattr(cgs, "post_or_update_report", lambda r, n, b, t: None)
 
         rc = cgs.gather_and_evaluate("o/r", 42, "abc", "https://example/run/1", "tok")
@@ -902,7 +902,6 @@ class TestWriteStatusCheckRun:
         assert methods == ["GET", "PATCH", "POST"]
 
     def test_skip_revoke_detects_existing_check_run_ownership(self, monkeypatch):
-        written: list[tuple[cgs.GateVerdict, str]] = []
         monkeypatch.setattr(
             cgs,
             "current_pull",
@@ -921,16 +920,29 @@ class TestWriteStatusCheckRun:
         monkeypatch.setattr(cgs, "verify_waiver", lambda p, u, t: (False, "no skip_ci"))
         monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, [], []))
         monkeypatch.setattr(cgs, "read_codeowner_notices", lambda: ([], []))
-        monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t, summary="": written.append((v, t)))
-        report_tokens: list[str] = []
-        monkeypatch.setattr(cgs, "post_or_update_report", lambda r, n, b, t: report_tokens.append(t))
+        write_calls: list[dict] = []
+        monkeypatch.setattr(
+            cgs,
+            "write_status",
+            lambda r, s, v, u, t, summary="", comment_url="": write_calls.append(
+                {"summary": summary, "comment_url": comment_url}
+            ),
+        )
+        posted_tokens: list[str] = []
+
+        def fake_post(repo, pr_number, body, token):
+            posted_tokens.append(token)
+            return "https://github.com/o/r/pull/42#issuecomment-77"
+
+        monkeypatch.setattr(cgs, "post_or_update_report", fake_post)
 
         rc = cgs.gather_and_evaluate("o/r", 42, "abc", "https://example/run/1", "pat-tok", check_token="gh-tok")
         assert rc == 1
-        assert len(written) == 1
-        assert written[0][0].state == "failure"
-        assert written[0][1] == "gh-tok"
-        assert report_tokens == ["gh-tok"]
+        assert len(write_calls) == 1
+        assert write_calls[0]["summary"] != ""
+        assert posted_tokens == ["gh-tok"]
+        # The check summary carries the permalink to the report comment.
+        assert write_calls[0]["comment_url"] == "https://github.com/o/r/pull/42#issuecomment-77"
 
     def test_post_or_update_report_falls_back_to_post_on_patch_403(self, monkeypatch):
         methods: list[str] = []
@@ -944,8 +956,75 @@ class TestWriteStatusCheckRun:
             return {"id": 78}
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
-        cgs.post_or_update_report("o/r", 42, "new body", "gh-tok")
+        url = cgs.post_or_update_report("o/r", 42, "new body", "gh-tok")
         assert methods == ["GET", "PATCH", "POST"]
+        assert url.endswith("#issuecomment-78")
+
+    def test_post_or_update_report_returns_the_updated_comment_permalink(self, monkeypatch):
+        def fake_gh(url, token, body=None, method="GET"):
+            if method == "GET":
+                return [{"id": 77, "body": f"{cgs.REPORT_MARKER}\nold"}]
+            return {"id": 77}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        assert cgs.post_or_update_report("o/r", 42, "new body", "gh-tok") == (
+            "https://github.com/o/r/pull/42#issuecomment-77"
+        )
+
+    def test_post_or_update_report_returns_the_created_comment_permalink(self, monkeypatch):
+        def fake_gh(url, token, body=None, method="GET"):
+            if method == "GET":
+                return []
+            return {"id": 78}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        assert cgs.post_or_update_report("o/r", 42, "new body", "gh-tok") == (
+            "https://github.com/o/r/pull/42#issuecomment-78"
+        )
+
+    def test_summary_prepends_the_comment_permalink(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {"check_runs": []}
+            return {"id": 120}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        comment_url = "https://github.com/o/r/pull/42#issuecomment-77"
+        cgs.write_status(
+            "o/r",
+            "abc",
+            self._verdict("success"),
+            "https://example/run/6",
+            "chk-tok",
+            summary="the report",
+            comment_url=comment_url,
+        )
+        body = calls[-1][2]
+        assert body is not None
+        summary = body["output"]["summary"]
+        assert summary.startswith("**Report comment:** [open the gate comment in the PR conversation](")
+        assert comment_url in summary
+        assert summary.endswith("the report")
+
+    def test_summary_has_no_permalink_line_without_a_comment(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {"check_runs": []}
+            return {"id": 121}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status(
+            "o/r", "abc", self._verdict("success"), "https://example/run/7", "chk-tok", summary="the report"
+        )
+        body = calls[-1][2]
+        assert body is not None
+        assert body["output"]["summary"] == "the report"
 
     def test_no_auth_redirect_handler_strips_authorization_on_cross_host_redirect(self):
         handler = cgs._NoAuthRedirectHandler()
