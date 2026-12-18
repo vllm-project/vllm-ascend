@@ -2202,7 +2202,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 can_fuse_qsa_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
                 or can_fuse_qsa_mxfp8_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
                 or (
-                    (self.is_mtp_qsa or self.layer_name.startswith("mtp."))
+                    _is_mtp_qsa(self)
                     and can_fuse_qsa_bf16_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
                 )
             )
@@ -2370,11 +2370,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and (positions.ndim == 1 or positions.shape[0] == 3)
         )
 
-    def _has_matching_rotary_cache(self, tensor: torch.Tensor) -> bool:
-        """Check whether the rotary cache is already materialized on the tensor's device/dtype."""
-        cache = getattr(getattr(self, "rotary_emb", None), "cos_sin_cache", None)
-        return isinstance(cache, torch.Tensor) and cache.dtype == tensor.dtype and cache.device == tensor.device
-
     def _project_qkv_gate(
         self,
         qkv: torch.Tensor,
@@ -2383,10 +2378,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         # MTP FULL graph capture is only safe with the fused rotary path once
         # cos_sin_cache is pre-materialized in the target device/dtype.
-        mtp_rotary_unready = (
-            getattr(self, "is_mtp_qsa", False) or self.layer_name.startswith("mtp.")
-        ) and not self._has_matching_rotary_cache(qkv)
-        if mtp_rotary_unready or not self._main_fused_norm_rope_eligible(qkv, positions):
+        if not _mtp_rotary_ready(self, qkv) or not self._main_fused_norm_rope_eligible(qkv, positions):
             result = super()._project_qkv_gate(qkv, positions)
             if gate_out is None:
                 return result
@@ -2715,6 +2707,23 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
 
 
+def _is_mtp_qsa(layer) -> bool:
+    return getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp.")
+
+
+def _mtp_rotary_ready(layer, projection: torch.Tensor, *, capture_only: bool = False) -> bool:
+    """Avoid a temporary rotary workspace for both packed and separate MTP projections."""
+    if not _is_mtp_qsa(layer) or (capture_only and not torch.npu.is_current_stream_capturing()):
+        return True
+    cache = getattr(getattr(layer, "rotary_emb", None), "cos_sin_cache", None)
+    return (
+        isinstance(cache, torch.Tensor)
+        and cache.dtype == projection.dtype
+        and cache.device == projection.device
+        and cache.is_contiguous()
+    )
+
+
 def _qsa_shared_dynamic_quant_with_output(
     hidden_states: torch.Tensor,
     positions: torch.Tensor,
@@ -2727,16 +2736,11 @@ def _qsa_shared_dynamic_quant_with_output(
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
     if layer.fuse_indexer_projection:
         fused_projection, _ = layer.qkv_proj(hidden_states)
-        mtp_rotary_unready = (
-            getattr(layer, "is_mtp_qsa", False)
-            and hasattr(layer, "_has_matching_rotary_cache")
-            and not layer._has_matching_rotary_cache(fused_projection)
-        )
         if (
             can_share_qsa_quant_input(hidden_states)
             and fused_projection.dtype == torch.bfloat16
             and fused_projection.is_contiguous()
-            and not mtp_rotary_unready
+            and _mtp_rotary_ready(layer, fused_projection)
             and layer._fused_prepare_rope_eligible(positions)
         ):
             layer._run_qsa(
@@ -2766,11 +2770,7 @@ def _qsa_shared_dynamic_quant_with_output(
         and can_fuse_qsa_separate_projection_prepare(layer.qkv_proj, layer.indexer.index_qk_proj)
         # Eager MTP uses the same BF16 projection contract. During capture,
         # require a pre-materialized rotary cache before taking the fused path.
-        and (
-            not layer.layer_name.startswith("mtp.")
-            or not torch.npu.is_current_stream_capturing()
-            or (hasattr(layer, "_has_matching_rotary_cache") and layer._has_matching_rotary_cache(qkv))
-        )
+        and _mtp_rotary_ready(layer, qkv, capture_only=True)
         and layer._main_fused_norm_rope_eligible(qkv, positions)
     ):
         index_projection, _ = layer.indexer.index_qk_proj(prepared)

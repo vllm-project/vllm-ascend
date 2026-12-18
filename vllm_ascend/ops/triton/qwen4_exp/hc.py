@@ -19,6 +19,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, is_internal_npu_format
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
@@ -1367,6 +1368,15 @@ def _gather_mtp_step0_rows_kernel(
         tl.store(out_inj_ptr + out_row * stride_oi_row + inj_offs, ival, mask=inj_mask)
 
 
+def _mtp_dense_input(tensor: torch.Tensor) -> torch.Tensor:
+    # An NZ tensor can report contiguous logical strides. Triton reads physical rows.
+    if not is_internal_npu_format(tensor):
+        return tensor
+    import torch_npu
+
+    return torch_npu.npu_format_cast(tensor, ACL_FORMAT_FRACTAL_ND)
+
+
 def gather_mtp_step0_rows(
     hidden_states: torch.Tensor,
     attn_out: torch.Tensor,
@@ -1374,6 +1384,16 @@ def gather_mtp_step0_rows(
     indices: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Fused single-kernel gather of Step 0 post-attention tensors to num_reqs rows."""
+    if indices.ndim != 1 or indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("MTP row indices must be a 1D int32 or int64 tensor")
+    tensors = (hidden_states, attn_out) if injection is None else (hidden_states, attn_out, injection)
+    if any(t.ndim != 2 or t.shape[0] != hidden_states.shape[0] or t.device != indices.device for t in tensors):
+        raise ValueError("MTP row inputs must be matrices on the indices device with equal row counts")
+    if hidden_states.device.type == "npu":
+        hidden_states = _mtp_dense_input(hidden_states)
+        attn_out = _mtp_dense_input(attn_out)
+        if injection is not None:
+            injection = _mtp_dense_input(injection)
     if (
         hidden_states.device.type != "npu"
         or hidden_states.stride(-1) != 1

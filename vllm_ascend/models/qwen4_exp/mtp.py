@@ -167,6 +167,19 @@ def _make_draft_vllm_config(
 upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config
 
 
+@contextmanager
+def _qsa_metadata_stream(meta_stream):
+    """Join partial submissions if launch fails before the speculator owns the events."""
+    main_stream = torch.npu.current_stream()
+    try:
+        with torch.npu.stream(meta_stream):
+            meta_stream.wait_stream(main_stream)
+            yield
+    except BaseException:
+        main_stream.wait_stream(meta_stream)
+        raise
+
+
 def _fill_mtp_gbsa_lengths(raw_meta, visible, sparse_count, compress_ratio: int, max_groups: int) -> None:
     """Fill the decode scratch buffers using only tensor operations on the metadata stream."""
     rows = visible.shape[0]
@@ -489,10 +502,7 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         cu_q_req = getattr(main_meta, "qsa_request_cu_q", None)
         cu_q_arg = cu_q_req if cu_q_req is not None else cu_q
         kv_lengths = raw_meta.seq_lens if cu_q_req is not None else visible
-        main_stream = torch.npu.current_stream()
-        start_evt = main_stream.record_event()
-        with torch.npu.stream(meta_stream):
-            meta_stream.wait_event(start_evt)
+        with _qsa_metadata_stream(meta_stream):
             li_meta = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
                 int(attn.indexer.index_n_heads),
                 1,

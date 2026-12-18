@@ -3,7 +3,7 @@
 """Unit tests for Qwen4Exp MTP QSA fusion, async metadata overlap, and Step 0 early slice."""
 
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -190,6 +190,42 @@ def test_launch_async_qsa_metadata_guards_non_bf16_and_skip_topk() -> None:
     attn.indexer.skip_topk = False
     attn.qsa_kv_format = QSAKVCacheFormat.INT8_C8
     assert model.launch_async_qsa_metadata({"mtp.layers.48.self_attn": SimpleNamespace()}) is None
+
+
+def test_async_qsa_launch_failure_joins_inflight_work(monkeypatch):
+    main_stream, meta_stream = Mock(), Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: main_stream, raising=False)
+    monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext(), raising=False)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "lightning_indexer_metadata", Mock(), raising=False)
+    monkeypatch.setattr(mtp, "_fill_mtp_gbsa_lengths", Mock(side_effect=RuntimeError("scratch failed")))
+    indexer = SimpleNamespace(
+        raw_key_cache=SimpleNamespace(prefix="raw"),
+        compressed_key_cache=SimpleNamespace(prefix="comp"),
+        compress_ratio=4,
+        token_topk=16,
+        index_n_heads=4,
+        index_head_dim=128,
+    )
+    attn = SimpleNamespace(layer_name="main", kv_cache=(torch.ones(1, 128, 1, 128),) * 2, indexer=indexer)
+    model = mtp.AscendQwen4ExpMTP.__new__(mtp.AscendQwen4ExpMTP)
+    torch.nn.Module.__init__(model)
+    model.model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)])
+    model._get_mtp_meta_stream_and_scratch = Mock(return_value=(meta_stream, None, None, None, None))
+    comp = SimpleNamespace(
+        seq_lens=SimpleNamespace(shape=(1,), device=SimpleNamespace(type="npu")),
+        qsa_num_live_tokens=1,
+        qsa_compressed_lengths=[1],
+        qsa_residual_lengths=[0],
+        qsa_cu_seqlens_q=[0, 1],
+    )
+    main = SimpleNamespace(num_actual_tokens=1)
+    with pytest.raises(RuntimeError, match="scratch failed"):
+        model.launch_async_qsa_metadata({"main": main, "raw": SimpleNamespace(), "comp": comp})
+    meta_stream.record_event.assert_called_once()
+    main_stream.wait_stream.assert_called_once_with(meta_stream)
+    assert not hasattr(comp, "_async_li_meta") and not hasattr(main, "_async_gbsa_meta")
 
 
 def test_speculator_decode_unwraps_model_and_drains_unconsumed_async_events(monkeypatch) -> None:
@@ -392,6 +428,14 @@ def test_gather_mtp_step0_rows_cpu_fallback(with_injection) -> None:
         torch.testing.assert_close(got_i, injection[indices], rtol=0, atol=0)
     else:
         assert got_i is None
+
+
+def test_mtp_step0_rejects_malformed_gather_inputs():
+    hidden, attn = torch.zeros(4, 8), torch.zeros(4, 2)
+    with pytest.raises(ValueError, match="indices"):
+        hc.gather_mtp_step0_rows(hidden, attn, None, torch.tensor([0.5]))
+    with pytest.raises(ValueError, match="row counts"):
+        hc.gather_mtp_step0_rows(hidden, attn[:2], None, torch.tensor([3]))
 
 
 def test_launch_async_qsa_metadata_avoids_tensor_step_index_sync() -> None:
