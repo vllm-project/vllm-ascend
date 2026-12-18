@@ -53,13 +53,6 @@
 #   Future plan: Remove the wrappers when Core exposes backend extension points
 #                for slot staging and recycled-block invalidation.
 # --------------------------------
-# * worker/patch_kda_recoverssm.py:
-#   Target: Kimi KDA's KDARecoverSSMCommitContext module binding.
-#   Why: The upstream metadata builder imports its CUDA context directly.
-#   How: Replace only the context class on GLM workers with RecoverSSM enabled.
-#   Related PR: No upstream context-factory extension point exists yet.
-#   Future plan: Remove when upstream allows the backend to select the context.
-# --------------------------------
 # * platform/patch_replayssm_config.py:
 #   Target: VllmConfig.validate_mamba_cached_kernel and its Pydantic validator.
 #   Why: Ascend's GLM and Kimi KDA RecoverSSM paths have platform-specific
@@ -908,6 +901,28 @@
 #       Remove this patch once upstream exposes a backend-dispatchable spec-decode
 #       graph manager abstraction.
 #
+#   2. `vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator.__init__`,
+#      `vllm.v1.worker.gpu.spec_decode.dflash.speculator.replace`, and
+#      `vllm.v1.attention.selector._cached_get_attn_backend`
+#    Why:
+#       Upstream `DFlashSpeculator.__init__` rewrites
+#       `prefill_context_parallel_size=1`, which breaks topologies whose
+#       parallelism depends on PCP (e.g. TP1/PCP4/DCP4, TP1/PCP8/DCP8, and
+#       TP1/PCP16/DP1 with EP+EPLB). Meanwhile upstream `selector.py` still
+#       derives `use_pcp` from `prefill_context_parallel_size > 1` without
+#       checking `model_tag in ("dflash_head", "dspark_head")`.
+#    How:
+#       Preserve physical `prefill_context_parallel_size` during
+#       `DFlashSpeculator.__init__`, and clear `use_pcp=False` before backend
+#       cache lookup when `model_tag in ("dflash_head", "dspark_head")`.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/65643
+#    Future Plan:
+#       TODO(vllm-project/vllm#65643): Remove both overrides once upstream
+#       vLLM merges #65643 and all supported vLLM versions preserve physical
+#       `prefill_context_parallel_size` in `DFlashSpeculator.__init__` and
+#       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`.
+#
 # ** 25. File: worker/patch_eagle_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.SpeculatorCudaGraphManager`
@@ -1015,23 +1030,6 @@
 #       quant config for same-checkpoint drafts.
 #       Remove the draft scope when upstream exposes draft construction context
 #       to the platform validation hook.
-#   2. `vllm.v1.worker.gpu.spec_decode.dspark.speculator.DSparkSpeculator.__init__`,
-#      `vllm.v1.worker.gpu.spec_decode.dflash.speculator.replace`, and
-#      `vllm.v1.worker.gpu.spec_decode.dspark.utils.replace`
-#    Why:
-#       Kimi MLA DSpark replicates draft queries over the target's PCP/DCP KV
-#       group. Upstream validates the replicated PCP=1 view as a worker topology
-#       and rejects configurations such as TP1/PCP8/DCP8.
-#    How:
-#       Scope the physical topology to Kimi MLA DSpark construction and loading.
-#       Validate that topology before exposing the replicated query layout.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/65643
-#    Future Plan:
-#       TODO: Once the upstream fix is in the vLLM versions supported by Ascend,
-#       verify construction and draft loading at TP1/PCP8/DCP8 with the upstream
-#       implementation. Then remove the DSpark constructor wrapper, topology
-#       context, and the two module-local `replace` overrides.
 #
 # ** 32. File: worker/patch_model_runner.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1251,9 +1249,8 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.transformers_utils.config._CONFIG_REGISTRY` (`"qwen4_moe"`)
 #   2. `vllm.model_executor.models.config.MODELS_CONFIG_MAP` (`"Qwen4MoeForConditionalGeneration"`)
-#   3. `vllm.config.vllm.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`
-#   4. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
-#   5. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
+#   3. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
+#   4. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
 #      `ToolParserManager` (`"qwen4"`)
 #    Why:
 #       Released Qwen4 MoE checkpoints use `qwen4_moe` config types,
@@ -1264,8 +1261,8 @@
 #       checks without overriding upstream entries: normalize `qwen4_moe` to
 #       `Qwen4ExpConfig`, register a `Qwen4MoeForConditionalGeneration` verifier
 #       that reuses the Qwen4Exp verifier and defaults `tokenizer_mode="auto"`
-#       to `"qwen4"` during ModelConfig construction, add breakable CUDA graph
-#       membership, register `ple_layer_ids` in `_NGRAM_LAYER_FIELDS`, and lazily
+#       to `"qwen4"` during ModelConfig construction, register `ple_layer_ids`
+#       in `_NGRAM_LAYER_FIELDS`, and lazily
 #       register the `"qwen4"` frontend components from `patch_qwen4_renderer.py`
 #       and `patch_qwen4_parser.py`.
 #    Related PR:
