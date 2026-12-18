@@ -185,6 +185,8 @@ def _categorical_sample_kernel(
     COARSE_BLOCK_SIZE: tl.constexpr,
     FINE_BLOCK_SIZE: tl.constexpr,
     NUM_FINE_BLOCKS: tl.constexpr,
+    NUM_SUB_BLOCKS: tl.constexpr,
+    SUB_BLOCK_SIZE: tl.constexpr,
     PADDED_NUM_BLOCKS: tl.constexpr,
     APPLY_TEMPERATURE: tl.constexpr,
     IS_DRAFTING: tl.constexpr,
@@ -320,31 +322,31 @@ def _categorical_sample_kernel(
             tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
             axis=0,
         )
-        # Two-level crossing search; see _NUM_SUB_BLOCKS. FP32 residual
+        # Two-level crossing search; see NUM_SUB_BLOCKS. FP32 residual
         # rounding can erase the final strict lane crossing when uniform ~ 1;
         # the lane-level fallback below then returns the last positive-mass
         # offset instead of an out-of-vocabulary id such as 7 * 128 + 128.
-        mass_2d = tl.reshape(token_mass, (_NUM_SUB_BLOCKS, _SUB_BLOCK_SIZE))
+        mass_2d = tl.reshape(token_mass, (NUM_SUB_BLOCKS, SUB_BLOCK_SIZE))
         sub_mass = tl.sum(mass_2d, axis=1)
-        sub_ids = tl.arange(0, _NUM_SUB_BLOCKS)
+        sub_ids = tl.arange(0, NUM_SUB_BLOCKS)
         sub_prefix = tl.cumsum(sub_mass, axis=0)
-        candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, _NUM_SUB_BLOCKS)
-        selected_sub = tl.minimum(tl.min(candidate_sub, axis=0), _NUM_SUB_BLOCKS - 1)
+        candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, NUM_SUB_BLOCKS)
+        selected_sub = tl.minimum(tl.min(candidate_sub, axis=0), NUM_SUB_BLOCKS - 1)
         prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
         sub_threshold = tl.maximum(token_threshold - prefix_before_sub, 0.0)
         sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
         sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
-        lane_ids = tl.arange(0, _SUB_BLOCK_SIZE)
+        lane_ids = tl.arange(0, SUB_BLOCK_SIZE)
         selected_lane = tl.min(
-            tl.where(sub_lane_prefix > sub_threshold, lane_ids, _SUB_BLOCK_SIZE),
+            tl.where(sub_lane_prefix > sub_threshold, lane_ids, SUB_BLOCK_SIZE),
             axis=0,
         )
         # The fallback test stays at lane level, as in the original flat
         # scan: a sub-block-level test would miss the case where the winning
         # sub-block has no strict lane crossing.
         selected_offset = tl.where(
-            selected_lane < _SUB_BLOCK_SIZE,
-            selected_sub * _SUB_BLOCK_SIZE + selected_lane,
+            selected_lane < SUB_BLOCK_SIZE,
+            selected_sub * SUB_BLOCK_SIZE + selected_lane,
             fallback_offset,
         )
         categorical_token = tl.minimum(fine_base + selected_offset, vocab_size - 1)
@@ -390,6 +392,8 @@ def _fused_sample_kernel(
     COARSE_BLOCK_SIZE: tl.constexpr,
     FINE_BLOCK_SIZE: tl.constexpr,
     NUM_FINE_BLOCKS: tl.constexpr,
+    NUM_SUB_BLOCKS: tl.constexpr,
+    SUB_BLOCK_SIZE: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,
     APPLY_TEMPERATURE: tl.constexpr,
     IS_DRAFTING: tl.constexpr,
@@ -439,9 +443,7 @@ def _fused_sample_kernel(
 
             if logits_cache_ptr is not None:
                 tl.store(
-                    logits_cache_ptr
-                    + req_state_idx * logits_cache_stride_0
-                    + cache_col * logits_cache_stride_1
+                    logits_cache_ptr + req_state_idx * logits_cache_stride_0 + cache_col * logits_cache_stride_1
                     + offsets,
                     logits,
                     mask=mask & is_valid_req,
@@ -562,31 +564,31 @@ def _fused_sample_kernel(
             tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
             axis=0,
         )
-        # Two-level crossing search; see _NUM_SUB_BLOCKS. FP32 residual
+        # Two-level crossing search; see NUM_SUB_BLOCKS. FP32 residual
         # rounding can erase the final strict lane crossing when uniform ~ 1;
         # the lane-level fallback below then returns the last positive-mass
         # offset instead of an out-of-vocabulary id such as 7 * 128 + 128.
-        mass_2d = tl.reshape(token_mass, (_NUM_SUB_BLOCKS, _SUB_BLOCK_SIZE))
+        mass_2d = tl.reshape(token_mass, (NUM_SUB_BLOCKS, SUB_BLOCK_SIZE))
         sub_mass = tl.sum(mass_2d, axis=1)
-        sub_ids = tl.arange(0, _NUM_SUB_BLOCKS)
+        sub_ids = tl.arange(0, NUM_SUB_BLOCKS)
         sub_prefix = tl.cumsum(sub_mass, axis=0)
-        candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, _NUM_SUB_BLOCKS)
-        selected_sub = tl.minimum(tl.min(candidate_sub, axis=0), _NUM_SUB_BLOCKS - 1)
+        candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, NUM_SUB_BLOCKS)
+        selected_sub = tl.minimum(tl.min(candidate_sub, axis=0), NUM_SUB_BLOCKS - 1)
         prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
         sub_threshold = tl.maximum(token_threshold - prefix_before_sub, 0.0)
         sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
         sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
-        lane_ids = tl.arange(0, _SUB_BLOCK_SIZE)
+        lane_ids = tl.arange(0, SUB_BLOCK_SIZE)
         selected_lane = tl.min(
-            tl.where(sub_lane_prefix > sub_threshold, lane_ids, _SUB_BLOCK_SIZE),
+            tl.where(sub_lane_prefix > sub_threshold, lane_ids, SUB_BLOCK_SIZE),
             axis=0,
         )
         # The fallback test stays at lane level, as in the original flat
         # scan: a sub-block-level test would miss the case where the winning
         # sub-block has no strict lane crossing.
         selected_offset = tl.where(
-            selected_lane < _SUB_BLOCK_SIZE,
-            selected_sub * _SUB_BLOCK_SIZE + selected_lane,
+            selected_lane < SUB_BLOCK_SIZE,
+            selected_sub * SUB_BLOCK_SIZE + selected_lane,
             fallback_offset,
         )
         categorical_token = tl.minimum(fine_base + selected_offset, vocab_size - 1)
@@ -634,7 +636,7 @@ def _categorical_sample(
     num_blocks_f = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
     padded_f = triton.next_power_of_2(num_blocks_f)
     # Fusion is enabled only on validated hardware profiles. The vocabulary
-    # bound limits compile-time per-token state.
+    # bound limits compile-time per-token state; batch size does not restrict dispatch.
     vectorcore_num = _get_vectorcore_num()
     if (
         get_current_hardware_profile().supports(HardwareCapability.FUSED_CATEGORICAL_SAMPLING)
@@ -664,6 +666,8 @@ def _categorical_sample(
             COARSE_BLOCK_SIZE=_COARSE_BLOCK_SIZE,
             FINE_BLOCK_SIZE=_FINE_BLOCK_SIZE,
             NUM_FINE_BLOCKS=_NUM_FINE_BLOCKS,
+            NUM_SUB_BLOCKS=_NUM_SUB_BLOCKS,
+            SUB_BLOCK_SIZE=_SUB_BLOCK_SIZE,
             NUM_BLOCKS=padded_f,
             APPLY_TEMPERATURE=apply_temperature,
             IS_DRAFTING=is_drafting,
@@ -737,6 +741,8 @@ def _categorical_sample(
         COARSE_BLOCK_SIZE=_COARSE_BLOCK_SIZE,
         FINE_BLOCK_SIZE=_FINE_BLOCK_SIZE,
         NUM_FINE_BLOCKS=_NUM_FINE_BLOCKS,
+        NUM_SUB_BLOCKS=_NUM_SUB_BLOCKS,
+        SUB_BLOCK_SIZE=_SUB_BLOCK_SIZE,
         PADDED_NUM_BLOCKS=padded_num_blocks,
         APPLY_TEMPERATURE=apply_temperature,
         IS_DRAFTING=is_drafting,
