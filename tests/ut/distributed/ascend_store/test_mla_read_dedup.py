@@ -36,7 +36,7 @@ class TestMLAReadDedup(unittest.TestCase):
     def setUp(self):
         self.dist = start_patch(self, "torch.distributed")
         self.dist.get_world_size.return_value = 2
-        start_patch(self, "torch.npu.current_device", return_value="cpu")
+        start_patch(self, f"{kv_transfer.__name__}.torch.npu.current_device", return_value="cpu")
         start_patch(self, "torch.ops._C_ascend.swap_blocks_batch", _copy_ranges, create=True)
         # Force packets to split inside a page.
         start_patch(self, f"{kv_transfer.__name__}._MLA_EXCHANGE_BYTES", 6)
@@ -48,14 +48,14 @@ class TestMLAReadDedup(unittest.TestCase):
         def reduce(status, op, group):
             self.assertEqual(op, self.dist.ReduceOp.MAX)
             self.assertEqual(status.tolist(), [error if i == rank else 0 for i, error in enumerate(failed)])
-            status.copy_(torch.tensor(failed))
+            status.copy_(torch.tensor(failed, device="cpu"))
 
         def gather(output, local, group):
             nonlocal offset
             width = local.numel()
             packets = [data[offset : offset + width].ljust(width, b"\x00") for data in payloads]
             self.assertEqual(bytes(local.tolist()), packets[rank])
-            output.copy_(torch.tensor(list(b"".join(packets))))
+            output.copy_(torch.tensor(list(b"".join(packets)), device="cpu"))
             offset += width
 
         self.dist.all_reduce.side_effect = reduce
@@ -68,7 +68,7 @@ class TestMLAReadDedup(unittest.TestCase):
                     self.check_load(load_async, codes)
 
     def check_load(self, load_async, codes):
-        expected = torch.zeros(4, 8, dtype=torch.uint8)
+        expected = torch.zeros(4, 8, dtype=torch.uint8, device="cpu")
         for i, block in enumerate([3, 1]):
             if codes[i] == 0:
                 expected[block, :3] = 10 + i
@@ -130,15 +130,15 @@ class TestMLAReadDedup(unittest.TestCase):
         # Rank 0 can merge its adjacent pages. Rank 1 has gaps at different offsets.
         for rank, offsets in ((0, [0, 3, 5, 6]), (1, [7, 0, 5, 2])):
             self.simulate_peers(rank, [0, 0, 0], [bytes(range(1, 6)), bytes(range(6, 10))])
-            cache = torch.zeros(12, dtype=torch.uint8)
+            cache = torch.zeros(12, dtype=torch.uint8, device="cpu")
             a, b, c, d = [cache.data_ptr() + offset for offset in offsets]
             store = MagicMock()
             if rank == 0:
-                cache[:5] = torch.arange(1, 6)
+                cache[:5] = torch.arange(1, 6, device="cpu")
                 store.get.return_value = [0, 0]
             else:
                 cache[5] = 6
-                cache[2:5] = torch.arange(7, 10)
+                cache[2:5] = torch.arange(7, 10, device="cpu")
                 store.get.return_value = [0]
             ret = kv_transfer.get_mla_kv(
                 store, ["a", "b", "c"], [[a], [b], [c, d]], [[3], [2], [1, 3]], self.dist.group
@@ -150,7 +150,7 @@ class TestMLAReadDedup(unittest.TestCase):
             )
 
     def test_backend_failure_reaches_peers(self):
-        buf = torch.zeros(5, dtype=torch.uint8)
+        buf = torch.zeros(5, dtype=torch.uint8, device="cpu")
         for result in (None, [0, 0], RuntimeError("GET")):
             store = MagicMock()
             store.get.side_effect = [result]
