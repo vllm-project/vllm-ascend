@@ -4304,6 +4304,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
+      --enforce-eager \
       --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp", "enforce_eager": true}' \
       --additional-config '{
         "enable_fused_mc2": 2,
