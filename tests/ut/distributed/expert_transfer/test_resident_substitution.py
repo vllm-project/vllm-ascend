@@ -218,7 +218,7 @@ def test_only_globally_ranked_learned_routing_substitutes():
 
 
 def test_eager_decode_substitutes_before_loading(expert_factory, manager_factory):
-    layer, _ = expert_factory(router=ROUTER, substitution_threshold=0.5)
+    layer, _ = expert_factory(router=ROUTER, resident_substitution=True, substitution_band=0.5)
     manager = manager_factory(layer)
     # Arm one decode token, as a real decode batch does: substitution runs for a step a request
     # produced, and a synthetic warmup forward reports none.
@@ -242,7 +242,7 @@ def test_eager_decode_substitutes_before_loading(expert_factory, manager_factory
 
 
 def test_graph_replay_substitutes_before_loading(expert_factory, manager_factory, native_runtime):
-    layer, _ = expert_factory(router=ROUTER, substitution_threshold=0.5)
+    layer, _ = expert_factory(router=ROUTER, resident_substitution=True, substitution_band=0.5)
     manager = manager_factory(layer)
     binding = layer._expert_offload_binding
     binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
@@ -270,7 +270,7 @@ def test_graph_replay_substitutes_before_loading(expert_factory, manager_factory
 
 
 def test_graph_substitution_spares_the_stand_in_and_credits_the_router(expert_factory, manager_factory, native_runtime):
-    layer, _ = expert_factory(slots=4, router=ROUTER, substitution_threshold=0.5)
+    layer, _ = expert_factory(slots=4, router=ROUTER, resident_substitution=True, substitution_band=0.5)
     manager = manager_factory(layer)
     binding = layer._expert_offload_binding
     binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
@@ -293,7 +293,7 @@ def test_graph_substitution_spares_the_stand_in_and_credits_the_router(expert_fa
 
 def test_a_padded_replay_classifies_only_the_rows_a_request_produced(expert_factory, manager_factory, native_runtime):
     """A padding row carries the first row's routes but keeps its own scores, as capture leaves it."""
-    layer, _ = expert_factory(slots=4, router=ROUTER, substitution_threshold=0.5)
+    layer, _ = expert_factory(slots=4, router=ROUTER, resident_substitution=True, substitution_band=0.5)
     manager = manager_factory(layer)
     binding = layer._expert_offload_binding
     binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
@@ -323,7 +323,7 @@ def test_a_replay_reads_the_roles_it_staged_not_the_pool_the_main_thread_moved_o
     """The callback reports a step the main thread may already have re-prepared the pool past."""
     from vllm_ascend.ops.triton.deepseek_expert_pool import RESTRICTED, UNRESTRICTED
 
-    layer, _ = expert_factory(router=ROUTER, substitution_threshold=0.5)
+    layer, _ = expert_factory(router=ROUTER, resident_substitution=True, substitution_band=0.5)
     manager = manager_factory(layer)
     binding = layer._expert_offload_binding
     binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
