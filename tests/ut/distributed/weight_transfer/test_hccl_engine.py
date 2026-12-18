@@ -4,7 +4,7 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
@@ -23,6 +23,7 @@ from vllm_ascend.distributed.weight_transfer.hccl_engine import (
     HCCLWeightTransferEngine,
     HCCLWeightTransferUpdateInfo,
 )
+from vllm_ascend.distributed.weight_transfer.sparse_hccl_engine import SparseHCCLTrainerWeightTransferEngine
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -189,7 +190,44 @@ def test_trainer_init_builds_rank_zero_handshake(sender, packed):
         assert init.call_args.kwargs["rank"] == 0
     else:
         client.init_weight_transfer_engine.assert_not_called()
+        assert client.method_calls == []
         init.assert_not_called()
+
+
+@pytest.mark.parametrize("engine_cls", [HCCLTrainerWeightTransferEngine, SparseHCCLTrainerWeightTransferEngine])
+@pytest.mark.parametrize("paused", [False, True])
+def test_trainer_init_preserves_caller_pause(engine_cls, paused):
+    info = engine_cls.init_info_cls(rank=0, master_address="host", master_port=1234, world_size=2)
+    source = MagicMock() if engine_cls is HCCLTrainerWeightTransferEngine else None
+    client = MagicMock()
+    client.is_paused.return_value = paused
+    with patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init") as init:
+        engine = engine_cls.trainer_init(info, client=client, source=source)
+    assert engine.model_update_group is init.return_value
+    expected = [call.init_weight_transfer_engine(ANY)]
+    if not vllm_version_is("0.35.0"):
+        if not paused:
+            expected = [call.pause_generation(mode="keep", clear_cache=False), *expected, call.resume_generation()]
+        expected.insert(0, call.is_paused())
+    assert client.method_calls == expected
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Trainer-managed pauses were added in vLLM #69034")
+@pytest.mark.parametrize("engine_cls", [HCCLTrainerWeightTransferEngine, SparseHCCLTrainerWeightTransferEngine])
+@pytest.mark.parametrize("failure", ["init_weight_transfer_engine", "resume_generation"])
+def test_trainer_init_closes_group_on_failure(engine_cls, failure):
+    info = engine_cls.init_info_cls(rank=0, master_address="host", master_port=1234, world_size=2)
+    source = MagicMock() if engine_cls is HCCLTrainerWeightTransferEngine else None
+    client = MagicMock()
+    client.is_paused.return_value = False
+    getattr(client, failure).side_effect = RuntimeError(failure)
+    with (
+        patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init") as init,
+        pytest.raises(RuntimeError, match=failure),
+    ):
+        engine_cls.trainer_init(info, client=client, source=source)
+    client.resume_generation.assert_called_once_with()
+    init.return_value.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("packed", [False, True])
