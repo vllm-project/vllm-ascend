@@ -51,7 +51,11 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
-from vllm_ascend.patch.worker.r6_mtp_boundary import load_r6_mtp_weights, r6_mtp_final_states, restore_r6_target_hidden
+from vllm_ascend.patch.worker.quarot_mtp_boundary import (
+    load_quarot_mtp_weights,
+    quarot_mtp_final_states,
+    restore_quarot_target_hidden,
+)
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -383,15 +387,15 @@ if Qwen3_5MultiTokenPredictor is not None:
                 }
             )
 
-        rotation = getattr(self, "r6_mtp_rotation", None)
+        rotation = getattr(self, "quarot_mtp_rotation", None)
         if rotation is not None:
-            logits_hidden, feedback_hidden = r6_mtp_final_states(
+            logits_hidden, feedback_hidden = quarot_mtp_final_states(
                 hidden_states,
                 residual,
                 self.norm.weight,
                 self.norm.variance_epsilon,
                 rotation,
-                self.r6_mtp_main_gamma,
+                self.quarot_mtp_main_gamma,
             )
             if mtp_layer.use_attn_reduce_scatter_for_moe:
                 # Pack each token's two outputs so both follow the same rank order and padding trim.
@@ -445,13 +449,13 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
 
         @wraps(_original_mtp_load_weights)
         def _load_qwen3_5_mtp_weights(self, weights):
-            return load_r6_mtp_weights(self, weights, _original_mtp_load_weights)
+            return load_quarot_mtp_weights(self, weights, _original_mtp_load_weights)
 
         def _prepare_target_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            rotation = getattr(self.model, "r6_mtp_rotation", None)
+            rotation = getattr(self.model, "quarot_mtp_rotation", None)
             if rotation is None:
                 return hidden_states
-            return restore_r6_target_hidden(hidden_states, rotation, self.model.r6_mtp_main_gamma)
+            return restore_quarot_target_hidden(hidden_states, rotation, self.model.quarot_mtp_main_gamma)
 
         Qwen3_5MTP.load_weights = _load_qwen3_5_mtp_weights
         Qwen3_5MTP.prepare_target_hidden_states = _prepare_target_hidden_states
