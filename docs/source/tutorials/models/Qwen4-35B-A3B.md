@@ -323,10 +323,12 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | Parameter | Prefill | Decode |
     | --- | --- | --- |
     | Visible devices | 0,1 | 2,3 |
-    | TP × PP × DP | 2 × 1 × 1 | 2 × 1 × 1 |
+    | TP × PP × DP | 1 × 2 × 1 | 1 × 1 × 2 |
     | API port | 18511 | 18513 |
+    | DP RPC port | 19511 | 19513 |
+    | Master port | 29610 | 29630 |
     | Mooncake role / KV port | `kv_producer` / 33610 | `kv_consumer` / 33630 |
-    | Maximum context / sequences / batched tokens | 1048576 / 64 / 8192 | 1048576 / 64 / 8192 |
+    | Maximum context / sequences / batched tokens | 1048576 / 64 / 8192 | 1048576 / 32 / 8192 |
 
     Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8`. Set `local_ip` to the serving host address and `nic_name` to its network interface in each command block. Provide sufficient host memory for Engram CPU offload.
 
@@ -351,6 +353,8 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export HCCL_BUFFSIZE=512
     export HCCL_BUFFSIZE_EP=512
     export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
@@ -365,23 +369,24 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
-        --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}' \
+        --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
         --data-parallel-size 1 \
-        --tensor-parallel-size 2 \
-        --pipeline-parallel-size 1 \
-        --block-size 1024 \
+        --tensor-parallel-size 1 \
+        --pipeline-parallel-size 2 \
+        --enable-expert-parallel \
+        --data-parallel-address "${local_ip}" \
+        --data-parallel-rpc-port 19511 \
+        --master-addr "${local_ip}" \
+        --master-port 29610 \
         --max-model-len 1048576 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enforce-eager \
-        --enable-expert-parallel \
-        --enable-chunked-prefill \
-        --enable-prefix-caching \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
+        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":true,"enable_super_kernel":false}}' \
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
     **Decode:**
@@ -405,6 +410,8 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export HCCL_BUFFSIZE=768
     export HCCL_BUFFSIZE_EP=768
     export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
@@ -419,21 +426,24 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
-        --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}' \
-        --data-parallel-size 1 \
-        --tensor-parallel-size 2 \
+        --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
+        --data-parallel-size 2 \
+        --tensor-parallel-size 1 \
         --pipeline-parallel-size 1 \
         --enable-expert-parallel \
-        --block-size 1024 \
+        --data-parallel-address "${local_ip}" \
+        --data-parallel-rpc-port 19513 \
+        --master-addr "${local_ip}" \
+        --master-port 29630 \
         --max-model-len 1048576 \
-        --max-num-seqs 64 \
+        --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":true,"enable_super_kernel":false}}' \
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
     **Proxy:**
@@ -770,9 +780,9 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
 **A2 series key parameters:**
 
-- Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
-- Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode uses `FULL_DECODE_ONLY`.
-- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, and `enable_fused_mc2=0` (shared expert multistream overlap is left disabled on A2 series), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
+- Prefill runs TP1 × PP2 × DP1 on devices `0,1` (`--max-num-seqs 64`), and Decode runs TP1 × PP1 × DP2 on devices `2,3` (`--max-num-seqs 32`), both with `--enable-expert-parallel`, `--max-model-len 1048576`, and `--max-num-batched-tokens 8192`.
+- Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
+- Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, shared expert multistream overlap (`multistream_overlap_shared_expert=true`), `enable_fused_mc2=0`, and `enable_static_kernel=true` (`enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}'`.
 - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 **A3 series key parameters:**
@@ -789,6 +799,189 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 - Prefill uses `--enforce-eager`; Decode uses `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
 - Both roles configure `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` with YaRN RoPE `--hf-overrides` and `--max-model-len 1010000`.
 - Mooncake connects Prefill (`kv_producer`, port `32000`) and Decode (`kv_consumer`, port `32100`) using `MooncakeConnectorV2` with `ascend_local_comm_res_path`. The proxy listens on port `8110` and forwards to Prefill (`8111`) and Decode (`8112`).
+
+### 5.3 PD Separation with 3-Tier KV Cache Pool (A2 Series) {: #53-pd-separation-with-kv-cache-pool }
+
+This section extends the A2 series PD separation deployment in [Section 5.2](#52-basic-pd-separation-deployment) with a 3-tier KV cache pool (HBM + DRAM + local SSD / loop disk) backed by MemCache. Each engine uses `MultiConnector` combining `MooncakeConnectorV2` (direct Prefill-to-Decode transfer) and `AscendStoreConnector` (`backend: memcache`).
+
+#### 5.3.1 Configure MemCache Metadata and Local Services
+
+Create `mmc-meta.conf` and `mmc-local.conf` in a directory readable inside the container (`<MEMCACHE_CONFIG_DIR>`). Replace `<LOCAL_SERVICE_IP>` with the host IP, `<LOOP_DEVICE>` with the dedicated block or loop device backing the third-tier storage (60 GiB per pooled NPU), and `<WORKERS>` with the number of pooled worker devices.
+
+**`mmc-meta.conf`:**
+
+```ini
+ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:25580
+ock.mmc.local_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:25581
+ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:25582
+ock.mmc.log_level = info
+ock.mmc.evict_threshold_high = 70
+ock.mmc.evict_threshold_low = 60
+```
+
+**`mmc-local.conf`:**
+
+```ini
+# A2 RoCE: each pooled vLLM worker embeds an in-process LocalService.
+ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:25580
+ock.mmc.local_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:25581
+ock.mmc.log_level = info
+ock.mmc.local_service.world_size = 256
+ock.mmc.local_service.protocol = device_rdma
+ock.mmc.local_service.deployment_mode = in_process
+ock.mmc.local_service.dram.size = 50GB
+ock.mmc.local_service.max.dram.size = 1024GB
+ock.mmc.local_service.storage.enabled = true
+
+# Dedicated block/loop disk (60 GiB per pooled NPU); re-initialized on startup.
+ubsio.disk.path = <LOOP_DEVICE>
+ubsio.mem.size_in_gb = 10
+ubsio.standalone.device_count = <WORKERS>
+ubsio.standalone.force_new_disk = true
+# Synchronous disk I/O for compatibility with default Docker seccomp profiles.
+ubsio.bdm.io_engine = sync
+```
+
+#### 5.3.2 Start MetaService, Prefill, Decode, and Proxy
+
+Start `MetaService` first, then launch Prefill and Decode in separate terminals, and finally start the proxy from [Section 5.2](#52-basic-pd-separation-deployment) on port `18510`.
+
+**MetaService:**
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, pathlib; print(":".join(str(pathlib.Path(next(iter(m.__path__))) / "lib") for m in (memcache_hybrid, memfabric_hybrid)))'):${LD_LIBRARY_PATH:-}"
+
+python -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
+```
+
+**Prefill (A2, devices `0,1`, TP1 × PP2 × DP1):**
+
+```bash
+local_ip="<LOCAL_SERVICE_IP>"
+nic_name="<SERVICE_NETWORK_INTERFACE>"
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+unset ASCEND_ENABLE_USE_FABRIC_MEM ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES
+
+export VLLM_USE_MODELSCOPE=True
+export PYTHONHASHSEED=0
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+export VLLM_HOST_IP="${local_ip}"
+export HCCL_IF_IP="${local_ip}"
+export GLOO_SOCKET_IFNAME="${nic_name}"
+export TP_SOCKET_IFNAME="${nic_name}"
+export HCCL_SOCKET_IFNAME="${nic_name}"
+export HCCL_NPU_SOCKET_PORT_RANGE=63000-63099
+export HCCL_INTRA_ROCE_ENABLE=1
+export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+export HCCL_BUFFSIZE=512
+export HCCL_BUFFSIZE_EP=512
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_KV_CACHE_LAYOUT=BLHNC
+export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+export VLLM_ENGINE_READY_TIMEOUT_S=2400
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
+
+vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
+    --host 127.0.0.1 \
+    --port 18511 \
+    --served-model-name Qwen4-35B-A3B \
+    --trust-remote-code \
+    --quantization ascend \
+    --dtype bfloat16 \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen4 \
+    --reasoning-parser qwen4 \
+    --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
+    --data-parallel-size 1 \
+    --tensor-parallel-size 1 \
+    --pipeline-parallel-size 2 \
+    --enable-expert-parallel \
+    --data-parallel-address "${local_ip}" \
+    --data-parallel-rpc-port 19511 \
+    --master-addr "${local_ip}" \
+    --master-port 29610 \
+    --max-model-len 1048576 \
+    --max-num-seqs 64 \
+    --max-num-batched-tokens 8192 \
+    --gpu-memory-utilization 0.9 \
+    --enforce-eager \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+    --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+    --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_35b_pool_p","use_layerwise":true}}]}}'
+```
+
+**Decode (A2, devices `2,3`, TP1 × PP1 × DP2):**
+
+```bash
+local_ip="<LOCAL_SERVICE_IP>"
+nic_name="<SERVICE_NETWORK_INTERFACE>"
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+unset ASCEND_ENABLE_USE_FABRIC_MEM ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES
+
+export VLLM_USE_MODELSCOPE=True
+export PYTHONHASHSEED=0
+export ASCEND_RT_VISIBLE_DEVICES=2,3
+export VLLM_HOST_IP="${local_ip}"
+export HCCL_IF_IP="${local_ip}"
+export GLOO_SOCKET_IFNAME="${nic_name}"
+export TP_SOCKET_IFNAME="${nic_name}"
+export HCCL_SOCKET_IFNAME="${nic_name}"
+export HCCL_NPU_SOCKET_PORT_RANGE=63100-63199
+export HCCL_INTRA_ROCE_ENABLE=1
+export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+export HCCL_BUFFSIZE=768
+export HCCL_BUFFSIZE_EP=768
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_KV_CACHE_LAYOUT=BLHNC
+export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+export VLLM_ENGINE_READY_TIMEOUT_S=2400
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
+
+vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
+    --host 127.0.0.1 \
+    --port 18513 \
+    --served-model-name Qwen4-35B-A3B \
+    --trust-remote-code \
+    --quantization ascend \
+    --dtype bfloat16 \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen4 \
+    --reasoning-parser qwen4 \
+    --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
+    --data-parallel-size 2 \
+    --tensor-parallel-size 1 \
+    --pipeline-parallel-size 1 \
+    --enable-expert-parallel \
+    --data-parallel-address "${local_ip}" \
+    --data-parallel-rpc-port 19513 \
+    --master-addr "${local_ip}" \
+    --master-port 29630 \
+    --max-model-len 1048576 \
+    --max-num-seqs 32 \
+    --max-num-batched-tokens 8192 \
+    --gpu-memory-utilization 0.9 \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+    --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+    --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_35b_pool_d","use_layerwise":false,"save_decode_cache":true,"prefill_pp_size":2}}]}}'
+```
+
+**Key differences from basic PD:**
+
+- Uses RoCE (`HCCL_INTRA_ROCE_ENABLE=1`) and unsets `ASCEND_ENABLE_USE_FABRIC_MEM`, `ASCEND_GLOBAL_RESOURCE_CONFIG`, and `ASCEND_LOCAL_COMM_RES`.
+- Loads `memcache_hybrid` and `memfabric_hybrid` libraries via `LD_LIBRARY_PATH` and points `MMC_LOCAL_CONFIG_PATH` to `mmc-local.conf`.
+- Prefill enables layerwise pool access (`use_layerwise: true`, `lookup_rpc_port: "qwen4_35b_pool_p"`); Decode writes decode cache back to the pool (`use_layerwise: false`, `save_decode_cache: true`, `prefill_pp_size: 2`, `lookup_rpc_port: "qwen4_35b_pool_d"`).
+- Leaves `enable_static_kernel` set to `false` on both roles.
+
+After both APIs are ready, start the A2 proxy (`18510`) and run the verification `curl` commands from [Section 5.2](#52-basic-pd-separation-deployment).
 
 ## 6 Functional Verification
 
@@ -896,8 +1089,8 @@ Use the configuration for your hardware. The table summarizes the deployment con
 | A2 series | Colocated | 0–1 | 2 × 1 × 1 | 1048576 | 32 | 4096 |
 | A3 series | Colocated | 0–1 | 2 × 1 × 1 | 1048576 | 8 | 8192 |
 | 950DT products | Colocated | 2 | 1 × 1 × 1 | 131072 | 8 | 8192 |
-| A2 series | Prefill (basic PD) | 0–1 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
-| A2 series | Decode (basic PD) | 2–3 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
+| A2 series | Prefill (basic PD) | 0–1 | 1 × 2 × 1 | 1048576 | 64 | 8192 |
+| A2 series | Decode (basic PD) | 2–3 | 1 × 1 × 2 | 1048576 | 32 | 8192 |
 | A3 series | Prefill (basic PD) | 0–1 | 1 × 2 × 1 | 1048576 | 32 | 8192 |
 | A3 series | Decode (basic PD) | 2–3 | 1 × 1 × 2 | 1048576 | 32 | 8192 |
 | 950DT products | Prefill (basic PD) | 2 | 1 × 1 × 1 | 1010000 | 8 | 8192 |
