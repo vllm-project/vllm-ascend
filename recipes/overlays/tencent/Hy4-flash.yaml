@@ -1,93 +1,188 @@
-# Source: https://github.com/vllm-project/vllm-ascend/blob/c8cdad46e55d43c865b5555a272df336ef8cb8b6/docs/source/tutorials/models/HY4-Flash.md#51-single-node-deployment
+# Source: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html
 meta:
   hardware:
     ascend_950dt: supported
   default_variant:
-    ascend_950dt: ascend_fp8_950dt
+    ascend_950dt: ascend_w4a4_w4a8_950dt
 
 strategy_hardware:
   single_node_tp:
     ascend_950dt: unsupported
   single_node_tep:
+    ascend_950dt: unsupported
+  single_node_dep:
+    # Declare the DEP pool mode while gating standalone DEP on the only
+    # enabled Ascend hardware profile.
+    npu: supported
+    ascend_950dt: unsupported
+  pd_cluster:
     ascend_950dt: supported
 
 variants:
-  ascend_fp8_950dt:
+  ascend_w4a4_w4a8_950dt:
     hub: modelscope
     model_id: Tencent-Hunyuan/Hy4-flash-FP8
-    precision: fp8
-    label: FP8 (Ascend 950DT)
+    precision: int4
+    label: W4A4 Prefill / W4A8 Decode (Ascend 950DT)
     vram_minimum_gb: 345
-    description: Hy4 Flash FP8 with BF16 compute and FP8 KV cache on eight Ascend 950DT NPUs.
+    description: >-
+      Prepare separate W4A4 Prefill and W4A8 Decode checkpoints from Hy4 Flash.
+      Use their local paths in the generated worker commands.
     supported_hardware: [ascend_950dt]
     supported_frontends: [python]
-    supported_features: [spec_decoding]
-    tp: 8
+    supported_features: [tool_calling, reasoning, spec_decoding]
+    tp: 1
     install:
       pip: false
       docker:
         command: docker pull quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler
-        note: Use the dedicated vLLM Ascend Hy4 Flash image and prepare the full FP8 checkpoint.
+        note: Use the dedicated Hy4 Flash image with matching prepared weights.
     hardware_overrides:
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler
         docker_ipc: host
         docker_ub: true
         docker_serve_command: vllm serve
-        extra_env:
-          VLLM_USE_V2_MODEL_RUNNER: '1'
-          HCCL_BUFFSIZE: '1024'
-          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
         extra_args:
           - --trust-remote-code
-          - --data-parallel-size
-          - '1'
+          - --quantization
+          - ascend
           - --max-model-len
-          - '131072'
+          - '1048576'
           - --max-num-seqs
-          - '32'
+          - '128'
           - --max-num-batched-tokens
           - '4096'
           - --gpu-memory-utilization
           - '0.85'
           - --kv-cache-dtype
           - fp8
-          - --engram-config
-          - '{"cpu_offload":true,"dp_shared_memory":false}'
-          - --compilation-config
-          - >-
-            {"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,3,4,5,6,7,8,16,32],"max_decode_cudagraph_capture_tokens":512}
-          - --additional-config
-          - '{"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true}}'
+          - --attention_config.indexer_kv_dtype
+          - fp8
+          - --limit-mm-per-prompt
+          - '{"image":0,"video":0}'
+          - --enable-hybrid-kv-cache-manager
           - --enable-prefix-caching
-          - --async-scheduling
+          - --engram-config
+          - '{"cpu_offload":true,"dp_shared_memory":true}'
+          - --served-model-name
+          - hy4-flash
           - --seed
           - '1024'
 
 presets:
-  ascend_950dt_fp8:
-    label: 950DT FP8
+  ascend_950dt_p4d8:
+    label: 950DT P4D8 (DP4 + DP8)
     hardware: ascend_950dt
-    strategy: single_node_tep
-    variants: [ascend_fp8_950dt]
+    strategy: pd_cluster
+    variants: [ascend_w4a4_w4a8_950dt]
     default: true
-    description: Single-node TP8 with expert parallelism, 128 Ki tokens, and five-token DFly.
+    shared_node: false
+    router_port: 8000
+    description: W4A4 Prefill DP4 and W4A8 Decode DP8, TP1 with expert parallelism and 1M context.
     select:
       frontend: python
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: 'off'
       features:
+        tool_calling: true
+        reasoning: true
         spec_decoding: true
+    json_args:
+      --kv-transfer-config:
+        MooncakeConnectorV2:
+          kv_connector_extra_config:
+            ascend_local_comm_res_path: /path/to/ub_endpoints
+            decode:
+              pp_size: null
+            extra_config:
+              hixl_engine:
+                options:
+                  GlobalResourceConfig:
+                    comm_resource_config.link_priority: PEER2PEER
+    roles:
+      prefill:
+        nodes: 1
+        parallelism: dep
+        dp: 4
+        tp: 1
+        pp: 1
+        pcp: 1
+        devices: [0, 1, 2, 3]
+        data_parallel_lb: external
+        args: [--host, $PREFILL_NODE_1, --port, '8100', --data-parallel-rpc-port, '29500', --enforce-eager]
+        env:
+          VLLM_HOST_IP: $PREFILL_NODE_1
+        remove_args: [--speculative-config]
+        json_args:
+          --compilation-config:
+            mode: 0
+            cudagraph_mode: NONE
+          --additional-config:
+            enable_mlapo: false
+            enable_fused_mc2: 0
+            multistream_overlap_shared_expert: true
+            ascend_compilation_config:
+              enable_npugraph_ex: false
+            enable_flashcomm1: false
+            enable_shared_expert_dp: true
+          --kv-transfer-config:
+            MooncakeConnectorV2:
+              kv_port: 30000
+              engine_id: hy4-p4d8-p
+      decode:
+        nodes: 1
+        parallelism: dep
+        dp: 8
+        tp: 1
+        pp: 1
+        pcp: 1
+        devices: [0, 1, 2, 3, 4, 5, 6, 7]
+        data_parallel_lb: external
+        args: [--host, $DECODE_NODE_1, --port, '8200', --data-parallel-rpc-port, '29501', --cudagraph-metrics]
+        env:
+          VLLM_HOST_IP: $DECODE_NODE_1
+          VLLM_USE_FASTOKENS: '1'
+          PYTHONHASHSEED: '0'
+        json_args:
+          --compilation-config:
+            mode: 0
+            cudagraph_mode: FULL_DECODE_ONLY
+            decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128]
+            max_decode_cudagraph_capture_tokens: 512
+          --additional-config:
+            enable_mlapo: false
+            enable_fused_mc2: 0
+            multistream_overlap_shared_expert: true
+            enable_flashcomm1: false
+            ascend_compilation_config:
+              enable_npugraph_ex: false
+            scheduler_config:
+              recompute_scheduler_enable: true
+          --kv-transfer-config:
+            MooncakeConnectorV2:
+              kv_port: 30100
+              engine_id: hy4-p4d8-d
+    runbook: >-
+      Use the prepared local W4A4 and W4A8 checkpoint directories in the
+      respective serving commands. Replace the UB endpoint directory with
+      the local path on each host. Use the rank-by-rank launch in the Guide
+      for per-rank HCCL port isolation and the MindIE Motor Coordinator for
+      request routing. Keep KV Offload set to Off for direct PD transfer.
 
 hardware_notes:
   ascend_950dt:
-    title: Hy4 Flash on eight Ascend 950DT NPUs
+    title: HY4 Flash P4D8 on Ascend 950DT
     body: >-
-      Prepare the complete FP8 checkpoint, including the Engram tables and
-      embedded DFly weights. Provide host RAM for Engram CPU offload.
-      For a predownloaded checkpoint, follow the Docker setup in the tutorial
-      to mount it read-only at `/models/Hy4-Flash-FP8` and use that path in the
-      serving command. The recipe sets the serving context limit to 131,072
-      tokens. The Guide includes a separate P4D8 configuration with W4A4
-      Prefill, W4A8 Decode, and a 1,048,576-token context limit.
+      Use four NPUs for W4A4 Prefill and eight NPUs for W4A8 Decode on separate
+      hosts. Prepare the matching quantized checkpoints, Engram tables and
+      embedded Decode DFly weights. Set KV Offload to Off; live Mooncake V2
+      transfer and host-resident Engram tables remain enabled.
+      Replace the source model ID in each generated command with the
+      corresponding local checkpoint path and mount both weights and UB
+      resources in their worker containers. Use the Guide for the per-rank
+      launcher and Coordinator entry point.
     link:
       label: Hy4 Flash Ascend deployment tutorial
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html
@@ -99,8 +194,8 @@ guide_sections:
     Run W4A4 Prefill with DP4 on NPUs 0–3 of the Prefill host and W4A8 Decode
     with DP8 on NPUs 0–7 of the Decode host. Each process has one local rank.
     Both roles use TP1, PCP1, PP1, expert parallelism, external data-parallel
-    load balancing, FP8 attention and indexer KV
-    caches, and a text-only serving limit of 1,048,576
+    load balancing, FP8 attention and indexer KV caches, KV Offload disabled,
+    and a text-only serving limit of 1,048,576
     tokens including the generated output. Check cache capacity on both roles
     with your checkpoints and runtime before sending requests at this limit.
 
