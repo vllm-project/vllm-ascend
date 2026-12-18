@@ -307,12 +307,17 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # TODO: Remove this workaround once the supported vLLM version preserves
         # uniform query lengths when rebuilding idle DP dummy batches:
         # https://github.com/vllm-project/vllm/pull/64878.
-        # An eager drafter only needs the agreed padded token count.
+        # Graphs can be disabled without setting enforce_eager on the drafter.
+        # Eager dispatch only needs the agreed padded token count.
         if (
             dummy_run
             and sync_state is not None
             and sync_state.uniform_token_count is not None
-            and (self.enable_adaptive_verification or self.speculative_config.enforce_eager)
+            and (
+                self.enable_adaptive_verification
+                or self.speculative_config.enforce_eager
+                or self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+            )
         ):
             sync_state = replace(sync_state, uniform_token_count=None)
         if attn_metadata is not None:
@@ -380,7 +385,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         target_attn_groups: list[list[AttentionGroup]],
         kernel_block_sizes: list[int],
     ) -> None:
-        # Initialize the draft attention backend with its PCP=1 config.
+        # Use the draft attention config while retaining the target's physical PCP size.
         with set_current_vllm_config(self.attn_vllm_config):
             super().set_attn(
                 model_state,

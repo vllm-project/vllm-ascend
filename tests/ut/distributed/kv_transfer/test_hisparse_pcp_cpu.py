@@ -79,7 +79,7 @@ def test_unquantized_pcp_writes_all_gathered_rows_without_query_truncation(
     from vllm_ascend.hisparse import cache_ops
 
     impl = sfa_hisparse.AscendHiSparseImpl.__new__(sfa_hisparse.AscendHiSparseImpl)
-    impl.pcp_enabled, impl.is_pcp_decode_sharded, impl.enable_sparse_sfa_c8 = True, decode, False
+    impl.use_pcp, impl.is_pcp_decode_sharded, impl.enable_sparse_sfa_c8 = True, decode, False
     impl.kv_lora_rank, impl.qk_rope_head_dim = 4, rope_dim
     impl._kv_staging_capacity = 128
     impl.vllm_config = NS(parallel_config=NS(prefill_context_parallel_size=world_size))
@@ -272,15 +272,14 @@ def test_pcp_builder_reuses_state_input_without_per_draft_buffers(monkeypatch):
 
     def init(builder, *args, **kwargs):
         builder.device = torch.device("cpu")
-        builder.use_pcp = True
         builder.is_pcp_decode_sharded = False
 
-    def build(builder, common, draft_index, context):
+    def build(builder, common, draft_index):
         return NS(
             query_start_loc=common.query_start_loc_cpu,
             num_input_tokens=4,
             num_prefills=0,
-            pcp_has_global_prefill=context is not None,
+            pcp_partitioned=draft_index is None and common.pcp_partitioned,
         )
 
     monkeypatch.setattr(AscendSFAMetadataBuilder, "__init__", init)
@@ -294,17 +293,25 @@ def test_pcp_builder_reuses_state_input_without_per_draft_buffers(monkeypatch):
         parallel_config=NS(prefill_context_parallel_size=2),
     )
     builder = sfa_hisparse.AscendHiSparseMetadataBuilder(None, [], config, torch.device("cpu"))
-    common = NS(num_reqs=3, query_start_loc_cpu=torch.tensor([0, 2, 3, 4], dtype=torch.int32))
-    capture = builder._build(common, pcp_context=NS(local_request_state_indices=torch.zeros(3, dtype=torch.int64)))
+    context = NS(local_request_state_indices=torch.zeros(3, dtype=torch.int64))
+    common = NS(
+        num_reqs=3,
+        query_start_loc_cpu=torch.tensor([0, 2, 3, 4], dtype=torch.int32),
+        pcp_context=context,
+        pcp_partitioned=True,
+    )
+    capture = builder._build(common)
     states = capture.hisparse_request_state_indices
-    real = builder._build(common, pcp_context=NS(local_request_state_indices=torch.tensor([7, 7, 9])))
+    context.local_request_state_indices = torch.tensor([7, 7, 9])
+    real = builder._build(common)
     assert real.hisparse_request_state_indices.data_ptr() == states.data_ptr()
     assert states.dtype == torch.int32 and states.tolist() == [7, 7, 9]
     assert real.hisparse_num_write_tokens == 8 and real.hisparse_num_valid_write_rows is None
     draft = builder._build(common, draft_index=1)
     assert not hasattr(draft, "hisparse_request_state_indices")
     assert states.tolist() == [7, 7, 9]
-    builder._build(common, pcp_context=NS(local_request_state_indices=torch.tensor([9])))
+    context.local_request_state_indices = torch.tensor([9])
+    builder._build(common)
     assert states.tolist() == [9, -1, -1]
 
 
@@ -334,7 +341,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
         num_decode_tokens=num_decodes,
         num_prefills=len(prefill_lens),
         pcp_has_global_prefill=bool(prefill_lens),
-        uses_pcp_sharded_layout=use_pcp,
+        pcp_partitioned=use_pcp,
         seq_lens_cpu=query_lens,
         seq_lens=query_lens,
         block_table=torch.zeros(num_reqs, 1, dtype=torch.int32),
@@ -346,8 +353,8 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     builder._row_capacity = padded
     builder._request_row_buffers = {}
     builder._pcp_request_state_indices = torch.empty(num_reqs, dtype=torch.int32)
-    common = NS(num_reqs=num_reqs, query_start_loc_cpu=starts)
     context = NS(local_request_state_indices=torch.arange(num_reqs)) if use_pcp else None
+    common = NS(num_reqs=num_reqs, query_start_loc_cpu=starts, pcp_context=context)
     calls = []
 
     def map_requests(offsets, out, num_mapped, num_tokens):
@@ -367,7 +374,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
             block_table=table, block_size=block_size, first_request=first_request
         ),
     )
-    built = builder._build(common, pcp_context=context)
+    built = builder._build(common)
     assert calls == [(padded, padded)]
     expected_real = torch.repeat_interleave(torch.arange(num_reqs), query_lens.long()).to(torch.int32)
     torch.testing.assert_close(built.req_id_per_token[:actual], expected_real)
@@ -461,7 +468,7 @@ def test_pcp_prolog_gathers_local_scratch_before_resident_write(monkeypatch, cap
     from vllm_ascend.hisparse import cache_ops
 
     impl = module.AscendHiSparseImpl.__new__(module.AscendHiSparseImpl)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.is_pcp_decode_sharded = not prefill
     impl.c8_cache_dtype = dtype
     impl._kv_staging_capacity = 256
@@ -469,7 +476,7 @@ def test_pcp_prolog_gathers_local_scratch_before_resident_write(monkeypatch, cap
     impl.hisparse_cache = handle()
     impl.hisparse_cache.finish_kv_update = Mock()
     meta = metadata(decode=not prefill)
-    meta.uses_pcp_sharded_layout = True
+    meta.pcp_partitioned = True
     meta.num_prefills = int(prefill)
     meta.num_input_tokens = 3
     meta.pcp_has_global_prefill = prefill

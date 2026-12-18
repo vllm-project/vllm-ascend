@@ -4,51 +4,56 @@ This page explains what runs on a pull request, how to read the results, and wha
 
 ## What runs on a pull request
 
-One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml), runs on every pull request. Its jobs run in this order:
+One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml) (`PR CI`), serves four modes; the trigger picks the mode and every mode writes its own per-suite commit status on the PR head SHA. The required `ci-gate` GitHub Actions check run is then computed by aggregating them.
 
-| Job | What it does |
-| --- | --- |
-| `pre-commit` | Checks the PR title, scans for secrets, runs the lint hooks and mypy, and works out which groups of paths the pull request changed. |
-| `select-tests` | Runs the coverage recommendation pipeline, decides the mode (full suite / smoke pair / recommendation / nothing), and turns the selection into the list of tests and the runner groups for this run. |
-| `precision-test-plug` | Gray-scale shadow run of the tools team's precision-test plugin. Its results are collected for the plugin cutover and are not consumed by the pipeline; failures are tolerated. |
-| `cpu-ut` | Runs the selected unit tests on CPU. |
-| `run-selected-tests` | Runs the selected E2E tests on NPU runners against the verified vLLM main commit. With `main2main` it runs twice, also against the matched release tag. It only runs with `ready-precise` or `main2main`. |
-| `run-selected-tests-upstream` | Runs a selection of the upstream vLLM tests against the verified vLLM main commit. It only runs with `ready-precise`. |
-| `run-selected-tests-a5` | Runs the curated A5 tests. It only runs with `ready-a5`. |
-| `gate` | Collects the results of every job into the required `ci-gate` check. |
+| Mode | When it runs | What it does | Status |
+| --- | --- | --- | --- |
+| `basic` | PR opened or reopened | The lightweight tier: PR title check, secret scan, lint hooks and mypy (`pre-commit`), advisory CodeQL (`codeql`), the coverage recommendation, test selection, and the selected unit tests on CPU (`unit-test`). | `ci-basic` |
+| `e2e` | `/ci run` | Runs whatever the PR's current labels authorize: the lightweight tier if `ci-basic` is not already green on this commit, plus the precise NPU E2E with `ready-precise`. Dispatches the `a5` and `main2main` modes when those labels are present. | `ci-e2e` |
+| `a5` | `/ci run` with `ready-a5` | The curated A5 tests, independently of the precise suite. | `ci-e2e-a5` |
+| `main2main` | `/ci run` with `main2main` | The full suite on both the verified vLLM main commit and the matched release tag. | `ci-e2e-main2main` |
+| `publish-suite-status` job (last step of `PR CI`) | After each PR CI mode's jobs finish | Packages the suite's verdict artifact; for dispatched modes (`e2e`, `a5`, `main2main`), writes the mode's own suite status and dispatches `ci-gate-evaluate` to `bot_ci_gate_status.yaml`. | `ci-e2e` / `ci-e2e-a5` / `ci-e2e-main2main` |
+| gate bot | After a `basic` run, a `ci-gate-evaluate` dispatch, or a review | `.github/workflows/bot_ci_gate_status.yaml` is the single writer of the required `ci-gate` GitHub Actions check run (via `GITHUB_TOKEN` `checks: write`): it publishes `ci-basic` for `basic` runs (fork PR runs have no secrets to write it themselves), and runs `ci_gate_status.py` for `basic` runs, review signals, and `ci-gate-evaluate` dispatches (from `publish-suite-status`, `/ci skip`, `/ci ignore-owner`, and the nightly-result bot). | `ci-basic` / `ci-gate` |
 
-The last job matters most for you. `ci-gate` is the check that blocks or allows the merge, and it fails when a required job failed or when something is still missing, such as a test label or an owner approval.
+Modes run in isolated concurrency groups, so an A5 dispatch never cancels a precise run in flight; the per-suite statuses are what prevents one suite's result from being overwritten by another's.
+
+The last row matters most for you. `ci-gate` is the status that blocks or allows the merge, and it fails when a required suite failed or when something is still missing, such as a test label or an owner approval.
+
+CodeQL (`codeql`) runs as an advisory security scan: a failed or cancelled scan reports a warning but does not block `ci-gate` and does not skip `unit-test` or the E2E jobs.
 
 The repository does not run the full test suite on every pull request. The NPU runners are a shared resource, so the run is limited to what the change can affect.
 
 ## Triggers and labels
 
-The workflow runs when a pull request is opened or reopened, when a label is added, and when you comment `/ci run`. A push does not start it, because an intermediate commit would otherwise occupy the NPU runners. The `ci-gate` check stays pending on a commit that was never tested, so the pull request cannot merge untested.
+The lightweight tier (`basic` mode) runs when a pull request is opened or reopened. A push does not start anything, because an intermediate commit would otherwise occupy the NPU runners: the new commit simply has no `ci-gate` status yet, so the pull request stays blocked until someone comments `/ci run` (or the pull request is reopened), which tests the latest commit for the scopes its current labels authorize.
 
-Which tests run is decided by the labels and by the changed paths.
+Labels authorize scopes but never trigger runs by themselves: after a maintainer adds `ready-precise`, `ready-a5` or `main2main`, someone comments `/ci run` to execute the newly authorized suite. Adding any other label starts nothing.
 
-| Label or change | Selection |
+Which suites `/ci run` executes is decided by the labels and by the changed paths.
+
+| Label or change | `/ci run` executes |
 | --- | --- |
-| `main2main` | The full suite, once against the verified vLLM main commit and once against the matched release tag. |
+| no run-enabling label | The lightweight tier only (skipped when `ci-basic` is already green on this commit). Source changes are reported by the gate as "needs `ready-precise`". |
+| `ready-precise` | The lightweight tier plus the tests that cover the changed lines and every test file the pull request adds or changes. |
+| `ready-a5` | Additionally dispatches the `a5` mode (curated A5 suite). On its own it does not start the recommended E2E suite. |
+| `main2main` | Dispatches the `main2main` mode instead of the precise suite: the full suite, once against the verified vLLM main commit and once against the matched release tag. |
 | A change that only touches the test selection or execution pipeline logic, for example `select_tests.py` | The smoke pair from `curated_tests.smoke`: one unit test and one E2E test, proving the machinery end to end. The E2E part still waits for a label. |
 | A change that touches both the pipeline and source files, for example `requirements.txt` | The recommendation, with the CPU unit tests forced in as a fallback so the dependency change cannot merge with zero tests run. |
-| `ready-precise`, or no label | The tests that cover the changed lines, and every test file the pull request adds or changes. |
-| `ready-a5` | The curated A5 tests in addition. On its own it does not start the recommended E2E suite. |
 
 Only users with triage permission or above can add a label. The PR author cannot.
 
-A pull request that changes source code cannot merge until a run with `ready-precise` or `main2main` has passed. Without a label, the recommended tests and the CPU unit tests still run, and the gate fails with a message that asks for a label. These paths count as source code:
+A pull request that changes source code cannot merge until a `/ci run` with `ready-precise` or `main2main` has passed. These paths count as source code:
 
 - `vllm_ascend/`, `setup.py`, `csrc/`, `cmake/`, `CMakeLists.txt`
 - `requirements.txt`, `requirements-dev.txt`, `pyproject.toml`, `packages.txt`
 - `tests/e2e/pull_request/`
 - `tools/` and `.github/workflows/scripts/test_selector.py`
 
-A pull request whose only source change is under `tests/ut/` does not need a label: it cannot change NPU behavior, so the CI gate passes once pre-commit and the CPU unit tests (the changed test files are selected automatically) have passed.
+A pull request whose only source change is under `tests/ut/` does not need a label: it cannot change NPU behavior, so the gate passes once the lightweight tier has passed (the changed test files are selected automatically). This also means it can merge from the `basic` mode alone, without any `/ci run`.
 
 Markdown files are excluded, and so are two files that cannot change runtime behavior: the comment catalog in `vllm_ascend/patch/__init__.py` and `tools/collect_contributors.py`.
 
-Other labels, such as the `documentation` and `module:*` labels that the bot adds, only create skipped jobs. They are titled `E2E (ignored label): <label>` and are not failures.
+Adding any other label — for example the `documentation` and `module:*` labels that the bot adds — triggers no workflow at all and leaves the existing statuses untouched.
 
 ## How tests are selected
 
@@ -57,7 +62,7 @@ With `ready-precise` or no label, CI selects tests in two steps:
 1. `test_selector.py` builds a mapping from test cases to the source lines they cover, from the coverage data of earlier runs. It then recommends the tests that cover the changed lines. If a changed line has no mapping, it falls back to the enclosing function and then to the file.
 2. `select_tests.py` routes each recommended test to a runner by its path and splits the tests of each runner into balanced groups, using the estimated run time of each test.
 
-The selected unit tests run in `cpu-ut`. The selected E2E tests run only when a label asks for them.
+The selected unit tests run in `unit-test`. The selected E2E tests run only when a label asks for them.
 
 A PR that only changes the test selection or execution pipeline (the `ci_pipeline_logic` paths) runs the smoke pair from `curated_tests.smoke` instead: one unit test and one E2E test that prove the machinery end to end. A PR that also touches source files (for example `requirements.txt`) is recommended tests as usual, and its dependency change additionally forces the CPU unit tests so it can never merge with zero tests run.
 
@@ -69,11 +74,12 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 
 1. The most specific pattern wins. Patterns are sorted longest first.
 2. A few individual files are pinned to a partition by a pattern of their own, for example A5-only tests to the `a5-4` partition.
-3. The directory decides the default partition. Unit tests do not go through these rules: every file under `tests/ut/` is collected into one group that runs in the `cpu-ut` job on a CPU runner.
+3. The directory decides the default partition. Unit tests do not go through these rules: every file under `tests/ut/` is collected into one group that runs in the `unit-test` job on a CPU runner.
 
 | Test path | Partition | Hardware |
 | --- | --- | --- |
 | `tests/e2e/pull_request/one_card/` | `a2-1` | A2, one card |
+| `tests/e2e/pull_request/two_card/ops/` | `a3-2-ops` | Generic A3, two cards |
 | `tests/e2e/pull_request/two_card/` | `a3-2` | A3, two cards |
 | `tests/e2e/pull_request/four_card/` | `a3-4` | A3, four cards |
 | A pinned A5 test | `a5-4` | A5, four cards |
@@ -88,6 +94,8 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 
 The `partition` section of the same file maps each partition to the exact runner label and says how many balanced groups it is split into.
 
+`a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry.
+
 `tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/ci e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
 
 To see where a test is routed without opening a pull request:
@@ -99,10 +107,10 @@ python3 .github/workflows/scripts/select_tests.py \
 
 ## Reading the results
 
-- **Checks tab.** Each job of the workflow is a check. `ci-gate` is the one that decides whether the pull request can merge.
-- **Gate comment.** When `ci-gate` fails, a bot posts one comment headed `ci-gate failed`. It lists every reason: a failed job, a missing test label, or files that wait for an owner approval. The comment is updated in place after each new run. When the gate passes, it is marked as resolved and kept for the history. A pull request that passed on its first run has no such comment. Read this comment first.
+- **Suite statuses and `ci-gate` check run.** Each suite mode posts one commit status on the tested commit (`ci-basic`, `ci-e2e`, `ci-e2e-a5`, `ci-e2e-main2main`), and `ci-gate` — the aggregated GitHub Actions check run — decides whether the pull request can merge. All of them appear in the PR's Checks tab.
+- **Gate comment.** When the gate fails or is pending, a bot posts one comment headed `ci-gate: failure` (or `pending`). It lists every reason: a failed suite, a missing test label, or files that wait for an owner approval. The comment is updated in place after each evaluation. When the gate passes, it flips to a `success` note. Read this comment first.
 - **Coverage comment.** After the tests, a bot posts the lines of your change that the tests did not cover.
-- **Job logs.** Open the failed job in the Checks tab for the log of the failing step.
+- **Job logs.** Open the failed workflow run in the Checks tab for the log of the failing job.
 
 ## When CI fails
 
@@ -117,7 +125,7 @@ python3 .github/workflows/scripts/select_tests.py \
 - Some tests fail intermittently. The sleep-wake tests ([#19063](https://github.com/vllm-project/vllm/issues/19063), [#19686](https://github.com/vllm-project/vllm/issues/19686)) and `test_d3` ([#21410](https://github.com/vllm-project/vllm/issues/21410)) are known to be flaky. Comment `/ci rerun` to run only the failed jobs again.
 - When several pull requests fail in the same shared test, first suspect a recent change on the main branch that the test was rebased on.
 
-**The gate asks for a test label.** A maintainer has to add `ready-precise` or `main2main`. Ask for it in a comment if nobody has. This only happens when the PR changes non-UT source code; a PR that only changes `tests/ut/` merges without a label.
+**The gate asks for a test label.** A maintainer has to add `ready-precise` or `main2main`, then someone comments `/ci run` to execute the newly authorized suite. Ask for the label in a comment if nobody has. This only happens when the PR changes non-UT source code; a PR that only changes `tests/ut/` merges without a label.
 
 **The gate reports missing owner approvals.** See [CODEOWNERS approval gate](./pull_requests.md#codeowners-approval-gate).
 

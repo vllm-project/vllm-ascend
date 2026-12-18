@@ -29,7 +29,8 @@ branch here means updating that file in the same commit.
 Environment variables (all optional; "" means unset):
 
 Job results and selection outputs:
-  PRE_COMMIT_RESULT (also reports the lint-image skip), CPU_UT_RESULT, SELECT_TESTS_RESULT,
+  PRE_COMMIT_RESULT (also reports the lint-image skip), CPU_UT_RESULT, CODEQL_RESULT,
+  SELECT_TESTS_RESULT,
   RUN_SELECTED_TESTS_RESULT, RUN_SELECTED_TESTS_A5_RESULT,
   HAS_TESTS, HAS_UT, HAS_TESTS_A5            (raw select-tests outputs)
   SRC_FILTER, NON_UT_SRC_FILTER, CI_PIPELINE_LOGIC_FILTER, UT_RELEVANT,
@@ -203,6 +204,7 @@ def print_summary(env: Mapping[str, str], has_nightly_failure: str) -> None:
     print("=== CI Gate Summary ===")
     print(f"pre-commit: {env.get('PRE_COMMIT_RESULT', '')}")
     print(f"cpu-ut: {env.get('CPU_UT_RESULT', '')}")
+    print(f"codeql: {env.get('CODEQL_RESULT', '')}")
     print(f"has_ut: {env.get('HAS_UT', '')}")
     print(f"ut_relevant: {env.get('UT_RELEVANT', '')}")
     print(f"src filter: {env.get('SRC_FILTER', '')}")
@@ -262,6 +264,13 @@ def report_cpu_ut(env: Mapping[str, str], reasons: list[str]) -> None:
             reasons,
             "cpu-ut failed. Open the failed 'cpu-ut' job above, fix the failing test(s) and push again.",
         )
+
+
+def report_codeql(env: Mapping[str, str]) -> None:
+    """CodeQL is advisory only and never blocks the merge gate."""
+    codeql_result = env.get("CODEQL_RESULT", "")
+    if codeql_result in ("failure", "cancelled"):
+        print(f"::warning::CodeQL security scan ended as '{codeql_result}'; not blocking the merge gate.")
 
 
 def report_codeowners(env: Mapping[str, str], reasons: list[str]) -> None:
@@ -409,6 +418,7 @@ def collect_reasons(env: Mapping[str, str]) -> list[str]:
 
     report_pre_commit(env, reasons)
     report_cpu_ut(env, reasons)
+    report_codeql(env)
     report_codeowners(env, reasons)
 
     if pre_commit_result == "success":

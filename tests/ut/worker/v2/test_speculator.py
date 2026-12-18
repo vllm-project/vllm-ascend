@@ -972,6 +972,9 @@ def test_propose_accepts_main_dp_sync_state_and_num_speculative_tokens(
     # vLLM #60754 renamed the DP-sync argument to `dp_sync_state` on main and
     # vLLM #60335 added `num_speculative_tokens`; both are keyword-only upstream.
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    )
     speculator.dp_size = 2
     speculator.pcp_manager = None
     speculator.enable_adaptive_verification = adaptive
@@ -1015,12 +1018,18 @@ def test_propose_accepts_main_dp_sync_state_and_num_speculative_tokens(
     assert parent_propose.call_args.kwargs.get("num_speculative_tokens") == 2
 
 
-def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement():
-    num_reqs, logical_tokens = 1, 2
-    parallel_config = SimpleNamespace(tensor_parallel_size=16, use_sequence_parallel_moe=True)
-    vllm_config = SimpleNamespace(parallel_config=parallel_config)
+@pytest.mark.parametrize(
+    "mode,enforce_eager,logical_tokens,tp_size,padded",
+    [(CUDAGraphMode.FULL_DECODE_ONLY, True, 2, 16, 16), (CUDAGraphMode.NONE, False, 3, 2, 4)],
+)
+def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement(mode, enforce_eager, logical_tokens, tp_size, padded):
+    num_reqs = 1
+    parallel_config = SimpleNamespace(tensor_parallel_size=tp_size, use_sequence_parallel_moe=True)
+    vllm_config = SimpleNamespace(
+        parallel_config=parallel_config, compilation_config=SimpleNamespace(cudagraph_mode=mode)
+    )
     padded_tokens = pad_num_tokens(logical_tokens, vllm_config)
-    assert padded_tokens == 16
+    assert padded_tokens == padded
     dp_token_counts = torch.full((2,), padded_tokens, dtype=torch.int32)
     dp_sync = DPSyncState(
         num_tokens_across_dp=dp_token_counts,
@@ -1042,7 +1051,7 @@ def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement():
     speculator.dp_size, speculator.dp_rank = 2, 1
     speculator.pcp_manager = None
     speculator.enable_adaptive_verification = False
-    speculator.speculative_config = SimpleNamespace(enforce_eager=True)
+    speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
     vllm_config.model_config = SimpleNamespace(max_model_len=padded_tokens * 2)
     speculator.vllm_config = vllm_config
     speculator.max_num_reqs = num_reqs
