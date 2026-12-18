@@ -1441,9 +1441,8 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
     assert spec.num_heads == source_spec.num_heads == 1
     assert spec.num_query_heads == expected_num_query_heads
     assert (spec.kv_lora_rank, spec.qk_rope_head_dim) == (512, 64)
-    interleaved = model_type == "kimi_linear" or (model_type == "glm_moe_dsa" and spec.is_draft)
-    assert spec.mla_cache_layout == ("token_interleaved" if interleaved else None)
-    assert spec.contiguous_cache_components is not interleaved
+    assert spec.mla_cache_layout == "token_interleaved"
+    assert not spec.contiguous_cache_components
     assert spec.dcp_sharded is dcp_sharded
     assert spec.page_size_bytes == source_spec.page_size_bytes
     assert spec.is_draft is (source_is_draft or is_draft_layer)

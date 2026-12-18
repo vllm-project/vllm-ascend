@@ -82,12 +82,9 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     assert actual.kv_lora_rank == 512
     assert actual.qk_rope_head_dim == 64
     assert actual.real_page_size_bytes == 64 * source.num_kv_heads * 1152
-    if model_type in ("glm4_moe_lite", "deepseek_v3"):
-        assert actual.mla_cache_layout is None
-    else:
-        assert actual.mla_cache_layout == "component_major"
-        assert actual.contiguous_cache_components is (model_type != "kimi_linear")
-        assert AscendMLABackend.uses_contiguous_cache_components(actual) is (model_type != "kimi_linear")
+    assert actual.mla_cache_layout == "component_major"
+    assert actual.contiguous_cache_components is (model_type != "kimi_linear")
+    assert AscendMLABackend.uses_contiguous_cache_components(actual) is (model_type != "kimi_linear")
     if model_type == "kimi_linear":
         shapes, _ = AscendMLABackend.get_runtime_shapes_and_dtypes(actual, 3, kernel_block_size=64)
         # Each 128-token page splits into two kernel blocks of 32 stored states.
@@ -152,6 +149,7 @@ def test_sfa_spec_uses_owner_decisions_and_backend_packing(monkeypatch, format_n
     impl.store_kv_cache_on_host = offload
     layer = _make_owner(impl, AscendSFABackend, rope_dim=0 if format_name == "c8_nope" else 64)
     spec = _get_owner_spec(monkeypatch, layer)
+    assert spec.mla_cache_layout is None
     assert spec.head_size == width
     assert spec.dtype == (torch.bfloat16 if format_name == "bf16" else torch.int8)
     assert spec.store_on_host is offload
@@ -266,14 +264,14 @@ def test_mla_rejects_undersized_cache_head(layout):
         AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
 
 
-@pytest.mark.parametrize(
-    "model_type,is_draft,nz", [("kimi_linear", False, True), ("glm_moe_dsa", True, True), ("glm_moe_dsa", False, False)]
-)
-def test_mla_owner_leaves_layout_unset_for_nz_and_non_draft_glm(monkeypatch, model_type, is_draft, nz):
-    impl = SimpleNamespace(enable_kv_nz=nz, use_flashmla=False, fa_quant_layer=False)
+@pytest.mark.parametrize("model_type,is_draft", [("kimi_linear", False), ("glm_moe_dsa", True)])
+def test_mla_rejects_nz_runtime_views(monkeypatch, model_type, is_draft):
+    impl = SimpleNamespace(enable_kv_nz=True, use_flashmla=False, fa_quant_layer=False)
     layer = _make_owner(impl, AscendMLABackend)
     spec = _get_owner_spec(monkeypatch, layer, model_type=model_type, is_draft=is_draft)
     assert spec.mla_cache_layout is None
+    with pytest.raises(ValueError, match="mla_cache_layout"):
+        AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
 
 
 def test_mla_binding_keeps_packed_sfa_tuple_and_legacy_flashmla_tensor():

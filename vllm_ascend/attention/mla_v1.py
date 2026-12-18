@@ -172,6 +172,8 @@ class AscendMLABackend(AttentionBackend):
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         """MLA kernels consume physical [B, N, H, C] views in storage dtype elements."""
         del layout
+        if spec.mla_cache_layout is None:
+            raise ValueError("MLA runtime views require an explicit mla_cache_layout.")
         if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
             raise ValueError("MLA runtime views require component dimensions in the cache spec.")
         # Keep the legacy 640-byte budget per token for 8-bit NoPE and 16-bit RoPE.
@@ -266,14 +268,13 @@ class AscendMLAAttention(MLAAttention):
             values = {name: value for name, value in values.items() if name in allowed}
         model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", None)
         is_kimi = model_type == "kimi_linear"
-        is_glm_draft = is_draft and model_type in ("glm5_next", "glm5_next_mtp", "glm5_next_text", "glm_moe_dsa")
         query_heads = spec.num_heads if is_kimi else self.num_heads
         # Only dense MLA declares a FlashMLA/FIA choice. Paired SFA sets its own page layout.
         use_flashmla = getattr(self.impl, "use_flashmla", None)
-        if (is_kimi or is_glm_draft) and use_flashmla is not None and not getattr(self.impl, "enable_kv_nz", False):
+        if use_flashmla is not None and not getattr(self.impl, "enable_kv_nz", False):
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
-            # GLM FIA drafts need global NoPE/RoPE planes. Kimi FIA splits each page instead.
-            values["contiguous_cache_components"] = is_glm_draft and not use_flashmla
+            # Kimi FIA splits each page. Other FIA layers use global NoPE/RoPE planes.
+            values["contiguous_cache_components"] = not use_flashmla and not is_kimi
         head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
             spec
         )
