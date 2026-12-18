@@ -91,6 +91,8 @@ Report JSON top-level includes `dump_attempted` (whether `dump_kv` was in `on_tr
 
 **Counting dumps on disk:** prefer directories that contain `request_info.json` or `*.pt`. Pre-arm rejects no longer mkdir under `{dump_root}/{type}/{req_id}/`. TP shard dirs (`dp*_tp*`) are coverage shards for one arm, not extra quota units. Process restart resets in-memory quota; a shared `/data` tree can accumulate across restarts.
 
+**Shard write contract:** a `.pt` shard is created by renaming a sibling `*.pt.part` into place, so a visible `.pt` is never half-written. This is atomic in visibility only (nothing is `fsync`-ed; a power loss can still lose a shard), and a process that dies mid-write can leave a `*.pt.part` behind — it is not a shard, can be deleted, and a `*` glob must skip that suffix. A `dump_skipped.json` with reason `torch_save_failed` records whether the partial file was really removed in `detail.partial_removed`, and names a leftover in `detail.partial_path`.
+
 ## Detectors
 
 | Type | Stage | Typical use |
@@ -194,7 +196,7 @@ Code-path analysis and live verification are tracked separately; Status below re
 
 | Area | Status | Notes |
 |------|--------|-------|
-| TP / PP | Supported | Detect last-PP TP0; `dump_kv` last PP × all TP. Exercised in functional runs. |
+| TP / PP | Supported | Detect last-PP TP0; `dump_kv` last PP × all TP. Exercised in functional runs. `dump.dump_dir` is frozen on TP0 at arm time and broadcast with the dump job, so every rank drains under the leader's root: the value must be identical on all TP ranks of the group (per-node dump dirs that differ across the group are not supported). |
 | DP | Supported | Per-replica report/dump; watch multi-DP `manual_dump` quota. |
 | SP (MoE) | Supported | Sample-time rows are post all-gather; no Guard-specific SP handling needed. |
 | PCP | Partial | Detection must use the post-`restore_for_sampling` batch (see [#22026](https://github.com/vllm-project/vllm-ascend/issues/22026)). Dump path tags need `pcp_manager.pcp_rank` ([#22028](https://github.com/vllm-project/vllm-ascend/issues/22028)). |
