@@ -805,6 +805,10 @@ def test_projection_tp_dp_coordination_for_moe_target_and_draft(
         not is_moe or (not ft_enabled and qkv_size == 1 and (is_draft or shared_size == 1))
     )
     assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft) is expect_skip
+    if is_moe and expect_skip:
+        assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft, fused_only=True) is (
+            comm_type == MoECommType.FUSED_MC2
+        )
 
 
 @pytest.mark.parametrize("layer_routes", [{}, {"fused": MoECommType.FUSED_MC2, "fallback": MoECommType.ALLTOALL}])
@@ -935,56 +939,3 @@ def test_projection_dp_sync_does_not_change_dense_drafter(monkeypatch, knob, dra
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: False)
     assert utils.should_skip_allreduce_across_dp_group(SimpleNamespace(), is_draft_model=draft) is draft
-
-
-@pytest.mark.parametrize(
-    "is_kv_consumer, recompute, target_route, draft_route, dynamic_spec, method, lmhead_tp, expected",
-    [
-        (True, True, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False, "dspark", False, True),
-        (True, True, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False, "dspark", True, False),
-        (True, True, MoECommType.FUSED_MC2, MoECommType.MC2, False, "dspark", False, False),
-        (True, True, MoECommType.MC2, MoECommType.FUSED_MC2, False, "dspark", False, False),
-        (True, True, MoECommType.FUSED_MC2, MoECommType.ALLTOALL, False, "dspark", False, False),
-        (True, True, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, True, "dspark", False, False),
-        (False, True, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False, "dspark", False, False),
-        (True, False, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False, "dspark", False, False),
-        (True, True, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False, "dfly", False, False),
-        (True, True, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False, "eagle3", False, False),
-        (True, True, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False, "deepseek_mtp", False, False),
-    ],
-)
-def test_moe_draft_vote_skips_dp_sync_for_lockstep_consumer_mc2(
-    monkeypatch, is_kv_consumer, recompute, target_route, draft_route, dynamic_spec, method, lmhead_tp, expected
-):
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            data_parallel_size=64,
-            enable_expert_parallel=True,
-            enable_fault_tolerance=False,
-            decode_context_parallel_size=1,
-        ),
-        speculative_config=SimpleNamespace(
-            method=method,
-            draft_model_config=SimpleNamespace(),
-            uses_dynamic_speculative_decoding=lambda: dynamic_spec,
-        ),
-        kv_transfer_config=SimpleNamespace(is_kv_consumer=is_kv_consumer),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=1024, scheduler_cls=None),
-        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: True)),
-    )
-    ascend = SimpleNamespace(
-        get_mc2_comm_alg=lambda: "fullmesh",
-        scheduler_config=SimpleNamespace(recompute_scheduler_enable=recompute, decoder_append_prefill_enable=False),
-        finegrained_tp_config=FinegrainedTPConfig(),
-    )
-    monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
-    monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
-    monkeypatch.setattr(utils, "embedding_tp_enable", lambda: False)
-    monkeypatch.setattr(utils, "lmhead_tp_enable", lambda: lmhead_tp)
-    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 1024)
-    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: target_route)
-    monkeypatch.setattr(ascend_forward_context, "select_draft_moe_comm_routes", lambda *_: (draft_route, {}))
-
-    assert utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True) is expected
-    assert utils.can_force_lockstep_draft_without_dp_sync(config) is expected

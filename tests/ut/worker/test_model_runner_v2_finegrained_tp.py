@@ -38,7 +38,7 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     runner.kv_block_zeroer = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
-    runner.vllm_config = MagicMock()
+    runner.vllm_config = MagicMock(speculative_config=None)
     runner.adaptive_verification = None
     runner.max_num_reqs = max_num_reqs
     runner.decode_query_len = decode_query_len

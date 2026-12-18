@@ -38,12 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
-from vllm_ascend.utils import (
-    can_force_lockstep_draft_without_dp_sync,
-    embedding_tp_enable,
-    lmhead_tp_enable,
-    lmhead_tp_max_num_logits,
-)
+from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
@@ -61,10 +56,6 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
-    # Published per-step by NPUModelRunner.execute_model() so draft execution
-    # follows the runner's actual DP-sync decision even when target and draft
-    # configs differ (e.g., target DCP > 1 vs draft DCP == 1 with LMHead TP).
-    _skip_dp_metadata_sync: bool | None = None
 
     _speculator_name = "DSpark"
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
@@ -354,7 +345,6 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
-        skip_dp_metadata_sync: bool | None = None,
     ) -> torch.Tensor:
         # PCP restores global requests for the replicated draft, whereas the
         # target DP sync describes its rank-local batch. Negotiate draft
@@ -370,27 +360,14 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
-        force_lockstep = (
-            skip_dp_metadata_sync
-            if skip_dp_metadata_sync is not None
-            else self._skip_dp_metadata_sync
-            if self._skip_dp_metadata_sync is not None
-            else can_force_lockstep_draft_without_dp_sync(self.vllm_config)
-        )
-        if not is_profile and force_lockstep:
-            # The runner skipped cross-rank DP draft voting for this step, so
-            # keep all EP peers on the full fixed-width draft pass (including
-            # local K=0 and 0 < K < max_K) rather than trusting unsynchronized
-            # rank-local skip_drafts flags. The runner discards unused drafts
-            # using its original num_spec_tokens.
-            num_speculative_tokens = None
-        elif sync_state is not None and not is_profile and (lmhead_tp_enable() or embedding_tp_enable()):
-            # Fine-grained vocabulary collectives need the same query pass on
-            # active and idle DP peers. The runner discards local K=0 drafts.
-            if getattr(sync_state, "skip_drafts", False):
-                num_speculative_tokens = 0
-            elif num_speculative_tokens == 0:
+        # Profiling can call propose before set_attn binds the shared model state.
+        if not is_profile:
+            # The runner still masks drafts using the local K.
+            if self.model_state.force_draft:
                 num_speculative_tokens = None
+            elif sync_state is not None and (lmhead_tp_enable() or embedding_tp_enable()):
+                # Vocabulary collectives need the same query pass on active and idle DP peers.
+                num_speculative_tokens = 0 if sync_state.skip_drafts else None
         self.draft_graph_replay_metadata = None
         return super().propose(
             input_batch,

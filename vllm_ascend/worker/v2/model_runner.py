@@ -162,6 +162,19 @@ if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
 
 
+def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
+    if collective_draft:
+        spec = config.speculative_config
+        assert spec is not None
+        if spec.method != "dspark" or spec.uses_dynamic_speculative_decoding():
+            return False
+        if not should_skip_allreduce_across_dp_group(config, is_draft_model=True, fused_only=True):
+            return False
+    if not should_skip_allreduce_across_dp_group(config, fused_only=collective_draft):
+        return False
+    return not requires_lmhead_dp_sync(config)
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -845,19 +858,11 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
-        # Reduced LMHead padding needs synchronized token buckets for V2,
-        # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
-        # DCP>1 retains full capacity and the original coordination policy.
-        # TODO: Merge the requires_lmhead_dp_sync interface into
-        # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
-            self.vllm_config, includes_draft_vote=True
-        ) and not requires_lmhead_dp_sync(self.vllm_config)
-        speculator = getattr(self, "speculator", None)
-        if speculator is not None:
-            speculator._skip_dp_metadata_sync = skip_dp_metadata_sync and requires_collective_draft_step(
-                self.vllm_config
-            )
+        collective_draft = requires_collective_draft_step(self.vllm_config)
+        skip_dp_metadata_sync = _should_skip_dp_metadata_sync(self.vllm_config, collective_draft)
+        self.model_state.force_draft = collective_draft and skip_dp_metadata_sync and not is_profile
+        if dummy_run and self.model_state.force_draft:
+            scheduler_output.skip_drafts = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
