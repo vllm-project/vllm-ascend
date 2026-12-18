@@ -385,7 +385,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         target_attn_groups: list[list[AttentionGroup]],
         kernel_block_sizes: list[int],
     ) -> None:
-        # Initialize the draft attention backend with its PCP=1 config.
+        # Use the draft attention config while retaining the target's physical PCP size.
         with set_current_vllm_config(self.attn_vllm_config):
             super().set_attn(
                 model_state,
