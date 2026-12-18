@@ -25,7 +25,6 @@ from typing import Any
 import torch
 import torch.nn as nn
 from vllm.config import get_layers_from_vllm_config
-from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.utils import extract_layer_index
@@ -97,17 +96,9 @@ class XliteModelRunnerMixin:
 class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: ignore[misc]
     """xlite model runner for model runner V2 (`vllm_ascend/worker/v2/model_runner.py`).
 
-    Keeps all V2-only adaptations (KV cache regrouping, `decode_query_len` alias, sparse C8 guard,
+    Keeps all V2-only adaptations (KV cache regrouping, `decode_query_len` alias,
     `load_model` signature) here so that the V1 subclass can be removed without touching it.
     """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-
-        enable_sparse_sfa_c8 = self.vllm_config.cache_config.cache_dtype in ["fp8", "int8"]
-        enable_sparse_li_c8 = self.vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"]
-        if enable_sparse_sfa_c8 or enable_sparse_li_c8:
-            logger.error("xlite does not currently support Sparse SFA/LI C8.")
 
     @property
     def uniform_decode_query_len(self) -> int:
@@ -173,6 +164,11 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
             if is_hidden_state_cache_spec(spec)
         }
         by_layer: defaultdict[int, dict[str, Any]] = defaultdict(dict)
+        # DSA hands one slot mapping and block table to both cache families; a split allocation
+        # would desynchronize the sparse decode path.
+        if get_ascend_config().enable_sparse_sfa_c8 or get_ascend_config().enable_sparse_li_c8:
+            if not (self.kv_caches_by_layer.keys() - drop).issubset(kv_cache_config.kv_cache_groups[0].layer_names):
+                raise ValueError("xlite: sparse C8 requires a shared block table for MLA and Indexer.")
         for name, cache in self.kv_caches_by_layer.items():
             if name in drop:
                 continue
