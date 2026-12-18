@@ -46,6 +46,7 @@ def _build_qsa_token_metadata_kernel(
     token_idx = pid * TOKEN_BLOCK_SIZE + tl.arange(0, TOKEN_BLOCK_SIZE)
     store_mask = token_idx < num_tokens
     mapped = (token_idx < num_mapped_tokens) & (num_mapped_tokens > 0)
+    # Find the request that owns each token by searching the sorted query boundaries.
     search_token_idx = tl.minimum(token_idx, tl.maximum(num_mapped_tokens - 1, 0))
     request_idx = tl.zeros((TOKEN_BLOCK_SIZE,), tl.int32)
     for step in tl.range(0, num_search_steps):
@@ -194,19 +195,6 @@ def _build_qsa_k_work_metadata_kernel(
     )
 
 
-_K_START_LOC_SCRATCH: dict[tuple[torch.device, int], torch.Tensor] = {}
-
-
-def _get_k_start_loc_scratch(device: torch.device, min_size: int) -> torch.Tensor:
-    cap = max(257, 1 << int(math.ceil(math.log2(max(min_size, 2)))))
-    key = (device, cap)
-    buf = _K_START_LOC_SCRATCH.get(key)
-    if buf is None:
-        buf = torch.empty((cap,), dtype=torch.int32, device=device)
-        _K_START_LOC_SCRATCH[key] = buf
-    return buf
-
-
 def build_qsa_metadata_ascend(
     common_attn_metadata: CommonAttentionMetadata,
     token_to_req_buffer: torch.Tensor,
@@ -267,7 +255,8 @@ def build_qsa_metadata_ascend(
     if k_work_metadata_buffer is not None and k_work_metadata_buffer.shape[0] > 0:
         cap = max(request_capacity or num_reqs, num_reqs)
         request_scan_size = max(16, 1 << int(math.ceil(math.log2(max(cap, 2)))))
-        k_start_loc = _get_k_start_loc_scratch(device, num_reqs + 1)
+        # The two kernels share these offsets only within this stream and invocation.
+        k_start_loc = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
         _build_qsa_k_start_loc_kernel[(1,)](
             common_attn_metadata.query_start_loc,
             common_attn_metadata.seq_lens,
