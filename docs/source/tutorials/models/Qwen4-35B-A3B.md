@@ -829,7 +829,7 @@ This section extends the PD separation deployment in [Section 5.2](#52-basic-pd-
 
 **Container and dedicated storage device prerequisites (all platforms):**
 
-Before starting the container for a **new three-tier pool**, prepare a personal configuration directory (`<MEMCACHE_CONFIG_DIR>`) and verify that `<SSD_DEVICE_PATH>` (or `<LOOP_DEVICE>`) is a **dedicated blank block or loop device** with no filesystem signature or mountpoint (never point UBS IO at a system disk or an active pool whose cached data must be preserved):
+Before starting the container for a **new three-tier pool**, prepare a personal configuration directory (`<MEMCACHE_CONFIG_DIR>`) and verify that `<SSD_DEVICE_PATH>` (or `<LOOP_DEVICE>`) is a **dedicated blank block or loop device** with no filesystem signature or mountpoint (never point UBS IO at a system disk or an active pool whose cached data must be preserved). If no spare unmounted physical SSD is available, create a loop block device on an existing SSD filesystem first (`sudo fallocate -l <SIZE_WITH_UNIT> <NEW_BACKING_FILE> && sudo losetup --find --show --direct-io=on <NEW_BACKING_FILE>`):
 
 ```bash
 export MEMCACHE_CONFIG_DIR="<ABSOLUTE_PERSONAL_CONFIG_DIR>"
@@ -1094,6 +1094,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     # Terminal 1: MetaService
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
     export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, pathlib; print(":".join(str(pathlib.Path(next(iter(m.__path__))) / "lib") for m in (memcache_hybrid, memfabric_hybrid)))'):${LD_LIBRARY_PATH:-}"
     python -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
 
     # Terminal 2: Standalone storage provider
@@ -1311,6 +1312,8 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ubsio.mem.size_in_gb = 10
     ubsio.standalone.device_count = 2
     ubsio.standalone.force_new_disk = true
+    ubsio.wcache.evict_water_level = 0
+    ubsio.wcache.disk_evict_water_level = 90
     ```
 
     !!! warning "Dedicated SSD / block device and `force_new_disk`"
@@ -1322,10 +1325,11 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ```bash
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
     export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, pathlib; print(":".join(str(pathlib.Path(next(iter(m.__path__))) / "lib") for m in (memcache_hybrid, memfabric_hybrid)))'):${LD_LIBRARY_PATH:-}"
     python -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    Confirm ports `5017`, `6017`, and `8017` are listening (`ss -lnt | grep -E ':(5017|6017|8017) '`) before starting Prefill and Decode.
+    Confirm ports `5017`, `6017`, and `8017` are listening (`ss -lnt | grep -E ':(5017|6017|8017) '`) before starting Prefill and Decode; once Prefill and Decode finish initializing, confirm both DRAM and SSD capacities (`> 0`) are registered via `curl -fsS --noproxy '*' "http://<LOCAL_SERVICE_IP>:8017/metrics" | grep '^memcache_total_capacity_bytes'`.
 
     **Prefill (950DT W4A8C8, device `2`, TP1 × PP1 × DP1):**
 
