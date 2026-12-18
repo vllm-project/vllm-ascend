@@ -163,3 +163,57 @@ class TestKVCacheOwnerMap(unittest.TestCase):
         self.assertEqual(collect_group_owner_stages(configs, parallel), {})
         attach_group_owner_stages(configs, parallel)
         self.assertTrue(all(config.pp_group_owner_stages == {} for config in configs))
+
+
+def _hisparse_validation_example(self):
+    if self.enabled:
+        if self.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError("HiSparse does not support pipeline parallelism.")
+        if self.parallel_config.decode_context_parallel_size > 1:
+            raise ValueError("HiSparse does not support decode context parallelism.")
+    self.finalized = True
+
+
+class TestHiSparsePipeline(unittest.TestCase):
+    def test_hisparse_pipeline_validation_keeps_other_checks(self):
+        from vllm_ascend.hisparse.pipeline import adapt_pipeline_validation
+
+        adapted = adapt_pipeline_validation(_hisparse_validation_example, lambda config: config.ascend)
+        config = SimpleNamespace(
+            enabled=True,
+            ascend=True,
+            parallel_config=SimpleNamespace(pipeline_parallel_size=2, decode_context_parallel_size=1),
+        )
+        adapted(config)
+        assert config.finalized
+        config.ascend = False
+        with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+            adapted(config)
+        config.ascend = True
+        config.parallel_config.decode_context_parallel_size = 2
+        with self.assertRaisesRegex(ValueError, "decode context parallelism"):
+            adapted(config)
+        with self.assertRaisesRegex(RuntimeError, "Unsupported Core"):
+            adapt_pipeline_validation(self.test_hisparse_pipeline_validation_keeps_other_checks, lambda config: True)
+
+    def test_hisparse_pipeline_intersects_host_ids_without_rebinding_physical_views(self):
+        from vllm_ascend.hisparse.pipeline import plan_pipeline_host_pool
+
+        config = SimpleNamespace(
+            attention_config=SimpleNamespace(hisparse_config=object()),
+            parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+        )
+        workers = [
+            SimpleNamespace(
+                hisparse_host_num_blocks=n, hisparse_shared_host_pool=False, hisparse_host_block_stride=stride
+            )
+            for n, stride in ((29, 128), (29, 128), (17, 256), (17, 256))
+        ]
+        snapshot = deepcopy(workers)
+        scheduler = SimpleNamespace(hisparse_host_num_blocks=29)
+        plan_pipeline_host_pool(config, scheduler, workers)
+        assert scheduler.hisparse_host_num_blocks == 17
+        assert workers == snapshot
+        workers[-1].hisparse_host_num_blocks = None
+        with self.assertRaisesRegex(ValueError, "nonempty Host pool"):
+            plan_pipeline_host_pool(config, scheduler, workers)

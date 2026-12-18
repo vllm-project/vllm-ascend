@@ -84,6 +84,15 @@ else:
         worker = workers[0]
         for field in worker.scheduler_metadata_fields:
             setattr(scheduler, field, getattr(worker, field))
+        if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
+            from vllm_ascend.hisparse.pipeline import plan_pipeline_host_pool
+
+            plan_pipeline_host_pool(vllm_config, scheduler, workers)
         return scheduler, workers
 
+    _plan_kv_cache._ascend_hisparse_pp = True
     _engine_core.plan_kv_cache = _plan_kv_cache
+
+    from vllm_ascend.hisparse.pipeline import install_pipeline_validation
+
+    install_pipeline_validation()

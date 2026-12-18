@@ -843,12 +843,12 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         remote = super()._get_remote_metadata(params)
         if any(pp.hisparse_host_layers for pp in remote.metadata_by_pp_rank.values()):
-            if self.dcp_size != 1 or remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
-                raise ValueError("Layerwise HiSparse Push requires DCP=1 and a single D PP/PCP stage")
+            if self.dcp_size != 1 or remote.dcp_size != 1 or remote.pcp_size != 1:
+                raise ValueError("Layerwise HiSparse Push requires DCP=1 and a single D PCP stage")
             # The base Push worker selects an owning P replica for each D cache
             # and resolves its destination by global layer name. A P pipeline
             # stage contributes only the transfer layers registered on that stage.
-            layers = set(remote.metadata_by_pp_rank[0].layer_names)
+            layers = {name for pp in remote.metadata_by_pp_rank.values() for name in pp.layer_names}
             local_layers = set(self._layer_indices)
             if not local_layers.issubset(layers) or (self.pp_size == 1 and layers != local_layers):
                 raise ValueError("P and D layerwise HiSparse transfer layers differ")

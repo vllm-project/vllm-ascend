@@ -1312,3 +1312,14 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** File: platform/patch_kv_cache_owner_map.py (HiSparse PP) **
+# Target: VllmConfig.__post_init__ and engine.core.plan_kv_cache on Core main.
+# Why: Core rejects HiSparse PP and admits against stage zero's Host capacity.
+# Ascend uses stage-local pools with potentially unequal sizes.
+# How: Adapt only the exact PP guard for the Ascend HiSparse backend, retaining
+# other validation. Intersect scheduler Host IDs across workers; retain local
+# allocations/strides and the existing worker completion quorum.
+# Related PR: no upstream backend capability hook currently exists.
+# Future plan: upstream backend PP capability and stage Host admission hooks,
+# then remove this compatibility adapter. No per-token cost is introduced.
