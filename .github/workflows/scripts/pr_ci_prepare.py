@@ -70,6 +70,35 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "requirements-dev.txt",
         "requirements-lint.txt",
     ),
+    "docs_linkcheck_full": (
+        "docs/requirements-linkcheck.txt",
+        "mkdocs.yml",
+        ".github/workflows/schedule_doc_linkcheck.yaml",
+        ".github/workflows/scripts/check_md_links.py",
+    ),
+    "doc_test": (
+        ".github/workflows/schedule_doc_getting_started_test.yaml",
+        "mkdocs.yml",
+        "docs/source/getting_started/**",
+        "tests/e2e/doctests/**",
+    ),
+    "recipes": (
+        "recipes/**",
+        ".github/workflows/recipes.yml",
+        ".github/workflows/_recipes_validate_ascend.yaml",
+    ),
+    "build_lint": (
+        ".github/workflows/schedule_lint_image_build.yaml",
+        ".github/vllm-main-verified.commit",
+        ".github/workflows/dockerfiles/Dockerfile.lint",
+        "requirements-lint.txt",
+        "requirements-dev.txt",
+        "requirements.txt",
+    ),
+    "build_tools": (
+        ".github/workflows/dockerfiles/dockerfile.tools",
+        ".github/workflows/tools_image_build.yaml",
+    ),
     "src": (
         "vllm_ascend/**",
         "setup.py",
@@ -834,6 +863,15 @@ def cmd_context(output_path: str) -> int:
 
     changed_files = fetch_pr_changed_files(repo, pr_number, token)
     filters = evaluate_path_filters(changed_files)
+    # Use the same decisions for scheduling and the ci-basic verdict. Dispatch
+    # also accepts *-dev, where Recipes and Tools still run independently.
+    pr_ci_branch = base_ref == "main" or glob_match(base_ref, "releases/v*")
+    changed_docs = [path for path in changed_files if glob_match(path, "docs/source/**/*.md")]
+    filters["docs_linkcheck"] = base_ref == "main" and (filters["docs_linkcheck_full"] or bool(changed_docs))
+    filters["doc_test"] &= pr_ci_branch
+    filters["recipes"] &= pr_ci_branch and repo.startswith("vllm-project/")
+    filters["build_lint"] &= pr_ci_branch
+    filters["build_tools"] &= pr_ci_branch
     codeql_entries = codeql_languages(changed_files)
     print(f"Changed files ({len(changed_files)}): filters={filters}, codeql={codeql_entries}")
 
@@ -852,6 +890,9 @@ def cmd_context(output_path: str) -> int:
     )
 
     outputs = {k: str(v).lower() for k, v in filters.items()}
+    if filters["docs_linkcheck"] and not filters["docs_linkcheck_full"]:
+        # The checker ignores deleted paths, including the old side of renames.
+        outputs["changed_docs"] = json.dumps(changed_docs)
     outputs["has_codeql"] = str(bool(codeql_entries)).lower()
     outputs["codeql_matrix"] = json.dumps(codeql_entries, separators=(",", ":"))
     outputs["lint_image"] = resolve_lint_image(base_ref)

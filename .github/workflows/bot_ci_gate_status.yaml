@@ -245,7 +245,7 @@ jobs:
           if state not in ("success", "failure"):
               state = "failure"
           reason = (result.get("reason") or "").strip()
-          description = reason or "lint, selection and CPU UT passed"
+          description = reason or "all required basic checks passed"
           payload = json.dumps({
               "state": state,
               "context": "ci-basic",

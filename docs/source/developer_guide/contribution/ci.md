@@ -8,7 +8,7 @@ One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/
 
 | Mode | When it runs | What it does | Status |
 | --- | --- | --- | --- |
-| `basic` | PR opened or reopened | The lightweight tier: PR title check, secret scan, lint hooks and mypy (`pre-commit`), CodeQL (`codeql`), the coverage recommendation, test selection, and the selected unit tests on CPU (`unit-test`). | `ci-basic` |
+| `basic` | PR opened or reopened | The lightweight tier covers the PR title, secret scan, lint hooks and mypy (`pre-commit`), CodeQL (`codeql`), test recommendation and selection, CPU unit tests (`unit-test`) and [checks selected by path](#documentation-recipe-and-image-checks). | `ci-basic` |
 | `e2e` | `/ci run` | Runs whatever the PR's current labels authorize: the lightweight tier if `ci-basic` is not already green on this commit, plus the precise NPU E2E with `ready-precise`. Dispatches the `a5` and `main2main` modes when those labels are present. | `ci-e2e` |
 | `a5` | `/ci run` with `ready-a5` | The curated A5 tests, independently of the precise suite. | `ci-e2e-a5` |
 | `main2main` | `/ci run` with `main2main` | The full suite on both the verified vLLM main commit and the matched release tag. | `ci-e2e-main2main` |
@@ -52,6 +52,22 @@ A pull request whose only source change is under `tests/ut/` does not need a lab
 Markdown files are excluded, and so are two files that cannot change runtime behavior: the comment catalog in `vllm_ascend/patch/__init__.py` and `tools/collect_contributors.py`.
 
 Adding any other label — for example the `documentation` and `module:*` labels that the bot adds — triggers no workflow at all and leaves the existing statuses untouched.
+
+## Documentation, recipe and image checks
+
+For pull requests targeting `main` or `releases/v*`, PR CI uses the target branch and the full PR diff to select these checks. They run alongside test selection after `pre-commit` passes. No test label is required.
+
+| Check | What triggers it |
+| --- | --- |
+| Docs link check | Only for PRs targeting `main`. CI checks changed Markdown pages under `docs/source/` and scans all pages when `mkdocs.yml`, the checker, its dependencies or its workflow change. |
+| Doc Test | Changes to Getting Started, `mkdocs.yml`, doctests or their workflow select the affected [Quick Start and Installation examples](./testing.md#run-doctest). |
+| Recipes | Changes to `recipes/` or its validation workflows trigger checks with the upstream renderer and Ascend configuration validator. |
+| Lint Image Build | Changes to the lint Dockerfile, workflow, requirements or verified vLLM commit trigger a build. |
+| Tools Image Build | Changes to the tools Dockerfile or workflow trigger builds for AMD64 and ARM64. |
+
+Each selected check must succeed for `ci-basic` to pass. A failed, cancelled, skipped or missing check blocks `ci-gate`. After a push, comment `/ci run` to check the new commit. The A5 and main2main suites reuse the `ci-basic` result.
+
+On other target branches, Recipes and Tools Image Build still run as standalone workflows for matching changes. PR builds do not publish images.
 
 ## How tests are selected
 
@@ -136,10 +152,10 @@ Workflows with a native cron trigger:
 
 | Workflow | Additional triggers |
 | --- | --- |
-| `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
+| `schedule_doc_linkcheck.yaml` | `workflow_call` from PR CI, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
-| `schedule_lint_image_build.yaml` | `create` (release branches), `pull_request`, `workflow_dispatch`, `push` |
+| `schedule_lint_image_build.yaml` | `create` (release branches), `workflow_call` from PR CI, `workflow_dispatch`, `push` |
 | `schedule_stale_manage.yaml` | `issue_comment` |
 
 Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
@@ -147,7 +163,7 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 | Workflow | Additional triggers |
 | --- | --- |
 | `schedule_daily_test.yaml` | `repository_dispatch` |
-| `schedule_doc_getting_started_test.yaml` | PR path filter |
+| `schedule_doc_getting_started_test.yaml` | `workflow_call` from PR CI |
 | `schedule_e2e_test.yaml` | - |
 | `schedule_image_build_and_push.yaml` | PR label, `push` |
 | `schedule_main2main.yaml` | - |

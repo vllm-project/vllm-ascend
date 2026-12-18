@@ -1,33 +1,28 @@
 # Ascend recipe configuration checks
 
 These CPU-only checks run after the official renderer's recipe validation.
-The official reusable workflow retains ownership, schema and API validation; this
-tool checks effective Ascend installation and serving settings. It never
+The official renderer validates ownership, schema and API output. This tool
+checks effective Ascend installation and serving settings. It never
 executes recipe shell commands, pulls serving images, or loads model weights.
 
 ## CI flow
 
-The original `validate` job keeps calling
-`vllm-project/recipes/.github/workflows/validate-recipes.yml@main` with its
-existing inputs. A separate `Ascend configuration` CPU job has `needs: validate`
-and calls the local `.github/workflows/_recipes_validate_ascend.yaml` reusable
-workflow only after the official check succeeds. The entry workflow contains
-only orchestration; checkout, setup, lint/tests, checks and upload live in the
-local reusable workflow. Changes to either workflow trigger the recipe check.
-No upstream changes or copies
-of the official workflow steps are needed in that original job.
+Changes to `recipes/`, `recipes.yml` or `_recipes_validate_ascend.yaml` select
+the recipe checks. The target branch determines how CI tests the proposed merge.
 
-The additional job checks out the PR merge revision, target revision and
-`vllm-project/recipes@main`, installs its own renderer dependencies, then runs
-JavaScript syntax checks, ESLint, tests and Ascend configuration checks. Jobs
-do not share a filesystem: the downstream job prepares its own source cache.
-Within that job, candidate and baseline use the same renderer and source pins.
-The baseline is the merge revision's first parent, so changes already merged
-into the target branch are not mistaken for new errors from the PR.
-Both jobs independently resolve renderer main, so the report records the exact
-downstream SHA rather than claiming it must match the earlier job's SHA.
-Checkouts do not persist credentials, contents permission is read-only, and no
-NPU runner is requested.
+- On `main` and `releases/v*`, PR CI passes the PR head and base commits to
+  `_recipes_validate_ascend.yaml`. It merges the two revisions locally, uses
+  the base commit as the baseline and runs the official `validate-source.mjs`
+  with the same renderer checkout used for the Ascend checks.
+- On other branches, `recipes.yml` first calls the official
+  `vllm-project/recipes/.github/workflows/validate-recipes.yml@main` workflow.
+  After it passes, `_recipes_validate_ascend.yaml` checks the GitHub merge
+  revision against its first parent using a separate renderer checkout.
+
+The Ascend job runs JavaScript syntax checks, ESLint, tests and configuration
+checks. It uses the same renderer and source pins for the candidate and
+baseline and records the exact renderer commit in the report. Checkouts
+do not persist credentials and contents permission is read-only.
 
 The checker invokes the renderer's `sync-sources.mjs` and strict
 `assemble-content.mjs` in temporary channels. Both candidate and baseline use
@@ -162,6 +157,5 @@ JSON and Markdown reports contain renderer/source provenance, input hashes,
 generated worker argv/env, findings and skipped combinations. The Actions
 summary shows at most 40 findings; the artifact contains the full report.
 Input/tool failures also write a failure report when `--report` is supplied.
-The workflow does not create or update branch-protection requirements. The
-existing reusable check is preserved; requiring the new Ascend check is a
-separate repository setting.
+For PRs targeting `main` or `releases/v*`, a failed recipe check blocks
+`ci-basic` and therefore `ci-gate`.

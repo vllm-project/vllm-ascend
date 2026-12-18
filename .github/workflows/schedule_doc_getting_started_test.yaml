@@ -31,16 +31,18 @@ on:
         required: false
         type: string
         default: ''
-  # Path filtering starts planning; the helper then selects affected marked blocks.
-  pull_request:
-    branches:
-      - main
-      - 'releases/v*'
-    paths:
-      - '.github/workflows/schedule_doc_getting_started_test.yaml'
-      - 'mkdocs.yml'
-      - 'docs/source/getting_started/**'
-      - 'tests/e2e/doctests/**'
+  # pr_test.yaml filters PR paths; the planner selects affected marked blocks.
+  workflow_call:
+    inputs:
+      head_sha:
+        type: string
+        required: true
+      base_sha:
+        type: string
+        required: true
+      pr_number:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -54,7 +56,7 @@ defaults:
     shell: bash -el {0}
 
 concurrency:
-  group: doctest-${{ github.workflow }}-${{ github.ref }}
+  group: doctest-${{ inputs.pr_number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -75,13 +77,13 @@ jobs:
         with:
           # Selection needs both Git histories; image planning uses the checked-out head.
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.head_sha || github.sha }}
+          persist-credentials: false
 
       - name: Build doctest plan
         env:
-          DOCTEST_EVENT_NAME: ${{ github.event_name }}
-          DOCTEST_BASE_REF: ${{ github.event.pull_request.base.sha }}
-          DOCTEST_HEAD_REF: ${{ github.event.pull_request.head.sha }}
+          DOCTEST_BASE_REF: ${{ inputs.base_sha }}
+          DOCTEST_HEAD_REF: ${{ inputs.head_sha }}
           DOCTEST_QUICKSTART_DEVICES: ${{ inputs.quickstart_devices }}
           DOCTEST_INSTALLATION_METHODS: ${{ inputs.installation_methods }}
         run: |
@@ -93,7 +95,7 @@ jobs:
             --installation-image-repository "${INSTALLATION_IMAGE_REPOSITORY}"
           )
           # PRs use diff selection; manual runs use the selected input values.
-          if [[ "${DOCTEST_EVENT_NAME}" == "pull_request" ]]; then
+          if [[ -n "${DOCTEST_HEAD_REF}" ]]; then
             args+=(
               --base "${DOCTEST_BASE_REF}"
               --head "${DOCTEST_HEAD_REF}"
@@ -151,7 +153,8 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.head_sha || github.sha }}
+          persist-credentials: false
 
       - name: Show test environment
         run: |
@@ -184,7 +187,8 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.head_sha || github.sha }}
+          persist-credentials: false
 
       - name: Show test environment
         run: |

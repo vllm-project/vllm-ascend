@@ -75,10 +75,12 @@ Keep shared metadata in the base recipe and schema/command-builder changes
 in the renderer. Link to [model tutorials](../docs/source/tutorials/models)
 for deployment details and record actual hardware validation for new settings.
 
-The `Recipes` PR check calls the renderer's reusable
-`validate-recipes.yml@main` workflow with `source: vllm-ascend` and
-`path: recipes`. It uses the workflow's default `renderer-ref: main`, so
-validation follows the renderer that publishes recipes.vllm.ai.
+For PRs targeting `main` or `releases/v*`, PR CI runs the `Recipes` check
+when recipes or their validation workflows change. After pushing new commits,
+comment `/ci run` to validate them. The check runs `validate-source.mjs` from
+`vllm-project/recipes@main` against the proposed merge. On other target
+branches, the standalone `Recipes` workflow calls the renderer's reusable
+`validate-recipes.yml@main` workflow.
 
 Once the Ascend source is registered, the validator replaces it with the
 recipes under review, checks ownership, Huawei scope, conflicts and orphaned
@@ -101,9 +103,8 @@ Use a disposable checkout because the validator writes and removes
 `.content/validate`. Clear inherited `RECIPES_*` overrides when reproducing CI.
 Static validation does not establish NPU correctness or performance.
 
-The subsequent `Ascend configuration` job checks effective NPU installation and
-serving settings against the PR target branch through the local
-`_recipes_validate_ascend.yaml` reusable workflow. See the [checker guide](tools/README.md)
+After renderer validation, `_recipes_validate_ascend.yaml` checks effective NPU
+installation and serving settings against the PR target branch. See the [checker guide](tools/README.md)
 for its rules, baseline policy, local commands and coverage limits.
 
 ## Pull request previews

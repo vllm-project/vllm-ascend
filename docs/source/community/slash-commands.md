@@ -25,7 +25,7 @@ Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically 
 
 > Only test paths under `tests/e2e/pull_request/` are supported. Tests in `tests/e2e/nightly/`, `tests/e2e/models/`, or `tests/e2e/doctests/` are not accepted by `/ci e2e`. Use `/ci nightly` for nightly tests.
 
-For doctests, run the **Doc Test** workflow manually in GitHub Actions, or let a relevant PR change trigger it automatically. See [Run doctest](../developer_guide/contribution/testing.md#run-doctest) for supported cases and local commands.
+PR CI selects **Doc Test** for relevant changes. After pushing a new commit, comment `/ci run` to test it. You can also run **Doc Test** manually in GitHub Actions. See [Run doctest](../developer_guide/contribution/testing.md#run-doctest) for supported cases and local commands.
 
 Tests are run against both the community vLLM version and the latest release.
 
@@ -203,7 +203,7 @@ To run nightly tests on top of the presmoke images, add the nightly-only `--pres
 
 ### /ci weekly
 
-Trigger specific weekly test cases. The syntax for test case names and the `--branch`, `--aop_enabled`, and `--vllm-ref` options is the same as `/ci nightly`; see the [`/ci nightly`](#nightly) section for that syntax. `--log-path` and `--profile` are not supported by `/ci weekly`. The differences:
+Trigger specific weekly test cases. See [`/ci nightly`](#ci-nightly) for the syntax of test case names and the `--branch`, `--aop_enabled`, and `--vllm-ref` options. `/ci weekly` does not support `--log-path` or `--profile`.
 
 | `/ci nightly` | `/ci weekly` |
 |---|---|
@@ -294,11 +294,12 @@ Test the **latest** commit of this PR with the `PR CI` workflow. Pushing new
 commits does not start CI on its own (the commit then has no `ci-gate` status and the
 PR stays blocked), so use `/ci run` when the PR is ready.
 
-Unlike `/ci rerun`, which only retries jobs that already failed inside an existing run,
-`/ci run` starts a fresh suite run against the current head commit. The suite scope
-follows the labels the PR currently carries: without any of them only the lightweight
-tier (`pre-commit` + `codeql` + `unit-test`, skipped when `ci-basic` is already green on this commit)
-runs; `ready-precise` adds the precise NPU E2E; `ready-a5` additionally dispatches the A5 suite;
+`/ci run` starts a fresh run. Use `/ci rerun` to retry failed jobs on the same commit.
+Without a test label, `/ci run` starts only the lightweight tier. This includes
+`pre-commit`, CodeQL, selected unit tests and any [documentation, recipe or image checks](../developer_guide/contribution/ci.md#documentation-recipe-and-image-checks)
+that apply to the PR. CI skips this tier when `ci-basic` has already passed on the current commit.
+
+`ready-precise` adds the precise NPU E2E suite. `ready-a5` additionally dispatches the A5 suite.
 `main2main` dispatches the full dual-vLLM suite instead of the precise one. Each mode writes
 its own commit status, and the `ci-gate` bot aggregates them.
 
@@ -410,10 +411,8 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 
 | Cancelled | Not cancelled |
 |---|---|
-| `pr_test.yaml` (`PR CI`) — the basic mode and the `/ci run`-triggered suites | `/ci e2e` command runs |
-| `schedule_doc_getting_started_test.yaml` | `/ci rerun` command runs |
-| `schedule_doc_linkcheck.yaml` | `/ci nightly` / `/ci weekly` command runs |
-| `schedule_image_build_and_push.yaml` (if labeled) | Downstream nightly/weekly test workflows |
+| `pr_test.yaml` (`PR CI`) in all modes, including its documentation, recipe and image checks | `/ci e2e` and `/ci rerun` command handlers |
+| `schedule_image_build_and_push.yaml` (if labeled) | `/ci nightly` and `/ci weekly` command runs and their downstream workflows |
 
 **Examples:**
 

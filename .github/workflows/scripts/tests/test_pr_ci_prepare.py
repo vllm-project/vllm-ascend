@@ -451,6 +451,43 @@ class TestPrCiPrepare(unittest.TestCase):
             prep.write_gate_pending("o/r", "abc", "https://example/run/1", "gh-tok")
         self.assertEqual(methods2, ["GET", "PATCH", "POST"])
 
+    def test_cmd_context_selects_basic_checks_for_the_pr_target(self) -> None:
+        repo = "vllm-project/vllm-ascend"
+        guide = "docs/source/getting_started/quick_start.md"
+        tools = ".github/workflows/dockerfiles/dockerfile.tools"
+        mixed = [guide, "recipes/config.yaml", "requirements-dev.txt", tools]
+        checks = {"docs_linkcheck", "doc_test", "recipes", "build_lint", "build_tools"}
+        cases = [
+            (repo, "main", ["README.md"], set(), []),
+            (repo, "main", ["docs/source/index.md"], {"docs_linkcheck"}, ["docs/source/index.md"]),
+            (repo, "main", [".github/workflows/scripts/check_md_links.py"], {"docs_linkcheck"}, []),
+            (repo, "main", [guide, "mkdocs.yml"], {"docs_linkcheck", "doc_test"}, []),
+            (repo, "main", mixed, checks, [guide]),
+            (repo, "releases/v0.35.0", mixed, checks - {"docs_linkcheck"}, []),
+            (repo, "feature-dev", mixed, set(), []),
+            ("fork/vllm-ascend", "main", ["recipes/config.yaml", tools], {"build_tools"}, []),
+        ]
+        for repository, branch, files, selected, pages in cases:
+            env = {
+                "GITHUB_REPOSITORY": repository,
+                "GH_TOKEN": "tok",
+                "PR_NUMBER": "42",
+                "HEAD_SHA": "abc1234",
+                "BASE_REF": branch,
+                "PR_TITLE": "[CI] test",
+            }
+            with (
+                self.subTest(repository=repository, branch=branch, files=files),
+                mock.patch.object(prep, "fetch_pr_changed_files", return_value=files),
+                mock.patch.object(prep, "fetch_repo_file_text", side_effect=["v0.19.0", "ebf0f0c0"]),
+            ):
+                rc, out = self._run_cmd(prep.cmd_context, env)
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    {key: out[key] for key in checks}, {key: str(key in selected).lower() for key in checks}
+                )
+                self.assertEqual(out.get("changed_docs", ""), json.dumps(pages) if pages else "")
+
     def test_cmd_context_validates_title_and_falls_back_to_base_repo(self) -> None:
         base_env = {
             "GITHUB_REPOSITORY": "o/r",

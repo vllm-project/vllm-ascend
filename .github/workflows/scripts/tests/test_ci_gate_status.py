@@ -13,8 +13,13 @@ update these cases explicitly.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+
 import ci_gate_status as cgs
 import pytest
+import yaml
 
 
 def suite(state: str, reason: str = "") -> cgs.SuiteInput:
@@ -40,6 +45,50 @@ def source_facts(**overrides) -> dict:
     }
     facts.update(overrides)
     return facts
+
+
+@pytest.mark.parametrize(
+    "mode, overrides, expected_state, expected_reason",
+    [
+        ("basic", {"DOCS_LINKCHECK_REQUIRED": "true", "DOCS_LINKCHECK_RESULT": "success"}, "success", ""),
+        ("basic", {"DOC_TEST_REQUIRED": "true", "DOC_TEST_RESULT": "cancelled"}, "failure", "Doc Test"),
+        ("basic", {"RECIPES_REQUIRED": "true", "RECIPES_RESULT": "skipped"}, "failure", "Recipes"),
+        ("basic", {"BUILD_LINT_REQUIRED": "true"}, "failure", "Lint Image Build"),
+        ("basic", {"BUILD_TOOLS_REQUIRED": ""}, "failure", "Missing or invalid path selection"),
+        ("e2e", {"BUILD_TOOLS_REQUIRED": "true", "BUILD_TOOLS_RESULT": "failure"}, "failure", "Tools Image Build"),
+        (
+            "e2e",
+            {"HAS_MAIN2MAIN": "true", "SELECT_RESULT": "skipped", "RECIPES_REQUIRED": "true"},
+            "failure",
+            "Recipes",
+        ),
+        ("e2e", {"BASIC_MISSING": "false", "RECIPES_REQUIRED": "true", "HAS_READY_PRECISE": "true"}, "success", ""),
+    ],
+)
+def test_basic_path_checks(tmp_path, mode, overrides, expected_state, expected_reason):
+    # Exercise the actual verdict step for both the initial run and /ci run.
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[2] / "pr_test.yaml").read_text())
+    steps = workflow["jobs"]["publish-suite-status"]["steps"]
+    verdict = next(step for step in steps if step.get("id") == "verdict")
+    env = {
+        "PATH": str(Path(sys.executable).parent),
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "MODE": mode,
+        "BASIC_MISSING": "true",
+        "PREPARE_RESULT": "success",
+        "PRE_COMMIT_RESULT": "success",
+        "SELECT_RESULT": "success",
+        **{key: "false" for key in verdict["env"] if key.endswith("_REQUIRED")},
+        **overrides,
+    }
+    subprocess.run(["/bin/bash", "-ec", verdict["run"]], env=env, check=True)
+    result = dict(line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines())
+    if mode == "e2e":
+        assert result["tier_ran"] == env["BASIC_MISSING"]
+    prefix = "tier_" if result.get("tier_ran") == "true" else ""
+    assert result[f"{prefix}state"] == expected_state
+    reason = result[f"{prefix}reason"]
+    assert expected_reason in reason if expected_reason else reason == ""
 
 
 class TestRequiredSuites:

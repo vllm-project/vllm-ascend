@@ -37,6 +37,8 @@ name: PR CI
 #            title check, API path filters, CodeQL langs, lint image, vLLM refs,
 #            immediate a5/m2m fan-out)
 #     ├─> pre-commit             (basic, or e2e when ci-basic is not green)
+#     │     └─> docs-linkcheck, doc-test, recipes, build-lint, build-tools
+#     │                          (only for matching paths and target branches)
 #     ├─> codeql                 (basic, or e2e when ci-basic is not green; skipped on docs-only)
 #     ├─> select-tests           (all modes; includes precision-test@v1.1.5 canary in basic)
 #     │     ├─> unit-test
@@ -118,6 +120,12 @@ jobs:
       ci_pipeline_logic: ${{ steps.ctx.outputs.ci_pipeline_logic }}
       ut_relevant: ${{ steps.ctx.outputs.ut_relevant }}
       lint_tracker: ${{ steps.ctx.outputs.lint_tracker }}
+      docs_linkcheck: ${{ steps.ctx.outputs.docs_linkcheck }}
+      changed_docs: ${{ steps.ctx.outputs.changed_docs }}
+      doc_test: ${{ steps.ctx.outputs.doc_test }}
+      recipes: ${{ steps.ctx.outputs.recipes }}
+      build_lint: ${{ steps.ctx.outputs.build_lint }}
+      build_tools: ${{ steps.ctx.outputs.build_tools }}
       vllm_ref: ${{ steps.ctx.outputs.vllm_ref }}
       target: ${{ steps.ctx.outputs.target }}
       vllm_versions: ${{ steps.ctx.outputs.vllm_versions }}
@@ -366,6 +374,56 @@ jobs:
           export PYTHONPATH
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 .github/workflows/scripts/run_mypy_parallel.py
+
+  # The default success() condition skips these checks whenever pre-commit
+  # fails or is skipped (e.g. /ci run reusing a green ci-basic).
+  docs-linkcheck:
+    name: Docs link check
+    needs: [prepare, pre-commit]
+    if: needs.prepare.outputs.docs_linkcheck == 'true'
+    uses: ./.github/workflows/schedule_doc_linkcheck.yaml
+    with:
+      head_sha: ${{ needs.prepare.outputs.head_sha }}
+      pr_number: ${{ needs.prepare.outputs.pr_number }}
+      changed_docs: ${{ needs.prepare.outputs.changed_docs }}
+
+  doc-test:
+    name: Doc Test
+    needs: [prepare, pre-commit]
+    if: needs.prepare.outputs.doc_test == 'true'
+    uses: ./.github/workflows/schedule_doc_getting_started_test.yaml
+    with:
+      head_sha: ${{ needs.prepare.outputs.head_sha }}
+      base_sha: ${{ needs.prepare.outputs.base_sha }}
+      pr_number: ${{ needs.prepare.outputs.pr_number }}
+
+  recipes:
+    name: Recipes
+    needs: [prepare, pre-commit]
+    if: needs.prepare.outputs.recipes == 'true'
+    uses: ./.github/workflows/_recipes_validate_ascend.yaml
+    with:
+      head_sha: ${{ needs.prepare.outputs.head_sha }}
+      base_sha: ${{ needs.prepare.outputs.base_sha }}
+
+  build-lint:
+    name: Lint Image Build
+    needs: [prepare, pre-commit]
+    if: needs.prepare.outputs.build_lint == 'true'
+    uses: ./.github/workflows/schedule_lint_image_build.yaml
+    with:
+      head_sha: ${{ needs.prepare.outputs.head_sha }}
+      base_ref: ${{ needs.prepare.outputs.base_ref }}
+      pr_number: ${{ needs.prepare.outputs.pr_number }}
+
+  build-tools:
+    name: Tools Image Build
+    needs: [prepare, pre-commit]
+    if: needs.prepare.outputs.build_tools == 'true'
+    uses: ./.github/workflows/tools_image_build.yaml
+    with:
+      head_sha: ${{ needs.prepare.outputs.head_sha }}
+      pr_number: ${{ needs.prepare.outputs.pr_number }}
 
   codeql:
     # Shift-left CodeQL scanning in parallel with pre-commit (PR #26298).
@@ -853,7 +911,19 @@ jobs:
 
   publish-suite-status:
     name: Publish suite status
-    needs: [prepare, pre-commit, codeql, select-tests, unit-test, end-to-end-test, end-to-end-test-upstream]
+    needs:
+      - prepare
+      - pre-commit
+      - docs-linkcheck
+      - doc-test
+      - recipes
+      - build-lint
+      - build-tools
+      - codeql
+      - select-tests
+      - unit-test
+      - end-to-end-test
+      - end-to-end-test-upstream
     if: ${{ always() && !cancelled() && needs.prepare.outputs.proceed == 'true' }}
     permissions:
       contents: read
@@ -872,6 +942,16 @@ jobs:
           PRECISE_SKIP: ${{ needs.prepare.outputs.precise_skip }}
           HAS_CODEQL: ${{ needs.prepare.outputs.has_codeql }}
           PRE_COMMIT_RESULT: ${{ needs.pre-commit.result }}
+          DOCS_LINKCHECK_REQUIRED: ${{ needs.prepare.outputs.docs_linkcheck }}
+          DOCS_LINKCHECK_RESULT: ${{ needs.docs-linkcheck.result }}
+          DOC_TEST_REQUIRED: ${{ needs.prepare.outputs.doc_test }}
+          DOC_TEST_RESULT: ${{ needs.doc-test.result }}
+          RECIPES_REQUIRED: ${{ needs.prepare.outputs.recipes }}
+          RECIPES_RESULT: ${{ needs.recipes.result }}
+          BUILD_LINT_REQUIRED: ${{ needs.prepare.outputs.build_lint }}
+          BUILD_LINT_RESULT: ${{ needs.build-lint.result }}
+          BUILD_TOOLS_REQUIRED: ${{ needs.prepare.outputs.build_tools }}
+          BUILD_TOOLS_RESULT: ${{ needs.build-tools.result }}
           CODEQL_RESULT: ${{ needs.codeql.result }}
           SELECT_RESULT: ${{ needs.select-tests.result }}
           SELECTION_SOURCE: ${{ needs.select-tests.outputs.source }}
@@ -898,56 +978,48 @@ jobs:
           mode = env("MODE")
           prep = env("PREPARE_RESULT")
 
-          if mode == "basic":
-              for name, result in (
-                  ("prepare", prep),
-                  ("pre-commit", env("PRE_COMMIT_RESULT")),
-                  ("select-tests", env("SELECT_RESULT")),
-              ):
+          if mode == "basic" or (mode == "e2e" and env("BASIC_MISSING") == "true"):
+              for name, result in (("prepare", prep), ("pre-commit", env("PRE_COMMIT_RESULT"))):
                   if result != "success":
                       problems.append(f"{name} ended as '{result}'")
               if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") != "success":
                   problems.append(f"codeql ended as '{env('CODEQL_RESULT')}'")
-              if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
-                  env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
-              ):
-                  problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
-              if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
-                  problems.append("The CI pipeline smoke selection produced no unit tests.")
-              coverage_errors = env("COVERAGE_CONFIG_ERRORS")
-              if coverage_errors:
-                  problems.append(coverage_errors.splitlines()[0])
+              if env("PRE_COMMIT_RESULT") == "success":
+                  for key, name in (
+                      ("DOCS_LINKCHECK", "Docs link check"),
+                      ("DOC_TEST", "Doc Test"),
+                      ("RECIPES", "Recipes"),
+                      ("BUILD_LINT", "Lint Image Build"),
+                      ("BUILD_TOOLS", "Tools Image Build"),
+                  ):
+                      required = env(f"{key}_REQUIRED")
+                      result = env(f"{key}_RESULT")
+                      if required == "true" and result != "success":
+                          problems.append(f"{name} ended as '{result}', expected 'success'")
+                      elif required not in ("true", "false"):
+                          problems.append(f"Missing or invalid path selection for {name}")
+              # A main2main dispatch runs selection and UT in its own suite.
+              if mode == "basic" or env("HAS_MAIN2MAIN") != "true":
+                  if env("SELECT_RESULT") != "success":
+                      problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
+                  if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
+                      env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
+                  ):
+                      problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
+                  if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
+                      problems.append("The CI pipeline smoke selection produced no unit tests.")
+                  coverage_errors = env("COVERAGE_CONFIG_ERRORS")
+                  if coverage_errors:
+                      problems.append(coverage_errors.splitlines()[0])
+
+          if mode == "basic":
               emit("state", "failure" if problems else "success")
               emit("reason", "; ".join(problems)[:3500])
-              emit("description", "; ".join(problems)[:120] if problems else "lint, selection and CPU UT passed")
+              emit("description", "; ".join(problems)[:120] if problems else "all required basic checks passed")
               emit("status_context", "ci-basic")
 
           elif mode == "e2e":
-              tier_ok = True
-              if env("BASIC_MISSING") == "true":
-                  for name, result in (("prepare", prep), ("pre-commit", env("PRE_COMMIT_RESULT"))):
-                      if result != "success":
-                          tier_ok = False
-                          problems.append(f"{name} ended as '{result}'")
-                  if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") != "success":
-                      tier_ok = False
-                      problems.append(f"codeql ended as '{env('CODEQL_RESULT')}'")
-                  if env("HAS_MAIN2MAIN") != "true":
-                      if env("SELECT_RESULT") != "success":
-                          tier_ok = False
-                          problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
-                      if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
-                          env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
-                      ):
-                          tier_ok = False
-                          problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
-                      if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
-                          tier_ok = False
-                          problems.append("The CI pipeline smoke selection produced no unit tests.")
-                      coverage_errors = env("COVERAGE_CONFIG_ERRORS")
-                      if coverage_errors:
-                          tier_ok = False
-                          problems.append(coverage_errors.splitlines()[0])
+              tier_ok = not problems
               emit("tier_ran", "true" if env("BASIC_MISSING") == "true" else "false")
               emit("tier_state", "success" if tier_ok else "failure")
               emit("tier_reason", "; ".join(problems)[:3500] if not tier_ok else "")
@@ -1052,11 +1124,14 @@ jobs:
           PY
 
       - name: Package suite result artifact
-        if: ${{ always() && steps.verdict.outputs.state != '' }}
+        # A /ci run that only rebuilds ci-basic has no precise E2E result.
+        # Keep its failure reason available to the ci-gate report.
+        id: package
+        if: ${{ always() && (steps.verdict.outputs.state != '' || steps.verdict.outputs.tier_state == 'failure') }}
         env:
-          STATUS_CONTEXT: ${{ steps.verdict.outputs.status_context }}
-          STATE: ${{ steps.verdict.outputs.state }}
-          REASON: ${{ steps.verdict.outputs.reason }}
+          STATUS_CONTEXT: ${{ steps.verdict.outputs.tier_state == 'failure' && 'ci-basic' || steps.verdict.outputs.status_context }}
+          STATE: ${{ steps.verdict.outputs.state || steps.verdict.outputs.tier_state }}
+          REASON: ${{ steps.verdict.outputs.tier_reason || steps.verdict.outputs.reason }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
         run: |
@@ -1078,7 +1153,7 @@ jobs:
           PY
 
       - name: Upload suite result artifact
-        if: ${{ always() && steps.verdict.outputs.state != '' }}
+        if: ${{ always() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: ci-gate-result-${{ github.run_id }}
@@ -1259,9 +1334,11 @@ jobs:
           retention-days: 14
 
       - name: Fail job when basic suite failed
-        if: ${{ always() && needs.prepare.outputs.mode == 'basic' && steps.verdict.outputs.state == 'failure' }}
+        if: >-
+          ${{ always() && (steps.verdict.outputs.tier_state == 'failure' ||
+              (needs.prepare.outputs.mode == 'basic' && steps.verdict.outputs.state == 'failure')) }}
         env:
-          DESCRIPTION: ${{ steps.verdict.outputs.description }}
+          DESCRIPTION: ${{ steps.verdict.outputs.tier_reason || steps.verdict.outputs.description }}
         run: |
           echo "::error::ci-basic failed: $DESCRIPTION"
           exit 1

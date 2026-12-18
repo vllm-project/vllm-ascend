@@ -4,7 +4,17 @@
 name: Image Build Tools
 
 on:
+  workflow_call:
+    inputs:
+      head_sha:
+        type: string
+        required: true
+      pr_number:
+        type: string
+        required: true
+  # Keep standalone checks only on branches outside pr_test.yaml.
   pull_request:
+    branches-ignore: [main, 'releases/v*']
     paths:
       - '.github/workflows/dockerfiles/dockerfile.tools'
       - '.github/workflows/tools_image_build.yaml'
@@ -20,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: tools-image-${{ github.event_name == 'workflow_dispatch' && 'publish' || github.ref }}
+  group: tools-image-${{ inputs.pr_number || github.event_name == 'workflow_dispatch' && 'publish' || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -35,6 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.head_sha }}
           persist-credentials: false
 
       - name: Validate image tag
@@ -69,7 +80,8 @@ jobs:
           push: ${{ github.event_name == 'workflow_dispatch' }}
           provenance: false
           cache-from: type=gha,scope=tools
-          cache-to: type=gha,mode=max,scope=tools
+          # Dispatched PR runs use the default branch's cache namespace.
+          cache-to: ${{ github.event_name != 'repository_dispatch' && 'type=gha,mode=max,scope=tools' || '' }}
           labels: |
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ inputs.head_sha || github.sha }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

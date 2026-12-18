@@ -4,7 +4,9 @@ name: Recipes
 # renderer code from main, matching the renderer that publishes recipes.vllm.ai.
 
 on:
+  # PR CI runs both validators on its pinned snapshot for main and releases.
   pull_request:
+    branches-ignore: [main, 'releases/v*']
     paths:
       - 'recipes/**'
       - '.github/workflows/recipes.yml'
