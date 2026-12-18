@@ -176,9 +176,9 @@ def _hisparse_validation_example(self):
 
 class TestHiSparsePipeline(unittest.TestCase):
     def test_hisparse_pipeline_validation_keeps_other_checks(self):
-        from vllm_ascend.hisparse.pipeline import adapt_pipeline_validation
+        from vllm_ascend.hisparse.pipeline import adapt_pipeline_validation, wrap_pipeline_validation
 
-        adapted = adapt_pipeline_validation(_hisparse_validation_example, lambda config: config.ascend)
+        adapted = wrap_pipeline_validation(_hisparse_validation_example, lambda config: config.ascend)
         config = SimpleNamespace(
             enabled=True,
             ascend=True,
@@ -195,6 +195,14 @@ class TestHiSparsePipeline(unittest.TestCase):
             adapted(config)
         with self.assertRaisesRegex(RuntimeError, "Unsupported Core"):
             adapt_pipeline_validation(self.test_hisparse_pipeline_validation_keeps_other_checks, lambda config: True)
+
+        # Unknown Core versions must not break ordinary or single-stage configs.
+        ordinary = wrap_pipeline_validation(lambda config: 42, lambda config: config.ascend)
+        config.ascend = False
+        self.assertEqual(ordinary(config), 42)
+        config.ascend = True
+        config.parallel_config.pipeline_parallel_size = 1
+        self.assertEqual(ordinary(config), 42)
 
     def test_hisparse_pipeline_intersects_host_ids_without_rebinding_physical_views(self):
         from vllm_ascend.hisparse.pipeline import plan_pipeline_host_pool
