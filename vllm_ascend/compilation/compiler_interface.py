@@ -21,6 +21,7 @@ import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, cast
+from unittest.mock import patch
 
 import torch
 import torch.fx as fx
@@ -158,6 +159,46 @@ def _configure_backend(
             )
 
 
+def _save_compiled_graph(compiled_gm: Any, cache_path: str) -> None:
+    py_code = compiled_gm.get_code()
+    if not py_code:
+        return
+
+    # Triton kernel_side_table indices are process-local and cannot be reused after a restart.
+    if "triton_kernel_wrapper" in py_code:
+        logger.info(
+            "Skipping npugraph_ex cache for graph containing Triton kernels "
+            "(kernel_side_table indices are process-local): %s",
+            cache_path,
+        )
+        return
+
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    with open(cache_path, "w") as f:
+        f.write(py_code)
+    logger.info("Saved compiled graph to cache: %s", cache_path)
+
+
+@contextmanager
+def _patch_compiled_graph_cache(cache_path: str | None) -> Iterator[None]:
+    """Scope the cache path to this compilation, even if the backend raises."""
+    if not cache_path:
+        yield
+        return
+
+    import npugraph_ex.npu_fx_compiler as nfx
+
+    original = nfx._NpuFxCompiler._get_compiled_gm
+
+    def patched_get_compiled_gm(self, graph: fx.GraphModule, example_inputs: list[Any]) -> Any:
+        compiled_gm = original(self, graph, example_inputs)
+        _save_compiled_graph(compiled_gm, cache_path)
+        return compiled_gm
+
+    with patch.object(nfx._NpuFxCompiler, "_get_compiled_gm", patched_get_compiled_gm):
+        yield
+
+
 @_without_aot_autograd_cache()
 def npugraph_ex_compile(
     graph: fx.GraphModule,
@@ -185,41 +226,14 @@ def npugraph_ex_compile(
         _configure_backend(
             config, ascend_compilation_config, vllm_config, process_kwargs_options=_process_kwargs_options
         )
-        import npugraph_ex.npu_fx_compiler as nfx
 
-        _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm
-
-        def patched_get_compiled_gm(self, graph, example_inputs):
-            compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
-            if cache_path:
-                py_code = compiled_gm.get_code()
-                if py_code:
-                    # Triton kernel indices (kernel_side_table) are registered in-process
-                    # at compile time and are not serializable across process boundaries.
-                    # Graphs containing triton_kernel_wrapper calls must not be cached,
-                    # because loading the py_code in a new process will hit an
-                    # AssertionError in kernel_side_table.get_kernel().
-                    if "triton_kernel_wrapper" in py_code:
-                        logger.info(
-                            "Skipping npugraph_ex cache for graph containing Triton kernels "
-                            "(kernel_side_table indices are process-local): %s",
-                            cache_path,
-                        )
-                    else:
-                        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-                        with open(cache_path, "w") as f:
-                            f.write(py_code)
-                        logger.info("Saved compiled graph to cache: %s", cache_path)
-            return compiled_gm
-
-        nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
-        backend = nge.get_npu_backend(compiler_config=config)
-        # torch.compile requires the output of the fx graph to be a tuple
-        if not graph_returns_tuple(graph):
-            compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
-        else:
-            compiled_fn = backend(graph, example_inputs)
-        nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
+        with _patch_compiled_graph_cache(cache_path):
+            backend = nge.get_npu_backend(compiler_config=config)
+            # torch.compile requires the output of the fx graph to be a tuple
+            if not graph_returns_tuple(graph):
+                compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
+            else:
+                compiled_fn = backend(graph, example_inputs)
         return compiled_fn, (key, cache_path)
     except ImportError:
         import torchair
