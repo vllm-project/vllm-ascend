@@ -5,8 +5,8 @@ Where a test lives decides when CI runs it and on which hardware. Put a new test
 | Kind | Directory | Runs on | Runs when |
 | --- | --- | --- | --- |
 | Unit test | `tests/ut/` | CPU | On every pull request. The recommended tests, or the whole suite when build inputs change. |
-| PR E2E test | `tests/e2e/pull_request/<cards>/` | NPU runners: A2, A3, A5, 310P | When the pull request has a test label, or when you comment `/e2e`. |
-| Nightly test | `tests/e2e/nightly/` and `tests/SIT/` | NPU machines and multi-node clusters | Nightly and weekly schedules, or when you comment `/nightly`. |
+| PR E2E test | `tests/e2e/pull_request/<cards>/` | NPU runners: A2, A3, A5, 310P | When the pull request has a test label, or when you comment `/ci e2e`. |
+| Nightly test | `tests/e2e/nightly/` and `tests/SIT/` | NPU machines and multi-node clusters | Nightly and weekly schedules, or when you comment `/ci nightly`. |
 
 You cannot run an E2E test without an NPU. When you have no hardware, run the unit tests, state in the pull request which E2E tests should cover the change, and let CI produce the hardware evidence. A CPU mock does not establish NPU correctness.
 
@@ -114,8 +114,8 @@ Place the file in the directory for its hardware and name it `test_*.py`. CI pic
 
 Then register it in the CI metadata, in the same pull request:
 
-- **Every new file under `tests/e2e/pull_request/`** needs one line under `estimated_times:` in [`.github/workflows/scripts/estimated_times.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/estimated_times.yaml). The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time. A PR E2E test file without an entry fails the configuration check in the `select-tests` job.
-- **A test that runs only on A5 (Ascend 950)** needs two entries in [`.github/workflows/scripts/test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/test_config.yaml). The directory defaults route `one_card` to A2 and `two_card` and `four_card` to A3, so without these entries the test is scheduled on the wrong hardware:
+- **Every new file under `tests/e2e/pull_request/`** needs one line under `estimated_times:` in `.github/workflows/configs/estimated_times.yaml`. The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time. A PR E2E test file without an entry fails the configuration check in the `select-tests` job.
+- **A test that runs only on A5 (Ascend 950)** needs two entries in `.github/workflows/configs/test_config.yaml`. The directory defaults route `one_card` to A2 and `two_card` and `four_card` to A3, so without these entries the test is scheduled on the wrong hardware:
     - A `runner_mapping` rule for the file with `default: a5-4`, with a comment that says why the test needs A5.
     - The file path appended to `curated_tests.a5`, so that it is part of the A5 suite.
 - Do not add entries for files under `tests/ut/`. They run on CPU and are not divided by time.

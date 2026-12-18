@@ -27,6 +27,7 @@ from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention import attention_v1, dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec, mxfp_paged_cache_views
@@ -64,6 +65,7 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2 import attn_utils
@@ -768,6 +770,38 @@ def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
     assert not attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, blocked_spec)
 
 
+@pytest.mark.parametrize("pcp_size", [1, 8])
+def test_kimi_a3_multi_connector_allocation_checks_physical_pcp(monkeypatch, pcp_size):
+    from vllm.compilation.backends import set_model_tag
+
+    from vllm_ascend.attention import utils
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, pipeline_parallel_size=1),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31")),
+        speculative_config=SimpleNamespace(method="dspark"),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_connector_extra_config={"connectors": [{"kv_connector": "MooncakeConnectorV2"}]},
+        ),
+    )
+    layer = MLAAttention.__new__(MLAAttention)
+    torch.nn.Module.__init__(layer)
+    with set_model_tag("dspark_head"):
+        layer.impl = SimpleNamespace(use_pcp=utils.is_pcp_enabled(config), supports_strided_mla_writer=lambda: True)
+    spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+    monkeypatch.setattr(utils, "get_ascend_device_type", lambda: utils.AscendDeviceType.A3)
+    get_layers = MagicMock(return_value={"layer": layer})
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", get_layers)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _config: False)
+
+    # The replicated draft can write strided pages even if the runner allocates separate caches.
+    assert utils.supports_strided_mla_cache(config, layer, spec)
+    assert attn_utils._uses_single_raw_mla_cache(config, "layer", spec) is (pcp_size == 1)
+    if pcp_size > 1:
+        get_layers.assert_not_called()
+
+
 def test_v2_flashmla_draft_cache_uses_selected_reader_with_sparse_target(monkeypatch):
     layer_name = "draft.model.layers.0.self_attn.attn"
     target_config = SimpleNamespace(kv_transfer_config=None, sparse=True)
@@ -1001,8 +1035,6 @@ def test_null_block_and_recycled_blocks(monkeypatch, pages, shared):
 
 
 def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
-    from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
-
     heads, k_dim, v_dim, block = 2, 64, 64, 512
     num_blocks = 3
     k_bytes = heads * block * k_dim
@@ -1013,9 +1045,9 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     raw = torch.full((128 + num_blocks * pitch + 128,), 37, dtype=torch.int8)
     views = mxfp_paged_cache_views(raw[128:-128], num_blocks, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
     spec = mxfp_cache_spec(_plain_full_attention_spec())
-    layer = torch.nn.Module()
-    layer.num_kv_heads, layer.head_size_v, layer.kv_cache = heads, v_dim, views
-    AscendC8MXFPKVCacheAttentionMethod({}, "attn").create_weights(layer)
+    layer = make_mxfp_layer(heads, v_dim)
+    layer.v_cache_scale.fill_(37)
+    bind_kv_cache_to_layers({"attn": views}, {"attn": layer})
     zeroer = AscendV2KVBlockZeroer(
         torch.device("cpu"),
         attn_groups_iter=[
@@ -1031,8 +1063,9 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
         num_blocks=num_blocks,
     )
 
-    # Only K, V and the dynamic K scale participate in block reuse.
+    # The generic zeroer must neither clear nor refill the static V scales.
     assert len(zeroer._zeroers) == 3
+    views[3][0].fill_(73)
 
     _mock_zero_kernel(monkeypatch, raw)
     zeroer.zero_block_ids([0])
@@ -1042,7 +1075,7 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     assert torch.all(raw[128 + k_bytes : 128 + k_bytes + ks_bytes] == 0)
     assert torch.all(raw[128 + k_bytes + ks_bytes : 128 + k_bytes + ks_bytes + v_bytes] == 0)
     vs_start = k_bytes + ks_bytes + v_bytes
-    assert torch.all(raw[128 + vs_start : 128 + vs_start + vs_bytes] == 37)
+    assert torch.all(raw[128 + vs_start : 128 + vs_start + vs_bytes] == 73)
     # Page padding, later blocks and guard regions are untouched.
     assert torch.all(raw[128 + vs_start + vs_bytes : 128 + pitch] == 37)
     assert torch.all(raw[128 + pitch :] == 37)
@@ -1278,7 +1311,7 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
             decode_context_parallel_size=2,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
-        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128, sliding_window_cache_dtype=None),
     )
     monkeypatch.setattr(
         attn_utils,
@@ -3104,7 +3137,6 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
 
 def test_mrv2_binds_v41_cache_views_directly():
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),

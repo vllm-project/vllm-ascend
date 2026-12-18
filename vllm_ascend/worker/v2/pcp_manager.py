@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -126,9 +127,7 @@ class AscendPCPManager(PCPManager):
     global_input_buffers: AscendInputBuffers | None = None
     # Draft-only attention layers; metadata built only for them runs replicated.
     _draft_layer_names: frozenset[str] = frozenset()
-    # Whether the speculator shards draft prefill with the target, i.e. the
-    # draft runs with the target's PCP topology (upstream MTP/Eagle3) rather
-    # than replicated with PCP=1 (upstream DFlash/DSpark).
+    # MTP/Eagle3 shard draft prefill. DFlash and its subclasses use the global batch.
     _is_draft_prefill_sharded: bool = False
     # The batch restore_for_sampling handed to sampling and the speculator.
     _sampling_global_batch: InputBatch | None = None
@@ -194,6 +193,11 @@ class AscendPCPManager(PCPManager):
             # _pad_hidden_restore_idx writes both scheduled and padding rows.
             self._hidden_restore_idx_buffer = torch.empty(max_num_tokens, dtype=torch.int64, device=device)
 
+    def should_partition_profile(self, is_profile: bool) -> bool:
+        # NPUModelRunner.profile_run already computes a rank-local budget
+        # including replicated requests and graph padding. Do not shard it twice.
+        return False
+
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
         super().set_block_tables(block_tables)
         if block_tables is None:
@@ -226,14 +230,13 @@ class AscendPCPManager(PCPManager):
         self.global_input_buffers = global_input_buffers
 
     def set_speculator(self, speculator: "DraftModelSpeculator") -> None:
-        """Record the draft layers and the draft route the speculator declares.
+        """Only target-dependent AR drafts consume the local prefill batch."""
+        from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 
-        The route follows the speculator's own parallel config, as upstream:
-        a draft keeping the target's PCP size shards its prefill, while a
-        draft built with PCP=1 runs replicated on the global batch.
-        """
         self._draft_layer_names = frozenset(speculator.draft_attn_layer_names)
-        self._is_draft_prefill_sharded = speculator.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        # Match the caller of PCPManager.prepare_draft_prefill. Physical PCP
+        # size is shared by all drafts and says nothing about their aux rows.
+        self._is_draft_prefill_sharded = isinstance(speculator, TargetDependentARSpeculator)
 
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
@@ -418,7 +421,7 @@ class AscendPCPManager(PCPManager):
                     prefill_runs_as_decode,
                 )
             }
-            local_flags = np.zeros(local_batch.num_reqs_after_padding, dtype=np.bool_)
+            local_flags: npt.NDArray[np.bool_] = np.zeros(local_batch.num_reqs_after_padding, dtype=np.bool_)
             local_flags[: local_batch.num_reqs] = np.fromiter(
                 (global_flags[int(req_state)] for req_state in local_batch.idx_mapping_np[: local_batch.num_reqs]),
                 dtype=np.bool_,
@@ -709,6 +712,10 @@ class AscendPCPManager(PCPManager):
             input_buffers.is_padding[:num_tokens].copy_(self._draft_is_padding_stash[:num_tokens])
         return super().restore_draft_prefill(last_hidden_states, hidden_states)
 
+    # TODO(vllm-project/vllm#65643): Once all supported vLLM versions mark
+    # PCP capture and profiling batches, use `input_batch.pcp is not None` in
+    # both default and hybrid model states. Remove this method and the
+    # _draft_layer_names field populated by set_speculator().
     def is_target_attn_groups(self, attn_groups: list[list[AttentionGroup]]) -> bool:
         """Whether the groups contain a target layer and so need a PCP context.
 
