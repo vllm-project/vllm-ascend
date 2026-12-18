@@ -1,0 +1,12 @@
+pr: 23570
+entries:
+  - category: feature
+    text: >-
+      --kv-cache-dtype int8 now resolves to one of static / qfa_int8 / dynamic from the
+      checkpoint itself, instead of assuming every int8 run is a misconfigured static
+      one. Checkpoints carrying recipe-calibrated C8 scales keep the existing static path
+      byte-for-byte; checkpoints declaring QK_INT8_DYNAMIC_V_INT8 per layer resolve to the
+      QFA INT8-GQA backend; plain bf16/fp16 checkpoints resolve to dynamic mode and raise a
+      NotImplementedError that names the mode and points at the RFC, instead of the
+      previous misleading "quantized weights are required" error. The dynamic runtime
+      quantization path is not enabled in this build yet.
