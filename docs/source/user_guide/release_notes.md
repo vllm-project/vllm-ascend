@@ -49,7 +49,7 @@ The table below describes the model and hardware scope of this release. Features
 - **mooncake-transfer-engine-npu**: 0.3.14.post1.
 - **flash-linear-attention-npu**: 26.11.0.dev20261210 (install `flash-linear-attention-npu-{a2,a3,a5}==26.11.0.dev20261210` from the Ascend nightly PyPI index `https://repo.huaweicloud.com/ascend/repos/pypi/nightly`). [#25682](https://github.com/vllm-project/vllm-ascend/pull/25682)
 - **flash-attn-npu**: 0.6.0.post2. [#25325](https://github.com/vllm-project/vllm-ascend/pull/25325)
-- **memfabric-hybrid / memcache-hybrid**: 1.5.0.dev20261213 / 1.5.0.dev20261213. [#26021](https://github.com/vllm-project/vllm-ascend/pull/26021)
+- **memfabric-hybrid / memcache-hybrid**: 1.3.1 / 1.3.1. [#26837](https://github.com/vllm-project/vllm-ascend/pull/26837)
 - **ray**: >= 2.47.1, <= 2.48.0.
 - **Python**: 3.12 (release image base).
 
