@@ -577,7 +577,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --enforce-eager \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"33470","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
     !!! note
@@ -625,7 +625,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2,4,8,9,12,16,24,32,48,64],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
     **Proxy:**
@@ -1104,7 +1104,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     nic_name="<SERVICE_NETWORK_INTERFACE>"
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP VLLM_USE_FASTOKENS
 
     export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
@@ -1112,7 +1112,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export PYTHONHASHSEED=0
     export VLLM_ASCEND_PLE_BACKEND=torch
     export VLLM_KV_CACHE_LAYOUT=BLHNC
-    export VLLM_USE_FASTOKENS=1
     export ACL_OP_INIT_MODE=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export VLLM_HOST_IP="${local_ip}"
@@ -1160,8 +1159,12 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --enforce-eager \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"33470","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
     ```
+
+    !!! note
+
+        When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only.
 
     **Decode (A3 W4A8C8, devices `2,3`, TP1 × PP1 × DP2):**
 
@@ -1230,7 +1233,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2,4,8,9,12,16,24,32,48,64],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_d","use_layerwise":false}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_d","use_layerwise":false}}]}}'
     ```
 
     **Layerwise Proxy (port `18510`):**
@@ -1376,7 +1379,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --enforce-eager \
         --enable-prefix-caching \
         --speculative-config '{"method":"mtp","num_speculative_tokens":2}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"32000","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_a5_pool_p","use_layerwise":true}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32000,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_a5_pool_p","use_layerwise":true}}]}}'
     ```
 
     **Decode (950DT W4A8C8, device `3`, TP1 × PP1 × DP1):**
@@ -1436,7 +1439,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --enable-prefix-caching \
         --speculative-config '{"method":"mtp","num_speculative_tokens":2}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"32100","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_a5_pool_d","use_layerwise":false}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":32100,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_a5_pool_d","use_layerwise":false}}]}}'
     ```
 
     **Layerwise Proxy (port `8110`):**
@@ -1480,7 +1483,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
 **Key pooling parameters:**
 
-- Keep `PYTHONHASHSEED=0` identical across Prefill and Decode workers. Use distinct `lookup_rpc_port` IPC identifiers on Prefill and Decode (`qwen4_pool_p` / `qwen4_pool_d` on A2/A3; `qwen4_a5_pool_p` / `qwen4_a5_pool_d` on 950DT), and add an instance suffix when running multiple instances on the same host.
+- Keep `PYTHONHASHSEED=0` identical across Prefill and Decode workers. Use distinct `lookup_rpc_port` IPC identifiers on Prefill and Decode (`qwen4_35b_pool_p` / `qwen4_35b_pool_d` on A2; `qwen4_pool_p` / `qwen4_pool_d` on A3; `qwen4_a5_pool_p` / `qwen4_a5_pool_d` on 950DT), and add an instance suffix when running multiple instances on the same host.
 - **Mamba / hybrid prefix-caching compatibility on vLLM Ascend v0.35.0rc1+:** `vllm_ascend` derives `mamba_cache_mode="align"` from `--enable-prefix-caching` (`vllm_ascend.utils.get_mamba_cache_mode`), and `AscendStore` requires `"align"` mode when validating Mamba/GDN hybrid cache groups (`pool_scheduler.py`). Keep `--enable-prefix-caching` enabled on roles mounting `AscendStoreConnector`, check the resolved `CacheConfig` log at startup, and verify startup, initial pool write, repeat external hit, and P→D generation on your target image.
 - **Layerwise shared-buffer reuse applicability (`cache_planner.py`):** Parameters such as `layerwise_num_shared_buffers` and `layerwise_independent_layers` take effect only when `hf_text_config.model_type` matches an entry in `CACHE_REUSE_POLICIES` (`vllm_ascend/.../layerwise/cache_planner.py`, which currently registers `qwen4_exp` and `qwen4_exp_text`). Checkpoints whose `text_config.model_type` is `qwen4_moe_text` return an empty shared-buffer reuse layout unless registered (while `layerwise_prefetch_layers` is processed separately by the layerwise pool worker); verify `hf_text_config.model_type` and buffer-reuse initialization logs before relying on shared-buffer parameters.
 - **Sub-connector layerwise configuration (A3 series & 950DT products with Layerwise Proxy):**
