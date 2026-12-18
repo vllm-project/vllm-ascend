@@ -281,14 +281,14 @@ class TestCaMem(PytestBase):
         allocator = CaMemAllocator.get_instance()
         old_tag = allocator.current_tag
 
-        # mock use_memory_pool_with_allocator
+        # mock the pool context hook
         pool = MagicMock()
         pool.snapshot.return_value = []
         mock_ctx = MagicMock()
         mock_ctx.__enter__.return_value = (pool, "allocator")
         mock_ctx.__exit__.return_value = None
 
-        with patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx):
+        with patch.object(CaMemAllocator, "_use_memory_pool_with_allocator", return_value=mock_ctx):
             with allocator.use_memory_pool(tag="my_tag"):
                 assert allocator.current_tag == "my_tag"
             # restore old tag after context manager exits
@@ -306,10 +306,7 @@ class TestCaMem(PytestBase):
         mock_ctx.__enter__.side_effect = [first, second]
         mock_ctx.__exit__.return_value = None
 
-        with patch(
-            "vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator",
-            return_value=mock_ctx,
-        ):
+        with patch.object(CaMemAllocator, "_use_memory_pool_with_allocator", return_value=mock_ctx):
             with allocator.use_memory_pool("weights"):
                 pass
             with allocator.use_memory_pool(tag="weights"):
