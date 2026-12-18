@@ -137,21 +137,11 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
         self._hisparse_store_shutdown_order: tuple[int, int] | None = None
         if colocated_pair <= names:
+            from vllm_ascend.hisparse.connector_config import validate_store_topology
+
             # Both children share the local Host Source and Indexer import path.
             # Reject other transfer topologies before creating any child.
-            if transfer.kv_role != "kv_both" or any(child.get("kv_role") != "kv_both" for child in children):
-                raise ValueError(
-                    "HiSparse with AscendStore requires kv_role='kv_both' on MultiConnector and all children. "
-                    "PD disaggregation is unsupported."
-                )
-            if names != colocated_pair:
-                raise ValueError(
-                    "HiSparse with AscendStore supports only HiSparseConnector and AscendStoreConnector children."
-                )
-            if len(children) != len(colocated_pair):
-                raise ValueError(
-                    "HiSparse pooling requires exactly one HiSparseConnector and one AscendStoreConnector."
-                )
+            validate_store_topology(vllm_config)
             nnodes = vllm_config.parallel_config.nnodes
             if role == KVConnectorRole.WORKER and nnodes == 1:
                 from vllm.distributed.parallel_state import get_node_count
@@ -317,6 +307,11 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
     def shutdown(self) -> None:
         if self._hisparse_store_shutdown_order is not None:
             store_index, hisparse_index = self._hisparse_store_shutdown_order
+            # PD and Store can both write the Host source. Join every writer
+            # before releasing that source, including in the three-child case.
+            for index, child in enumerate(self._connectors):
+                if index not in (store_index, hisparse_index):
+                    child.shutdown()
             # Join the Store's transfers before freeing HiSparse Host memory.
             # If Store shutdown raises, the Host registration must stay live.
             self._connectors[store_index].shutdown()
