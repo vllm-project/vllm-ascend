@@ -30,9 +30,9 @@ _SUPPORTED_KEY_PATTERNS = (_ORDINARY_FULL_KEY, _LAYERWISE_FULL_KEY)
 _KEY_FORMAT_CONFIG = "kv_pool_key_format"
 _COMPACT_FORMAT = "compact-template-sha256-128"
 _SHARD_ID_BYTES = 16
-# Protocol data, not a backend name: changing this historical domain would
-# change every fingerprint and split existing compact-pool key namespaces.
-_SHARD_ID_DOMAIN = b"vllm-ascend:memcache-key-compaction:v1\0"
+# Domain separation for the neutral KV pool compact-key wire format. This is
+# protocol data: changing it changes every fingerprint and compact key.
+_SHARD_ID_DOMAIN = b"vllm-ascend:kv-pool-key-compaction:v1\0"
 _LENGTH_BYTES = 8
 
 

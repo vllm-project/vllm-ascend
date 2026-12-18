@@ -49,7 +49,7 @@ def _layerwise_builder() -> LayerwiseKeyBuilder:
 
 
 def _expected_wire_key(prefix: str, suffix: str, digest: bytes = _DIGEST) -> str:
-    hasher = hashlib.sha256(b"vllm-ascend:memcache-key-compaction:v1\0")
+    hasher = hashlib.sha256(b"vllm-ascend:kv-pool-key-compaction:v1\0")
     for field in (prefix, suffix):
         encoded = field.encode("utf-8")
         hasher.update(len(encoded).to_bytes(8, "big"))
@@ -87,17 +87,17 @@ def test_compact_wire_format_is_stable_across_instances(logical_key, prefix, suf
         (
             "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@cache_family:default@"
             "1e3a8f88b80dfb5d0699642df60d5fc3bedf56f94c319a0becafbeadf737ffc7",
-            "~JBUfHXRQgxWofDyPMHex5R46j4i4DftdBplkLfYNX8O-31b5TDGaC-yvvq33N__H",
+            "~1huKbNS-LRBkLQYRon97SR46j4i4DftdBplkLfYNX8O-31b5TDGaC-yvvq33N__H",
         ),
         (
             "model@e75c74b4e52c4fbd83e2d61e75162992e3fce353c565c4803f835666c90489cf@0",
-            "~2jmm_feXWiG7Qp4FfyO75OdcdLTlLE-9g-LWHnUWKZLj_ONTxWXEgD-DVmbJBInP",
+            "~1PMXzqspcY83ovMfPM08YOdcdLTlLE-9g-LWHnUWKZLj_ONTxWXEgD-DVmbJBInP",
         ),
     ],
 )
-def test_public_head_wire_vectors_are_frozen(logical_key, expected):
-    # Captured from public head 89682e559; unlike _expected_wire_key(), these
-    # literals fail if the domain, derivation, and encoding drift together.
+def test_neutral_domain_wire_vectors_are_frozen(logical_key, expected):
+    # Unlike _expected_wire_key(), these literals fail if the domain,
+    # derivation, and encoding drift together.
     assert KVPoolKeyCodec().encode(logical_key) == expected
 
 
