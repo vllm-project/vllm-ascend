@@ -19,6 +19,7 @@ import ctypes
 import threading
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -1832,8 +1833,8 @@ def test_receiver_backend_failed_results_preserve_block_ids(result, expected):
 
 @pytest.mark.parametrize("rank", [1, 3])
 def test_layer_receiver_preserves_bytes_and_gaps_before_final_completion(rank):
-    remote = np.arange(64, dtype=np.uint8).reshape(2, 2, 16)
-    caches = [np.full((6, 24), 253, dtype=np.uint8) for _ in range(2)]
+    remote: np.ndarray = np.arange(64, dtype=np.uint8).reshape(2, 2, 16)
+    caches: list[np.ndarray] = [np.full((6, 24), 253, dtype=np.uint8) for _ in range(2)]
     database = FakeTokenDatabase()
     database.set_group_buffers(
         {0: [cache.ctypes.data for cache in caches]},
@@ -2402,8 +2403,8 @@ class TestLayerBatchBuilder(unittest.TestCase):
         )
 
     @staticmethod
-    def _make_request(**overrides):
-        values = {
+    def _make_request(**overrides: Any) -> ReqMeta:
+        values: dict[str, Any] = {
             "req_id": "r1",
             "block_ids_by_group": [[2, 3]],
             "block_ids_by_group_np": [np.asarray([2, 3])],

@@ -162,13 +162,13 @@ Run CPU semantic coverage with:
 pytest -q tests/ut/models/qwen4_exp/test_attention_dispatch.py tests/ut/models/qwen4_exp/test_gbsa_preparation.py
 ```
 
-Run the native kernel and integration tests on A3 or A5 with:
+Run the native kernel and integration tests on A2, A3 or A5 with:
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py
 ```
 
-The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. Sorting regressions cover shuffled selections at widths 31/128/511/512, both ordering modes, strided columns, and exact INT32/INT64 group IDs above `2^24`; these tests apply to A3 and A5. Packing-width and ragged-table tests marked `Requires Ascend A3` skip on A5. Integer indices, counts, and effective visible lengths require exact equality. Local A3 evidence does not establish A5 execution coverage.
+The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. Sorting regressions cover shuffled selections at widths 31/128/511/512, both ordering modes, strided columns, and exact INT32/INT64 group IDs above `2^24`; these tests apply to A2, A3 and A5. Incomplete KV-store and ragged-table tests marked `Requires Ascend A2/A3` skip on A5. Integer indices, counts, and effective visible lengths require exact equality. Local A3 evidence does not establish A5 execution coverage.
 
 Run the saved-tail MTP regression separately with:
 

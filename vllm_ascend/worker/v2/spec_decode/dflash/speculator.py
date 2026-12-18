@@ -9,6 +9,7 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -17,6 +18,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.utils import groups_with_metadata_builders
 
 from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
@@ -32,18 +34,14 @@ from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSampl
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
 
-def detect_draft_attn_architecture(
-    attn_groups: Any, *, inspect_mla_builders: bool = True
-) -> tuple[str | None, bool, bool]:
+def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
     """Return the draft architecture and whether all MLA groups use FlashMLA or the A3 sink."""
     backend = _get_graph_update_backend(attn_groups)
     if issubclass(backend, AscendMLABackend):
-        if not inspect_mla_builders:
-            return "MLA", False, False
         builders = [
             group.get_metadata_builder(0)
             for groups in attn_groups
-            for group in groups
+            for group in groups_with_metadata_builders(groups)
             if issubclass(group.backend, AscendMLABackend)
         ]
         use_a3 = all(getattr(builder, "use_a3_mla_sink", False) for builder in builders)
@@ -238,7 +236,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
-        self._lmhead_tp_validate_draft_sampling()
+        if not self.context_kv_only:
+            self._lmhead_tp_validate_draft_sampling()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
@@ -259,14 +258,17 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         target_attn_groups: Any,
         kernel_block_sizes: list[int],
     ) -> None:
-        super().set_attn(
-            model_state,
-            kv_cache_config,
-            block_tables,
-            target_input_buffers,
-            target_attn_groups,
-            kernel_block_sizes=kernel_block_sizes,
-        )
+        # Model loading has already restored the backbone tag. Reapply the draft
+        # tag so builder selection accounts for replicated queries even when PCP > 1.
+        with set_model_tag("dflash_head"):
+            super().set_attn(
+                model_state,
+                kv_cache_config,
+                block_tables,
+                target_input_buffers,
+                target_attn_groups,
+                kernel_block_sizes=kernel_block_sizes,
+            )
         self._context_slot_mappings = torch.zeros(
             len(self.draft_kv_cache_group_ids),
             self.max_num_tokens,
@@ -307,19 +309,15 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
         self.attn_backends = attn_backends
         self._windowed_fia_layers = tuple(windowed_fia_layers)
-        # vLLM main skips draft metadata builders on context-KV-only prefill.
-        inspect_mla_builders = not self.context_kv_only
-        self._windowed_flashmla_builders = ()
-        if inspect_mla_builders:
-            self._windowed_flashmla_builders = tuple(
-                group.get_metadata_builder(0).flashmla_state
-                for groups in self.attn_groups
-                for group in groups
-                if not windowed_flashmla_layers.isdisjoint(group.layer_names)
-            )
+        self._windowed_flashmla_builders = tuple(
+            group.get_metadata_builder(0).flashmla_state
+            for groups in self.attn_groups
+            for group in groups_with_metadata_builders(groups)
+            if not windowed_flashmla_layers.isdisjoint(group.layer_names)
+        )
         install_ascend_dflash_input_preparation()
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-            self.attn_groups, inspect_mla_builders=inspect_mla_builders
+            self.attn_groups
         )
 
     def propose(

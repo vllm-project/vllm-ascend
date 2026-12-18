@@ -35,6 +35,16 @@ domains:
       - "vllm_ascend/ops/triton/docs/*.md"
       - "vllm_ascend/ops/tilelang/docs/*.md"
       - "docs/source/locale/zh_CN/LC_MESSAGES/*.po"
+  - name: agent-instructions
+    description: coding agent instructions, module discovery, skills and client compatibility
+    paths:
+      - "AGENTS.md"
+      - "*/AGENTS.md"
+      - "CLAUDE.md"
+      - "GEMINI.md"
+      - ".github/copilot-instructions.md"
+      - ".agents/skills/*/SKILL.md"
+      - "docs/source/developer_guide/contribution/editing_agent_instructions.md"
   - name: ci
     description: CI workflows, bot jobs, runner images, test selection
     paths:

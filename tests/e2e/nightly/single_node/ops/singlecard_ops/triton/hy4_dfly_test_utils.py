@@ -29,4 +29,5 @@ def assert_float_close(actual, expected):
     }[expected.dtype]
     actual = actual.cpu()
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
-    assert (actual.float() - expected.float()).abs().max() <= maximum
+    if actual.numel():
+        assert (actual.float() - expected.float()).abs().max() <= maximum
