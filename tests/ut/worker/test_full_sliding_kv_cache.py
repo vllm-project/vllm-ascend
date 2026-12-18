@@ -129,15 +129,20 @@ def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
     )
     available = cache.kv_cache_tensors[0].size
     layout = config.cache_config.get_resolved_kv_cache_layout()
+    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(config, cache, ())
     assert worker._scale_kv_cache_memory_for_multi_group(available) == available
-    assert attn_utils._can_use_unified_kv_cache(config, cache, layout)
+    assert attn_utils._can_use_unified_kv_cache(config, cache, layout, attn_groups)
     shapes, _ = attention.get_runtime_shapes_and_dtypes(full.kv_cache_spec, cache.num_blocks)
     assert shapes == ((cache.num_blocks, 2, 1, 8),) * 2
     assert conv.uses_upstream_cache_view
 
-    del owners[sliding.layer_names[0]]
+    class UnsharedConvBackend(conv):
+        supports_unified_kv_cache = False
+
+    owners[sliding.layer_names[0]].get_attn_backend.return_value = UnsharedConvBackend
+    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(config, cache, ())
     assert worker._scale_kv_cache_memory_for_multi_group(available) == available // 2
-    assert not attn_utils._can_use_unified_kv_cache(config, cache, layout)
+    assert not attn_utils._can_use_unified_kv_cache(config, cache, layout, attn_groups)
 
 
 @pytest.mark.parametrize("budget_source", ["profiled", "explicit", "startup_plan"])
