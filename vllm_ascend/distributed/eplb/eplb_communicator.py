@@ -31,6 +31,7 @@ _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 _HIXL_MAX_REGISTERED_REGIONS = 4000
 _TRANSFER_TIMEOUT_SECONDS = 300
 _STATUS_POLL_SECONDS = 0.0005
+_HIXL_INIT_ATTEMPTS = 3
 
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
 
@@ -71,6 +72,40 @@ def _resolve_hixl_module() -> Any:
 
 def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
     return [getattr(view, "nz_cast_spec", None) for view in views]
+
+
+def _initialize_hixl_engine(hixl: Any, options: dict[str, str]) -> tuple[Any, str]:
+    """Create a HIXL engine and initialize it, retrying on failure.
+
+    Every EPLB rank picks an ephemeral listening port and claims device
+    resources at roughly the same time. A rank that loses either race fails
+    with an opaque engine status (a port collision, or device memory
+    momentarily exhausted by the concurrent initializations) and the whole
+    session dies with it, even though a fresh attempt succeeds. Retry with a
+    new endpoint a few times before surfacing the last status.
+    """
+    last_status: Any = None
+    for attempt in range(1, _HIXL_INIT_ATTEMPTS + 1):
+        engine = hixl.Hixl()
+        local_engine = join_host_port(get_ip(), get_open_port())
+        status = engine.initialize(local_engine, options)
+        if status == hixl.SUCCESS:
+            return engine, local_engine
+        last_status = status
+        logger.warning(
+            "HIXL EPLB engine initialize failed on %s with status %s (attempt %d/%d); retrying with a fresh endpoint",
+            local_engine,
+            status,
+            attempt,
+            _HIXL_INIT_ATTEMPTS,
+        )
+        try:
+            finalize_status = engine.finalize()
+            if finalize_status is not None:
+                logger.debug("HIXL EPLB finalized the failed engine with status %s", finalize_status)
+        except Exception as error:
+            logger.debug("HIXL EPLB could not finalize the failed engine: %s", error)
+    raise RuntimeError(f"HIXL EPLB initialize failed with status {last_status}")
 
 
 def _npu_storage_format(tensor: Any) -> int | None:
@@ -409,9 +444,7 @@ class _HixlSession:
             torch.npu.set_device(self._device)
             self._acl_context, status = acl.rt.get_context()
             self._check_status(status, "get ACL context")
-            self._engine = self._hixl.Hixl()
-            local_engine = join_host_port(get_ip(), get_open_port())
-            self._check_status(self._engine.initialize(local_engine, {}), "initialize")
+            self._engine, local_engine = _initialize_hixl_engine(self._hixl, {})
 
         self._initializing = True
         for communicator in communicators.values():
