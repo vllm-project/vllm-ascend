@@ -1,8 +1,0 @@
-pr: 26967
-entries:
-  - category: performance
-    text: >-
-      Kimi ReplaySSM on Ascend 950 now supports BF16 and FP32 Verify records in TileLang.
-      In a padded Kimi K3.1 Pro decode graph with one active request per rank on eight
-      950DT cards, mean FP32 Verify kernel time fell from 33.48 to 12.57 microseconds
-      compared with the previous contiguous TileLang scheduling.
