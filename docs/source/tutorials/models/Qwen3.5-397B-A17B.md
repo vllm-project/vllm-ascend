@@ -424,7 +424,7 @@ We recommend using Mooncake for deployment. Refer to [Prefill-Decode Disaggregat
 
 Sections 5.4.1–5.4.3 cover this single-host W4A8-MTP example; Sections 5.4.4–5.4.6 cover the two-host W4A8C8 example.
 
-#### 5.4.1 W4A8-MTP Prefill Service Group
+#### 5.4.1 W4A8-MTP Prefill Service Group {: #541-w4a8-mtp-prefill-service-group }
 
 Create `run_p.sh` on the A3 host. Set `nic_name`, `local_ip`, and `MODEL_PATH` for the local environment.
 
@@ -530,7 +530,7 @@ INFO:     Application startup complete.
 
 Common Issues Tip: If the Prefill service does not become ready, confirm that devices 0-7 are available, port 30060 and Mooncake port 55220 are unused, and `local_ip` belongs to `nic_name`.
 
-#### 5.4.2 W4A8-MTP Decode Service Group
+#### 5.4.2 W4A8-MTP Decode Service Group {: #542-w4a8-mtp-decode-service-group }
 
 Create `run_d.sh` on the same host. Use the same `nic_name`, `local_ip`, and checkpoint revision as Prefill.
 

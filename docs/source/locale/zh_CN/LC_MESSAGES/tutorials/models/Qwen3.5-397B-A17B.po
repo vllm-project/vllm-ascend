@@ -522,8 +522,8 @@ msgstr ""
 "Prefill 和 Decode 运行在同一台主机上，因此使用相同的服务网卡和 IP，但使用不同的 HTTP 端口和 Mooncake "
 "端口。Decode 启动器会创建两个本地 DP 引擎，每个引擎使用 TP4。请勿启动第二份 Decode 命令。"
 
-msgid "#### 5.4.1 W4A8-MTP Prefill Service Group"
-msgstr "#### 5.4.1 W4A8-MTP Prefill 服务组"
+msgid "#### 5.4.1 W4A8-MTP Prefill Service Group {: #541-w4a8-mtp-prefill-service-group }"
+msgstr "#### 5.4.1 W4A8-MTP Prefill 服务组 {: #541-w4a8-mtp-prefill-service-group }"
 
 msgid ""
 "Create `run_p.sh` on the A3 host. Set `nic_name`, `local_ip`, and "
@@ -546,8 +546,8 @@ msgstr ""
 "常见问题提示：如果 Prefill 服务未能就绪，请确认设备 0-7 可用、端口 30060 和 Mooncake 端口 55220 未被占用，并且 "
 "`local_ip` 属于 `nic_name`。"
 
-msgid "#### 5.4.2 W4A8-MTP Decode Service Group"
-msgstr "#### 5.4.2 W4A8-MTP Decode 服务组"
+msgid "#### 5.4.2 W4A8-MTP Decode Service Group {: #542-w4a8-mtp-decode-service-group }"
+msgstr "#### 5.4.2 W4A8-MTP Decode 服务组 {: #542-w4a8-mtp-decode-service-group }"
 
 msgid ""
 "Create `run_d.sh` on the same host. Use the same `nic_name`, `local_ip`, and"
