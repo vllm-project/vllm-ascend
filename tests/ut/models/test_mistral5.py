@@ -28,32 +28,94 @@ class TestMistral5Nano(unittest.TestCase):
             self.skipTest("requires vLLM's Mistral 5 implementation")
         return import_module(f"vllm_ascend.models.mistral5.{module}")
 
-    def test_upstream_construction_restores_factories_on_failure(self):
+    def test_indexer_vector_scale_and_rounding(self):
+        sparse = self._import_nano("sparse")
+        # The second vector crosses the 448 threshold and needs a new scale.
+        x = torch.tensor([[448.0, 1.0625, -1.125], [449.0, -0.5, 32.0], [0.0, 0.0, 0.0]])
+        expected = torch.tensor([[448.0, 1.0, -1.125], [448.0, -0.5, 32.0], [0.0, 0.0, 0.0]])
+        torch.testing.assert_close(sparse.round_index(x, 1e-10).float(), expected)
+
+    def test_sparse_mqa_runtime_pages(self):
+        sparse = self._import_nano("sparse")
+        spec = SimpleNamespace(block_size=256, num_kv_heads=1, head_size=512, head_size_v=128, dtype=torch.bfloat16)
+        shapes, dtypes = sparse.NanoSparseBackend.get_runtime_shapes_and_dtypes(spec, 3, kernel_block_size=128)
+        self.assertEqual(shapes, ((6, 128, 640),))
+        self.assertEqual(dtypes, (torch.bfloat16,))
+        with self.assertRaisesRegex(ValueError, "geometry"):
+            sparse.NanoSparseBackend.get_runtime_shapes_and_dtypes(spec, 3, kernel_block_size=96)
+
+    def test_sparse_hybrid_cache_binding(self):
+        sparse = self._import_nano("sparse")
+        layer = sparse.NanoSparseAttention.__new__(sparse.NanoSparseAttention)
+        torch.nn.Module.__init__(layer)
+        # A leading offset models another layer sharing the backing pool.
+        buf = torch.zeros(4, 128 * 640, dtype=torch.bfloat16)
+        kv = buf[1:, : 128 * 512].view(3, 128, 1, 512)
+        index = buf[1:, 128 * 512 :].view(3, 128, 1, 128)
+        layer.bind_kv_cache((kv, index))
+        (page,) = layer.kv_cache
+        self.assertEqual(page.shape, (3, 128, 640))
+        self.assertEqual(page.data_ptr(), kv.data_ptr())
+        page.fill_(1)
+        self.assertTrue(index.all() and kv.all())
+        self.assertFalse(buf[0].any())
+        with self.assertRaisesRegex(ValueError, "adjacent"):
+            layer.bind_kv_cache((kv, index.clone()))
+        with self.assertRaisesRegex(ValueError, "adjacent"):
+            layer.bind_kv_cache((kv, index[:2]))
+
+    def test_sparse_page_maps_preserve_physical_slots(self):
+        sparse = self._import_nano("sparse")
+        for block in (128, 256):
+            # Two requests with shuffled pages, a partially filled last page
+            # and a padded row. Include all four packed attention subblocks.
+            table = torch.tensor([[3, 1], [4, 2]], dtype=torch.int32)
+            slots = (table.flatten().long()[:, None] * block + torch.arange(block)).flatten()
+            slots = torch.cat((slots, torch.tensor([-1])))
+            kv, idx, write_kv, write_idx = sparse.page_maps(table, slots, block)
+            self.assertEqual((write_kv[-1], write_idx[-1]), (-1, -1))
+            self.assertEqual(kv.dtype, torch.int32)
+            self.assertEqual(idx.dtype, torch.int32)
+            cache = torch.full((5, block, 640), -1, dtype=torch.int32)
+            cache.view(-1, 512)[write_kv[:-1]] = slots[:-1, None].int()
+            cache.view(-1, 128)[write_idx[:-1]] = -slots[:-1, None].int()
+            self.assertTrue((cache[0] == -1).all())
+            keys = cache.view(-1, block // 4, 512)[kv.long()].reshape(-1, 512)
+            index = cache.view(-1, block, 128)[idx.long()].reshape(-1, 128)
+            self.assertTrue((keys == slots[:-1, None]).all())
+            self.assertTrue((index == -slots[:-1, None]).all())
+
+    def test_sparse_mqa_packed_algebra(self):
+        g = torch.Generator().manual_seed(372)
+        q, k, v = (torch.randn(n, 256, generator=g) for n in (4, 31, 31))
+        selected = torch.tensor([0, 2, 13, 27, 30])
+        expected = ((q @ k[selected].T) / 16).softmax(-1) @ v[selected]
+        packed = torch.cat((k, v), -1)[selected]
+        full = (F.pad(q, (0, 256)) @ packed.T / 16).softmax(-1) @ packed
+        torch.testing.assert_close(full[:, 256:], expected)
+
+    def test_nano_inherits_upstream_forward(self):
         model = self._import_nano("model")
-        config = SimpleNamespace()
-        vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=config))
-        original_attention = model.mistral5.MistralSparseMQAAttention
-        original_experts = model.moe.FusedMoEFactory
-
-        def fail_after_construction_starts(instance, *, vllm_config, prefix):
-            self.assertIs(model.mistral5.MistralSparseMQAAttention, model.NanoMQA)
-            self.assertIs(model.moe.FusedMoEFactory, model.NanoExperts)
-            self.assertEqual(vllm_config.model_config.hf_text_config.index_topk, 0)
-            raise RuntimeError("failed to allocate layer")
-
-        with (
-            patch.object(model.mistral5.Mistral5ForCausalLM, "__init__", fail_after_construction_starts),
-            self.assertRaisesRegex(RuntimeError, "failed to allocate layer"),
+        for local, parent in (
+            (model.NanoMoE, model.moe.MistralLatentMoE),
+            (model.NanoBlock, model.mistral5.Mistral5DecoderLayer),
+            (model.NanoModel, model.mistral5.Mistral5Model),
+            (model.AscendMistral5NanoForCausalLM, model.mistral5.Mistral5ForCausalLM),
         ):
-            model.AscendMistral5NanoForCausalLM(vllm_config=vllm_config)
-        self.assertIs(model.mistral5.MistralSparseMQAAttention, original_attention)
-        self.assertIs(model.moe.FusedMoEFactory, original_experts)
-        self.assertFalse(hasattr(config, "index_topk"))
+            self.assertIs(local.forward, parent.forward)
 
-    def test_dense_mqa_stops_at_indexer_budget(self):
+    def test_sparse_mqa_context_limit(self):
         quant = {"quant_method": "mistral5", "mxfp8_linears": True}
         text = SimpleNamespace(
-            hidden_size=3072, moe_latent_size=768, linear_num_householder=3, index_topk=2048, quantization_config=quant
+            hidden_size=3072,
+            moe_latent_size=768,
+            linear_num_householder=3,
+            index_topk=2048,
+            index_n_heads=4,
+            index_head_dim=128,
+            num_key_value_heads=1,
+            head_dim=256,
+            quantization_config=quant,
         )
         model = SimpleNamespace(
             hf_text_config=text,
@@ -64,13 +126,18 @@ class TestMistral5Nano(unittest.TestCase):
             multimodal_config=SimpleNamespace(language_model_only=True),
             quantization=None,
             quantization_config=None,
-            max_model_len=2049,
+            max_model_len=1_048_577,
         )
         with self.assertRaisesRegex(ValueError, "max-model-len"):
             Mistral5NanoConfig.verify_and_update_model_config(model)
-        model.max_model_len = 2048
+        model.max_model_len = 1_048_576
+        text.index_n_heads = 8
+        with self.assertRaisesRegex(ValueError, "index heads"):
+            Mistral5NanoConfig.verify_and_update_model_config(model)
+        text.index_n_heads = 4
         Mistral5NanoConfig.verify_and_update_model_config(model)
         self.assertFalse(hasattr(text, "index_topk"))
+        self.assertEqual(text.nano_topk, 2048)
         self.assertIsNone(model.model_arch_config.quantization_config)
         self.assertFalse(hasattr(model.hf_config, "quantization_config"))
         self.assertFalse(hasattr(text, "quantization_config"))
