@@ -10,6 +10,7 @@ from tests.e2e.common.kv_pool.config import (
     parse_kv_pool_config,
     validate_kv_pool_config,
 )
+from tests.e2e.common.multi_node.dp_mode import resolve_config_path
 from tests.e2e.common.multi_node.utils import (
     load_yaml_mapping,
     resolve_cluster_ips,
@@ -133,6 +134,7 @@ class ExternalDPConfig:
     acceptance_rate: dict[str, Any] = field(default_factory=dict)
     api_keyword_args: dict[str, Any] | list | None = None
     expected_response: dict[str, Any] = field(default_factory=dict)
+    pd_apc: dict[str, Any] | None = None
 
     @property
     def is_disaggregated_prefill(self) -> bool:
@@ -207,6 +209,22 @@ class ExternalDPConfigLoader:
         cluster_ips: list[str] | None = None,
     ) -> ExternalDPConfig:
         raw_config = cls._load_yaml(yaml_path)
+        pd_apc = raw_config.get("pd_apc")
+        if pd_apc is not None:
+            if not isinstance(pd_apc, dict):
+                raise TypeError("pd_apc must be a mapping")
+            base_name = pd_apc["base_config"]
+            if not isinstance(base_name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+\.yaml", base_name):
+                raise ValueError("pd_apc.base_config must be a YAML filename")
+            base_path = resolve_config_path(yaml_path).with_name(base_name)
+            base_config = cls._load_yaml(str(base_path))
+            if raw_config.get("num_nodes") != base_config.get("num_nodes"):
+                raise ValueError("PD APC num_nodes must match its base config")
+            raw_config = base_config | {
+                "test_name": raw_config["test_name"],
+                "benchmarks": {},
+                "pd_apc": pd_apc,
+            }
         return cls.from_mapping(raw_config, cluster_ips=cluster_ips)
 
     @classmethod
@@ -219,6 +237,7 @@ class ExternalDPConfigLoader:
         """Build the deployment config from an already parsed mapping."""
         if not isinstance(raw_config, dict):
             raise TypeError(f"config must be a mapping, got {type(raw_config).__name__}")
+        pd_apc = raw_config.get("pd_apc")
         cls._validate_root(raw_config)
 
         num_nodes = int(raw_config["num_nodes"])
@@ -249,6 +268,7 @@ class ExternalDPConfigLoader:
             acceptance_rate=dict(raw_config.get("acceptance_rate", {})),
             api_keyword_args=raw_config.get("api_keyword_args"),
             expected_response=dict(raw_config.get("expected_response", {})),
+            pd_apc=pd_apc,
         )
         cls._validate_config(config)
         return config
