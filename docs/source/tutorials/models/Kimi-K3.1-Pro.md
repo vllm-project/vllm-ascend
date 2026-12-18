@@ -1124,7 +1124,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --gpu-memory-utilization 0.90 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false,"rejection_sample_method":"synthetic","synthetic_acceptance_length":2.7}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
