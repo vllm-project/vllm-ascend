@@ -261,6 +261,35 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
 
     For W8A8 deployment, 2 Atlas 800I A2 (64 GB x 8) nodes are required. Refer to [Section 5.2](#52-multi-node-deployment-with-mp-recommended) for multi-node MP deployment.
 
+    ```shell
+    #!/bin/sh
+    # Load model from ModelScope to speed up download.
+    export VLLM_USE_MODELSCOPE=True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE="AIV"
+
+    # Ensure the model path matches the directory recorded during download
+    MODEL_PATH="Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp"
+    vllm serve "${MODEL_PATH}" \
+      --host 0.0.0.0 \
+      --port 8000 \
+      --data-parallel-size 1 \
+      --tensor-parallel-size 8 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --quantization ascend \
+      --served-model-name qwen3.5 \
+      --max-num-seqs 128 \
+      --max-model-len 133000 \
+      --max-num-batched-tokens 16384 \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.90 \
+      --enable-prefix-caching \
+      --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3, "enforce_eager": true}' \
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+      --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 1, "enable_flashcomm1": true}'
+    ```
+
 Common Issues Tip: If the service fails to start, HBM is insufficient, or requests are not scheduled as expected, refer to [Public FAQs](../../faqs.md) first, and then check the model-specific FAQ in [Section 10](#10-faq).
 
 **Key parameters:**
@@ -277,95 +306,55 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full decode ACLGraph replay to reduce dispatch overhead.
 - `--additional-config` configures Ascend-specific optimizations: `enable_cpu_binding=true` enables Ascend-native CPU binding; `enable_fused_mc2=1` selects dispatch-FFN-combine and is used by the single-node 950DT and A3 examples for compatibility with the documented MTP and batching configurations; `2` selects CANN MegaMoe and should only be enabled with a matching CANN/operator stack and supported token-shape limits; `0` disables the fused path. `enable_flashcomm1=true` enables MoE sequence parallelism across TP ranks and requires `--enable-expert-parallel` with a TP size greater than 1.
 
-### 5.2 Multi-Node Deployment with MP (Recommended)
+### 5.2 Multi-Node Deployment
 
-Multi-node MP deployment uses vLLM data parallelism across nodes and tensor parallelism within each node. It is recommended for the W8A8 model on 2 Atlas 800I A2 (64 GB x 8) nodes.
+Multi-node MP deployment uses vLLM data parallelism across nodes and tensor parallelism within each node. It is recommended for the W8A8 model on 2 Atlas 800I A2 (64 GB x 8) nodes. This two-node configuration deploys `Qwen3.5-397B-A17B-w8a8-mtp` with one local DP rank per node and a global DP2/TP8/EP16 topology.
 
-Assume you have 2 Atlas 800I A2 nodes and want to deploy `Qwen3.5-397B-A17B-w8a8-mtp` across them. Replace `nic_name`, `local_ip`, and `node0_ip` with the actual network interface and IP addresses in your environment.
-
-Run the following script on node 0.
+Run the following script on both A2 nodes. Set `NODE_RANK` to `0` or `1` on the corresponding node. Set `NODE0_IP` to the service IP address of node 0, and set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` for each node. Get the NIC and IP values through `ifconfig`; `NIC_NAME` is the network interface name corresponding to `LOCAL_IP`.
 
 ```shell
-#!/bin/sh
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Get these values through ifconfig.
-# nic_name is the network interface name corresponding to local_ip.
-nic_name="xxxx"
-local_ip="xxxx"
-export IP_ADDRESS="${local_ip}"
-export NETWORK_CARD_NAME="${nic_name}"
+# NODE_RANK is 0 on node 0 and 1 on node 1.
+NODE_RANK=0
 
-export VLLM_USE_MODELSCOPE=True
-export HCCL_BUFFSIZE=1024
-export HCCL_IF_IP=$local_ip
-export HCCL_SOCKET_IFNAME=$nic_name
-export GLOO_SOCKET_IFNAME=$nic_name
+NODE0_IP="<NODE0_IP>"
+LOCAL_IP="<LOCAL_IP>"
+NIC_NAME="<NETWORK_INTERFACE>"
 
 # Ensure the model path matches the directory recorded during download
-vllm serve Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp \
+MODEL_PATH="Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp"
+
+export VLLM_USE_MODELSCOPE=True
+export IP_ADDRESS="${LOCAL_IP}"
+export NETWORK_CARD_NAME="${NIC_NAME}"
+export HCCL_IF_IP="${LOCAL_IP}"
+export HCCL_SOCKET_IFNAME="${NIC_NAME}"
+export GLOO_SOCKET_IFNAME="${NIC_NAME}"
+export HCCL_BUFFSIZE=1024
+
+HEADLESS_ARGS=()
+if [[ "$NODE_RANK" != "0" ]]; then
+  HEADLESS_ARGS+=(--headless --data-parallel-start-rank "$NODE_RANK")
+fi
+
+vllm serve "${MODEL_PATH}" \
   --host 0.0.0.0 \
   --port 8000 \
-  --data-parallel-size 2 \
+  "${HEADLESS_ARGS[@]}" \
   --api-server-count 2 \
-  --data-parallel-size-local 1 \
-  --data-parallel-address $local_ip \
+  --data-parallel-address "${NODE0_IP}" \
   --data-parallel-rpc-port 13389 \
-  --seed 1024 \
-  --served-model-name qwen3.5 \
-  --tensor-parallel-size 8 \
-  --enable-expert-parallel \
-  --max-num-seqs 16 \
-  --max-model-len 32768 \
-  --max-num-batched-tokens 4096 \
-  --trust-remote-code \
-  --gpu-memory-utilization 0.90 \
-  --no-enable-prefix-caching \
-  --quantization ascend \
-  --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-  --additional-config '{"enable_cpu_binding":true, "multistream_overlap_shared_expert": true}'
-```
-
-Common Issues Tip: If node 1 cannot join the service or HCCL initialization times out, refer to [Verify Multi-node Communication Environment](../../getting_started/installation.md#installation-multi-node-interconnect) and [Public FAQs](../../faqs.md). Make sure the network interface names, IP addresses, and RPC ports are consistent across nodes.
-
-Run the following script on node 1.
-
-```shell
-#!/bin/sh
-
-# Get these values through ifconfig.
-# nic_name is the network interface name corresponding to local_ip.
-nic_name="xxxx"
-local_ip="xxxx"
-export IP_ADDRESS="${local_ip}"
-export NETWORK_CARD_NAME="${nic_name}"
-
-export VLLM_USE_MODELSCOPE=True
-export HCCL_BUFFSIZE=1024
-export HCCL_IF_IP=$local_ip
-export HCCL_SOCKET_IFNAME=$nic_name
-export GLOO_SOCKET_IFNAME=$nic_name
-
-# The value of node0_ip must be consistent with local_ip on node 0.
-node0_ip="xxxx"
-
-# Ensure the model path matches the directory recorded during download
-vllm serve Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp \
-  --host 0.0.0.0 \
-  --port 8000 \
-  --headless \
   --data-parallel-size 2 \
   --data-parallel-size-local 1 \
-  --data-parallel-start-rank 1 \
-  --data-parallel-address $node0_ip \
-  --data-parallel-rpc-port 13389 \
-  --seed 1024 \
   --tensor-parallel-size 8 \
+  --enable-expert-parallel \
+  --seed 1024 \
   --served-model-name qwen3.5 \
   --max-num-seqs 16 \
   --max-model-len 32768 \
   --max-num-batched-tokens 4096 \
-  --enable-expert-parallel \
   --trust-remote-code \
   --gpu-memory-utilization 0.90 \
   --no-enable-prefix-caching \
@@ -375,7 +364,7 @@ vllm serve Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp \
   --additional-config '{"enable_cpu_binding":true, "multistream_overlap_shared_expert": true}'
 ```
 
-Common Issues Tip: If the headless node exits immediately, check whether node 0 is already running, whether `--data-parallel-address` points to node 0, and whether `--data-parallel-start-rank` is unique for each node.
+Omit `--data-parallel-start-rank` on node 0. Start node 0 first, then start node 1. Only node 0 exposes the API endpoint; `--api-server-count` takes effect on node 0 only. Each node contributes one TP8 rank to the global DP2 topology.
 
 If the service starts successfully, the following information is displayed on node 0:
 
@@ -388,12 +377,14 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
+Common Issues Tip: If node 1 cannot join the service or HCCL initialization times out, refer to [Verify Multi-node Communication Environment](../../getting_started/installation.md#installation-multi-node-interconnect) and [Public FAQs](../../faqs.md). Make sure the network interface names, IP addresses, and RPC ports are consistent across nodes. If the headless node exits immediately, check whether node 0 is already running, whether `--data-parallel-address` points to node 0, and whether `--data-parallel-start-rank` is unique for each node.
+
 **Key parameters for MP deployment:**
 
 - `--data-parallel-size` is the global DP size across all nodes. In the example, 2 DP ranks are used.
 - `--data-parallel-size-local` is the number of DP ranks on the current node. In the example, each A2 node has 1 local DP rank.
 - `--data-parallel-start-rank` is the first DP rank on the current node. Node 0 starts from 0 by default, and node 1 starts from 1.
-- `--data-parallel-address` must point to the master DP node. Use node 0 `local_ip` on node 0 and `node0_ip` on other nodes.
+- `--data-parallel-address` must point to the master DP node. Both nodes use `NODE0_IP`, the service IP address of node 0.
 - `--data-parallel-rpc-port` is the DP RPC port. Use the same value on all nodes and ensure the port is available.
 - `--api-server-count` controls how many API server processes are started on the master node.
 - `--headless` starts a worker node without exposing an API server. Use it on non-master nodes.
