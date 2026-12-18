@@ -77,6 +77,7 @@ Refer to [using Docker](../../getting_started/installation.md#installation-prebu
       -v /home/:/home/ \
       -v /etc/hixlep:/etc/hixlep \
       -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
+      -v /etc/hccn.conf:/etc/hccn.conf \
       -v /lib/route.conf:/lib/route.conf:ro \
       -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
       -v /root/.cache:/root/.cache \
