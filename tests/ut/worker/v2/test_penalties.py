@@ -240,3 +240,180 @@ def test_batch_dependent_arguments_are_runtime(name: str) -> None:
     params = _kernel_params()
     assert name in params, f"{name} is no longer a kernel argument"
     assert params[name] is None, f"{name} must stay a runtime argument"
+
+
+# --------------------------------------------------------------------------
+# Reference implementation (CPU parity oracle)
+#
+# ``apply_penalties_torch`` is the plain-torch twin of ``_penalties_kernel``.
+# The device test compares the Triton kernel against it; the cases below pin
+# the oracle itself on CPU, because every device check is only as good as the
+# oracle it compares against. They also run on the CPU CI, where the Triton
+# kernel cannot be launched at all.
+# --------------------------------------------------------------------------
+def _penalty_inputs(
+    num_tokens: int,
+    vocab_size: int,
+    *,
+    pos: list[int] | None = None,
+    token_ids: list[int] | None = None,
+    states: list[int] | None = None,
+    num_states: int | None = None,
+    prompt_tokens: list[list[int]] | None = None,
+    output_tokens: list[list[int]] | None = None,
+    repetition_penalty: float = 1.0,
+    frequency_penalty: float = 0.0,
+    presence_penalty: float = 0.0,
+) -> tuple[torch.Tensor, ...]:
+    """Build CPU inputs shaped the way ``apply_penalties`` expects them.
+
+    ``states[i]`` is the request state row ``i`` belongs to. ``pos[i]`` is the
+    row's local position inside its speculative group, so it is 0 when the row
+    opens a group and the row index minus the state's first row otherwise.
+    ``prompt_tokens[s]`` / ``output_tokens[s]`` are the known token ids of
+    state ``s``; repeated ids add up in the output counts.
+    """
+    pos = [0] * num_tokens if pos is None else pos
+    states = states if states is not None else [i - p for i, p in enumerate(pos)]
+    num_states = max(num_states or 0, max(states) + 1)
+    num_words = _cdiv(vocab_size, 32)
+    packed = torch.zeros(num_states, num_words, dtype=torch.int32)
+    for state, ids in enumerate(prompt_tokens or []):
+        for token in ids:
+            packed[state, token // 32] |= 1 << (token % 32)
+    counts = torch.zeros(num_states, vocab_size, dtype=torch.int32)
+    for state, ids in enumerate(output_tokens or []):
+        for token in ids:
+            counts[state, token] += 1
+    return (
+        torch.arange(num_tokens * vocab_size, dtype=torch.float32).reshape(num_tokens, vocab_size) / vocab_size - 0.5,
+        torch.tensor(states, dtype=torch.int32),
+        torch.tensor(token_ids if token_ids is not None else list(range(num_tokens)), dtype=torch.int32),
+        torch.tensor(pos, dtype=torch.int32),
+        torch.full((num_states,), repetition_penalty),
+        torch.full((num_states,), frequency_penalty),
+        torch.full((num_states,), presence_penalty),
+        packed,
+        counts,
+    )
+
+
+def test_reference_is_a_no_op_without_any_penalty() -> None:
+    """rep=1, freq=0, pres=0 leaves logits bit-identical, known tokens included."""
+    logits, *rest = _penalty_inputs(1, 64, prompt_tokens=[[0, 1, 2]], output_tokens=[[3]])
+    out = penalties.apply_penalties_torch(logits.clone(), *rest)
+    torch.testing.assert_close(out, logits, rtol=0, atol=0)
+
+
+def test_reference_skips_a_neutral_request_in_a_mixed_batch() -> None:
+    """Only the penalised request changes; the neutral neighbour keeps its logits."""
+    logits, *rest = _penalty_inputs(2, 64, prompt_tokens=[[1], []], output_tokens=[[2], [3]], repetition_penalty=1.5)
+    rep = rest[3].clone()
+    rep[1] = 1.0
+    rest = (rest[0], rest[1], rest[2], rep, *rest[4:])
+    out = penalties.apply_penalties_torch(logits.clone(), *rest)
+    torch.testing.assert_close(out[1], logits[1], rtol=0, atol=0)
+    assert not torch.equal(out[0], logits[0])
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        (2.0, 0.0, 0.0),
+        (1.0, 0.5, 0.0),
+        (1.0, 0.0, 0.5),
+        (2.0, 0.5, 0.5),
+        (0.5, 0.5, 0.5),
+    ],
+    ids=["rep", "freq", "pres", "all", "all_rep_below_one"],
+)
+def test_reference_matches_the_formula(config: tuple[float, float, float]) -> None:
+    """Hand-computed expectation for a single request, positive and negative logits alike."""
+    rep, freq, pres = config
+    logits, *rest = _penalty_inputs(
+        1,
+        8,
+        prompt_tokens=[[1]],
+        output_tokens=[[2, 2, 3]],
+        repetition_penalty=rep,
+        frequency_penalty=freq,
+        presence_penalty=pres,
+    )
+    logits = torch.tensor([[2.0, -3.0, 4.0, -1.0, 0.0, 1.0, -2.0, 3.0]])
+    out = penalties.apply_penalties_torch(logits.clone(), *rest)[0]
+
+    # Tokens 1, 2, 3 appear in the prompt or the output, the rest are untouched.
+    scale = torch.tensor([1.0, rep, rep, rep, 1.0, 1.0, 1.0, 1.0])
+    expected = torch.where(logits[0] > 0, logits[0] / scale, logits[0] * scale)
+    counts = torch.tensor([0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    expected = expected - freq * counts
+    expected = expected - pres * (counts > 0).float()
+    torch.testing.assert_close(out, expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("score", [1e-6, 12.5, 0.0, -1e-6, -12.5])
+def test_reference_repetition_penalty_uses_the_sign_of_the_logit(score: float) -> None:
+    """Positive logits divide by the penalty and non-positive logits multiply by it."""
+    logits, *rest = _penalty_inputs(1, 4, prompt_tokens=[[0]], repetition_penalty=10.0)
+    logits[0, 0] = score
+    out = penalties.apply_penalties_torch(logits.clone(), *rest)[0]
+    expected = score / 10.0 if score > 0 else score * 10.0
+    assert out[0].item() == pytest.approx(expected)
+
+
+def test_reference_counts_draft_tokens_from_earlier_rows_of_the_same_group() -> None:
+    """Row i with local position p counts token_ids[i-p+1 .. i].
+
+    ``expand_idx_mapping`` numbers a speculative group 0..p, so a row with p=1
+    counts the token its predecessor produced while the group opener (p=0)
+    counts nothing.
+    """
+    logits, *rest = _penalty_inputs(3, 16, pos=[0, 1, 2], token_ids=[0, 5, 7], num_states=1, frequency_penalty=1.0)
+    out = penalties.apply_penalties_torch(logits.clone(), *rest)
+    assert out[1, 5].item() == pytest.approx(logits[1, 5].item() - 1.0)
+    assert out[2, 5].item() == pytest.approx(logits[2, 5].item() - 1.0)
+    assert out[2, 7].item() == pytest.approx(logits[2, 7].item() - 1.0)
+    assert out[0, 5].item() == pytest.approx(logits[0, 5].item())
+
+
+def test_reference_shares_the_base_counts_of_a_request_state() -> None:
+    """Two rows of one state see the same base counts, and the state is not mutated."""
+    logits, *rest = _penalty_inputs(
+        2, 16, states=[0, 0], num_states=1, output_tokens=[[1, 1, 1]], frequency_penalty=1.0
+    )
+    out = penalties.apply_penalties_torch(logits.clone(), *rest)
+    assert out[0, 1].item() == pytest.approx(logits[0, 1].item() - 3.0)
+    assert out[1, 1].item() == pytest.approx(logits[1, 1].item() - 3.0)
+    assert rest[-1][0, 1].item() == 3
+
+
+@pytest.mark.parametrize(
+    "vocab_size,set_tokens",
+    [
+        (1, [0]),
+        (7, [0, 6]),
+        (31, [0, 30]),
+        (32, [0, 31]),
+        (33, [0, 31, 32]),
+        (65, [1, 32, 63, 64]),
+        (151936, [0, 127, 128, 4095, 4096, 151935]),
+    ],
+)
+def test_decode_prompt_bin_mask_handles_unpacked_bit_positions(vocab_size: int, set_tokens: list[int]) -> None:
+    """Bit ``b`` of word ``w`` is vocabulary id ``w*32+b``, for a partial last word too."""
+    packed = torch.zeros(1, _cdiv(vocab_size, 32), dtype=torch.int32)
+    for token in set_tokens:
+        packed[0, token // 32] |= 1 << (token % 32)
+    decoded = penalties.decode_prompt_bin_mask(packed, vocab_size)
+    assert decoded.shape == (1, vocab_size)
+    assert decoded[0].nonzero(as_tuple=False).flatten().tolist() == sorted(set_tokens)
+
+
+def test_decode_prompt_bin_mask_ignores_bits_past_vocab_size() -> None:
+    """A tail word may carry garbage above vocab_size; it must not reach the mask."""
+    packed = torch.zeros(1, _cdiv(66, 32), dtype=torch.int32)
+    for token in range(64):
+        packed[0, token // 32] |= 1 << (token % 32)
+    decoded = penalties.decode_prompt_bin_mask(packed, 66)
+    assert decoded.shape == (1, 66)
+    assert int(decoded.sum()) == 64
