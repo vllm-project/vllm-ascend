@@ -28,14 +28,6 @@
 
 # What's Patched and how it works:
 # --------------------------------
-# * platform/patch_dp_supervisor.py:
-#   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
-#   Why: Multi-port external load balancing assigns too few devices to each
-#        local DP rank when prefill context parallelism is enabled.
-#   How: Size each child's device slice using TP * PP * PCP.
-#   Related PR: https://github.com/vllm-project/vllm/pull/69664
-#   Future plan: Remove once both the release and verified-main pins include the fix.
-# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
@@ -52,13 +44,6 @@
 #        Other backends and unsupported invalidation inputs use Core's methods.
 #   Future plan: Remove the wrappers when Core exposes backend extension points
 #                for slot staging and recycled-block invalidation.
-# --------------------------------
-# * worker/patch_kda_recoverssm.py:
-#   Target: Kimi KDA's KDARecoverSSMCommitContext module binding.
-#   Why: The upstream metadata builder imports its CUDA context directly.
-#   How: Replace only the context class on GLM workers with RecoverSSM enabled.
-#   Related PR: No upstream context-factory extension point exists yet.
-#   Future plan: Remove when upstream allows the backend to select the context.
 # --------------------------------
 # * platform/patch_replayssm_config.py:
 #   Target: VllmConfig.validate_mamba_cached_kernel and its Pydantic validator.
@@ -339,26 +324,6 @@
 #    Future Plan:
 #       1. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
 #
-# ** File: platform/patch_mega_aot.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.envs.environment_variables["VLLM_USE_MEGA_AOT_ARTIFACT"]`
-#    Why:
-#       vLLM enables Mega AOT artifacts by default on newer PyTorch releases,
-#       but AscendCompiler does not return serializable Inductor artifacts.
-#       Cached models can therefore reload with missing subgraph callables.
-#    How:
-#       Disable the existing Mega AOT getter for the lifetime of each Ascend
-#       process, before cache hashing and compilation. Keep ordinary FX-based
-#       AOT caching and graph execution enabled. This is a startup-only,
-#       idempotent registry override, with no per-request state or toggling.
-#    Related PR (if no, explain why):
-#       No upstream fix is linked; this provides the Ascend compatibility guard
-#       while compiler-aware fallback needs an upstream design.
-#    Future Plan:
-#       Add compiler capability checks and complete-artifact validation to
-#       upstream vLLM, then remove this override once supported versions use
-#       the FX-based fallback for compilers without Mega AOT serialization.
-#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
@@ -412,24 +377,6 @@
 #    Future Plan:
 #       Remove this guard once upstream permits backend-registered DFlash2
 #       drafts for Qwen4Exp.
-#
-# ** 19. File: platform/patch_structured_output.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `xgrammar.GrammarCompiler.compile_json_schema`
-#    Why:
-#       vLLM #58067 passes `separators=(",", ":")` when `disable_any_whitespace`
-#       is set. The xgrammar releases shipped with Ascend (0.2.7/0.2.8)
-#       mishandle it: the stricter grammar makes small models loop on `","`
-#       until `max_tokens` and emit truncated, invalid JSON (e.g. the xgrammar
-#       guided-decoding e2e test).
-#    How:
-#       Wrap `GrammarCompiler.compile_json_schema` to force `separators=None`,
-#       restoring the legacy grammar.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/58067
-#    Future Plan:
-#       Remove once xgrammar >= 0.2.9 (which fixes separators handling) is
-#       pinned.
 #
 # ** 22. File: platform/patch_torch_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -785,7 +732,9 @@
 #   `worker/patch_attn_utils.py` installs it onto
 #   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
 #   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
-#   directly.
+#   directly. Known unpackers and opted-in layers use their own hooks.
+#   Other layers use a registered `kv_cache_adapter` or receive the views
+#   by direct assignment.
 #
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -944,6 +893,28 @@
 #       Remove this patch once upstream exposes a backend-dispatchable spec-decode
 #       graph manager abstraction.
 #
+#   2. `vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator.__init__`,
+#      `vllm.v1.worker.gpu.spec_decode.dflash.speculator.replace`, and
+#      `vllm.v1.attention.selector._cached_get_attn_backend`
+#    Why:
+#       Upstream `DFlashSpeculator.__init__` rewrites
+#       `prefill_context_parallel_size=1`, which breaks topologies whose
+#       parallelism depends on PCP (e.g. TP1/PCP4/DCP4, TP1/PCP8/DCP8, and
+#       TP1/PCP16/DP1 with EP+EPLB). Meanwhile upstream `selector.py` still
+#       derives `use_pcp` from `prefill_context_parallel_size > 1` without
+#       checking `model_tag in ("dflash_head", "dspark_head")`.
+#    How:
+#       Preserve physical `prefill_context_parallel_size` during
+#       `DFlashSpeculator.__init__`, and clear `use_pcp=False` before backend
+#       cache lookup when `model_tag in ("dflash_head", "dspark_head")`.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/65643
+#    Future Plan:
+#       TODO(vllm-project/vllm#65643): Remove both overrides once upstream
+#       vLLM merges #65643 and all supported vLLM versions preserve physical
+#       `prefill_context_parallel_size` in `DFlashSpeculator.__init__` and
+#       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`.
+#
 # ** 25. File: worker/patch_eagle_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.SpeculatorCudaGraphManager`
@@ -1051,23 +1022,6 @@
 #       quant config for same-checkpoint drafts.
 #       Remove the draft scope when upstream exposes draft construction context
 #       to the platform validation hook.
-#   2. `vllm.v1.worker.gpu.spec_decode.dspark.speculator.DSparkSpeculator.__init__`,
-#      `vllm.v1.worker.gpu.spec_decode.dflash.speculator.replace`, and
-#      `vllm.v1.worker.gpu.spec_decode.dspark.utils.replace`
-#    Why:
-#       Kimi MLA DSpark replicates draft queries over the target's PCP/DCP KV
-#       group. Upstream validates the replicated PCP=1 view as a worker topology
-#       and rejects configurations such as TP1/PCP8/DCP8.
-#    How:
-#       Scope the physical topology to Kimi MLA DSpark construction and loading.
-#       Validate that topology before exposing the replicated query layout.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/65643
-#    Future Plan:
-#       TODO: Once the upstream fix is in the vLLM versions supported by Ascend,
-#       verify construction and draft loading at TP1/PCP8/DCP8 with the upstream
-#       implementation. Then remove the DSpark constructor wrapper, topology
-#       context, and the two module-local `replace` overrides.
 #
 # ** 32. File: worker/patch_model_runner.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1287,9 +1241,8 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.transformers_utils.config._CONFIG_REGISTRY` (`"qwen4_moe"`)
 #   2. `vllm.model_executor.models.config.MODELS_CONFIG_MAP` (`"Qwen4MoeForConditionalGeneration"`)
-#   3. `vllm.config.vllm.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`
-#   4. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
-#   5. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
+#   3. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
+#   4. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
 #      `ToolParserManager` (`"qwen4"`)
 #    Why:
 #       Released Qwen4 MoE checkpoints use `qwen4_moe` config types,
@@ -1300,8 +1253,8 @@
 #       checks without overriding upstream entries: normalize `qwen4_moe` to
 #       `Qwen4ExpConfig`, register a `Qwen4MoeForConditionalGeneration` verifier
 #       that reuses the Qwen4Exp verifier and defaults `tokenizer_mode="auto"`
-#       to `"qwen4"` during ModelConfig construction, add breakable CUDA graph
-#       membership, register `ple_layer_ids` in `_NGRAM_LAYER_FIELDS`, and lazily
+#       to `"qwen4"` during ModelConfig construction, register `ple_layer_ids`
+#       in `_NGRAM_LAYER_FIELDS`, and lazily
 #       register the `"qwen4"` frontend components from `patch_qwen4_renderer.py`
 #       and `patch_qwen4_parser.py`.
 #    Related PR:

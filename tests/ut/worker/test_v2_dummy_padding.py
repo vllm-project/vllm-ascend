@@ -112,6 +112,16 @@ def test_piecewise_dummy_keeps_queries_and_pads_only_inputs(buffers, num_reqs, v
     assert buffers.dummy_batch_shape is None
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="PCP profile prefills were added in vLLM #73357")
+def test_partitioned_profile_dummy_is_a_fresh_prefill(buffers):
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(2, 8, buffers, is_padding=False, is_prefill=True)
+    assert batch.has_prefill and not batch.decode_graph_eligible
+    assert batch.is_prefilling_np.all()
+    np.testing.assert_array_equal(batch.prefill_len_np, batch.num_scheduled_tokens)
+    assert not batch.num_computed_tokens_np.any()
+
+
 def test_capture_without_dummy_scope_keeps_existing_layout(buffers):
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         batch = AscendInputBatch.make_dummy(1, 16, buffers)
@@ -396,7 +406,7 @@ def test_attention_keeps_actual_queries_and_padded_dummy_inputs(
     state.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
         num_speculative_tokens=0,
-        num_spec_tokens_for_verification=0,
+        num_scheduled_spec_tokens=0,
     )
     # Since vLLM 0.31 (#58149), max_model_len is exposed as a read-only property backed by
     # model_config.

@@ -136,7 +136,7 @@ python -c "import cann_ops_transformer; from vllm_ascend.ops.gbsa import generic
 
 ### 5.1 Single-Node Online Deployment
 
-Prefill and decode run in the same service. Select the hardware tab below.
+Prefill and Decode run in the same service. Select the hardware tab below.
 
 Before starting:
 
@@ -917,7 +917,7 @@ For instructions, see [Optix-for-PD-disaggregation](https://gitcode.com/Ascend/m
 
 ### 9.3 Model Runner V2 Decode Submission
 
-Model Runner V2 automatically reduces CPU synchronization during decode when the target and MTP attention implementations support it; no extra configuration switch is required. Exact token counts and state remain on the device. Unsupported configurations retain exact CPU synchronization; runtime compatibility checks select the behavior.
+Model Runner V2 automatically reduces CPU synchronization during decode when the target and MTP attention implementations support it; no extra configuration switch is required. Exact token counts and state remain on the device. However, unsupported configurations retain exact CPU synchronization; runtime compatibility checks select the behavior.
 
 ## 10 FAQ
 

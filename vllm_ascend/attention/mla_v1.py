@@ -63,13 +63,14 @@ from vllm_ascend.attention.utils import (
     enabling_mlapo,
     get_quant_flashmla_ops,
     is_dcp_enabled,
+    is_pcp_enabled,
+    is_replicated_draft_model_tag,
     maybe_save_kv_layer_to_connector,
     merge_prefill_chunks,
     notify_kv_cache_written,
     split_decodes_and_prefills,
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
-    uses_pcp_sharded_layout,
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
@@ -430,7 +431,7 @@ class AscendMLAMetadata:
     pcp_cos: torch.Tensor | None = None
     pcp_sin: torch.Tensor | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
-    uses_pcp_sharded_layout: bool = False
+    pcp_partitioned: bool = False
     # None means native processing. Zero means this rank still publishes local KV.
     pcp_prolog_decode_rows: int | None = None
     external_flashmla: FlashMLADecode | None = None
@@ -474,7 +475,6 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             supports_dcp_with_varlen,
         )
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.use_pcp = self.pcp_size > 1
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.use_dcp = is_dcp_enabled()
 
@@ -719,13 +719,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
     ) -> AscendMLAMetadata:
-        self._pcp_context = common_attn_metadata.pcp_context
-        self._pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
         if self.flashmla_state is not None:
             return self._build_external_flashmla(common_prefix_len, common_attn_metadata)
-        pcp_shard_slot_mapping = (
-            common_attn_metadata.slot_mapping if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp) else None
-        )
+        pcp_partitioned = common_attn_metadata.pcp_partitioned
         num_reqs = common_attn_metadata.num_reqs
         query_start_loc = common_attn_metadata.query_start_loc
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
@@ -735,10 +731,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 treat_short_extends_as_decodes=(
-                    not (self.use_pcp or self.use_dcp)
                     # Only DCP needs the PD last-token recompute override.
-                    # Use the builder's config outside the current-config context.
-                    or (self.use_dcp and is_pd_decode_recompute_scheduler_enabled(self.vllm_config))
+                    is_pd_decode_recompute_scheduler_enabled(self.vllm_config) if self.use_dcp else not pcp_partitioned
                 ),
             )
         )
@@ -790,23 +784,22 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             seq_lens=self.seq_lens,
             seq_lens_cpu=self.seq_lens,
         )
-        if pcp_shard_slot_mapping is not None:
-            self._finalize_pcp_metadata(metadata, pcp_shard_slot_mapping)
+        if pcp_partitioned:
+            self._finalize_pcp_metadata(metadata, common_attn_metadata.slot_mapping)
             if self.is_pcp_decode_sharded:
-                context = common_attn_metadata.pcp_context
-                if context is not None:
-                    batch = context.global_batch
-                    prefilling = apply_prefill_as_decode_mask(
-                        batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
-                    )[: batch.num_reqs]
-                    if not prefilling.all():
-                        # Use the global phase so an idle rank participates in the
-                        # same gather as the owner. Decode graphs include padding.
-                        metadata.pcp_prolog_decode_rows = (
-                            metadata.num_decode_tokens
-                            if prefilling.any() or metadata.num_prefills
-                            else pcp_shard_slot_mapping.numel() // self.pcp_size
-                        )
+                assert common_attn_metadata.pcp_context is not None
+                batch = common_attn_metadata.pcp_context.global_batch
+                prefilling = apply_prefill_as_decode_mask(
+                    batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+                )[: batch.num_reqs]
+                if not prefilling.all():
+                    # Use the global phase so an idle rank participates in the
+                    # same gather as the owner. Decode graphs include padding.
+                    metadata.pcp_prolog_decode_rows = (
+                        metadata.num_decode_tokens
+                        if prefilling.any() or metadata.num_prefills
+                        else common_attn_metadata.slot_mapping.numel() // self.pcp_size
+                    )
                 # Decode rows lead the local positions, so a decode-only batch
                 # can refresh the graph-stable RoPE buffer that decode uses.
                 metadata.pcp_cos, metadata.pcp_sin = get_cos_and_sin_mla(
@@ -832,7 +825,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 f"{metadata.num_actual_tokens} > {local_num_input_tokens}."
             )
 
-        metadata.uses_pcp_sharded_layout = True
+        metadata.pcp_partitioned = True
         metadata.slot_mapping = expanded_slot_mapping
         if metadata.num_prefills > 0:
             prefill_metadata = metadata.prefill
@@ -1191,9 +1184,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             )
         self.use_mla_rope = kwargs.get("use_mla_rope", True)
         self.vllm_config = get_current_vllm_config()
-        self.use_pcp = self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-        self.use_dcp = self.vllm_config.parallel_config.decode_context_parallel_size > 1
-        self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
+        self.use_pcp = is_pcp_enabled(self.vllm_config)
+        self.use_dcp = is_dcp_enabled(self.vllm_config)
+        self.is_pcp_decode_sharded = self.use_pcp and self.vllm_config.parallel_config.pcp_shard_decode_requests
         # NoPE/RoPE staging pages and local slot indices for sharded PCP decode.
         # Layers reuse this scratch in execution order and keep separate history KV caches.
         self._pcp_decode_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -1258,8 +1251,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         if supports_a3_mla(
             self,
             is_a3=get_ascend_device_type() == AscendDeviceType.A3,
-            is_draft=backends.model_tag in ("dspark_head", "dflash_head"),
-            supports_pd_layout=use_component_major_mla_pd_layout,
+            is_draft=is_replicated_draft_model_tag(),
+            supports_pd_layout=lambda config: use_component_major_mla_pd_layout(config, impl=self),
             dflash_draft_window=dflash_draft_window,
         ):
             ops = get_a3_mla_ops()
@@ -1317,9 +1310,8 @@ class AscendMLAImpl(MLAAttentionImpl):
             # Only DFlash supplies the valid per-request Q prefix for BAND.
             # DCP's history pass uses a different, non-causal mask.
             return dflash_draft_window and self.sliding_window > 0 and dcp_size == 1 and get_flashmla_ops() is not None
-        # Replicated DSpark queries keep PCP=1 in their config, but reuse the
-        # physical PCP group. Its ranks carry the same Q heads, so history
-        # gathers only distinct TP heads, as _dcp_all_gather_fragments does.
+        # PCP ranks carry identical DSpark Q heads. Gather only distinct TP
+        # heads for history, as _dcp_all_gather_fragments does.
         pcp_size = get_pcp_group().world_size if dcp_size > 1 else 1
         query_gather_size = max(1, dcp_size // pcp_size)
         return self.num_heads * query_gather_size in MLA_FLASH_SUPPORTED_Q_HEADS and get_flashmla_ops() is not None
@@ -2998,8 +2990,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         return_bf16_kv: bool = True,
     ):
         pcp_local_range = None
-        if self.use_pcp:
-            assert attn_metadata is not None
+        if attn_metadata is not None and attn_metadata.pcp_partitioned:
             # Gather before any RoPE-specific writer. use_mla_rope=False used
             # to return first and store rank-local KV with the expanded slots.
             # Inputs cover this rank's padded tokens after its replicated rows
@@ -3051,7 +3042,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             if self.qk_rope_head_dim == 0:
                 # The PCP gather carries rank padding with slot -1.
                 k_pe, k_nope = self._exec_kv_mla_nope(
-                    kv_no_split, kv_cache, slots, is_prefill=True, skip_padding_slots=self.use_pcp
+                    kv_no_split, kv_cache, slots, is_prefill=True, skip_padding_slots=pcp_local_range is not None
                 )
             else:
                 cache_mode = "PA"
@@ -3509,7 +3500,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         self,
         attn_metadata: AscendMLAMetadata,
     ) -> int:
-        if self.use_pcp:
+        if attn_metadata.pcp_partitioned:
             prefill_metadata = attn_metadata.prefill
             assert prefill_metadata is not None
             local_num_input_tokens = prefill_metadata.pcp_local_num_input_tokens
@@ -3673,7 +3664,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         prefill_preprocess_res = None
         # Sharded decode writes other ranks' KV even without local queries; a
         # replicated draft decode keeps its local slots and per-path writes.
-        writes_sharded_pcp_kv = self.is_pcp_decode_sharded and attn_metadata.uses_pcp_sharded_layout
+        writes_sharded_pcp_kv = self.is_pcp_decode_sharded and attn_metadata.pcp_partitioned
         should_write_kv_cache = has_decode or has_prefill or writes_sharded_pcp_kv
         # Keep Q/KV projections above overlapped with connector loads. Short
         # prefills can be classified as decode and still need this layer's KV.

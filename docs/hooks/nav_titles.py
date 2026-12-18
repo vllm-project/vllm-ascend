@@ -66,6 +66,10 @@ TITLES = {
     },
     "developer_guide/contribution/doc_writing.md": {"en": "Writing documentation", "zh": "编写文档"},
     "developer_guide/contribution/e2e_ci_test.md": {"en": "Run E2E tests on a PR", "zh": "在 PR 上运行 E2E 测试"},
+    "developer_guide/contribution/editing_agent_instructions.md": {
+        "en": "Editing agent instructions",
+        "zh": "编辑智能体指令",
+    },
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-node CI tests", "zh": "多节点 CI 测试"},
     "developer_guide/contribution/nightly_ci_test.md": {
         "en": "Nightly and weekly CI tests",
@@ -235,6 +239,10 @@ TITLES = {
     "user_guide/feature_guide/batch_invariance.md": {"en": "Batch Invariance", "zh": "批次不变性"},
     "user_guide/feature_guide/context_parallel.md": {"en": "Context Parallel", "zh": "上下文并行"},
     "user_guide/feature_guide/cpu_binding.md": {"en": "CPU Binding", "zh": "CPU 绑定"},
+    "user_guide/feature_guide/decoder_append_prefill.md": {
+        "en": "Decoder Append-Prefill",
+        "zh": "解码端追加预填充",
+    },
     "user_guide/feature_guide/dyntra_lb.md": {
         "en": "DyntraLB: Dynamic Intra-Decoder DP Load Balancing",
         "zh": "DyntraLB：解码内动态 DP 负载均衡",

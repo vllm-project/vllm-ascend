@@ -34,6 +34,7 @@ def test_dspine_constructor_defers_to_shared_runtime(monkeypatch, adaptive, draf
 
     def initialize_runtime(self, vllm_config, device):
         # Device/attention setup is outside this constructor regression.
+        self.context_kv_only = False
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
         self.max_num_reqs = 2
         self.num_speculative_steps = 3
