@@ -85,6 +85,7 @@ class MemfabricPool:
         self._bound = False
         self._closed = False
         self._failed = False
+        self._unreleased_bytes = 0
 
     def _open(self):
         if self._closed or self.pid != os.getpid() or self._failed:
@@ -132,9 +133,14 @@ class MemfabricPool:
         with self._lock:
             if self.pid != os.getpid() or address not in self._buffers:
                 return
-            if self.pool is None or self.pool.free(address) != 0:
+            try:
+                if self.pool is None or self.pool.free(address) != 0:
+                    raise RuntimeError("memfabric free failed")
+            except Exception:
+                # A failed free need not be safe to retry. Keep its allocation alive.
                 self._failed = True
-                logger.error("Could not free a memfabric expert allocation")
+                self._unreleased_bytes += self._buffers[address].numel()
+                logger.exception("Unreleased memfabric expert memory totals %d bytes", self._unreleased_bytes)
                 return
             self._used -= self._buffers.pop(address).numel()
             self._maybe_close()
@@ -149,6 +155,8 @@ class MemfabricPool:
         with self._lock:
             self._closed = True
             self._maybe_close()
+            if self._unreleased_bytes:
+                raise RuntimeError(f"memfabric could not release {self._unreleased_bytes} bytes of expert memory")
 
     def bind_staging(self, modules, num_rotating):
         """Rebind Parameter storage before the first shard, retaining loader identity."""
@@ -158,10 +166,12 @@ class MemfabricPool:
             params = dict(module.named_parameters())
             if set(params) != set(STAGING_NAMES):
                 raise ValueError(f"unexpected W4A8 MXFP staging layout for layer {mid}")
-            for param in params.values():
+            for name, param in params.items():
+                # Native FP8 checkpoints expose MXFP scales as E8M0 instead of raw bytes.
+                is_e8m0_scale = name.endswith("_scale") and param.dtype == torch.float8_e8m0fnu
                 if (
                     param.device.type != "cpu"
-                    or param.dtype != torch.uint8
+                    or (param.dtype != torch.uint8 and not is_e8m0_scale)
                     or not param.is_contiguous()
                     or param.storage_offset()
                     or param.shape[0] != num_rotating
@@ -178,7 +188,7 @@ class MemfabricPool:
         for mid, module in modules.items():
             for name, buffer in entries[mid].items():
                 param = getattr(module, name)
-                param.data = buffer.view(param.shape)
+                param.data = buffer.view(param.dtype).view(param.shape)
         return entries
 
     def prepare(self, records, device, *, sparse=True):
