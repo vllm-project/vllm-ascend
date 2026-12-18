@@ -12,10 +12,14 @@ from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
     "rows,hidden,rank,slots,segmented",
     [
         (1, 4096, 8, 2, False),  # decode
+        (4, 5120, 1, 2, False),  # rank 8 split over TP8
+        (4, 5120, 2, 2, False),  # rank 8 split over TP4
         (4, 1027, 4, 2, False),  # TP-local rank and non-aligned input
         (8, 1024, 8, 576, False),  # two adapters and 288 experts
         (33, 4096, 32, 2, False),  # two-slot dot with a partial tile
         (4, 1024, 8, 2, True),
+        (4, 5120, 1, 2, True),  # segmented vector reduction
+        (32, 5120, 2, 2, True),  # segmented dot with a partial rank tile
         (32, 1024, 8, 2, True),  # A5 segmented dot with a masked length prefix
         (128, 4096, 16, 2, True),
     ],

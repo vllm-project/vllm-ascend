@@ -13,11 +13,11 @@ _MAX_GRID = 65535
 _launchers: dict[tuple, Callable[..., None]] = {}
 
 
-def _launch(kernel, grid, tensors, *params):
+def _launch(kernel, grid, tensors, *params, **options):
     # Dynamo can trace standalone projections outside the linear custom op.
     # Keep pointer inspection out of the traced graph and honor JIT hooks.
     if torch.compiler.is_compiling() or getattr(kernel, "pre_run_hooks", None):
-        kernel[(grid,)](*tensors, *params)
+        kernel[(grid,)](*tensors, *params, **options)
         return
 
     # The validated routing tensors are int64. Other element types, scalar
@@ -35,6 +35,7 @@ def _launch(kernel, grid, tensors, *params):
         w.dtype,
         out.dtype,
         params,
+        tuple(options.items()) if options else (),
         x.data_ptr() % 16,
         w.data_ptr() % 16,
         ids.data_ptr() % 16,
@@ -46,7 +47,7 @@ def _launch(kernel, grid, tensors, *params):
     if run is not None:
         run(*tensors, *params)
         return
-    compiled = kernel[(grid,)](*tensors, *params)
+    compiled = kernel[(grid,)](*tensors, *params, **options)
     if compiled is not None:
         # Cache a bounded set of launchers, never the stream or tensor objects.
         if len(_launchers) >= 256:

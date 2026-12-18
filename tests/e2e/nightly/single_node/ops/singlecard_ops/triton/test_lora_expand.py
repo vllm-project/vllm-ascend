@@ -68,11 +68,14 @@ def test_expand_eager_and_replay(rows, rank, width, out_dtype, add, segmented):
             lengths.copy_(sizes)
             # Leave starts stale. Direct replay must use the new lengths.
         route = torch.arange(ids.numel()) % 3 - 1
+        # A5 can intermittently lose the old FP32 output on later segment tiles.
+        replays = 8 if segmented and out_dtype == torch.float32 else 1
         for current in (route, torch.ones_like(route)):
             ids.copy_(current)
-            y.fill_(0.25)
-            graph.replay()
-            check(current.repeat_interleave(sizes) if segmented else current)
+            for _ in range(replays):
+                y.fill_(0.25)
+                graph.replay()
+                check(current.repeat_interleave(sizes) if segmented else current)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -111,23 +114,34 @@ def test_small_linear_replays_updated_adapter_ids():
         pytest.skip("Only A3 and A5 select the Triton backend")
     from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
-    x = torch.ones(4, 128, dtype=torch.bfloat16, device="npu")
-    y = x.new_zeros(4, 16)
-    a = x.new_ones(2, 1, 8, 128)
-    b = x.new_ones(2, 1, 16, 8)
-    b[1].mul_(2)
-    wrapper = PunicaWrapperNPU(4, 4, x.device)
+    # Qwen3.5-27B up_proj at TP4. Both factors differ between adapters.
+    gen = torch.Generator().manual_seed(26184)
+    x = torch.randint(-2, 3, (4, 5120), generator=gen).bfloat16() / 64
+    a = torch.randint(-2, 3, (2, 1, 8, 5120), generator=gen).bfloat16() / 64
+    b = torch.randint(-2, 3, (2, 1, 4352, 8), generator=gen).bfloat16() / 32
+    x_npu, a_npu, b_npu = x.npu(), a.npu(), b.npu()
+    y = x_npu.new_zeros(4, b.size(2))
+    wrapper = PunicaWrapperNPU(4, 4, y.device)
     wrapper.no_lora = False
     wrapper.is_prefill = False
     ids = wrapper._token_lora_indices[:4]
-    ids.zero_()
+    initial = [0, 1, 0, 1]
+    ids.copy_(torch.tensor(initial))
 
     def run():
-        wrapper.add_lora_linear(y, x, (a,), (b,), 0.5, (16,))
+        wrapper.add_lora_linear(y, x_npu, (a_npu,), (b_npu,), 0.5, (b.size(2),))
+
+    def check(route):
+        expected = torch.zeros_like(y, device="cpu")
+        for row, slot in enumerate(route):
+            if slot >= 0:
+                z = x[row].float() @ a[slot, 0].float().T
+                expected[row] = (0.5 * z) @ b[slot, 0].float().T
+        torch.testing.assert_close(y.cpu(), expected, atol=0, rtol=0)
 
     with patch.object(triton_ops, "_torch_project", side_effect=AssertionError("unexpected Torch fallback")):
         run()
-        torch.testing.assert_close(y, torch.full_like(y, 512), atol=0, rtol=0)
+        check(initial)
         graph = torch.npu.NPUGraph()
         with (
             patch.object(triton_ops.lora_expand, "try_bgmv_linear", side_effect=AssertionError("Eager-only fusion")),
@@ -138,8 +152,7 @@ def test_small_linear_replays_updated_adapter_ids():
             ids.copy_(torch.tensor(route))
             y.zero_()
             graph.replay()
-            expected = (torch.tensor(route) + 1) * 512
-            torch.testing.assert_close(y.cpu(), expected[:, None].expand_as(y).to(y.dtype), atol=0, rtol=0)
+            check(route)
 
 
 def test_single_segment_uses_live_length():
@@ -209,15 +222,23 @@ def test_warmup_preserves_output_and_covers_mixed_batches():
         triton_ops.sgmv_expand(z, b, y, lengths.cumsum(0) - lengths, lengths, ids, 9, 32, 288, True)
     torch.testing.assert_close(y, torch.full_like(y, 5), atol=0, rtol=0)
 
-    # The sampler profiles with a large batch, then serves small decode batches.
-    z = torch.full((288, 16), -1.0, device=x.device)
-    logits = y.float()
-    a = x.new_ones((2, 1, 16, 128))
-    b = x.new_ones((2, 1, 256, 16))
-    triton_ops.warmup_logits(x, a, z, b, logits, 1.0)
-    torch.testing.assert_close(z, torch.full_like(z, -1), atol=0, rtol=0)
-    torch.testing.assert_close(logits, y.float(), atol=0, rtol=0)
-    with patch("triton.runtime.jit.JITFunction._do_compile", side_effect=AssertionError("unwarmed BGMV")):
-        triton_ops.bgmv_shrink(x[:4], a, z[:4], ids[:4])
-        triton_ops.bgmv_expand(z[:4], b, logits[:4], ids[:4])
-    torch.testing.assert_close(logits[:4], torch.full_like(logits[:4], 2053), atol=0, rtol=0)
+
+@pytest.mark.parametrize("rank,rows", [(8, 2), (16, 4)])
+def test_logits_warmup_covers_small_decode(rank, rows):
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Only A3 and A5 select the Triton backend")
+    x = torch.ones(288, 5120, dtype=torch.bfloat16, device="npu")
+    a = x.new_ones((2, 1, rank, x.size(1)))
+    b = x.new_ones((2, 1, 4352, rank))
+    z = torch.full((288, rank), -1.0, device=x.device)
+    logits = torch.full((288, b.size(2)), 5.0, device=x.device)
+    ids = torch.arange(rows, device=x.device) % 2
+    with patch.object(triton_ops, "_torch_project", side_effect=AssertionError("unexpected Torch fallback")):
+        triton_ops.warmup_logits(x, a, z, b, logits, 1.0)
+        torch.testing.assert_close(z, torch.full_like(z, -1), atol=0, rtol=0)
+        torch.testing.assert_close(logits, torch.full_like(logits, 5), atol=0, rtol=0)
+        # At rank 8 the vector kernel sees 8 jobs in warmup and 16 at two rows.
+        with patch("triton.runtime.jit.JITFunction._do_compile", side_effect=AssertionError("unwarmed BGMV")):
+            triton_ops.bgmv_shrink(x[:rows], a, z[:rows], ids)
+            triton_ops.bgmv_expand(z[:rows], b, logits[:rows], ids)
+    torch.testing.assert_close(logits[:rows], torch.full_like(logits[:rows], x.size(1) * rank + 5), atol=0, rtol=0)

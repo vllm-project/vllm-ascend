@@ -29,6 +29,22 @@
 - All tensors share an NPU. The output does not overlap the inputs. R is 8, 16, 32 or 64. Width may be smaller than R. The slice must fit the destination and span at most V columns. The full form uses the common prefix of V and W to handle vocabulary padding.
 - A negative ID leaves the row unchanged, including in replacement mode. Valid slots are less than S. Routing tensors are contiguous. The [Shrink metadata contract](lora_shrink.md) applies to replay. Empty projections are no-ops.
 - Rank, width, dtype, tile sizes and the small dot kernel's slot count specialize the JIT. The token count, row stride, slice offset and segment count feed runtime arithmetic or the launch grid. Changing slot values or switching between overwrite and accumulation reuses the same kernel. The write mode masks the load of the previous output.
+- On A5 the SGMV dot kernel uses `enable_dynamic_cv_pipeline=False`. When a segment grows beyond the launch hint, a program can process several output tiles. With dynamic Cube/Vector pipelining, later tiles can lose the previous output during accumulation. The vector and BGMV kernels keep their default compiler options.
+
+## Warmup and dispatch
+
+The A3/A5 Punica wrapper selects Triton for general dense LoRA projections.
+Eligible A3 single-slot packed layers retain their existing fast path.
+Unsupported projections use the bounded Torch fallback. Fully sharded layers
+keep the collective between Shrink and Expand. Prompt scoring and sampler
+row selection belong to the caller.
+
+The [Shrink warmup](lora_shrink.md#eager-dispatch) also covers the paired
+Expand kernels. A sampler profile with at least 64 rows additionally exercises
+one vector row because large batches can select the dot kernel. Vector kernels
+use runtime row and tile counts. Dot kernels specialize tile dimensions, and
+the fused Eager kernel specializes both projection widths. Tensor types,
+alignment and compiler options can affect binary reuse.
 
 ## Small Eager batches
 
@@ -49,7 +65,14 @@ explicit intermediate buffers and unsupported layouts keep the general paths.
 
 ## Test Cases
 
-Single-card tests compare the Eager and graph outputs with per-slot FP32 products. The tests include partial tiles, changed routes, both write modes, mixed output types and exact preservation outside the slice.
+Single-card tests compute per-slot FP32 products, apply the write mode and
+round once to the output dtype. The fixtures use exactly representable values
+and require exact equality, including disabled rows and columns outside the
+slice. They cover repeated replay with changed segment lengths and a two-slot
+Qwen3.5-27B TP4 projection (5120 → 8 → 4352) through Punica. Unexpected Torch
+fallback fails the test. The sampler test rejects further JIT compilation
+when a 288-row profile is followed by two rank-8 rows or four rank-16 rows.
+For general floating-point inputs, apply the [per-dtype tolerances and maximum error limits](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria).
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_lora_expand.py

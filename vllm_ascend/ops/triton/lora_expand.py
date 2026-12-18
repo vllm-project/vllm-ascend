@@ -5,6 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.lora_shrink import _MAX_GRID, _launch, _launch_sgmv, _segment, _segment_starts
 
 
@@ -362,6 +363,9 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, st
             block_m = 32 if hint <= 32 else 64
             block_n = 128 if rank == 64 else 256
             tiles = min(triton.cdiv(hint, block_m) * triton.cdiv(width, block_n), _MAX_GRID // count)
+            # On A5 the dynamic CV pipeline can corrupt the read-modify-write
+            # when a longer segment makes one program process several tiles.
+            options = {"enable_dynamic_cv_pipeline": False} if is_950() else {}
             _launch(
                 _expand_sgmv_dot_kernel,
                 count * tiles,
@@ -377,6 +381,7 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, st
                 block_m,
                 block_n,
                 add_inputs,
+                **options,
             )
             return True
         tiles = hint * cols
