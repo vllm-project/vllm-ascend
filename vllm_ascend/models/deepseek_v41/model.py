@@ -1748,7 +1748,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 
         if self.has_engram:
             for layer_id in self.local_engram_layer_ids:
-                self.layers[layer_id].engram.embed_tokens._validate_weight_update_storage()
+                table = self.layers[layer_id].engram.embed_tokens
+                validate = getattr(table, "_validate_weight_update_storage", None)
+                if validate is not None:
+                    validate()
 
     def process_weights_after_loading(self) -> None:
         """Publish row-sharded Engram tables into the DeepEP buffer."""

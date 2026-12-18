@@ -579,7 +579,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self._update_payloads[id(loaded_weight)] = loaded_weight
 
     def _is_update_payload(self, loaded_weight) -> bool:
-        return self._update_payloads.get(id(loaded_weight)) is loaded_weight
+        payload = self._update_payloads.get(id(loaded_weight))
+        return payload is not None and payload is loaded_weight
 
     def _copy_loaded_rows(self, param, loaded_weight) -> None:
         """Install this rank's head bucket from a weight update's tensor.
