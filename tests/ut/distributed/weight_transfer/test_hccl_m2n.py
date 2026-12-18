@@ -15,15 +15,14 @@ from unittest.mock import Mock, call
 import pytest
 import torch
 from vllm.distributed.utils import StatelessProcessGroup
+from vllm.distributed.weight_transfer import m2n_common
 from vllm.distributed.weight_transfer.base import ParamMeta, Shard, WeightSource
 from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory, WeightTransferTrainerFactory
-from vllm.distributed.weight_transfer import m2n_common
 from vllm.distributed.weight_transfer.m2n_common import M2NLayout, M2NMesh, M2NParamMeta
 
 from vllm_ascend.distributed.device_communicators.pyhccl import HcclSendRecvType, PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
 from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import plan_rank_transfers, transfer_parameter
-
 
 HAS_M2N_ROUTES = hasattr(m2n_common, "build_m2n_transfer_routes")
 requires_m2n_routes = pytest.mark.skipif(not HAS_M2N_ROUTES, reason="requires vLLM M2N transfer routes")
@@ -389,6 +388,25 @@ def _run_concurrent(*callables):
 
 
 @requires_m2n_routes
+def test_mixed_peer_strategies_rejected_before_transfer():
+    store = _MemoryStore()
+    groups = [StatelessProcessGroup(rank=r, world_size=2, store=store) for r in range(2)]
+    mesh = M2NMesh((1, 1), 1)
+    session = _TransferSession(Mock(), [], plan_agreed=False)
+
+    def check(rank):
+        with pytest.raises(M2NAgreementRejected, match="digest disagrees"):
+            if rank == 0:
+                session.finalize_plan(groups[rank], [], "source", mesh, [])
+            else:
+                m2n_common.check_complete_plan_agreement(groups[rank], "source", mesh, [])
+
+    _run_concurrent(lambda: check(0), lambda: check(1))
+    assert not session.plan_agreed
+    session.group.batch_send_recv.assert_not_called()
+
+
+@requires_m2n_routes
 def test_session_rejects_runtime_error_before_hccl(monkeypatch):
     group = StatelessProcessGroup(rank=0, world_size=1, store=_MemoryStore())
     native_group = Mock()
@@ -573,8 +591,8 @@ def test_receive_weights_supports_chunked_subset_updates(monkeypatch):
     recv_pieces = [plan_rank_transfers((2, 2), src, dst, 1, param_index=i) for i in range(2)]
 
     w0 = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-    transfer_parameter(cast(Any, sender), cast(Any, _FakeStream()), w0, send_pieces[0], send=True)
-    transfer_parameter(cast(Any, sender), cast(Any, _FakeStream()), w1, send_pieces[1], send=True)
+    transfer_parameter(cast(Any, sender), cast(Any, _FakeStream()), w0, send_pieces[0], send=True, keepalive=[])
+    transfer_parameter(cast(Any, sender), cast(Any, _FakeStream()), w1, send_pieces[1], send=True, keepalive=[])
 
     worker = _make_worker_engine(
         metas=metas,
@@ -624,7 +642,7 @@ def test_shared_load_plan_direct_staged_fallback_and_mark_loaded(monkeypatch):
         M2NParamMeta("bad_nd.weight", torch.float32, (2, 4), src_layout),
         M2NParamMeta("bad_precast.weight", torch.float32, (2, 4), src_layout),
     ]
-    staged_slice = model.fused_mod.weight[0:2, :]
+    staged_slice = model.fused_mod.weight[::2, :]
     box = (((0, 2), (0, 4)),)
     fake_entries = {
         m.name: SimpleNamespace(boxes=box, writes=(SimpleNamespace(module=m.name.split(".")[0], tensor="weight"),))
@@ -642,20 +660,9 @@ def test_shared_load_plan_direct_staged_fallback_and_mark_loaded(monkeypatch):
         get_dest=lambda name: fake_dests[name],
     )
 
-    def _fake_plan_destination(placement, dest, meta, mesh, worker):
-        if meta.name == "direct_mod.weight":
-            return M2NDestination("direct", placement, shape=meta.shape, tensor=dest[0][1])
-        if meta.name == "fused_mod.part":
-            return M2NDestination(
-                "staged", placement, shape=meta.shape, copies=(((slice(0, 2), slice(0, 4)), dest[0][1]),)
-            )
-        return M2NDestination("fallback", placement, shape=meta.shape)
-
     marked: list[str] = []
     monkeypatch.setattr(hccl_m2n_engine, "plan_loads", lambda m, ms: fake_plan)
     monkeypatch.setattr(hccl_m2n_engine, "direct_reload_active", lambda m: True)
-    monkeypatch.setattr(hccl_m2n_engine, "accepted_placements", lambda boxes, meta, mesh, opts, w: 1)
-    monkeypatch.setattr(hccl_m2n_engine, "plan_destination", _fake_plan_destination)
     monkeypatch.setattr(hccl_m2n_engine, "mark_loaded", lambda m, name: marked.append(name))
     monkeypatch.setattr(hccl_m2n_engine, "_is_nd", lambda tensor: tensor.data_ptr() != model.bad_nd.weight.data_ptr())
 
@@ -697,7 +704,7 @@ def test_shared_load_plan_direct_staged_fallback_and_mark_loaded(monkeypatch):
 
     assert [d.kind for d in worker._parameter_destinations] == ["direct", "staged", "fallback", "fallback"]
     torch.testing.assert_close(model.direct_mod.weight, src_tensors["direct_mod.weight"])
-    torch.testing.assert_close(model.fused_mod.weight[0:2, :], src_tensors["fused_mod.part"])
+    torch.testing.assert_close(model.fused_mod.weight[::2, :], src_tensors["fused_mod.part"])
     torch.testing.assert_close(model.loaded_fallback["bad_nd.weight"], src_tensors["bad_nd.weight"])
     torch.testing.assert_close(model.loaded_fallback["bad_precast.weight"], src_tensors["bad_precast.weight"])
     assert marked == ["direct_mod.weight", "fused_mod.weight"]
