@@ -1950,9 +1950,13 @@ def test_prepared_cache_rejects_multistream_before_cache_access():
 
 
 def test_dsa_backend_selects_pcp():
-    with (
-        patch("vllm_ascend.attention.dsa_v1.is_pcp_enabled", return_value=True),
-    ):
+    from vllm.compilation.backends import set_model_tag
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=8))
+    with patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=config):
+        with set_model_tag("dspark_head"):
+            assert AscendDSABackend.get_builder_cls() is AscendDSAMetadataBuilder
+            assert AscendDSABackend.get_impl_cls() is AscendDSAImpl
         assert AscendDSABackend.get_builder_cls() is AscendDSAPCPMetadataBuilder
         assert AscendDSABackend.get_impl_cls() is AscendDSAPCPImpl
         assert (
@@ -1967,7 +1971,6 @@ def test_dsa_backend_selects_pcp():
 def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     """Keep the PCP global path for mixed prefill/decode batches."""
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
-    builder.use_pcp = True
     builder._is_decode_sharded = False
     builder._pcp_world_size = 2
     builder._pcp_rank = 1
@@ -2059,6 +2062,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
         autospec=True,
         return_value=local_metadata,
     ) as build_local:
+        common_attn_metadata.pcp_partitioned = True
         common_attn_metadata.pcp_context = pcp_context
         common_attn_metadata.pcp_cache_group_idx = 1
         actual = builder.build(
@@ -2109,7 +2113,6 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
     seq_lens = torch.ones(graph_size, dtype=torch.int32) if is_dummy else torch.tensor([8, 9, 0, 0], dtype=torch.int32)
 
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
-    builder.use_pcp = True
     builder._is_decode_sharded = False
     builder._pcp_world_size = 2
     builder._pcp_rank = 1

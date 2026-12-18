@@ -5,13 +5,13 @@ comment command, without running the PR-selected test suite.
 
 ## When to use /ci e2e
 
-The `E2E` workflow ([`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml)) runs a PR-selected set of tests when a PR has the `ready-precise` or `main2main` label. `main2main` runs the full suite twice, once against the verified vLLM main commit and once against the matched vLLM release tag, which is expensive in CI resources and time. On release branches (`releases/v*`) the workflow tests only the matched vLLM release tag, because those branches are matched to a released upstream version.
+The `PR CI` workflow ([`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml)) runs a PR-selected set of tests from a `/ci run` comment when the PR carries the `ready-precise` or `main2main` label (the label authorizes the suite; it does not trigger anything by itself). `main2main` runs the full suite twice, once against the verified vLLM main commit and once against the matched vLLM release tag, which is expensive in CI resources and time. On release branches (`releases/v*`) the workflow tests only the matched vLLM release tag, because those branches are matched to a released upstream version.
 
 That full-suite cost is why the per-test trigger exists: authorized users can
 trigger only the specific test files they care about by posting a `/ci e2e` comment
 on the PR. Use it while iterating on a fix or when you need one test re-run on
-real hardware; the label-driven gate still covers pre-merge validation (see
-[Submit a pull request](./pull_requests.md)).
+real hardware; the label-plus-`/ci run` gate still covers pre-merge validation
+(see [Submit a pull request](./pull_requests.md)).
 
 ## Triggering
 

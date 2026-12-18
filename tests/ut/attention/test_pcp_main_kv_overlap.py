@@ -35,7 +35,7 @@ def test_main_kv_matches_synchronous_inputs_and_slots(
     pcp = 2
     dcp = impl_cls is pcp_module.AscendSFADCPImpl
     impl = impl_cls.__new__(impl_cls)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.qk_rope_head_dim = 2 if rope else 0
     impl.is_pcp_decode_sharded = sharded_decode
     metadata = pcp_module.AscendSFADCPMetadata.__new__(pcp_module.AscendSFADCPMetadata)
@@ -43,7 +43,7 @@ def test_main_kv_matches_synchronous_inputs_and_slots(
     metadata.num_decode_tokens = replicated
     metadata.num_prefills = 0  # This rank must join another rank's prefill.
     metadata.pcp_has_global_prefill = not sharded_decode
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = True
     slots = torch.arange(pcp * 4)
     if impl_cls is AscendHiSparseImpl:
         slots[4] = -1  # The duplicated decode row keeps its rank-major position.
@@ -109,7 +109,7 @@ def test_main_kv_matches_synchronous_inputs_and_slots(
 @pytest.mark.parametrize("mode", ["non_pcp", "unexpanded", "replicated_only", "empty"])
 def test_main_kv_non_collective_paths_do_not_submit_work(monkeypatch, mode):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = mode != "non_pcp"
+    impl.use_pcp = mode != "non_pcp"
     impl.qk_rope_head_dim = 0
     impl.is_pcp_decode_sharded = False
     metadata = SimpleNamespace(
@@ -117,7 +117,7 @@ def test_main_kv_non_collective_paths_do_not_submit_work(monkeypatch, mode):
         num_decode_tokens=2 if mode == "replicated_only" else 0,
         num_prefills=1,
         pcp_has_global_prefill=False,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=mode != "non_pcp",
     )
     values = torch.zeros(0 if mode == "empty" else 2, 3)
     slots = torch.arange(2 if mode == "unexpanded" else 4)
@@ -139,7 +139,7 @@ def test_main_kv_non_collective_paths_do_not_submit_work(monkeypatch, mode):
 
 def test_main_kv_retains_contiguous_send_until_completion(monkeypatch):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.qk_rope_head_dim = 0
     impl.is_pcp_decode_sharded = False
     metadata = SimpleNamespace(
@@ -147,7 +147,7 @@ def test_main_kv_retains_contiguous_send_until_completion(monkeypatch):
         num_decode_tokens=0,
         num_prefills=1,
         pcp_has_global_prefill=True,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
     )
     values = torch.arange(12).view(3, 4).T
     assert not values.is_contiguous()

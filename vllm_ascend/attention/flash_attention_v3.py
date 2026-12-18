@@ -32,9 +32,9 @@ from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
+    is_pcp_enabled,
     notify_kv_cache_written,
     split_decodes_and_prefills,
-    uses_pcp_sharded_layout,
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
@@ -126,7 +126,7 @@ class AscendFlashAttentionMetadata(AttentionMetadata):
     slot_mapping: torch.Tensor
     max_query_len: int
     causal: bool
-    uses_pcp_sharded_layout: bool = False
+    pcp_partitioned: bool = False
 
     # spec -> tiling tensor consumed by each layer's forward. In graph mode this
     # aliases the builder's cache dictionary for the current graph_key; eager
@@ -191,8 +191,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
-        if self.use_pcp:
+        if is_pcp_enabled(vllm_config):
             self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.device = device
         self.max_num_reqs = get_cp_max_num_reqs(vllm_config)
@@ -322,9 +321,9 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
             else:
                 scheduler_metadata[spec] = tiling
-        is_pcp_sharded = uses_pcp_sharded_layout(common, self.use_pcp)
+        pcp_partitioned = common.pcp_partitioned
         num_decode_tokens = 0
-        if is_pcp_sharded:
+        if pcp_partitioned:
             assert self.reorder_batch_threshold is not None
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common, decode_threshold=self.reorder_batch_threshold, treat_short_extends_as_decodes=False
@@ -336,8 +335,8 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             query_start_loc=query_start_loc,
             seq_lens=seq_lens,
             block_tables=block_tables,
-            slot_mapping=common.slot_mapping if is_pcp_sharded else common.slot_mapping[: common.num_actual_tokens],
-            uses_pcp_sharded_layout=is_pcp_sharded,
+            slot_mapping=common.slot_mapping if pcp_partitioned else common.slot_mapping[: common.num_actual_tokens],
+            pcp_partitioned=pcp_partitioned,
             max_query_len=max_query_len,
             causal=common.causal,
             scheduler_metadata=scheduler_metadata,
@@ -456,7 +455,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
             return output.fill_(0)
         if key is not None and value is not None:
             slot_mapping = attn_metadata.slot_mapping
-            if attn_metadata.uses_pcp_sharded_layout:
+            if attn_metadata.pcp_partitioned:
                 num_input_tokens = attn_metadata.num_input_tokens
                 (key, value), slot_mapping = _gather_prefill_cache_inputs(
                     (key[:num_input_tokens], value[:num_input_tokens]),
