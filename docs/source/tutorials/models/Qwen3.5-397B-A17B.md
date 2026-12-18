@@ -726,7 +726,7 @@ vllm serve "${MODEL_PATH}" \
   --enable-expert-parallel \
   --seed 1024 \
   --served-model-name qwen3.5 \
-  --max-model-len 133120 \
+  --max-model-len 262144 \
   --max-num-batched-tokens 20480 \
   --max-num-seqs 64 \
   --enforce-eager \
@@ -837,7 +837,7 @@ vllm serve "${MODEL_PATH}" \
   --enable-expert-parallel \
   --seed 1024 \
   --served-model-name qwen3.5 \
-  --max-model-len 133120 \
+  --max-model-len 262144 \
   --max-num-batched-tokens 300 \
   --max-num-seqs 100 \
   --trust-remote-code \
