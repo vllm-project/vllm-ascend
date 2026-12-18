@@ -349,17 +349,17 @@ This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a
 | Prefill | 0 | 1 | 1 | 30060 | 55440 |
 | Decode | 1 | 1 | 1 | 30050 | 56460 |
 
-Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation).
+Start two 950DT containers that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). Run the `docker run` command once for each container with a different `NAME`.
 
 The P and D scripts below use `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` for automatic UB endpoint discovery. This requires HIXL 9.1.0 or later and supports the default UB super plane and supported UBG/UBoE fabrics. See the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) for the CANN prerequisites and protocol configuration.
 
-For Host RoCE, or if HIXL cannot discover the hardware topology, use the manual configuration in that guide instead. Prepare `/etc/hixlep/ub_endpoint_npu_0.json` and `/etc/hixlep/ub_endpoint_npu_1.json` on the host for physical devices 0 and 1. The Section 4.1 Docker command mounts `/etc/hixlep` into the container. Remove the `ASCEND_LOCAL_COMM_RES` export from both scripts and add `"ascend_local_comm_res_path": "/etc/hixlep"` to the existing `kv_connector_extra_config` object in each `--kv-transfer-config`, alongside the `prefill` and `decode` topology settings. For Host RoCE, also follow the guide's container device and library requirements.
+For Host RoCE, or if HIXL cannot discover the hardware topology, use the manual configuration in that guide instead. Prepare `/etc/hixlep/ub_endpoint_npu_0.json` and `/etc/hixlep/ub_endpoint_npu_1.json` on the host for physical devices 0 and 1. The Section 4.1 Docker command mounts `/etc/hixlep` into both containers. Remove the `ASCEND_LOCAL_COMM_RES` export from both scripts and add `"ascend_local_comm_res_path": "/etc/hixlep"` to the existing `kv_connector_extra_config` object in each `--kv-transfer-config`, alongside the `prefill` and `decode` topology settings. For Host RoCE, also follow the guide's container device and library requirements.
 
-Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` model. If using the C8 quantized weights `Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8` instead, replace the model ID in both launch commands, add `--kv-cache-dtype mxfp8`, and use the recommended `MooncakeConnectorV2`. Their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name` and `local_ip` to values for the host. The scripts load the model from ModelScope and use Model Runner V2.
+Run P and D in separate terminals inside the two containers. Both services use the same service NIC, service IP, and `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` model. If using the C8 quantized weights `Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8` instead, replace the model ID in both launch commands, add `--kv-cache-dtype mxfp8`, and use the recommended `MooncakeConnectorV2`. Their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name` and `local_ip` to values for the host. The scripts load the model from ModelScope and use Model Runner V2.
 
 #### 5.2.1 Prefill Service
 
-Create `run_p.sh` inside the 950DT container and set its NIC and IP. This service uses device 0, TP=1, DP=1, and HTTP port `30060`.
+Create `run_p.sh` inside the Prefill container and set its NIC and IP. This service uses device 0, TP=1, DP=1, and HTTP port `30060`.
 
 ```bash
 #!/usr/bin/env bash
@@ -450,7 +450,7 @@ INFO:     Application startup complete.
 
 #### 5.2.2 Decode Service
 
-Create `run_d.sh` inside the same 950DT container. Set the same NIC and IP as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
+Create `run_d.sh` inside the Decode container. Set the same NIC and IP as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
 
 ```bash
 #!/usr/bin/env bash
@@ -542,7 +542,7 @@ INFO:     Application startup complete.
 
 #### 5.2.3 Proxy and Functional Verification
 
-After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in a third terminal in the container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. Enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
+After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in another terminal in either container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. Enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
 
 ```bash
 #!/usr/bin/env bash
