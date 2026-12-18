@@ -2,6 +2,7 @@
 """QSA request planning and dispatch coverage without requiring a native NPU."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -182,6 +183,82 @@ def test_metadata_builder_uses_phase_flags_for_prefill(builder):
     meta = builder.build(0, common)
     assert meta.block_table is common.block_table_tensor
     assert meta.qsa_request_plan.requests == (attention_dispatch.QSARequest(0, 0, 4096, True),)
+
+
+@pytest.mark.parametrize(
+    ("spec", "dtype", "shape", "layout"),
+    [
+        (None, torch.bfloat16, (1, 128, 1, 256), "PA_BBND"),
+        (qsa.QSAInt8C8Spec, torch.int8, (1, 1, 128, 256), "PA_BNBD"),
+        (qsa.QSAMXFP8Spec, torch.float8_e4m3fn, (1, 128, 1, 256), "PA_BBND"),
+        (qsa.QSAMXFP4Spec, torch.uint8, (1, 1, 128, 128), "PA_BNBD"),
+    ],
+)
+def test_union_schedule_reuses_geometry_only_while_bound(builder, monkeypatch, spec, dtype, shape, layout):
+    builder.kv_cache_spec = Mock(spec=spec) if spec else None
+    config = builder.vllm_config
+    config.kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
+    config.scheduler_config = SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=2)
+    indexer = SimpleNamespace(
+        compressed_key_cache=SimpleNamespace(prefix="compressed"),
+        raw_key_cache=SimpleNamespace(prefix="raw"),
+        index_n_heads=2,
+        index_head_dim=128,
+        compress_ratio=4,
+        token_topk=1024,
+    )
+
+    def make_cache():
+        kv = (torch.empty(shape, dtype=dtype), torch.empty(shape, dtype=dtype))
+        if spec is qsa.QSAInt8C8Spec:
+            return (*kv, torch.empty(shape[:-1], dtype=torch.float32))
+        if spec is not None:
+            return (*kv, torch.empty(128, 8, dtype=torch.uint8), torch.empty(128, 8, dtype=torch.uint8))
+        return kv
+
+    layers = {
+        name: SimpleNamespace(
+            indexer=indexer,
+            num_heads=12,
+            head_dim=256,
+            topk_indices_buffer=torch.empty(32, 259, dtype=torch.int32),
+            kv_cache=make_cache(),
+        )
+        for name in ("main", "other")
+    }
+    config.compilation_config = SimpleNamespace(static_forward_context=layers)
+    resolve = Mock(wraps=qsa.resolve_qsa_kv_layout)
+    schedule = Mock(side_effect=lambda *args, **kwargs: args[1].clone())
+    monkeypatch.setattr(qsa, "resolve_qsa_kv_layout", resolve)
+    monkeypatch.setattr(attention_dispatch.gbsa, "generic_block_sparse_attention_metadata", schedule)
+
+    def prepare(lengths):
+        common = _common(lengths, prefill=True)
+        main = builder.build(0, common)
+        metadata = {"main": main, "other": main, "compressed": common}
+        builder.prepare_step_metadata(metadata, list(layers), sum(lengths), set())
+        return main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata
+
+    # Each step schedules its own groups, even when both layers reuse the same geometry.
+    torch.testing.assert_close(prepare([9]), torch.tensor([[3, 3]], dtype=torch.int32))
+    torch.testing.assert_close(prepare([3, 17]), torch.full((1, 4), 5, dtype=torch.int32))
+    assert resolve.call_count == 2 and schedule.call_count == 2
+    assert schedule.call_args.args[2:6] == (12, 1, 256, [8, 4])
+    assert schedule.call_args.kwargs["layout_kv"] == layout
+    assert schedule.call_args.kwargs["quant_mode"] == 0
+
+    # A direct cache replacement on a non-leading layer must invalidate the saved layout.
+    original = layers["other"].kv_cache
+    layers["other"].kv_cache = (original[0].transpose(1, 2), original[1].transpose(1, 2), *original[2:])
+    assert prepare([9]) is None
+    layers["other"].kv_cache = ()
+    assert prepare([9]) is None
+    layers["other"].kv_cache = original
+    assert prepare([9]) is not None
+    assert schedule.call_count == 3
+    if spec:
+        config.kv_transfer_config = SimpleNamespace(is_kv_producer=False, is_kv_consumer=True)
+        assert builder.build(0, _common([3, 17], prefill=True)).qsa_request_plan is None
 
 
 def test_metadata_builder_rejects_unknown_phase_instead_of_guessing(builder):
