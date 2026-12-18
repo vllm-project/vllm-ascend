@@ -37,3 +37,19 @@ entries:
       the Engram tables (about 206 GiB per rank on Ascend 950, which could
       fill the snapshot storage). The tables are streamed from the checkpoint
       on every start, including a start that restores from a snapshot.
+  - category: bugfix
+    text: >-
+      With `--load-format bigtensorloader`, all ranks of an engine now take
+      the same load path: when one rank has no usable snapshot or fails to
+      restore its snapshot, every rank loads and processes the weights from
+      the checkpoint. Previously a rank without a snapshot loaded from the
+      checkpoint while the other ranks restored theirs, and startup could
+      fail with a collective communication error, for example under
+      prefill context parallelism.
+  - category: bugfix
+    text: >-
+      With `--load-format bigtensorloader`, snapshots are now separated by
+      checkpoint revision. After the weights at the model path change (a new
+      revision or a re-export), the next start loads from the checkpoint and
+      saves a new snapshot instead of restoring the snapshot of the previous
+      revision, which silently served the old weights.
