@@ -569,3 +569,11 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Qwen C8 full attention on Ascend 950
+
+For Qwen3.6-35B with C8 MXFP8 KV cache, enable the experimental path with
+`--additional-config '{"ascend_fusion_config":{"qwen_c8_full_attention":true}}'`.
+The default is false. The path targets BF16 projections, 256 channels per head,
+512-token pages and 16 Q / 2 KV heads (TP1) or 8 Q / 1 KV head (TP2) per rank.
+Unsupported projection or cache layouts use the existing preparation operators.

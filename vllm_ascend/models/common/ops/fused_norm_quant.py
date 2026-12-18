@@ -148,7 +148,10 @@ def maybe_fused_add_norm_quant(
         producer = _fused_add_norm_quant_producers().get(key)
         if producer is not None:
             if isinstance(norm, AscendGemmaRMSNorm):
-                return producer(norm, hidden_states, residual, linear, 1.0 + norm.weight)
+                weight = getattr(norm, "qwen_offset_weight", None)
+                if weight is None:
+                    weight = 1.0 + norm.weight
+                return producer(norm, hidden_states, residual, linear, weight)
             return producer(norm, hidden_states, residual, linear, norm.weight)
     return norm(hidden_states, residual)
 

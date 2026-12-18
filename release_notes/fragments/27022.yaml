@@ -1,0 +1,8 @@
+pr: 27022
+entries:
+  - category: performance
+    text: >-
+      Qwen3.6-35B users on Ascend 950 can enable experimental fused full
+      attention with `ascend_fusion_config.qwen_c8_full_attention` for TP1
+      and TP2 with MXFP8 KV cache. It reduces intermediate memory transfers
+      during quantization and output gating. The option defaults to false.

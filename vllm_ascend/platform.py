@@ -1862,6 +1862,7 @@ def _setup_compile_backend(
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::glm5next_kda_forward_with_output",
+                "vllm::qwen_c8_attention_with_output",
                 "vllm::qwen_gdn_attention_core_norm_with_output",
                 "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
                 "vllm::qwen_gdn_packed_attention_core_norm_with_output",
