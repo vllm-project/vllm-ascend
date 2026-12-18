@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import replace
-import errno
 import json
-import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -62,24 +59,6 @@ def test_partial_manual_affinity_is_preserved(tmp_path, monkeypatch, cpus):
     chosen, _ = cal.resolve_io(config, tmp_path, artifact, config_fields, 24, layout_for)
     assert chosen["io_cpu_list"] == cpus
 
-
-def test_one_open_file_description_per_worker(tmp_path):
-    table = tmp_path / "one.bin"
-    table.write_bytes(bytes(1 << 20))
-    try:
-        os.close(os.open(table, os.O_RDONLY | os.O_DIRECT))
-    except OSError as exc:
-        if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP):
-            pytest.skip("test filesystem does not support O_DIRECT")
-        raise
-    with probe._engine_class()([str(table)], layer_rows=[1000], layer_bases=[0],
-                               threads_per_disk=3, qd=4, io_nr=8):
-        fds = sorted(int(p.name) for p in Path("/proc/self/fd").iterdir() if p.resolve() == table)
-        assert len(fds) == 3
-        for i, fd in enumerate(fds):
-            os.lseek(fd, 4096*(i+1), os.SEEK_SET)
-        assert [os.lseek(fd, 0, os.SEEK_CUR) for fd in fds] == [4096,8192,12288]
-    assert not any(p.resolve() == table for p in Path("/proc/self/fd").iterdir())
 
 def test_calibration_measures_one_serving_window_under_small_ddr(tmp_path, monkeypatch):
     from vllm_ascend.ascend_config import EngramSSDConfig

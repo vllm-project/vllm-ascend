@@ -622,6 +622,11 @@ def test_pcp_global_history_feeds_local_padded_lookup_buffers(runtime, monkeypat
 @pytest.mark.parametrize("failure", [None, "producer", "consumer"])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
 def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypatch, failure, mode):
+    # Worker imports may install the Ascend graph capture hook before this CPU test runs.
+    monkeypatch.setattr(
+        "vllm_ascend.ascend_config._ASCEND_CONFIG",
+        SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False), eplb_config=None),
+    )
     calls, context, aux, _ = runtime
     context.cudagraph_runtime_mode = mode
     # CPU graph doubles exercise stream ordering with super-kernel optimization disabled.

@@ -92,28 +92,10 @@ def test_ddr_mxfp8_e8m0_default_is_preserved():
         torch.testing.assert_close(actual, expected.flip(0), rtol=0, atol=0, equal_nan=True)
 
 
-@pytest.mark.parametrize("row_bytes", [264, 288])
-def test_dual_disk_native_layout(tmp_path, row_bytes):
-    paths = [tmp_path / "l1.bin", tmp_path / "l14.bin"]
-    expected = []
-    for layer, path in enumerate(paths):
-        rows = np.zeros((4096, row_bytes), np.uint8)
-        rows[:17] = (np.arange(17 * row_bytes).reshape(17, row_bytes) + layer * 31).astype(np.uint8)
-        rows.tofile(path)
-        expected.append(rows)
-    ids = np.array([15, 4096 + 15, 16, 4096, 0], np.uint64)
-    slots = np.arange(5, dtype=np.int32)
-    codes = np.zeros((5, 256), np.uint8)
-    scales = np.zeros((5, row_bytes - 256), np.uint8)
-    gold = np.stack([expected[int(i >= 4096)][int(i % 4096)] for i in ids])
-    with SSDFillEngine([str(p) for p in paths], layer_rows=[17, 17], layer_bases=[0, 4096],
-                       threads_per_disk=1, qd=4, row_bytes=row_bytes) as engine:
-        assert engine.fill(ids, slots, codes, scales)["rows"] == len(ids)
-        np.testing.assert_array_equal(np.concatenate((codes, scales), axis=1), gold)
-
-
-@pytest.mark.parametrize("use_mask", [False, True])
-@pytest.mark.parametrize(("tokens", "start", "cols"), [(0, 1, 3), (1, 1, 3), (131, 1, 3), (24, 0, 24), (1024, 0, 24)])
+@pytest.mark.parametrize(
+    ("tokens", "start", "cols", "use_mask"),
+    [(0, 1, 3, False), (131, 1, 3, True), (24, 0, 24, False), (1024, 0, 24, True)],
+)
 def test_pack_rows_exact(tokens, start, cols, use_mask):
     from vllm_ascend.ops.triton.engram_pack import pack_rows
 

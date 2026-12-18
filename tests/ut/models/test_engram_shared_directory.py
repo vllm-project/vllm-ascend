@@ -50,14 +50,23 @@ def test_native_reader_completes_each_layer_without_python_fill(tmp_path, row_by
             for step in (1, 2, 3):
                 for layer, offset in enumerate((0, base)):
                     rows = np.array([15, 3, 15, 31], np.int32) + offset
+                    if step == 3:
+                        rows = np.insert(rows, 1, -1)  # Compacted read positions now differ from query indices.
                     lease = shared.reserve(0, layer, step, rows, np.empty_like(rows), force_full_reads=step == 3)
                     try:
                         shared.publish(lease)
                     except BaseException:
                         shared.abort(lease)
                         raise
-                    np.testing.assert_array_equal(codes[lease.slots], packed[rows, :256])
-                    np.testing.assert_array_equal(scales[lease.slots], packed[rows, 256:])
+                    valid = np.flatnonzero(rows >= 0)
+                    destinations = [lease.slots[valid]]
+                    if step == 3:
+                        # All rows are warm. The forced copies go into the bank-0, rank-0 scratch lane.
+                        destinations.append(layout.regular_slots + layer * layout.window_rows + valid)
+                        assert lease.slots[1] == -1
+                    for slots in destinations:
+                        np.testing.assert_array_equal(codes[slots], packed[rows[valid], :256])
+                        np.testing.assert_array_equal(scales[slots], packed[rows[valid], 256:])
                     shared.retire(lease)
                 assert shared.reader_counts() == ((step, (3, 3, 7)[step - 1]),) * 2
         finally:
