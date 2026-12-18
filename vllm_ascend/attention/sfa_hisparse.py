@@ -134,8 +134,6 @@ def build_hisparse_prefill_staging_plan(
 class AscendHiSparsePrefillMetadata:
     host_staging_plan: AscendHiSparsePrefillStagingPlan
     share_masked_topk: bool = False
-    # At most one group is live. Never keep batch tensors on the layer or index group.
-    masked_topk: tuple[HiSparseMLAIndexGroup, int, torch.Tensor] | None = None
 
 
 @dataclass
@@ -709,19 +707,22 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
 
     def _mask_shared_topk(
-        self, logical: torch.Tensor, mask: torch.Tensor, prefill: AscendHiSparsePrefillMetadata, eager: bool
+        self, logical: torch.Tensor, mask: torch.Tensor, starts: torch.Tensor, eager: bool
     ) -> torch.Tensor:
         # MTP can shorten the live extent on device. Keep the leader's masked
         # result only for consecutive followers that consume its index cache.
         group = self.index_group
         index = self.index_group_index
-        cached = prefill.masked_topk
-        prefill.masked_topk = None
+        # Leader and follower KV specs can produce distinct attention metadata.
+        # Keep one result per forward and require the same device query boundaries.
+        state = get_forward_context().additional_kwargs
+        cached = state.pop("hisparse_masked_topk", None)
         can_share = (
             eager
             and self.topk_indices_buffer is group.logical_topk_indices
             and not self.hisparse_cache.dummy_batch
             and not self.hisparse_cache.draft_layer
+            and starts.is_contiguous()
             and logical.is_contiguous()
             and logical.shape[1] == self.topk
             and logical.dtype == group.logical_topk_indices.dtype
@@ -732,16 +733,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
             and cached is not None
             and cached[0] is group
             and cached[1] == index
-            and cached[2].shape == logical.shape
+            and cached[2].shape == starts.shape
+            and cached[2].dtype == starts.dtype
+            and cached[2].data_ptr() == starts.data_ptr()
+            and cached[3].shape == logical.shape
             and logical.data_ptr() == group.logical_topk_indices.data_ptr()
         ):
-            masked = cached[2]
+            masked = cached[3]
         else:
             masked = torch.where(mask, logical, -1)
             if not can_share or index != 0 or self.skip_topk:
                 return masked
         if index + 1 < group.num_layers:
-            prefill.masked_topk = (group, index + 1, masked)
+            state["hisparse_masked_topk"] = (group, index + 1, starts, masked)
         return masked
 
     def _run_paged_prefill(
@@ -858,7 +862,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     and self.use_index_cache
                 ):
                     eager = _eager_prefill()
-                    logical = self._mask_shared_topk(logical, mask, metadata.prefill, eager)
+                    logical = self._mask_shared_topk(logical, mask, metadata.query_start_loc, eager)
                 else:
                     logical = torch.where(mask, logical, -1)
         # Decode's resolver already masks graph padding from this same device

@@ -1146,13 +1146,18 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
         torch.testing.assert_close(mask, expected_mask)
 
 
-@pytest.mark.parametrize("mode", ["shared", "different_input", "capture", "standalone"])
+@pytest.mark.parametrize(
+    "mode", ["shared", "split", "new_forward", "other_boundary", "different_input", "capture", "standalone"]
+)
 def test_mtp_prefill_masks_shared_topk_once_per_index_group(prefill_mask_builder, monkeypatch, mode):
     # One four-token verification prefix, six prefill rows and two padded rows.
     meta = prefill_mask_builder([0, 4, 10], 12, 1, mode="mtp")
-    monkeypatch.setattr(
-        sfa_hisparse, "get_forward_context", lambda: NS(cudagraph_runtime_mode=sfa_hisparse.CUDAGraphMode.NONE)
-    )
+    # Leader and follower KV specs create separate attention metadata in the same forward.
+    follower = prefill_mask_builder([0, 4, 9 if mode == "other_boundary" else 10], 12, 1, mode="mtp")
+    if mode != "other_boundary":
+        follower.query_start_loc = meta.query_start_loc[:]
+    context = NS(cudagraph_runtime_mode=sfa_hisparse.CUDAGraphMode.NONE, additional_kwargs={})
+    monkeypatch.setattr(sfa_hisparse, "get_forward_context", lambda: context)
     capture = Mock(return_value=mode == "capture")
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", capture)
     layers = 1 if mode == "standalone" else 4
@@ -1195,12 +1200,16 @@ def test_mtp_prefill_masks_shared_topk_once_per_index_group(prefill_mask_builder
             topk = impl._get_indexcache_topk_indices(12) if i else produced
             if i and mode == "different_input":
                 topk = topk + i
-            impl._execute_sparse_flash_attention_process(query, None, None, topk, meta, None, None)
-            expected = original[4:10] + (i if mode == "different_input" else 0)
-            torch.testing.assert_close(observed[-1][:6], expected)
-            assert (observed[-1][6:] == -1).all()
-        assert len({t.data_ptr() for t in observed[-layers:]}) == (1 if mode == "shared" else layers)
-        assert meta.prefill.masked_topk is None
+            if i == 1 and mode == "new_forward":
+                context.additional_kwargs = {}
+            current = follower if i and mode != "shared" else meta
+            impl._execute_sparse_flash_attention_process(query, None, None, topk, current, None, None)
+            end = 9 if i and mode == "other_boundary" else 10
+            expected = original[4:end] + (i if mode == "different_input" else 0)
+            torch.testing.assert_close(observed[-1][: end - 4], expected)
+            assert (observed[-1][end - 4 :] == -1).all()
+        assert len({t.data_ptr() for t in observed[-layers:]}) == (1 if mode in {"shared", "split"} else layers)
+        assert not context.additional_kwargs
         torch.testing.assert_close(produced, original)
         torch.testing.assert_close(impl.topk_indices_buffer, original)
         assert impl.index_group.set_logical_topk_ready.call_count == layers
