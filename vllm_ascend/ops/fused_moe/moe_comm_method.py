@@ -193,36 +193,7 @@ class MoECommMethod(ABC):
             mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
 
         before_combine_evt = maybe_record_event()
-        combine_metadata = token_dispatch_output.combine_metadata
-        layer = fused_experts_input.layer
-        norm_scale = getattr(layer, "expert_output_norm_scale", None)
-        if norm_scale is None:
-            routed_out = self.token_dispatcher.token_combine(
-                hidden_states=mlp_output,
-                combine_metadata=combine_metadata,
-            )
-        else:
-            from vllm.model_executor.layers.fused_moe.post_expert_norm import fused_post_expert_finalize
-
-            assert isinstance(combine_metadata, MoEAllGatherCombineMetadata)
-            assert not fused_experts_input.routing.apply_router_weight_on_input
-            ids = fused_experts_input.topk_ids
-            routed_out = mlp_output.new_empty((ids.size(0), mlp_output.size(-1)))
-            fused_post_expert_finalize(
-                mlp_output,
-                norm_scale,
-                fused_experts_input.topk_weights,
-                layer.expert_output_norm_eps,
-                0.0,
-                False,
-                routed_out,
-                topk_ids=ids,
-                expert_map=fused_experts_input.routing.expert_map,
-                permuted_idx=combine_metadata.expanded_row_idx.view_as(ids),
-                round_routes=True,
-            )
-            if len(combine_metadata.restore_shape) == 3:
-                routed_out = routed_out.view(combine_metadata.restore_shape)
+        routed_out = self._combine(mlp_output, token_dispatch_output.combine_metadata, fused_experts_input)
 
         return FusedExpertsResult(
             routed_out=routed_out,
@@ -234,6 +205,14 @@ class MoECommMethod(ABC):
             shared_activation_overlap_start_evt=before_gmm2_evt,
             group_list_type=token_dispatch_output.group_list_type,
             expert_tokens=token_dispatch_output.group_list,
+        )
+
+    def _combine(
+        self, hidden_states: torch.Tensor, combine_metadata, fused_experts_input: MoEFusedExpertsInput
+    ) -> torch.Tensor:
+        return self.token_dispatcher.token_combine(
+            hidden_states=hidden_states,
+            combine_metadata=combine_metadata,
         )
 
     def _apply_mlp(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
@@ -269,6 +248,39 @@ class AllGatherCommImpl(MoECommMethod):
     use `torch_npu.npu_moe_token_unpermute` instead.
     This is a workaround and should be removed after the issue is fixed.
     """
+
+    def _combine(
+        self,
+        hidden_states: torch.Tensor,
+        combine_metadata: MoEAllGatherCombineMetadata,
+        fused_experts_input: MoEFusedExpertsInput,
+    ) -> torch.Tensor:
+        layer = fused_experts_input.layer
+        norm_scale = getattr(layer, "expert_output_norm_scale", None)
+        if norm_scale is None:
+            return super()._combine(hidden_states, combine_metadata, fused_experts_input)
+
+        from vllm.model_executor.layers.fused_moe.post_expert_norm import fused_post_expert_finalize
+
+        assert not fused_experts_input.routing.apply_router_weight_on_input
+        ids = fused_experts_input.topk_ids
+        routed_out = hidden_states.new_empty((ids.size(0), hidden_states.size(-1)))
+        fused_post_expert_finalize(
+            hidden_states,
+            norm_scale,
+            fused_experts_input.topk_weights,
+            layer.expert_output_norm_eps,
+            0.0,
+            False,
+            routed_out,
+            topk_ids=ids,
+            expert_map=fused_experts_input.routing.expert_map,
+            permuted_idx=combine_metadata.expanded_row_idx.view_as(ids),
+            round_routes=True,
+        )
+        if len(combine_metadata.restore_shape) == 3:
+            routed_out = routed_out.view(combine_metadata.restore_shape)
+        return routed_out
 
     def _get_token_dispatcher(self):
         return TokenDispatcherWithAllGather(

@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 
@@ -486,3 +487,53 @@ class TestMoECommMethod(TestBase):
             hidden_states=mock_apply_mlp.return_value[0],
             combine_metadata=mock_td_instance.token_dispatch.return_value.combine_metadata,
         )
+
+
+def test_allgather_post_expert_finalize():
+    post_expert_norm = pytest.importorskip("vllm.model_executor.layers.fused_moe.post_expert_norm")
+    comm_impl = object.__new__(AllGatherCommImpl)
+    comm_impl.token_dispatcher = MagicMock()
+    routed = torch.randn(4, 8, dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[0, 2], [1, 0]], dtype=torch.int32)
+    topk_weights = torch.tensor([[0.3, 0.7], [0.6, 0.4]])
+    expert_map = torch.tensor([0, 1, -1], dtype=torch.int32)
+    layer = torch.nn.Module()
+    layer.expert_output_norm_scale = torch.ones(3, 8)
+    layer.expert_output_norm_eps = 1e-6
+    inputs = MoEFusedExpertsInput(
+        hidden_states=torch.randn(2, 8, dtype=torch.bfloat16),
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        weights=MoEWeights(w1=routed, w2=routed),
+        routing=MoeRouterInput(
+            expert_map=expert_map,
+            global_redundant_expert_num=0,
+            mc2_mask=None,
+            apply_router_weight_on_input=False,
+        ),
+        quant=MoEQuantParams(),
+        layer=layer,
+    )
+    metadata = MoEAllGatherCombineMetadata(
+        topk_weights=topk_weights.to(routed.dtype),
+        expanded_row_idx=torch.tensor([0, 3, 2, 1], dtype=torch.int32),
+        restore_shape=torch.Size([1, 2, 8]),
+    )
+
+    with patch.object(post_expert_norm, "fused_post_expert_finalize") as finalize:
+        output = comm_impl._combine(routed, metadata, inputs)
+
+    finalize.assert_called_once()
+    args, kwargs = finalize.call_args
+    assert args[0] is routed
+    assert args[1] is layer.expert_output_norm_scale
+    assert args[2] is topk_weights
+    assert args[3:6] == (layer.expert_output_norm_eps, 0.0, False)
+    assert args[6].data_ptr() == output.data_ptr()
+    assert kwargs["topk_ids"] is topk_ids
+    assert kwargs["expert_map"] is expert_map
+    assert kwargs["round_routes"] is True
+    torch.testing.assert_close(kwargs["permuted_idx"], metadata.expanded_row_idx.view_as(topk_ids))
+    assert output.shape == metadata.restore_shape
+    assert output.dtype == routed.dtype
+    comm_impl.token_dispatcher.token_combine.assert_not_called()
