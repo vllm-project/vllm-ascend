@@ -29,6 +29,9 @@ else:
     import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
 import vllm_ascend.patch.platform.patch_torch_utils  # noqa
 
+# Set the KDA checkpoint alignment on the common Scheduler base before
+# BalanceScheduler replaces it, including for already imported AsyncScheduler.
+import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
@@ -110,7 +113,5 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # Upstream plan: contribute physical-block accounting to vLLM and remove this
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
-
-import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402

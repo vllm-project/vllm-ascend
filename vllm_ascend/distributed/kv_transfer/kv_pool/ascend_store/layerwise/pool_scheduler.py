@@ -8,7 +8,7 @@ from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
@@ -41,7 +41,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
-from vllm_ascend.utils import model_uses_kpool_indexer
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
@@ -74,15 +73,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
         self.load_async = False
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
-        self._pin_dcp_checkpoint = (
-            self.layerwise_offload
-            and self.can_put
-            and self.dcp_size > 1
-            and backend_name == "memcache"
-            and vllm_config.cache_config.enable_prefix_caching
-            and bool(self.num_mamba_speculative_blocks_by_group)
-            and model_uses_kpool_indexer(vllm_config.model_config)
-        )
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
@@ -299,19 +289,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         return super()._use_hybrid(vllm_config, kv_cache_groups) or (
             self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
         )
-
-    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int, bool]:
-        matched, load_async = super().get_num_new_matched_tokens(request, num_computed_tokens)
-        if self._pin_dcp_checkpoint:
-            # Layerwise restores require a complete DCP page. Ask Core to stop
-            # there as well as at the later hash-aligned local KDA checkpoint.
-            local_end = get_reusable_prefix_length(
-                request.num_prompt_tokens, self.num_hash_lookahead_tokens, self.hash_block_size
-            )
-            page_end = self._floor_to_cache_transfer_granularity(local_end)
-            if max(num_computed_tokens + matched, request.shared_prefix_boundary) < page_end < local_end:
-                request.shared_prefix_boundary = page_end
-        return matched, load_async
 
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
         num_prompt_tokens = len(request.prompt_token_ids)
