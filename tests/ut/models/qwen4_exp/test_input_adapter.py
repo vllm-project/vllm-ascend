@@ -210,7 +210,7 @@ def test_rotary_wrapper_1d_prepared_pair_reaches_rope_triton(monkeypatch):
     sin = torch.ones((5, 2))
     wrapper.set_prepared_cos_sin(torch.zeros((5, 4)))
     wrapper.set_prepared_cos_sin_pair(cos, sin)
-    captured = {}
+    captured: dict[str, Any] = {}
 
     def fake_rope(query, key, *, cos, sin, rope_dim, is_neox_style):
         captured.update(cos=cos, sin=sin, rope_dim=rope_dim, is_neox_style=is_neox_style)
