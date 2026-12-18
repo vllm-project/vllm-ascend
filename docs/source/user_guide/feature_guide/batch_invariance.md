@@ -197,7 +197,7 @@ Use the startup logs (`NPU KV cache size` and `Maximum concurrency for ... token
 
 ### Experimental Qwen4 scheduling support
 
-Set `VLLM_BATCH_INVARIANT=1` before importing the model. The constructor decorator selects an adapter by checkpoint architecture. For the 40-layer Qwen4-35B-A3B BF16 model on Ascend 950, the adapter replaces the Gated Delta Network (GDN) prefill operator and the generic block sparse attention (GBSA) operator on eligible instances. The decode recurrence and fixed-width attention tiles can increase prefill latency.
+Set `VLLM_BATCH_INVARIANT=1` before importing the model. The constructor decorator selects an adapter by checkpoint architecture. For the 40-layer Qwen4-35B-A3B BF16 model on Ascend 950, the adapter overrides Gated Delta Network (GDN) prefill and generic block sparse attention (GBSA) dispatch on eligible layer instances. Profiling and decode-only GDN batches still use the original implementation. Mixed batches update decode slots separately before restoring the prefill states. The decode recurrence and fixed-width attention tiles can increase prefill latency.
 
 The shared Qwen3.8-Flash and Qwen4 attention path selects packed attention and per-request index metadata before inference. HyperConnection mix and combine use the same decomposed implementation from layer construction, before weight layout conversion. The shared mixture-of-experts policy uses AllToAll for effective expert parallelism and AllGather otherwise. Declaring backend support alone does not enable BI.
 

@@ -48,27 +48,39 @@ def test_disabled_returns_original_constructor(monkeypatch):
     assert bi.batch_invariant(Model.__init__) is Model.__init__
 
 
+def test_qsa_registration_keeps_native_base_classes(monkeypatch):
+    indexer, attention = SimpleNamespace(), SimpleNamespace()
+    monkeypatch.setattr(adapter.qsa, "upstream_indexer", indexer)
+    monkeypatch.setattr(adapter.qsa, "upstream_qsa", attention)
+    adapter.register_qsa_backends()
+    assert issubclass(indexer.QSACompressedKeyCache, adapter.qsa.AscendQSACompressedKeyCache)
+    assert issubclass(attention.QSAIndexer, adapter.qsa.AscendQSAIndexer)
+    assert attention.Qwen4ExpQSABackend.get_builder_cls() is adapter.PackedMetadataBuilder
+    assert adapter.qsa.AscendQSABackend.get_builder_cls() is adapter.qsa.AscendQSAMetadataBuilder
+
+
 def test_cache_backend_preserves_layout_choice(monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
     from vllm_ascend.models.qwen4_exp import qsa
 
-    cache = SimpleNamespace(
-        cache_config=SimpleNamespace(block_size=128),
-        large_indexer_pages=True,
-        small_page_backend=adapter._SmallPageIndexBackend,
-    )
-    get_backend = qsa.AscendQSACompressedKeyCache.get_attn_backend
-    assert get_backend(cache) is adapter._SmallPageIndexBackend
-    assert get_backend(cache).get_builder_cls() is adapter.IndexMetadataBuilder
+    cache = object.__new__(adapter._CompressedKeyCache)
+    cache.cache_config = SimpleNamespace(block_size=128)
+    cache.large_indexer_pages = True
+    cache.small_page_backend = adapter._SmallPageIndexBackend
+    with patch.object(qsa.AscendQSACompressedKeyCache, "get_attn_backend", return_value=qsa.QSAIndexerBackend):
+        assert cache.get_attn_backend() is adapter._SmallPageIndexBackend
+        assert cache.get_attn_backend().get_builder_cls() is adapter.IndexMetadataBuilder
     cache.cache_config.block_size = qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE
-    assert get_backend(cache) is qsa.AscendQSACompressedKeyBackend
-    assert get_backend(cache).get_builder_cls() is adapter.IndexMetadataBuilder
+    assert issubclass(cache.get_attn_backend(), qsa.AscendQSACompressedKeyBackend)
+    assert cache.get_attn_backend().get_builder_cls() is adapter.IndexMetadataBuilder
 
 
 def test_disabled_uses_native_metadata_builders(monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
     assert adapter.qsa.AscendQSABackend.get_builder_cls() is adapter.qsa.AscendQSAMetadataBuilder
-    assert adapter.qsa.AscendQSACompressedKeyBackend.get_builder_cls() is adapter.qsa.QSAIndexerMetadataBuilder
+    assert adapter._PackedBackend.get_builder_cls() is adapter.PackedMetadataBuilder
+    assert adapter.PackedMetadataBuilder.per_query_pages
+    assert not adapter.qsa.AscendQSAMetadataBuilder.per_query_pages
 
 
 @pytest.mark.parametrize(
@@ -86,13 +98,34 @@ def test_indexer_selection_uses_live_request_offsets(monkeypatch, lengths, repla
     builder = object.__new__(adapter.IndexMetadataBuilder)
     metadata = builder.build(0, common)
     if isolate:
-        assert metadata.qsa_prefill_indexer.func is adapter.index_prefill_requests
-        assert metadata.qsa_prefill_indexer.args == ([0, 2, 5],)
+        assert metadata.qsa_bi_prefill_offsets == [0, 2, 5]
     else:
-        assert not hasattr(metadata, "qsa_prefill_indexer")
+        assert not hasattr(metadata, "qsa_bi_prefill_offsets")
 
 
-def test_enabled_is_instance_local_and_preserves_native_forward(monkeypatch):
+@pytest.mark.parametrize("quantized", [True, False])
+def test_indexer_subclass_routes_only_unquantized_prefill(quantized):
+    layer = object.__new__(adapter._Indexer)
+    keys = torch.empty(1, 4, 1, 128, dtype=torch.int8 if quantized else torch.bfloat16)
+    layer.compressed_key_cache = SimpleNamespace(kv_cache=keys)
+    layer.token_topk, layer.compress_ratio = 2048, 4
+    metadata = SimpleNamespace(qsa_bi_prefill_offsets=[0, 1, 3])
+    with (
+        patch.object(adapter.qsa.AscendQSAIndexer, "_select") as native,
+        patch.object(adapter, "select_prefill") as isolated,
+    ):
+        result = layer._select(None, metadata, None)
+        if quantized:
+            assert result is native.return_value
+            isolated.assert_not_called()
+        else:
+            assert result is isolated.return_value
+            assert isolated.call_args.args[0] == [0, 1, 3]
+            native.assert_not_called()
+        assert layer._select(None, SimpleNamespace(), None) is native.return_value
+
+
+def test_override_is_instance_local_and_delegates_native_decode(monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setattr(device_config, "is_950", lambda: True)
     init = bi.batch_invariant(Model.__init__)
@@ -100,20 +133,27 @@ def test_enabled_is_instance_local_and_preserves_native_forward(monkeypatch):
     init(model, vllm_config=config(), prefix="target")
     active = model.layers[0].linear_attn
     assert model.prefix == "target"
-    assert active.gdn_prefill_op is gdn.recurrent_prefill_op
-    assert active._forward_core.__func__ is Layer._forward_core
-    assert not hasattr(Layer(), "gdn_prefill_op")
+    assert active._forward_core.__func__ is gdn.prefill_core
+    assert Layer()._forward_core.__func__ is Layer._forward_core
+    active.prefix = "linear"
+    for metadata in (
+        None,
+        {"linear": SimpleNamespace(num_prefills=0)},
+        {"linear": SimpleNamespace(num_prefills=1, num_spec_decodes=1)},
+    ):
+        with patch.object(gdn.gdn, "get_forward_context", return_value=SimpleNamespace(attn_metadata=metadata)):
+            assert active._forward_core(None, None, None, None) == "native"
 
     other = config()
     other.model_config.quantization = "fp8"
     fallback = Model.__new__(Model)
     init(fallback, vllm_config=other)
     assert fallback.layers[0].linear_attn._forward_core() == "native"
-    assert not hasattr(fallback.layers[0].linear_attn, "gdn_prefill_op")
-    assert active.gdn_prefill_op is gdn.recurrent_prefill_op
+    assert fallback.layers[0].linear_attn._forward_core.__func__ is Layer._forward_core
+    assert active._forward_core.__func__ is gdn.prefill_core
 
 
-def test_gbsa_replacement_preserves_dispatch(monkeypatch):
+def test_fixed_dispatch_only_overrides_eligible_instances(monkeypatch):
     monkeypatch.setattr(device_config, "is_950", lambda: True)
 
     class Attention:
@@ -125,16 +165,30 @@ def test_gbsa_replacement_preserves_dispatch(monkeypatch):
     monkeypatch.setattr(adapter.qsa, "AscendQwen4ExpQSAAttention", Attention)
     model = Model(vllm_config=config())
     active, native = Attention(), Attention()
-    dispatch = active.impl._dispatch_qsa
+    dispatch = native.impl._dispatch_qsa
     model.modules = lambda: iter((active,))
     adapter.install(model, config())
-    assert active.impl.gbsa_op.func is adapter.qsa_gbsa_attention
-    packed = active.impl.gbsa_op.keywords["packed_op"]
-    assert packed.func is adapter.batch_invariant_gbsa and packed.keywords["fixed_width"]
-    assert active.impl._dispatch_qsa is dispatch
+    assert active.impl._dispatch_qsa.__func__ is adapter._dispatch_fixed_gbsa
+    assert native.impl._dispatch_qsa is dispatch
+    output = torch.ones(3, 1, 8)
+    meta = SimpleNamespace(num_actual_tokens=0)
+    active.impl._dispatch_qsa(active, None, None, meta, output, None, None, None)
+    assert torch.count_nonzero(output) == 0
+    meta.num_actual_tokens = 2
+    meta.block_table = torch.zeros(1, 1)
+    output.fill_(1)
+    data = torch.arange(3)
+    with (
+        patch.object(adapter.qsa, "canonicalize_singleton_dim_strides", side_effect=lambda x: x),
+        patch.object(adapter.qsa, "_compact_qsa_indices", return_value=data[:2]),
+        patch.object(adapter, "batch_invariant_gbsa") as packed,
+    ):
+        active.impl._dispatch_qsa(active, output, (data, data), meta, output, data, data, data)
+        assert packed.call_args.kwargs["fixed_width"]
+        assert packed.call_args.args[0].shape[0] == 2
+        assert torch.all(output[:2] == 1) and torch.count_nonzero(output[2:]) == 0
     assert active.indexer.compressed_key_cache.small_page_backend is adapter._SmallPageIndexBackend
     assert not hasattr(native.indexer.compressed_key_cache, "small_page_backend")
-    assert not hasattr(native.impl, "gbsa_op")
 
 
 @pytest.mark.parametrize("field", ["cache", "layers", "pcp", "speculative"])
@@ -160,7 +214,7 @@ def test_unrelated_architecture_does_not_import_adapter(monkeypatch):
     with patch.object(bi, "import_module") as load:
         bi.batch_invariant(Model.__init__)(model, vllm_config=cfg)
     load.assert_not_called()
-    assert not hasattr(model.layers[0].linear_attn, "gdn_prefill_op")
+    assert model.layers[0].linear_attn._forward_core.__func__ is Layer._forward_core
 
 
 @pytest.mark.parametrize("capture", [False, True])

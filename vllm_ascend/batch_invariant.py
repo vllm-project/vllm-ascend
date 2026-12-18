@@ -32,6 +32,16 @@ def batch_invariant_enabled() -> bool:
     return envs.VLLM_BATCH_INVARIANT
 
 
+def declare_batch_invariance_support(*backends):
+    """Keep upstream cache backend identities when advertising Ascend support."""
+
+    def supported(cls) -> bool:
+        return True
+
+    for backend in backends:
+        backend.supports_batch_invariance = classmethod(supported)
+
+
 def select_batch_invariant(native, invariant):
     """Choose an implementation before entering the forward path."""
     return invariant if batch_invariant_enabled() else native

@@ -62,6 +62,9 @@ def test_layer_prefill_op_owns_only_prefill_suffix(batch_kind):
 
 
 def _check_prefill_dispatch(batch_kind, backend, *, override=False):
+    if override:
+        from vllm_ascend.ops.batch_invariant import gdn as bi_gdn
+
     layer = _make_layer()
     layer.dt_bias.fill_(1.75)
     layer.A_log.fill_(0.5)
@@ -179,12 +182,19 @@ def _check_prefill_dispatch(batch_kind, backend, *, override=False):
         for name, kwargs in replacements.items():
             mocks[name] = stack.enter_context(patch(f"vllm_ascend.attention.gdn.{name}", **kwargs))
         if override:
-            layer.gdn_prefill_op = Mock(side_effect=lambda owner, meta, q, k, v, *args, **kwargs: v.clone())
-        AscendGatedDeltaNetAttention._forward_core(layer, packed, b, a, output)
+            prefill = stack.enter_context(
+                patch.object(
+                    bi_gdn, "recurrent_prefill_op", side_effect=lambda owner, meta, q, k, v, *args, **kw: v.clone()
+                )
+            )
+            stack.enter_context(patch.object(bi_gdn, "recurrent_gated_delta_rule", mocks["recurrent_gated_delta_rule"]))
+            bi_gdn.prefill_core(layer, packed, b, a, output)
+        else:
+            AscendGatedDeltaNetAttention._forward_core(layer, packed, b, a, output)
 
     if override:
-        layer.gdn_prefill_op.assert_called_once()
-        owner, meta, _, _, value, raw_a, raw_b, state = layer.gdn_prefill_op.call_args.args
+        prefill.assert_called_once()
+        owner, meta, _, _, value, raw_a, raw_b, state = prefill.call_args.args
         assert owner is layer and meta is metadata and state is layer.kv_cache[1]
         torch.testing.assert_close(raw_a, a[prefill_tokens])
         torch.testing.assert_close(raw_b, b[prefill_tokens])

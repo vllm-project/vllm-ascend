@@ -1,12 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pack visible KV groups and run non-split generic block sparse attention."""
 
+from functools import wraps
+
 import torch
 
+from vllm_ascend.batch_invariant import batch_invariant_enabled
 from vllm_ascend.ops.batch_invariant.triton.gbsa_packing import pack_selected_kv
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    GBSA_COMPRESS_RATIO,
+    GBSA_PAGE_SIZE,
+    GBSA_RESIDUAL_TOKENS,
+    resolve_qsa_kv_layout,
+)
 
 _TILE_ROWS = 32
 _checked_metadata_devices: set[torch.device] = set()
@@ -30,6 +38,22 @@ def _use_batch_invariant_gbsa_schedule(metadata: torch.Tensor) -> None:
     metadata[8].fill_(2)
 
 
+def override_gbsa(native):
+    """Choose the unquantized packed implementation once when importing QSA."""
+    if not batch_invariant_enabled():
+        return native
+
+    @wraps(native)
+    def dispatch(*args, **kwargs):
+        # Quantization scales refer to physical KV pages. Keep all validation
+        # and dispatch for quantized layouts with the original operator.
+        if any(kwargs.get(name) is not None for name in ("q_scale", "k_scale", "v_scale", "p_scale")):
+            return native(*args, **kwargs)
+        return batch_invariant_gbsa(*args, **kwargs)
+
+    return dispatch
+
+
 def batch_invariant_gbsa(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -40,12 +64,56 @@ def batch_invariant_gbsa(
     logical_positions: torch.Tensor,
     seq_lens: torch.Tensor,
     output: torch.Tensor,
+    prepared_metadata: torch.Tensor | None = None,
     *,
-    num_kv_heads: int,
-    layout_kv: str,
     fixed_width: bool = False,
+    query_start_loc: torch.Tensor | None = None,
+    max_query_len: int | None = None,
+    saved_row_lengths: bool = False,
+    q_scale: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    p_scale: torch.Tensor | None = None,
+    used_q: torch.Tensor | None = None,
+    has_visible: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Use one logical query per row and one bounded KV packing loop."""
+    # Packing rebuilds the schedule and uses an independent query per row.
+    if q_scale is not None or k_scale is not None or v_scale is not None or p_scale is not None:
+        raise ValueError("Packed GBSA requires unquantized cache pages")
+    if query_start_loc is not None:
+        if query_start_loc.shape != (block_table.shape[0] + 1,) or query_start_loc.dtype != torch.int64:
+            raise ValueError("Packed GBSA requires one int64 boundary per request and a final offset")
+        if query_start_loc.device != query.device or (prepared_metadata is None and max_query_len is None):
+            raise ValueError("Packed GBSA needs query boundaries on the query device and a maximum length")
+    if max_query_len is not None and max_query_len < 1:
+        raise ValueError("Packed GBSA max_query_len must be positive")
+    if key_cache.ndim != 4 or key_cache.shape != value_cache.shape or key_cache.shape[-1] != query.shape[-1]:
+        raise ValueError("Packed GBSA requires matching 4-D K/V caches with the query head dimension")
+    if (
+        query.dtype not in (torch.float16, torch.bfloat16)
+        or key_cache.dtype != query.dtype
+        or value_cache.dtype != query.dtype
+    ):
+        raise ValueError("Packed GBSA requires matching FP16/BF16 Q/K/V")
+    if min(key_cache.shape[:3]) == 0 or block_table.ndim != 2 or min(block_table.shape) == 0:
+        raise ValueError("Packed GBSA requires nonempty KV cache and block table")
+    num_rows = query.shape[0]
+    if (
+        compact_indices.ndim != 2
+        or compact_indices.shape[0] != num_rows
+        or compact_indices.shape[1] <= GBSA_RESIDUAL_TOKENS
+    ):
+        raise ValueError("Packed GBSA requires a compact LI-v2 index row per query")
+    if (
+        seq_lens.shape != (block_table.shape[0],)
+        or token_to_req.shape != (num_rows,)
+        or logical_positions.shape != (num_rows,)
+    ):
+        raise ValueError("Packed GBSA requires a valid request and position for each row")
+    num_kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
+    if query.shape[1] % num_kv_heads:
+        raise ValueError("Packed GBSA requires query heads divisible by KV heads")
     indices, counts, lengths, cu_q, pages = prepare_qsa_gbsa_inputs(
         compact_indices, logical_positions, seq_lens, token_to_req, block_table, num_kv_heads, None
     )

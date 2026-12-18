@@ -440,32 +440,26 @@ def qsa_select_paged_tokens_lightning_v2(
     metadata_op = ops.quant_lightning_indexer_metadata if quant_mode else ops.lightning_indexer_metadata
     indexer_op = ops.quant_lightning_indexer if quant_mode else ops.lightning_indexer
 
-    prefill_indexer = getattr(attn_metadata, "qsa_prefill_indexer", None)
-    if prefill_indexer is not None and not quant_mode:
-        groups = prefill_indexer(q_in, k_in, weights, block_topk, block_table, common, metadata_op, indexer_op)
-    else:
-        metadata = getattr(attn_metadata, field, None)
-        prepared_rows = (
-            attn_metadata.num_actual_tokens
-            if int8_quantized
-            else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
-        )
-        if metadata is None or rows != prepared_rows:
-            metadata = metadata_op(
-                q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common
-            )
-        groups, _ = indexer_op(
-            q_in,
-            k_in,
-            weights,
-            *quant_args,
-            block_topk,
-            **quant_kwargs,
-            block_table=block_table[:requests],
-            metadata=metadata,
-            return_value=0,
-            **common,
-        )
+    metadata = getattr(attn_metadata, field, None)
+    prepared_rows = (
+        attn_metadata.num_actual_tokens
+        if int8_quantized
+        else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
+    )
+    if metadata is None or rows != prepared_rows:
+        metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
+    groups, _ = indexer_op(
+        q_in,
+        k_in,
+        weights,
+        *quant_args,
+        block_topk,
+        **quant_kwargs,
+        block_table=block_table[:requests],
+        metadata=metadata,
+        return_value=0,
+        **common,
+    )
     pack_args = (
         groups.squeeze(1),
         attn_metadata.logical_positions[:rows],

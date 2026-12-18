@@ -30,7 +30,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
 
-from vllm_ascend.batch_invariant import batch_invariant
+from vllm_ascend import batch_invariant as bi
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -68,7 +68,7 @@ upstream_hc.hc_combine = hc_combine
 upstream_hc.hc_combine_norm = hc_combine_norm
 upstream_hc.hc_gate_mix = hc_gate_mix
 upstream_hc.hc_silu = hc_silu
-upstream_hc.GatedResidual = AscendTextGatedResidual
+upstream_hc.GatedResidual = bi.select_batch_invariant(AscendTextGatedResidual, upstream_hc.GatedResidual)
 
 # PLE's depthwise F.conv1d otherwise lowers to ACLop Conv2D when torch-npu
 # internal formats are enabled. Scope the graph-safe option override to the
@@ -114,7 +114,7 @@ upstream_ple.sp_all_gather = sp_all_gather
 upstream_ple.sp_reduce_scatter = sp_reduce_scatter
 upstream_ple.sp_shard = sp_shard
 upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
-upstream_model.GatedResidual = AscendTextGatedResidual
+upstream_model.GatedResidual = upstream_hc.GatedResidual
 
 
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
@@ -131,14 +131,11 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
-def _supports_aux_cache_batch_invariance(_cls: type) -> bool:
-    return True
+bi.declare_batch_invariance_support(QSAIndexerBackend, PleShortConvAttentionBackend)
+if bi.batch_invariant_enabled():
+    from .batch_invariant import register_qsa_backends
 
-
-# The QSA and PLE layers return these upstream backend classes directly.
-# Declare their Ascend capability here so the runner sees the same class identities.
-QSAIndexerBackend.supports_batch_invariance = classmethod(_supports_aux_cache_batch_invariance)
-PleShortConvAttentionBackend.supports_batch_invariance = classmethod(_supports_aux_cache_batch_invariance)
+    register_qsa_backends()
 
 
 def filter_skipped_qsa_scales(
@@ -160,7 +157,7 @@ def filter_skipped_qsa_scales(
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
-    @batch_invariant
+    @bi.batch_invariant
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1

@@ -1217,10 +1217,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_checkpoint_prefill = (
                 getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
             )
-            prefill_op = getattr(self, "gdn_prefill_op", None)
             supports_fused_prefill = (
-                prefill_op is None
-                and query_non_spec.dtype == torch.bfloat16
+                query_non_spec.dtype == torch.bfloat16
                 and not use_checkpoint_prefill
                 and (head_sharded_pcp or get_pcp_group().world_size == 1)
             )
@@ -1231,14 +1229,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL_CHUNK32
             )
-            if prefill_op is None and not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
+            if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
                 # decode, prefill reuses the suffix of the ordinary gates.
                 assert g_non_spec is not None and beta_non_spec is not None
                 if split_non_spec:
                     g_non_spec = g_non_spec[:, num_decode_tokens:]
                     beta_non_spec = beta_non_spec[:, num_decode_tokens:]
-            elif prefill_op is None:
+            else:
                 g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                     self.A_log,
                     a_non_spec.contiguous(),
@@ -1258,20 +1256,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             # Keep the same numerical recurrence on cold requests and
             # cache-hit tails, even when the tail creates no new checkpoint.
-            if prefill_op is not None:
-                # The selected operator owns gating, normalization and state updates.
-                core_attn_out_non_spec = prefill_op(
-                    self,
-                    attn_metadata,
-                    query_non_spec,
-                    key_non_spec,
-                    value_non_spec,
-                    a_non_spec,
-                    b_non_spec,
-                    ssm_state,
-                    recurrent_fusion_kwargs=recurrent_fusion_kwargs,
-                )
-            elif use_checkpoint_prefill:
+            if use_checkpoint_prefill:
                 initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
                 core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
                     self,

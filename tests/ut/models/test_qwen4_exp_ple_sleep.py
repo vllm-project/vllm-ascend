@@ -12,6 +12,7 @@ from vllm import envs
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 
+from vllm_ascend.batch_invariant import select_batch_invariant
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
@@ -134,14 +135,16 @@ def test_textgr_disabled_preserves_upstream_hc_and_nz_conversion(monkeypatch, pe
 
     base = AscendTextGatedResidual.__bases__[0]
     with patch.object(base, "__init__", fake_init):
-        module = AscendTextGatedResidual()
+        selected = select_batch_invariant(AscendTextGatedResidual, base)
+        module = selected()
 
-    assert module._textgr_enabled is False
+    assert type(module) is (base if batch_invariant else AscendTextGatedResidual)
+    assert not getattr(module, "_textgr_enabled", False)
     assert not hasattr(down, "skip_weight_nz_conversion")
     assert not hasattr(up, "skip_weight_nz_conversion")
     prepare_model_textgr_weights(module)
-    assert module._textgr_gamma is None
-    assert module._textgr_nz_down is None and module._textgr_nz_up is None
+    assert getattr(module, "_textgr_gamma", None) is None
+    assert getattr(module, "_textgr_nz_down", None) is None and getattr(module, "_textgr_nz_up", None) is None
 
     hidden = torch.zeros((3, 16), dtype=torch.bfloat16)
     output = torch.zeros((3, 8), dtype=torch.bfloat16)

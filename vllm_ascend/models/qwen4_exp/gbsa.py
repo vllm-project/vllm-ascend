@@ -3,8 +3,7 @@
 
 import torch
 
-from vllm_ascend.batch_invariant import select_batch_invariant
-from vllm_ascend.ops.batch_invariant.gbsa import batch_invariant_gbsa
+from vllm_ascend.ops.batch_invariant.gbsa import override_gbsa
 from vllm_ascend.ops.gbsa import (
     GBSAQuantMode,
     generic_block_sparse_attention,
@@ -22,13 +21,13 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
 
 C8_PROBABILITY_QUANT_SCALE = 127.0
-_DEFAULT_PACKED_OP = select_batch_invariant(None, batch_invariant_gbsa)
 
 # The reused native library may expose the out variant before the Python
 # wrapper gains its keyword. Both ABIs must support it; decide outside capture.
 _GBSA_ACCEPTS_OUT = "out" in (getattr(generic_block_sparse_attention, "__kwdefaults__", None) or {})
 
 
+@override_gbsa
 def qsa_gbsa_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -50,7 +49,6 @@ def qsa_gbsa_attention(
     p_scale: torch.Tensor | None = None,
     used_q: torch.Tensor | None = None,
     has_visible: torch.Tensor | None = None,
-    packed_op=_DEFAULT_PACKED_OP,
 ) -> torch.Tensor:
     """Execute BF16, A5 MXFP8/MXFP4, or A2/A3 INT8 GBSA attention over 128-token paged QSA caches."""
     if key_cache.ndim != 4 or value_cache.ndim != 4:
@@ -168,21 +166,6 @@ def qsa_gbsa_attention(
         # Single-token draft graphs replay one query per row, including padded requests.
         query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
 
-    # Quantized scales are indexed by physical pages and cannot be repacked.
-    if packed_op is not None and quant_mode == GBSAQuantMode.NO_QUANT:
-        return packed_op(
-            query,
-            key_cache,
-            value_cache,
-            compact_indices,
-            block_table,
-            token_to_req,
-            logical_positions,
-            seq_lens,
-            output,
-            num_kv_heads=num_kv_heads,
-            layout_kv=layout_kv,
-        )
     sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
         compact_indices,
         logical_positions,

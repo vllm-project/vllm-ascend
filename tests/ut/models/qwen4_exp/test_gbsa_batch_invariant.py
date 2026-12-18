@@ -3,7 +3,7 @@
 
 import ast
 import runpy
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,7 +41,8 @@ def load_cpu_adapter(enabled):
         "torch": torch,
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/gbsa.py")),
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_layout.py")),
-        "select_batch_invariant": lambda native, invariant: invariant if enabled else native,
+        "batch_invariant_enabled": lambda: enabled,
+        "wraps": wraps,
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "pack_selected_kv": load_cpu_packing(),
     }
@@ -222,7 +223,7 @@ def test_adapter_routes_all_rows_and_uses_matching_metadata(mode, precomputed, r
     output = torch.full_like(query, float("nan"))
     dispatch = namespace["qsa_gbsa_attention"]
     if mode == "fixed_packed":
-        dispatch = partial(dispatch, packed_op=partial(namespace["batch_invariant_gbsa"], fixed_width=True))
+        dispatch = partial(namespace["batch_invariant_gbsa"], fixed_width=True)
     result = dispatch(
         query,
         backing[:, 0],

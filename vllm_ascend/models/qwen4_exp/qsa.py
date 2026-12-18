@@ -64,7 +64,6 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.batch_invariant import batch_invariant_enabled
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
@@ -1397,8 +1396,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         prepared = None if reuse_selection else getattr(attn_metadata, field, None)
         if prepared is not None:
             metadata["prepared_metadata"] = prepared
-        gbsa_op = getattr(self, "gbsa_op", qsa_gbsa_attention)
-        result = gbsa_op(
+        result = qsa_gbsa_attention(
             query,
             key_cache,
             value_cache,
@@ -1698,7 +1696,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         has_prefill = any(phases.tolist())
         metadata.qsa_qli_decode = not has_prefill
         quantized = self.uses_quantized_cache()
-        # Unquantized BI packs each query row for both prefill and decode.
         if self.per_query_pages and not quantized:
             return metadata
         if has_prefill and (not quantized or self.uses_prefill_union()):
@@ -1812,10 +1809,6 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
 
     @staticmethod
     def get_builder_cls() -> type[AscendQSAMetadataBuilder]:
-        if batch_invariant_enabled():
-            from .batch_invariant import PackedMetadataBuilder
-
-            return PackedMetadataBuilder
         return AscendQSAMetadataBuilder
 
     @classmethod
@@ -1859,14 +1852,6 @@ class AscendQSACompressedKeyBackend(QSAIndexerBackend):
     selects_kernel_blocks_per_attention_group = True
 
     @staticmethod
-    def get_builder_cls() -> type[QSAIndexerMetadataBuilder]:
-        if batch_invariant_enabled():
-            from .batch_invariant import IndexMetadataBuilder
-
-            return IndexMetadataBuilder
-        return QSAIndexerMetadataBuilder
-
-    @staticmethod
     def get_name() -> str:
         return "QWEN4_EXP_QSA_COMPRESSED_KEY_ASCEND"
 
@@ -1903,7 +1888,7 @@ class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
         block_size = self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
             return AscendQSACompressedKeyBackend
-        return getattr(self, "small_page_backend", None) or super().get_attn_backend()
+        return super().get_attn_backend()
 
 
 def _customize_qsa_indexer_spec(cls: type[AttentionBackend], spec: AttentionSpec) -> AttentionSpec:

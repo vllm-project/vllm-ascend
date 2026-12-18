@@ -8,8 +8,8 @@ from vllm_ascend.ops.batch_invariant import gbsa
 @pytest.mark.parametrize("rows", [1, 31, 32, 33, 65])
 def test_batch_invariant_gbsa_keeps_logical_rows_across_tiles(rows, monkeypatch):
     pos = torch.arange(rows)
-    query = pos.float().reshape(-1, 1, 1)
-    cache = torch.empty(0)
+    query = pos.bfloat16().reshape(-1, 1, 1)
+    cache = torch.empty(8, 128, 1, 1, dtype=query.dtype)
     table = torch.tensor([[7], [2]])
     lengths = torch.tensor([101, 103])
     out = torch.empty_like(query)
@@ -18,7 +18,7 @@ def test_batch_invariant_gbsa_keeps_logical_rows_across_tiles(rows, monkeypatch)
     def prepare(ids, positions, seq_lens, req, pages, heads, starts):
         assert starts is None
         assert torch.equal(ids[:, 0], positions)
-        return ids[None], torch.ones(1, rows), seq_lens[req], torch.arange(rows + 1), pages[req]
+        return ids[None, :, :1], torch.ones(1, rows), seq_lens[req], torch.arange(rows + 1), pages[req]
 
     def pack(k, v, pages, ids, counts, visible):
         assert ids.shape[1] == counts.shape[1] == len(pages) == len(visible) == 32
@@ -37,15 +37,24 @@ def test_batch_invariant_gbsa_keeps_logical_rows_across_tiles(rows, monkeypatch)
         query,
         cache,
         cache,
-        pos[:, None],
+        pos[:, None].expand(-1, 4),
         table,
         pos % 2,
         pos,
         lengths,
         out,
-        num_kv_heads=1,
-        layout_kv="PA_BBND",
         fixed_width=True,
     )
     assert len(calls) == (rows + 31) // 32
     assert torch.equal(out.flatten(), pos + torch.where(pos % 2 == 0, 108, 105))
+
+
+def test_gbsa_override_keeps_quantized_layout_native(monkeypatch):
+    def native(*args, **kwargs):
+        return kwargs["q_scale"]
+
+    monkeypatch.setattr(gbsa, "batch_invariant_enabled", lambda: False)
+    assert gbsa.override_gbsa(native) is native
+    monkeypatch.setattr(gbsa, "batch_invariant_enabled", lambda: True)
+    scale = torch.ones(1)
+    assert gbsa.override_gbsa(native)(q_scale=scale) is scale

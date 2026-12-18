@@ -7,7 +7,6 @@ import pytest
 import torch
 
 from vllm_ascend.device.device_config import check_ascend_device_type, is_950
-from vllm_ascend.models.qwen4_exp import gbsa
 from vllm_ascend.ops.batch_invariant.gbsa import batch_invariant_gbsa
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import enable_custom_op
@@ -67,7 +66,7 @@ def test_gbsa_batch_and_physical_page_invariance(dtype, fixed_width, length, sel
         q = device_query[order]
         lens = torch.full((len(order),), length, dtype=torch.int32, device="npu")
         output = torch.empty_like(q)
-        gbsa.qsa_gbsa_attention(
+        packed_op(
             q,
             pool[:, 0],
             pool[:, 1],
@@ -77,7 +76,6 @@ def test_gbsa_batch_and_physical_page_invariance(dtype, fixed_width, length, sel
             lens - 1,
             lens,
             output,
-            packed_op=packed_op,
         )
         return output.cpu()
 
