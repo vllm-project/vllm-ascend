@@ -20,8 +20,8 @@ mean in FP32, even when the sum would overflow FP16.
 
 ## Constraints
 
-- The adapter rejects out-of-range and duplicate axes before upstream normalizes them.
-- For an explicit FP16 or BF16 output, the adapter requests FP32 from upstream and casts the final result once.
+- PyTorch's `reduction_dims` normalizes negative axes and rejects out-of-range or duplicate axes.
+- The adapter requests FP32 from upstream and converts the final result to the requested or inferred dtype.
 - Scalars, empty tensors and other input or output types use native `aten::mean.out` to avoid recursive dispatch.
   This also avoids launching a zero-sized grid for empty outputs.
 

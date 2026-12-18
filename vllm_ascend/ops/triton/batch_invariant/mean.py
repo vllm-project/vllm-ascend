@@ -17,6 +17,7 @@
 #
 
 import torch
+from torch._prims_common import reduction_dims
 from vllm.model_executor.determinism.batch_invariant import mean_batch_invariant as upstream_mean
 
 
@@ -34,18 +35,5 @@ def mean_batch_invariant(
         out = input_.new_empty(0, dtype=output_dtype)
         return torch.ops.aten.mean.out(input_, dim, keepdim, dtype=dtype, out=out)
 
-    # Upstream treats an empty list as all axes and wraps indices modulo ndim.
-    dim = dim or []
-    seen = set()
-    for d in dim:
-        if not -input_.ndim <= d < input_.ndim:
-            raise IndexError(f"Dimension out of range for tensor with {input_.ndim} dimensions: {d}")
-        axis = d % input_.ndim
-        if axis in seen:
-            raise RuntimeError(f"dim {axis} appears multiple times in the list of dims")
-        seen.add(axis)
-
-    # Upstream accepts only None or FP32. Cast once after all reductions.
-    if dtype in (torch.float16, torch.bfloat16):
-        return upstream_mean(input_, dim, keepdim, dtype=torch.float32).to(dtype)
-    return upstream_mean(input_, dim, keepdim, dtype=dtype)
+    dims = reduction_dims(input_.shape, dim)
+    return upstream_mean(input_, dims, keepdim, dtype=torch.float32).to(output_dtype)

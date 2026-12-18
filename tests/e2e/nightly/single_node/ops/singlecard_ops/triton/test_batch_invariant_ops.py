@@ -400,7 +400,7 @@ def _check_mean_dispatch(_rank):
 
         values = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
         device_values = values.to(DEVICE)
-        for dim, dtype in [(None, None), (-1, torch.float16), ((-1, 1), torch.bfloat16)]:
+        for dim, dtype in [(None, None), ((), None), (-1, torch.float16), ((-1, 1), torch.bfloat16)]:
             expected = values.mean(dim=dim, keepdim=True, dtype=dtype)
             result = torch.mean(device_values, dim=dim, keepdim=True, dtype=dtype)
             torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
