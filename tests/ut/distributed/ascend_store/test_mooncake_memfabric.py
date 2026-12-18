@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call
 
 import pytest
@@ -116,3 +117,58 @@ def test_unconfirmed_transfer_stops_without_releasing_buffers(sdk, monkeypatch, 
     with pytest.raises(SystemExit):
         getattr(backend, operation)(["a"], [[PAGE + 8]], [[32]], memory_location=MemoryLocation.HOST)
     sdk.unregister_buffer.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [124819, 63725, 122880, 61440])
+def test_memfabric_device_block_alignment(count):
+    from vllm_ascend.hisparse.host_pool import aligned_device_blocks
+
+    block_bytes = 419840
+    device = SimpleNamespace(host_resident=False, size=count * block_bytes)
+    host = SimpleNamespace(host_resident=True, size=123)
+    config = SimpleNamespace(num_blocks=count, kv_cache_tensors=[device, device, host])
+    blocks = aligned_device_blocks(config, PAGE, explicit=False)
+    assert 0 < blocks <= count
+    assert blocks * block_bytes % PAGE == 0
+    assert config.num_blocks == count
+    assert host.size == 123
+    if count == blocks:
+        assert aligned_device_blocks(config, PAGE, explicit=True) == count
+    else:
+        with pytest.raises(ValueError, match="positive multiple"):
+            aligned_device_blocks(config, PAGE, explicit=True)
+
+
+def test_memfabric_rejects_too_small_device_slab():
+    from vllm_ascend.hisparse.host_pool import aligned_device_blocks
+
+    device = SimpleNamespace(host_resident=False, size=PAGE - 1)
+    config = SimpleNamespace(num_blocks=1, kv_cache_tensors=[device])
+    with pytest.raises(ValueError, match="positive multiple"):
+        aligned_device_blocks(config, PAGE, explicit=False)
+
+
+def test_memfabric_decode_private_plan_restores_pull_default():
+    from vllm_ascend.hisparse.host_pool import plan_shared_host_pool, share_host_pool_for_planning
+
+    children = [
+        {"kv_connector": "HiSparseConnector", "kv_role": "kv_consumer"},
+        {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+        },
+    ]
+    transfer = SimpleNamespace(kv_connector="MultiConnector", kv_connector_extra_config={"connectors": children})
+    with plan_shared_host_pool(transfer):
+        assert share_host_pool_for_planning.get()
+        children.append(
+            {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {"backend": "mooncake_memfabric", "save_decode_cache": True},
+            }
+        )
+        with plan_shared_host_pool(transfer):
+            assert not share_host_pool_for_planning.get()
+        assert share_host_pool_for_planning.get()
