@@ -130,7 +130,7 @@ def prepare_qsa_union_batches(
     block_table: torch.Tensor,
     *,
     candidate_slots: int,
-    geometry=None,
+    gbsa_metadata_config=None,
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
@@ -150,7 +150,7 @@ def prepare_qsa_union_batches(
             max_query_length = batch.query_end - batch.query_start
             fixed_q_length = max_query_length
             fixed_kv_length = int(seq_lens_cpu[0])
-            if geometry is not None:
+            if gbsa_metadata_config is not None:
                 groups = (max_query_length + 7) // 8
                 max_kv_length = fixed_kv_length
         else:
@@ -159,7 +159,7 @@ def prepare_qsa_union_batches(
             max_query_length = max(q_lengths)
             fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
             fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
-            if geometry is not None:
+            if gbsa_metadata_config is not None:
                 groups = sum((width + 7) // 8 for width in q_lengths)
                 max_kv_length = max(kv_lengths)
         # Share the existing boundaries transfer. Keep both NPU views aligned.
@@ -168,8 +168,8 @@ def prepare_qsa_union_batches(
         count_offset = ((boundary_words + 127) // 128) * 128
         cap_start = count_offset + num_rows
         words = cap_start
-        if geometry is not None:
-            qh, kh, dim, layout = geometry
+        if gbsa_metadata_config is not None:
+            qh, kh, dim, layout = gbsa_metadata_config
             capacity = min(8 * (candidate_slots + 1), max(1, (max_kv_length + 3) // 4))
             cap_start = ((words + 127) // 128) * 128
             words = cap_start + groups * kh
@@ -177,13 +177,13 @@ def prepare_qsa_union_batches(
         staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
         staging[boundary_words:count_offset].zero_()
         staging[count_offset:cap_start].fill_(candidate_slots)
-        if geometry is not None:
+        if gbsa_metadata_config is not None:
             staging[cap_start:].fill_(capacity)
         packed = staging.to(device=seq_lens.device)
         cu_q = packed[:boundary_words].view(torch.int64)
         sparse_counts = packed[count_offset : count_offset + num_rows].view(1, num_rows)
         metadata = None
-        if geometry is not None:
+        if gbsa_metadata_config is not None:
             # The metadata operator reads the index shape and the count values.
             capacity_idx = torch.empty((kh, groups, capacity), dtype=torch.int32, device=seq_lens.device)
             metadata = gbsa.generic_block_sparse_attention_metadata(
