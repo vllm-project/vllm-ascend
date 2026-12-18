@@ -962,7 +962,7 @@ unset http_proxy
 
 nic_name="<P_HIGH_SPEED_SERVICE_NIC>"
 local_ip="<P_HIGH_SPEED_SERVICE_IP>"
-MODEL_PATH="<LOCAL_W4A8C8_MXFP_MODEL_PATH>"
+MODEL_PATH="<LOCAL_W4A8C8_MODEL_PATH>"
 
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
 
@@ -1068,7 +1068,7 @@ unset http_proxy
 
 nic_name="<D_HIGH_SPEED_SERVICE_NIC>"
 local_ip="<D_HIGH_SPEED_SERVICE_IP>"
-MODEL_PATH="<LOCAL_W4A8C8_MXFP_MODEL_PATH>"
+MODEL_PATH="<LOCAL_W4A8C8_MODEL_PATH>"
 
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
 
@@ -1193,7 +1193,7 @@ Send client requests to `http://<P_HIGH_SPEED_SERVICE_IP>:8000`. Before testing 
 
 C8 KV cache is part of this performance recipe, not just a model-name convention. Keep the following conditions together:
 
-- Use the same compatible W4A8C8-mxfp checkpoint revision, tokenizer, chat template, quantization metadata, and `--kv-cache-dtype mxfp8` on P and D.
+- Use the same compatible W4A8C8 checkpoint revision, tokenizer, chat template, quantization metadata, and `--kv-cache-dtype mxfp8` on P and D.
 - Use `MooncakeConnectorV2` and the standard Pull proxy in [Section 5.7](#57-request-forwarding).
 - Use a Model Runner V2 build verified to preserve MXFP8 KV scales during Mooncake V2 transfers.
 - Keep the connector topology consistent with P DP1/TP8 and D DP4/TP2.
@@ -1396,7 +1396,7 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 | Connector | Request Order | Proxy | Scope |
 |-----------|---------------|-------|-------|
 | `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A2 PD recipe in [Section 5.6](#56-prefill-decode-disaggregation-a2) |
-| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 PD in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [pooled A3 PD in Section 5.9](#59-pooled-prefill-decode-disaggregation-a3), plus 950DT W4A8C8-mxfp unequal-TP PD in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and [pooled 950DT PD in Section 5.8](#58-pooled-prefill-decode-disaggregation-950dt-products) |
+| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 PD in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [pooled A3 PD in Section 5.9](#59-pooled-prefill-decode-disaggregation-a3), plus 950DT W4A8C8 unequal-TP PD in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and [pooled 950DT PD in Section 5.8](#58-pooled-prefill-decode-disaggregation-950dt-products) |
 
 Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. The two-host A3 W4A8C8 example uses TP16-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM Ascend revision as the serving stack.
 
@@ -1411,7 +1411,7 @@ Do not use a DP RPC port or Mooncake KV-transfer port as a proxy backend. If req
 
 ### 5.8 Pooled Prefill-Decode Disaggregation (950DT Products)
 
-This example deploys Qwen3.5-397B-A17B W4A8C8-mxfp on two 8-NPU 950DT hosts connected over UB. It adds a shared MemCache DRAM pool to the PD workflow in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products). Prefill loads reusable prefixes from the pool through AscendStore. Decode receives the current request's KV from Prefill through Mooncake.
+This example deploys Qwen3.5-397B-A17B W4A8C8 on two 8-NPU 950DT hosts connected over UB. It adds a shared MemCache DRAM pool to the PD workflow in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products). Prefill loads reusable prefixes from the pool through AscendStore. Decode receives the current request's KV from Prefill through Mooncake.
 
 | Role | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise | AscendStore behavior |
 | --- | --- | --- | --- | --- | --- |
@@ -1420,7 +1420,7 @@ This example deploys Qwen3.5-397B-A17B W4A8C8-mxfp on two 8-NPU 950DT hosts conn
 
 #### 5.8.1 Prepare MemCache
 
-Use the same W4A8C8-mxfp checkpoint revision and tokenizer on both nodes. Use a Model Runner V2 build that supports Qwen3.5 hybrid attention and MemCache layerwise loading with MultiConnector. Verify MXFP8 KV-scale preservation with this connector configuration as described in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). Keep the hybrid KV cache manager enabled.
+Use the same W4A8C8 checkpoint revision and tokenizer on both nodes. Use a Model Runner V2 build that supports Qwen3.5 hybrid attention and MemCache layerwise loading with MultiConnector. Verify MXFP8 KV-scale preservation with this connector configuration as described in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). Keep the hybrid KV cache manager enabled.
 
 In each serving container, check the installed packages with `python3 -m pip show memcache-hybrid memfabric-hybrid`. Both packages must be at least version 1.3.0 and compatible with the image's vLLM Ascend, HDK, and CANN versions. Follow the UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) and retain the host-specific communication resources from [Section 3.2](#32-verify-multi-node-communication).
 
@@ -1475,7 +1475,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
     nic_name="<P_HIGH_SPEED_SERVICE_NIC>"
     local_ip="<P_HIGH_SPEED_SERVICE_IP>"
-    MODEL_PATH="<LOCAL_W4A8C8_MXFP_MODEL_PATH>"
+    MODEL_PATH="<LOCAL_W4A8C8_MODEL_PATH>"
 
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
 
@@ -1580,7 +1580,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
     nic_name="<D_HIGH_SPEED_SERVICE_NIC>"
     local_ip="<D_HIGH_SPEED_SERVICE_IP>"
-    MODEL_PATH="<LOCAL_W4A8C8_MXFP_MODEL_PATH>"
+    MODEL_PATH="<LOCAL_W4A8C8_MODEL_PATH>"
 
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
 
@@ -2066,12 +2066,12 @@ The table summarizes the deployment examples in [Section 5](#5-online-service-de
 | [5.4 A3 PD](#54-prefill-decode-disaggregation-a3) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
 | [5.4 A3 W4A8C8 PD](#544-w4a8c8-prefill-service-group) | Prefill | 16 | 16 | 1/1 | 262144 | 256 | 32768 | 3 | On |
 | [5.4 A3 W4A8C8 PD](#545-w4a8c8-decode-service-group) | Decode | 16 | 2 | 8/8 | 262144 | 256 per DP | 4096 per DP | 3 | Off |
-| [5.5 950DT W4A8C8-mxfp PD](#55-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 262144 | 64 | 20480 | 3 | On |
-| [5.5 950DT W4A8C8-mxfp PD](#55-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 262144 | 100 per DP | 300 per DP | 3 | On |
+| [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 262144 | 64 | 20480 | 3 | On |
+| [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 262144 | 100 per DP | 300 per DP | 3 | On |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 16384 | 3 | On |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Decode | 8 | 8 | 1/1 | 133120 | 200 | 300 | 3 | On |
-| [5.8 950DT W4A8C8-mxfp pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) (validation only) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
-| [5.8 950DT W4A8C8-mxfp pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) (validation only) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
+| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) (validation only) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
+| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) (validation only) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
 | [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) (validation only) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
 | [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) (validation only) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
 | [5.9.4 A3 W4A8C8 pooled PD](#594-w4a8c8-pooled-deployment-validation-only) (validation only) | Prefill | 16 | 16 | 1/1 | 262144 | 256 | 32768 | 3 | On |
@@ -2098,12 +2098,12 @@ Use the settings in the selected deployment script as a starting point. Merge th
 | ------------ | ------------- | ----- |
 | MTP | `--speculative-config` with `method=qwen3_5_mtp` | Use the token count in [Section 9.1](#91-recommended-configurations), tuning Prefill and Decode together for PD deployment. |
 | Full decode ACLGraph | `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` | Used for single-node, MP, and PD Decode examples. PD Prefill uses eager mode. The A3 W4A8C8 Prefill is an exception and uses `PIECEWISE` with capture sizes 256, 512, 1024, 2048, and 4096. |
-| Fused MC2 | `enable_fused_mc2` | `1`: dispatch-FFN-combine; `2`: CANN MegaMoe with matching operators. `0` disables fusion. The A3 PD performance case uses `2`; the 950DT W4A8C8-mxfp and A2 PD examples use `0` or do not enable it. The A3 W4A8C8 examples use `1`. |
+| Fused MC2 | `enable_fused_mc2` | `1`: dispatch-FFN-combine; `2`: CANN MegaMoe with matching operators. `0` disables fusion. The A3 PD performance case uses `2`; the 950DT W4A8C8 and A2 PD examples use `0` or do not enable it. The A3 W4A8C8 examples use `1`. |
 | MoE sequence parallelism | `enable_flashcomm1=true` | Requires `--enable-expert-parallel` and TP greater than 1. |
 | Shared expert data parallelism | `enable_shared_expert_dp=true` | Enabled on both P and D in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [Section 5.5](#55-prefill-decode-disaggregation-950dt-products), and on Prefill in [Section 5.6](#56-prefill-decode-disaggregation-a2). Requires EP and TP greater than 1; increases weight memory usage. |
 | Shared expert overlap | `multistream_overlap_shared_expert=true` | See [Section 5.2](#52-multi-node-deployment-with-mp-recommended) for multi-node deployment with MP. |
 | Recompute scheduler | `scheduler_config.recompute_scheduler_enable=true` | Enabled on PD Decode, where `kv_role=kv_consumer`; keep it nested under `scheduler_config`. |
-| CPU binding | `enable_cpu_binding=true` | Explicitly enabled in the single-node, MP, A3 PD, and 950DT W4A8C8-mxfp PD scripts. |
+| CPU binding | `enable_cpu_binding=true` | Explicitly enabled in the single-node, MP, A3 PD, and 950DT W4A8C8 PD scripts. |
 
 ## 10 FAQ
 
@@ -2119,7 +2119,7 @@ Verify connectivity using [Section 3.2](#32-verify-multi-node-communication). Se
 
 ### Q3: Can I enable prefix caching in PD disaggregation?
 
-The [5.4 A3 PD](#54-prefill-decode-disaggregation-a3), [5.5 950DT W4A8C8-mxfp PD](#55-prefill-decode-disaggregation-950dt-products), and [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) examples enable prefix caching. The two-host A3 W4A8C8 examples in [Section 5.4.4](#544-w4a8c8-prefill-service-group) and [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) enable it on Prefill and disable it on Decode. When changing this setting, compare cached and uncached outputs, request completion, and cache reuse with the same connector and software version.
+The [5.4 A3 PD](#54-prefill-decode-disaggregation-a3), [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products), and [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) examples enable prefix caching. The two-host A3 W4A8C8 examples in [Section 5.4.4](#544-w4a8c8-prefill-service-group) and [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) enable it on Prefill and disable it on Decode. When changing this setting, compare cached and uncached outputs, request completion, and cache reuse with the same connector and software version.
 
 ### Q4: Why does performance regress after enabling sequence parallelism or Fused MC2?
 
