@@ -368,7 +368,7 @@ presets:
           HCCL_OP_EXPANSION_MODE: $HCCL_OP_EXPANSION_MODE
           TASK_QUEUE_ENABLE: '2'
         remove_args: ['--compilation-config']
-        args: ['--max-num-batched-tokens', '66000', '--max-num-seqs', '8', '--enforce-eager']
+        args: ['--max-num-batched-tokens', '66000', '--max-num-seqs', '8', '--enforce-eager', '--gpu-memory-utilization', '0.9']
         json_args:
           --additional-config:
             enable_flashcomm1: true
