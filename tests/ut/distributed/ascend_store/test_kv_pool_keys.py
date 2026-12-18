@@ -15,7 +15,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
     MemcacheBackend,
     make_full_key,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_keys import MemcacheKeyCodec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import make_block_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, PoolKey
 
@@ -69,8 +70,8 @@ def _expected_wire_key(prefix: str, suffix: str, digest: bytes = _DIGEST) -> str
     ],
 )
 def test_compact_wire_format_is_stable_across_instances(logical_key, prefix, suffix):
-    writer = MemcacheKeyCodec()
-    reader = MemcacheKeyCodec()
+    writer = KVPoolKeyCodec()
+    reader = KVPoolKeyCodec()
     expected = _expected_wire_key(prefix, suffix)
 
     assert writer.encode(logical_key) == expected
@@ -79,8 +80,28 @@ def test_compact_wire_format_is_stable_across_instances(logical_key, prefix, suf
     assert base64.urlsafe_b64decode(expected[1:] + "==")[-32:] == _DIGEST
 
 
+@pytest.mark.parametrize(
+    "logical_key,expected",
+    [
+        (
+            "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@cache_family:default@"
+            "1e3a8f88b80dfb5d0699642df60d5fc3bedf56f94c319a0becafbeadf737ffc7",
+            "~JBUfHXRQgxWofDyPMHex5R46j4i4DftdBplkLfYNX8O-31b5TDGaC-yvvq33N__H",
+        ),
+        (
+            "model@e75c74b4e52c4fbd83e2d61e75162992e3fce353c565c4803f835666c90489cf@0",
+            "~2jmm_feXWiG7Qp4FfyO75OdcdLTlLE-9g-LWHnUWKZLj_ONTxWXEgD-DVmbJBInP",
+        ),
+    ],
+)
+def test_public_head_wire_vectors_are_frozen(logical_key, expected):
+    # Captured from public head 89682e559; unlike _expected_wire_key(), these
+    # literals fail if the domain, derivation, and encoding drift together.
+    assert KVPoolKeyCodec().encode(logical_key) == expected
+
+
 def test_only_physical_templates_are_recorded():
-    codec = MemcacheKeyCodec()
+    codec = KVPoolKeyCodec()
     first = codec.encode(_ordinary_key())
     second = codec.encode(_ordinary_key(digest="ff" * 32))
 
@@ -98,8 +119,8 @@ def test_real_layerwise_generators_cover_final_parallel_layouts():
         *builder.make_hit_check_keys(0, _DIGEST_HEX, num_ranks=2),
         *builder.make_hit_check_keys(1, _DIGEST_HEX, num_ranks=2),
     ]
-    writer = MemcacheKeyCodec()
-    reader = MemcacheKeyCodec()
+    writer = KVPoolKeyCodec()
+    reader = KVPoolKeyCodec()
 
     wire_keys = [writer.encode(key) for key in logical_keys]
     reverse_discovery = [reader.encode(key) for key in reversed(logical_keys)]
@@ -117,20 +138,22 @@ def test_partial_dspark_and_unknown_keys_pass_through():
     keys = [
         builder.make_partial_key("model", "request", 0, 1, 16, 0, dcp_rank=0),
         dspark,
+        make_block_key("model", "request_lastblock", 0),
+        make_block_key("model", "offload_v1:scope:128:0", 0),
         _ordinary_key(digest=_DIGEST_HEX.upper()),
         _ordinary_key(digest=_DIGEST_HEX[:32]),
         "model@" + _DIGEST_HEX + "@0@future_coordinate:1",
         "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@" + _DIGEST_HEX,
     ]
-    codec = MemcacheKeyCodec()
+    codec = KVPoolKeyCodec()
 
     assert [codec.encode(key) for key in keys] == keys
     assert not codec._ids
 
 
 def test_observed_fingerprint_collision_fails_closed():
-    codec = MemcacheKeyCodec()
-    module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_keys"
+    codec = KVPoolKeyCodec()
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys"
     with patch(module + "._derive_shard_id", return_value=bytes(16)):
         codec.encode(_ordinary_key(model="model-a"))
         with pytest.raises(ValueError, match="fingerprint collision"):
@@ -138,7 +161,7 @@ def test_observed_fingerprint_collision_fails_closed():
 
 
 def test_concurrent_template_discovery_is_idempotent():
-    codec = MemcacheKeyCodec()
+    codec = KVPoolKeyCodec()
     key = _ordinary_key()
     with ThreadPoolExecutor(max_workers=8) as executor:
         wire_keys = list(executor.map(codec.encode, [key] * 64))
@@ -149,10 +172,10 @@ def test_concurrent_template_discovery_is_idempotent():
 
 
 def test_typed_format_switch_constructs_codec_only_for_compact_v1():
-    compact = SimpleNamespace(additional_config={"memcache_key_format": _COMPACT_FORMAT})
-    legacy = SimpleNamespace(additional_config={"memcache_key_format": "legacy"})
+    compact = SimpleNamespace(additional_config={"kv_pool_key_format": _COMPACT_FORMAT})
+    legacy = SimpleNamespace(additional_config={"kv_pool_key_format": "legacy"})
 
-    assert isinstance(MemcacheBackend.bind_key_codec(compact), MemcacheKeyCodec)
+    assert isinstance(MemcacheBackend.bind_key_codec(compact), KVPoolKeyCodec)
     assert MemcacheBackend.bind_key_codec(legacy) is None
     assert MemcacheBackend.bind_key_codec(SimpleNamespace(additional_config={})) is None
 
@@ -161,7 +184,7 @@ def _backend_with_codec() -> MemcacheBackend:
     backend = MemcacheBackend.__new__(MemcacheBackend)
     backend._lazy_init = False
     backend._store_initialized = True
-    backend._key_codec = MemcacheKeyCodec()
+    backend._key_codec = KVPoolKeyCodec()
     backend.store = MagicMock()
     return backend
 
