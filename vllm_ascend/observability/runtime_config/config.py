@@ -371,11 +371,7 @@ def validate_runtime_config(data: dict[str, Any]) -> None:
         max_val = data["report"].get(max_key)
         if max_val is None:
             continue
-        if isinstance(max_val, bool) or not isinstance(max_val, (int, float)):
-            raise ValueError(f"report.{max_key} must be an int >= 0")
-        if int(max_val) < 0:
-            raise ValueError(f"report.{max_key} must be >= 0")
-        data["report"][max_key] = int(max_val)
+        data["report"][max_key] = int_field(max_val, f"report.{max_key}", min_value=0)
     if "max_per_req" in data["report"] and data["report"]["max_per_req"] is not None:
         data["report"]["max_per_req"] = int_field(data["report"]["max_per_req"], "report.max_per_req", min_value=1)
     level = data["ascend_log"].get("level", "INFO")
