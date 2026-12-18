@@ -333,7 +333,7 @@ class TestVerifyWaiver:
         ok, why = cgs.verify_waiver(self._pull(), "https://api.github.com/repos/o/r", "t")
         assert (ok, why) == (True, "")
 
-    def test_label_only_without_maintain_skip_command_is_refused(self, monkeypatch):
+    def test_label_only_without_skip_command_is_refused(self, monkeypatch):
         monkeypatch.setattr(cgs.revert_waiver, "active_label_event", lambda *a, **k: {"id": 1})
         monkeypatch.setattr(cgs.revert_waiver, "label_actor_has_write_access", lambda *a, **k: True)
         monkeypatch.setattr(cgs.revert_waiver, "inspect_pr_paths", lambda url, tok, pull: (pull, False))
@@ -359,7 +359,7 @@ class TestVerifyWaiver:
 
 
 class TestHasActiveSkipCommand:
-    """Direct coverage of maintain+ /ci skip grant/revoke comment scanning."""
+    """Direct coverage of write+ /ci skip grant/revoke comment scanning."""
 
     @pytest.mark.parametrize(
         "comments,perms,expected",
@@ -383,6 +383,27 @@ class TestHasActiveSkipCommand:
             (
                 [{"user": {"login": "bob", "type": "User"}, "body": "/ci skip"}],
                 {"bob": {"role_name": "write", "permission": "write"}},
+                True,
+            ),
+            (
+                [{"user": {"login": "carol", "type": "User"}, "body": "/ci skip"}],
+                {"carol": {"role_name": "release-manager", "permission": "write"}},
+                True,
+            ),
+            (
+                [
+                    {"user": {"login": "alice", "type": "User"}, "body": "/ci skip"},
+                    {"user": {"login": "bob", "type": "User"}, "body": "/ci skip revoke"},
+                ],
+                {
+                    "alice": {"role_name": "write", "permission": "write"},
+                    "bob": {"role_name": "write", "permission": "write"},
+                },
+                False,
+            ),
+            (
+                [{"user": {"login": "dan", "type": "User"}, "body": "/ci skip"}],
+                {"dan": {"role_name": "triage", "permission": "read"}},
                 False,
             ),
             (

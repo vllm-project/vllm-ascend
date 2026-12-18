@@ -498,7 +498,7 @@ def current_pull(repo: str, token: str, pr_number: int) -> dict | None:
 
 
 def has_active_skip_command(repo_url: str, token: str, pr_number: int) -> bool:
-    """Return True if the newest maintain+ /ci skip command on the PR is a grant."""
+    """Return True if the newest write+ /ci skip command on the PR is a grant."""
     comments: list[dict] = []
     page = 1
     while True:
@@ -517,9 +517,12 @@ def has_active_skip_command(repo_url: str, token: str, pr_number: int) -> bool:
             data = gh_request(f"{repo_url}/collaborators/{login}/permission", token) or {}
         except (OSError, ValueError):
             data = {}
+        # Maintainer means write access or above (see governance.md). The
+        # legacy `permission` field also catches custom repository roles
+        # that grant push (their role_name is the custom role's name).
         role = data.get("role_name") or ""
         legacy = data.get("permission") or ""
-        allowed = role in ("maintain", "admin") or legacy == "admin"
+        allowed = role in ("write", "maintain", "admin") or legacy in ("write", "admin")
         perm_cache[login] = allowed
         return allowed
 
@@ -544,7 +547,7 @@ def verify_waiver(pull: dict, repo_url: str, token: str) -> tuple[bool, str]:
 
     Requires ALL of: revert title, skip_ci label applied by a write+ user,
     no protected .github/ paths touched, AND an active `/ci skip` command
-    from a maintain+ user (not superseded by `/ci skip revoke`).
+    from a write+ user (not superseded by `/ci skip revoke`).
     """
     title = (pull.get("title") or "").casefold()
     if "[revert]" not in title and not title.startswith('revert "'):
@@ -559,7 +562,7 @@ def verify_waiver(pull: dict, repo_url: str, token: str) -> tuple[bool, str]:
         if protected_paths:
             return False, "the PR touches protected paths under .github/."
         if not has_active_skip_command(repo_url, token, pull["number"]):
-            return False, "an active `/ci skip` approval comment from a maintain+ user is required."
+            return False, "an active `/ci skip` approval comment from a write+ user is required."
     except (OSError, ValueError, KeyError, TypeError) as error:
         return False, f"the waiver could not be verified ({error})."
     return True, ""
