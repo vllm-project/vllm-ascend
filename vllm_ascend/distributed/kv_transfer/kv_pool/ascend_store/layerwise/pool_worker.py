@@ -1207,7 +1207,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         *,
         include_checkpoint: bool,
     ) -> None:
-        """Select logical save candidates or allocated live-window pages for loading."""
+        """Select live-window pages and optionally retain checkpoint pages for saving."""
         private_tail = include_checkpoint and (
             request.target_token_len > len(request.block_hashes) * self.hash_block_size
         )
@@ -1230,9 +1230,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         mask[start:limit] = np.fromiter(
                             checkpoint[start:limit] if start else checkpoint, dtype=np.bool_, count=limit - start
                         )
-                mask[window] = True
-            else:
-                np.not_equal(ids[window], NULL_BLOCK_ID, out=mask[window])
+
+            mask[window] = True
             masks[group] = cast(Sequence[bool], mask)
 
     def _compute_reachable_store_masks(
