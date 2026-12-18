@@ -405,7 +405,7 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
         if is_nova_kv(self.vllm_config):
-            from vllm_ascend.attention.nova_kv import prepare_nova_kv
+            from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import prepare_nova_kv
 
             # Account for resident codebooks and scratch before KV capacity profiling.
             before = torch.npu.memory_allocated(self.device)
@@ -655,8 +655,8 @@ class NPUModelRunner(GPUModelRunner):
                 and registry is not None
                 and getattr(kernel_config, "enable_jit_warmup", True)
             ):
-                from vllm_ascend.attention.nova_kv import register_nova_kv
                 from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import decode_capture_sizes
+                from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import register_nova_kv
 
                 register_nova_kv(layers, decode_capture_sizes(self.vllm_config))
             if HAS_TILELANG and any(getattr(layer, "_requires_kda_state_copy", False) for layer in layers.values()):

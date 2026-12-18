@@ -467,12 +467,12 @@ class NPUPlatform(Platform):
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         from vllm_ascend.core.kv_cache_dtype_handlers import NovaKVAscendHandler
 
-        nova = getattr(attn_selector_config, "kv_cache_dtype", None) == NovaKVAscendHandler.name
-        if nova:
-            from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv_selector
+        if getattr(attn_selector_config, "kv_cache_dtype", None) == NovaKVAscendHandler.name:
+            from vllm_ascend.attention.attention_nova_kv import select_nova_kv_backend
 
-            validate_nova_kv_selector(selected_backend, attn_selector_config)
-        backend = cls._select_attn_backend_cls(attn_selector_config)
+            backend = select_nova_kv_backend(selected_backend, attn_selector_config)
+        else:
+            backend = cls._select_attn_backend_cls(attn_selector_config)
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls
         # (vllm/platforms/rocm.py:594). Ascend selects its backend with a lookup
@@ -483,16 +483,11 @@ class NPUPlatform(Platform):
         try:
             backend_cls = resolve_obj_by_qualname(backend)
         except ImportError:
-            if nova:
-                raise
             # The backend's own module can need a package this install may not have:
             # the FA3 backend imports ``flash_attn_npu_v3``. A backend that cannot be
             # imported declares nothing, and selecting it will report the missing
             # package far more clearly than a dtype check could.
             return backend
-        # Subclasses with different kernels must opt in to packed pages themselves.
-        if nova and backend_cls.__dict__.get("supports_nova_kv") is not True:
-            raise ValueError(f"NOVA-KV requires the native Ascend GQA backend, got {backend}")
         # Only a backend that states the set itself is checked. The inherited
         # upstream default is a CUDA-oriented one that would reject configurations
         # working today, so a backend that stays silent must not be judged by it.

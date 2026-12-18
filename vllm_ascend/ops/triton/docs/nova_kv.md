@@ -9,7 +9,9 @@ The Ascend 950 GQA backend uses these operations during prefill and before
 - `encode.py` uses a common encoder for prefill and decode.
   After the head transform, each four-channel vector divided by its head RMS
   selects the closest of 256 centers by squared Euclidean distance.
-- `metadata.py` computes visible prefix lengths. Padded rows have a zero end.
+- `metadata.py` computes visible prefix lengths. For MTP width W and
+  zero-based offset i, the exclusive end is `seq_len - W + 1 + i`.
+  Padded rows have a zero end and cannot write to the cache.
 - `query.py` projects grouped queries into the key reconstruction basis
   and computes the contribution from the key mean. D256 batches of 128 or
   more tokens use a blocked FP32 dot product over 64 rows and 128 output
@@ -27,7 +29,8 @@ The Ascend 950 GQA backend uses these operations during prefill and before
 | `slots` | Input | Flattened physical offsets, negative for padding | INT32 or INT64 | [tokens] |
 | `views` | Output | K/V planes and scales sharing page storage | UINT8, BF16 | [pages, heads, 64 or 3, page size] |
 | `seq_lens` | Input | Visible request lengths | INT32 | [batch] |
-| `starts`, `ends` | Output | Half-open decode ranges | INT32 | [batch] |
+| `width` | Attribute | Query tokens per request, 1 for ordinary decode | int | scalar |
+| `starts`, `ends` | Output | Half-open decode ranges | INT32 | [batch × width] |
 | `query` | Input | Grouped query projection input | BF16 or FP32 | [batch, heads, groups, 256] |
 
 ## Constraints

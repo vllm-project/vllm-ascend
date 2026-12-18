@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch_npu
@@ -68,12 +68,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
-from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE
-from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import NovaKVGQACacheSpec
 from vllm_ascend.utils import is_qfa_int8_kv_quant
-
-if TYPE_CHECKING:
-    from vllm_ascend.attention.nova_kv import NovaKVAttention
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
@@ -92,7 +87,6 @@ def _uses_hnd_kv_cache(vllm_config: VllmConfig | None) -> bool:
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
-    supports_nova_kv = True
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so GQA (and its
     # fa_v1.AscendFlashAttentionBackend subclass) stays compatible with
@@ -359,8 +353,6 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         vllm_config: VllmConfig,
         kv_cache_spec: AttentionSpec,
     ) -> AttentionCGSupport:
-        if isinstance(kv_cache_spec, NovaKVGQACacheSpec):
-            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
         # Explicit override in case the underlying builder specialized this getter.
         # @override omitted only because of mypy limitation due to type variable.
         return AttentionCGSupport.ALWAYS
@@ -403,9 +395,6 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
         if isinstance(self.kv_cache_spec, CrossAttentionSpec):
             slot_mapping = common_attn_metadata.slot_mapping.to(torch.int32)
-        elif isinstance(self.kv_cache_spec, NovaKVGQACacheSpec):
-            # A captured decode bucket reads the full slot vector, including -1 padding.
-            slot_mapping = common_attn_metadata.slot_mapping
 
         attn_state = common_attn_metadata.attn_state
 
@@ -610,9 +599,6 @@ class PAParamProvider:
 
 
 class AscendAttentionBackendImpl(AttentionImpl):
-    _uses_nova_kv = False
-    nova_gqa: "NovaKVAttention | None" = None
-
     def __init__(
         self,
         num_heads: int,
@@ -643,28 +629,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.hidden_size = self.num_heads * self.head_size
         self.sliding_window = sliding_window
         self._non_causal_swa_attn_mask: torch.Tensor | None = None
-        assert self.num_heads % self.num_kv_heads == 0
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
-        self._uses_nova_kv = kv_cache_dtype == NOVA_KV_CACHE_DTYPE
-        if self._uses_nova_kv:
-            from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv_attention
-
-            validate_nova_kv_attention(
-                attn_type=attn_type,
-                kv_sharing_target_layer_name=kv_sharing_target_layer_name,
-                sliding_window=sliding_window,
-                alibi_slopes=alibi_slopes,
-                sinks=sinks,
-                logits_soft_cap=logits_soft_cap,
-                head_size=head_size,
-                num_queries_per_kv=self.num_queries_per_kv,
-            )
         if alibi_slopes is not None:
             alibi_slopes = torch.tensor(alibi_slopes, dtype=torch.float32, device="npu")
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
 
+        assert self.num_heads % self.num_kv_heads == 0
+        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
         self.key_cache = None
         self.value_cache = None
         self.is_kv_producer = (
@@ -674,8 +646,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.enable_c8_quant = self.vllm_config.quant_config is not None and getattr(
             self.vllm_config.quant_config, "enable_c8_quant", False
         )
-        # Packed NOVA-KV pages use a byte storage dtype independent of the C8 recipe.
-        if self._uses_nova_kv or self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
+        # Note: Some embedding model weights are in float32 format.
+        if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
             from vllm_ascend.utils import is_c8_mxfp_kv_quant
@@ -1343,8 +1315,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
         kv_cache: list[torch.Tensor],
         slot_mapping: torch.Tensor,
     ) -> None:
-        if self._uses_nova_kv:
-            raise NotImplementedError("NOVA-KV requires the cache update inside forward")
         if self.attn_type in (AttentionType.ENCODER_ONLY):
             return
 
@@ -1508,11 +1478,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("fused output quantization is not yet supported for AscendAttentionBackendImpl")
 
-        if self._uses_nova_kv:
-            if self.nova_gqa is None:
-                raise RuntimeError("NOVA-KV must be prepared before model execution")
-            decode_only = attn_metadata is not None and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
-            return self.nova_gqa.forward(query, key, value, kv_cache, attn_metadata, output, decode_only=decode_only)
         assert layer._k_scale_float == 1.0 and layer._v_scale_float == 1.0
         num_tokens = query.shape[0]
         if attn_metadata is None:

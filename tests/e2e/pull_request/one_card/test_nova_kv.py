@@ -7,14 +7,14 @@ from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_man
 
 pytest.importorskip("torch_npu")
 
+from vllm_ascend.attention.attention_nova_kv import AscendNovaKVMetadata
 from vllm_ascend.attention.attention_v1 import AscendAttentionState, AscendMetadata
-from vllm_ascend.attention.nova_kv import NovaKVAttention
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.triton.nova_kv.cache import write_vector
 from vllm_ascend.ops.triton.nova_kv.encode import encode_vector
 from vllm_ascend.quantization.methods.kv_cache.nova_kv.codebook import GQACodebooks
-from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import NovaKVGQA
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import NovaKVAttention, NovaKVGQA
 
 pytestmark = pytest.mark.skipif(
     not HAS_TILELANG or not torch.npu.is_available() or not is_950(), reason="requires Ascend 950 and TileLang"
@@ -61,8 +61,8 @@ def _reconstruct(books, k, v, scales):
     return result[0] + books.key.mean, result[1]
 
 
-@pytest.mark.parametrize("batch", [1, 2, 4])
-def test_windowless_replay_writes_live_slots_only(batch):
+@pytest.mark.parametrize("batch,width", [(1, 1), (2, 1), (4, 1), (2, 4)])
+def test_windowless_replay_writes_live_slots_only(batch, width):
     from vllm_ascend.ops.tilelang.nova_kv import NovaKVDecode
 
     torch.manual_seed(319)
@@ -78,70 +78,74 @@ def test_windowless_replay_writes_live_slots_only(batch):
     )
     history_key = torch.randn(batch, capacity, heads, dim, device=device, dtype=torch.bfloat16)
     history_value = torch.randn_like(history_key)
-    decoder = NovaKVDecode(capacity, batch, heads, groups, device, 1 / 16)
-    impl = NovaKVAttention(NovaKVGQA(books), decoder, heads, groups, 1 / 16)
-    query = torch.randn(batch, heads * groups, dim, device=device, dtype=torch.bfloat16)
-    key, value, output = (
-        history_key[:, 0].clone().contiguous(),
-        history_value[:, 0].clone().contiguous(),
-        torch.empty_like(query),
-    )
+    tokens = batch * width
+    decoder = NovaKVDecode(capacity, tokens, heads, groups, device, 1 / 16)
+    impl = NovaKVAttention(NovaKVGQA(books), decoder, heads, groups, 1 / 16, width)
+    query = torch.randn(tokens, heads * groups, dim, device=device, dtype=torch.bfloat16)
+    key = torch.zeros(tokens, heads, dim, device=device, dtype=torch.bfloat16)
+    value, output = torch.zeros_like(key), torch.empty_like(query)
     views = _views(batch * 6, heads, device)
     encoded = _encode(books, history_key.flatten(0, 1), history_value.flatten(0, 1))
     _write(views, torch.arange(batch * capacity, device=device), *encoded)
     reconstructed = _reconstruct(books, *encoded)
-    metadata = AscendMetadata(
+    metadata = AscendNovaKVMetadata(
         seq_lens_list=[1] * batch,
         seq_lens_gpu=torch.ones(batch, dtype=torch.int32, device=device),
         block_tables=torch.arange(batch * 6, dtype=torch.int32, device=device).reshape(batch, 6),
-        slot_mapping=torch.full((batch,), -1, dtype=torch.int64, device=device),
-        attn_state=AscendAttentionState.DecodeOnly,
+        slot_mapping=torch.full((tokens,), -1, dtype=torch.int64, device=device),
+        attn_state=AscendAttentionState.DecodeOnly if width == 1 else AscendAttentionState.SpecDecoding,
+        nova_verify_width=width if width > 1 else 0,
     )
 
     def run():
-        return impl.forward(query, key, value, views, metadata, output, decode_only=True)
+        return impl.forward(query, key, value, views, metadata, output, decode_only=width == 1)
 
     run()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         captured = run()
-    for step, length in enumerate((333, 513, 700)):
+    # For MTP, a short prefix exposes leakage from future candidates. The
+    # other two replays straddle page boundaries with different request lengths.
+    lengths = (333, 513, 700) if width == 1 else (5, 130, 258)
+    for step, length in enumerate(lengths):
         # Restore the previous replay's skipped destination before it becomes history.
         _write(views, torch.arange(batch * capacity, device=device), *encoded)
         query.normal_(0, 0.2)
         expected = torch.zeros_like(query)
+        destinations = []
+        skip_last = batch > 1 and (width == 1 or step != 1)
         for row in range(batch):
             request = (row + step) % batch
-            metadata.seq_lens_gpu[row] = length
-            metadata.slot_mapping[row] = request * capacity + length - 1
+            end = length + (row if width > 1 else 0)
+            metadata.seq_lens_gpu[row] = end
             metadata.block_tables[row].copy_(torch.arange(request * 6, request * 6 + 6, device=device))
-            key[row].copy_(history_key[request, length - 1])
-            value[row].copy_(history_value[request, length - 1])
-            # Destroy both destination codes and RMS before replay. A stale read must fail.
-            page, offset = divmod(request * capacity + length - 1, 128)
-            for view in views:
-                view[page, :, :, offset].zero_()
-            dense_key, dense_value = [
-                x[request * capacity : request * capacity + length].clone() for x in reconstructed
-            ]
-            scores = torch.einsum("hgd,thd->hgt", query[row].reshape(heads, groups, dim).float(), dense_key) / 16
-            expected[row] = torch.einsum("hgt,thd->hgd", scores.softmax(-1), dense_value).reshape_as(expected[row])
-        if batch > 1:
-            metadata.slot_mapping[-1] = -1
-            expected[-1].zero_()
+            base = request * capacity
+            for i in range(width):
+                token = row * width + i
+                pos = end - width + i
+                slot = base + pos
+                live = not (skip_last and token == tokens - 1)
+                destinations.append((slot, live))
+                metadata.slot_mapping[token] = slot if live else -1
+                key[token].copy_(history_key[request, pos])
+                value[token].copy_(history_value[request, pos])
+                # Poison every destination before replay, including the skipped one.
+                page, offset = divmod(slot, 128)
+                for view in views:
+                    view[page, :, :, offset].zero_()
+                if live:
+                    dense_key, dense_value = [x[base : slot + 1, 0] for x in reconstructed]
+                    scores = (query[token].float() @ dense_key.T) / 16
+                    expected[token].copy_(scores.softmax(-1) @ dense_value)
         untouched = [plane[-1, :, :, -1].clone() for plane in views]
         graph.replay()
-        if batch > 1:
-            for plane in views:
-                assert torch.count_nonzero(plane[page, :, :, offset]).item() == 0
         for plane, sentinel in zip(views, untouched, strict=True):
             torch.testing.assert_close(plane[-1, :, :, -1], sentinel, rtol=0, atol=0)
-        for row in range(max(1, batch - 1)):
-            request = (row + step) % batch
-            slot = request * capacity + length - 1
+        for slot, live in destinations:
             page, offset = divmod(slot, 128)
             for plane, ref in zip(views, encoded, strict=True):
-                torch.testing.assert_close(plane[page, :, :, offset], ref[slot], atol=0, rtol=0)
+                target = ref[slot] if live else torch.zeros_like(ref[slot])
+                torch.testing.assert_close(plane[page, :, :, offset], target, atol=0, rtol=0)
         actual = captured.clone()
         eager = run().clone()
         torch.npu.synchronize()
@@ -149,11 +153,15 @@ def test_windowless_replay_writes_live_slots_only(batch):
         torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.01)
 
 
-@pytest.mark.parametrize("rows", [3, 129])
-def test_prefill_attends_to_compressed_prefix_and_current_causal_chunk(rows):
+@pytest.mark.parametrize("rows,tile", [(3, None), (129, None), (129, 128)])
+def test_prefill_attends_to_compressed_prefix_and_current_causal_chunk(monkeypatch, rows, tile):
     from vllm_ascend.ops.tilelang.nova_kv import NovaKVDecode
 
     torch.manual_seed(222)
+    if tile is not None:
+        # Exercise the final one-row chunk after a full tile. Current K/V
+        # must remain in BF16 and the history still comes from both VQ planes.
+        monkeypatch.setattr(f"{NovaKVAttention.__module__}.PREFILL_TILE_TOKENS", tile)
     device = torch.device("npu", 0)
     prefix, capacity, groups, dim = 137, 384, 6, 256
     eye = torch.eye(dim, device=device)[None]

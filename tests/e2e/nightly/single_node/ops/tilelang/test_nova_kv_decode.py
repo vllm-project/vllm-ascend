@@ -28,15 +28,15 @@ def device():
 
 
 @pytest.mark.parametrize(
-    "batch,groups,query_tokens,batch_invariant",
-    [(1, 6, 2, False), (1, 4, 4, True), (4, 6, 1, False)],
+    "batch,groups,query_tokens,batch_invariant,context",
+    [(1, 6, 2, False, 65536), (1, 4, 4, True, 65536), (4, 6, 1, False, 65536), (1, 6, 1, False, 262272)],
 )
-def test_production_splits_and_padded_table(device, batch, groups, query_tokens, batch_invariant):
+def test_production_splits_and_padded_table(device, batch, groups, query_tokens, batch_invariant, context):
     from vllm_ascend.ops.tilelang.nova_kv import NovaKVDecode
 
     # Zero keys produce uniform attention. Assign each physical page a
     # different V center so an incorrect stride, page ID or merge is visible.
-    heads, page, pages, context = 2, 128, 40, 65536
+    heads, page, pages = 2, 128, 40
     width = context // page
     group_rows = groups * query_tokens
     model = NovaKVDecode(context, batch, heads, groups, device, 1 / 16, batch_invariant)
@@ -54,6 +54,9 @@ def test_production_splits_and_padded_table(device, batch, groups, query_tokens,
     output_address = None
     for size in (0, 1023, 1024, 1025, 4095, 4096, 4097):
         starts = torch.arange(batch, dtype=torch.int32) * 129
+        if context > 262144:
+            # Exercise the last partial split without materializing a full dense prefix.
+            starts += 262144 - 4096
         ends = starts + size
         out, lse = model(query, mean, (key, value, scales), books, table, starts.to(device), ends.to(device))
         if output_address is None:

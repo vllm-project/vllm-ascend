@@ -7,7 +7,8 @@ The caller projects each query into the key basis and restores the result
 to the original value basis. All rows for one request see a common token
 interval. This covers single-token decode and the history portion of short
 prefill chunks. The caller computes attention over the current prefill
-chunk separately.
+chunk separately. For MTP verification, the caller expands each request
+into one row per token with a shared page table and a distinct causal end.
 
 ## Parameters
 
@@ -30,8 +31,9 @@ tokens per kernel page.
 
 ## Constraints
 
-- Use 1 to 32 requests, 1 to 6 query heads per KV head, at most 16 grouped
-  rows and at most 262,144 context tokens. Each request must have
+- Use up to the configured request capacity, 1 to 6 query heads per KV
+  head and at most 16 grouped rows. Both the request capacity and context
+  limit must fit in a positive INT32. Each request must have
   `0 <= start <= end <= max_tokens`. Empty intervals produce zero output
   and negative infinity for the log-sum-exp.
 - Use contiguous planes inside each page. Each page contains a positive
@@ -53,17 +55,23 @@ JIT instance for each key.
 
 Create the wrapper before memory profiling. It reserves FP16 queries, FP32
 bias, partials, log-sum-exp and outputs, and an INT32 table buffer through
-the worker workspace manager. The largest partial allocation is the maximum
-of `B × H × ceil(max_tokens / split_tokens) × 16 × 257 × 4` bytes over all
-supported batches. For context limits of at least 65,536, batches of four
-or more use 4,096-token splits. Batch-invariant mode uses that split at
-every batch for these long contexts. Other cases use 1,024-token splits.
+the worker workspace manager. Batches larger than 32 requests run in
+ordered slices of up to 32. The output and log-sum-exp cover the full batch.
+The slices reuse all other storage. For a slice of `S` requests the partial
+buffers need `S × H × ceil(max_tokens / split_tokens) × 16 × 257 × 4` bytes.
+The wrapper reserves the largest requirement across reachable slice sizes.
 
-Register all single-token graph buckets after KV binding. The registry
+For context limits of at least 65,536, batches of four or more use a base
+split width of 4,096 tokens. Batch-invariant mode uses that width at every
+batch size for these long contexts. Other cases start at 1,024 tokens.
+The wrapper increases the width in multiples of the base to keep the merge
+within 256 splits. All slices use the width selected for the full batch.
+
+Register decode and fixed-width verification buckets after KV binding. The registry
 compiles three stages without allocating tensors. Preparation specializes
-on B × H and G. The attention stage specializes on B, H, page shape and
+on S × H and G. The attention stage specializes on S, H, page shape and
 strides, compact table width, split count and width, and scale. Merge uses
-B × H, G and split count. Batch sizes fix the launch grid and scratch
+S × H, G and split count. Slice sizes fix the launch grid and scratch
 geometry. Sequence lengths, page IDs and token bounds vary on each replay.
 Short prefill is eager and can materialize extra G variants on first use.
 
@@ -80,10 +88,11 @@ The wrapper never allocates a dense copy of the full KV history.
 ## Test Cases
 
 The PR test compares against independently reconstructed dense attention
-during graph replay. The nightly test uses uniform attention with a
-different value for every page to check addressing, empty intervals,
-production split boundaries and short prefill. The CPU tests check
-workspace reuse, launch descriptors and invalid input rejection.
+during graph replay, including a 33-request batch. The nightly test uses
+uniform attention with a different value for every page to check addressing
+past token 262,144, empty intervals, production split boundaries and short
+prefill. The CPU tests check scratch reuse across three slices, launch
+descriptors and invalid input rejection.
 
 ```bash
 pytest -q tests/ut/model_executor/warmup/test_nova_kv_decode.py

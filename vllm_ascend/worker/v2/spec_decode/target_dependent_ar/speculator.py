@@ -51,6 +51,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import configure_nova_kv_draft
 from vllm_ascend.utils import model_supports_dcp, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -167,6 +168,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # V1 parity: swap in the draft model config after validation —
         # re-validating would reject the dense head (fine-grained TP is MoE-only).
         draft_config.model_config = self.draft_model_config
+        configure_nova_kv_draft(self.vllm_config, draft_config)
         # replace() used to re-run post_init's is_moe_model recompute; mirror it.
         draft_config.parallel_config.is_moe_model = self.draft_model_config.is_moe
         return draft_config
@@ -176,6 +178,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # Preserve upstream attention settings without mutating shared config.
         attn_config = copy(super().attn_vllm_config)
         attn_config.parallel_config = self.draft_vllm_config.parallel_config
+        configure_nova_kv_draft(self.vllm_config, attn_config)
         return attn_config
 
     # TODO: Remove this method once vllm-project/vllm#53458 or an
@@ -205,6 +208,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         target_config = self.vllm_config
         loading_config = copy(target_config)
         loading_config.parallel_config = self.draft_vllm_config.parallel_config
+        configure_nova_kv_draft(self.vllm_config, loading_config)
         self.vllm_config = loading_config
         try:
             # Upstream passes the draft ModelConfig separately to the loader,

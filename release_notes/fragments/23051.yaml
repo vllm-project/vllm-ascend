@@ -8,4 +8,5 @@ entries:
       codebooks under nova_kv/ in the local model directory.
       Both keys and values use four-dimensional vector quantization with
       independent FP16 codebooks. Historical tokens have no retained BF16
-      window. Supply v2 artifacts from offline calibration.
+      window. The backend supports asynchronous scheduling, FlashComm1
+      and fixed-width Qwen MTP with a separate BF16 draft cache.

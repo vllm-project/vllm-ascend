@@ -10,16 +10,18 @@ quantization for both K and V. Calibration changes no model weights.
 Use a dense Qwen3.5 text backbone (`qwen3_5_text`) on Ascend 950, BF16 activations,
 equal K/V head size 256 and one to six query heads per KV head. Use a block
 size divisible by 128. Compressed inference requires Model Runner V2,
-synchronous scheduling, PP1 and native Ascend TileLang for decode. The limits
-are 262,144 context tokens, 8,192 scheduled tokens per step and 32 requests.
-These are implementation bounds. The usable batch depends on available memory.
+PP1, Triton and Ascend TileLang. The worker plans decode workspace from
+the scheduler, graph buckets and MTP width. Actual capacity depends on
+model limits and available memory. Profile the intended configuration.
 
 Prefill and mixed batches run eagerly. Use eager execution or
 `FULL_DECODE_ONLY` for decode. Prefix caching reuses compressed pages.
 The target model's recurrent layers retain their native formats.
-Speculative decoding, including MTP, is unsupported in this implementation.
+Both synchronous and asynchronous scheduling are supported. On supported
+tensor-parallel Qwen models, enable FlashComm1 with the existing Ascend
+option `--additional-config '{"enable_flashcomm1":true}'`.
 
-KV transfer, context parallelism, FlashComm sequence parallelism, NZ KV layout,
+KV transfer, context parallelism, NZ KV layout, layer dtype overrides,
 cross-layer KV sharing, sliding windows, ALiBi, attention sinks and logits soft
 caps are unsupported. Do not combine this mode with other KV quantizers.
 
@@ -53,12 +55,12 @@ scalar-value or asymmetric artifacts before serving.
 vllm serve /models/Qwen3.5 \
   --tensor-parallel-size 2 --dtype bfloat16 --kv-cache-dtype nova_kv_2bit \
   --max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 8192 \
-  --block-size 128 --enable-prefix-caching --no-async-scheduling \
+  --block-size 128 --enable-prefix-caching --async-scheduling \
   --enable-chunked-prefill --enforce-eager
 ```
 
 Use `--kv-cache-dtype nova_kv_2bit` or `LLM(kv_cache_dtype="nova_kv_2bit", ...)`
-to enable compression on the native Ascend GQA backend. Place the v2 files
+to select the NOVA-KV GQA backend for the target layers. Place the v2 files
 and `artifact_manifest.json` in `<local-model>/nova_kv/` on every worker.
 Remove legacy NOVA-KV additional configuration from launch scripts.
 The loader checks the model configuration and per-layer digests. Legacy BF16
@@ -71,6 +73,24 @@ must match the weight methods, recipe SHA-256 and sampled shard fingerprint.
 This fingerprint detects accidental mix-ups and is not a full integrity check.
 Checkpoints requiring a second quantizer on the same KV cache are unsupported.
 Use native KV with the same weights for quality comparisons.
+
+## Qwen multi-token prediction
+
+For a checkpoint with one Qwen MTP module, add the following argument to
+the serve command. The shared Ascend metadata builder limits verification
+to 16 positions per request, including the original query.
+
+```bash
+--speculative-config '{"method":"mtp","num_speculative_tokens":3,"enable_adaptive_verification":false}'
+```
+
+The MTP head uses its own native BF16 cache. The target keeps its full
+attention history in compressed pages. The worker writes the candidate
+packets once and limits each verification query to its own causal prefix.
+With three draft tokens, a uniform batch of two requests needs eight
+verification rows. Graph capture uses fixed-width verification. Mixed
+batches use the actual per-request boundaries and device sequence lengths.
+Other speculative methods and adaptive verification are unsupported.
 
 ## Storage and execution
 
@@ -89,8 +109,9 @@ Decode writes the current packet before attending to it. TileLang reconstructs
 K/V tiles on chip and skips empty attention tiles. Negative write slots denote
 padding and do not write to the cache.
 
-Prefill may consume the current input chunk directly in BF16. The history is
-read from compressed pages in tiles of up to 8,192 tokens. The implementation
+Prefill consumes the current input chunk directly in BF16. Encoding,
+query processing and reads of compressed history use tiles of up to 8,192
+tokens. Each query tile can see all earlier keys in the current chunk. The implementation
 combines the historical and current contributions by log-sum-exp, including
 the key mean correction. Short chunks can use fused decode for the prefix.
 The current K/V packet is written synchronously on the attention stream.

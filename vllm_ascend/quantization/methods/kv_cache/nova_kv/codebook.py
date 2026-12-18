@@ -167,6 +167,34 @@ def weight_identity(directory: Path) -> dict:
     }
 
 
+def artifact_directory(model) -> Path:
+    model_dir = Path(model.model)
+    if not model_dir.is_dir():
+        raise ValueError("NOVA-KV requires a local model directory with nova_kv/ artifacts")
+    return model_dir / "nova_kv"
+
+
+def layer_filename(layer_id: int) -> str:
+    return f"layer_{layer_id:02d}.pt"
+
+
+def full_attention_layers(text) -> set[int]:
+    """The codebook directory and the registered GQA layers must cover the same layer IDs."""
+    types = getattr(text, "layer_types", None)
+    if types is None:
+        interval = getattr(text, "full_attention_interval", 4)
+        if interval < 1:
+            raise ValueError("Invalid NOVA-KV full_attention_interval")
+        layers = set(range(interval - 1, text.num_hidden_layers, interval))
+    else:
+        if len(types) != text.num_hidden_layers:
+            raise ValueError("NOVA-KV requires one layer type per hidden layer")
+        layers = {i for i, kind in enumerate(types) if kind == "full_attention"}
+    if not layers:
+        raise ValueError("NOVA-KV requires at least one full-attention layer")
+    return layers
+
+
 def validate_artifacts(model, directory: Path, expected: set[str]) -> None:
     if not directory.is_dir():
         raise ValueError(f"NOVA-KV artifact directory does not exist: {directory}")
@@ -205,3 +233,8 @@ def validate_artifacts(model, directory: Path, expected: set[str]) -> None:
             or info.get("sha256") != hashlib.sha256((directory / name).read_bytes()).hexdigest()
         ):
             raise ValueError(f"NOVA-KV checksum mismatch for {directory / name}")
+
+
+def validate_model_codebooks(model) -> None:
+    expected = {layer_filename(i) for i in full_attention_layers(model.hf_text_config)}
+    validate_artifacts(model, artifact_directory(model), expected)

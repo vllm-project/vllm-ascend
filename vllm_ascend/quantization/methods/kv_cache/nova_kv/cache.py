@@ -2,7 +2,6 @@
 """Physical layout of the NOVA-KV dual-vector GQA cache."""
 
 from dataclasses import dataclass, fields
-from typing import ClassVar
 
 import torch
 from vllm.v1.kv_cache_interface import KVCacheSpec
@@ -19,11 +18,6 @@ SLOT_BYTES = 2 * NUM_GROUPS + 2 * _SCALE_LANES
 
 @dataclass(frozen=True, kw_only=True)
 class NovaKVGQACacheSpec(AscendPackedAttentionSpec):
-    # Keep the compressed page size in hybrid groups. The unified allocator
-    # cannot build the three strided views used by the GQA kernels.
-    align_kv_cache_with_mamba: ClassVar[bool] = False
-    supports_unified_kv_cache: ClassVar[bool] = False
-
     @classmethod
     def from_spec(cls, spec: FullAttentionSpec) -> "NovaKVGQACacheSpec":
         if spec.head_size != HEAD_DIM or spec.head_size_v != HEAD_DIM or spec.state_content_bytes is not None:

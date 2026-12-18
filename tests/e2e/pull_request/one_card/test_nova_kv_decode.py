@@ -58,7 +58,7 @@ def workspace():
         reset_workspace_manager()
 
 
-@pytest.mark.parametrize("batch,heads,padded", [(1, 2, False), (4, 2, True)])
+@pytest.mark.parametrize("batch,heads,padded", [(1, 2, False), (4, 2, True), (33, 2, True)])
 def test_paged_attention_and_dynamic_graph_replay(workspace, batch, heads, padded):
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 
@@ -110,7 +110,7 @@ def test_paged_attention_and_dynamic_graph_replay(workspace, batch, heads, padde
         ends.fill_(end)
         if end == 0:
             starts.zero_()
-        elif batch == 4:
+        elif batch == 4 or (batch > 32 and end != 700):
             ends[-1] = 64
         graph.replay()
         torch.npu.synchronize()

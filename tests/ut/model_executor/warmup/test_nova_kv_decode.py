@@ -88,3 +88,51 @@ class TestNovaKVDecode(unittest.TestCase):
         overlapping = torch.empty_strided((2, 2, 3, 128), (64, 384, 128, 1), dtype=torch.bfloat16)
         with self.assertRaisesRegex(ValueError, "contiguous planes"):
             work.register_warmup((*self.views[:2], overlapping), (1,))
+
+    def test_large_batch_reuses_warmed_launches_and_keeps_each_result(self):
+        batch, heads, groups = 65, 2, 6
+        work = decode.NovaKVDecode(65536, batch, heads, groups, self.device, 1 / 16)
+        with patch.object(work.jit, "register_warmup") as register:
+            work.register_warmup(self.views, (1, 32, 33, batch))
+            warmed = register.call_args.args[0]
+
+        ids = torch.arange(batch, dtype=torch.int32)
+        query = ids.float().view(batch, 1, 1, 1).expand(batch, heads, groups, 256).contiguous()
+        mean = query[..., 0].contiguous()
+        table = ids[:, None].expand(-1, 513).contiguous()[:, :512]
+        launches = []
+
+        def run(key, args):
+            self.assertIn(key, warmed)
+            if isinstance(key, decode._PrepareKey):
+                q, _, padded, _ = args
+                padded[:, :groups].copy_(q)
+            elif isinstance(key, decode._AttentionKey):
+                q, _, _, _, _, _, pages, starts, ends, partial, _ = args
+                self.assertTrue(pages.is_contiguous())
+                self.assertTrue(torch.equal(pages[:, 0], starts))
+                self.assertTrue(torch.equal(ends, starts + 1))
+                self.assertTrue(torch.equal(q[::heads, 0, 0].int(), starts))
+                partial[:, 0, :groups].copy_(q[:, :groups])
+                launches.append((key.batch, key.split_tokens, partial.data_ptr()))
+            else:
+                partial, _, out, lse = args
+                out.copy_(partial[:, 0, :groups])
+                lse.copy_(out[..., 0])
+
+        with patch.object(work, "jit", run):
+            output, lse = work(query, mean, self.views, self.books, table, ids, ids + 1)
+        self.assertTrue(torch.equal(output, query))
+        self.assertTrue(torch.equal(lse, mean))
+        self.assertEqual([(n, width) for n, width, _ in launches], [(32, 4096), (32, 4096), (1, 4096)])
+        self.assertEqual(len({address for _, _, address in launches}), 1)
+
+    def test_long_context_limits_merge_storage_and_checks_token_index_width(self):
+        work = decode.NovaKVDecode(2**20 + 1, 1, 2, 6, self.device, 1 / 16)
+        layout = work._layout(self.views)
+        _, _, attention, _ = next(work._launches(1, 6, layout))
+        self.assertLessEqual(attention.splits, 256)
+        self.assertEqual(attention.split_tokens % 128, 0)
+        self.assertGreaterEqual(attention.split_tokens * attention.splits, work.max_tokens)
+        with self.assertRaisesRegex(ValueError, "context length"):
+            decode.NovaKVDecode(2**31, 1, 2, 6, self.device, 1 / 16)

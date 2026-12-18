@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE, is_nova_kv
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE, configure_nova_kv_draft, is_nova_kv
 from vllm_ascend.quantization.methods.kv_cache.nova_kv import config as nova_config
 from vllm_ascend.quantization.methods.kv_cache.nova_kv.codebook import weight_identity
 
@@ -16,7 +16,6 @@ from vllm_ascend.quantization.methods.kv_cache.nova_kv.codebook import weight_id
 def config(tmp_path, monkeypatch):
     monkeypatch.setattr(nova_config, "HAS_TRITON", True)
     monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang", SimpleNamespace(HAS_TILELANG=True))
-    monkeypatch.setattr(nova_config, "enable_sp", lambda config: False)
     monkeypatch.setattr(nova_config, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda cap: True))
     (tmp_path / "nova_kv").mkdir()
     (tmp_path / "nova_kv/layer_01.pt").write_bytes(b"example")
@@ -55,17 +54,13 @@ def config(tmp_path, monkeypatch):
     )
 
 
-@pytest.mark.parametrize(
-    "v2,batch,length,tokens",
-    [(False, 4, 91024, 8192), (True, 33, 91024, 8192), (True, 4, 262145, 8192), (True, 4, 91024, 8193)],
-)
-def test_unsupported_configuration(config, v2, batch, length, tokens):
-    config.use_v2_model_runner = v2
-    config.scheduler_config.max_num_seqs = batch
-    config.scheduler_config.max_num_batched_tokens = tokens
-    config.model_config.max_model_len = length
-    with pytest.raises(ValueError, match="NOVA-KV"):
-        nova_config.validate_nova_kv(config)
+def test_scheduler_drives_capacity(config):
+    config.scheduler_config.async_scheduling = True
+    config.scheduler_config.max_num_seqs = 65
+    config.scheduler_config.max_num_batched_tokens = 16384
+    config.model_config.max_model_len = 262145
+    config.additional_config["enable_flashcomm1"] = True
+    nova_config.validate_nova_kv(config)
 
 
 @pytest.mark.parametrize("dtype", ["auto", "bfloat16", "turboquant_4bit_nc"])
@@ -124,9 +119,9 @@ def test_no_second_attention_quantizer(config, flag):
         nova_config.validate_nova_kv(config)
 
 
-@pytest.mark.parametrize("method", ["mtp", "ngram"])
-def test_no_speculative_decoding(config, method):
-    config.speculative_config = SimpleNamespace(method=method)
+@pytest.mark.parametrize("method,dtype", [("mtp", "int8"), ("ngram", None)])
+def test_invalid_speculative_decoding(config, method, dtype):
+    config.speculative_config = SimpleNamespace(method=method, kv_cache_dtype=dtype)
     with pytest.raises(ValueError, match="speculative decoding"):
         nova_config.validate_nova_kv(config)
 
@@ -137,8 +132,8 @@ def test_decode_capture_uses_resolved_buckets(config):
     # Eager execution ignores graph sizes.
     nova_config.validate_nova_kv(config)
     compilation.cudagraph_mode.name = "FULL_DECODE_ONLY"
-    with pytest.raises(ValueError, match="capture sizes"):
-        nova_config.validate_nova_kv(config)
+    nova_config.validate_nova_kv(config)
+    assert nova_config.decode_capture_sizes(config) == (1, 64)
     compilation.decode_cudagraph_capture_request_sizes = [1, 4, 32]
     nova_config.validate_nova_kv(config)
     assert nova_config.decode_capture_sizes(config) == (1, 4, 32)
@@ -208,4 +203,44 @@ def test_full_attention_layer_coverage(config):
     text.full_attention_interval = 2
     text.num_hidden_layers = 4
     with pytest.raises(ValueError, match="missing.*layer_03.pt"):
+        nova_config.validate_nova_kv(config)
+
+
+def test_mtp_keeps_target_cache_independent(config):
+    spec = config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=3, kv_cache_dtype=None)
+    nova_config.validate_nova_kv(config)
+    assert nova_config.verification_width(config) == 4
+    config.compilation_config.cudagraph_mode.name = "FULL_DECODE_ONLY"
+    config.compilation_config.cudagraph_capture_sizes = [1, 4, 5, 16]
+    assert nova_config.decode_capture_sizes(config) == (1, 2, 4)
+    config.compilation_config.decode_cudagraph_capture_request_sizes = []
+    assert nova_config.decode_capture_sizes(config) == ()
+    draft = SimpleNamespace(cache_config=config.cache_config)
+    configure_nova_kv_draft(config, draft)
+    assert is_nova_kv(config)
+    assert draft.cache_config.cache_dtype == "bfloat16"
+    assert draft.cache_config is not config.cache_config
+    spec.enable_adaptive_verification = True
+    with pytest.raises(ValueError, match="fixed-width"):
+        nova_config.validate_nova_kv(config)
+
+
+def test_non_nova_draft_is_untouched(config):
+    config.cache_config.cache_dtype = "auto"
+    draft = SimpleNamespace(cache_config=config.cache_config)
+    configure_nova_kv_draft(config, draft)
+    assert draft.cache_config is config.cache_config
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"num_speculative_tokens_per_batch_size": [(1, 4, 2)]},
+        {"prefill_skip_draft_verification": True},
+        {"use_multi_module_mtp": lambda: True},
+    ],
+)
+def test_mtp_rejects_incompatible_draft_layout(config, overrides):
+    config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=3, **overrides)
+    with pytest.raises(ValueError, match="MTP"):
         nova_config.validate_nova_kv(config)

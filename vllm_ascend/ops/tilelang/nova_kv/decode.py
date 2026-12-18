@@ -13,11 +13,14 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
-from vllm_ascend.quantization.methods.kv_cache.nova_kv import DECODE_QUERY_TILE, MAX_CONTEXT_TOKENS, MAX_DECODE_REQUESTS
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import DECODE_QUERY_TILE
 
 _TILE = DECODE_QUERY_TILE
 _DIM = 256
 _MIN_PAGE = 128
+# Bound JIT variants and partial storage independently of scheduler limits.
+_REQUESTS_PER_LAUNCH = 32
+_MAX_SPLITS = 256
 
 
 @dataclass(frozen=True)
@@ -165,9 +168,9 @@ class NovaKVDecode:
             from tilelang.ascend.language import simd  # noqa: F401
         except ImportError as exc:
             raise RuntimeError("NOVA-KV requires TileLang with the Ascend SIMD dialect") from exc
-        if heads < 1 or not 1 <= groups <= 6 or not 1 <= max_batch <= MAX_DECODE_REQUESTS:
+        if heads < 1 or not 1 <= groups <= 6 or not 1 <= max_batch <= torch.iinfo(torch.int32).max:
             raise ValueError("Invalid NOVA-KV per-rank head geometry or request capacity")
-        if not 1 <= max_tokens <= MAX_CONTEXT_TOKENS or not math.isfinite(scale) or scale <= 0:
+        if not 1 <= max_tokens <= torch.iinfo(torch.int32).max or not math.isfinite(scale) or scale <= 0:
             raise ValueError("Invalid NOVA-KV context length or attention scale")
         self.max_tokens = max_tokens
         self.max_batch = max_batch
@@ -177,31 +180,37 @@ class NovaKVDecode:
         self.scale = scale
         self.batch_invariant = batch_invariant
         self.jit = _DecodeJit()
-        # The split width changes at batch four. Reserve the largest reachable
-        # partial buffer before profiling, including smaller batch buckets.
+        # Only final results survive the next launch. The split width can
+        # change at batch four, so smaller batches also affect peak scratch.
+        self._launch_capacity = min(max_batch, _REQUESTS_PER_LAUNCH)
         self._max_partials = max(
-            batch * math.ceil(max_tokens / self._split_tokens(batch)) for batch in range(1, max_batch + 1)
+            batch * math.ceil(max_tokens / self._split_tokens(batch)) for batch in range(1, self._launch_capacity + 1)
         )
         self._workspace()
 
     def _split_tokens(self, batch: int) -> int:
         # Split boundaries determine FP16 probability rescaling and FP32
         # reduction order. Use one width across batch-invariant executions.
-        return 4096 if self.max_tokens >= 65536 and (batch >= 4 or self.batch_invariant) else 1024
+        width = 4096 if self.max_tokens >= 65536 and (batch >= 4 or self.batch_invariant) else 1024
+        # For long contexts widen the split in whole tiles to bound the merge.
+        return width * math.ceil(self.max_tokens / (_MAX_SPLITS * width))
 
     def _workspace(self):
         def allocate():
-            rows = self.max_batch * self.heads * _TILE
+            rows = self._launch_capacity * self.heads * _TILE
+            output_rows = self.max_batch * self.heads * _TILE
             partials = self._max_partials * self.heads * _TILE
             return (
                 torch.empty((rows, _DIM), dtype=torch.float16, device=self.device),
                 torch.empty(rows, dtype=torch.float32, device=self.device),
                 torch.empty((partials, _DIM), dtype=torch.float32, device=self.device),
                 torch.empty(partials, dtype=torch.float32, device=self.device),
-                torch.empty((rows, _DIM), dtype=torch.float32, device=self.device),
-                torch.empty(rows, dtype=torch.float32, device=self.device),
+                torch.empty((output_rows, _DIM), dtype=torch.float32, device=self.device),
+                torch.empty(output_rows, dtype=torch.float32, device=self.device),
                 torch.empty(
-                    self.max_batch * math.ceil(self.max_tokens / _MIN_PAGE), dtype=torch.int32, device=self.device
+                    self._launch_capacity * math.ceil(self.max_tokens / _MIN_PAGE),
+                    dtype=torch.int32,
+                    device=self.device,
                 ),
             )
 
@@ -229,24 +238,31 @@ class NovaKVDecode:
             raise ValueError("NOVA-KV decode requires contiguous planes within each padded page")
         return _Layout(pages, page, key.stride(0), scales.stride(0), math.ceil(self.max_tokens / page))
 
-    def _keys(self, batch: int, groups: int, layout: _Layout):
+    def _launches(self, batch: int, groups: int, layout: _Layout):
         if not 1 <= batch <= self.max_batch or not 1 <= groups <= _TILE:
             raise ValueError("NOVA-KV decode exceeds the reserved batch or grouped query capacity")
         split_tokens = self._split_tokens(batch)
         splits = math.ceil(self.max_tokens / split_tokens)
-        rows = batch * self.heads
-        return (
-            _PrepareKey(rows, groups),
-            _AttentionKey(batch, self.heads, layout, splits, split_tokens, self.scale),
-            _MergeKey(rows, groups, splits),
-        )
+        # The last slice uses the same reduction order as the full batch.
+        for start in range(0, batch, _REQUESTS_PER_LAUNCH):
+            size = min(batch - start, _REQUESTS_PER_LAUNCH)
+            rows = size * self.heads
+            yield (
+                start,
+                _PrepareKey(rows, groups),
+                _AttentionKey(size, self.heads, layout, splits, split_tokens, self.scale),
+                _MergeKey(rows, groups, splits),
+            )
 
     def register_warmup(self, views, capture_sizes: Iterable[int]) -> None:
         """Register after cache binding in the runner's active registry window."""
         layout = self._layout(views)
-        keys = tuple(key for size in capture_sizes for key in self._keys(size, self.groups, layout))
+        keys = []
+        for size in capture_sizes:
+            for _, prepare, attention, merge in self._launches(size, self.groups, layout):
+                keys.extend((prepare, attention, merge))
         if keys:
-            self.jit.register_warmup(keys)
+            self.jit.register_warmup(tuple(dict.fromkeys(keys)))
 
     def __call__(self, query, mean, views, books, table, starts, ends):
         layout = self._layout(views)
@@ -255,7 +271,6 @@ class NovaKVDecode:
         if query.dtype != torch.float32 or mean.dtype != torch.float32:
             raise ValueError("NOVA-KV projected queries and means must use FP32")
         batch, heads, groups, _ = query.shape
-        prepare, attention, merge = self._keys(batch, groups, layout)
         if books.shape != (2 * heads, 64, 256, 4) or books.dtype != torch.float16:
             raise ValueError("Expected concatenated FP16 NOVA-KV centers")
         if (
@@ -272,21 +287,27 @@ class NovaKVDecode:
         if not all(x.is_contiguous() for x in (query, mean, books, starts, ends)):
             raise ValueError("NOVA-KV requires contiguous projected queries, means, codebooks and bounds")
 
-        rows = batch * heads
-        splits = attention.splits
-        q, bias, partial, partial_lse, output, lse, compact = self._workspace()
-        # The scheduler can pad table rows. Normalize to the same compact
-        # shape used by warmup without specializing on scheduler padding.
+        q_buf, bias_buf, partial_buf, partial_lse_buf, output, lse, compact = self._workspace()
         width = layout.table_width
-        if table.shape[1] != width or table.stride() != (width, 1):
-            table = compact[: batch * width].view(batch, width).copy_(table[:, :width])
-        q = q[: rows * _TILE].view(rows, _TILE, _DIM)
-        bias = bias[: rows * _TILE].view(rows, _TILE)
-        partial = partial[: rows * splits * _TILE].view(rows, splits, _TILE, _DIM)
-        partial_lse = partial_lse[: rows * splits * _TILE].view(rows, splits, _TILE)
-        output = output[: rows * groups].view(rows, groups, _DIM)
-        lse = lse[: rows * groups].view(rows, groups)
-        self.jit(prepare, (query.view(rows, groups, _DIM), mean.view(rows, groups), q, bias))
-        self.jit(attention, (q, bias, *views, books.view(-1), table, starts, ends, partial, partial_lse.view(-1)))
-        self.jit(merge, (partial, partial_lse, output, lse))
-        return output.view_as(query), lse.view_as(mean)
+        for start, prepare, attention, merge in self._launches(batch, groups, layout):
+            rows, splits = prepare.rows, attention.splits
+            requests = slice(start, start + attention.batch)
+            # Normalize padded table rows to the same compact stride used by warmup.
+            pages = table[requests, :width]
+            if pages.stride() != (width, 1):
+                pages = compact[: attention.batch * width].view(attention.batch, width).copy_(pages)
+            q = q_buf[: rows * _TILE].view(rows, _TILE, _DIM)
+            bias = bias_buf[: rows * _TILE].view(rows, _TILE)
+            partial = partial_buf[: rows * splits * _TILE].view(rows, splits, _TILE, _DIM)
+            partial_lse = partial_lse_buf[: rows * splits * _TILE]
+            result = slice(start * heads * groups, (start * heads + rows) * groups)
+            out = output[result].view(rows, groups, _DIM)
+            norm = lse[result].view(rows, groups)
+            self.jit(prepare, (query[requests].view(rows, groups, _DIM), mean[requests].view(rows, groups), q, bias))
+            self.jit(
+                attention,
+                (q, bias, *views, books.view(-1), pages, starts[requests], ends[requests], partial, partial_lse),
+            )
+            self.jit(merge, (partial, partial_lse.view(rows, splits, _TILE), out, norm))
+        count = batch * heads * groups
+        return output[:count].view_as(query), lse[:count].view_as(mean)
