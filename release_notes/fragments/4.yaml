@@ -1,0 +1,11 @@
+pr: 4
+entries:
+  - category: feature
+    text: >-
+      Select `EMoonCakeStoreConnector` on the encoder and prefill services to
+      transfer multimodal embeddings through Mooncake Store. Compatible proxies
+      can use the returned `ec_transfer_params` to avoid repeating image preprocessing.
+  - category: bugfix
+    text: >-
+      Fixed non-contiguous KV cache errors in fused attention and honored
+      `local_buffer_size` when the independent Store transfer engine contributes memory.
