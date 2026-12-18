@@ -181,6 +181,57 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
     ]
 
 
+def test_collect_global_load_stats_handles_different_expert_counts(monkeypatch):
+    """The draft model can have fewer logical experts than the target model."""
+    device_group = object()
+    monkeypatch.setattr(
+        state_module,
+        "get_eplb_group",
+        lambda: SimpleNamespace(cpu_group=object(), device_group=device_group),
+    )
+
+    # Two ranks hold identical stats, so the reduced result is twice the local one.
+    def sum_over_ranks(tensor, group):
+        if group is device_group:
+            tensor.mul_(2)
+
+    all_reduce = MagicMock(side_effect=sum_over_ranks)
+    monkeypatch.setattr(state_module, "all_reduce", all_reduce)
+    target_window = torch.tensor([[[1.0, 2.0, 3.0, 4.0]], [[5.0, 6.0, 7.0, 8.0]]])
+    draft_window = torch.tensor([[[10.0, 20.0]], [[30.0, 40.0]]])
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.policy = _custom_policy()
+    state.model_states = {
+        "target": _model_state(
+            model=SimpleNamespace(num_logical_experts=4),
+            physical_to_logical_map=torch.tensor([[0, 1, 2, 3]]),
+            expert_load_window=target_window,
+        ),
+        "draft": _model_state(
+            model=SimpleNamespace(num_logical_experts=2),
+            physical_to_logical_map=torch.tensor([[1, 0]]),
+            expert_load_window=draft_window,
+        ),
+    }
+    state.expert_load_window_size = 2
+    state._local_load_collection_mask = torch.tensor([1, 1])
+    state._physical_load_sample_slots = torch.tensor([0, 1])
+    state._num_recorded_load_steps = 2
+    state._load_stats_window_start_index = 0
+
+    result = state.collect_global_load_stats()
+
+    assert result is not None
+    reduced = next(call.args[0] for call in all_reduce.call_args_list if call.kwargs["group"] is device_group)
+    # Models with different expert counts only share a reduction if each of them
+    # contributes a flat chunk.
+    assert reduced.dim() == 1
+    assert reduced.numel() == target_window.numel() + draft_window.numel()
+    torch.testing.assert_close(result["target"].values, 2 * target_window)
+    # Physical slot 0 of the draft maps to logical expert 1, slot 1 to expert 0.
+    torch.testing.assert_close(result["draft"].values, 2 * torch.tensor([[[20.0, 10.0]], [[40.0, 30.0]]]))
+
+
 def test_maps_aggregated_physical_stats_to_logical():
     model_state = _model_state(
         model=SimpleNamespace(num_logical_experts=2),
