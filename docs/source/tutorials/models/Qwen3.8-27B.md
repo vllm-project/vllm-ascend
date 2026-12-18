@@ -482,7 +482,7 @@ vllm serve "${MODEL_PATH}" \
     --max-model-len 262144 \
     --max-num-batched-tokens 66000 \
     --max-num-seqs 8 \
-    --gpu-memory-utilization 0.85 \
+    --gpu-memory-utilization 0.9 \
     --dtype bfloat16 \
     --enforce-eager \
     --no-enable-prefix-caching \
@@ -556,7 +556,7 @@ vllm serve "${MODEL_PATH}" \
     --max-num-seqs 32 \
     --gpu-memory-utilization 0.90 \
     --dtype bfloat16 \
-    --compilation-config '{"cudagraph_capture_sizes": [4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128], "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --no-enable-prefix-caching \
     --trust-remote-code \
     --distributed-executor-backend mp \
@@ -615,7 +615,7 @@ The P:D group ratio and the parameter values in the two scripts should be adapte
 - The FLA AscendC prefill kernel for the linear-attention layers is enabled automatically on hardware profiles that support it, so no extra configuration is needed for prefill throughput.
 - `HCCL_OP_EXPANSION_MODE="AIV"` is set only on Decode. Do not export it (directly or through a shared terminal) when launching Prefill; long-input prefill slows down with AIV.
 - Keep `--served-model-name`, the checkpoint, and the MTP `method`/`num_speculative_tokens` identical on P and D; change them only together.
-- On Decode, the `cudagraph_capture_sizes` are coupled to MTP: with `num_speculative_tokens = N`, each capture size must be a multiple of `N + 1` (the example uses `4`-multiples for `num_speculative_tokens = 3`). If you change `num_speculative_tokens` or disable MTP, regenerate the list accordingly (e.g., `N = 4` → `5, 10, 15, ...`); otherwise the actual decode batch size cannot hit a captured graph, aclgraph silently falls back to eager, and TPOT degrades.
+- On Decode, the `cudagraph_capture_sizes` are coupled to MTP: with `num_speculative_tokens = N`, each capture size must be a multiple of `N + 1`. The default capture sizes follow this rule automatically; only when overriding them explicitly, regenerate the list accordingly (e.g., `N = 4` → `5, 10, 15, ...`) — otherwise the actual decode batch size cannot hit a captured graph, aclgraph silently falls back to eager, and TPOT degrades.
 - `engine_id` must be unique across all services in the same PD cluster. Each service must also use its own HTTP port and Mooncake KV port.
 - If multiple PD deployments run on the same host, stagger their HTTP and Mooncake KV ports.
 
