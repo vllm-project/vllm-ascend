@@ -153,9 +153,11 @@ class AscendDecoderReplayLayers:
                 if self.num_padded_rows is not None:
                     buffer[rows.numel() : self.num_padded_rows].zero_()
             replay_states: list[torch.Tensor | None] = []
-            if self.run_graph is not None and len(states) <= 4:
+            if self.run_graph is not None and len(states) == 4 and states[3] is not None:
                 # The graph reads its inputs from the bucket's static buffers,
                 # so gather them straight there instead of allocating them.
+                # A None input_ids is not the same as the zero-filled buffer the
+                # graph was captured with, so that step keeps the eager path.
                 # The bucket is the width the replay metadata was built at, not
                 # the kept-row count: an untrimmed break fills only the real
                 # rows, so recomputing the bucket from them would pick a

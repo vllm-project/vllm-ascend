@@ -424,6 +424,7 @@ def test_trim_threshold_gate_excludes_prefill_context_parallelism(pcp_size, expe
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
     state = SimpleNamespace(
+        model=SimpleNamespace(requires_raw_input_tokens=True),
         vllm_config=SimpleNamespace(
             compilation_config=SimpleNamespace(
                 cudagraph_decoder_replay=True,
@@ -439,7 +440,7 @@ def test_trim_threshold_gate_excludes_prefill_context_parallelism(pcp_size, expe
             ),
             lora_config=None,
             model_config=SimpleNamespace(enable_prompt_embeds=False),
-        )
+        ),
     )
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
@@ -451,6 +452,7 @@ def test_trim_threshold_gate_excludes_prefill_context_parallelism(pcp_size, expe
 def _gate_state(**overrides):
     state = SimpleNamespace(
         max_num_reqs=16,
+        model=SimpleNamespace(requires_raw_input_tokens=True),
         vllm_config=SimpleNamespace(
             compilation_config=SimpleNamespace(
                 cudagraph_decoder_replay=True,
@@ -508,7 +510,7 @@ def test_trim_threshold_gate_requires_capturable_engram_lookups(capturable, expe
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
     inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
-    state = _gate_state(model=SimpleNamespace(model=inner))
+    state = _gate_state(model=SimpleNamespace(model=inner, requires_raw_input_tokens=True))
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     AscendModelState._initialize_replay_trim_threshold(state, layers)
@@ -522,7 +524,13 @@ def test_trim_threshold_gate_reads_engram_state_from_the_inner_model():
     # The outer CausalLM wrapper has no `has_engram` attribute; a missing read
     # would silently treat an uncapturable Engram producer as capturable.
     inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: False)
-    state = _gate_state(model=SimpleNamespace(model=inner, supports_engram_graph_producer=False))
+    state = _gate_state(
+        model=SimpleNamespace(
+            model=inner,
+            supports_engram_graph_producer=False,
+            requires_raw_input_tokens=True,
+        )
+    )
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     AscendModelState._initialize_replay_trim_threshold(state, layers)
@@ -535,6 +543,7 @@ def test_trim_threshold_gate_excludes_data_parallelism(dp_size, expected):
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
     state = SimpleNamespace(
+        model=SimpleNamespace(requires_raw_input_tokens=True),
         vllm_config=SimpleNamespace(
             compilation_config=SimpleNamespace(
                 cudagraph_decoder_replay=True,
@@ -550,7 +559,7 @@ def test_trim_threshold_gate_excludes_data_parallelism(dp_size, expected):
             ),
             lora_config=None,
             model_config=SimpleNamespace(enable_prompt_embeds=False),
-        )
+        ),
     )
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
@@ -601,6 +610,7 @@ def test_trim_threshold_must_exceed_the_replay_window():
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
     state = SimpleNamespace(
+        model=SimpleNamespace(requires_raw_input_tokens=True),
         vllm_config=SimpleNamespace(
             compilation_config=SimpleNamespace(
                 cudagraph_decoder_replay=True,
@@ -616,7 +626,7 @@ def test_trim_threshold_must_exceed_the_replay_window():
             scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
             lora_config=None,
             model_config=SimpleNamespace(enable_prompt_embeds=False),
-        )
+        ),
     )
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
@@ -719,3 +729,43 @@ def test_capture_inner_cudagraphs_keeps_graphs_for_steps_beyond_the_capture_rang
 
     manager_class.assert_called_once()
     assert state.decoder_replay_state.graphs is manager_class.return_value
+
+
+def test_trim_threshold_gate_requires_raw_input_tokens():
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    # Without the declaration the runner may pass input_ids=None (e.g. non-first
+    # PP ranks); the replay graph's fixed input_ids buffer must not stand in.
+    for model in (SimpleNamespace(requires_raw_input_tokens=False), SimpleNamespace()):
+        state = _gate_state(model=model)
+        layers = SimpleNamespace(window=128, trim_threshold=None)
+
+        AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+        assert layers.trim_threshold is None
+
+
+def test_replay_graph_is_not_used_without_input_ids():
+    from unittest.mock import Mock
+
+    calls = []
+
+    def run_layers(hidden, pre_mix, positions, input_ids):
+        calls.append(input_ids)
+        return hidden + 1, pre_mix + 2
+
+    replay = replay_mod.AscendDecoderReplayLayers(2, run_layers, [])
+    replay.context_factory = nullcontext
+    replay.rows = torch.tensor([0, 1])
+    replay.num_actual_rows = 2
+    replay.num_padded_rows = 2
+    replay.run_graph = Mock()
+    hidden = torch.zeros(2, 2)
+    pre_mix = torch.zeros(2, 1)
+    positions = torch.arange(2)
+
+    outputs = replay._run_replay((hidden, pre_mix, positions, None))
+
+    replay.run_graph.assert_not_called()
+    assert calls == [None]
+    torch.testing.assert_close(outputs[0], torch.ones(2, 2))

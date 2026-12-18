@@ -251,6 +251,12 @@ class AscendModelState(DefaultModelState):
 
         An Engram lookup producer that cannot be captured would be read stale by
         a PIECEWISE replay, so those configurations are excluded too.
+
+        The replay graph captures an `input_ids` buffer; a None input id is not
+        equivalent to a zero-filled one for token-id based routing. The runner
+        only keeps raw input ids on non-first PP ranks (and when inputs_embeds
+        are supplied) when the model declares `requires_raw_input_tokens`, so
+        require that declaration instead of restricting PP to the first rank.
         """
         from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
         from vllm_ascend.models.deepseek_v41.decoder_replay_layers import supports_replay_graph_mode
@@ -294,6 +300,7 @@ class AscendModelState(DefaultModelState):
             or parallel.data_parallel_size > 1
             or ep_capture_unsafe
             or engram_uncapturable
+            or not bool(getattr(model, "requires_raw_input_tokens", False))
             or self.vllm_config.lora_config is not None
             or self.vllm_config.model_config.enable_prompt_embeds
         ):
