@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import regex as re
+
 from tests.e2e.common.kv_pool.config import (
     MemcacheKVPoolConfig,
     MooncakeKVPoolConfig,

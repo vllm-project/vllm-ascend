@@ -16,6 +16,8 @@ import psutil
 import pytest
 import requests
 import vllm
+from vllm.utils.network_utils import get_ip
+
 from tests.e2e.common.glm53flash_comm_res import prepare_comm_resources
 from tests.e2e.common.multi_node.utils import get_net_interface
 from tests.e2e.common.single_node.kv_pool_runtime import (
@@ -51,7 +53,6 @@ from tools.profiling.capture import (
     configure_profiler_command,
     profile_root,
 )
-from vllm.utils.network_utils import get_ip
 from vllm_ascend.device.device_config import is_950
 
 if TYPE_CHECKING:
