@@ -307,38 +307,42 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         return fp4_semantic_nz() if cls._is_situ(layer) else fp4_packed_nz()
 
     @staticmethod
-    def _prepare_batched_weight(param: torch.nn.Parameter, spec: NzCastSpec, *, semantic: bool = False) -> None:
-        """Keep a stable packed NZ destination and build the operator view once."""
-        weight = param.data
-        packed = spec.cast(weight.view(torch.float4_e2m1fn_x2) if semantic else weight)
-        if hasattr(param, "_mxfp4_nz"):
-            # Direct reload has just overwritten the allocation in ND order.
-            # The cast must complete out of place before the full NZ copy.
-            nz = param._mxfp4_nz
-            if nz.data_ptr() != weight.data_ptr():
+    def _make_direct_reload_view(checkpoint: torch.Tensor, nz_weight: torch.Tensor) -> torch.Tensor:
+        nz_storage = nz_weight.untyped_storage()
+        if not checkpoint.is_contiguous() or nz_weight.storage_offset() or nz_storage.nbytes() < checkpoint.nbytes:
+            raise RuntimeError("Invalid MXFP4 expert storage for direct reload")
+
+        # On Ascend 950, shard writes need a separate ND descriptor over the same bytes.
+        reload_view = checkpoint.new_empty(0).set_(
+            nz_storage[: checkpoint.nbytes], 0, checkpoint.shape, checkpoint.stride()
+        )
+        if reload_view.data_ptr() != nz_weight.data_ptr() or is_internal_npu_format(reload_view):
+            raise RuntimeError("MXFP4 direct reload requires a shared ND checkpoint view")
+        return reload_view
+
+    @classmethod
+    def _prepare_batched_weight(cls, weight: torch.nn.Parameter, *, use_fp4_dtype: bool = False) -> None:
+        """Keep layerwise copies contiguous and reuse the captured NZ buffer on direct reload."""
+        checkpoint = weight.data
+        if use_fp4_dtype:
+            nz_weight = fp4_semantic_nz().cast(checkpoint.view(torch.float4_e2m1fn_x2))
+        else:
+            nz_weight = fp4_packed_nz().cast(checkpoint)
+
+        reload_target = getattr(weight, "_mxfp4_nz", None)
+        if reload_target is not None:
+            if reload_target.data_ptr() != checkpoint.data_ptr():
                 raise RuntimeError("MXFP4 direct reload lost the captured expert weight storage")
-            nz.copy_(packed)
+            reload_target.copy_(nz_weight)
             return
 
-        if hasattr(param, "_ckpt"):
-            # Direct loaders write individual ND expert slices. On Ascend 950
-            # they cannot copy into an NZ view, even when it is contiguous.
-            # A storage slice gives the loader its own ND descriptor over the
-            # same bytes. Only a full reload may write this alias. Inference
-            # always reads the NZ descriptor, never the checkpoint alias.
-            storage = packed.untyped_storage()
-            if not weight.is_contiguous() or packed.storage_offset() or storage.nbytes() < weight.nbytes:
-                raise RuntimeError("Invalid MXFP4 expert storage for direct reload")
-            checkpoint_view = weight.new_empty(0).set_(storage[: weight.nbytes], 0, weight.shape, weight.stride())
-            if checkpoint_view.data_ptr() != packed.data_ptr() or is_internal_npu_format(checkpoint_view):
-                raise RuntimeError("MXFP4 direct reload requires a shared ND checkpoint view")
-            param.data = checkpoint_view
-            param._mxfp4_nz = packed
+        if hasattr(weight, "_ckpt"):
+            weight.data = cls._make_direct_reload_view(checkpoint, nz_weight)
+            weight._mxfp4_nz = nz_weight
         else:
-            # Layerwise copies entire contiguous NZ tensors into the original
-            # parameters. Their cached views survive the temporary parameters.
-            param.data = packed
-        param._mxfp4_gmm = packed.transpose(1, 2)
+            weight.data = nz_weight
+
+        weight._mxfp4_gmm = nz_weight.transpose(1, 2)
 
     @classmethod
     def get_eplb_weight_views(cls, layer: torch.nn.Module) -> list:
@@ -432,8 +436,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             torch.npu.empty_cache()
 
         else:
-            self._prepare_batched_weight(layer.w13_weight, self._w13_cast_spec(layer), semantic=self._is_situ(layer))
-            self._prepare_batched_weight(layer.w2_weight, fp4_packed_nz())
+            self._prepare_batched_weight(layer.w13_weight, use_fp4_dtype=self._is_situ(layer))
+            self._prepare_batched_weight(layer.w2_weight)
             layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2)
             layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(-3, -2)
         layer._already_called_process_weights_after_loading = True
