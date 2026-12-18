@@ -238,7 +238,7 @@ def test_prefill_grouped_transform_and_mean():
     matrix = torch.randn(2, 256, 256).bfloat16().float() / 16
     mean = torch.randn(2, 256) / 16
     y, bias = transform(x.npu(), matrix.npu(), correction=mean.npu(), transpose=True)
-    expected = torch.einsum("thgd,hed->thge", x.float(), matrix)
+    expected = torch.einsum("thgd,hkd->thgk", x.float(), matrix)
     torch.testing.assert_close(y.cpu(), expected, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(bias.cpu(), (x.float() * mean[None, :, None]).sum(-1), atol=1e-5, rtol=1e-5)
 

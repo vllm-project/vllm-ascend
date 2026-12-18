@@ -65,7 +65,7 @@ def build_pipelined_decode(
     @T.macro
     def pack_fp16(a, b, fp32, fp16):
         return T.reinterpret(
-            S.vor(
+            S.vor(  # codespell:ignore vor
                 T.reinterpret(S.vcvt(a, dtype, fp32, sat=False, part=0), "uint16x128"),
                 T.reinterpret(S.vcvt(b, dtype, fp32, sat=False, part=1), "uint16x128"),
                 fp16,
