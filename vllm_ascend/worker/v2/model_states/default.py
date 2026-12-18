@@ -31,6 +31,7 @@ from vllm.distributed import get_dp_group
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.platform_utils import is_pin_memory_available
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
@@ -42,9 +43,6 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-)
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import get_prebound_copy_sfa_slots
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import CopySfaRequestStates
@@ -231,12 +229,13 @@ class AscendModelState(DefaultModelState):
         self._decoder_replay_source_slot_mappings = torch.empty_like(self._decoder_replay_slot_mappings)
         self._decoder_replay_builders.clear()
         for group_id, groups in enumerate(attn_groups):
+            if issubclass(kv_cache_config.kv_cache_groups[group_id].manager_cls, CircularBufferManager):
+                continue
             for group in groups:
-                if not isinstance(group.kv_cache_spec, CircularBufferSpec):
-                    builder_cls = group.backend.get_builder_cls()
-                    if issubclass(builder_cls, AscendDSAV41MetadataBuilder):
-                        builder = builder_cls(group.kv_cache_spec, group.layer_names, self.vllm_config, self.device)
-                        self._decoder_replay_builders.append((group_id, group.layer_names, builder))
+                builder_cls = group.backend.get_builder_cls()
+                if issubclass(builder_cls, AscendDSAV41MetadataBuilder):
+                    builder = builder_cls(group.kv_cache_spec, group.layer_names, self.vllm_config, self.device)
+                    self._decoder_replay_builders.append((group_id, group.layer_names, builder))
         from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
 
         gather_replay_batch(
@@ -586,11 +585,17 @@ class AscendModelState(DefaultModelState):
             # Piecewise cudagraphs and eager use the actual request count.
             num_reqs = input_batch.num_reqs
 
+        # A draft-only forward uses the restored batch even when it shares
+        # the target's PCP manager. Resolve its layout once, as in hybrid attention.
+        pcp_context = None
+        if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups):
+            pcp_context = self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
+
         # TODO: Remove the PIECEWISE dummy condition once the common metadata
         # path handles padded attention inputs separately from logical queries.
         if (
             cudagraph_mode == CUDAGraphMode.FULL
-            or self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+            or pcp_context is not None
             or (cudagraph_mode == CUDAGraphMode.PIECEWISE and input_batch.is_dummy)
         ):
             # Token-shaped metadata must match the padded model inputs.
@@ -716,13 +721,7 @@ class AscendModelState(DefaultModelState):
         max_query_len = input_batch.max_query_len
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
-        pcp_context = (
-            self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
-            if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups)
-            else None
-        )
-        # attn_metadata is needed when for UpdatableGraph task resolution, but no way can get it now.
-        # Temporarily store it in model_state.
+        # Retain this forward's inputs for UpdatableGraph task resolution.
         self.block_tables = block_tables
         self.slot_mappings = slot_mappings
         self.kv_cache_config = kv_cache_config

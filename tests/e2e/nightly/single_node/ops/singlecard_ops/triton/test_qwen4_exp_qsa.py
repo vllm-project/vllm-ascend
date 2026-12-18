@@ -30,9 +30,13 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a5 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
-requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+requires_a2_a3 = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
+)
 requires_qsa_devices = pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
 )
 
 
@@ -204,7 +208,7 @@ def test_qsa_pack_supports_non_power_of_two_output_width(write_kv, stride) -> No
             torch.testing.assert_close(kv[name + "_cache"][0, :, 0].cpu(), expected_cache, rtol=0, atol=0)
 
 
-@requires_a3
+@requires_a2_a3
 @pytest.mark.parametrize("missing", ["key", "value", "key_cache", "value_cache", "slot_mapping"])
 def test_qsa_pack_rejects_incomplete_kv_store(missing):
     groups = torch.arange(512, dtype=torch.int32, device="npu")[None, :]
@@ -230,7 +234,7 @@ def test_qsa_pack_rejects_incomplete_kv_store(missing):
         torch.testing.assert_close(actual, before, rtol=0, atol=0)
 
 
-@requires_a3
+@requires_a2_a3
 @torch.inference_mode()
 def test_qsa_gbsa_preparation_ragged_noncontiguous_table() -> None:
     compact = torch.tensor(

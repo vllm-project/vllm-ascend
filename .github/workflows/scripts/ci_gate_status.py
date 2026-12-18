@@ -747,7 +747,9 @@ def render_report(verdict: GateVerdict, gate: GateInput, target_url: str) -> str
     rows = ["| Suite | Status |", "| --- | --- |"]
     for context in verdict.required:
         state = verdict.suite_states.get(context) or "not run"
-        rows.append(f"| `{context}` | {state} |")
+        suite_url = (gate.suites.get(context) or SuiteInput()).target_url
+        cell = f"[{state}]({suite_url})" if suite_url else state
+        rows.append(f"| `{context}` | {cell} |")
     if gate.waiver_verified:
         rows.append("| revert waiver | verified |")
     if gate.nightly_failure:
