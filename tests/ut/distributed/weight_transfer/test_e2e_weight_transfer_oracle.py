@@ -24,9 +24,10 @@ silently turn the comparison into apples-to-oranges, so the parity and the
 caching contract are pinned here.
 """
 
+from dataclasses import replace
 from fnmatch import fnmatch
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -82,8 +83,8 @@ def test_reference_and_lane_differ_only_in_the_load_path():
     # under the case's own model name and tokenizer.
     assert lane.pop("--load-format") == "dummy"
     assert lane.pop("--weight-transfer-config") == '{"backend": "hccl"}'
-    assert reference.pop("--tokenizer") == CASE.model
-    assert reference.pop("--served-model-name") == CASE.model
+    assert lane.pop("--tokenizer") == reference.pop("--tokenizer") == CASE.model
+    assert lane.pop("--served-model-name") == reference.pop("--served-model-name") == CASE.model
     assert "--load-format" not in reference
 
     assert lane == reference
@@ -184,13 +185,28 @@ def test_reference_signature_starts_one_server_per_measurement_conditions(refere
             tensor_parallel_size=1,
             device_index=0,
         )
+        # TP1 with two prefill ranks must start a new reference and wait for both devices.
+        pcp = reference_signature(
+            MagicMock(case_id=CASE.id),
+            replace(CASE, prefill_context_parallel_size=2),
+            port=PORT + 3,
+            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+            tensor_parallel_size=1,
+            device_index=0,
+        )
 
     assert first == second == signature
-    assert third == signature
-    assert len(_FakeServer.instances) == 2
-    assert mock_generate.call_count == 2
+    assert third == pcp == signature
+    assert len(_FakeServer.instances) == 3
+    assert _flag_map(_FakeServer.instances[-1].vllm_serve_args)["--prefill-context-parallel-size"] == "2"
+    assert mock_generate.call_count == 3
     # One gate per startup, not per call: a cache hit must not stop the world.
-    assert mock_wait.call_count == 2
+    assert mock_wait.call_args_list == [
+        call(0, GPU_MEMORY_UTILIZATION),
+        call(0, 0.45),
+        call(0, GPU_MEMORY_UTILIZATION),
+        call(1, GPU_MEMORY_UTILIZATION),
+    ]
 
 
 @pytest.mark.parametrize("prompts", [CASE.prompts, ((1000, 1001, 1002),)])
@@ -223,6 +239,35 @@ def test_generation_signature_preserves_case_prompts_and_optional_image(prompts,
         ]
     else:
         client.chat.completions.create.assert_not_called()
+
+
+def test_mxfp8_engram_keeps_scale_bytes_across_ipc_and_cold_load(tmp_path, monkeypatch):
+    from safetensors.torch import load_file
+
+    name = "layers.1.engram.embed.weight"
+    scale_name = "layers.1.engram.embed.scale"
+    table = torch.ones(2, 64, dtype=torch.bfloat16)
+    scales = torch.tensor([[126, 127], [128, 129]], dtype=torch.uint8)
+    base = SimpleNamespace(
+        metadata=[weight_source.ParamMeta(name, table.dtype, tuple(table.shape))],
+        iter_full=lambda: iter([(name, table)]),
+    )
+    monkeypatch.setattr(weight_source, "make_weight_source", lambda case, device: base)
+    scheme = replace(
+        weight_source.MXFP8_SCHEME,
+        quantize=lambda tensor: (tensor.to(torch.float8_e4m3fn), scales.view(2, 1, 2)),
+    )
+    (tmp_path / "config.json").write_text("{}")
+    case = replace(CASE, model=str(tmp_path), checkpoint_shard_size_bytes=1024)
+    source = weight_source.MXFPWeightSource(case, torch.device("cpu"), scheme=scheme, base_case=CASE)
+    assert [(p.name, p.dtype) for p in source.metadata] == [(name, torch.float8_e4m3fn), (scale_name, torch.uint8)]
+    ipc = dict(source)
+    assert torch.equal(ipc[scale_name], scales)
+    source.write_checkpoint(tmp_path / "startup")
+    cold = load_file(next((tmp_path / "startup").glob("*.safetensors")))
+    assert cold[scale_name].dtype == torch.float8_e8m0fnu
+    assert torch.equal(cold[scale_name].view(torch.uint8), ipc[scale_name])
+    assert torch.equal(cold[name].view(torch.uint8), ipc[name].view(torch.uint8))
 
 
 @pytest.mark.parametrize("config_cached", [False, True])

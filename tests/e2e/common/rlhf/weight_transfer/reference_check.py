@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Startup-load reference and two-update equivalence checks."""
+"""Startup-load reference and live-update equivalence checks."""
 
 import base64
 import hashlib
@@ -14,13 +14,14 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from PIL import Image
+from vllm.distributed.weight_transfer.base import WeightSource
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.rlhf.common import post_control, rlhf_server, wait_for_free_device_memory
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     FIXED_WEIGHT_SEED,
-    FixedRandomWeightSource,
+    dummy_startup_config,
     fixed_startup_checkpoint,
 )
 
@@ -84,6 +85,10 @@ def live_update_serve_args(
 ) -> list[str]:
     """A lane that starts from dummy weights and receives W over ``backend``."""
     return [
+        "--tokenizer",
+        case.model,
+        "--served-model-name",
+        case.model,
         "--load-format",
         "dummy",
         "--weight-transfer-config",
@@ -124,15 +129,15 @@ def reference_serve_args(
     ]
 
 
-# Reuse a startup reference only for the same model, memory, TP, logical device
+# Reuse a startup reference only for the same model, memory, TP, PCP, logical device
 # and effective child-server environment. Transport and packing do not affect it.
 _REFERENCE_SIGNATURES: dict[
-    tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
+    tuple[str, int, float, int, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
 ] = {}
 
 
 def reference_signature(
-    source: FixedRandomWeightSource,
+    source: WeightSource,
     case: WeightUpdateModelCase,
     *,
     port: int,
@@ -156,6 +161,7 @@ def reference_signature(
         payload_seed,
         gpu_memory_utilization,
         tensor_parallel_size,
+        case.prefill_context_parallel_size,
         device_index,
         tuple(sorted((env_dict or {}).items())),
     )
@@ -163,7 +169,7 @@ def reference_signature(
     if cached is not None:
         return cached
 
-    for rank in range(tensor_parallel_size):
+    for rank in range(tensor_parallel_size * case.prefill_context_parallel_size):
         wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
     with (
         fixed_startup_checkpoint(source) as checkpoint_dir,
@@ -260,7 +266,7 @@ def generation_signature(
 
 @contextmanager
 def weight_transfer_servers(
-    source: FixedRandomWeightSource,
+    source: WeightSource,
     case: WeightUpdateModelCase,
     *,
     backend: str,
@@ -277,33 +283,39 @@ def weight_transfer_servers(
     reference = reference_signature(
         source,
         case,
-        payload_seed=source.seed,
+        payload_seed=getattr(source, "seed", FIXED_WEIGHT_SEED),
         port=get_open_port(),
         gpu_memory_utilization=gpu_memory_utilization,
         tensor_parallel_size=tensor_parallel_size,
         device_index=device_index,
         env_dict=env_dict,
     )
-    for rank in range(tensor_parallel_size):
+    for rank in range(tensor_parallel_size * case.prefill_context_parallel_size):
         wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
     port = get_open_port()
-    with rlhf_server(
-        case.model,
-        vllm_serve_args=live_update_serve_args(
-            case,
-            backend=backend,
-            port=port,
-            gpu_memory_utilization=gpu_memory_utilization,
-            tensor_parallel_size=tensor_parallel_size,
-        ),
-        server_host="127.0.0.1",
-        server_port=port,
-        env_dict=env_dict,
-    ) as server:
-        dummy_signature = generation_signature(
-            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
-        )
-        yield server, reference, dummy_signature
+    with (
+        dummy_startup_config(source) as config_dir,
+        rlhf_server(
+            config_dir or case.model,
+            vllm_serve_args=live_update_serve_args(
+                case,
+                backend=backend,
+                port=port,
+                gpu_memory_utilization=gpu_memory_utilization,
+                tensor_parallel_size=tensor_parallel_size,
+            ),
+            server_host="127.0.0.1",
+            server_port=port,
+            env_dict=env_dict,
+        ) as server,
+    ):
+        # Dummy quantized scales are uninitialized; compare outputs after weights arrive.
+        dummy = None
+        if config_dir is None:
+            dummy = generation_signature(
+                server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
+            )
+        yield server, reference, dummy
 
 
 def assert_weight_update_matches_reference(

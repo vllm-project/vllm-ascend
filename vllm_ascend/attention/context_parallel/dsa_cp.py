@@ -551,6 +551,10 @@ class AscendDSAPCPImpl(AscendDSAImpl):
                 )
                 self.enable_pcp_o_proj_weight_sharding = False
 
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        super().process_weights_after_loading(act_dtype)
+        self._parallel_o_proj.refresh_gather_inputs()
+
     def forward(
         self,
         layer_name,

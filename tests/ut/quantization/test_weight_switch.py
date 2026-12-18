@@ -6,6 +6,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.model_executor.model_loader.reload.layerwise import (
+    finalize_layerwise_reload,
+    initialize_layerwise_reload,
+    record_metadata_for_reloading,
+)
 
 from vllm_ascend.weight_switch import (
     OProjectionMode,
@@ -135,6 +140,17 @@ def test_prepare_layer_for_parallel_weight_load_uses_one_composed_checkpoint_sli
 
     state = method.enable_weight_switch(layer, config)
     assert state.gather_parts["weight"].full_tensor.shape == (3, 4)
+
+    # Replay must write the new shard into the materialized parameter, then copy it back.
+    record_metadata_for_reloading(layer)
+    original = layer.weight
+    model_config = SimpleNamespace(dtype=torch.float32, quantization=None, word_embeddings_untied_by_checkpoint=False)
+    with torch.no_grad():
+        initialize_layerwise_reload(layer)
+        checkpoint = torch.arange(24, dtype=torch.float32).reshape(3, 8) + 100
+        layer.weight.weight_loader(layer.weight, checkpoint)
+        finalize_layerwise_reload(layer, model_config)
+    torch.testing.assert_close(original, checkpoint[:, 2:4])
 
 
 def test_parallel_projection_prepares_pcp_load_shard_before_runtime_switching() -> None:

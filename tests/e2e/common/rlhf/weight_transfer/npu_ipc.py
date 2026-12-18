@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""TP2 IPC transactions with one trainer and rollout worker per NPU.
+"""Two-card IPC transactions with one trainer and rollout worker per NPU.
 
 Each trainer generates the full checkpoint locally; Gloo merges both devices'
 IPC handles. Full-target updates use level-2 sleep to free producer memory.
@@ -106,7 +106,7 @@ def run_npu_ipc_weight_transfer_transaction(
     case: WeightUpdateModelCase, packed: bool, *, reload_mode: str | None = None
 ):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
-        pytest.skip("NPU IPC weight transfer e2e test requires 2 consecutive NPUs for TP=2.")
+        pytest.skip("NPU IPC weight transfer e2e test requires 2 consecutive NPUs.")
 
     torch.npu.set_device(INFERENCE_DEVICE_INDEX)
     source = make_weight_source(case, torch.device("npu", INFERENCE_DEVICE_INDEX))
@@ -123,7 +123,7 @@ def run_npu_ipc_weight_transfer_transaction(
         source,
         case,
         backend="npu_ipc",
-        tensor_parallel_size=INFERENCE_WORLD_SIZE,
+        tensor_parallel_size=INFERENCE_WORLD_SIZE // case.prefill_context_parallel_size,
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,

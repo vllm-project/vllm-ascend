@@ -241,6 +241,29 @@ def test_all_gather_requires_prepared_switches_without_enabling():
     method.all_gather_weight.assert_called_once_with(state, projection.config)
 
 
+def test_dsa_reload_refreshes_transposed_gather_input_in_place():
+    layer = torch.nn.Module()
+    layer.input_size_per_partition = 2
+    layer.output_size_per_partition = 3
+    layer.weight = torch.nn.Parameter(torch.zeros(3, 2), requires_grad=False)
+    layer.quant_method = _LinearMethod()
+    impl = AscendDSAPCPImpl.__new__(AscendDSAPCPImpl)
+    projection = impl._parallel_o_proj = _make_projection(layer)
+    projection.enabled = True
+    # Cold load precedes the first forward that creates the switch buffers.
+    impl.process_weights_after_loading(torch.bfloat16)
+    with torch.inference_mode():
+        projection.enable()
+    state = projection._require_weight_switches()[0][2]
+    captured = state.gather_parts["weight"].gather_input
+
+    for offset in (1, 10):
+        layer.weight.copy_(torch.arange(6.0).reshape(3, 2) + offset)
+        impl.process_weights_after_loading(torch.bfloat16)
+        torch.testing.assert_close(captured, layer.weight.T)
+        assert state.gather_parts["weight"].gather_input.data_ptr() == captured.data_ptr()
+
+
 def test_dsa_cleanup_waits_every_layer_without_hiding_attention_failure(monkeypatch):
     layer = torch.nn.Module()
     layer.input_size_per_partition = 2

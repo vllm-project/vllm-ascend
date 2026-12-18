@@ -107,6 +107,9 @@ class DeepseekV41Indexer(nn.Module):
         ):
             from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
 
+            # QW owns the NZ copies. Both linear loaders must retain writable base-format weights.
+            self.wq_b.skip_weight_nz_conversion = True
+            self.weights_proj.skip_weight_nz_conversion = True
             self.fused_prologue_qw = indexer_prologue_qw
         if owns_k:
             self.wk = nn.Linear(
@@ -138,15 +141,18 @@ class DeepseekV41Indexer(nn.Module):
     def process_weights_after_loading(self):
         if self.fused_prologue_qw is None:
             return
-        weight = self.wq_b.weight
-        scale = self.wq_b.weight_scale
-        # The MXFP8 linear method puts K first. QW needs output channels first
-        # for both tensors, including when finalization runs again after a reload.
-        if scale.shape[0] != self.n_heads * self.width:
-            weight.data = torch_npu.npu_format_cast(weight.data.T, ACL_FORMAT_FRACTAL_NZ)
-            scale.data = scale.data.transpose(0, 1)
-        head_weight = self.weights_proj.weight
-        head_weight.data = torch_npu.npu_format_cast(head_weight.data, ACL_FORMAT_FRACTAL_NZ)
+        # The MXFP8 linear method puts K first. QW needs output channels first.
+        # Keep the child parameters in their linear layouts across both reload paths.
+        wqb = torch_npu.npu_format_cast(self.wq_b.weight.data.T, ACL_FORMAT_FRACTAL_NZ)
+        ww = torch_npu.npu_format_cast(self.weights_proj.weight.data, ACL_FORMAT_FRACTAL_NZ)
+        if not hasattr(self, "_qw_wqb_nz"):
+            self._qw_wqb_nz = wqb
+            self._qw_ww_nz = ww
+        else:
+            # ACL graphs retain these addresses. Ascend 950 requires NZ-to-NZ copies.
+            self._qw_wqb_nz.copy_(wqb)
+            self._qw_ww_nz.copy_(ww)
+        self._qw_scale = self.wq_b.weight_scale.data.transpose(0, 1)
 
     @staticmethod
     def _output(linear, value):
@@ -231,10 +237,10 @@ class DeepseekV41Indexer(nn.Module):
         return prologue(
             hidden_states,
             quantized_qr,
-            self.wq_b.weight.data,
-            self.weights_proj.weight.data,
+            self._qw_wqb_nz,
+            self._qw_ww_nz,
             qr_scale,
-            self.wq_b.weight_scale.data,
+            self._qw_scale,
             sin.view(-1, self.rope_width),
             cos.view(-1, self.rope_width),
             softmax_scale=self.weights_scale,
