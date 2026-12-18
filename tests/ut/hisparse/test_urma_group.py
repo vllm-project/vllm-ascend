@@ -86,7 +86,7 @@ def test_ineligible_keeps_original(condition):
 
 def test_group_resolves_then_waits_at_each_consumer():
     case, resolver = _make_case()
-    calls = []
+    calls: list[tuple[str, object] | tuple[str, int, object]] = []
     ticket = urma_sync.LayerWaits(case.group.copy_stream)
     ticket.payload_events = [[SimpleNamespace()], [SimpleNamespace()], [SimpleNamespace()]]
     compute = SimpleNamespace(stream_id=9, device=torch.device("cpu"), wait_event=lambda e: calls.append(("wait", e)))

@@ -229,7 +229,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
         assert memfabric is use_private_memfabric
         return backing
 
-    owners = []
+    owners: list[object] = []
     if connector in ("pd_shared_urma", "pd_shared_fallback", "pd_auto_urma", "pd_auto_zero_groups", "pd_auto_fallback"):
         monkeypatch.setattr(host_pool, "_pd_urma_owners", owners)
         monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: None)
@@ -265,10 +265,12 @@ def test_core_pool_plan_selects_memfabric_allocator(
         return
     source = pool.allocate(64)
     if connector == "pd_auto_zero_groups":
+        assert alloc_mock is not None
         alloc_mock.assert_not_called()
         mte.assert_called_once()
         assert not owners
     elif connector == "pd_auto_fallback":
+        assert alloc_mock is not None
         alloc_mock.assert_called_once_with(64)
         mte.assert_called_once()
         assert not owners

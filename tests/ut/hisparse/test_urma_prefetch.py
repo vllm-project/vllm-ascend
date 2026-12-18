@@ -69,7 +69,7 @@ class DevicePrefetchTest(unittest.TestCase):
         self.assertEqual(frame.batches[1][3].shape, (1,))
 
     def test_device_packets_order_and_bank_reuse(self):
-        trace = []
+        trace: list[tuple[str] | tuple[str, object]] = []
         device = torch.device("cpu")
 
         class Event:
@@ -103,7 +103,12 @@ class DevicePrefetchTest(unittest.TestCase):
         )
         bank = torch.empty((3, 128), dtype=torch.uint8)
         ws = NS(urma_resources=NS(stream=lane), descriptor_bank=bank, descriptor_producer_ptr=99)
-        arena = NS(sparse_copy=lambda *_: trace.append(("copy",)) or 0)
+
+        def sparse_copy(*_args):
+            trace.append(("copy",))
+            return 0
+
+        arena = NS(sparse_copy=sparse_copy)
         bindings = [(arena, 0, 0, 0)] * 3
         graph = NS()
         npu = NS(Event=Event, stream=lambda _: contextlib.nullcontext())
