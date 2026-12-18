@@ -101,7 +101,7 @@ test_cases:
         max_out_len: 20480
         batch_size: 1024
         baseline: 96.533333
-        threshold: 5
+        threshold: 1
         temperature: 0
         seed: 1234
       perf_gsm8k_2k:
