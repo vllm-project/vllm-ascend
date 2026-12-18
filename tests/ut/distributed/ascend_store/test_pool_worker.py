@@ -5771,10 +5771,10 @@ class TestLazyInitGate(unittest.TestCase):
 
     def test_only_hisparse_layout_requests_store_owned_engine(self):
         plain = self._run_init_backend(False, True, "fp8", a5=True)
-        self.assertNotIn("hisparse", plain.call_args.kwargs)
+        self.assertNotIn("use_hisparse", plain.call_args.kwargs)
         cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role="hisparse_source")])
         mixed = self._run_init_backend(False, True, "fp8", a5=True, kv_cache_config=cache)
-        self.assertTrue(mixed.call_args.kwargs["hisparse"])
+        self.assertTrue(mixed.call_args.kwargs["use_hisparse"])
 
     def test_old_hdk_rejects_decode_pool_even_for_dense_models(self):
         for version in ("26.0.rc2", "26.0.9", "26.1.rc1"):

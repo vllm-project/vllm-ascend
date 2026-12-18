@@ -654,12 +654,12 @@ class TestMooncakeBackendSetup(unittest.TestCase):
         with (
             patch.dict(os.environ, {"ASCEND_ENABLE_USE_FABRIC_MEM": "0"}),
             patch.object(MooncakeStoreConfig, "load_from_env", return_value=_make_mooncake_store_config()),
-            patch.object(MooncakeBackend, "_setup_store", return_value=MagicMock()),
+            patch.object(MooncakeBackend, "_setup_store") as setup_store,
             patch.object(mooncake_module, "global_te") as global_engine,
         ):
             os.environ.pop("ASCEND_GLOBAL_RESOURCE_CONFIG", None)
-            backend = MooncakeBackend(MagicMock(), hisparse=True)
-            store = backend.store
+            backend = MooncakeBackend(MagicMock(), use_hisparse=True)
+            store = setup_store.return_value
             backend._setup_store_kwargs(store, "host", {})
             self.assertNotIn("engine", store.setup.call_args.kwargs)
             store.register_buffer.return_value = 0
@@ -1007,7 +1007,7 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend._prefetch_conf = SsdPrefetchConf.disabled()
             backend._has_host_buffers = False
             backend._store_init_lock = MagicMock()
-            backend._device_regions = {}
+            backend._registered_regions = {}
             backend._released_regions = set()
             backend.local_seg = None
             return backend
@@ -1102,6 +1102,16 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         for location, addr in [(MemoryLocation.HOST, 100), (MemoryLocation.DEVICE, 200)]:
             result = backend.get(["a", "b"], [[addr, addr + 2], [addr + 4]], [[2, 2], [4]], memory_location=location)
             self.assertEqual(result, [-1, -1])
+
+    def test_get_before_first_put_skips_lazy_store(self):
+        backend = self._make_backend()
+        backend._lazy_init = True
+        backend._store_initialized = False
+        backend.store = None
+
+        with patch.object(backend, "ensure_initialized") as initialize:
+            self.assertIsNone(backend.get(["a"], [[100]], [[8]]))
+            initialize.assert_not_called()
 
     def test_device_only_get_keeps_original_status_conversion(self):
         backend = self._make_backend()

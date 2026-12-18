@@ -473,7 +473,7 @@ class BaseKVPoolWorker(ABC):
         # config, not the top-level one) carries the QoS the backends inject.
         backend_kwargs["extra_config"] = extra_config
         if self.backend_name == "mooncake" and has_hisparse_cache_layout(self.kv_cache_config):
-            backend_kwargs["hisparse"] = True
+            backend_kwargs["use_hisparse"] = True
         self.m_store = real_backend(  # type: ignore[misc]
             parallel_config,
             **backend_kwargs,

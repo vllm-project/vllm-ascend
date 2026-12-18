@@ -423,7 +423,7 @@ class MooncakeBackend(Backend):
         contribute_memory: bool = True,
         extra_config: dict[str, Any] | None = None,
         *,
-        hisparse: bool = False,
+        use_hisparse: bool = False,
     ):
         self.parallel_config = parallel_config
         self.config = MooncakeStoreConfig.load_from_env()
@@ -433,13 +433,10 @@ class MooncakeBackend(Backend):
         # Only regions registered directly with this store. GlobalTE
         # releases and restores its own registrations in the worker hooks.
         self._has_host_buffers = False
-        self._device_regions: dict[int, int] = {}
+        self._registered_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
         self.local_seg: str | None = None
-        self._configure_transfer_engine(extra_config)
-        # Host registration needs a Store-owned engine even when HIXL uses its defaults.
-        if hisparse and not self._use_fabric_mem:
-            self._use_store_independent_te = True
+        self._configure_transfer_engine(extra_config, use_hisparse=use_hisparse)
         self.device_id = torch.npu.current_device()
         self._lazy_init = lazy_init and self._use_fabric_mem
         self._contribute_memory = contribute_memory
@@ -468,15 +465,18 @@ class MooncakeBackend(Backend):
                 self.store = None
                 self.local_seg = None
                 self._store_initialized = False
-                self._device_regions.clear()
+                self._registered_regions.clear()
                 self._released_regions.clear()
                 self._has_host_buffers = False
 
-    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
+    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None, *, use_hisparse: bool) -> None:
         _inject_store_qos(extra_config)
         _validate_store_qos()
         self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
-        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
+        # HiSparse needs a Store-owned engine even when HIXL uses its defaults.
+        self._use_store_independent_te = (
+            use_hisparse or bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG"))
+        ) and not self._use_fabric_mem
 
     def ensure_initialized(self):
         if self._store_initialized:
@@ -672,18 +672,10 @@ class MooncakeBackend(Backend):
             if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
                 raise ValueError("Mooncake Host buffers require a DDR Store without SSD offload or prefetch")
             self._has_host_buffers = True
-        ptrs, sizes = buffer_arrays(buffers)
+
         if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
-            assert self.store is not None
             try:
-                for ptr, size in zip(ptrs, sizes):
-                    ret = self.store.register_buffer(ptr, size)
-                    if ret == 0:
-                        self._device_regions[ptr] = size
-                    elif self._has_host_buffers:
-                        raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
-                    else:
-                        logger.error("Failed to register buffer via store: ptr=%s, length=%s, ret=%s", ptr, size, ret)
+                self._register_store_buffers(buffers)
             except Exception:
                 try:
                     self.close()
@@ -691,12 +683,25 @@ class MooncakeBackend(Backend):
                     logger.exception("Mooncake Store cleanup also failed after mixed buffer registration failure")
                 raise
         elif not self._use_fabric_mem:
+            ptrs, sizes = buffer_arrays(buffers)
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
 
+    def _register_store_buffers(self, buffers: list[BufferDescriptor]) -> None:
+        assert self.store is not None
+        for buffer in buffers:
+            ptr, size = buffer.address, buffer.size_bytes
+            ret = self.store.register_buffer(ptr, size)
+            if ret == 0:
+                self._registered_regions[ptr] = size
+            elif self._has_host_buffers:
+                raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
+            else:
+                logger.error("Failed to register buffer via store: ptr=%s, length=%s, ret=%s", ptr, size, ret)
+
     def unregister_kv_caches(self) -> None:
-        for ptr in self._device_regions:
+        for ptr in self._registered_regions:
             if ptr in self._released_regions:
                 continue
             assert self.store is not None
@@ -706,7 +711,7 @@ class MooncakeBackend(Backend):
             self._released_regions.add(ptr)
 
     def restore_kv_caches(self) -> None:
-        for ptr, size in self._device_regions.items():
+        for ptr, size in self._registered_regions.items():
             if ptr not in self._released_regions:
                 continue
             assert self.store is not None
@@ -878,13 +883,14 @@ class MooncakeBackend(Backend):
             return False
 
     @staticmethod
-    def _hisparse_get_statuses(reads: Iterable[tuple[int, list[int]]]) -> list[int]:
-        """Require a complete key and preserve negative Store errors."""
+    def _validate_get_results(read_results: Iterable[tuple[int, list[int]]]) -> list[int]:
+        """Check the byte count for each key and preserve negative Store errors."""
         statuses = []
-        for count, parts in reads:
-            if count >= 0:
-                count = 0 if count == sum(parts) else -1
-            statuses.append(count)
+        for bytes_read, buffer_sizes in read_results:
+            if bytes_read < 0:
+                statuses.append(bytes_read)
+            else:
+                statuses.append(0 if bytes_read == sum(buffer_sizes) else -1)
         return statuses
 
     def get(
@@ -894,7 +900,7 @@ class MooncakeBackend(Backend):
         sizes: list[list[int]],
         *,
         memory_location: MemoryLocation | None = None,
-    ):
+    ) -> list[int] | None:
         if self._lazy_init and not self._store_initialized:
             logger.error(
                 "Failed to get %d keys out of %d. Store is not initialized; "
@@ -903,7 +909,7 @@ class MooncakeBackend(Backend):
                 len(keys),
             )
             logger.debug("Failed to get key details. keys=%s", keys)
-            return
+            return None
         assert self.store is not None
         logger.debug(
             "MooncakeBackend.get enter keys=%d sample_keys=%s",
@@ -926,7 +932,7 @@ class MooncakeBackend(Backend):
                 )
                 logger.debug("Failed to get key details. keys=%s, result=%s", keys, res_list)
             if self._has_host_buffers:
-                return self._hisparse_get_statuses(zip(res_list, sizes, strict=True))
+                return self._validate_get_results(zip(res_list, sizes, strict=True))
             for i, value in enumerate(res_list):
                 if value > 0:
                     res_list[i] = 0

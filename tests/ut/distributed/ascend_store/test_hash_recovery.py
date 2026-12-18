@@ -610,15 +610,19 @@ def test_mixed_boundary_put_routes_host_and_device_and_checks_results(device_res
     send.host_memory_group_ids = frozenset({0})
     send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
     send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(side_effect=[[True], device_result]))
-    send._get_block_size = Mock(return_value=16)
-    send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
     req = metadata.ReqMeta(
         "boundary",
         session_id="conversation-A",
         block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
         boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8)],
     )
-    assert send._store_boundary_puts(req) is (device_result == [True])
+    with (
+        patch.object(send, "_get_block_size", return_value=16),
+        patch.object(
+            send, "_prepare_value", side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id)
+        ),
+    ):
+        assert send._store_boundary_puts(req) is (device_result == [True])
     assert send.m_store.put.call_args_list == [
         call(["g0-0101010101010101"], [[100]], [[16]], ["conversation-A"], memory_location=MemoryLocation.HOST),
         call(["g1-0202020202020202"], [[200]], [[16]], ["conversation-A"], memory_location=MemoryLocation.DEVICE),

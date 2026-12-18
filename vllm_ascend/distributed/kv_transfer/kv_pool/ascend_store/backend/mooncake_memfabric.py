@@ -28,7 +28,7 @@ class MooncakeMemFabricBackend(MooncakeBackend):
             "another pool object (kvcache-ai/Mooncake#4491)."
         )
 
-    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
+    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None, *, use_hisparse: bool) -> None:
         # Store setup sets the engine role that selects MF_STORE_PROTOCOL.
         self._use_store_independent_te = True
         self._use_fabric_mem = False
@@ -119,4 +119,4 @@ class MooncakeMemFabricBackend(MooncakeBackend):
 
     def get(self, keys, addrs, sizes, *, memory_location: MemoryLocation | None = None) -> list[int]:
         values = self._transfer(keys, addrs, sizes, put=False)
-        return self._hisparse_get_statuses(zip(values, sizes))
+        return self._validate_get_results(zip(values, sizes, strict=False))
