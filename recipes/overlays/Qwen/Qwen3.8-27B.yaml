@@ -6,7 +6,7 @@ meta:
     ascend_950pr: ascend_w8a8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
-  date_updated: 2026-12-14
+  date_updated: 2026-12-18
   hardware:
     ascend_910b: supported
     ascend_910c: supported
@@ -118,7 +118,7 @@ variants:
       - '--mm-processor-cache-type'
       - shm
       - '--compilation-config'
-      - '{"cudagraph_capture_sizes":[1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
       - '{"enable_cpu_binding":true}'
     extra_env: &runtime
@@ -289,6 +289,7 @@ presets:
     source:
       label: Qwen3.8-27B section 5.1, A2 and A3 INT8 KV cache
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment
+      revision: '2026-12-18'
     select:
       frontend: python
       features: {reasoning: true, encoder_parallel: true, tool_calling: false}
@@ -488,9 +489,14 @@ presets:
       for all five workers. Keep the default C8 block size of 512. In Endpoints,
       set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
-      Run `unset ftp_proxy http_proxy https_proxy` in each shell. Follow
-      section 5.3 for host tuning. Add `-v /usr/lib64:/usr/lib64` before
-      the image in every worker's Docker command as in section 4.1.
+      Run `unset ftp_proxy http_proxy https_proxy` in each shell and load
+      Mooncake. Follow section 5.3 for host tuning. Add
+      `-v /usr/lib64:/usr/lib64` before the image in every worker's Docker
+      command as in section 4.1.
+
+      ```bash
+      export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+      ```
 
       - On 950PR 8x also add `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json`,
         `-v /etc/hixlep:/etc/hixlep` and `-v /usr/local/sbin:/usr/local/sbin`
