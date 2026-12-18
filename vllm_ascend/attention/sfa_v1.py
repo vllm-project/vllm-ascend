@@ -70,7 +70,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
-from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.rotary_embedding import apply_mla_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
 from vllm_ascend.quantization.methods import (
@@ -619,9 +619,6 @@ class AscendSFAMetadata:
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
-KRoPEFusion = Callable[
-    [torch.Tensor, torch.Tensor | None, torch.Tensor | None, Callable[[], torch.Tensor]], torch.Tensor
-]
 
 
 def needs_pcp_kv_gather(attn_metadata: AscendSFAMetadata, is_decode_sharded: bool) -> bool:
@@ -933,7 +930,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     ) = None
     # None in the KV lane means this layer borrows the cache.
     prepare_native_inputs_hook: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]] | None = None
-    select_k_rope_fusion_hook: Callable[[AscendSFAMetadata, torch.dtype], KRoPEFusion | None] | None = None
+    use_mistral_k_rope: bool = False
 
     def __init__(
         self,
@@ -1398,11 +1395,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     ) -> torch.Tensor:
         if not self.use_rope:
             return x
-        B, N, D = x.shape
-        S = 1
-        x = x.view(B, N, S, D)
-        x = torch_npu.npu_interleave_rope(x, cos, sin)
-        return x.view(B, N, D)
+        return apply_mla_rope(x, cos, sin)
 
     def exec_kv(
         self,
@@ -1525,8 +1518,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         # all sparse-C8-SFA layers use custom_kv_rmsnorm_rope instead.
         if self.enable_sparse_sfa_c8:
             assert self.kv_a_layernorm is not None
-            select_fusion = self.select_k_rope_fusion_hook
-            fused_k_rope = select_fusion(attn_metadata, self.c8_cache_dtype) if select_fusion is not None else None
             return custom_kv_rmsnorm_rope(
                 kv_no_split,
                 self.kv_a_layernorm.weight,
@@ -1537,7 +1528,13 @@ class AscendSFAImpl(MLAAttentionImpl):
                 epsilon=self.kv_a_layernorm.variance_epsilon,
                 dst_type=self.c8_cache_dtype,
                 tile_size=self.sfa_qsfa_tile_size,
-                fused_k_rope=fused_k_rope,
+                use_mistral_k_rope=self.use_mistral_k_rope,
+                full_decode=(
+                    self.use_mistral_k_rope
+                    and attn_metadata.num_prefills == 0
+                    and attn_metadata.num_decode_tokens > 0
+                    and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+                ),
                 use_rope=self.use_rope,
             )
 
@@ -2455,17 +2452,21 @@ def custom_kv_rmsnorm_rope(
     epsilon: float = 1e-5,
     dst_type: torch.dtype | int = torch.float8_e4m3fn,
     tile_size: int = SFA_QSFA_TILE_SIZE,
-    fused_k_rope: KRoPEFusion | None = None,
+    use_mistral_k_rope: bool = False,
+    full_decode: bool = False,
     use_rope: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rms_in, rope_in = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
     k_nope, _ = torch_npu.npu_rms_norm(rms_in, gamma, epsilon=epsilon)
 
-    def native_rope() -> torch.Tensor:
-        return torch_npu.npu_interleave_rope(rope_in, cos, sin)
-
     if qk_rope_head_dim and use_rope:
-        k_rope = native_rope() if fused_k_rope is None else fused_k_rope(kv, cos, sin, native_rope)
+        if use_mistral_k_rope:
+            assert cos is not None and sin is not None
+            k_rope = DeviceOperator.mistral_mla_key_rope(
+                kv, cos, sin, kv_lora_rank=kv_lora_rank, cache_dtype=dst_type, full_decode=full_decode
+            )
+        else:
+            k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin)
     else:
         k_rope = rope_in
 

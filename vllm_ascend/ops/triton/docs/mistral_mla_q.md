@@ -38,8 +38,10 @@
   SSMax vectors. The model computes log positions in FP32. The wrapper checks
   query and rotary eligibility and returns `None` when the native fallback
   is needed.
-- `AscendMistralMLAAttention._prepare_sfa_query` selects this preparation
-  automatically for eligible Mistral decode queries.
+- `AscendMistralMLAAttention._prepare_sfa_query` passes the projection and
+  optional SSMax inputs to `DeviceOperator.mistral_mla_query`. The A5 adaptor
+  selects fusion for eligible decode queries and prepares both query lanes
+  natively otherwise. Native rotation writes into the projected query.
 - Cosine/sine row strides and the head count specialize the JIT kernel. Token
   count changes the launch grid. There is no autotuning or new warmup policy.
 - RoPE must precede SSMax for the target Attention query. The Indexer has a

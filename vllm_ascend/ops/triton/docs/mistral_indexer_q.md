@@ -38,10 +38,10 @@
   eligibility and returns `None` when the native fallback is needed.
 - No input is modified. Contiguous input weights are returned by alias;
   noncontiguous supported weights are copied to a fresh contiguous tensor.
-- Caller: `AscendMistralIndexerBackend._project_query_and_weights` in
-  `models/mistral_large4/model.py`.
-  Eligible inputs select the fused preparation automatically. No separate
-  fusion switch is required.
+- `AscendMistralIndexerBackend._prepare_indexer_query` calls
+  `DeviceOperator.mistral_indexer_query` with or without scoring weights.
+  The A5 adaptor attempts fusion only when weights are available. Native
+  preparation preserves the original weights or their absence.
 - This Indexer applies SSMax **before** RoPE. Target MLA query preparation has
   the opposite order and a different coordinate layout.
 - `tokens` is runtime with `do_not_specialize`. Layout strides, fixed model
