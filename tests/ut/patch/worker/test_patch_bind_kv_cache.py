@@ -1,10 +1,10 @@
-from typing import cast
+from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
 from vllm_ascend.patch.worker import patch_bind_kv_cache
 
 
@@ -42,7 +42,7 @@ def test_bind_kv_cache_preserves_materialized_attention_tuple() -> None:
 
     patch_bind_kv_cache.bind_kv_cache_to_layers(
         {layer_name: allocated},
-        {layer_name: cast(AttentionLayerBase, layer)},
+        {layer_name: layer},
     )
 
     assert layer.bind_called is False
@@ -58,17 +58,61 @@ def test_bind_kv_cache_accepts_materialized_mamba_states(
     conv_state = torch.zeros(5, 2, 3, dtype=torch.bfloat16)
     temporal_state = torch.zeros(5, 4, dtype=torch.float32)
     allocated = container_type((conv_state, temporal_state))
-    runner_caches: list[object] = []
 
-    patch_bind_kv_cache.bind_kv_cache(
+    patch_bind_kv_cache.bind_kv_cache_to_layers(
         {layer_name: allocated},
         {layer_name: layer},
-        runner_caches,
     )
 
-    assert runner_caches == [allocated]
     assert layer.kv_cache is allocated
     assert layer.kv_cache[0].is_contiguous()
     assert layer.kv_cache[1].is_contiguous()
     assert layer.kv_cache[0].data_ptr() == conv_state.data_ptr()
     assert layer.kv_cache[1].data_ptr() == temporal_state.data_ptr()
+
+
+def test_bind_kv_cache_to_layers_dispatches_unpacking_layers(monkeypatch) -> None:
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    unpacking_layer = DeepseekV41CacheLayer(vllm_config, "model.layers.0.self_attn", object())
+    recorded: list[object] = []
+    monkeypatch.setattr(unpacking_layer, "bind_kv_cache", recorded.append)
+    plain_layer = _TensorOnlyAttentionLayer()
+
+    unpacking_cache = (torch.zeros(2, 4), torch.zeros(2, 4))
+    plain_cache = (torch.zeros(2, 4), torch.zeros(2, 4))
+    patch_bind_kv_cache.bind_kv_cache_to_layers(
+        {
+            "model.layers.0.self_attn": unpacking_cache,
+            "model.layers.1.self_attn": plain_cache,
+        },
+        {
+            "model.layers.0.self_attn": unpacking_layer,
+            "model.layers.1.self_attn": plain_layer,
+        },
+    )
+
+    assert recorded == [unpacking_cache]
+    assert plain_layer.bind_called is False
+    assert plain_layer.kv_cache is plain_cache
+
+
+def test_bind_kv_cache_to_layers_unpacks_hy4_attention() -> None:
+    from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
+
+    layer = AscendHYV4FlashAttention.__new__(AscendHYV4FlashAttention)
+    cache = torch.zeros(2, 1, 4, 8)
+    layer_name = "model.layers.0.self_attn"
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers(
+        {layer_name: (cache,)},
+        {layer_name: layer},
+    )
+
+    assert layer.kv_cache is cache
+
+
+def test_patch_bind_kv_cache_does_not_expose_legacy_bind_kv_cache() -> None:
+    assert not hasattr(patch_bind_kv_cache, "bind_kv_cache")

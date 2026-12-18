@@ -25,7 +25,7 @@ import torch_npu
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm.config import VllmConfig
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -42,18 +42,16 @@ from vllm.utils.math_utils import round_down
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheSpec,
-    MambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec
 from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -70,7 +68,6 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     parallel_info,
     validate_register_region_count,
 )
-from vllm_ascend.distributed.utils import get_decode_context_model_parallel_rank
 from vllm_ascend.utils import get_kv_cache_tensor_layers, npu_stream_switch, trans_nd_to_nz
 
 # isort: off
@@ -1223,7 +1220,7 @@ class MooncakeLayerwiseConnectorScheduler:
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, engine_id: str):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
-        self.block_size = [group_spec.kv_cache_spec.block_size for group_spec in kv_cache_config.kv_cache_groups]
+        self.block_size = [get_group_layout(group_spec).block_size for group_spec in kv_cache_config.kv_cache_groups]
         self.engine_id = engine_id
         logger.info("Initializing Mooncake Scheduler %s", engine_id)
 
@@ -1271,7 +1268,7 @@ class MooncakeLayerwiseConnectorScheduler:
     @staticmethod
     def _iter_kv_cache_specs(kv_cache_config: KVCacheConfig):
         for kv_cache_group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = kv_cache_group.kv_cache_spec
+            kv_cache_spec = get_group_layout(kv_cache_group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 yield from kv_cache_spec.kv_cache_specs.values()
             else:
@@ -1598,7 +1595,9 @@ class MooncakeLayerwiseConnectorWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.num_kv_cache_groups = len(self.kv_cache_config.kv_cache_groups)
-        self.kv_cache_specs: list[KVCacheSpec] = [spec.kv_cache_spec for spec in self.kv_cache_config.kv_cache_groups]
+        self.kv_cache_specs: list[KVCacheSpec] = [
+            get_group_layout(spec) for spec in self.kv_cache_config.kv_cache_groups
+        ]
         self.local_engine_id: str = " "
         self.engine_id = engine_id
         self.dp_rank: int = vllm_config.parallel_config.data_parallel_rank
@@ -1607,7 +1606,7 @@ class MooncakeLayerwiseConnectorWorker:
         self.pcp_size: int = vllm_config.parallel_config.prefill_context_parallel_size
         self.pcp_rank: int = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
         self.dcp_size: int = vllm_config.parallel_config.decode_context_parallel_size
-        self.dcp_rank: int = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
+        self.dcp_rank: int = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
         self.tp_group = get_tp_group()
         self.kv_caches: dict[str, torch.Tensor] = {}
         self.side_channel_host = get_ip()
@@ -1735,11 +1734,12 @@ class MooncakeLayerwiseConnectorWorker:
         lengths = []
         use_kv_buffer = False
         kv_buffer = None
+        group_block_size_scales: dict[int, int] = {}
         for layer_name, kv_cache_tuple in kv_caches.items():
             if isinstance(kv_cache_tuple, (list, tuple)) is False:
                 kv_cache_tuple = [kv_cache_tuple]
             layer_kv_group_id = layer2group_ids[layer_name]
-            layer_kv_cache_spec = kv_cache_groups[layer_kv_group_id].kv_cache_spec
+            layer_kv_cache_spec = get_group_layout(kv_cache_groups[layer_kv_group_id])
             if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
                 layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[layer_name]
             if (
@@ -1760,6 +1760,15 @@ class MooncakeLayerwiseConnectorWorker:
                     "The external block size must be an integer multiple of the kernel block size."
                 )
                 block_size_scale = tensor_num_blocks // num_blocks
+                group_block_size_scale = group_block_size_scales.setdefault(
+                    layer_kv_group_id,
+                    block_size_scale,
+                )
+                if group_block_size_scale != block_size_scale:
+                    raise NotImplementedError(
+                        "Mooncake layerwise connector does not support KV cache components "
+                        "with different block size scales in one group, including DCP replicated indexer cache."
+                    )
                 block_shape = single_kv_cache.shape[block_start_rank:]
                 single_layer_meta.tensor_group_idx.append(layer_kv_group_id)
                 single_layer_meta.kv_caches_base_addr.append(single_kv_cache.data_ptr())
@@ -1805,13 +1814,35 @@ class MooncakeLayerwiseConnectorWorker:
                 mtp_layer_name = layer_name
                 continue
             self.index_to_name[extract_layer_index(layer_name, num_attn_module)].append(layer_name)
-            assert len(self.index_to_name[extract_layer_index(layer_name, num_attn_module)]) == 1, (
-                "Mooncake Layerwise Connector does not support multiple `attn_module` in one layer now."
-            )
-        if mtp_layer_name != "":
-            self.index_to_name[max(self.index_to_name.keys()) + 1].append(mtp_layer_name)
-        if self.total_layers < len(self.layer_metadata.keys()):
-            self.total_layers = len(self.layer_metadata.keys())
+        if mtp_layer_name:
+            self.index_to_name[max(self.index_to_name, default=-1) + 1].append(mtp_layer_name)
+
+        # Runner V2 registers the SFA indexer separately but emits one
+        # save callback per physical layer. Keep one transfer/fence for
+        # all the planes that share the same block table.
+        for names in self.index_to_name.values():
+            if len(names) == 1:
+                continue
+            names.sort(key=lambda name: "indexer" in name.lower())
+            primary = self.layer_metadata[names[0]]
+            for name in names[1:]:
+                component = self.layer_metadata[name]
+                if component.tensor_group_idx[0] != primary.tensor_group_idx[0]:
+                    raise AssertionError(f"Mooncake layerwise components must share one KV cache group: {names}")
+                if (
+                    "indexer" not in name.lower()
+                    or "indexer" in names[0].lower()
+                    or self.pd_head_ratio != 1
+                    or self.enable_kv_quant
+                    or self.enable_c8_quant
+                ):
+                    raise ValueError(f"CANN layerwise transfer requires a single unsharded SFA group: {names}")
+                primary.tensor_group_idx.extend(component.tensor_group_idx)
+                primary.kv_caches_base_addr.extend(component.kv_caches_base_addr)
+                primary.block_len.extend(component.block_len)
+                primary.block_size_scale.extend(component.block_size_scale)
+        if self.index_to_name:
+            self.total_layers = max(self.total_layers, max(self.index_to_name) + 1)
 
         # After KV Caches registered, start the sending or receiving thread.
         metadata = MooncakeAgentMetadata(

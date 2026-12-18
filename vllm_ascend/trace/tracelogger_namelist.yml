@@ -263,7 +263,7 @@ targets:
     entry_operation: *scheduler_update_entry
     exit_operation: *scheduler_update_exit
 
-  - module: "vllm_ascend.worker.v1.model_runner:NPUModelRunner"
+  - module: "vllm_ascend.worker.v2.model_runner:NPUModelRunner"
     trace_scope: worker
     function_name: execute_model
     entry_operation: |
@@ -296,36 +296,34 @@ targets:
                   f"{main_model_end_time}|{execute_model_cost_time}|{engine_core_str}"
               )
 
-  - module: "vllm_ascend.worker.v1.model_runner:NPUModelRunner"
+  - module: "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator:AscendTargetDependentARSpeculator"
     trace_scope: worker
-    function_name: propose_draft_token_ids
+    function_name: propose
     entry_operation: |
       import os
       import time
       from vllm_ascend.trace.utils import log_action, request_id_from_obj
-      scheduler_output = args[2] if len(args) > 2 else kwargs.get("scheduler_output")
-      if scheduler_output is not None:
+      batch = args[0] if args else kwargs.get("input_batch")
+      if batch is not None:
           self._trace_mtp_model_start_time = time.time()
-          for req in getattr(scheduler_output, "scheduled_new_reqs", []):
-              request_id = getattr(req, "req_id", request_id_from_obj(req))
+          for request_id in getattr(batch, "req_ids", ()):
               if os.getenv("ROLE") == "prefill":
                   log_action("Prefill start execute mtp model", request_id)
     exit_operation: |
       import os
       import time
       from vllm_ascend.trace.utils import ip_str, log_action, log_raw, request_id_from_obj
-      scheduler_output = args[2] if len(args) > 2 else kwargs.get("scheduler_output")
-      if scheduler_output is not None:
-          for req in getattr(scheduler_output, "scheduled_new_reqs", []):
-              request_id = getattr(req, "req_id", request_id_from_obj(req))
+      batch = args[0] if args else kwargs.get("input_batch")
+      if batch is not None:
+          for request_id in getattr(batch, "req_ids", ()):
               if os.getenv("ROLE") == "prefill":
                   log_action("Prefill done execute mtp model", request_id)
-          if getattr(scheduler_output, "total_num_scheduled_tokens", 0) != 0 and os.getenv("ROLE") != "prefill":
+          if getattr(batch, "num_tokens", 0) != 0 and os.getenv("ROLE") != "prefill":
               mtp_model_start_time = getattr(self, "_trace_mtp_model_start_time", None)
               if mtp_model_start_time is not None:
                   mtp_model_end_time = time.time()
                   execute_model_cost_time = (mtp_model_end_time - mtp_model_start_time) * 1000
-                  engine_core_str = getattr(scheduler_output, "engine_core_str", "")
+                  engine_core_str = getattr(batch, "engine_core_str", "")
                   log_raw(
                       f"profile_mtpmodel: {os.getenv('ROLE')}_{ip_str}|{mtp_model_start_time}|"
                       f"{mtp_model_end_time}|{execute_model_cost_time}|{engine_core_str}"

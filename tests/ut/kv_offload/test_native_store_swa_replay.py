@@ -21,6 +21,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_model_runner_output
 from tests.ut.kv_offload.replay_utils import (
     BLOCK_SIZE,
     WINDOW,
@@ -30,7 +31,6 @@ from tests.ut.kv_offload.replay_utils import (
 from tests.ut.kv_offload.replay_utils import (
     replay_scheduler as _replay_scheduler_fixture,
 )
-from tests.ut.kv_offload.utils import create_model_runner_output
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_scheduler, pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
@@ -66,7 +66,7 @@ class MemoryBackend:
     def exists(self, keys):
         return [int(key in self.objects) for key in keys]
 
-    def put(self, keys, addresses, sizes):
+    def put(self, keys, addresses, sizes, session_ids=None):
         for key, pointers, lengths in zip(keys, addresses, sizes, strict=True):
             self.objects[key] = tuple(ctypes.string_at(ptr, size) for ptr, size in zip(pointers, lengths, strict=True))
         return [True] * len(keys)
@@ -167,7 +167,7 @@ def store_runtime(replay_scheduler, monkeypatch, request):
                     "kv_role": request.param,
                     "kv_connector_extra_config": {
                         "backend": "mooncake",
-                        "consumer_is_to_load": True,
+                        "enable_lookup": True,
                         "load_async": False,
                     },
                 },
@@ -183,8 +183,7 @@ def store_runtime(replay_scheduler, monkeypatch, request):
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(pool_worker, "get_pcp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(pool_worker, "get_dcp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(pool_worker.KVPoolWorker, "_align_kv_ptrs", lambda *_args: None)
     monkeypatch.setattr(KVCacheStoreRecvingThread, "start", lambda self: self.ready_event.set())
     monkeypatch.setattr(KVCacheStoreSendingThread, "start", lambda self: self.ready_event.set())
@@ -206,9 +205,7 @@ def store_runtime(replay_scheduler, monkeypatch, request):
     )
     with (
         patch.object(pool_scheduler, "LookupKeyClient", return_value=client),
-        patch.object(
-            pool_scheduler.importlib, "import_module", return_value=SimpleNamespace(MooncakeBackend=type(backend))
-        ),
+        patch.object(pool_scheduler, "resolve_backend", return_value=("mooncake", type(backend))),
     ):
         multi = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, plan)
         store = multi._connectors[1]
@@ -240,7 +237,6 @@ def seed_store(runtime, request, hit):
         pool.token_database,
         pool.grouped_block_size,
         0,
-        tp_size=1,
         put_step=1,
         kv_role="kv_producer",
         ready_event=threading.Event(),
@@ -344,10 +340,7 @@ def test_store_preemption_rebuilds_from_local_global_prefix(store_runtime):
     resumed = r.scheduler.schedule()
     assert req.replay_start == 96 - WINDOW
     assert req.request_id not in r.multi._requests_to_connector
-    if r.scheduler.use_v2_model_runner:
-        assert resumed.scheduled_new_reqs[0].replay_start == 96 - WINDOW
-    else:
-        assert resumed.scheduled_cached_reqs.replay_start == {req.request_id: 96 - WINDOW}
+    assert resumed.scheduled_new_reqs[0].replay_start == 96 - WINDOW
 
 
 def test_store_load_preserves_a_shared_local_global_prefix(store_runtime):

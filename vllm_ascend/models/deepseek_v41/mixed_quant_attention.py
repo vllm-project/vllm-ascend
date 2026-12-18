@@ -5,15 +5,6 @@
 from __future__ import annotations
 
 import torch
-import torch_npu
-
-try:
-    import cann_ops_transformer  # noqa: F401  # Registers torch.ops.cann_ops_transformer.*
-    import custom_ops  # noqa: F401  # Registers torch.ops.custom.* from the wheel.
-except ImportError:
-    # A3 environments do not ship the ds41 operator wheels; the packed-cache
-    # path below is gated to A5 and raises a clear error when they are missing.
-    pass
 
 from vllm_ascend.ops import packaged_attention as ops
 from vllm_ascend.ops.triton.build_window_indices import (
@@ -23,21 +14,11 @@ from vllm_ascend.ops.triton.packed_cache_slot_mapping import build_packed_cache_
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
 )
+from vllm_ascend.ops.triton.quantize_mxfp4_indexer import (
+    quantize_mxfp4_indexer,
+    write_mxfp4_indexer_cache,
+)
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
-
-
-def quantize_query_mxfp4(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize the indexer query to MXFP4 with the native NPU dynamic op.
-
-    Returns packed E2M1 data ``[T, H, width/2]`` (uint8) and E8M0 scales
-    ``[T, H, width/32]`` (uint8), matching the ds41 indexer operand layout.
-    """
-    n_heads = query.shape[-2]
-    width = query.shape[-1]
-    quantized, scale = torch_npu.npu_dynamic_mx_quant(query, dst_type=torch_npu.float4_e2m1fn_x2)
-    quantized = quantized.view(torch.uint8).reshape(-1, n_heads, width // 2)
-    scale = scale.contiguous().view(torch.uint8).reshape(quantized.shape[0], n_heads, width // 32)
-    return quantized, scale
 
 
 def _common(query, weights, source_cache, source_metadata, compress_ratio, quantized_query, query_scale):
@@ -46,11 +27,11 @@ def _common(query, weights, source_cache, source_metadata, compress_ratio, quant
         raise RuntimeError("A5 QLI metadata was not built")
     wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
     if quantized_query is None:
-        quantized_query, query_scale = quantize_query_mxfp4(query)
+        quantized_query, query_scale = quantize_mxfp4_indexer(query)
     query_start_loc = source_metadata.query_start_loc
     return (
         quantized_query,
-        query_scale.unflatten(-1, (2, 2)).contiguous(),
+        query_scale.view(query.shape[0], query.shape[1], 2, 2),
         weights.float().contiguous(),
         source_cache[0],
         source_cache[1].unflatten(-1, (2, 2)),
@@ -105,7 +86,7 @@ def _qli(
         qs,
         ks,
         topk,
-        1,
+        5,  # CANN MXFP4 mode
         candidate_topk_blocks=(candidate_topk_blocks if is_candidate_source else -1),
         candidate_block_size=(candidate_block_size if is_candidate_source else -1),
         **common,
@@ -251,23 +232,6 @@ def run_a5_indexer(
     )
 
 
-def build_smla_metadata(length_rows: torch.Tensor, cu_seqlens_q: torch.Tensor) -> torch.Tensor:
-    """Build the fixed A5 mixed-quant SMLA launch metadata."""
-    return ops.mixed_quant_sparse_flash_mla_metadata(
-        length_rows,
-        length_rows,
-        cu_seqlens_q=cu_seqlens_q,
-        num_heads_q=64,
-        num_heads_kv=1,
-        head_dim=512,
-        quant_mode=1,
-        layout_q="TND",
-        layout_kv="PA_BBND",
-        has_ori_kv=True,
-        has_cmp_kv=True,
-    )
-
-
 def _resolve_window_indices(q, metadata, window_size):
     indices = metadata.swa.ori_sparse_indices
     lengths = metadata.swa.ori_topk_length
@@ -299,7 +263,11 @@ def qsmla(
     else:
         cmp_indices = None
         cmp_lengths = None
-    task_metadata = metadata.swa.smla_metadata
+    ratio = metadata.attention.compress_ratio if has_cmp else 0
+    plans = metadata.swa.a5_smla_plans
+    if plans is None or ratio not in plans:
+        raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
+    task_metadata = plans[ratio]
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
     output, _ = ops.mixed_quant_sparse_flash_mla(
         q,
@@ -342,7 +310,7 @@ def write_attention_cache(
         quant_mode = "mxfp8_bf16"
     else:
         raise ValueError(f"unsupported A5 cache kind: {kind}")
-    torch.ops.custom.kv_compress_epilog_v2(
+    torch.ops._C_ascend.kv_compress_epilog_v2(
         cache_arg,
         values.contiguous(),
         flat_slots.contiguous(),
@@ -353,14 +321,25 @@ def write_attention_cache(
     )
 
 
+def write_index_cache(
+    cache: tuple[torch.Tensor, torch.Tensor] | list[torch.Tensor],
+    coordinates: torch.Tensor,
+    values: torch.Tensor,
+    *,
+    dense_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+    folded: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    return write_mxfp4_indexer_cache(values, coordinates, cache[0], cache[1], dense_query=dense_query, folded=folded)
+
+
 class MixedQuantPackedCacheOps:
     """Packed mixed-quant cache ABI selected by the hardware adaptor."""
 
     build_packed_cache_slot_mapping = staticmethod(build_packed_cache_slot_mapping)
     build_window_indices = staticmethod(build_window_indices_triton)
-    build_smla_metadata = staticmethod(build_smla_metadata)
     qsmla = staticmethod(qsmla)
     run_a5_indexer = staticmethod(run_a5_indexer)
     write_attention_cache = staticmethod(write_attention_cache)
+    write_index_cache = staticmethod(write_index_cache)
     mixed_quant_sparse_flash_mla_metadata = staticmethod(ops.mixed_quant_sparse_flash_mla_metadata)
     quant_lightning_indexer_metadata = staticmethod(ops.quant_lightning_indexer_metadata)

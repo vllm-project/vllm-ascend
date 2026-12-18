@@ -14,6 +14,7 @@ Convert DeepSeek-V4 native FP8 weights to W8A8 or W4A8 quantized weights in Mode
 > Regardless of auto-detection, **always pass `--config` explicitly** for clarity. See Usage below.
 
 **Key differences between variants**:
+
 - **Flash**: 1 MTP layer, uses `e_proj`/`h_proj` for MTP projection
 - **Pro**: 1 MTP layer, uses `e_proj`/`h_proj` for MTP projection; routed experts go W4A8 (4-bit) for smaller checkpoint size
 - **DSpark** (Flash-DSpark + Pro-DSpark): 3 MTP draft layers, uses `main_proj` for MTP projection; draft `wo_a` kept as FP8 (vllm-ascend has dedicated dequant path)
@@ -22,14 +23,14 @@ Convert DeepSeek-V4 native FP8 weights to W8A8 or W4A8 quantized weights in Mode
 
 - **Hardware**: Ascend NPU (Atlas 800I A2 / Atlas A3 Inference series) — optional, see `--device` below
 - **Software**:
-  - PyTorch (required)
-  - torch_npu (optional, only needed for `--device npu`)
-  - vllm-ascend (for loading the quantized weights)
+    - PyTorch (required)
+    - torch_npu (optional, only needed for `--device npu`)
+    - vllm-ascend (for loading the quantized weights)
 - **Input**: DeepSeek-V4 FP8 HF weights:
-  - [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash)
-  - [DeepSeek-V4-Pro](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro)
-  - [DeepSeek-V4-Flash-DSpark](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-DSpark)
-  - [DeepSeek-V4-Pro-DSpark](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro-DSpark)
+    - [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash)
+    - [DeepSeek-V4-Pro](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro)
+    - [DeepSeek-V4-Flash-DSpark](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-DSpark)
+    - [DeepSeek-V4-Pro-DSpark](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro-DSpark)
 
 ## Usage
 
@@ -45,6 +46,7 @@ python examples/quantization/deepseek_v4/quantize.py \
 ```
 
 Serve:
+
 ```bash
 vllm serve /path/to/DeepSeek-V4-Flash-w8a8
 ```
@@ -59,6 +61,7 @@ python examples/quantization/deepseek_v4/quantize.py \
 ```
 
 Serve:
+
 ```bash
 vllm serve /path/to/DeepSeek-V4-Pro-w4a8
 ```
@@ -73,6 +76,7 @@ python examples/quantization/deepseek_v4/quantize.py \
 ```
 
 Serve with speculative config:
+
 ```bash
 vllm serve /path/to/DeepSeek-V4-Flash-DSpark-w8a8 \
     --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
@@ -88,6 +92,7 @@ python examples/quantization/deepseek_v4/quantize.py \
 ```
 
 Serve with speculative config:
+
 ```bash
 vllm serve /path/to/DeepSeek-V4-Pro-DSpark-w8a8 \
     --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
@@ -155,6 +160,7 @@ W8A8 for all Linear layers:
 - **`*e_proj`, `*h_proj`** — quantize MTP projection layers
 
 Each quantized weight produces three tensors:
+
 - `.weight` (int8) — quantized weight
 - `.weight_scale` (float32) — per-channel scale
 - `.weight_offset` (float32) — per-channel offset (zeros for symmetric quant)
@@ -169,12 +175,14 @@ Mixed W4A8 + W8A8 — routed experts use W4A8 (4-bit) for smaller checkpoint, ev
 - **Rule 4: MTP projections** → W8A8 (`e_proj`, `h_proj` — Pro uses same MTP structure as Flash)
 
 W4A8 quantized weights produce four tensors per layer:
+
 - `.weight` (int8, packed int4) — two 4-bit values packed per int8 element, shape `[output//2, input]`
 - `.weight_scale` (float32) — per-channel scale
 - `.weight_offset` (float32) — per-channel offset (zeros for symmetric quant)
 - `.scale_bias` (float32) — precomputed `(quant_weight * scale).sum(dim=1) * 8`
 
 W4A8 algorithm aligns with msmodelslim:
+
 - Per-channel symmetric quantization (minmax, Q_MAX=7, Q_MIN=-8)
 - int4 packing: transpose → pack along output dim (`high<<4 | low&0x0F`) → transpose back
 - `scale_bias` calculated from quantized integer values (not original weights)
@@ -191,7 +199,7 @@ W8A8 for all Linear layers. DSpark has 3 MTP draft layers (vs Flash's 1), uses `
 
 ## How It Works
 
-```
+```text
 FP8 weight + .scale ──decode_fp8──▶ BF16 weight
                                           │
                               YAML match + dim==2?
@@ -203,6 +211,7 @@ DSpark draft wo_a (mtp.N.attn.wo_a): skip dequant/quant, output FP8 + .scale as-
 ```
 
 Quantization logic references [msmodelslim](https://gitee.com/ascend/msit/tree/master/msmodelslim):
+
 - FP8 dequant: `decode_fp8` / `decode_fp4` (128×128 block)
 - W8A8 weight quant: per-channel symmetric (`clamp([-128, 127])`)
 - W4A8 weight quant: per-channel symmetric minmax (Q_MAX=7), int4 packed in int8, scale_bias precomputed
@@ -224,6 +233,7 @@ python examples/quantization/deepseek_v4/quantize.py \
 The script detects the checkpoint file (`.quantize_checkpoint.json` in the output directory), restores progress, skips already-completed input shards, and continues. The checkpoint is automatically deleted after `writer.close()` succeeds (all shards processed, index.json and quant_model_description.json written).
 
 **What happens on crash**:
+
 - Each input shard is force-flushed to disk + checkpoint written atomically (temp file + rename)
 - On resume: stale temporary shard files (from a crash between flush and checkpoint) are cleaned up, completed shards are skipped
 - On successful completion: checkpoint file is deleted, output is identical to a non-interrupted run

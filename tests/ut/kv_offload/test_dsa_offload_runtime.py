@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from vllm_ascend.attention import dsa_offload_runtime
 from vllm_ascend.attention.dsa_offload_runtime import (
@@ -18,7 +17,6 @@ from vllm_ascend.attention.dsa_offload_state import (
     DsaResidentState,
 )
 from vllm_ascend.ops.dsa_offload import DsaOffloadConfig
-from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 
 
 def _workspace(layer_id: int, batch_capacity: int = 2) -> DsaLayerWorkspace:
@@ -237,6 +235,13 @@ def test_row_replacement_without_move_clears_metadata():
 
 
 def test_new_request_invalidates_empty_row_after_graph_warmup(monkeypatch):
+    NPUInputBatch = pytest.importorskip(
+        "vllm_ascend.worker.npu_input_batch",
+        reason="The RFC request insertion callback requires the removed Model Runner V1 input batch.",
+        exc_type=ModuleNotFoundError,
+    ).NPUInputBatch
+    from vllm.v1.worker.gpu_input_batch import InputBatch
+
     notifications = []
 
     def record_changes(moves, invalidated):

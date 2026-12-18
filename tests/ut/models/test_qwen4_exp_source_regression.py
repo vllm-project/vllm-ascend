@@ -25,46 +25,39 @@ def test_qwen4_exp_reuses_upstream_vllm_model_ownership() -> None:
         assert not (model_root / platform_neutral_dir).exists()
 
 
-def test_qwen4_exp_ascend_wrapper_owns_sequence_parallel_moe_region() -> None:
+def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     model = _source("vllm_ascend/models/qwen4_exp/model.py")
     mtp = _source("vllm_ascend/models/qwen4_exp/mtp.py")
-    pp_compat = _source("vllm_ascend/patch/platform/patch_qwen4_exp_pp.py")
     model_state = _source("vllm_ascend/models/qwen4_exp/model_state.py")
-    runner = _source("vllm_ascend/worker/v1/model_runner.py")
-
-    assert "class AscendQwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock)" in model
-    assert "class AscendQwen4ExpPLELayer(upstream_model.Qwen4ExpPLELayer)" in model
-    assert "self.mlp = AscendQwen4ExpSparseMoeBlock(" in model
-    assert "upstream_model.Qwen4ExpDecoderLayer = AscendQwen4ExpDecoderLayer" in model
-    assert "reduce_results=not self.use_sequence_parallel" in model
-    assert "already_sequence_parallel=self.use_sequence_parallel" in model
-    assert "block_input = sp_all_gather(block_input)" in model
-    assert "attn_out = sp_reduce_scatter(attn_out)" in model
-    assert "gathered_ple = sp_all_gather(" in model
-    assert "torch.cat((gated_output, conv_input), dim=-1)" in model
-    assert "gated_output.add_(conv_output)" in model
-    assert "ple_output_is_full_tokens = self.use_sequence_parallel" in model
-    assert "injection = sp_shard(injection)" in model
-    assert "embeddings = sp_shard(embeddings)" in model
-    assert "forward_context.is_padding = sp_padding_mask(" in model
-    assert "hidden_states = sp_shard(hidden_states)" in model
-    assert "pp_group = get_pp_group()" in model
-    assert "if pp_group.is_first_rank:" in model
-    assert "if not pp_group.is_last_rank:" in model
-    assert "and hidden_states.shape[0] == positions.shape[-1]" in model
-    assert "hidden_states = sp_all_gather(hidden_states)" in model
+    ple = _source("vllm_ascend/models/qwen4_exp/ple.py")
+    assert "class AscendQwen4ExpDecoderLayer" not in model
+    assert model.count("def forward(") == 1
+    assert "output = super().forward(" in model
+    assert 'sp_all_gather(output["hidden_states"])' in model
+    assert '"hidden_states": sp_shard(hidden_states)' in model
+    assert "intermediate_tensors.tensors" in model
+    assert "output.tensors" in model
     assert "pp_intermediate_tensors_are_full_tokens = True" in model
-    assert "def _get_pp_intermediate_tensors" in runner
-    assert "MRV1 transports full PP intermediates" in runner
-    assert "pipeline_parallel_size=1" not in model
-    assert "torch.cat((multi_hidden, sample_hidden_states), dim=-1)" in model
-    assert "and hidden_states.shape[0] == positions.shape[-1]" in mtp
+    assert "upstream_model.sp_all_gather = sp_all_gather" in model
+    assert "upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter" in model
+    assert "upstream_model.sp_shard = sp_shard" in model
+    assert "upstream_ple.sp_all_gather = sp_all_gather" in model
+    assert "upstream_ple.sp_reduce_scatter = sp_reduce_scatter" in model
+    assert "upstream_ple.sp_shard = sp_shard" in model
+    assert "upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention" in model
+    assert "AscendQwen4ExpSparseMoeBlock" not in model
+    assert "upstream_model.Qwen4ExpSparseMoeBlock" not in model
+    assert "inputs_embeds: torch.Tensor | None = None" in model
+    assert "inputs_embeds=inputs_embeds" in model
+    assert "if self.use_hc_sequence_parallel:" in mtp
+    assert "hidden_states = sp_shard(hidden_states)" in mtp
+    assert "sequence_parallel_chunk" not in model + mtp
     assert "hidden_states = sp_all_gather(hidden_states)" not in mtp
     assert "torch.cat((multi_hidden, sample_hidden_states), dim=-1)" in mtp
-    assert "text_config.ple_layer_ids = []" in pp_compat
-    assert "Qwen4ExpModelState.__init__" not in pp_compat
-    assert "class AscendQwen4ExpModelState" in model_state
-    assert "get_pp_group().is_first_rank" in model_state
+    assert not (ROOT / "vllm_ascend/patch/platform/patch_qwen4_exp_pp.py").exists()
+    assert "ple_layer_ids = []" not in model_state
+    assert "if intermediate_tensors is None:" in mtp
+    assert "get_npu_view_from_cpu_tensor" not in ple
 
 
 def test_qwen4_exp_registry_uses_ascend_wrappers() -> None:
@@ -105,11 +98,14 @@ def test_qsa_hot_paths_do_not_add_host_tensor_syncs() -> None:
             "vllm_ascend/models/qwen4_exp/ops.py",
             "vllm_ascend/models/qwen4_exp/lightning_indexer.py",
             "vllm_ascend/ops/triton/qwen4_exp/qsa.py",
+            "vllm_ascend/ops/triton/linearnorm/qsa_rmsnorm_mrope.py",
+            "vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py",
         )
     )
     assert ".item(" not in qsa_sources
     assert "torch.equal(" not in qsa_sources
-    assert qsa_sources.count("positions.clamp(0, cache.shape[0] - 1).contiguous()") >= 3
+    # Position clamping may be fused into RoPE; its numerical boundary cases
+    # are covered by the per-operator *_mrope.py NPU tests, not launch counts.
 
 
 def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
@@ -119,14 +115,14 @@ def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
     branch = attn_utils[branch_start:branch_end]
 
     assert "num_reqs > num_actual_reqs" in branch
-    assert "query_start_loc_cpu=common_attn_metadata.query_start_loc_cpu[" in branch
+    assert "query_start_loc_cpu=layer_common.query_start_loc_cpu[" in branch
     assert ": num_actual_reqs + 1" in branch
 
 
 def test_qsa_uses_fused_sparse_backends_and_upstream_qkv_projection() -> None:
     qsa = _source("vllm_ascend/models/qwen4_exp/qsa.py")
-    assert "return qsa_select_paged_tokens_lightning_v2(" in qsa
-    assert "return dispatch_qsa_attention(" in qsa
+    assert "selected = qsa_select_paged_tokens_lightning_v2(" in qsa
+    assert "result = qsa_gbsa_attention(" in qsa
     assert "torch.ops.vllm.triton_qsa_rmsnorm_mrope(" in qsa
     assert "torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(" in qsa
     assert "def _project_qkv_gate(" in qsa

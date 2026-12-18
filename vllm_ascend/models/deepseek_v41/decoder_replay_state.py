@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-# [Role] Prepare the compact V4.1 decoder replay batch and its metadata.
-# [Invariants] Consumers and retirement join the metadata producer before reuse.
-# [Timeouts & Locks] Stream events order device work without host synchronization.
-# [Side-Effect Policy] Mutate replay buffers and enqueue worker-owned metadata tasks.
-
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
@@ -18,6 +13,7 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_pcp_group, get_tp_group, tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -81,6 +77,7 @@ class DecoderReplayState:
         self._pcp_replay_start = CpuGpuBuffer(local_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self.slots: torch.Tensor | None = None
         self.builders: list[tuple[int, list[str], AscendDSAV41MetadataBuilder]] = []
+        self.first_swa_builder: tuple[int, list[str], AscendDSAV41MetadataBuilder] | None = None
         self.metadata: dict[str, AscendDSAV41Metadata] = {}
         self.metadata_ready: torch.npu.Event | None = None
         self.num_tokens = 0
@@ -101,10 +98,20 @@ class DecoderReplayState:
             & ~self.keeps_rows[global_batch.idx_mapping_np[:num_global_reqs]]
         )
         global_kept = np.where(trim, np.minimum(global_lens, self.layers.window), global_lens)
-        if not (global_kept < global_lens).any():
+        trimmed = global_kept < global_lens
+        if not trimmed.any():
             return None
-        num_padded = int(global_kept.sum())
-        if num_padded >= batch.num_tokens_after_padding:
+        global_kept_count = int(global_kept.sum())
+        # A prefix hit re-indexes the replay window across ranks, so the PCP
+        # branch must compact even when the global window is wider than one
+        # rank's shard. Without cached context, keep ordinary replay when the
+        # global window is at least as wide as the nominal shard. Both counts
+        # come from the global batch, so every PCP rank takes the same branch.
+        has_cached_context = bool((trimmed & (global_batch.seq_lens_np[:num_global_reqs] > global_lens)).any())
+        global_extent = int(global_batch.query_start_loc_np[num_global_reqs])
+        pcp_size = max(getattr(self.config.parallel_config, "prefill_context_parallel_size", 1), 1)
+        rank_shard = -(-global_extent // pcp_size)
+        if global_kept_count >= rank_shard and not has_cached_context:
             return None
 
         starts = np.zeros(self.keeps_rows.size, dtype=np.int32)
@@ -122,7 +129,13 @@ class DecoderReplayState:
             inputs.encoder_replay_start[: batch.num_reqs],
             self._pcp_replay_start.gpu[: batch.num_reqs],
         )
-        return kept_lens, num_padded, replay_start
+        # The partitioner lays out one equally padded slot shard per PCP rank,
+        # including empty ranks. Derive the collective width from this shared
+        # layout to keep replay within the original per-rank MegaMoe budget.
+        original_rank_width = inputs.slot_mappings.shape[1] // pcp_size
+        replay_num_tokens = min(global_kept_count, original_rank_width)
+        assert kept_lens.sum() <= replay_num_tokens, "PCP replay retains more rows than its padded width"
+        return kept_lens, replay_num_tokens, replay_start
 
     def _build_replay_pcp_context(
         self, inputs: DecoderReplayInputs, global_kept_lens: np.ndarray
@@ -143,7 +156,7 @@ class DecoderReplayState:
                 for req, kept in enumerate(global_kept_lens)
             ]
         )
-        global_rows = torch.as_tensor(source_rows, device=self.rows.device)
+        global_rows = async_tensor_h2d(source_rows, device=self.rows.device)
         local_rows = context.local_token_indices.index_select(0, self.rows[: self.num_actual_tokens])
         padded_rows = torch.full(
             (self.num_tokens,), global_batch.num_tokens, dtype=torch.int64, device=self.rows.device
@@ -163,7 +176,7 @@ class DecoderReplayState:
                 num_scheduled_tokens=global_kept_lens,
                 num_computed_tokens_np=global_batch.seq_lens_np[:num_reqs] - global_kept_lens,
                 query_start_loc_np=global_offsets,
-                query_start_loc=torch.as_tensor(global_offsets, device=self.rows.device),
+                query_start_loc=async_tensor_h2d(global_offsets, device=self.rows.device),
                 input_ids=global_batch.input_ids.index_select(0, global_rows),
                 positions=global_batch.positions.index_select(0, global_rows),
                 max_query_len=int(global_kept_lens.max(initial=0)),
@@ -172,7 +185,10 @@ class DecoderReplayState:
         return replace(
             context,
             global_batch=compact_batch,
+            # KPool pads each rank's keys to this width before all-gather.
+            local_num_tokens=self.num_tokens,
             global_slot_mappings=context.global_slot_mappings.index_select(1, global_rows),
+            # One index per retained global row restores the gathered keys.
             hidden_restore_idx=restore_idx,
             padded_gather_idx=None,
             gathered_kv_write_mask=None,
@@ -192,6 +208,17 @@ class DecoderReplayState:
                         builder = builder_cls(group.kv_cache_spec, group.layer_names, self.config, self.rows.device)
                         builder.prepare_source_rope()
                         self.builders.append((group_id, group.layer_names, builder))
+                        if self.layers.first_swa_prefix in group.layer_names:
+                            assert self.first_swa_builder is None
+                            first_swa_builder = builder_cls(
+                                group.kv_cache_spec, group.layer_names, self.config, self.rows.device
+                            )
+                            first_swa_builder.prepare_source_rope()
+                            self.first_swa_builder = (group_id, group.layer_names, first_swa_builder)
+        if self.layers.first_swa_prefix is not None:
+            assert self.first_swa_builder is not None, (
+                f"No decoder replay metadata builder owns {self.layers.first_swa_prefix}"
+            )
         self._gather(inputs, warmup=True)
 
     def _gather(self, inputs: DecoderReplayInputs, *, warmup: bool = False) -> None:
@@ -260,7 +287,7 @@ class DecoderReplayState:
             self.layers.context_factory = self.forward_context
             return
 
-        # PCP compaction uses collectives and retains its existing stream order.
+        # PCP retains its existing order because compaction performs device collectives.
         if plan.uses_pcp_replay and inputs.metadata_producer_stream is not None:
             torch.npu.current_stream().wait_stream(inputs.metadata_producer_stream)
         self._prepare_compact_replay(inputs, plan)
@@ -271,12 +298,12 @@ class DecoderReplayState:
         query_lens = np.diff(batch.query_start_loc_np[: num_reqs + 1])
         pcp_replay = self._pcp_kept_lengths(inputs)
         if pcp_replay is not None:
-            kept_lens, num_padded, replay_start = pcp_replay
+            kept_lens, replay_num_tokens, replay_start = pcp_replay
             # PCP retains owners of the global tail window; empty ranks still participate.
             return _DecoderReplayPlan(
                 kept_lens=kept_lens,
                 replay_inputs=replace(inputs, encoder_replay_start=replay_start),
-                num_tokens=num_padded,
+                num_tokens=replay_num_tokens,
                 requires_compaction=True,
                 uses_pcp_replay=True,
             )
@@ -362,6 +389,8 @@ class DecoderReplayState:
     ) -> None:
         tasks: list[DeviceMetadataTask] = []
         builders = [builder for _, _, builder in self.builders]
+        if self.first_swa_builder is not None:
+            builders.append(self.first_swa_builder[2])
         with ExitStack() as stack:
             for builder in builders:
                 stack.enter_context(builder.defer_device_metadata())
@@ -435,6 +464,7 @@ class DecoderReplayState:
                 common_v41_batch_metadata=batch_shared,
                 common_v41_metadata=group_shared.setdefault(group_id, {}),
                 rope_views=rope,
+                smla_plan_ratios=self.layers.smla_plan_ratios,
             )
             build_tasks = builder.take_device_metadata_tasks()
             if tasks is None:
@@ -444,6 +474,31 @@ class DecoderReplayState:
                 tasks.extend(build_tasks)
             for name in layer_names:
                 metadata[name] = value
+            if self.first_swa_builder is not None:
+                first_group_id, _, first_builder = self.first_swa_builder
+                first_swa_prefix = self.layers.first_swa_prefix
+                if group_id == first_group_id and first_swa_prefix in layer_names:
+                    first_common = replace(
+                        common,
+                        replay_start=inputs.encoder_replay_start[:num_reqs],
+                    )
+                    first_value = first_builder.build(
+                        0,
+                        first_common,
+                        num_actual_reqs=num_reqs,
+                        common_v41_batch_metadata={},
+                        common_v41_metadata={},
+                        rope_views=rope,
+                        smla_plan_ratios=self.layers.first_swa_plan_ratios,
+                    )
+                    build_tasks = first_builder.take_device_metadata_tasks()
+                    if tasks is None:
+                        for task in build_tasks:
+                            task.run()
+                    else:
+                        tasks.extend(build_tasks)
+                    assert first_swa_prefix is not None
+                    metadata[first_swa_prefix] = first_value
         return metadata
 
     @contextmanager
@@ -484,9 +539,6 @@ class DecoderReplayState:
                 context = get_forward_context()
                 # The replay tail continues the outer forward's MoE dispatch order.
                 context.moe_layer_index = outer.moe_layer_index
-                context.additional_kwargs["eplb_heat_collection_status"] = outer.additional_kwargs.get(
-                    "eplb_heat_collection_status", False
-                )
                 replay_mask = context.additional_kwargs.get("mc2_mask")
                 if replay_mask is not None:
                     replay_mask[self.num_actual_tokens :].fill_(False)

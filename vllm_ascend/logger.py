@@ -27,12 +27,6 @@ _DATE_FORMAT = "%m-%d %H:%M:%S"
 _LOG_DIR = os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
 _LOG_MAX_BYTES = 20 * 1024 * 1024
 
-_ascend_log_dir = _LOG_DIR
-
-
-def get_ascend_log_dir() -> str:
-    return _ascend_log_dir
-
 
 def init_logger_ascend(name: str) -> _VllmLogger:
     """Return a stdlib logger for Ascend / runtime_guard modules.
@@ -266,12 +260,18 @@ class RotatingAscendFileHandler(logging.FileHandler):
         super().emit(record)
 
     def _rotate(self) -> None:
-        self.stream.close()
-        self.stream = None  # type: ignore[assignment]
-        self._sequence += 1
-        new_file = os.path.join(self._log_dir, f"{self._base_name}_{self._sequence:03d}.log")
+        next_sequence = self._sequence + 1
+        new_file = os.path.join(self._log_dir, f"{self._base_name}_{next_sequence:03d}.log")
+        previous_stream = self.stream
+        previous_base_filename = self.baseFilename
         self.baseFilename = new_file
-        self.stream = self._open()
+        try:
+            self.stream = self._open()
+        except Exception:
+            self.baseFilename = previous_base_filename
+            raise
+        self._sequence = next_sequence
+        previous_stream.close()
 
 
 _file_logging_configured = False
@@ -279,12 +279,12 @@ _file_handler: logging.Handler | None = None
 
 
 def _setup_file_logging(log_dir: str | None = None) -> None:
-    global _file_logging_configured, _file_handler, _ascend_log_dir
+    global _file_logging_configured, _file_handler
     if _file_logging_configured:
         return
-    _ascend_log_dir = log_dir or _LOG_DIR
-    os.makedirs(_ascend_log_dir, exist_ok=True)
-    file_handler = RotatingAscendFileHandler(_ascend_log_dir)
+    target_dir = log_dir or _LOG_DIR
+    os.makedirs(target_dir, exist_ok=True)
+    file_handler = RotatingAscendFileHandler(target_dir)
     vllm_logger = logging.getLogger("vllm")
     ascend_logger = logging.getLogger("vllm_ascend")
     log_level = logging.INFO
@@ -298,17 +298,10 @@ def _setup_file_logging(log_dir: str | None = None) -> None:
     _file_logging_configured = True
 
 
-def configure_ascend_file_logging() -> None:
+def configure_ascend_file_logging(log_dir: str | None) -> None:
+    """Configure file logging in the supplied directory, or the default for None."""
     global _file_logging_configured, _file_handler
-    log_dir = _LOG_DIR
-    try:
-        from vllm_ascend.ascend_config import get_ascend_config
-
-        ascend_config = get_ascend_config()
-        log_dir = ascend_config.ascend_log_path
-    except Exception:
-        pass
-    if log_dir != _LOG_DIR:
+    if log_dir and log_dir != _LOG_DIR:
         vllm_logger = logging.getLogger("vllm")
         ascend_logger = logging.getLogger("vllm_ascend")
         if _file_handler is not None:
@@ -328,7 +321,7 @@ def configure_ascend_logging() -> None:
     This approach is safe for upstream tests and multiprocessing.
     """
     ascend_logger = logging.getLogger("vllm_ascend")
-    if ascend_logger.handlers:
+    if any(handler is not _file_handler for handler in ascend_logger.handlers):
         return
 
     # Parse stream parameter

@@ -1,0 +1,14 @@
+pr: 25074
+entries:
+  - category: documentation
+    text: >-
+      Updated the MegaMoe shared-expert fusion device messages on Atlas A2 to match
+      the list supported since #24640: the `enable_fused_mc2=3` startup error now
+      names `A2/A3 (arch22 INT8)`, and the internal fusion state records the
+      operator's payload family (`MXFP` or `INT8`) instead of a platform label, with
+      the corresponding unit-test fixtures updated. The shared-weight collector now
+      rejects an unresolved payload family and compares it against `"MXFP"`
+      positively, so an unknown family falls into the INT8 branch instead of being
+      treated as MXFP. The set of devices that accept `enable_fused_mc2=3`, and the
+      per-layer gates that decide whether a layer actually fuses, are unchanged.
+    hardware: [A2]

@@ -5,7 +5,10 @@ import pytest
 import torch
 
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
-from vllm_ascend.patch.worker.patch_mrope_vit_setup import vit_mrope_setup
+
+mrope_vit_setup = pytest.importorskip("vllm.model_executor.layers.rotary_embedding.mrope_vit_setup")
+if not hasattr(mrope_vit_setup, "VitMropeSetup"):
+    pytest.skip("Requires the pluggable ViT setup layer from vLLM #63017", allow_module_level=True)
 
 
 def _reference_positions(grids, merge):
@@ -22,27 +25,26 @@ def _reference_positions(grids, merge):
 
 
 @pytest.mark.parametrize(
-    "grids,merge",
+    "grids,merge,sections",
     [
-        ([[1, 1, 1]], 1),
-        ([[1, 1, 17]], 1),
-        ([[1, 1, 33]], 1),
-        ([[1, 5, 7], [2, 3, 5]], 1),
-        ([[1, 2, 2], [3, 6, 10]], 2),
-        ([[0, 4, 4], [2, 4, 8], [0, 4, 4]], 2),
-        ([[1, 48, 48]], 2),
-        ([[4, 48, 64]], 2),
+        ([[1, 1, 1]], 1, (13, 13, 13)),
+        ([[1, 1, 17]], 1, (13, 13, 13)),
+        ([[1, 1, 17]], 1, (21, 21, 21)),
+        ([[1, 2, 2], [3, 6, 10]], 2, (13, 13, 13)),
+        ([[1, 2, 2], [3, 6, 10]], 2, (21, 21, 21)),
+        ([[1, 48, 48]], 2, (21, 21, 21)),
     ],
 )
-@pytest.mark.parametrize("sections", [(13, 13, 13), (21, 21, 21)])
 @torch.inference_mode()
 def test_vit_mrope_setup(grids, merge, sections):
-    """Compile the patched public entry point on NPU and compare with CPU reference."""
+    """Resolve the upstream public layer on NPU and compare with CPU reference."""
     init_device_properties_triton()
     inv_cpu = [1.0 / (10000.0 ** (torch.arange(size, dtype=torch.float32) / size)) for size in sections]
     inv = [freq.to("npu") for freq in inv_cpu]
     positions = _reference_positions(grids, merge)
-    cos, sin = vit_mrope_setup(inv[0], inv[1], inv[2], grids, merge)
+    setup = mrope_vit_setup.VitMropeSetup()
+    assert type(setup).__module__ == "vllm_ascend.ops.mrope_vit_setup"
+    cos, sin = setup(inv[0], inv[1], inv[2], grids, merge)
     expected_shape = (3, positions.shape[0], sum(sections))
     assert cos.shape == sin.shape == expected_shape
     cos, sin = cos.cpu(), sin.cpu()

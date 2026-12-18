@@ -18,12 +18,18 @@
 import inspect
 import unittest
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 # isort: off
 import tests.ut.distributed.cann_ascend_store._mock_deps  # noqa: F401, E402
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec as MambaSpec,
+    SlidingWindowSpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.metadata import get_block_hashes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.coordinator import (
     AscendStoreCoordinator,
@@ -73,13 +79,13 @@ class _FakeCompressedManager:
         max_length,
         kv_cache_group_ids,
         block_pool,
-        kv_cache_spec,
+        kv_cache_spec=None,
         drop_eagle_block=False,
         alignment_tokens=16,
         **kwargs,
     ):
         computed: tuple[list[object], ...] = tuple([] for _ in kv_cache_group_ids)
-        logical_block_size = kv_cache_spec.block_size
+        logical_block_size = kv_cache_spec.block_size if kv_cache_spec is not None else kwargs["block_size"]
         if logical_block_size != block_pool.hash_block_size:
             scale_factor = logical_block_size // block_pool.hash_block_size
             block_hashes = [
@@ -146,9 +152,14 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         block_hashes = _hashes(128)
         grouped_hash = get_block_hashes(block_hashes, group_block_size=128 * 128, hash_block_size=128)[0]
 
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.coordinator._get_manager_class",
-            return_value=_FakeCompressedManager,
+        with (
+            patch.object(
+                KVCacheGroupSpec, "manager_config", SimpleNamespace(manager_cls=_FakeCompressedManager), create=True
+            ),
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.coordinator._get_manager_class",
+                return_value=_FakeCompressedManager,
+            ),
         ):
             coord = AscendStoreCoordinator(
                 [

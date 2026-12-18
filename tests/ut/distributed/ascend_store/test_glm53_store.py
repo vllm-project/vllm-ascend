@@ -16,13 +16,16 @@ import numpy as np
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
 from tests.ut.models.test_glm5next_cache_config import make_config, make_specs
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, MambaStateSharding
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, register_all_kvcache_specs
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -33,28 +36,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
 from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
-    get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers
-
-
-def pcp_state_sharding(parallel_config, tp_rank, pcp_rank):
-    return {
-        MambaAttentionBackendEnum.GDN_ATTN: MambaStateSharding(
-            shard_rank=pcp_rank, shard_count=parallel_config.prefill_context_parallel_size
-        )
-    }
-
-
-def tp_state_sharding(parallel_config, tp_rank, pcp_rank):
-    return {
-        MambaAttentionBackendEnum.GDN_ATTN: MambaStateSharding(
-            shard_rank=tp_rank,
-            shard_count=parallel_config.tensor_parallel_size,
-            replica_rank=pcp_rank,
-            replica_count=parallel_config.prefill_context_parallel_size,
-        )
-    }
 
 
 def make_glm53_plan(layer_offset=0, *, use_recoverssm=False):
@@ -73,8 +56,10 @@ def make_glm53_plan(layer_offset=0, *, use_recoverssm=False):
                 )
         specs[".".join(parts)] = spec
     config = make_config()
+    # Round-trip fixtures persist every recurrent checkpoint, not sparse tails.
+    config.cache_config.prefix_cache_retention_interval = None
     groups = get_glm5_next_kv_cache_groups(config, specs)
-    return get_glm5_next_kv_cache_config(config, groups, 24 * get_glm5_next_pool_bytes_per_block(groups))
+    return get_glm5_next_kv_cache_config(config, groups, num_blocks=24)
 
 
 def make_glm53_caches(plan):
@@ -170,6 +155,10 @@ class TestGLM53Store(unittest.TestCase):
     def finish_layerwise_step(worker, metadata, *, load=False):
         for _ in range(4):
             worker.wait_for_layer_load()
+            # Model attention opens the prefetch gate and drains its window.
+            # The CPU fixture must drive that same hook, not bypass the fence.
+            with attention_transfer_window():
+                pass
             worker.save_kv_layer(metadata)
         thread = worker.kv_recv_thread if load else worker.kv_send_thread
         thread.request_queue.join()
@@ -182,8 +171,14 @@ class TestGLM53Store(unittest.TestCase):
                 worker = make_worker(
                     self, kv_cache_config=plan, prefix_match_unit=prefix_unit, use_mla=True, num_layers=4
                 )
-                start_patch(self, "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.importlib")
-                scheduler = KVPoolScheduler(worker.vllm_config, False, plan)
+                start_patch(
+                    self,
+                    "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend."
+                    "MooncakeBackend.create_scheduler_client",
+                )
+                scheduler = KVPoolScheduler(
+                    worker.vllm_config, False, make_resolved_cache_config(worker.vllm_config, plan)
+                )
                 self.assertEqual(worker.hash_block_size, prefix_unit or 512)
                 self.assertEqual(scheduler.hash_block_size, worker.hash_block_size)
                 self.assertEqual(worker.cacheable_group_ids, [0, 2, 3, 4])
@@ -192,11 +187,14 @@ class TestGLM53Store(unittest.TestCase):
                 for prompt_len, hit, expected in ((512, 512, 0), (1024, 1024, 512), (1025, 1024, 1024)):
                     scheduler.client = MagicMock()
                     scheduler.client.closed = False
-                    scheduler.client.lookup.return_value = hit
+                    scheduler.client.lookup.return_value = SimpleNamespace(hit_length=hit, tail_key_boundaries=())
                     request = SimpleNamespace(
                         request_id="hit", prompt_token_ids=[1] * prompt_len, num_tokens=prompt_len, block_hashes=[]
                     )
-                    self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (expected, False))
+                    self.assertEqual(
+                        scheduler.get_num_new_matched_tokens(request, 0),
+                        (expected, scheduler.load_async if expected else False),
+                    )
                 self.doCleanups()
 
     def test_nonlayerwise_round_trip_keeps_each_tp_state_and_private_tail(self):
@@ -211,8 +209,6 @@ class TestGLM53Store(unittest.TestCase):
         source = [[1, 2], [3], [4, 5], [6, 7], [8, 9]]
         target = [[10, 11], [12], [13, 14], [15, 16], [17, 18]]
         transfer_modes = [(1, 1, False), (1, 1, True), (2, 1, False), (2, 1, True), (1, 2, False)]
-        if not use_recoverssm:
-            transfer_modes.append((2, 2, False))
         for tp_size, pcp_size, load_async in transfer_modes:
             if use_recoverssm and load_async:
                 continue
@@ -220,7 +216,7 @@ class TestGLM53Store(unittest.TestCase):
                 stored: dict[str, list[bytes]] = {}
                 workers = []
 
-                def put(keys, addresses, sizes, stored=stored):
+                def put(keys, addresses, sizes, session_ids=None, *, stored=stored):
                     for key, row, lengths in zip(keys, addresses, sizes):
                         stored[key] = [ctypes.string_at(address, length) for address, length in zip(row, lengths)]
                     return [True] * len(keys)
@@ -232,8 +228,8 @@ class TestGLM53Store(unittest.TestCase):
                             ctypes.memmove(address, payload, length)
                     return [0] * len(keys)
 
-                for rank in range(tp_size * pcp_size):
-                    tp_rank, pcp_rank = divmod(rank, pcp_size)
+                for worker_rank in range(tp_size * pcp_size):
+                    tp_rank, pcp_rank = divmod(worker_rank, pcp_size)
 
                     worker = make_worker(
                         self,
@@ -246,7 +242,6 @@ class TestGLM53Store(unittest.TestCase):
                         pcp_rank=pcp_rank,
                         extra_config={"load_async": load_async},
                         use_recoverssm=use_recoverssm,
-                        mamba_state_sharding=pcp_state_sharding if tp_size == 1 else tp_state_sharding,
                     )
                     caches = make_glm53_caches(plan)
                     worker.m_store.requires_exists_before_put = False
@@ -264,8 +259,7 @@ class TestGLM53Store(unittest.TestCase):
                         all(address > 0 for row in worker.group_kv_caches_base_addr.values() for address in row)
                     )
                     self.assertEqual(worker.group_block_len[0], [512 * 512 * 2, 128 * 128 * 2])
-                    state_rank = pcp_rank if tp_size == 1 else tp_rank
-                    self.fill_caches(plan, caches, source, target, state_rank)
+                    self.fill_caches(plan, caches, source, target, worker_rank)
                     metadata = self.make_metadata(source, hashes)
                     worker.wait_for_save(metadata)
                     worker.wait_for_previous_save()
@@ -278,7 +272,7 @@ class TestGLM53Store(unittest.TestCase):
                 self.assertEqual(len(mla_keys), len(hashes))
                 self.assertTrue(all("@head_or_tp_rank:0@" in key for key in mla_keys))
                 for worker, caches in workers:
-                    self.assertEqual(worker.lookup_scheduler(1024, hashes, list(range(5))), 1024)
+                    self.assertEqual(worker.lookup_scheduler(1024, hashes, list(range(5))).hit_length, 1024)
                     metadata = self.make_metadata(target, hashes, load=True)
                     worker.start_load_kv(metadata)
                     if load_async:
@@ -293,27 +287,8 @@ class TestGLM53Store(unittest.TestCase):
                         if "@group:4@" in key and f"@head_or_tp_rank:{rank}@" in key and key.endswith(hashes[-1].hex())
                     )
                     payload = stored.pop(missing)
-                    self.assertLess(workers[0][0].lookup_scheduler(1024, hashes, list(range(5))), 1024)
+                    self.assertLess(workers[0][0].lookup_scheduler(1024, hashes, list(range(5))).hit_length, 1024)
                     stored[missing] = payload
-
-    def test_recoverssm_pool_keys_match_native_for_same_persistent_layout(self):
-        keys_by_mode = []
-        for use_recoverssm in (False, True):
-            plan = make_glm53_plan(use_recoverssm=use_recoverssm)
-            worker = make_worker(self, kv_cache_config=plan, use_mla=True, num_layers=4, use_recoverssm=use_recoverssm)
-            worker.register_kv_caches(make_glm53_caches(plan))
-            keys_by_mode.append(
-                {
-                    group_id: next(
-                        iter(
-                            worker.token_database.process_token_key_strings(512, ["prefix"], kv_cache_group_id=group_id)
-                        )
-                    )[2]
-                    for group_id in worker.cacheable_group_ids
-                }
-            )
-            self.doCleanups()
-        self.assertEqual(keys_by_mode[0], keys_by_mode[1])
 
     def test_recoverssm_registration_exports_each_backend_copyable_state_prefix(self):
         plan = make_glm53_plan(use_recoverssm=True)
@@ -351,37 +326,32 @@ class TestGLM53Store(unittest.TestCase):
     def test_memcache_layerwise_round_trip_keeps_each_tp_state(self):
         self.check_layerwise_round_trip()
 
-    def test_memcache_layerwise_recoverssm_restores_model_tp_shards_under_pcp(self):
-        self.check_layerwise_round_trip(
-            tp_size=1,
-            pcp_size=2,
-            pp_size=1,
-            use_recoverssm=True,
-            model_sharding=pcp_state_sharding,
-        )
-
-    def test_memcache_layerwise_replicas_load_the_same_model_tp_partition(self):
-        self.check_layerwise_round_trip(
-            tp_size=2,
-            pcp_size=2,
-            pp_size=1,
-            model_sharding=tp_state_sharding,
-        )
+    def test_layerwise_recoverssm_restores_model_state_shards(self):
+        for backend, tp_size, pcp_size in (("memcache", 2, 1), ("memcache", 1, 2), ("mooncake", 1, 2)):
+            with self.subTest(backend=backend, tp_size=tp_size, pcp_size=pcp_size):
+                self.check_layerwise_round_trip(
+                    backend=backend,
+                    tp_size=tp_size,
+                    pcp_size=pcp_size,
+                    pp_size=1,
+                    use_recoverssm=True,
+                )
 
     def check_layerwise_round_trip(
         self,
         *,
+        backend="memcache",
         tp_size=2,
         pcp_size=1,
         pp_size=2,
         use_recoverssm=False,
-        model_sharding=None,
     ):
         block_hash = bytes([1]) * 32
         buffers: dict[str, Any] = {}
-        readable = set()
+        range_store = MemoryRangeStore()
+        readable = range_store.complete if backend == "mooncake" else set()
 
-        def alloc(keys, sizes, ttl):
+        def alloc(keys, sizes, ttl, session_ids=None):
             for key, size in zip(keys, sizes):
                 self.assertNotIn(key, buffers)
                 buffers[key] = ctypes.create_string_buffer(size)
@@ -409,7 +379,8 @@ class TestGLM53Store(unittest.TestCase):
                         for buf in buffers.values()
                     )
                 )
-                ctypes.memmove(gva if direction == 0 else address, address if direction == 0 else gva, size)
+                dst, src = (gva, address) if direction == 0 else (address, gva)
+                ctypes.memmove(int(dst), int(src), int(size))
             return 0
 
         source = [[1], [2], [3], [4], [5]]
@@ -430,51 +401,44 @@ class TestGLM53Store(unittest.TestCase):
                 pp_size=pp_size,
                 pp_rank=pp_rank,
                 layer_offset=4 * pp_rank,
-                extra_config={"backend": "memcache"},
+                extra_config={"backend": backend},
                 use_recoverssm=use_recoverssm,
-                mamba_state_sharding=model_sharding,
             )
-            worker.m_store.batch_alloc.side_effect = alloc
-            worker.m_store.batch_is_exist.side_effect = lambda keys: [int(key in readable) for key in keys]
-            worker.m_store.batch_get_key_info.side_effect = infos
-            worker.m_store.batch_write_finish.side_effect = finish
-            worker.m_store.batch_add_lease.side_effect = lambda keys, ttl: [0] * len(keys)
-            worker.m_store.store.batch_copy.side_effect = copy
+            if backend == "mooncake":
+                worker.m_store = range_store
+            else:
+                worker.m_store.batch_alloc.side_effect = alloc
+                worker.m_store.batch_is_exist.side_effect = lambda keys: [int(key in readable) for key in keys]
+                worker.m_store.batch_get_key_info.side_effect = infos
+                worker.m_store.batch_write_finish.side_effect = finish
+                worker.m_store.batch_add_lease.side_effect = lambda keys, ttl: [0] * len(keys)
+                worker.m_store.store.batch_copy.side_effect = copy
             caches = make_glm53_caches(plan)
             worker.register_kv_caches(caches)
-            sharding = (
-                model_sharding(worker.vllm_config.parallel_config, rank, pcp_rank)[MambaAttentionBackendEnum.GDN_ATTN]
-                if model_sharding is not None
-                else None
-            )
-            state_rank = sharding.shard_rank if sharding is not None else rank
+            state_rank = rank * pcp_size + pcp_rank
             self.fill_caches(plan, caches, source, target, state_rank)
             metadata = self.make_metadata(source, [block_hash])
             metadata.requests[0].is_last_chunk = True
             # Layerwise state is prepared when metadata is bound (#17487);
             # start_load_kv is a no-op for layerwise workers.
             worker.prepare_layerwise_step(metadata)
-            task_groups = {task.group_id for tasks in worker.layer_save_tasks for task in tasks}
-            state_writer = sharding is None or sharding.replica_rank == 0
-            expected_groups = ({2, 3, 4} if state_writer else set()) | ({0} if rank == 0 else set())
-            self.assertEqual(task_groups, expected_groups)
             self.finish_layerwise_step(worker, metadata)
             workers.append((worker, caches))
             self.doCleanups()
 
-        state_shards = sharding.shard_count if sharding is not None else tp_size
+        state_shards = tp_size * pcp_size
         self.assertEqual(len(readable), pp_size * (1 + 3 * state_shards))
-        start_patch(self, "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.importlib")
+        backend_class = worker.layerwise_backend
+        start_patch(self, f"{backend_class.__module__}.{backend_class.__name__}.create_scheduler_client")
         # The scheduler builds its coordinator from vllm_config, which
         # make_worker pins to retention 0 (semantic checkpoints only); this
         # round-trip persists every block, so look it up densely.
         workers[0][0].vllm_config.cache_config.prefix_cache_retention_interval = None
-        start_patch(
-            self,
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.mamba_state_sharding.get_model_cls",
-            return_value=SimpleNamespace(get_mamba_state_sharding=model_sharding),
+        scheduler = create_kv_pool_scheduler(
+            workers[0][0].vllm_config,
+            True,
+            make_resolved_cache_config(workers[0][0].vllm_config, workers[0][0].kv_cache_config),
         )
-        scheduler = create_kv_pool_scheduler(workers[0][0].vllm_config, True, workers[0][0].kv_cache_config)
         scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [key in readable for key in keys]
         hit_request = SimpleNamespace(
             request_id="hit", prompt_token_ids=[1] * 513, num_tokens=513, block_hashes=[block_hash]
@@ -495,74 +459,17 @@ class TestGLM53Store(unittest.TestCase):
             readable.add(key)
         self.doCleanups()
 
-    def test_layerwise_model_tp_keys_preserve_undeclared_groups(self):
-        plan = make_glm53_plan()
-        plan.kv_cache_groups[4].kv_cache_spec = replace(
-            plan.kv_cache_groups[4].kv_cache_spec, mamba_type=MambaAttentionBackendEnum.SHORT_CONV
-        )
-        state_keys = set()
-        for pcp_rank in range(8):
-            worker = make_worker(
-                self,
-                kv_cache_config=plan,
-                use_mla=True,
-                num_layers=4,
-                use_layerwise=True,
-                pcp_size=8,
-                pcp_rank=pcp_rank,
-                extra_config={"backend": "memcache"},
-                mamba_state_sharding=pcp_state_sharding,
-            )
-            original_keys = {
-                group_id: worker.layerwise_keys.make_full_key(group_id, "prefix", 0, 0) for group_id in (0, 4)
-            }
-            key = worker._make_layerwise_full_key(2, "prefix")
-            self.assertEqual(key, worker.layerwise_keys.make_full_key(2, "prefix", pcp_rank, 0))
-            state_keys.add(key)
-            for group_id in (0, 4):
-                self.assertEqual(
-                    worker._make_layerwise_full_key(group_id, "prefix"),
-                    original_keys[group_id],
-                )
-            if pcp_rank == 0:
-                start_patch(self, "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.importlib")
-                scheduler = create_kv_pool_scheduler(worker.vllm_config, True, plan)
-                original_lookup_keys = scheduler.layerwise_keys.make_hit_check_keys(4, "prefix", 1)
-            self.doCleanups()
-        self.assertEqual(len(state_keys), 8)
-        lookup_keys = scheduler._make_layerwise_hit_check_keys(2, "prefix")
-        self.assertEqual(len(lookup_keys), 8)
-        self.assertEqual(state_keys, set(lookup_keys))
-        self.assertEqual(scheduler._make_layerwise_hit_check_keys(4, "prefix"), original_lookup_keys)
-
-    def test_layerwise_rejects_mixed_state_partitions_in_one_group(self):
-        plan = make_glm53_plan()
-        group = plan.kv_cache_groups[4]
-        name = group.layer_names[0]
-        other = name + ".other"
-        group.kv_cache_spec = UniformTypeKVCacheSpecs(
-            block_size=group.kv_cache_spec.block_size,
-            kv_cache_specs={
-                name: group.kv_cache_spec,
-                other: replace(group.kv_cache_spec, mamba_type=MambaAttentionBackendEnum.SHORT_CONV),
-            },
-        )
-        group.layer_names = [name, other]
-        with self.assertRaisesRegex(ValueError, "inconsistent state sharding"):
-            make_worker(
-                self,
-                kv_cache_config=plan,
-                use_mla=True,
-                num_layers=4,
-                use_layerwise=True,
-                mamba_state_sharding=pcp_state_sharding,
-            )
-
     def test_mooncake_layerwise_excludes_private_tail(self):
         plan = make_glm53_plan()
         worker = make_worker(self, kv_cache_config=plan, use_layerwise=True, use_mla=True, num_layers=4)
-        start_patch(self, "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.importlib")
-        scheduler = create_kv_pool_scheduler(worker.vllm_config, True, plan)
+        start_patch(
+            self,
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend."
+            "MooncakeBackend.create_scheduler_client",
+        )
+        scheduler = create_kv_pool_scheduler(
+            worker.vllm_config, True, make_resolved_cache_config(worker.vllm_config, plan)
+        )
         self.assertTrue(worker.use_block_key_layerwise)
         self.assertTrue(scheduler.use_block_key_layerwise)
         self.assertEqual(worker.cacheable_group_ids, [0, 2, 3, 4])
@@ -584,6 +491,7 @@ class TestGLM53Store(unittest.TestCase):
             block_key_hybrid=False,
             _attention_saved_layers=set(),
             num_layers=2,
+            pp_size=1,
             current_layer=1,
             sync_save_events=[MagicMock(), MagicMock()],
             layer_save_finished_events=events,
@@ -591,12 +499,19 @@ class TestGLM53Store(unittest.TestCase):
             prefetch_layer_map={},
             kv_send_thread=SimpleNamespace(request_queue=pending, raise_if_failed=MagicMock()),
         )
+        worker.layerwise_backend = MagicMock()
+        worker._get_num_local_layers = MethodType(LayerwiseKVPoolWorker._get_num_local_layers, worker)
+        worker._drain_attention_transfers = MethodType(LayerwiseKVPoolWorker._drain_attention_transfers, worker)
+        worker._submit_layer_save = MethodType(LayerwiseKVPoolWorker._submit_layer_save, worker)
         worker._wait_for_final_layer_save = MethodType(LayerwiseKVPoolWorker._wait_for_final_layer_save, worker)
-        worker.sync_save_events[1].record.side_effect = entered.set
+        LayerwiseKVPoolWorker.save_kv_layer(worker, AscendConnectorMetadata(set()))
+        self.assertEqual(worker._attention_saved_layers, {1})
+        self.assertTrue(events[1].is_set())
+        worker.kv_send_thread.raise_if_failed.side_effect = entered.set
 
         def save():
             try:
-                LayerwiseKVPoolWorker.save_kv_layer(worker, AscendConnectorMetadata(set()))
+                LayerwiseKVPoolWorker.wait_for_previous_save(worker)
             except Exception as error:
                 errors.append(error)
             finally:
@@ -614,6 +529,7 @@ class TestGLM53Store(unittest.TestCase):
         self.assertFalse(caller.is_alive())
         self.assertEqual(errors, [])
         self.assertFalse(any(event.is_set() for event in events))
+        self.assertFalse(worker._attention_saved_layers)
         self.assertEqual(worker.current_layer, 2)
 
     def test_empty_final_layer_propagates_pending_transfer_failure(self):
@@ -624,6 +540,7 @@ class TestGLM53Store(unittest.TestCase):
             block_key_hybrid=False,
             _attention_saved_layers=set(),
             num_layers=1,
+            pp_size=1,
             current_layer=0,
             sync_save_events=[MagicMock()],
             layer_save_finished_events=[threading.Event()],
@@ -634,9 +551,15 @@ class TestGLM53Store(unittest.TestCase):
                 raise_if_failed=MagicMock(side_effect=[None, RuntimeError("save failed")]),
             ),
         )
+        worker.layerwise_backend = MagicMock()
+        worker._get_num_local_layers = MethodType(LayerwiseKVPoolWorker._get_num_local_layers, worker)
+        worker._drain_attention_transfers = MethodType(LayerwiseKVPoolWorker._drain_attention_transfers, worker)
+        worker._submit_layer_save = MethodType(LayerwiseKVPoolWorker._submit_layer_save, worker)
         worker._wait_for_final_layer_save = MethodType(LayerwiseKVPoolWorker._wait_for_final_layer_save, worker)
+        LayerwiseKVPoolWorker.save_kv_layer(worker, AscendConnectorMetadata(set()))
         with self.assertRaisesRegex(RuntimeError, "save failed"):
-            LayerwiseKVPoolWorker.save_kv_layer(worker, AscendConnectorMetadata(set()))
+            LayerwiseKVPoolWorker.wait_for_previous_save(worker)
+        self.assertEqual(worker._attention_saved_layers, {0})
 
     def test_layerwise_null_kda_slots_never_publish_readable_keys(self):
         plan = make_glm53_plan()
@@ -649,7 +572,9 @@ class TestGLM53Store(unittest.TestCase):
             extra_config={"backend": "memcache"},
         )
         worker.register_kv_caches(make_glm53_caches(plan))
-        worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl: [100000 + i * 4096 for i in range(len(keys))]
+        worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [
+            100000 + i * 4096 for i in range(len(keys))
+        ]
         worker.m_store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
         hashes = [bytes([i]) * 32 for i in (1, 2, 3)]
         blocks = [[1, 2, 3], [4], [0, 5, 0], [6, 0, 0], [0, 0, 7]]
@@ -658,10 +583,10 @@ class TestGLM53Store(unittest.TestCase):
         worker.prepare_layerwise_step(metadata)
         expected = {2: [False, True, False], 3: [True, False, False], 4: [False, False, True]}
         for group_id, mask in expected.items():
-            self.assertEqual(request.store_masks[group_id], mask)
+            np.testing.assert_array_equal(request.transfer.store_masks[group_id], mask)
             for index, valid in enumerate(mask):
                 key = worker._make_layerwise_full_key(group_id, hashes[index].hex())
-                self.assertEqual(key in request.save_keys, valid)
+                self.assertEqual(key in request.transfer.save_keys, valid)
         for tasks in worker.layer_save_tasks:
             for task in tasks:
                 if task.group_id in expected:

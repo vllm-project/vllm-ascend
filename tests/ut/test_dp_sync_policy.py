@@ -26,6 +26,8 @@ def test_dp_sync_is_retained_when_any_batch_can_use_fused_mc2(
     monkeypatch, small_batch, decode, prefill, recompute, uniform_graph, expected
 ):
     ascend_config = SimpleNamespace(
+        _megamoe_supported=True,
+        finegrained_tp_config=SimpleNamespace(requires_graph=lambda _: False),
         get_mc2_comm_alg=lambda: "default",
         scheduler_config=SimpleNamespace(recompute_scheduler_enable=recompute),
     )
@@ -38,7 +40,6 @@ def test_dp_sync_is_retained_when_any_batch_can_use_fused_mc2(
     )
     methods = {1: small_batch, 128: decode, 4096: prefill}
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend_config)
-    monkeypatch.setattr(utils, "is_mega_moe_supported", lambda: False)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: False)

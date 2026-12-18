@@ -13,6 +13,9 @@ import numpy as np
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
+    affinity_session_id_of,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
@@ -188,8 +191,8 @@ class DSparkPrefixCache:
         ):
             raise RuntimeError("DSpark prefix KV copy failed")
 
-    def _gvas(self, keys: list[str], *, for_load: bool = False) -> list[int]:
-        infos = self.backend.batch_get_key_info(keys, for_load=for_load)
+    def _gvas(self, keys: list[str]) -> list[int]:
+        infos = self.backend.batch_get_key_info(keys)
         if infos is None or len(infos) != len(keys):
             raise RuntimeError("DSpark prefix key metadata response is incomplete")
         result = []
@@ -211,7 +214,7 @@ class DSparkPrefixCache:
             raise RuntimeError("DSpark prefix restoration requires the scheduler's validated pool hit")
         for start in range(0, len(keys), _RPC_BLOCKS):
             chunk = keys[start : start + _RPC_BLOCKS]
-            self._gvas(chunk, for_load=True)
+            self._gvas(chunk)
             leased: list[str] = []
             try:
                 statuses = self.backend.batch_add_lease(chunk, _LEASE_TTL_MS)
@@ -219,7 +222,7 @@ class DSparkPrefixCache:
                     leased = [key for key, result in zip(chunk, statuses) if result == 0]
                 if statuses is None or len(statuses) != len(chunk) or any(result != 0 for result in statuses):
                     raise RuntimeError("DSpark prefix read lease failed")
-                # Rewarm before leasing only: a leased object must not move.
+                # Refresh the addresses after the lease pins the allocation.
                 gvas = self._gvas(chunk)
                 self._copy(range(start, start + len(chunk)), gvas, blocks_by_group, 1)
             finally:
@@ -242,7 +245,14 @@ class DSparkPrefixCache:
                 continue
             allocated: list[str] = []
             try:
-                gvas = self.backend.batch_alloc(missing, [self.page_bytes] * len(missing), _LEASE_TTL_MS)
+                # Session-affinity placement: the draft prefix blocks of this
+                # request share one session id and land on the same node.
+                gvas = self.backend.batch_alloc(
+                    missing,
+                    [self.page_bytes] * len(missing),
+                    _LEASE_TTL_MS,
+                    [affinity_session_id_of(request)] * len(missing),
+                )
                 if gvas is not None:
                     allocated = [
                         key

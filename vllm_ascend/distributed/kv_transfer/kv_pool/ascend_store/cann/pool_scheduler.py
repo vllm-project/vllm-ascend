@@ -13,17 +13,17 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    MambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackEncoder
 
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.config_data import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -69,7 +69,7 @@ class KVPoolScheduler:
         self.num_swa_blocks = self._infer_swa_blocks()
         if kv_cache_config is not None:
             for kv_cache_group in kv_cache_config.kv_cache_groups:
-                kv_cache_spec = kv_cache_group.kv_cache_spec
+                kv_cache_spec = get_group_layout(kv_cache_group)
                 if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                     kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
                 if isinstance(kv_cache_spec, MambaSpec) and getattr(kv_cache_spec, "mamba_cache_mode", None) != "align":
@@ -173,7 +173,7 @@ class KVPoolScheduler:
 
         block_sizes: list[int] = []
         for kv_cache_group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = kv_cache_group.kv_cache_spec
+            kv_cache_spec = get_group_layout(kv_cache_group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
             block_sizes.append(kv_cache_spec.block_size)
@@ -220,7 +220,7 @@ class KVPoolScheduler:
         if getattr(vllm_config.scheduler_config, "disable_hybrid_kv_cache_manager", False):
             return False
         return len(kv_cache_config.kv_cache_groups) > 1 and any(
-            not isinstance(group.kv_cache_spec, FullAttentionSpec) for group in kv_cache_config.kv_cache_groups
+            not isinstance(get_group_layout(group), FullAttentionSpec) for group in kv_cache_config.kv_cache_groups
         )
 
     def _infer_mamba_groups(self):
@@ -228,7 +228,7 @@ class KVPoolScheduler:
             return []
         mamba_group_ids: list[int] = []
         for group_id, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
-            kv_cache_spec = kv_cache_group.kv_cache_spec
+            kv_cache_spec = get_group_layout(kv_cache_group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
             if isinstance(kv_cache_spec, MambaSpec):
@@ -241,7 +241,7 @@ class KVPoolScheduler:
 
         num_swa_blocks: list[int] = []
         for group in self.kv_cache_config.kv_cache_groups:
-            kv_cache_spec = group.kv_cache_spec
+            kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 group_specs = []
                 for layer_name in group.layer_names:

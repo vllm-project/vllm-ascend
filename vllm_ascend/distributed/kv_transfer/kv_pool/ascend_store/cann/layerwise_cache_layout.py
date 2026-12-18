@@ -6,14 +6,9 @@ from typing import Any
 import regex as re
 from vllm.config import VllmConfig
 from vllm.logger import logger
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheConfig,
-    KVCacheSpec,
-    KVCacheTensor,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, KVCacheTensor
 
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.backend import (
     get_layerwise_protocol,
 )
@@ -198,7 +193,7 @@ def get_layerwise_kv_cache_specs(
     """Expand group specs into a cache spec for every logical layer."""
     layer_specs: dict[str, KVCacheSpec] = {}
     for group in kv_cache_config.kv_cache_groups:
-        group_spec = group.kv_cache_spec
+        group_spec = get_group_layout(group)
         for layer_name in group.layer_names:
             if isinstance(group_spec, UniformTypeKVCacheSpecs):
                 layer_specs[layer_name] = group_spec.kv_cache_specs[layer_name]

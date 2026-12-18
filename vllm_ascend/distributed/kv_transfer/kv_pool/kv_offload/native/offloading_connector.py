@@ -26,8 +26,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroupRole,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
@@ -36,6 +36,11 @@ from vllm.v1.kv_offload.base import (
     CanonicalPageMapping,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 
@@ -163,16 +168,24 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
         ],
     ) -> None:
         kv_cache_config = self.kv_cache_config
+        # Only the groups the scheduler actually offloads, i.e. the same
+        # selection as vLLM's native offloading worker. Hybrid models expose
+        # extra non-prefix-cacheable groups (e.g. DeepSeek-V4.1 Engram and
+        # sparse attention); registering those here would make the group count
+        # diverge from GPULoadStoreSpec.group_sizes and misalign block ids.
+        selected_groups = tuple(
+            kv_cache_config.kv_cache_groups[group_id] for group_id in get_offloading_group_ids(kv_cache_config)
+        )
 
         requires_layout_adaptation = False
-        for group in kv_cache_config.kv_cache_groups:
-            group_spec = group.kv_cache_spec
+        for group in selected_groups:
+            group_spec = get_group_layout(group)
             per_layer_specs = group_spec.kv_cache_specs if isinstance(group_spec, UniformTypeKVCacheSpecs) else {}
             for layer_name in group.layer_names:
                 layer_spec = per_layer_specs.get(layer_name, group_spec)
                 layer_cache = kv_caches[layer_name]
                 if (isinstance(layer_spec, AttentionSpec) and not isinstance(layer_cache, torch.Tensor)) or (
-                    isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, list)
+                    isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, tuple)
                 ):
                     requires_layout_adaptation = True
                     break
@@ -226,19 +239,8 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                 )
             )
 
-        # The scheduler only builds GPULoadStoreSpec.group_sizes / block_indices
-        # for the offload-eligible groups, and SingleDirectionNPUOffloadingHandler
-        # zips them positionally against CanonicalKVCaches.group_data_refs.
-        # Register exactly those groups, in that order, so hybrid caches with a
-        # group that cannot be prefix cached (e.g. CircularBufferSpec state
-        # groups, or SWA groups under bounded replay) stay aligned with the
-        # scheduler instead of producing refs the scheduler never addresses.
-        # Upstream applies the same filter in OffloadingConnectorWorker.
-        selected_group_ids = get_offloading_group_ids(kv_cache_config)
-        selected_groups = tuple(kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids)
-
         for group in selected_groups:
-            group_spec = group.kv_cache_spec
+            group_spec = get_group_layout(group)
             per_layer_specs = group_spec.kv_cache_specs if isinstance(group_spec, UniformTypeKVCacheSpecs) else {}
             for layer_name in group.layer_names:
                 if layer_name in refs_by_layer:
@@ -271,6 +273,13 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                             mappings.get(layer_name),
                         )
                     elif isinstance(layer_cache, (tuple, list)):
+                        if group.role is KVCacheGroupRole.HISPARSE_INDEXER and isinstance(
+                            layer_spec, AscendSFAIndexerCacheSpec
+                        ):
+                            from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views
+
+                            layer = self.vllm_config.compilation_config.static_forward_context[layer_name]
+                            layer_cache = hisparse_indexer_transfer_views(layer_cache, layer)
                         views = _canonicalize_split_cache(
                             layer_cache,
                             num_blocks,
@@ -291,8 +300,8 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                     else:
                         raise TypeError(f"Unsupported KV cache type for {layer_name}: {type(layer_cache).__name__}")
                 elif isinstance(layer_spec, MambaSpec):
-                    if not isinstance(layer_cache, list) or not layer_cache:
-                        raise TypeError(f"Mamba KV cache for {layer_name} must be a non-empty list")
+                    if not isinstance(layer_cache, tuple) or not layer_cache:
+                        raise TypeError(f"Mamba KV cache for {layer_name} must be a non-empty tuple")
                     unpadded_page_size_bytes = sum(
                         math.prod(state.shape[1:]) * state.element_size() for state in layer_cache
                     )
@@ -312,9 +321,6 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                 else:
                     raise NotImplementedError(f"Unsupported KV cache spec: {type(layer_spec).__name__}")
 
-        # Iterate in the order returned by get_offloading_group_ids (an ordered
-        # tuple, never a set): the transfer handler resolves each group by
-        # position, so ordering must match the scheduler's kv_group_configs.
         group_data_refs: list[list[CanonicalKVCacheRef]] = []
         for group in selected_groups:
             group_refs: list[CanonicalKVCacheRef] = []
@@ -336,6 +342,18 @@ class AscendOffloadingConnector(OffloadingConnector):
     """vLLM OffloadingConnector with an Ascend layout adapter."""
 
     connector_worker: OffloadingConnectorWorker | None
+
+    @classmethod
+    def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
+        # Upstream OffloadingConnector requests LBHNC (HND) for CUDA kernels,
+        # which would force non-HiSparse Ascend GQA models onto 4D BNSD even
+        # when legacy combined [K|V] pages are non-contiguous (unsupported by
+        # arch22 FIA for shapes like head_dim=128). AscendOffloadingConnectorWorker
+        # transfers raw block bytes and is layout-agnostic across NHD and HND,
+        # so only require BLHNC for HiSparse and let default/env layout apply.
+        if vllm_config.attention_config.hisparse_config is not None:
+            return "BLHNC"
+        return None
 
     def __init__(
         self,

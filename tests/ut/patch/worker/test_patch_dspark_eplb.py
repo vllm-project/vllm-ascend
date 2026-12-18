@@ -2,30 +2,38 @@
 
 from copy import copy, deepcopy
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 from transformers import Qwen3MoeConfig
-from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
+from vllm.config import DeviceConfig, ModelConfig, SpeculativeConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
-from vllm.platforms import current_platform
 
 from vllm_ascend import ascend_config
 from vllm_ascend import logger as ascend_logger
 from vllm_ascend.patch.worker import patch_dspark
-from vllm_ascend.platform import _validate_eplb_config
+
+
+@pytest.fixture(autouse=True)
+def _stub_pp_group(monkeypatch):
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.spec_decode.utils.get_pp_group",
+        lambda: SimpleNamespace(world_size=1),
+        raising=False,
+    )
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_invalid_target_is_still_rejected(phase):
-    config = SimpleNamespace(
-        additional_config={"eplb_config": {"load_collection_phase": phase}},
-        parallel_config=SimpleNamespace(enable_eplb=False),
-        speculative_config=object(),
-        use_v2_model_runner=True,
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    config.additional_config = {"eplb_config": {"load_collection_phase": phase}}
+    config.parallel_config.enable_eplb = False
+    ascend_cfg = ascend_config.AscendConfig(
+        sparse_kv_offload_config=ascend_config.SparseKVOffloadConfig(),
+        eplb_config=ascend_config.EplbConfig(load_collection_phase=phase),
     )
     with pytest.raises(ValueError, match="requires --enable-eplb"):
-        _validate_eplb_config(config)
+        ascend_cfg.derive_and_validate(config)
 
 
 def test_draft_marker_restored_after_nested_failure():
@@ -38,32 +46,15 @@ def test_draft_marker_restored_after_nested_failure():
     assert not ascend_config.is_draft_config_context()
 
 
-def _build_dspark_config(tmp_path, monkeypatch, phase, draft_supports_eplb):
-    from vllm.v1.worker.gpu.spec_decode import utils as spec_decode_utils
-
+@pytest.fixture
+def dspark_config(tmp_path, monkeypatch, phase, draft_supports_eplb):
     # Scope platform initialization state and suppress log-file creation only.
     monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", None)
     monkeypatch.setattr(ascend_config, "_INIT_VLLM_CONFIG", None)
-    monkeypatch.setattr(VllmConfig, "use_v2_model_runner", VllmConfig.use_v2_model_runner)
-    monkeypatch.setattr(VllmConfig, "_validate_v2_model_runner", VllmConfig._validate_v2_model_runner)
-    monkeypatch.setattr(ascend_logger, "configure_ascend_file_logging", lambda: None)
+    validator = "_validate_model_runner"
+    monkeypatch.setattr(VllmConfig, validator, getattr(VllmConfig, validator))
+    monkeypatch.setattr(ascend_logger, "configure_ascend_file_logging", lambda log_dir: None)
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
-    # Admit the accelerator-only EPLB topology on CPU, then run the actual
-    # Ascend validation and configuration initialization on reconstruction.
-    # Preserve descriptor lookup so later tests can patch the platform class.
-    platform_type = type(current_platform)
-    monkeypatch.setattr(platform_type, "is_cuda_alike", lambda _self: True)
-    monkeypatch.setattr("vllm.config.vllm.HAS_TRITON", True)
-    original_check = platform_type.check_and_update_config
-
-    def check_and_update_config(_cls, config):
-        original_check(config)
-        _validate_eplb_config(config)
-        ascend_config.init_ascend_config(config)
-
-    monkeypatch.setattr(platform_type, "check_and_update_config", classmethod(check_and_update_config))
-    # Config reconstruction runs before distributed worker initialization.
-    monkeypatch.setattr(spec_decode_utils, "get_pp_group", lambda: SimpleNamespace(world_size=1))
     # A local config is sufficient: no checkpoint/tokenizer download or weights.
     Qwen3MoeConfig(
         architectures=["Qwen3MoeForCausalLM"],
@@ -111,25 +102,6 @@ def _build_dspark_config(tmp_path, monkeypatch, phase, draft_supports_eplb):
     )
 
 
-@pytest.fixture
-def dspark_config(tmp_path, monkeypatch, phase, draft_supports_eplb):
-    return _build_dspark_config(tmp_path, monkeypatch, phase, draft_supports_eplb)
-
-
-def test_platform_config_hook_restored_after_draft_setup(tmp_path):
-    with pytest.MonkeyPatch.context() as draft_patch:
-        _build_dspark_config(tmp_path, draft_patch, "prefill", False)
-
-    # Later tests must be able to intercept configuration through the platform
-    # class after the draft fixture has restored its temporary validation hook.
-    with (
-        patch.object(ascend_logger, "configure_ascend_file_logging"),
-        patch.object(type(current_platform), "check_and_update_config") as check_and_update,
-    ):
-        config = VllmConfig()
-    check_and_update.assert_called_once_with(config)
-
-
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 @pytest.mark.parametrize("draft_supports_eplb", [False, True])
 def test_real_vllm_config_draft_reconstruction(monkeypatch, dspark_config, phase, draft_supports_eplb):
@@ -159,9 +131,3 @@ def test_real_vllm_config_draft_reconstruction(monkeypatch, dspark_config, phase
     assert draft.additional_config == config.additional_config == original_additional_config
     assert ascend_config.get_ascend_config().eplb_config.load_collection_phase == phase
     assert config.parallel_config.enable_eplb
-    assert not ascend_config.is_draft_config_context()
-    invalid_target = copy(config)
-    invalid_target.parallel_config = copy(config.parallel_config)
-    invalid_target.parallel_config.enable_eplb = False
-    with pytest.raises(ValueError, match="requires --enable-eplb"):
-        _validate_eplb_config(invalid_target)

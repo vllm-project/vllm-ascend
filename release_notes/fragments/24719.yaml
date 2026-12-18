@@ -1,0 +1,8 @@
+pr: 24719
+entries:
+  - category: bugfix
+    text: >-
+      Fixed probabilistic DSpark speculative decoding accuracy issues on Ascend
+      NPU that could emit token 0 (`<bos>`) on sharp post-`top_p` distributions
+      or select zero-mass / out-of-bounds trailing vocabulary blocks under FP32
+      rounding.

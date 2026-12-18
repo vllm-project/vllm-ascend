@@ -12,6 +12,7 @@ import vllm.envs as envs
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.config import VllmConfig
 from vllm.distributed import (
+    get_dcp_group,
     get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -19,14 +20,10 @@ from vllm.distributed import (
 from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    MambaSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 
 from vllm_ascend.attention.cache_layout import stable_model_fingerprint
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.config_data import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -65,10 +62,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.layerwise_ses
     StoreReadLeaseRegistry,
 )
 from vllm_ascend.distributed.kv_transfer.layer_workspace_fence import RequestChunkKey
-from vllm_ascend.distributed.utils import (
-    get_decode_context_model_parallel_rank,
-    get_decode_context_model_parallel_world_size,
-)
 
 backend_map = {
     "mooncake": {
@@ -147,8 +140,9 @@ class KVPoolWorker:
 
         self.pcp_size = get_pcp_group().world_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
-        self.dcp_size = get_decode_context_model_parallel_world_size()
-        self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
+        dcp_group = get_dcp_group()
+        self.dcp_size = dcp_group.world_size
+        self.dcp_rank = dcp_group.rank_in_group if self.dcp_size > 1 else 0
 
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         self.load_async = vllm_config.kv_transfer_config.kv_connector_extra_config.get("load_async", False)
@@ -278,7 +272,7 @@ class KVPoolWorker:
             self.hash_block_size,
             self.hybrid_cache_c128_config,
         )
-        self.cache_coordinator = self._build_cache_coordinator(vllm_config)
+        self.cache_coordinator = self._build_cache_coordinator()
         self.token_database.set_cache_coordinator(self.cache_coordinator)
 
         backend = backend_map.get(self.backend.lower())
@@ -333,12 +327,9 @@ class KVPoolWorker:
 
         self.finished_store_req: set[str] = set()
 
-    def _build_cache_coordinator(self, vllm_config: VllmConfig) -> AscendStoreCoordinator | None:
+    def _build_cache_coordinator(self) -> AscendStoreCoordinator | None:
         if self.kv_cache_config is None or not self.use_hybrid:
             return None
-        speculative_config = getattr(vllm_config, "speculative_config", None)
-        use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-        use_eagle = bool(use_eagle_fn()) if callable(use_eagle_fn) else False
         retention_interval = getattr(envs, "VLLM_PREFIX_CACHE_RETENTION_INTERVAL", None)
         if not isinstance(retention_interval, int):
             retention_interval = None
@@ -349,7 +340,6 @@ class KVPoolWorker:
             group_block_sizes=self.grouped_block_size,
             group_cache_families=self.kv_cache_group_families,
             transfer_chunk_tokens=self.hybrid_cache_c128_config.chunk_tokens,
-            use_eagle=use_eagle,
             retention_interval=retention_interval,
         )
 
@@ -367,7 +357,7 @@ class KVPoolWorker:
 
         block_sizes: list[int] = []
         for kv_cache_group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = kv_cache_group.kv_cache_spec
+            kv_cache_spec = get_group_layout(kv_cache_group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
             block_sizes.append(kv_cache_spec.block_size)
@@ -379,7 +369,7 @@ class KVPoolWorker:
 
         group_uses_align_state: list[bool] = []
         for group in self.kv_cache_config.kv_cache_groups:
-            kv_cache_spec = group.kv_cache_spec
+            kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 specs = [kv_cache_spec.kv_cache_specs[layer_name] for layer_name in group.layer_names]
             else:
@@ -416,14 +406,14 @@ class KVPoolWorker:
         if getattr(vllm_config.scheduler_config, "disable_hybrid_kv_cache_manager", False):
             return False
         return len(kv_cache_config.kv_cache_groups) > 1 and any(
-            not isinstance(group.kv_cache_spec, FullAttentionSpec) for group in kv_cache_config.kv_cache_groups
+            not isinstance(get_group_layout(group), FullAttentionSpec) for group in kv_cache_config.kv_cache_groups
         )
 
     @staticmethod
     def _uses_mamba_kv_cache(use_hybrid: bool, kv_cache_config: KVCacheConfig | None):
         if not use_hybrid or kv_cache_config is None:
             return False
-        return any([isinstance(g.kv_cache_spec, MambaSpec) for g in kv_cache_config.kv_cache_groups])
+        return any([isinstance(get_group_layout(g), MambaSpec) for g in kv_cache_config.kv_cache_groups])
 
     @staticmethod
     def _as_cache_tuple(cache_or_caches) -> tuple[torch.Tensor, ...]:
@@ -1022,6 +1012,8 @@ class KVPoolWorker:
             )
 
         self.m_store.register_buffer(ptrs, lengths)
+        if staging_ptrs:
+            self.m_store.register_additional_buffer(staging_ptrs, staging_lengths)
         if self.use_layerwise_range:
             self._init_layerwise_range_layout()
             self._range_read_registry = StoreReadLeaseRegistry(self.m_store)

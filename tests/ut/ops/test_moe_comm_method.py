@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -44,15 +43,6 @@ class TestMoECommMethod(TestBase):
         self._patch_get_ascend_config.start()
         self._patch_get_ascend_config_module.start()
         self._patch_get_ascend_config_forward_context.start()
-        self._patch_current_vllm_config = patch(
-            "vllm_ascend.ops.fused_moe.moe_comm_method.get_current_vllm_config",
-            return_value=SimpleNamespace(
-                kv_transfer_config=None,
-                scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
-                parallel_config=SimpleNamespace(world_size_across_dp=8),
-            ),
-        )
-        self._patch_current_vllm_config.start()
         # Mock FusedMoEConfig
         self.moe_config = MagicMock(spec=FusedMoEConfig)
         self.moe_config.num_experts = 8
@@ -69,7 +59,6 @@ class TestMoECommMethod(TestBase):
 
     def _make_fused_mc2_comm_for_buffer_init(self):
         comm_impl = object.__new__(FusedMC2CommImpl)
-        comm_impl._mega_moe_tokens_per_rank = 128
         comm_impl.moe_config = self.moe_config
         comm_impl.moe_config.hidden_dim = 16
         comm_impl.moe_config.intermediate_size_per_partition = 32
@@ -78,6 +67,7 @@ class TestMoECommMethod(TestBase):
         comm_impl.token_dispatcher.max_num_tokens_per_rank = 128
         comm_impl.token_dispatcher.ep_world_size = 8
         comm_impl.token_dispatcher.ep_rank_id = 0
+        comm_impl.token_dispatcher.fault_tolerance_enabled = False
         comm_impl.get_symm_buffer_for_mega_moe = MagicMock(return_value="symm_buffer")
         comm_impl.mega_moe_symm_buffer = None
         return comm_impl
@@ -86,7 +76,6 @@ class TestMoECommMethod(TestBase):
         self._patch_get_ascend_config.stop()
         self._patch_get_ascend_config_module.stop()
         self._patch_get_ascend_config_forward_context.stop()
-        self._patch_current_vllm_config.stop()
 
     @patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_mc2_group")
     @patch("vllm_ascend.ops.fused_moe.moe_comm_method.logger.warning_once")
@@ -108,37 +97,28 @@ class TestMoECommMethod(TestBase):
 
     @patch("vllm_ascend.ops.fused_moe.moe_comm_method.logger.warning_once")
     @patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_mc2_group")
-    def test_mega_moe_symm_buffer_clamps_to_safe_capacity_for_p_node(self, mock_get_mc2_group, mock_warning_once):
-        # mega_moe_max_tokens (32768) exceeds the absolute safe upper bound
-        # (1024), so the P-node buffer must be clamped to that bound.
-        self.mock_ascend_config.mega_moe_max_tokens = 32768
-        mock_mc2_group = MagicMock()
-        mock_mc2_group.device_group = "mc2_group"
-        mock_get_mc2_group.return_value = mock_mc2_group
-        comm_impl = self._make_fused_mc2_comm_for_buffer_init()
+    def test_mega_moe_symm_buffer_clamps_to_safe_capacity_on_every_node(self, mock_get_mc2_group, mock_warning_once):
+        # Node roles no longer gate the capacity: a configured mega_moe_max_tokens
+        # (32768) exceeds the absolute safe upper bound (1024), so the buffer is
+        # clamped to that bound on every node, decode-only included, with a
+        # warning explaining the clamp.
+        for is_decode_only_node in (False, True):
+            with self.subTest(is_decode_only_node=is_decode_only_node):
+                self.mock_ascend_config.mega_moe_max_tokens = 32768
+                mock_mc2_group = MagicMock()
+                mock_mc2_group.device_group = "mc2_group"
+                mock_get_mc2_group.return_value = mock_mc2_group
+                comm_impl = self._make_fused_mc2_comm_for_buffer_init()
 
-        comm_impl._init_mega_moe_symm_buffer(is_decode_only_node=False)
+                comm_impl._init_mega_moe_symm_buffer(is_decode_only_node=is_decode_only_node)
 
-        comm_impl.get_symm_buffer_for_mega_moe.assert_called_once()
-        call_args = comm_impl.get_symm_buffer_for_mega_moe.call_args
-        self.assertEqual(call_args.kwargs["max_recv_token_num"], 1024)
-        mock_warning_once.assert_called_once()
-        self.assertIn("mega_moe_max_tokens", mock_warning_once.call_args.args[0])
-
-    @patch("vllm_ascend.ops.fused_moe.moe_comm_method.logger.warning_once")
-    @patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_mc2_group")
-    def test_mega_moe_symm_buffer_uses_safe_capacity_for_d_node(self, mock_get_mc2_group, mock_warning_once):
-        self.mock_ascend_config.mega_moe_max_tokens = 32768
-        mock_mc2_group = MagicMock()
-        mock_mc2_group.device_group = "mc2_group"
-        mock_get_mc2_group.return_value = mock_mc2_group
-        comm_impl = self._make_fused_mc2_comm_for_buffer_init()
-
-        comm_impl._init_mega_moe_symm_buffer(is_decode_only_node=True)
-
-        call_args = comm_impl.get_symm_buffer_for_mega_moe.call_args
-        self.assertEqual(call_args.kwargs["max_recv_token_num"], 1024)
-        mock_warning_once.assert_not_called()
+                comm_impl.get_symm_buffer_for_mega_moe.assert_called_once()
+                call_args = comm_impl.get_symm_buffer_for_mega_moe.call_args
+                self.assertEqual(call_args.kwargs["max_recv_token_num"], 1024)
+                mock_warning_once.assert_called_once()
+                self.assertIn("mega_moe_max_tokens", mock_warning_once.call_args.args[0])
+                mock_warning_once.reset_mock()
+                comm_impl.get_symm_buffer_for_mega_moe.reset_mock()
 
     def test_apply_cann_mega_moe_passes_oai_kwargs_when_supported(self):
         captured = {}
@@ -151,7 +131,6 @@ class TestMoECommMethod(TestBase):
             return torch.zeros(2, 8), torch.zeros(2)
 
         comm_impl = object.__new__(FusedMC2CommImpl)
-        comm_impl._mega_moe_tokens_per_rank = 128
         comm_impl.swiglu_limit = 7.0
         comm_impl.swiglu_alpha = 1.702
         comm_impl.swiglu_beta = 1.0
@@ -163,7 +142,6 @@ class TestMoECommMethod(TestBase):
         comm_impl.token_dispatcher.global_bs = 0
 
         fused_input = MagicMock()
-        fused_input.shared_weights = None
         fused_input.hidden_states = torch.zeros(2, 8)
         fused_input.topk_ids = torch.zeros(2, 2, dtype=torch.int32)
         fused_input.topk_weights = torch.ones(2, 2)
@@ -244,7 +222,6 @@ class TestMoECommMethod(TestBase):
         comm.token_dispatcher = object.__new__(TokenDispatcherWithMC2)
         comm.token_dispatcher.max_num_tokens_per_rank = 128
         inp = MagicMock()
-        inp.shared_weights = None
         inp.hidden_states = torch.zeros(2, 8)
         inp.topk_ids = torch.zeros(2, 2, dtype=torch.int32)
         inp.topk_weights = torch.ones(2, 2)
@@ -486,7 +463,6 @@ class TestMoECommMethod(TestBase):
                 ),
                 activation="silu",
                 need_trans=False,
-                dynamic_eplb=False,
                 quant=MoEQuantParams(),
             ),
             quant_method=quant_method,

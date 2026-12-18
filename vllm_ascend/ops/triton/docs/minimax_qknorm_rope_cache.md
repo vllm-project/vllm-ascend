@@ -2,13 +2,26 @@
 
 ## Description
 
-- **Function**: `minimax_qknorm_rope_cache` applies four Gemma RMSNorms, partial NeoX RoPE, and three cache writes in one Triton kernel. Only Q and index Q are returned. K, V, and index K are written directly into their paged caches.
+- **Function**: `minimax_qknorm_rope_cache` applies four Gemma RMSNorms, partial NeoX RoPE, and three cache writes in one Triton kernel. Only Q and index Q are returned. K, V, and index K are written directly into their paged caches. When `index_scale` is provided, index K is quantized to INT8 in-register and the per-token FP32 dequantization scale is written to the ledger in the same launch.
+
+  The optional `index_key_out` mode writes normalized/rotated BF16 index keys
+  to `[T,128]` instead of the index cache. Its caller quantizes those keys and
+  inserts packed FP4 bytes and E8M0 scales. Main K/V still go directly to their
+  caches. This mode requires BF16 normalization weights. Both modes compute
+  `1+weight` in FP32, preserving the ordinary fused prepare's Q/K values before
+  the caller quantizes index Q/K. Materializing index keys does not introduce
+  additional rounding in main Q/K or index Q/K.
+  `index_query_out` optionally supplies the contiguous query region next to
+  `index_key_out`, allowing both to be quantized in one native call without
+  concatenating or quantizing the query a second time.
 - **Location**: `vllm_ascend/ops/triton/msa/minimax_qknorm_rope_cache.py` — `_minimax_qknorm_rope_cache_kernel`, wrapper `minimax_qknorm_rope_cache`.
 - **Algorithm flow**:
   1. The grid uses `min(num_tokens, vector_core_count)` programs. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations.
   2. Cos/sin is loaded from the RoPE cache by `positions`. No external gather, slice-contiguous, or cache-scatter kernel is launched.
-  3. The model calls this through the opaque op `minimax_m3_fused_sparse_forward`, then runs the indexer and sparse attention. The original cache-insertion path is not called again.
-- **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. Other shapes keep the existing prepare path.
+  3. INT8 index mode (`index_scale` given): the post-RoPE FP32 index K is rounded through BF16 and back — matching the separate A8C8 path, which quantizes the post-Rope BF16 tensor — then the per-token abs-max scale is computed (`max|x| * (1/127)`, zero-amplitude tokens get 1.0), values are rounded to nearest-even (hand-written because Triton's float-to-int cast truncates), clipped to `[-127, 127]`, and the int8 row plus its scale are stored in the same launch.
+  4. INT8 main-cache mode (`k_scale`/`v_scale` given): main K is quantized per (token, head) and V is divided by the static per-channel `v_scale` table in-register, per the GBSA quantType=7 write contract.
+  5. The model calls this through the opaque op `minimax_m3_fused_sparse_forward`, then runs the indexer and sparse attention. The original cache-insertion path is not called again.
+- **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. The main K/V caches may additionally be INT8 (GBSA quantType=7 KV cache with the `k_scale` ledger and static `v_scale` table), and the index cache may independently be INT8 with its C8 cache-spec FP32 scale companion; the kernel signature is unchanged — `INDEX_INT8`/`KV_INT8` are `tl.constexpr`s and the launch always passes tensors, using the caches themselves as dummy pointers when no ledger is given. Other shapes keep the existing prepare path.
 
 ## Parameters
 
@@ -19,10 +32,13 @@
 | `cos_sin_cache` | Input | NeoX RoPE table, indexed by `positions` | floating |
 | `positions` | Input | Token positions, rank 1 | integer |
 | `q_weight`, `k_weight`, `index_q_weight`, `index_k_weight` | Input | Gemma RMSNorm weights. All four epsilons must match | floating |
-| `key_cache`, `value_cache` | Output | Main cache `[num_blocks, block_size, heads, head_dim]` | bfloat16 or float8_e4m3fn |
-| `index_cache` | Output | Index cache `[num_blocks, block_size, head_dim]` | bfloat16 or float8_e4m3fn |
+| `key_cache`, `value_cache` | Output | Main cache `[num_blocks, block_size, heads, head_dim]` | bfloat16, float8_e4m3fn, or int8 (with `k_scale`/`v_scale`) |
+| `index_cache` | Output | Index cache `[num_blocks, block_size, head_dim]` | bfloat16, float8_e4m3fn, or int8 (with `index_scale`) |
+| `index_scale` | Output | Per-token FP32 dequantization ledger, contiguous with `num_blocks * block_size` elements. Required if and only if `index_cache` is int8. Untouched slots keep their pre-existing value (production initializes the ledger to 1.0 so never-written pages dequantize finitely) | float32 |
+| `k_scale`, `v_scale` | Output | INT8 main-cache companions: the per-(token, head) FP32 K-scale ledger in GBSA `[page, head, token]` order (`[num_blocks, kv_heads, block_size]`) and the static per-channel `[kv_heads, head_dim]` V table. Required if and only if the main caches are int8; unused launches receive `key_cache` as a dummy pointer so the kernel signature stays stable | float32 |
 | `slot_mapping`, `index_slot_mapping` | Input | Independent main and index slots. Negative slots are not written | integer |
-| query, index query | Output | Materialized queries only | bfloat16 / index cache dtype |
+| `query_fp8` | Attribute | Saturate and store the main query as FP8; defaults to false | bool |
+| query, index query | Output | Main query follows `query_fp8`; index query follows its cache: FP8 caches carry an FP8 index query, INT8 caches keep the query in BF16 (it is quantized per token at score entry) | bfloat16 or float8_e4m3fn / index cache dtype, BF16 under int8 |
 
 ## Constraints
 
@@ -31,6 +47,11 @@
 - Cache writes use the actual tensor strides, including block padding.
 - Slots outside `num_actual_tokens`, and negative slots, do not update a cache. The caller must keep valid slots in range and must not write the same destination twice in one call.
 - Normalization accumulates in FP32 and rounds back to BF16 before RoPE. Main K is rounded to the model dtype before the cache store. FP8 E4M3 caches are clamped to ±448 before the store.
+- FP8 main-query output preserves the former post-RoPE BF16 rounding, then clamps to ±448 before the E4M3 store. With an actual FP8 main cache, the production caller enables it for pure decode and for batches whose prefill consumer is Union. Other prefill backends retain BF16 queries. Index-query dtype and all cache writes are independent of this option.
+- The GBSA wrapper reuses an already-FP8 query without another clamp or cast. This is independent of the compiler `fuse_qknorm_rope` pass.
+- INT8 index mode quantizes the post-RoPE index K after an FP32→BF16→FP32 round trip, so its input to quantization is bit-identical to the BF16 cache path. Rounding is round-to-nearest-even: quotients go through `tl.div_rn` (IEEE-correctly-rounded division) and `tl.extra.cann.libdevice.nearbyint` (half-to-even), then clip to `[-127, 127]`; a zero-amplitude token yields a scale of exactly 1.0. The `(int8 value, scale)` pair is self-consistent, which is the contract the scoring op requires.
+- INT8 main caches (`KV_INT8`) follow the GBSA quantType=7 write contract: K is symmetrically quantized per (token, head) with `max|x|/127` scales (zero rows get 1.0), round-to-nearest-even, clipped to `[-127, 127]`; V is divided by the per-channel `v_scale` table with the same rounding. The K-scale entry lands at the `[page, head, token]` address of the slot, matching the eager `npu_scatter_nd_update_sk` fallback bit for bit; the eager `npu_dynamic_quant` truncates ties where the kernel rounds them, and each side stays self-consistent with the scale it writes.
+- `INDEX_INT8` and `KV_INT8` are `tl.constexpr`s, so BF16-only launches compile to the exact pre-INT8 product (verified bit-identical outputs). The kernel argument list always receives tensors for the ledger slots (`index_cache`/`key_cache` as dummies when unused), so the optional scales do not flip the kernel signature between `None` and tensor and create no extra specialization beyond the two-state constexprs and the int8 pointer dtypes.
 - A forward without attention metadata only zeroes the attention output and does not touch the cache.
 - No new environment variable. MoE, FlashComm, and speculative-decoding policy are unchanged.
 
@@ -44,9 +65,12 @@
 ```bash
 pytest -q tests/ut/models/minimax_m3
 pytest -q tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_int8.py
 ```
 
 Unit tests cover the fusion guard, fallback, dummy and fake forwards, separate index projections, and cache-insertion order. NPU tests cover 1 to 8192 tokens, several head layouts, partial and full RoPE, shuffled and negative slots, untouched cache regions, non-contiguous inputs, empty inputs, and graph replay after `positions` or slots change. A3 large-prefill validation additionally samples output/cache correctness and latency at 32768, 65536, 131072, and 262144 tokens. Dynamic-cache cases use 3, 64, 5392, and 8192 blocks. Two FP8 cases are skipped when A5 is not available.
+
+The INT8 tests compare the C8 layouts against a two-step reference: a BF16-mode call of the same kernel provides the post-RoPE index/K rows (the quantization input the separate C8 path also uses), and a CPU `amax * (1/127)` + round-to-nearest-even chain provides the expected `(scale, int8)` pair (the main-cache V entries divide out the static per-channel table first). Scales and untouched-slot behavior (int8 stays 0, ledgers stay at their 1.0 initialization) are compared exactly; int8 entries are compared exactly except for a near-tie tolerance — a `|Δq| ≤ 1` difference is accepted only when the fp64 quotient is within `2^-16` of a `.5` boundary, because the on-device FP32 division is not IEEE-correctly-rounded and can flip the rounding direction of an exact tie (observed once in 64,896 elements; the pair stays self-consistent with the scale it was produced from, which is the scoring-op contract).
 
 ## Compilation and performance regression tests
 
@@ -80,3 +104,55 @@ The 8/16-head cases cover 1, 4, 8, 16, 32, 64, 128, 192, 256 and 512 tokens with
 5392 cache blocks. JSON records and JUnit properties include both timings and
 the percentage change; no hardware-independent microsecond threshold is imposed.
 Performance coverage lives in e2e rather than a separate `benchmarks/` script.
+
+FP8-query tests compare the fused output byte-for-byte with the original BF16
+query followed by native clamp and cast. They also check unchanged index query,
+cache writes, saturation, empty/padded inputs, and graph replay with changed
+positions. Special-value cases preserve NaN locations, saturate positive and
+negative infinity to +/-448, and compare all non-NaN FP8 bits, including signed
+zero. The `QUERY_FP8` constexpr and query pointer dtype introduce two
+intentional output variants; request counts remain runtime bounds.
+
+## Union prefill integration
+
+Union prefill can consume the producer's FP8 main query directly. This moves
+its clamp/cast into the existing producer store; it does not change the rounding
+or quantization scheme. An unfused producer can still supply BF16 Q and use the
+existing conversion in the attention wrapper.
+
+For the CANN fused TopK producer, sparse indices are already contiguous int32,
+with an ascending valid prefix and -1 padding. When CANN returns device counts,
+the prefill adapter passes them directly to Union without CPU count preparation
+or a host-to-device count copy. For indices-only CANN output, batch metadata
+retains CPU sequence lengths and persistent device buffers. The first Union
+layer lazily prepares each row's count as
+`min(topk, ceil((context_length + query_offset + 1) / 128))`, copies it to the
+device buffer once per batch, and reuses it across layers. When pinned memory is
+available, each batch owns a distinct pinned host allocation retained by its
+metadata until the asynchronous copy can finish. Different TopK widths have
+separate device buffers. There is no additional device-to-host read or per-layer
+count reduction. For the indices-only fallback, host count construction and its
+once-per-batch host-to-device copy must be included when benchmarking the complete
+path. Graph warmup must prepare fallback counts before capture; refresh them from
+the new batch metadata before replaying a graph that uses those buffers.
+
+Only the enabled CANN prefill producer with a supported fused TopK width and
+matching single-selector output shape uses the CPU-count fallback. Packages
+without fused TopK, unaligned TopK widths, Triton producers, and other selector shapes retain the
+existing count/normalization fallback. The fast path does not sort or count
+indices between IndexScore and UnionSparseGen. UnionSparseGen remains necessary
+to build the union and its exact per-query causal mask before GBSA.
+
+The Union tests check the real CANN count/sorting contract, unchanged Union
+indices/counts/masks, attention output, and warmed graph replay on supported
+NPUs. BF16 coverage runs on A3 and A5; FP8 coverage and the FP8-query producer
+tests require A5. CPU mocks alone do not establish that contract or a speedup.
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_mixed_fp8.py
+```
+
+The same FP8-query tests are exposed to A5 PR CI through
+`tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache_fp8_a5.py`.

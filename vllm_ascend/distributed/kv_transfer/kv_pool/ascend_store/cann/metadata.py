@@ -17,6 +17,7 @@ from collections.abc import Sequence
 
 from vllm.v1.core.kv_cache_utils import BlockHash
 
+from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.config_data import *  # noqa: F401,F403
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.config_data import (  # noqa: F401
@@ -62,6 +63,6 @@ def infer_cache_transfer_granularity(
 def infer_cacheable_group_ids(kv_cache_groups) -> list[int]:
     if not kv_cache_groups:
         return [0]
-    group_ids = [i for i, group in enumerate(kv_cache_groups) if is_prefix_cacheable(group.kv_cache_spec)]
+    group_ids = [i for i, group in enumerate(kv_cache_groups) if is_prefix_cacheable(get_group_layout(group))]
     assert group_ids, "AscendStore requires at least one prefix-cacheable KV cache group"
     return group_ids

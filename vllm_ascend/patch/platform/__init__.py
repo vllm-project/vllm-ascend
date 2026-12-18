@@ -14,23 +14,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
 import os
 
 import vllm_ascend.patch.platform.patch_distributed  # noqa
 import vllm_ascend.patch.platform.patch_dp_supervisor  # noqa
-import vllm_ascend.patch.platform.patch_glm53_reasoning  # noqa
+import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
-import vllm_ascend.patch.platform.patch_kv_cache_utils  # noqa
 import vllm_ascend.patch.platform.patch_kv_load_failure_reason  # noqa
-import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
-import vllm_ascend.patch.platform.patch_minimax_m3_reasoning  # noqa
-import vllm_ascend.patch.platform.patch_mla_prefill_backend  # noqa
+import vllm_ascend.patch.platform.patch_mega_aot  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
-import vllm_ascend.patch.platform.patch_pp_mtp  # noqa
 import vllm_ascend.patch.platform.patch_prefill_length_validation  # noqa
-import vllm_ascend.patch.platform.patch_qwen4_exp_pp  # noqa
-import vllm_ascend.patch.platform.patch_shm_notify  # noqa
-import vllm_ascend.patch.platform.patch_use_v2_model_runner  # noqa
+import vllm_ascend.patch.platform.patch_qwen4_config  # noqa
 from vllm_ascend import envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
@@ -41,24 +36,13 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PAT
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
 else:
     import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
-import vllm_ascend.patch.platform.patch_minimax_m2_config  # noqa
+import vllm_ascend.patch.platform.patch_torch_utils  # noqa
 
-import vllm_ascend.patch.platform.patch_structured_output  # noqa
-import vllm_ascend.patch.platform.patch_torch_accelerator  # noqa
-import vllm_ascend.patch.platform.patch_mamba_manager  # noqa
-
-# Exposes the producer-only scheduler and its narrow pre-allocation hook patch.
-# The patch is applied lazily after layerwise Host KV offload is selected.
-import vllm_ascend.patch.platform.patch_layerwise_offload_scheduler  # noqa
-
-if os.getenv("DYNAMIC_EPLB", "false").lower() in ("true", "1") or os.getenv("EXPERT_MAP_RECORD", "false") == "true":
-    import vllm_ascend.patch.platform.patch_multiproc_executor  # noqa
-
-import vllm_ascend.patch.platform.patch_swa_bounded_replay  # noqa
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
+import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
+import vllm_ascend.patch.platform.patch_metrics_level  # noqa
 
-import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa
 import vllm_ascend.patch.platform.patch_speculative_config  # noqa
 import vllm_ascend.patch.platform.patch_replayssm_config  # noqa
 
@@ -68,13 +52,30 @@ import vllm_ascend.patch.platform.patch_fused_moe  # noqa
 # The Ascend Engram adapter requires `vllm.config.engram` (vLLM main/v0.31.0+).
 import vllm_ascend.patch.platform.patch_engram_config  # noqa
 
-import vllm_ascend.patch.platform.patch_indexer_kv_dtype  # noqa
-import vllm_ascend.patch.platform.patch_kv_cache_dtype  # noqa
 import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
 if os.getenv("VLLM_ASCEND_TRACE", "0") == "1":
     import vllm_ascend.patch.platform.patch_trace  # noqa
 
+# ** File: platform/patch_kv_cache_owner_map.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs`
+#    Why:
+#       The scheduler keeps only one worker's projected cache config, so it
+#       cannot tell which PP stage owns a group that is empty on that worker.
+#       This includes global-only layers such as PLE state and draft-only
+#       groups, not just one model.
+#    How:
+#       After all worker configs are resolved, record the PP stages that have
+#       local layers for each projected group and attach the map to every
+#       config. Mooncake layerwise uses it for lookup and empty-group checks.
+#    Related PR (if no, explain why):
+#       No upstream API currently exposes per-group PP ownership on the
+#       scheduler config.
+#    Future Plan:
+#       Remove this patch when upstream carries group ownership metadata on
+#       the scheduler KV cache config.
+#
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.distributed.ec_transfer.ec_connector.example_connector.ECExampleConnector.start_load_caches`
@@ -95,24 +96,6 @@ if os.getenv("VLLM_ASCEND_TRACE", "0") == "1":
 #       Remove this patch when upstream's `is_cuda_alike()` covers Ascend NPU
 #       or when the device-index qualification is applied unconditionally.
 #
-# ** File: platform/patch_kv_cache_utils.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.kv_cache_utils` (v0.32.0) /
-#      `vllm.v1.core.kv_cache_planning` (main, vLLM #61183)
-#    Why:
-#       vLLM's generic KV-cache planner cannot represent GLM-Next's cache
-#       topology, where MLA and compressed indexer caches share block IDs while
-#       indexer-state and Mamba caches use independent groups.
-#    How:
-#       Use GLM-Next-specific grouping, tensor layout, and memory accounting.
-#       Other models continue to use the original vLLM implementation.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/53906
-#       https://github.com/vllm-project/vllm/pull/55219
-#    Future Plan:
-#       Remove this patch when upstream's generic KV-cache layout supports the
-#       Ascend GLM-Next cache topology.
-#
 # ** File: platform/patch_mamba_config.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config`
@@ -130,19 +113,15 @@ if os.getenv("VLLM_ASCEND_TRACE", "0") == "1":
 #       Remove this patch when vLLM supports backend-specific block and page
 #       alignment constraints.
 #
-# ** File: platform/patch_mamba_block_aligned_split.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
-#    Why:
-#       For sparse index-kpool models, upstream splits prefill chunks using the
-#       Mamba block size instead of the resolved common cache-group boundary,
-#       which can produce incorrect cache-state mappings.
-#    How:
-#       Align sparse index-kpool prefill chunks to the scheduler block size while
-#       preserving small chunks and the existing PD speculative-window behavior.
-#    Related PR (if no, explain why):
-#       No upstream PR currently covers this Ascend-specific behavior.
-#       Related issue: https://github.com/vllm-project/vllm/issues/54392
-#    Future Plan:
-#       Remove this patch when upstream supports per-group or backend-defined
-#       prefill boundaries.
+# ** File: platform/patch_kv_cache_admission.py **
+# Targets SWA and chunked-local admission in SingleTypeKVCacheManager.
+# First-time admission shifts the cap past skipped prefix entries. Existing
+# requests offset the cap only with non-NULL blocks held exclusively by that
+# request; releasing shared blocks does not return capacity to the pool.
+# Uncapped allocation and full-attention managers retain upstream behavior.
+# Upstream plan: contribute physical-block accounting to vLLM and remove this
+# patch once both supported vLLM versions cover first-time and shared-block
+# admission accounting.
+
+import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
+import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402

@@ -31,13 +31,16 @@ on:
       BUILD_INFO_OBS_SK:
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   collect:
     runs-on: linux-amd64-cpu-2-hk
     env:
       BUILD_INFO_WORK: build-info-work
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     defaults:
       run:
         shell: bash
@@ -75,7 +78,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$BUILD_INFO_WORK/build-info-images"
-          for bundle in "$BUILD_INFO_WORK"/previous-build-info-bundles/build-info-run-*/reports; do
+          bundles="$BUILD_INFO_WORK/previous-build-info-bundles"
+          # download-artifact extracts a single matching bundle directly into its destination.
+          for bundle in "$bundles/reports" "$bundles"/build-info-run-*/reports; do
             [ -d "$bundle" ] || continue
             cp -R "$bundle/." "$BUILD_INFO_WORK/build-info-images/"
           done
@@ -84,7 +89,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$BUILD_INFO_WORK/build-info-sources"
-          for bundle in "$BUILD_INFO_WORK"/previous-build-info-bundles/build-info-run-*/sources; do
+          bundles="$BUILD_INFO_WORK/previous-build-info-bundles"
+          # download-artifact extracts a single matching bundle directly into its destination.
+          for bundle in "$bundles/sources" "$bundles"/build-info-run-*/sources; do
             [ -d "$bundle" ] || continue
             cp -R "$bundle/." "$BUILD_INFO_WORK/build-info-sources/"
           done
@@ -103,9 +110,6 @@ jobs:
           set -euo pipefail
           REPORT_DIR="$BUILD_INFO_WORK/build-info-images"
           OUTPUT_FILE="$BUILD_INFO_WORK/build-info/build-info.json"
-          if [ -n "$OBS_BUCKET" ] && [ -n "$OBS_ENDPOINT" ] && [ -n "$OBS_REGION" ]; then
-            python3 -m pip install esdk-obs-python --quiet
-          fi
           python3 .github/workflows/scripts/collect_build_info.py \
             --artifact-dir "$REPORT_DIR" \
             --targets-json "$TARGETS_JSON" \
