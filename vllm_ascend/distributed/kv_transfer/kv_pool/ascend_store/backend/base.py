@@ -171,6 +171,10 @@ class Backend(ABC):
     def exists(self, keys: list[str]) -> list[int]:
         pass
 
+    def exists_for_save(self, keys: list[str]) -> list[int]:
+        """Check key existence before an optional save, propagating SDK errors."""
+        return self.exists(keys)
+
     def batch_is_exist(self, keys: list[str]) -> list[int]:
         return self.exists(keys)
 

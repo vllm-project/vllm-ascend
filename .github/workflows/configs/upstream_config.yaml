@@ -164,8 +164,6 @@ e2e-upstream_singlecard:
     estimated_time: 60
   - name: tests/tool_parsers/test_ernie45_moe_tool_parser.py
     estimated_time: 60
-  - name: tests/tool_parsers/test_jamba_tool_parser.py
-    estimated_time: 60
   - name: tests/tool_parsers/test_kimi_k2_tool_parser.py
     estimated_time: 90
   - name: tests/tool_parsers/test_qwen3coder_tool_parser.py
@@ -446,8 +444,6 @@ e2e-upstream_singlecard:
     estimated_time: 170
   - name: tests/lora/test_minicpmv_tp.py
     estimated_time: 170
-  - name: tests/lora/test_qwen3_unembed.py
-    estimated_time: 130
   - name: tests/model_executor/model_loader/runai_streamer_loader/test_runai_model_streamer_loader.py
     estimated_time: 510
   - name: tests/models/language/generation/test_mistral.py
@@ -670,8 +666,6 @@ e2e-upstream_singlecard:
     estimated_time: 50
   - name: tests/tool_parsers/test_hy_v3_tool_parser.py
     estimated_time: 60
-  - name: tests/test_fxgraphcache_pickle_patch.py
-    estimated_time: 60
   - name: tests/entrypoints/pooling/embed/test_online_vision.py
     estimated_time: 190
   - name: tests/models/language/pooling_mteb_test/test_snowflake_arctic_embed.py
@@ -806,8 +800,6 @@ e2e-upstream_singlecard:
     estimated_time: 50
   - name: tests/models/multimodal/processing/test_openvla.py
     estimated_time: 60
-  - name: tests/v1/test_kv_cache_spec_registry.py
-    estimated_time: 90
   - name: tests/v1/attention/test_mla_prefill_registry.py
     estimated_time: 60
   - name: tests/v1/spec_decode/test_dflash_lookahead.py
@@ -908,8 +900,6 @@ e2e-upstream_singlecard:
     estimated_time: 60
   - name: tests/v1/kv_connector/unit/offloading_connector/test_events.py
     estimated_time: 100
-  - name: tests/v1/kv_connector/unit/test_moriio_tp_ack.py
-    estimated_time: 80
   - name: tests/v1/kv_connector/unit/test_nixl_push_connector.py
     estimated_time: 130
   - name: tests/v1/kv_offload/tiering/p2p/test_manager.py
@@ -922,8 +912,6 @@ e2e-upstream_singlecard:
     estimated_time: 70
   - name: tests/v1/kv_offload/tiering/test_factory.py
     estimated_time: 60
-  - name: tests/v1/kv_offload/tiering/test_async_lookup.py
-    estimated_time: 70
   - name: tests/v1/kv_offload/test_factory.py
     estimated_time: 100
   - name: tests/quantization/test_auto_awq.py
@@ -1084,8 +1072,6 @@ e2e-upstream_singlecard:
     estimated_time: 60
   - name: tests/v1/sample/test_head_dtype.py
     estimated_time: 120
-  - name: tests/v1/kv_connector/unit/test_moriio_proxy_routing.py
-    estimated_time: 70
   - name: tests/quantization/test_humming_ignore.py
     estimated_time: 60
   - name: tests/renderers/test_inkling.py
@@ -1188,8 +1174,6 @@ e2e-upstream_singlecard:
     estimated_time: 50
   - name: tests/models/kimi_k3/test_eagle3.py
     estimated_time: 50
-  - name: tests/models/language/pooling/test_jina_embeddings_v5.py
-    estimated_time: 50
   - name: tests/models/multimodal/pooling/test_dual_encoder_routing.py
     estimated_time: 50
   - name: tests/models/multimodal/processing/test_minicpmv.py
@@ -1266,12 +1250,6 @@ e2e-upstream_singlecard:
     estimated_time: 80
   - name: tests/v1/kv_connector/unit/offloading_connector/test_config.py
     estimated_time: 110
-  - name: tests/v1/kv_connector/unit/test_moriio_routing.py
-    estimated_time: 50
-  - name: tests/v1/kv_connector/unit/test_moriio_routing_fairness.py
-    estimated_time: 60
-  - name: tests/v1/kv_connector/unit/test_moriio_unmap.py
-    estimated_time: 50
   - name: tests/v1/kv_connector/unit/test_nixl_desc_geometry.py
     estimated_time: 350
   - name: tests/v1/kv_offload/cpu/policies/test_factory.py
@@ -1514,8 +1492,6 @@ e2e-upstream_singlecard:
     estimated_time: 50
   - name: tests/models/multimodal/test_conformer_encoder.py
     estimated_time: 50
-  - name: tests/models/multimodal/test_openpangu_vl.py
-    estimated_time: 50
   - name: tests/models/quantization/test_mimo_v2_qkv_shard.py
     estimated_time: 80
   - name: tests/models/quantization/test_mimo_v2_w4a16_routing.py
@@ -1667,10 +1643,6 @@ e2e-upstream_singlecard:
   - name: tests/v1/kv_connector/unit/test_hisparse_stats.py
     estimated_time: 60
   - name: tests/v1/kv_connector/unit/test_mooncake_store_layout.py
-    estimated_time: 70
-  - name: tests/v1/kv_connector/unit/test_moriio_hma_scheduler.py
-    estimated_time: 140
-  - name: tests/v1/kv_connector/unit/test_moriio_write_done_routing.py
     estimated_time: 70
   - name: tests/v1/kv_offload/tiering/test_backpressure.py
     estimated_time: 100
@@ -1852,12 +1824,6 @@ e2e-upstream_singlecard:
     estimated_time: 50
   - name: tests/v1/kv_connector/unit/test_mooncake_proxy.py
     estimated_time: 50
-  - name: tests/v1/kv_connector/unit/test_moriio_hetero_tp_write.py
-    estimated_time: 200
-  - name: tests/v1/kv_connector/unit/test_moriio_read_tp.py
-    estimated_time: 210
-  - name: tests/v1/kv_connector/unit/test_moriio_tp_mapping.py
-    estimated_time: 240
   - name: tests/v1/kv_offload/cpu/test_capacity.py
     estimated_time: 60
   - name: tests/v1/kv_offload/tiering/test_tier_poll_thread.py
@@ -2210,6 +2176,224 @@ e2e-upstream_singlecard:
     estimated_time: 320
   - name: tests/entrypoints/speech_to_text/transcription/test_transcription_validation_whisper.py
     estimated_time: 470
+  - name: tests/benchmarks/test_decisions_request_func.py
+    estimated_time: 94
+  - name: tests/benchmarks/test_serve_cache_salt.py
+    estimated_time: 95
+  - name: tests/detokenizer/test_decode_stream_seed.py
+    estimated_time: 209
+  - name: tests/distributed/test_eplb_extension_hooks.py
+    estimated_time: 380
+  - name: tests/distributed/test_nvlink_fabric.py
+    estimated_time: 103
+  - name: tests/entrypoints/common/test_stale_rust_frontend.py
+    estimated_time: 104
+  - name: tests/entrypoints/generate/structured_decisions/test_slot_strategy.py
+    estimated_time: 92
+  - name: tests/entrypoints/llm/test_renderer_workers_default.py
+    estimated_time: 92
+  - name: tests/entrypoints/openai/chat_completion/test_response_template_parser.py
+    estimated_time: 295
+  - name: tests/entrypoints/openai/responses/test_harmony_logprobs.py
+    estimated_time: 85
+  - name: tests/entrypoints/pooling/embed/test_online_dual_encoder.py
+    estimated_time: 304
+  - name: tests/entrypoints/pooling/test_pooling_prompt_limit.py
+    estimated_time: 86
+  - name: tests/entrypoints/scale_out/token_in_token_out/test_logprobs_render.py
+    estimated_time: 217
+  - name: tests/entrypoints/scale_out/token_in_token_out/test_mm_cache_state_drift.py
+    estimated_time: 257
+  - name: tests/entrypoints/serve/middleware/test_scaling_middleware.py
+    estimated_time: 51
+  - name: tests/entrypoints/serve/sagemaker/test_sagemaker_invocation_validation.py
+    estimated_time: 238
+  - name: tests/entrypoints/serve/tokenize/test_max_tokenize_tokens.py
+    estimated_time: 205
+  - name: tests/entrypoints/serve/tokenize/test_tokenize_matches_chat.py
+    estimated_time: 217
+  - name: tests/kernels/attention/test_minimax_m3_varlen_cudagraph.py
+    estimated_time: 53
+  - name: tests/kernels/mhc/test_mhc_flashinfer_mega.py
+    estimated_time: 64
+  - name: tests/kernels/moe/test_alltoall_batched_capacity.py
+    estimated_time: 49
+  - name: tests/kernels/moe/test_nixl_prepare_finalize.py
+    estimated_time: 50
+  - name: tests/kernels/test_hy_v4_flash_kernels.py
+    estimated_time: 56
+  - name: tests/model_executor/model_loader/test_model_inspection.py
+    estimated_time: 48
+  - name: tests/model_executor/model_loader/test_prefetch_checkpoints.py
+    estimated_time: 52
+  - name: tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
+    estimated_time: 53
+  - name: tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
+    estimated_time: 49
+  - name: tests/models/deepseek_v41/test_quant_config.py
+    estimated_time: 68
+  - name: tests/models/glm5next/test_kda_o_norm.py
+    estimated_time: 50
+  - name: tests/models/hy_v4/test_flash_decode_bench_config.py
+    estimated_time: 54
+  - name: tests/models/hy_v4/test_flash_dp_config.py
+    estimated_time: 49
+  - name: tests/models/hy_v4/test_flash_swa_kv_cache_dtype.py
+    estimated_time: 50
+  - name: tests/models/inkling2/test_processing.py
+    estimated_time: 52
+  - name: tests/models/kimi_k3/nvidia/specialized_decode/test_specialized_decode_draft_dcp_causal.py
+    estimated_time: 68
+  - name: tests/models/kimi_k3/nvidia/specialized_decode/test_specialized_decode_logits_gather.py
+    estimated_time: 66
+  - name: tests/models/kimi_k3/test_dense_draft.py
+    estimated_time: 93
+  - name: tests/models/language/generation/test_nemotron_dllm.py
+    estimated_time: 64
+  - name: tests/models/multimodal/generation/test_muse_vision_encoders.py
+    estimated_time: 58
+  - name: tests/models/multimodal/generation/test_qwen3_vl.py
+    estimated_time: 577
+  - name: tests/models/multimodal/processing/test_ernie45_vl.py
+    estimated_time: 67
+  - name: tests/models/multimodal/processing/test_hy_v4.py
+    estimated_time: 50
+  - name: tests/models/multimodal/processing/test_lfm2_vl.py
+    estimated_time: 117
+  - name: tests/models/multimodal/processing/test_lfm3_omni.py
+    estimated_time: 53
+  - name: tests/models/multimodal/processing/test_mimo_v2_omni.py
+    estimated_time: 83
+  - name: tests/models/multimodal/processing/test_opencua.py
+    estimated_time: 56
+  - name: tests/models/multimodal/processing/test_video_budget.py
+    estimated_time: 383
+  - name: tests/models/nemotron_shortcut/sdsa/test_sdsa_config.py
+    estimated_time: 50
+  - name: tests/models/nemotron_shortcut/test_gdp_sharding.py
+    estimated_time: 49
+  - name: tests/models/nemotron_shortcut/test_mtp.py
+    estimated_time: 50
+  - name: tests/models/nemotron_shortcut/test_video_processing.py
+    estimated_time: 121
+  - name: tests/models/step5/test_prims_ts_attention.py
+    estimated_time: 61
+  - name: tests/models/test_deepseek_dspark_packed_mapping.py
+    estimated_time: 76
+  - name: tests/models/test_muse_spark_rocm_drafter.py
+    estimated_time: 51
+  - name: tests/models/test_muse_spark_rocm_ulysses_sp.py
+    estimated_time: 162
+  - name: tests/multimodal/test_skip_mm_cache.py
+    estimated_time: 54
+  - name: tests/parser/engine/test_muse.py
+    estimated_time: 46
+  - name: tests/quantization/test_modelopt_nvfp4_embedding.py
+    estimated_time: 51
+  - name: tests/renderers/test_deepseek_v32.py
+    estimated_time: 70
+  - name: tests/renderers/test_media_io_kwargs.py
+    estimated_time: 226
+  - name: tests/renderers/test_tokenizer_pool.py
+    estimated_time: 100
+  - name: tests/rocm/test_aiter_untuned_shapes.py
+    estimated_time: 50
+  - name: tests/utils_/test_file_utils.py
+    estimated_time: 50
+  - name: tests/utils_/test_rocm_rtld_global_skip.py
+    estimated_time: 48
+  - name: tests/utils_/test_rocm_vram_lookup.py
+    estimated_time: 54
+  - name: tests/v1/attention/mxfp4_mla/test_mxfp4_mla_plumbing.py
+    estimated_time: 56
+  - name: tests/v1/attention/test_encoder_only_attention_hooks.py
+    estimated_time: 80
+  - name: tests/v1/attention/test_rocm_aiter_fa_kv_view_cache.py
+    estimated_time: 55
+  - name: tests/v1/attention/test_rocm_gqa_verify.py
+    estimated_time: 73
+  - name: tests/v1/core/prefix_cache/test_mamba_shared_prefix_checkpoint.py
+    estimated_time: 57
+  - name: tests/v1/core/test_prefix_lm_scheduler.py
+    estimated_time: 63
+  - name: tests/v1/ec_connector/unit/test_mooncake_reset_local_cache.py
+    estimated_time: 73
+  - name: tests/v1/ec_connector/unit/tiering/test_config.py
+    estimated_time: 96
+  - name: tests/v1/ec_connector/unit/tiering/test_executor.py
+    estimated_time: 57
+  - name: tests/v1/ec_connector/unit/tiering/test_filesystem.py
+    estimated_time: 156
+  - name: tests/v1/ec_connector/unit/tiering/test_io.py
+    estimated_time: 56
+  - name: tests/v1/ec_connector/unit/tiering/test_manager.py
+    estimated_time: 130
+  - name: tests/v1/ec_connector/unit/tiering/test_primary.py
+    estimated_time: 54
+  - name: tests/v1/engine/test_async_llm_health.py
+    estimated_time: 56
+  - name: tests/v1/engine/test_async_llm_shutdown_race.py
+    estimated_time: 180
+  - name: tests/v1/engine/test_batch_queue_pp_admission.py
+    estimated_time: 48
+  - name: tests/v1/engine/test_input_processor_executor.py
+    estimated_time: 57
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_dcp_write.py
+    estimated_time: 82
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_hetero_tp_write.py
+    estimated_time: 354
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_hma_scheduler.py
+    estimated_time: 287
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_pipeline_parallel.py
+    estimated_time: 66
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_proxy_routing.py
+    estimated_time: 66
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_read_tp.py
+    estimated_time: 236
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_remote_pod.py
+    estimated_time: 53
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_routing.py
+    estimated_time: 51
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_routing_fairness.py
+    estimated_time: 59
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_tp_ack.py
+    estimated_time: 82
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_tp_mapping.py
+    estimated_time: 431
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_unmap.py
+    estimated_time: 55
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_write_abort.py
+    estimated_time: 51
+  - name: tests/v1/kv_connector/unit/moriio/test_moriio_write_done_routing.py
+    estimated_time: 83
+  - name: tests/v1/kv_connector/unit/test_mooncake_transfer_backend.py
+    estimated_time: 57
+  - name: tests/v1/kv_connector/unit/test_umbp_lazy.py
+    estimated_time: 77
+  - name: tests/v1/kv_offload/cpu/policies/test_lru.py
+    estimated_time: 107
+  - name: tests/v1/kv_offload/cpu/test_retention.py
+    estimated_time: 68
+  - name: tests/v1/kv_offload/fs/test_fs_manager.py
+    estimated_time: 69
+  - name: tests/v1/kv_offload/fs/test_fs_spec.py
+    estimated_time: 54
+  - name: tests/v1/kv_offload/test_async_lookup.py
+    estimated_time: 70
+  - name: tests/v1/metrics/test_logging_stat_logger.py
+    estimated_time: 51
+  - name: tests/v1/sample/test_masked_token_ids.py
+    estimated_time: 128
+  - name: tests/v1/worker/test_cpu_sampling_warmup.py
+    estimated_time: 52
+  - name: tests/v1/worker/test_dbo_pure_tp.py
+    estimated_time: 65
+  - name: tests/v1/worker/test_gpu_mrope_pcp.py
+    estimated_time: 57
+  - name: tests/v1/worker/test_iteration_timing.py
+    estimated_time: 87
+  - name: tests/multimodal/test_tensor_transport.py
+    estimated_time: 73
 e2e-upstream_online_1:
   - name: tests/model_executor/model_loader/runai_streamer_loader/test_runai_model_streamer_s3.py
     estimated_time: 150

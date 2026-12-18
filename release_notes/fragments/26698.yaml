@@ -1,0 +1,7 @@
+pr: 26698
+entries:
+  - category: bugfix
+    text: >-
+      In whole-block mode, AscendStore now skips the entire batch of KV cache
+      writes if the existence check fails for any key in the batch, instead of
+      treating failed keys as cache misses and writing to a failing KV store.

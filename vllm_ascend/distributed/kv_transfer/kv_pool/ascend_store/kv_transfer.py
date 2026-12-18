@@ -16,6 +16,7 @@ from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
+    BatchResultShapeError,
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
@@ -460,16 +461,53 @@ class KVTransferThread(threading.Thread):
             )
             return [False] * len(keys)
 
-    def _get_missing_indices(self, keys: list[str], require_exists_check: bool = False) -> list[int]:
+    def check_keys_exist(self, keys: list[str], req_id: str | None = None) -> list[int] | None:
+        """Return validated 0/1 statuses or None to skip this save on any failed check."""
+        if not keys:
+            return []
+        req_id = req_id or "unknown"
+        store = self.m_store
+        has_save_check = callable(getattr(type(store), "exists_for_save", None))
+        exists_fn = store.exists_for_save if has_save_check else store.exists
+        try:
+            raw = exists_fn(keys)
+        except Exception as exc:
+            error_type = type(exc).__name__
+            logger.warning("KV store existence check failed for request %s: type=%s, error=%s", req_id, error_type, exc)
+            return None
+        try:
+            results = require_aligned_batch_results("exists", keys, raw)
+        except BatchResultShapeError as exc:
+            logger.warning("KV store existence check returned malformed results for request %s: %s", req_id, exc)
+            return None
+        failed = [code for code in results if code not in (0, 1)]
+        if failed:
+            logger.warning(
+                "KV store existence check failed for request %s: %d/%d keys failed (codes=%s)",
+                req_id,
+                len(failed),
+                len(keys),
+                sorted(set(failed)),
+            )
+            return None
+        return results
+
+    def _get_missing_indices(
+        self,
+        keys: list[str],
+        require_exists_check: bool = False,
+        req_id: str | None = None,
+    ) -> list[int] | None:
         """Filter existing keys unless the backend can do so during put.
 
         Callers that need the exact newly stored key set, such as KV event
-        publishers, can force connector-side filtering.
+        publishers, can force connector-side filtering. Return None when the
+        existence check fails so callers skip the optional save.
         """
         if not require_exists_check and not self.m_store.requires_exists_before_put:
             return list(range(len(keys)))
-        exists_states = self.lookup(keys)
-        return [index for index, exists in enumerate(exists_states) if not exists]
+        exists_states = self.check_keys_exist(keys, req_id=req_id)
+        return None if exists_states is None else [index for index, exists in enumerate(exists_states) if not exists]
 
     def update_kv_event(self, event: list[BlockStored]) -> None:
         with self.kv_event_lock:
@@ -606,18 +644,25 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # the normal Decode path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
 
-    def lookup_store_keys(self, keys: list[str], kv_cache_group_id: int = 0) -> list[bool] | None:
+    def lookup_store_keys(
+        self,
+        keys: list[str],
+        kv_cache_group_id: int = 0,
+        req_id: str | None = None,
+    ) -> list[bool] | None:
         """Return existence in the logical Decode-key domain.
 
         A Decode consumer may expand one logical block into one key per
         Prefill PP rank. The block is reusable only when every expanded key is
         present; checking only ``@pp_rank:0`` would turn a partial PUT into a
         false hit and permanently skip the missing partitions on retry.
-        Return None after logging malformed results; callers must fail the job.
+        Return None after logging failed or malformed results; callers must
+        skip the save and fail the job.
         """
         partitions = getattr(self.token_database, "partitions", None)
         if self.kv_role != "kv_consumer" or not keys or partitions is None or len(partitions) <= 1:
-            return [bool(value) for value in self.lookup(keys)]
+            results = self.check_keys_exist(keys, req_id=req_id)
+            return None if results is None else [bool(value) for value in results]
 
         empty_buffers: list[list[int]] = [[] for _ in keys]
         expanded_keys, _, _ = self._decode_adaptor_prefill_pp(
@@ -635,10 +680,12 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         if partitions_per_key == 0:
             logger.error("Prefill-PP key adaptor returned no store keys")
             return None
-        expanded_exists = self.lookup(expanded_keys)
-        if len(expanded_exists) != len(expanded_keys):
+        expanded_exists = self.check_keys_exist(expanded_keys, req_id=req_id)
+        if expanded_exists is None:
             logger.error(
-                "KV store returned %s lookup results for %s Prefill-PP keys", len(expanded_exists), len(expanded_keys)
+                "KV store existence check failed for %s logical (%s physical) Prefill-PP keys",
+                len(keys),
+                len(expanded_keys),
             )
             return None
         return [
@@ -871,8 +918,6 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         current_event = req_meta.current_event
         # A boundary value is a complete physical page/checkpoint, keyed by
         # its logical hash boundary. Never slice a head-major page by bytes.
-        if current_event is not None:
-            current_event.synchronize()
         boundary_values = {}
         assert req_meta.boundary_puts is not None
         for group, block, boundary in req_meta.boundary_puts:
@@ -888,9 +933,13 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 raise ValueError("Boundary state has no transferable buffers")
             boundary_values[key] = (addrs, sizes)
         keys = list(boundary_values)
-        missing_indices = self._get_missing_indices(keys)
+        missing_indices = self._get_missing_indices(keys, req_id=req_meta.req_id)
+        if missing_indices is None:
+            return False
         if not missing_indices:
             return True
+        if current_event is not None:
+            current_event.synchronize()
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
@@ -1118,16 +1167,21 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if not keys:
                 continue
             partitions = getattr(self.token_database, "partitions", None)
+            missing_indices: list[int] | None
             if self.kv_role == "kv_consumer" and partitions is not None and len(partitions) > 1:
                 # Decode consumers split one logical block across Prefill PP
                 # ranks. A partial prior PUT must be retried, so require every
                 # partition key to exist before skipping the logical block.
-                exists_states = self.lookup_store_keys(keys, kv_cache_group_id=group_id)
+                exists_states = self.lookup_store_keys(keys, kv_cache_group_id=group_id, req_id=req_id)
                 if exists_states is None:
                     return False
                 missing_indices = [index for index, exists in enumerate(exists_states) if not exists]
             else:
-                missing_indices = self._get_missing_indices(keys, require_exists_check=self.enable_kv_event)
+                missing_indices = self._get_missing_indices(
+                    keys, require_exists_check=self.enable_kv_event, req_id=req_id
+                )
+            if missing_indices is None:
+                return False
             if not missing_indices:
                 continue
             starts = [starts[index] for index in missing_indices]

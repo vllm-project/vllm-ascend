@@ -42,9 +42,7 @@ for the complete support matrix and the
 configuration.
 
 Deployment examples include DSpark speculative decoding and
-`FULL_DECODE_ONLY` ACL Graph. For the optional combination of adaptive
-verification and DSpark draft graph execution, see the
-[A3 colocated configuration](#511-dspark-adaptive-verification-with-acl-graph).
+`FULL_DECODE_ONLY` ACL Graph.
 The following table summarizes the hardware-specific configurations.
 
 | Hardware | Weights and model runner | Colocated deployment | PD deployment and features |
@@ -351,57 +349,6 @@ vLLM Ascend revision.
         used by this configuration. `enable_cpu_binding` pins worker processes to
         CPUs, while `enable_npugraph_ex` enables the enhanced ACL Graph path.
 
-#### 5.1.1 DSpark Adaptive Verification with ACL Graph
-
-Adaptive verification uses the DSpark confidence head to choose how many draft
-tokens the target model verifies for each request at each decode step. It is
-opt-in and requires Model Runner V2, a checkpoint with a DSpark confidence head,
-and full decode ACL Graphs on the target. Set both
-`--prefill-context-parallel-size` and `--decode-context-parallel-size` to `1`
-(the defaults). Startup rejects adaptive verification if either size exceeds
-`1`, including on the Prefill node in the A2 W4A8 PD example with PCP4.
-See the [adaptive verification guide](../../user_guide/feature_guide/speculative_decoding.md#adaptive-verification)
-and [PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137).
-
-For this A3 example, follow [Source Code Installation](#42-source-code-installation)
-and select a vLLM Ascend revision that includes
-[PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137), together with
-the upstream vLLM commit recorded at that revision. The `v0.32.0rc1-a3` image
-from Section 4.1 does not support this configuration: its V4.1 attention
-backend only declares `UNIFORM_BATCH` graph support, so adaptive verification
-fails the variable-length decode graph check at startup.
-
-Start from the A3 colocated serving command above with this source build,
-`VLLM_USE_V2_MODEL_RUNNER=1`, and a compatible checkpoint. The
-[A3 evaluation](#81-a3-dspark-draft-graph-evaluation) used W8A8 weights. Replace
-only `--compilation-config` and `--speculative-config` with the following block.
-Keep the trailing `\` on its closing line so that `--async-scheduling`,
-`--no-swa-bounded-replay`, `--engram-config`, and `--additional-config` remain
-part of the same `vllm serve` command.
-
-```shell
---compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
---speculative-config '{
-    "method":"dspark",
-    "num_speculative_tokens":5,
-    "enable_adaptive_verification":true,
-    "enforce_eager":false
-}' \
-```
-
-`FULL_DECODE_ONLY` enables target graph replay for eligible decode batches,
-including batches with different verification lengths across requests.
-Leave the top-level `--enforce-eager` flag unset to keep these target graphs.
-`enforce_eager` inside `--speculative-config` controls the draft model. Set it
-to `false` to allow FULL draft graph replay for eligible batches, or `true`
-to run the draft model eagerly while retaining target decode graphs and
-adaptive verification.
-
-With the optimization in [PR #23110](https://github.com/vllm-project/vllm-ascend/pull/23110),
-the draft graph path avoids a redundant attention metadata build before
-eligible V4.1 FULL draft replays without context parallelism. Use a build
-that includes that change to get the optimization with the same serving flags.
-
 ### 5.2 1P1D PD Disaggregated Deployment {: #52-1p1d-pd-disaggregated-deployment }
 
 === "950DT products"
@@ -438,10 +385,8 @@ that includes that change to get the optimization with the same serving flags.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
 
     Prefill enables EPLB with the `stair` policy and 16 redundant experts across
-    the EP group. The `64`-step load window and `128`-step rearrangement interval
-    suit short benchmarks. For production, use `window_size: 1000` and
-    `step_interval: 3000` as described in the
-    [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+    the EP group. The `100`-step load window and `200`-step rearrangement interval
+    suit short benchmarks.
 
     `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
     preparation (hash calculation, table lookups, and DP/TP exchanges) with
@@ -753,10 +698,11 @@ that includes that change to get the optimization with the same serving flags.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
+            "window_size": 100,
+            "step_interval": 200,
             "policy": "stair",
-            "num_redundant_experts": 16
+            "num_redundant_experts": 16,
+            "communicator": "torch_gloo"
         }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
@@ -847,36 +793,11 @@ that includes that change to get the optimization with the same serving flags.
     contain `dsv41`. Reuse `SERVICE_URL` for the text request in
     [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
 
-    ##### 950DT Replay Configuration Notes
-
-    - On Prefill, enable local prefix caching and `--swa-bounded-replay`.
-      After a prefix hit, the engine reuses cached non-SWA blocks and
-      recomputes the trailing SWA window.
-    - On Decode, enable local prefix caching and set
-      `scheduler_config.recompute_scheduler_enable` to `true`. The recompute
-      scheduler cannot perform bounded replay, so use `--no-swa-bounded-replay`.
-    - Set `--max-num-batched-tokens` to `8192` on Prefill and `1024` on Decode.
-    - On Decode, set both `--max-num-seqs` and `max_decode_cudagraph_capture_requests`
-      to `86` so that graph capture covers the maximum number of concurrent requests.
-    - Each launcher child starts one local DP engine. The templates therefore
-      pass `--data-parallel-size-local 1`, while the launcher starts eight
-      children with `--dp-size-local 8`.
-
     Verify generation and an actual Prefill prefix-cache hit on the selected
     build. See the [Public FAQs](../../faqs.md) for startup and environment
     troubleshooting.
 
     ##### 950DT Deployment Extensions
-
-    ###### FlashMLA on Ascend 950
-
-    Add `--attention-backend FLASHMLA_MEGA_ATTN_DSV41` to both the Prefill and
-    Decode commands. This selects the FlashMLA attention implementation and its
-    packed KV layout for the target model. Use block size 128 and
-    `TP=PP=PCP=DCP=1`, with sequence parallelism disabled and the eight-group
-    MXFP8 output projection. Provision the external Ascend FlashMLA and
-    DeepGEMM wheels, their TileLang and TileKernels runtime dependencies,
-    and the matching projection cache for the target image before startup.
 
     ###### 950DT PCP Prefill (Experimental)
 
@@ -2078,10 +1999,11 @@ Select the tab for the target hardware.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
+            "window_size": 100,
+            "step_interval": 200,
             "policy": "stair",
-            "num_redundant_experts": 16
+            "num_redundant_experts": 16,
+            "communicator": "torch_gloo"
         }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
@@ -3440,22 +3362,6 @@ and endpoints.
                   "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
 --prefiller-ports {7100..7115} \
 ```
-
-### 9.3 DeepSelect for C1/C2 indexing
-
-On Ascend 950, use `--sparse-indexer-topk-backend deep_select`
-to select the optional C1/C2 MQA path. Install the `deep-select-ascend` wheel
-from [deep-build](https://github.com/vllm-ascend/deep-build) in the A5 image. The
-MQA path also requires the matching Ascend DeepGEMM runtime and PP=PCP=DCP=1.
-With multiple pipeline stages or context parallelism enabled, the indexer uses QLI/QSLI.
-
-For disaggregated serving, set this option on the Prefill worker to enable
-MQA and DeepSelect for eager, causal Prefill-only batches. C2 can use
-non-paged MQA for long batches. Mixed Prefill/Decode batches use QLI/QSLI.
-
-vLLM Ascend includes the C1 candidate-block kernels from
-[DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).
-Install the Ascend builds of TileLang and TileKernels on each C1 worker.
 
 ## 10 FAQ
 
