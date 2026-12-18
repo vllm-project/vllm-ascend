@@ -385,7 +385,7 @@ presets:
           --kv-transfer-config: &a2_p_live
             kv_connector: MooncakeConnectorV2
             kv_role: kv_producer
-            kv_port: 30000
+            kv_port: '30000'
             kv_connector_extra_config: &a2_transfer
               prefill: {pp_size: null, pcp_size: 8}
               decode: {pp_size: null, pcp_size: 1}
@@ -416,7 +416,7 @@ presets:
           --kv-transfer-config: &a2_d_live
             kv_connector: MooncakeConnectorV2
             kv_role: kv_consumer
-            kv_port: 30200
+            kv_port: '30200'
             kv_connector_extra_config: *a2_transfer
     runbook: |
       Set IFACE_NAME to the communication interface on each host. For Docker, add
@@ -546,7 +546,7 @@ presets:
           --kv-transfer-config:
             kv_connector: MultiConnector
             kv_role: kv_producer
-            kv_port: 30000
+            kv_port: '30000'
             kv_connector_extra_config:
               prefill: null
               decode: null
@@ -582,7 +582,7 @@ presets:
           --kv-transfer-config:
             kv_connector: MultiConnector
             kv_role: kv_consumer
-            kv_port: 30200
+            kv_port: '30200'
             kv_connector_extra_config:
               prefill: null
               decode: null
