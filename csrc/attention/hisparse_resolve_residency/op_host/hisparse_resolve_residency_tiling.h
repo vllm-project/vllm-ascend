@@ -44,9 +44,6 @@ TILING_DATA_FIELD_DEF(uint64_t, coopGroupStrideBytes);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(HisparseResolveResidency, HisparseResolveResidencyTilingData)
-#ifdef VLLM_ASCEND_HISPARSE_RESOLVER_C8
-REGISTER_TILING_DATA_CLASS(HisparseResolveResidencyC8, HisparseResolveResidencyTilingData)
-#endif
 
 struct HisparseResolveResidencyCompileInfo {};
 }  // namespace optiling

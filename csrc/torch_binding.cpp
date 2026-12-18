@@ -3342,8 +3342,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         static const bool available =
             GetOpApiFuncAddr("aclnnFusedSparseAttentionOverlapC8") != nullptr &&
             GetOpApiFuncAddr("aclnnFusedSparseAttentionOverlapC8GetWorkspaceSize") != nullptr &&
-            GetOpApiFuncAddr("aclnnHisparseResolveResidencyC8") != nullptr &&
-            GetOpApiFuncAddr("aclnnHisparseResolveResidencyC8GetWorkspaceSize") != nullptr;
+            vllm_ascend::hisparse::resolver_supports_plan();
         return available;
     });
     ops.def("npu_fused_sparse_attention_overlap.c8(Tensor query, Tensor(a!) key, Tensor sparse_indices, "

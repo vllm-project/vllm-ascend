@@ -385,8 +385,9 @@ def test_overlap_plan_requires_bitmap_and_preserves_device_row_zero():
     swap_host, swap_device = torch.full_like(logical, -9), torch.full_like(logical, -9)
     swap_counts = torch.empty(1, device="npu", dtype=torch.int32)
 
-    def resolve(signed):
-        _resolve_op().c8(
+    def resolve(signed, *, emit_plan=True):
+        op = _resolve_op().c8 if emit_plan else _resolve_op()
+        op(
             logical,
             hot_table,
             None,
@@ -423,6 +424,16 @@ def test_overlap_plan_requires_bitmap_and_preserves_device_row_zero():
     assert errors[0, 0].item() == 0 and swap_counts.item() == 5
     torch.testing.assert_close(attention, rows([0, 8, 9, 10, 11, 16, 8, -1]))
     torch.testing.assert_close(plan, rows([-1, 4, 5, 6, 7, 8, -6, -1, 1, 0, 0, 0, 0, 0, 0, 0]))
+
+    # Switching modes on the same buffer must select a new tiling variant.
+    # Spare columns alone must never enable planning for an ordinary lookup.
+    plan.fill_(17)
+    resolve(plan, emit_plan=False)
+    assert swap_counts.item() == 0
+    torch.testing.assert_close(plan[:, 8:], rows([17] * 8))
+    resolve(plan)
+    assert swap_counts.item() == 0
+    torch.testing.assert_close(plan, rows([-1] * 8 + [0] * 8))
 
 
 def assert_dual_plan_consumers(geometry, attention, plan, compact, refills, expected_attention):

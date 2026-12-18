@@ -3,6 +3,7 @@
 #define HISPARSE_RESOLVE_RESIDENCY_TORCH_ADPT_H
 
 #include <ATen/ATen.h>
+#include <dlfcn.h>
 #include <string>
 
 #include <acl/acl_base_rt.h>
@@ -11,6 +12,24 @@
 #include "op_kernel/resolver_scratch.h"
 
 namespace vllm_ascend::hisparse {
+
+// Symbol lookup can search several OPP installations. Require the marker
+// and both halves of the selected ACLNN entry to come from the same library.
+inline bool resolver_supports_plan()
+{
+    static const bool supported = [] {
+        Dl_info marker{}, query{}, run{};
+        auto lookup = [](const char* name, Dl_info& info) {
+            void* addr = GetOpApiFuncAddr(name);
+            return addr != nullptr && dladdr(addr, &info) != 0;
+        };
+        return lookup("vllmAscendHisparsePlanV1", marker) &&
+               lookup("aclnnHisparseResolveResidencyGetWorkspaceSize", query) &&
+               lookup("aclnnHisparseResolveResidency", run) &&
+               marker.dli_fbase == query.dli_fbase && marker.dli_fbase == run.dli_fbase;
+    }();
+    return supported;
+}
 
 inline bool is_arch22_soc()
 {
@@ -90,9 +109,11 @@ inline void resolve_residency(
     const int64_t hot_table_stride = hot_table.stride(0);
     const int64_t attention_stride = attention ? attention->stride(0) : topk;
     const int64_t counts_stride = counts ? counts->stride(0) : 1;
-    const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
+    const int64_t miss_mask_bytes = kOverlap ? kRefillPlanMode :
+        static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
     const bool arch22 = is_arch22_soc();
     if constexpr (kOverlap) {
+        TORCH_CHECK(resolver_supports_plan(), "Rebuild the HiSparse OPP to enable refill plans");
         const bool has_swap = swap_host_t.defined();
         TORCH_CHECK(has_swap == swap_device_t.defined() && has_swap == swap_counts_t.defined(),
                     "HiSparse overlap requires all three compact swap outputs together");
@@ -113,20 +134,23 @@ inline void resolve_residency(
         // Submit queued side-stream waits before EXEC_NPU_CMD or arch22 stats reduction allocates graph temporaries.
         c10_npu::getCurrentNPUStream().stream();
     }
-    // Only the entry point differs. Keep the positional CANN ABI in one place.
-#define HISPARSE_RESOLVER_ARGS \
-    logical, hot_table, requests_t, states_t, source_t, resident_t, valid_rows_t, \
-    host_rows, hot_block_size, source_block_size, resident_block_size, resident_null_block, \
-    attention_block_stride, union_rows, attention_capacity, logical_stride, source_stride, \
-    resident_stride, hot_table_stride, attention_stride, counts_stride, miss_mask_bytes, \
-    dgi, lru, output, resolved, errors, attention_t, counts_t, swap_host_t, swap_device_t, \
-    swap_counts_t, miss_mask_t, stats_t
-    if constexpr (kOverlap) {
-        EXEC_NPU_CMD(aclnnHisparseResolveResidencyC8, HISPARSE_RESOLVER_ARGS);
-    } else {
-        EXEC_NPU_CMD(aclnnHisparseResolveResidency, HISPARSE_RESOLVER_ARGS);
-    }
-#undef HISPARSE_RESOLVER_ARGS
+    EXEC_NPU_CMD(
+        aclnnHisparseResolveResidency,
+        logical, hot_table,
+        requests_t, states_t,
+        source_t, resident_t,
+        valid_rows_t,
+        host_rows, hot_block_size, source_block_size, resident_block_size,
+        resident_null_block, attention_block_stride, union_rows, attention_capacity,
+        logical_stride, source_stride,
+        resident_stride, hot_table_stride,
+        attention_stride, counts_stride,
+        miss_mask_bytes,
+        dgi, lru, output, resolved, errors,
+        attention_t, counts_t,
+        swap_host_t, swap_device_t,
+        swap_counts_t, miss_mask_t,
+        stats_t);
     if (stats_t.defined() && arch22) {
         // arch22 DMA atomics cannot carry between the words of an INT64 counter.
         // Reduce per-request counts on the same stream, including during replay.

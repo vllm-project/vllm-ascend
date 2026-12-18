@@ -43,7 +43,6 @@ constexpr size_t kAttentionStrideAttr = 12;
 constexpr size_t kCountsStrideAttr = 13;
 constexpr size_t kByteMissMaskAttr = 14;
 
-template<bool kOverlap>
 ge::graphStatus TileResolve(gert::TilingContext* context,
                             HisparseResolveResidencyTilingData& tiling) {
     using namespace vllm_ascend::hisparse;
@@ -161,7 +160,8 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                     countsStride == nullptr || byteMissMask == nullptr,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
-    if constexpr (kOverlap) {
+    const bool emitPlan = *byteMissMask == kRefillPlanMode;
+    if (emitPlan) {
         // The overlap compaction reuses the union scratch for two TopK rows.
         OP_CHECK_IF(arch22 || *attentionCapacity <= 0 || topk > *unionRows,
                     OP_LOGE(context->GetNodeName(), "overlap requires A5 compact attention and union capacity >= TopK."),
@@ -258,7 +258,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_hotTableStride(*hotTableStride);
     tiling.set_attentionStride(*attentionStride);
     tiling.set_countsStride(*countsStride);
-    tiling.set_byteMissMask(*byteMissMask);
+    tiling.set_byteMissMask(emitPlan ? 0 : *byteMissMask);
 
     const uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
     const auto* physical = context->GetOutputShape(kPhysicalOutput);
@@ -270,6 +270,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const bool hasErrors = errors != nullptr && errors->GetOriginShape().GetDimNum() != 0;
     const bool hasAttention = attention != nullptr && attention->GetOriginShape().GetDimNum() != 0;
     const bool hasMissMask = missMask != nullptr && missMask->GetOriginShape().GetDimNum() != 0;
+    OP_CHECK_IF(emitPlan && hasMissMask,
+                OP_LOGE(context->GetNodeName(), "a refill plan cannot be combined with a miss mask."),
+                return ge::GRAPH_FAILED);
     const int64_t srcCols = source ? source->GetOriginShape().GetDim(1) : 0;
     const int64_t resCols = resident ? resident->GetOriginShape().GetDim(1) : 0;
     const int64_t p1ColsAligned = (srcCols + 7) & ~7LL;
@@ -342,19 +345,18 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());
 
-    context->SetTilingKey(0);
+    context->SetTilingKey(emitPlan ? 2 : 0);
     context->SetBlockDim(static_cast<uint32_t>(rows));
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
 }
 
-template<bool kOverlap>
 ge::graphStatus TileHisparseResolveResidency(gert::TilingContext* context) {
     OP_CHECK_IF(context == nullptr,
                 OP_LOGE("HisparseResolveResidency", "TilingContext is null."),
                 return ge::GRAPH_FAILED);
     HisparseResolveResidencyTilingData tiling;
-    return TileResolve<kOverlap>(context, tiling);
+    return TileResolve(context, tiling);
 }
 
 ge::graphStatus PrepareHisparseResolveResidency(gert::TilingParseContext*) {
@@ -363,11 +365,6 @@ ge::graphStatus PrepareHisparseResolveResidency(gert::TilingParseContext*) {
 }  // namespace
 
 IMPL_OP_OPTILING(HisparseResolveResidency)
-    .Tiling(TileHisparseResolveResidency<false>)
+    .Tiling(TileHisparseResolveResidency)
     .TilingParse<HisparseResolveResidencyCompileInfo>(PrepareHisparseResolveResidency);
-#ifdef VLLM_ASCEND_HISPARSE_RESOLVER_C8
-IMPL_OP_OPTILING(HisparseResolveResidencyC8)
-    .Tiling(TileHisparseResolveResidency<true>)
-    .TilingParse<HisparseResolveResidencyCompileInfo>(PrepareHisparseResolveResidency);
-#endif
 }  // namespace optiling
