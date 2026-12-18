@@ -43,6 +43,7 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSAReqMetadata,
     build_compressor_metadata_out,
 )
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.indexer import (
@@ -833,6 +834,46 @@ def test_build_classifies_short_speculative_extends_as_decodes(
     assert metadata.num_decodes == 2
     assert metadata.num_decode_tokens == 14
     assert metadata.num_prefills == 0
+
+
+def test_v2_dspark_capture_refreshes_swa_indices_on_replay():
+    builder = _make_builder(1, num_speculative_tokens=3)
+    builder.vllm_config.use_v2_model_runner = True
+    builder.model_config.hf_config.sliding_window = 128
+    builder._build_sas_metadata = MagicMock()
+    builder._build_qli_metadata = MagicMock()
+
+    def batch(n, block, positions=None):
+        offsets = torch.arange(n + 1, dtype=torch.int32) * 3
+        return AscendCommonAttentionMetadata(
+            num_reqs=n,
+            num_actual_tokens=3 * n,
+            num_input_tokens=3 * n,
+            query_start_loc=offsets,
+            query_start_loc_cpu=offsets,
+            max_query_len=3,
+            seq_lens=torch.full((n,), 130, dtype=torch.int32),
+            max_seq_len=130,
+            block_table_tensor=torch.tensor([[block, block + 2]] * n, dtype=torch.int32),
+            slot_mapping=torch.arange(3 * n, dtype=torch.int32),
+            causal=False,
+            positions=positions,
+        )
+
+    plan = _mock_dsa_kv_plan(format_dsa_slot_mapping=torch.zeros_like(builder.slot_mapping[:1]))
+    with (
+        patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
+        patch("vllm_ascend.attention.dsa_v1.get_cos_and_sin_dsa", side_effect=lambda p, **kw: (p, p)),
+    ):
+        small = builder.build_for_cudagraph_capture(batch(1, 1)).req_metadata
+        assert small.cos.tolist() == [0, 0, 0]
+        large = builder.build_for_cudagraph_capture(batch(2, 2, torch.arange(6))).req_metadata
+        assert torch.equal(large.cos, torch.arange(6))
+        assert large.dspark_swa_indices.data_ptr() == small.dspark_swa_indices.data_ptr()
+
+        builder.build(0, batch(1, 5, torch.arange(3)), common_ratio_to_sas_metadata={})
+        # The captured view must now cross from page 5 to page 7 and mask padding.
+        assert small.dspark_swa_indices[0, 0, 127:131].tolist() == [5 * 128 + 127, 7 * 128, 7 * 128 + 1, -1]
 
 
 def test_build_req_metadata_preserves_zero_max_sequence_lengths():

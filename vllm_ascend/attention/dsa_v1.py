@@ -1,5 +1,5 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import torch
@@ -575,6 +575,14 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
 
     def build_for_cudagraph_capture(self, common_attn_metadata: AscendCommonAttentionMetadata) -> AscendDSAMetadata:
         """Delegate to build() because DSA needs shared request metadata."""
+        if common_attn_metadata.causal is False and self.vllm_config.use_v2_model_runner:
+            # DFlash capture omits the zero positions from InputBatch.make_dummy.
+            if common_attn_metadata.positions is None:
+                positions = self._zero_i32.expand(common_attn_metadata.num_input_tokens)
+                common_attn_metadata = replace(common_attn_metadata, positions=positions)
+            # All capture sizes must read SWA indices from the same address.
+            if self.dspark_swa_indices_buffer is None:
+                self._allocate_dspark_swa_indices(self.slot_mapping.shape[0])
         return self.build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
@@ -772,6 +780,9 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
 
     def enable_dspark_device_metadata(self, max_num_tokens: int) -> None:
         self.enable_device_metadata()
+        self._allocate_dspark_swa_indices(max_num_tokens)
+
+    def _allocate_dspark_swa_indices(self, max_num_tokens: int) -> None:
         assert self.speculative_config is not None
         index_width = _aligned_dspark_index_width(
             self.model_config.hf_config.sliding_window,
@@ -830,6 +841,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             # current step's block table / sequence lengths, so they must be
             # rebuilt whenever a DSpark draft step runs.
             assert self.speculative_config is not None
+            if self.dspark_swa_indices_buffer is not None and self.vllm_config.use_v2_model_runner:
+                dspark_swa_indices = self.dspark_swa_indices_buffer[: self.num_decode_tokens]
             dspark_swa_indices, _ = build_dspark_swa_indices(
                 self.block_table[: self.num_decodes],
                 self.speculative_config.num_speculative_tokens,
@@ -838,8 +851,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 query_start_loc[: self.num_decodes + 1],
                 self.seq_lens[: self.num_decodes],
                 self.num_decode_tokens,
+                indices_output=dspark_swa_indices,
             )
-            dspark_swa_indices = dspark_swa_indices[: self.num_decode_tokens]
             ori_win_left, ori_win_right = get_dspark_sparse_sas_window(self.vllm_config)
         if not has_prefill and self.common_ratio_to_sas_metadata.get(layer_name) is None:
             cu_seqlens_ori_kv = DeviceOperator.get_dsa_decode_cu_seqlens_ori_kv(
