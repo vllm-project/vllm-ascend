@@ -248,8 +248,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             "ascend_compilation_config": {
                 "enable_npugraph_ex": false
             },
-            "enable_flashcomm1": false,
-            "enable_shared_expert_dp": true
+            "enable_flashcomm1": false
         }'
     ```
 
@@ -393,10 +392,9 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
     Check readiness:
 
     ```bash
-    curl --fail http://127.0.0.1:8100/health
-    curl --fail http://127.0.0.1:8103/health
-    curl --fail http://127.0.0.1:8200/health
-    curl --fail http://127.0.0.1:8203/health
+    for port in 8100 8101 8102 8103 8200 8201 8202 8203; do
+        curl --fail "http://127.0.0.1:${port}/health"
+    done
     curl --fail http://127.0.0.1:8000/v1/models
     ```
 
@@ -438,7 +436,7 @@ Example response excerpt (reasoning text and unrelated fields omitted):
 
 ### 6.2 Single Image
 
-Use the single-node visual service from [Section 5.1](#51-single-node-deployment):
+Use the single-node visual service from [Section 5.1](#51-single-node-deployment-pd-aggregation):
 
 ```bash
 export IMAGE_PATH=/path/to/image.png
