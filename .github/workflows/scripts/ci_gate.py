@@ -286,12 +286,33 @@ def report_codeowners(env: Mapping[str, str], reasons: list[str]) -> None:
         return
     coverage_outcome = env.get("CODEOWNERS_COVERAGE_OUTCOME", "")
     approvals_outcome = env.get("CODEOWNERS_APPROVALS_OUTCOME", "")
-    if coverage_outcome != "success" or approvals_outcome != "success":
+    # Report each failing leg as itself: a coverage-only failure (the
+    # approvals step never ran, so its outcome is "skipped") must not be
+    # reported as a missing approval (issue #26903).
+    if coverage_outcome in ("failure", "cancelled"):
+        add_reason(
+            reasons,
+            "CODEOWNERS coverage health check failed: CODEOWNERS itself is "
+            "unhealthy (e.g. a stale entry matching no tracked file). Open "
+            "the 'CODEOWNERS' steps above to see the coverage errors.",
+        )
+    if approvals_outcome in ("failure", "cancelled"):
         add_reason(
             reasons,
             "CODEOWNERS approval gate failed: at least one changed file has no "
             "approval from its owner(s). Open the 'CODEOWNERS' steps above to see "
             "which files are missing approvals and who can approve.",
+        )
+    if (coverage_outcome != "success" or approvals_outcome != "success") and not (
+        coverage_outcome in ("failure", "cancelled") or approvals_outcome in ("failure", "cancelled")
+    ):
+        # No leg reported a failure, yet a leg did not succeed either
+        # (skipped or unset): the gate did not run, so fail closed.
+        add_reason(
+            reasons,
+            "CODEOWNERS gate did not run to completion "
+            f"(coverage outcome '{coverage_outcome}', approvals outcome "
+            f"'{approvals_outcome}'). Open the 'CODEOWNERS' steps above.",
         )
 
 
