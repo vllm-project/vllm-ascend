@@ -100,6 +100,20 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
+For BF16 full-attention caches with multiple KV heads per Prefill rank, select
+the block-compact head-major layout on Prefill before starting the server:
+
+```bash
+export VLLM_KV_CACHE_LAYOUT=BLHNC
+```
+
+This uses the existing backend layout contract and avoids the legacy `HND`
+alias selecting a layout outside the backend's supported set. Keep Decode's
+HiSparse layout selection unchanged. HiSparse Pull receives the separate K/V
+planes and reorders them into token-major Host rows; layerwise Push writes each
+head's K/V components into those same rows. Prefill and Decode must use matching
+TP sizes. This does not enable TP-size mismatch or quantized multi-head transfer.
+
 #### Prefill DCP with HiSparse on Decode
 
 Use P/D Pull mode (`use_layerwise` unset or `false`, with `"transfer_backend": "memfabric"` on

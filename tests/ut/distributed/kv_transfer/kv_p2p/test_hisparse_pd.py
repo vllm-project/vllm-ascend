@@ -775,15 +775,33 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
     return src_addrs.tolist(), dst_addrs.tolist(), lengths.tolist()
 
 
-def test_qsa_push_interleaves_partial_kv_rows_in_host_page():
-    spec = replace(make_full_spec(block_size=4), head_size=1, head_size_v=1)
-    src = [ctypes.create_string_buffer(plane) for plane in (b"K0K1K2K3", b"V0V1V2V3")]
-    dst = ctypes.create_string_buffer(b"." * 16)
-    req = _push_request([0], [0], 1, 3)
-    addresses = _push_addresses("main", spec, [req], src, [dst], [8, 8], [16], [8, 8], [16])
+@pytest.mark.parametrize("heads", [1, 2, 4])
+@pytest.mark.parametrize("start,end", [(0, 8), (1, 7), (1, 3)])
+def test_qsa_push_interleaves_partial_kv_rows_in_host_page(heads, start, end):
+    tokens, width, padding = 4, 2, 16
+    spec = replace(make_full_spec(block_size=tokens), num_kv_heads=heads, head_size=1, head_size_v=1)
+    # Reference data is token-major [page, token, head, component, byte].
+    rows = np.random.default_rng(42).integers(256, size=(2, tokens, heads, 2, width), dtype=np.uint8)
+    planes = [rows[:, :, :, component].swapaxes(1, 2).copy() for component in range(2)]
+    component_bytes = planes[0][0].nbytes
+    page_bytes = rows[0].nbytes
+    p_stride, d_stride = component_bytes + padding, page_bytes + padding
+    src = [ctypes.create_string_buffer(b"".join(page.tobytes() + b"!" * padding for page in plane)) for plane in planes]
+    dst = ctypes.create_string_buffer(b"." * (3 * d_stride))
+    page_count = (end - 1) // tokens + 1
+    req = _push_request(list(range(page_count)), [2, 0][:page_count], start, end)
+    addresses = _push_addresses(
+        "main", spec, [req], src, [dst], [component_bytes] * 2, [page_bytes], [p_stride] * 2, [d_stride]
+    )
     for source, target, size in zip(*addresses, strict=True):
         ctypes.memmove(target, source, size)
-    assert dst.value == b"....K1V1K2V2...."
+    expected = bytearray(b"." * (3 * d_stride))
+    row_bytes = heads * 2 * width
+    for token in range(start, end):
+        page, row = divmod(token, tokens)
+        offset = [2, 0][page] * d_stride + row * row_bytes
+        expected[offset : offset + row_bytes] = rows[page, row].tobytes()
+    assert dst.raw[: len(expected)] == expected
 
 
 @pytest.mark.parametrize("packed", [False, True])
