@@ -23,6 +23,7 @@ from vllm_ascend.distributed.weight_transfer.hccl_engine import (
     HCCLWeightTransferEngine,
     HCCLWeightTransferUpdateInfo,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -315,11 +316,14 @@ def test_send_reuses_real_upstream_round_trip(sender):
     broadcast.assert_called_once_with([param], 0)
     sync.assert_called_once_with()
     if sender:
-        assert [call[0] for call in engine.client.method_calls] == [
+        expected_calls = [
             "start_weight_update",
             "update_weights",
             "finish_weight_update",
         ]
+        if not vllm_version_is("0.35.0"):
+            expected_calls = ["is_paused", "pause_generation"] + expected_calls
+        assert [call[0] for call in engine.client.method_calls] == expected_calls
     else:
         assert engine.client.method_calls == []
 

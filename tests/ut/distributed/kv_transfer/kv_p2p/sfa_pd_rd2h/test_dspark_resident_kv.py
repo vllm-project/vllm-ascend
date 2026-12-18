@@ -12,6 +12,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.ascend_config import SparseKVOffloadConfig
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import LayerwiseCachePlanner
@@ -240,6 +241,7 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         kv_transfer_config=transfer,
         model_config=SimpleNamespace(enable_sleep_mode=False, hf_config=SimpleNamespace()),
+        cache_config=SimpleNamespace(kv_cache_host_pinned=False),
     )
     worker.model_runner = SimpleNamespace(
         speculator=SimpleNamespace(draft_attn_layer_names={"draft.attn"}), initialize_kv_cache=Mock()
@@ -471,7 +473,11 @@ def test_hot_cache_rows_follow_request_slots_not_query_width(monkeypatch, width,
         cache_config=SimpleNamespace(block_size=128),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(kv_lora_rank=4, qk_rope_head_dim=2)),
     )
-    config = SimpleNamespace(topk_buffer_size=256, use_fused_copy_sfa=fused, keep_device_kv_cache=keep_device)
+    config = SparseKVOffloadConfig(
+        enabled=fused,
+        topk_buffer_size=256,
+        keep_device_kv_cache=keep_device,
+    )
     original_empty = torch.empty
 
     def cpu_empty(*args, **kwargs):

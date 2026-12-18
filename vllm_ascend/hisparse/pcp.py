@@ -6,7 +6,10 @@ C8 PCP prefill and request-sharded decode, including full graphs.
 Core retains residency scheduling, DMA and the Host write completion fence.
 """
 
+from dataclasses import replace
+
 import torch
+import vllm.v1.worker.ubatching as ubatching
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
@@ -45,7 +48,17 @@ def prepare_pcp_query_states(cache, metadata):
     if states is not None:
         for member in cache.index_group_caches:
             member.runtime.request_state_indices = states
-            member.host_mirror_required = metadata.pcp_has_global_prefill or member.runtime.eager_host_mirror
+            host_mirror_required = metadata.pcp_has_global_prefill or member.runtime.eager_host_mirror
+            if vllm_version_is("0.35.0"):
+                member.host_mirror_required = host_mirror_required
+            else:
+                ubatch = ubatching.dbo_current_ubatch_context()  # type: ignore[attr-defined]
+                key = None if ubatch is None else ubatch.id
+                forward_state = member._forwards[key]  # type: ignore[attr-defined]
+                member._forwards[key] = replace(  # type: ignore[attr-defined]
+                    forward_state,
+                    host_mirror_required=host_mirror_required,
+                )
 
 
 def hisparse_write_target(cache, metadata, num_input_rows, num_slot_rows):
@@ -171,11 +184,24 @@ class PCPHiSparseConnector(ActiveKVConnector):
     def prepare_host_mirror(self):
         for leader, metadata in self._pcp_group_metadata:
             for cache in leader.index_group_caches:
-                cache.num_actual_tokens = metadata.hisparse_num_write_tokens
-                cache.req_id_per_token = (
+                req_id_per_token = (
                     metadata.req_id_per_token if self._pcp_write_request_ids is None else self._pcp_write_request_ids
                 )
-                cache.host_mirror_required = metadata.pcp_has_global_prefill or cache.runtime.eager_host_mirror
+                host_mirror_required = metadata.pcp_has_global_prefill or cache.runtime.eager_host_mirror
+                if vllm_version_is("0.35.0"):
+                    cache.num_actual_tokens = metadata.hisparse_num_write_tokens
+                    cache.req_id_per_token = req_id_per_token
+                    cache.host_mirror_required = host_mirror_required
+                else:
+                    ubatch = ubatching.dbo_current_ubatch_context()  # type: ignore[attr-defined]
+                    key = None if ubatch is None else ubatch.id
+                    forward_state = cache._forwards[key]  # type: ignore[attr-defined]
+                    cache._forwards[key] = replace(  # type: ignore[attr-defined]
+                        forward_state,
+                        num_actual_tokens=metadata.hisparse_num_write_tokens,
+                        req_id_per_token=req_id_per_token,
+                        host_mirror_required=host_mirror_required,
+                    )
 
     def finish_forward(self):
         if not self._disabled:

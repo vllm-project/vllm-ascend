@@ -57,7 +57,9 @@ def finish_hisparse_kv_update(cache, metadata) -> None:
     if getattr(metadata, "hisparse_num_write_tokens", None) is None:
         cache.finish_kv_update()
     elif (
-        not cache.dummy_batch
+        not (
+            cache.dummy_batch if vllm_version_is("0.35.0") else cache.forward.dummy_batch  # type: ignore[attr-defined]
+        )
         and metadata.pcp_has_global_prefill
         and cache.submit_layer_mirror is not None
         and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
@@ -683,9 +685,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
         all_context_pages_on_device = (
             cache.all_context_pages_resident if vllm_version_is("0.35.0") else cache.all_context_pages_on_device
         )
+        dummy_batch = (
+            cache.dummy_batch if vllm_version_is("0.35.0") else cache.forward.dummy_batch  # type: ignore[attr-defined]
+        )
         if (
             not all_context_pages_on_device
-            or cache.dummy_batch
+            or dummy_batch
             or cache.draft_layer
             or view is None
             or cache.block_table is None

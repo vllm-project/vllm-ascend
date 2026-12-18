@@ -177,14 +177,24 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         self.mock_vllm_config.scheduler_config.chunked_prefill_enabled = False
         self.mock_device = "cpu:0"
         torch.Tensor.pin_memory = lambda x: x  # noqa
-        self.builder = AscendAttentionMetadataBuilder(None, None, self.mock_vllm_config, self.mock_device)
+        self.builder = AscendAttentionMetadataBuilder(
+            None,
+            None,  # type: ignore[arg-type]
+            self.mock_vllm_config,
+            self.mock_device,
+        )
 
     def test_pcp_mode_is_initialized_from_config(self):
         self.assertEqual(self.builder.pcp_size, 1)
         self.assertIs(self.builder.metadata_cls, AscendMetadata)
 
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 2
-        pcp_builder = AscendAttentionMetadataBuilder(None, None, self.mock_vllm_config, self.mock_device)
+        pcp_builder = AscendAttentionMetadataBuilder(
+            None,
+            None,  # type: ignore[arg-type]
+            self.mock_vllm_config,
+            self.mock_device,
+        )
 
         self.assertEqual(pcp_builder.pcp_size, 2)
         self.assertIs(pcp_builder.metadata_cls, AscendMetadata)
@@ -208,7 +218,8 @@ class TestAscendAttentionMetadataBuilder(TestBase):
             slot_mapping=torch.arange(10),
             is_prefilling=torch.tensor([True, True]),
             attn_state=AscendAttentionState.ChunkedPrefill,
-            pcp_context=object(),
+            pcp_context=object(),  # type: ignore[arg-type]
+            pcp_partitioned=True,
         )
         with patch.object(builder.attn_mask_builder, "get_attention_mask", return_value=None):
             target = builder.build(0, common)
@@ -217,6 +228,7 @@ class TestAscendAttentionMetadataBuilder(TestBase):
             self.assertIs(target.slot_mapping, common.slot_mapping)
 
             common.pcp_context = None
+            common.pcp_partitioned = False
             common.slot_mapping = common.slot_mapping[:5]
             draft = builder.build(0, common)
             self.assertFalse(draft.pcp_partitioned)
@@ -232,6 +244,7 @@ class TestAscendAttentionMetadataBuilder(TestBase):
             _seq_lens_cpu=internal_seq_lens_cpu,
             pcp_context=MagicMock(),
             pcp_cache_group_idx=3,
+            pcp_partitioned=True,
             seq_lens_cpu=None,
             num_computed_tokens_cpu=None,
             num_reqs=3,
@@ -354,7 +367,14 @@ def test_pcp_cache_write_uses_gathered_inputs_and_restores_metadata(cache_write_
     ):
 
         def write_cache():
-            return impl._reshape_and_cache_pcp(query, key, value, (key_cache, value_cache), metadata, output)
+            return impl._reshape_and_cache_pcp(
+                query,
+                key,
+                value,
+                (key_cache, value_cache),  # type: ignore[arg-type]
+                metadata,
+                output,
+            )
 
         if cache_write_error:
             reshape_and_cache.side_effect = RuntimeError("cache write failed")
@@ -386,7 +406,7 @@ def test_pcp_cache_write_uses_gathered_inputs_and_restores_metadata(cache_write_
 def test_pcp_replicated_draft_decode_writes_cache_locally() -> None:
     impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
     impl.is_pcp_decode_sharded = True
-    impl.key_cache = object()
+    impl.key_cache = object()  # type: ignore[assignment]
     # A draft decode built without a PCP context has no PCP-local layout.
     query, key, value, output = (torch.zeros(2, 1, 1) for _ in range(4))
     metadata = AscendMetadata(model_runner_type="generate", slot_mapping=torch.tensor([3, 4]))
@@ -397,7 +417,7 @@ def test_pcp_replicated_draft_decode_writes_cache_locally() -> None:
         patch.object(impl, "reshape_and_cache", return_value=written) as write,
         patch.object(impl, "forward_impl", return_value=output),
     ):
-        impl.forward(layer, query, key, value, (), metadata, output)
+        impl.forward(layer, query, key, value, (), metadata, output)  # type: ignore[arg-type]
     pcp_write.assert_not_called()
     write.assert_called_once()
 
@@ -487,7 +507,7 @@ class TestAscendAttentionBackendImpl(TestBase):
             sliding_window=None,
             kv_cache_dtype="float16",
             logits_soft_cap=None,
-            attn_type=None,
+            attn_type=None,  # type: ignore[arg-type]
             kv_sharing_target_layer_name=None,
         )
 
@@ -668,7 +688,7 @@ class TestAscendAttentionBackendImpl(TestBase):
                 query,
                 key,
                 value,
-                (key_cache, value_cache),
+                (key_cache, value_cache),  # type: ignore[arg-type]
                 metadata,
                 output,
             )
@@ -745,7 +765,14 @@ class TestAscendAttentionBackendImpl(TestBase):
             patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor),
             patch(LARGE_HEAD_PREFILL_PATH, return_value=(torch.ones_like(query), None)) as mock_forward,
         ):
-            result = self.impl_large_head.forward_impl(query, key, value, (), metadata, output)
+            result = self.impl_large_head.forward_impl(
+                query,
+                key,
+                value,
+                (),  # type: ignore[arg-type]
+                metadata,
+                output,
+            )
 
         mock_forward.assert_called_once()
         self.assertIs(result, output)
@@ -760,9 +787,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.attn_state = AscendAttentionState.PrefillNoCache
         metadata.actual_seq_lengths_q = [2]
 
-        self.impl.forward_fused_infer_attention = MagicMock(return_value=output)
+        self.impl.forward_fused_infer_attention = MagicMock(return_value=output)  # type: ignore[method-assign]
         with patch(LARGE_HEAD_PREFILL_PATH, return_value=(torch.empty_like(query), None)) as mock_forward:
-            result = self.impl.forward_impl(query, key, value, (), metadata, output)
+            result = self.impl.forward_impl(query, key, value, (), metadata, output)  # type: ignore[arg-type]
 
         mock_forward.assert_not_called()
         self.impl.forward_fused_infer_attention.assert_called_once()
@@ -882,10 +909,12 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata = self.attn_metadata
         metadata.attn_state = AscendAttentionState.DecodeOnly
 
-        self.impl_large_head.forward_paged_attention = MagicMock(return_value=output)
-        self.impl_large_head.forward_fused_infer_attention = MagicMock(return_value=output)
+        self.impl_large_head.forward_paged_attention = MagicMock(return_value=output)  # type: ignore[method-assign]
+        self.impl_large_head.forward_fused_infer_attention = MagicMock(  # type: ignore[method-assign]
+            return_value=output,
+        )
 
-        result = self.impl_large_head.forward_impl(query, None, None, (), metadata, output)
+        result = self.impl_large_head.forward_impl(query, None, None, (), metadata, output)  # type: ignore[arg-type]
 
         self.impl_large_head.forward_paged_attention.assert_called_once()
         self.impl_large_head.forward_fused_infer_attention.assert_not_called()
@@ -983,7 +1012,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         layer = self.layer_no_quant
         output = torch.empty_like(query)
 
-        output = self.impl.forward(layer, query, key, value, kv_cache, None, output)
+        output = self.impl.forward(layer, query, key, value, kv_cache, None, output)  # type: ignore[arg-type]
 
         assert output.shape == (10, 8 * 64)
 
@@ -998,7 +1027,15 @@ class TestAscendAttentionBackendImpl(TestBase):
             patch("torch_npu.npu_fusion_attention", return_value=(encoder_output,)) as encoder_attention,
             patch.object(self.impl, "forward_impl", return_value=output),
         ):
-            result = self.impl.forward(self.layer_no_quant, query, query, query, (), metadata, output)
+            result = self.impl.forward(
+                self.layer_no_quant,
+                query,
+                query,
+                query,
+                (),  # type: ignore[arg-type]
+                metadata,
+                output,
+            )
 
         encoder_attention.assert_called_once()
         torch.testing.assert_close(result, encoder_output)
@@ -1025,7 +1062,15 @@ class TestAscendAttentionBackendImpl(TestBase):
                 attn_module.DeviceOperator, "npu_fused_infer_attention_score", return_value=(query[:0], None)
             ) as fia,
         ):
-            result = self.impl.forward(self.layer_no_quant, query, query, query, kv_cache, metadata, output)
+            result = self.impl.forward(
+                self.layer_no_quant,
+                query,
+                query,
+                query,
+                kv_cache,  # type: ignore[arg-type]
+                metadata,
+                output,
+            )
 
         cache.assert_called_once_with(query, query, query, kv_cache, metadata, output)
         fia.assert_not_called()

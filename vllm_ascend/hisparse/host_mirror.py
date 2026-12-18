@@ -126,7 +126,10 @@ class _DirectMirrorSources:
             and tuple(
                 index
                 for index, cache in enumerate(worker.cache_handles)
-                if cache.num_actual_tokens and index not in worker._draft_layers
+                if (
+                    cache.num_actual_tokens if vllm_version_is("0.35.0") else cache.forward.num_actual_tokens  # type: ignore[attr-defined]
+                )
+                and index not in worker._draft_layers
             )
             == self._targets
         )
