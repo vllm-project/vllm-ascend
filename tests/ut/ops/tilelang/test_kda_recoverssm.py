@@ -45,16 +45,53 @@ def case(monkeypatch):
     workspace.reset_workspace_manager()
 
 
-def test_mixed_projection_strided_beta_uses_fallback(case, monkeypatch):
+@pytest.fixture
+def strided_beta(case):
     owner, values = case
-    bfg = torch.empty(1, 7, owner.heads * (1 + 2 * 128), dtype=torch.bfloat16)
-    values["raw_beta"] = bfg[..., : owner.heads]
-    assert not values["raw_beta"].is_contiguous()
-    monkeypatch.setattr(verify.VerifyKernel, "executor", Mock(side_effect=AssertionError("Must not launch")))
+    bfg = torch.randn(1, 7, owner.heads * (1 + 2 * verify.HEAD_DIM), dtype=torch.bfloat16)
+    beta = bfg[..., : owner.heads]
+    assert not beta.is_contiguous()
+    values["raw_beta"] = beta
+    return beta
+
+
+@pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])
+def test_tilelang_packs_strided_beta_at_launch(case, strided_beta, record_dtype, monkeypatch):
+    owner, values = case
+    for name in ("decay_cache", "normalized_key_cache"):
+        values[name] = torch.empty_like(values[name], dtype=record_dtype)
+    owner.bind(values["checkpoint_state"], {})
+    launch = Mock()
+    monkeypatch.setattr(owner.kernel, "executor", Mock(return_value=launch))
+    monkeypatch.setattr(verify, "_fallback_verify", Mock(side_effect=AssertionError("Unexpected fallback")))
+
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    packed = launch.call_args.args[4]
+    assert packed.is_contiguous()
+    torch.testing.assert_close(packed, strided_beta)
+    values["raw_beta"] = packed
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    assert launch.call_args.args[4] is packed
+    assert launch.call_count == 2
+
+
+@pytest.mark.parametrize("reason", ["unprepared", "unsupported_layout", "capture_miss"])
+def test_fallback_keeps_strided_beta(case, strided_beta, reason, monkeypatch):
+    owner, values = case
+    if reason == "unprepared":
+        delattr(values["correction_cache"], verify.VERIFY_OWNER_ATTRIBUTE)
+    elif reason == "unsupported_layout":
+        values["q"] = values["q"].contiguous()  # K and V still have packed token strides.
+    else:
+        owner.bind(values["checkpoint_state"], {})
+        monkeypatch.setattr(owner.kernel, "_check_device", lambda: None)
+        monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(strided_beta, "contiguous", Mock(side_effect=AssertionError("Unexpected beta copy")))
     fallback = create_autospec(verify._fallback_verify, return_value=values["out"])
     monkeypatch.setattr(verify, "_fallback_verify", fallback)
     assert verify.kda_recoverssm_verify(**values) is values["out"]
     fallback.assert_called_once()
+    assert fallback.call_args.args[4] is strided_beta
 
 
 @pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])

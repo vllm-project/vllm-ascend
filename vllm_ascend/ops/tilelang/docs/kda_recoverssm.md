@@ -14,7 +14,7 @@
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `q`, `k`, `v`, `raw_g` | Input | Queries, keys, values, raw gate | BF16 | `[1,T,H,D]` |
-| `raw_beta` | Input | Pre-sigmoid update weight | BF16 | `[1,T,H]`, contiguous |
+| `raw_beta` | Input | Pre-sigmoid update weight | BF16 | `[1,T,H]`, unit head stride. Strided token rows are packed only for a TileLang launch. |
 | `A_log`, `dt_bias` | Input | Gate scale and bias | FP32 | `[H]`, `H*D` elements; contiguous |
 | `lower_bound` | Attribute | Bounded sigmoid gate; `None` selects negative softplus | float or None | Scalar |
 | `checkpoint_state` | Input | Read-only recurrent state | FP32 | `[P,H,D,D]` |

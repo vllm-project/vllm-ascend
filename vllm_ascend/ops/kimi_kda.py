@@ -1148,8 +1148,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     k_spec,
                     v_spec,
                     raw_gate_spec,
-                    # TP8 splits beta from fused BFG. TileLang Verify needs dense token rows.
-                    beta_spec.contiguous(),
+                    beta_spec,
                     self.A_log.reshape(-1),
                     self.dt_bias,
                     self.gate_lower_bound,

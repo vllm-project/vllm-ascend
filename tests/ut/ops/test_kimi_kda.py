@@ -684,7 +684,9 @@ def test_recoverssm_dispatches_raw_beta_without_spec_mask(mixed):
 
     def verify(*args, **kwargs):
         expected_beta = raw_beta if spec_tokens is None else raw_beta.index_select(1, spec_tokens)
-        assert args[4].is_contiguous()
+        if not mixed:
+            assert args[4].data_ptr() == raw_beta.data_ptr()
+            assert args[4].stride() == raw_beta.stride()
         torch.testing.assert_close(args[4], expected_beta)
         torch.testing.assert_close(args[12], torch.tensor([7], dtype=torch.int32))
         return args[2] * 2

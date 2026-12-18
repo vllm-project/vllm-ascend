@@ -87,7 +87,7 @@ def worker_workspace():
     reset_workspace_manager()
 
 
-def make_case(heads, window, batch=3, *, record_dtype=torch.bfloat16):
+def make_case(heads, window, batch=3, *, record_dtype=torch.bfloat16, strided_beta=False):
     """Build the packed, bounded-gate Kimi serving layout."""
     device, dim = torch.device("npu", 0), HEAD_DIM
     capacity = batch + 2
@@ -102,12 +102,18 @@ def make_case(heads, window, batch=3, *, record_dtype=torch.bfloat16):
     storage = torch.randn(batch + 3, row_stride, device=device) * 0.05
     state = storage.as_strided((batch + 3, heads, dim, dim), (row_stride, dim * dim, dim, 1))
     shape = (capacity, heads, window, dim)
+    beta = torch.randn(1, starts[-1], heads, dtype=q.dtype, device=device)
+    if strided_beta:
+        # Match the TP8 beta view into the fused BFG projection.
+        bfg = beta.new_empty((1, starts[-1], heads * (1 + 2 * dim)))
+        beta = bfg[..., :heads].copy_(beta)
+        assert not beta.is_contiguous()
     call = dict(
         q=q,
         k=k,
         v=v,
         raw_g=gate,
-        raw_beta=torch.randn(1, starts[-1], heads, dtype=q.dtype, device=device),
+        raw_beta=beta,
         A_log=torch.randn(heads, device=device) * 0.1,
         dt_bias=torch.randn(heads * dim, device=device) * 0.1,
         lower_bound=-5.0,
@@ -195,7 +201,10 @@ def check_replay(graph, cases):
 @torch.inference_mode()
 def test_warmed_multilayer_graph_replay(window, heads, second_batch, record_dtype, worker_workspace, monkeypatch):
     """First capture reuses warmed kernels and scratch without mixing layers."""
-    cases = [make_case(heads, window, batch, record_dtype=record_dtype) for batch in (3, second_batch)]
+    cases = [
+        make_case(heads, window, record_dtype=record_dtype, strided_beta=True),
+        make_case(heads, window, second_batch, record_dtype=record_dtype),
+    ]
     assert cases[0].owner.kernel is None
     cases[0].call["out"] = None
     registry = JitWarmupRegistry(None)
@@ -234,7 +243,7 @@ def test_warmed_multilayer_graph_replay(window, heads, second_batch, record_dtyp
 @pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_capture_miss_uses_real_fallback(record_dtype, worker_workspace, monkeypatch):
-    case = make_case(3, 4, record_dtype=record_dtype)
+    case = make_case(3, 4, record_dtype=record_dtype, strided_beta=True)
     case.owner.bind(case.call["checkpoint_state"], {})
     # Compile the existing fallback before capture without an unprepared Verify call.
     kda_verify._fallback_verify(**case.call)
@@ -246,4 +255,5 @@ def test_capture_miss_uses_real_fallback(record_dtype, worker_workspace, monkeyp
     graph = capture([case], worker_workspace)
     check_replay(graph, [case])
     fallback.assert_called_once()
+    assert fallback.call_args.args[4] is case.call["raw_beta"]
     graph.reset()

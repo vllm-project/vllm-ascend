@@ -255,7 +255,8 @@ class KDAParallelVerify:
             k,
             v,
             raw_g,
-            beta,
+            # TP8 splits beta from fused BFG. Pack token rows only after selecting a TileLang executor.
+            beta.contiguous(),
             a_log,
             bias.view(self.heads, HEAD_DIM),
             state_flat,
@@ -286,6 +287,7 @@ class KDAParallelVerify:
             or v.shape != q.shape
             or raw_g.shape != q.shape
             or beta.shape != (1, q.shape[1], heads)
+            or beta.stride(2) != 1
             or starts.shape[0] != batch + 1
             or not 0 < q.shape[1] <= batch * window
             or a_log.shape != (heads,)
@@ -308,7 +310,7 @@ class KDAParallelVerify:
             return False
         if starts.dtype != torch.int32 or starts.stride(0) != 1 or indices.dtype != torch.int32:
             return False
-        if not all(t.is_contiguous() for t in (beta, a_log, bias, correction, kg, out, decay, normalized_key)):
+        if not all(t.is_contiguous() for t in (a_log, bias, correction, kg, out, decay, normalized_key)):
             return False
         if decay.shape != correction.shape or normalized_key.shape != correction.shape:
             return False
