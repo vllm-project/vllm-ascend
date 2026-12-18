@@ -54,19 +54,25 @@ class AscendDecoderReplayLayers:
         self.run_graph: Callable[[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
         self._break_outputs: list[torch.Tensor] | None = None
 
+    def _skip_outputs(self, states: tuple[torch.Tensor | None, ...], num_late_aux: int) -> tuple[torch.Tensor, ...]:
+        """Zero placeholders for a skipped decoder tail.
+
+        The cut layer's cache is shared by later layers, so populate it for
+        every token even when skipping the decoder tail.
+        """
+        if self.write_batch_kv is not None:
+            self.write_batch_kv(*states[:4])
+        hidden_states, pre_mix, positions = states[0], states[1], states[2]
+        assert hidden_states is not None and pre_mix is not None and positions is not None
+        return (
+            hidden_states.new_zeros(hidden_states.shape),
+            pre_mix.new_zeros(pre_mix.shape),
+            *(hidden_states.new_zeros((positions.shape[0], hidden_states.shape[-1])) for _ in range(num_late_aux)),
+        )
+
     def __call__(self, *states: torch.Tensor | None, num_late_aux: int = 0) -> tuple[torch.Tensor, ...]:
         if self.skip_decoder:
-            if self.write_batch_kv is not None:
-                # The cut layer's cache is shared by later layers, so populate it
-                # for every token even when skipping the decoder tail.
-                self.write_batch_kv(*states[:4])
-            hidden_states, pre_mix, positions = states[0], states[1], states[2]
-            assert hidden_states is not None and pre_mix is not None and positions is not None
-            return (
-                hidden_states.new_zeros(hidden_states.shape),
-                pre_mix.new_zeros(pre_mix.shape),
-                *(hidden_states.new_zeros((positions.shape[0], hidden_states.shape[-1])) for _ in range(num_late_aux)),
-            )
+            return self._skip_outputs(states, num_late_aux)
         if self.uses_replay_batch():
             # A PIECEWISE graph cannot replay the trimmed batch: the graph
             # segments around it are captured at the batch's own token count.
@@ -103,7 +109,13 @@ class AscendDecoderReplayLayers:
     @eager_break_during_capture
     def _run_in_graph_break(self, *states: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
         """A graph break: the outputs land in fixed buffers the next segment reads."""
-        outputs = self._run_replay(states)
+        if self.skip_decoder:
+            # A capture-time Python branch is frozen in the graph, so a skip that
+            # is decided at replay time has to happen here, inside the break.
+            num_late_aux = 0 if self._break_outputs is None else max(len(self._break_outputs) - 2, 0)
+            outputs = self._skip_outputs(states, num_late_aux)
+        else:
+            outputs = self._run_replay(states)
         if self._break_outputs is None:
             # Sized by the first call: the largest model graph is captured first.
             self._break_outputs = [torch.empty_like(out) for out in outputs]

@@ -14,6 +14,7 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_pcp_group, get_tp_group, tensor_model_parallel_all_gather
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, is_forward_context_available, set_forward_context
+from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.utils import CpuGpuBuffer
@@ -179,6 +180,9 @@ class DecoderReplayState:
         self.replay_pcp_context: AscendPCPAttentionContext | None = None
         # Replay graphs (captured by the model state); None runs eagerly.
         self.graphs: Any = None
+        # Hit-rate telemetry for the replay graphs, see _record_replay_graph.
+        self.replay_stats = {"break_hit": 0, "eager_hit": 0, "fallback": 0}
+        self.replay_steps = 0
 
     def _pcp_kept_lengths(self, inputs: DecoderReplayInputs) -> tuple[np.ndarray, int, torch.Tensor] | None:
         context = inputs.pcp_context
@@ -409,6 +413,7 @@ class DecoderReplayState:
                 torch.npu.current_stream().wait_stream(inputs.metadata_producer_stream)
             # A captured graph of the stripped batch runs at its bucket's width;
             # widen the replay metadata so the graph reads its padded inputs.
+            bucket = None
             if self.graphs is not None and not plan.uses_pcp_replay:
                 # The graph bucket must cover the TP-padded execution width,
                 # not just the kept rows, so the MoE split stays aligned.
@@ -417,6 +422,7 @@ class DecoderReplayState:
                     self.num_tokens = bucket
                     self.layers.num_padded_rows = bucket
                     self.layers.run_graph = self.graphs.run
+            self._record_replay_graph(mode, bucket)
             self._prepare_compact_replay(inputs, plan)
             return
         if plan.decoder_replay_floor is not None:
@@ -429,6 +435,7 @@ class DecoderReplayState:
             # trimmed. Run the whole batch through the captured replay graph
             # instead of falling back to an eager tail.
             bucket = replay_bucket(self.graphs.sizes, self.num_tokens)
+            self._record_replay_graph(mode, bucket)
             if bucket is None:
                 return
             self.num_tokens = bucket
@@ -441,6 +448,24 @@ class DecoderReplayState:
         # Keep rows unset to reuse attention metadata, including dummy PCP contexts
         # that need not provide token ownership indices.
         self.layers.context_factory = self.forward_context
+
+    def _record_replay_graph(self, mode: CUDAGraphMode, bucket: int | None) -> None:
+        """Count which replay path a prepared batch takes.
+
+        A graph hit is a PIECEWISE break when the forward runs in a PIECEWISE
+        graph, and an eager hit when it does not (a step beyond the capture
+        range). `bucket is None` means no captured width held the batch, so the
+        replay layers fall back to eager execution.
+        """
+        if bucket is None:
+            self.replay_stats["fallback"] += 1
+        elif mode == CUDAGraphMode.PIECEWISE:
+            self.replay_stats["break_hit"] += 1
+        else:
+            self.replay_stats["eager_hit"] += 1
+        self.replay_steps += 1
+        if self.replay_steps % 1000 == 0:
+            logger.info("Decoder replay graph steps=%d hits=%s", self.replay_steps, self.replay_stats)
 
     def _kv_connector_allows_tail_skip(self) -> bool:
         transfer = getattr(self.config, "kv_transfer_config", None)

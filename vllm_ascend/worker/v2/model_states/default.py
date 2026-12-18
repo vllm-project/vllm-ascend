@@ -341,6 +341,20 @@ class AscendModelState(DefaultModelState):
         )
         if not sizes:
             return
+        if (
+            compilation.max_cudagraph_capture_size < layers.trim_threshold
+            and self.vllm_config.scheduler_config.max_num_batched_tokens <= compilation.max_cudagraph_capture_size
+        ):
+            # No captured model graph reaches the break threshold and every step
+            # fits a captured graph, so neither a break nor an eager replay batch
+            # can select these graphs; skip the capture instead of paying for
+            # graphs that are never used.
+            logger.info_once(
+                "Decoder bounded replay: no captured graph (%d tokens) reaches the trim threshold (%d)",
+                compilation.max_cudagraph_capture_size,
+                layers.trim_threshold,
+            )
+            return
         manager = DecoderReplayAclGraphManager(
             self.vllm_config,
             self.device,

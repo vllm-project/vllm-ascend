@@ -785,3 +785,20 @@ def test_break_without_trim_runs_the_whole_batch_through_the_replay_graph(state)
     assert state.layers.rows is not None
     assert state.layers.rows.shape[0] == 2
     state._gather.assert_called_once()
+
+
+def test_replay_graph_stats_count_break_hits_and_bucket_misses(state):
+    state.layers.trim_threshold = 8
+    state.graphs = SimpleNamespace(sizes=[16], run=Mock())
+
+    state.prepare(inputs(), CUDAGraphMode.PIECEWISE)
+
+    assert state.replay_stats["break_hit"] == 1
+
+    # A replay batch wider than the largest bucket falls back to eager layers.
+    state.graphs = SimpleNamespace(sizes=[4], run=Mock())
+
+    state.prepare(inputs(), CUDAGraphMode.PIECEWISE)
+
+    assert state.replay_stats["fallback"] == 1
+    assert state.layers.run_graph is None

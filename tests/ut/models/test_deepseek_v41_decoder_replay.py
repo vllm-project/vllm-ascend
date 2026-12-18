@@ -615,3 +615,100 @@ def test_trim_threshold_must_exceed_the_replay_window():
 
     with pytest.raises(ValueError, match="must exceed the replay window"):
         AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+
+def test_piecewise_break_skips_at_replay_time():
+    calls = []
+
+    def run_layers(hidden, pre_mix, positions, input_ids):
+        calls.append(1)
+        return hidden + 1, pre_mix + 2
+
+    replay = replay_mod.AscendDecoderReplayLayers(2, run_layers, [])
+    replay.context_factory = nullcontext
+    hidden = torch.arange(8).float().reshape(4, 2)
+    pre_mix = torch.zeros(4, 1)
+    positions = torch.arange(4)
+    replay.rows = torch.tensor([2, 3])
+    replay.num_actual_rows = 2
+    first = replay._run_in_graph_break(hidden, pre_mix, positions, None)
+    addresses = [out.data_ptr() for out in first]
+    assert len(calls) == 1
+
+    # The break is an eager callable replayed every step: a skip decided at
+    # replay time must not fall through into _run_replay.
+    replay.skip_decoder = True
+    second = replay._run_in_graph_break(hidden, pre_mix, positions, None)
+
+    assert len(calls) == 1
+    assert [out.data_ptr() for out in second] == addresses
+    torch.testing.assert_close(second[0], torch.zeros(4, 2))
+    torch.testing.assert_close(second[1], torch.zeros(4, 1))
+
+
+def test_capture_inner_cudagraphs_skips_when_no_graph_reaches_the_threshold(monkeypatch):
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = SimpleNamespace(
+        decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=768, window=128)),
+        max_num_reqs=16,
+        device=torch.device("cpu"),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=CUDAGraphMode.PIECEWISE,
+                use_breakable_cudagraph=True,
+                max_cudagraph_capture_size=512,
+                decoder_replay_cudagraph_capture_sizes=None,
+            ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
+            parallel_config=SimpleNamespace(tensor_parallel_size=8, use_sequence_parallel_moe=False),
+        ),
+    )
+    manager = SimpleNamespace()
+    monkeypatch.setattr(
+        "vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph.DecoderReplayAclGraphManager",
+        manager,
+    )
+
+    AscendModelState.capture_inner_cudagraphs(state, None, None, None, None, None)
+
+    assert not hasattr(state.decoder_replay_state, "graphs")
+
+
+def test_capture_inner_cudagraphs_keeps_graphs_for_steps_beyond_the_capture_range(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = SimpleNamespace(
+        decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=768, window=128)),
+        max_num_reqs=16,
+        device=torch.device("cpu"),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=CUDAGraphMode.PIECEWISE,
+                use_breakable_cudagraph=True,
+                max_cudagraph_capture_size=512,
+                decoder_replay_cudagraph_capture_sizes=None,
+            ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=2048),
+            parallel_config=SimpleNamespace(tensor_parallel_size=8, use_sequence_parallel_moe=False),
+        ),
+    )
+    manager_class = Mock()
+    monkeypatch.setattr(
+        "vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph.DecoderReplayAclGraphManager",
+        manager_class,
+    )
+
+    AscendModelState.capture_inner_cudagraphs(
+        state,
+        SimpleNamespace(input_ids=torch.zeros(1, dtype=torch.int32)),
+        None,
+        None,
+        None,
+        None,
+    )
+
+    manager_class.assert_called_once()
+    assert state.decoder_replay_state.graphs is manager_class.return_value
