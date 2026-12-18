@@ -70,6 +70,16 @@ class TestRecurrentPrefill(unittest.TestCase):
                 tail = self.run_rows(values[split:], [0, len(values) - split], [6], [True])
                 self.assertEqual(first + tail, expected)
 
+    def test_one_token_tail_resumes_the_exact_last_state(self):
+        for length in (65, 129, 193):
+            with self.subTest(length=length):
+                values = list(range(1, length + 1))
+                expected = self.run_rows(values, [0, length], [1], [False])
+                prefix = self.run_rows(values[:-1], [0, length - 1], [6], [False])
+                tail = self.run_rows(values[-1:], [0, 1], [6], [True])
+                self.assertEqual(prefix + tail, expected)
+                self.assertTrue(torch.equal(self.state[1], self.state[6]))
+
     def test_empty_and_malformed_suffix(self):
         self.assertEqual(self.run_rows([], [0], [], []), [])
         with self.assertRaisesRegex(ValueError, "one state slot"):

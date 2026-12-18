@@ -249,7 +249,7 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
 
 def _run_schedule(engine, prompt, count, *, warm=False, companion=None, preempt=False):
     """Generate a greedy trace, recording when the target starts decoding."""
-    if not warm and not engine.reset_prefix_cache():
+    if not warm and engine.vllm_config.cache_config.enable_prefix_caching and not engine.reset_prefix_cache():
         pytest.fail("Could not reset the prefix cache")
     params = SamplingParams(temperature=0, max_tokens=count, ignore_eos=True, logprobs=1)
     if companion is not None:
@@ -284,18 +284,27 @@ def _run_schedule(engine, prompt, count, *, warm=False, companion=None, preempt=
     return result, first_step
 
 
-def assert_schedule_invariance(vllm_runner, scenario: str) -> None:
+def assert_schedule_invariance(vllm_runner, scenario: str, *, prompt_length: int | None = None) -> None:
     """Compare selected FP32 logprob bits with a cold, single-request decode."""
     engine = vllm_runner.model.llm_engine
     budget = engine.vllm_config.scheduler_config.max_num_batched_tokens
     count = 16
-    prompt = [1000 + i % 239 for i in range(budget - 3)]
+    length = budget - 3 if prompt_length is None else prompt_length
+    prompt = [1000 + i % 239 for i in range(length)]
     base, cold_step = _run_schedule(engine, prompt, count)
     expected, tokens = extract_step_logprobs(base)
     assert expected is not None and torch.isfinite(expected).all()
     offset = 0
     if scenario == "prefix_cache":
         actual, _ = _run_schedule(engine, prompt, count, warm=True)
+    elif scenario == "one_token_tail":
+        assert not engine.vllm_config.cache_config.enable_prefix_caching
+        assert 1 < len(prompt) < budget
+        # Fill the first iteration and leave space for all but the final
+        # target token in the second. The third also decodes the companion.
+        companion = [2000 + i % 83 for i in range(2 * budget - (len(prompt) - 1))]
+        actual, first_step = _run_schedule(engine, prompt, count, companion=companion)
+        assert first_step > cold_step, "Target was not split"
     elif scenario == "preemption":
         actual, _ = _run_schedule(engine, prompt, count, preempt=True)
     elif scenario == "mixed_prefill":

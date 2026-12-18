@@ -51,8 +51,8 @@ def load_cpu_adapter(enabled):
     registry.body = [
         node
         for node in registry.body
-        if (isinstance(node, ast.FunctionDef) and node.name == "bi_override")
-        or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "_BI_OVERRIDES")
+        if (isinstance(node, ast.FunctionDef) and node.name in ("use_batch_invariant_impl", "_load_gdn"))
+        or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "_BATCH_INVARIANT_LOADERS")
     ]
     exec(compile(registry, str(source), "exec"), namespace)
     for path in ("ops/batch_invariant/gbsa.py", "models/qwen4_exp/gbsa.py"):

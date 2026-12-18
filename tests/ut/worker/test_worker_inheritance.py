@@ -403,10 +403,10 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
     assert worker.npugraph_memory_bytes == 0
     assert worker._kvpp_cache_allocation_plan is None
     assert setup.events == [
+        "init_ascend_config",
         "patches",
         "ops",
         "register_ascend_customop",
-        "init_ascend_config",
         "logging",
         "check_ascend_device_type",
         "parent",

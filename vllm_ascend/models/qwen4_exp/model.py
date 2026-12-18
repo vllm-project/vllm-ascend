@@ -28,7 +28,6 @@ from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
-from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
 
 from vllm_ascend import batch_invariant as bi
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -79,7 +78,7 @@ from vllm.models.qwen4_exp.amd import model as upstream_model  # noqa: E402
 from vllm.models.qwen4_exp.amd import ple_layer as upstream_ple  # noqa: E402
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer  # noqa: E402
 
-from .qsa import AscendQwen4ExpQSAAttention, QSAIndexerBackend  # noqa: E402
+from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 
 # vLLM owns Qwen4Exp PP, HC and SP control flow. Bind only the device-specific
 # collectives and operators used by that upstream implementation.
@@ -113,11 +112,11 @@ upstream_model.sp_shard = sp_shard
 upstream_ple.sp_all_gather = sp_all_gather
 upstream_ple.sp_reduce_scatter = sp_reduce_scatter
 upstream_ple.sp_shard = sp_shard
-bi.declare_batch_invariance_support(QSAIndexerBackend, PleShortConvAttentionBackend)
-upstream_model.Qwen4ExpQSAAttention = bi.bi_override("qsa")(AscendQwen4ExpQSAAttention)
+upstream_model.Qwen4ExpQSAAttention = bi.use_batch_invariant_impl("qsa")(AscendQwen4ExpQSAAttention)
 upstream_model.GatedResidual = upstream_hc.GatedResidual
 
 
+@bi.use_batch_invariant_impl("ple")
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
     # Choose the backend before PLE allocates its host table and registers
     # the layer in the static forward context.

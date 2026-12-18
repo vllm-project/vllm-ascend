@@ -31,16 +31,6 @@ def batch_invariant_enabled() -> bool:
     return envs.VLLM_BATCH_INVARIANT
 
 
-def declare_batch_invariance_support(*backends):
-    """Keep upstream cache backend identities when advertising Ascend support."""
-
-    def supported(cls) -> bool:
-        return True
-
-    for backend in backends:
-        backend.supports_batch_invariance = classmethod(supported)
-
-
 def select_batch_invariant(native, invariant):
     """Choose an implementation before entering the forward path."""
     return invariant if batch_invariant_enabled() else native
@@ -174,7 +164,9 @@ _batch_invariant_LIB = None
 
 def enable_batch_invariant_mode():
     global _batch_invariant_LIB
-    _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
+    if _batch_invariant_LIB is not None:
+        return
+    library = torch.library.Library("aten", "IMPL")
     logger.debug(
         "Batch-invariant op registration: Triton=%s, AscendC=%s",
         HAS_TRITON,
@@ -186,15 +178,15 @@ def enable_batch_invariant_mode():
 
     # Preserve the existing registration set when Triton is available.
     if HAS_TRITON:
-        _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, "NPU")
-        _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, "NPU")
-        _batch_invariant_LIB.impl("aten::softmax", softmax_batch_invariant, "NPU")
-        _batch_invariant_LIB.impl("aten::_softmax", softmax_batch_invariant, "NPU")
+        library.impl("aten::addmm", addmm_batch_invariant, "NPU")
+        library.impl("aten::bmm", bmm_batch_invariant, "NPU")
+        library.impl("aten::softmax", softmax_batch_invariant, "NPU")
+        library.impl("aten::_softmax", softmax_batch_invariant, "NPU")
 
     # Register operators implemented in Ascend batch-invariant ops in priority.
     if HAS_ASCENDC_BATCH_INVARIANT:
-        _batch_invariant_LIB.impl("aten::mm", torch.ops.batch_invariant_ops.npu_mm_batch_invariant, "NPU")
-        _batch_invariant_LIB.impl("aten::matmul", torch.ops.batch_invariant_ops.npu_matmul_batch_invariant, "NPU")
+        library.impl("aten::mm", torch.ops.batch_invariant_ops.npu_mm_batch_invariant, "NPU")
+        library.impl("aten::matmul", torch.ops.batch_invariant_ops.npu_matmul_batch_invariant, "NPU")
         # torch_npu.npu_fused_infer_attention_score is a function of torch_npu, not a torch.ops.Operator,
         # so we need to patch it directly.
         torch_npu.npu_fused_infer_attention_score = (
@@ -214,12 +206,15 @@ def enable_batch_invariant_mode():
 
     # register triton implementations if ascendc is not available.
     elif HAS_TRITON:
-        _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, "NPU")
-        _batch_invariant_LIB.impl("aten::matmul", matmul_batch_invariant, "NPU")
+        library.impl("aten::mm", mm_batch_invariant, "NPU")
+        library.impl("aten::matmul", matmul_batch_invariant, "NPU")
 
         # linear call matmul internally, so register linear only when ascendc
         # is not available. it will get better performance with ascendc.
-        _batch_invariant_LIB.impl("aten::linear", linear_batch_invariant, "NPU")
+        library.impl("aten::linear", linear_batch_invariant, "NPU")
+
+    # Keep registrations alive. Publish the handle only after successful setup.
+    _batch_invariant_LIB = library
 
 
 def init_batch_invariance():
@@ -248,21 +243,31 @@ def init_batch_invariance():
             )
 
 
+def _load_gdn(native):
+    from vllm_ascend.device import device_config
+
+    # Other devices retain their existing GDN execution and scheduling policy.
+    if not device_config.is_950():
+        return native
+    return import_module("vllm_ascend.attention.batch_invariant.gdn").BatchInvariantGDN
+
+
 # Resolve only the selected implementation. In particular, loading the
 # generic operators must not import attention kernels during plugin discovery.
-_BI_OVERRIDES = {
-    "gbsa": lambda: import_module("vllm_ascend.ops.batch_invariant.gbsa").batch_invariant_gbsa,
-    "gdn": lambda: import_module("vllm_ascend.attention.batch_invariant.gdn").BatchInvariantGDN,
-    "qsa": lambda: import_module("vllm_ascend.attention.batch_invariant.qsa").register_qsa_backends(),
+_BATCH_INVARIANT_LOADERS = {
+    "gbsa": lambda _: import_module("vllm_ascend.ops.batch_invariant.gbsa").batch_invariant_gbsa,
+    "gdn": _load_gdn,
+    "ple": lambda _: import_module("vllm_ascend.attention.batch_invariant.ple").BatchInvariantPLELayer,
+    "qsa": lambda _: import_module("vllm_ascend.attention.batch_invariant.qsa").register_qsa_backends(),
 }
 
 
-def bi_override(name: str):
+def use_batch_invariant_impl(name: str):
     """Resolve a compatible operator or class once, at its registration site."""
 
     def select(native):
         if not batch_invariant_enabled():
             return native
-        return _BI_OVERRIDES[name]()
+        return _BATCH_INVARIANT_LOADERS[name](native)
 
     return select

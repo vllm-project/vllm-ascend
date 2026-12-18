@@ -170,6 +170,11 @@ class BatchInvariantGDN(gdn.AscendGatedDeltaNetAttention):
 
     _forward_core = prefill_core
 
+    def get_prefill_chunk_alignment(self) -> int:
+        # The decode recurrence persists state at every scheduled boundary.
+        # There is no FLA chunk grid or need for intra-chunk checkpoints.
+        return 1
+
     def get_attn_backend(self):
         if not device_config.is_950():
             raise ValueError("GDN batch invariance requires Ascend 950")

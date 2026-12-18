@@ -262,6 +262,9 @@ class NPUWorker(GPUWorker):
 
         from vllm_ascend.utils import adapt_patch
 
+        # Spawned workers may not inherit the driver's RL environment.
+        # Resolve BI before registering the layer and custom operator implementations.
+        ascend_config = init_ascend_config(vllm_config)
         adapt_patch()
 
         # Register ops when worker init.
@@ -271,8 +274,7 @@ class NPUWorker(GPUWorker):
         if get_current_hardware_profile().supports(HardwareCapability.ATB_EXTENSIONS):
             _register_atb_extensions()
         register_ascend_customop(vllm_config)
-        # init ascend config and soc version
-        ascend_config = init_ascend_config(vllm_config)
+
         from vllm_ascend.logger import configure_ascend_file_logging
 
         configure_ascend_file_logging(ascend_config.ascend_log_path)

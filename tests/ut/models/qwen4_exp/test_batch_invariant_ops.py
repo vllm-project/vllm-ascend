@@ -26,12 +26,12 @@ def config():
     )
 
 
-@pytest.mark.parametrize("name", ["gbsa", "gdn", "qsa"])
+@pytest.mark.parametrize("name", ["gbsa", "gdn", "qsa", "ple"])
 def test_disabled_keeps_native_without_import(monkeypatch, name):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
     native = object()
     with patch.object(bi, "import_module") as load:
-        assert bi.bi_override(name)(native) is native
+        assert bi.use_batch_invariant_impl(name)(native) is native
     load.assert_not_called()
 
 
@@ -40,9 +40,14 @@ def test_qsa_registration_keeps_native_base_classes(monkeypatch):
     indexer, attention = SimpleNamespace(), SimpleNamespace()
     monkeypatch.setattr(adapter.qsa, "upstream_indexer", indexer)
     monkeypatch.setattr(adapter.qsa, "upstream_qsa", attention)
-    selected = bi.bi_override("qsa")(adapter.qsa.AscendQwen4ExpQSAAttention)
+    selected = bi.use_batch_invariant_impl("qsa")(adapter.qsa.AscendQwen4ExpQSAAttention)
     assert selected is adapter.BatchInvariantQSAAttention
     assert issubclass(indexer.QSACompressedKeyCache, adapter.qsa.AscendQSACompressedKeyCache)
+    assert issubclass(indexer.QSARawKeyCache, adapter.qsa.QSARawKeyCache)
+    raw = object.__new__(indexer.QSARawKeyCache).get_attn_backend()
+    assert raw is not adapter.qsa.QSAIndexerBackend
+    assert raw.supports_batch_invariance()
+    assert raw.get_builder_cls() is adapter.qsa.QSAIndexerBackend.get_builder_cls()
     assert issubclass(attention.QSAIndexer, adapter.qsa.AscendQSAIndexer)
     assert attention.Qwen4ExpQSABackend.get_builder_cls() is adapter.PackedMetadataBuilder
     assert adapter.qsa.AscendQSABackend.get_builder_cls() is adapter.qsa.AscendQSAMetadataBuilder
@@ -69,9 +74,11 @@ def test_cache_backend_preserves_layout_choice(monkeypatch):
     cache.large_indexer_pages = True
     with patch.object(qsa.AscendQSACompressedKeyCache, "get_attn_backend", return_value=qsa.QSAIndexerBackend):
         assert cache.get_attn_backend() is adapter._SmallPageIndexBackend
+        assert cache.get_attn_backend().supports_batch_invariance()
         assert cache.get_attn_backend().get_builder_cls() is adapter.IndexMetadataBuilder
     cache.cache_config.block_size = qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE
     assert issubclass(cache.get_attn_backend(), qsa.AscendQSACompressedKeyBackend)
+    assert cache.get_attn_backend().supports_batch_invariance()
     assert cache.get_attn_backend().get_builder_cls() is adapter.IndexMetadataBuilder
 
 
@@ -153,12 +160,23 @@ def test_indexer_subclass_routes_only_unquantized_prefill(quantized):
         assert layer._select(None, SimpleNamespace(), None) is native.return_value
 
 
+def test_gdn_other_devices_keep_native_scheduler_and_kernels(monkeypatch):
+    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr(device_config, "is_950", lambda: False)
+    native = gdn.gdn.AscendGatedDeltaNetAttention
+    with patch.object(bi, "import_module") as load:
+        assert bi.use_batch_invariant_impl("gdn")(native) is native
+    load.assert_not_called()
+
+
 def test_gdn_registration_and_worker_patch_share_decode(monkeypatch):
+    monkeypatch.setattr(device_config, "is_950", lambda: True)
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
     native = gdn.gdn.AscendGatedDeltaNetAttention
-    selected = bi.bi_override("gdn")(native)
+    selected = bi.use_batch_invariant_impl("gdn")(native)
     assert issubclass(selected, native)
     assert selected._forward_core is gdn.prefill_core
+    assert selected.get_prefill_chunk_alignment(object.__new__(selected)) == 1
     assert native._forward_core is not gdn.prefill_core
 
     class Worker:
@@ -216,6 +234,10 @@ def test_unsupported_attention_configuration_fails_explicitly(monkeypatch, field
     with pytest.raises(ValueError, match="QSA batch invariance"):
         layer.__init__(vllm_config=cfg)
     if field not in ("cache", "hisparse"):
+        from vllm_ascend.attention.batch_invariant.ple import BatchInvariantPLELayer
+
+        with pytest.raises(ValueError, match="PLE batch invariance"):
+            BatchInvariantPLELayer(None, vllm_config=cfg)
         with pytest.raises(ValueError, match="GDN batch invariance"):
             gdn.BatchInvariantGDN.get_attn_backend(SimpleNamespace(vllm_config=cfg))
 

@@ -457,7 +457,14 @@ class RlConfig:
         _disable_expandable_segments()
 
         if self.enable_batch_invariant:
+            import vllm.envs as envs
+
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
+            if not envs.VLLM_BATCH_INVARIANT:
+                raise RuntimeError(
+                    "vLLM cached batch invariance as disabled. Start a fresh worker "
+                    "with VLLM_BATCH_INVARIANT=1 before initializing the engine."
+                )
 
         os.environ["VLLM_SERVER_DEV_MODE"] = "1"
 

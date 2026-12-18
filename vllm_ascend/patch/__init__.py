@@ -1125,6 +1125,13 @@
 #       enabling MoE sequence parallelism with DP=1.
 #
 
+# worker/patch_qwen3_5.py: batch-invariant GDN.
+# Target: QwenGatedDeltaNetAttention on the standard worker.
+# Why: The concrete layer owns the cache contract and bypasses the generic GDN registry.
+# How: Bind the recurrent core, backend and token alignment together at worker startup.
+# Related PR: vllm-project/vllm-ascend#26956.
+# Future plan: Use the upstream backend registration hook once it owns the layer's cache policy.
+
 # worker/patch_qwen3_5.py: GDN internal prefill checkpoints.
 # Why: Ascend replaces the upstream GDN forward/backend.
 # How: initialize the capability-gated per-layer NPU adaptation after upstream init.

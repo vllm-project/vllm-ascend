@@ -52,7 +52,7 @@ def test_batch_invariant_gbsa_keeps_logical_rows_across_tiles(rows, monkeypatch)
 @pytest.mark.parametrize("name", ["q_scale", "k_scale", "v_scale", "p_scale"])
 def test_gbsa_rejects_quantized_pages_without_fallback(monkeypatch, name):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
-    dispatch = bi.bi_override("gbsa")(torch.add)
+    dispatch = bi.use_batch_invariant_impl("gbsa")(torch.add)
     assert dispatch is gbsa.batch_invariant_gbsa
     with pytest.raises(ValueError, match="unquantized cache"):
         dispatch(*([None] * 9), **{name: torch.ones(1)})

@@ -55,7 +55,23 @@ class BatchInvariantQSABackend(qsa.AscendQSABackend):
         return PackedMetadataBuilder
 
 
+class _RawKeyBackend(qsa.QSAIndexerBackend):
+    # Raw keys retain the original metadata builder and page layout.
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
+
+class _RawKeyCache(qsa.QSARawKeyCache):
+    def get_attn_backend(self):
+        return _RawKeyBackend
+
+
 class _LargePageIndexBackend(qsa.AscendQSACompressedKeyBackend):
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
     @staticmethod
     def get_builder_cls():
         return IndexMetadataBuilder
@@ -94,7 +110,7 @@ class _Indexer(qsa.AscendQSAIndexer):
         )
 
 
-class _SmallPageIndexBackend(qsa.QSAIndexerBackend):
+class _SmallPageIndexBackend(_RawKeyBackend):
     """Reuse the per-request indexer schedule without opting into large pages."""
 
     @staticmethod
@@ -120,6 +136,7 @@ class BatchInvariantQSAAttention(qsa.AscendQwen4ExpQSAAttention):
 
 def register_qsa_backends():
     """Register the same constructor bindings as native QSA, before layer creation."""
+    qsa.upstream_indexer.QSARawKeyCache = _RawKeyCache
     qsa.upstream_indexer.QSACompressedKeyCache = _CompressedKeyCache
     qsa.upstream_qsa.QSAIndexer = _Indexer
     qsa.upstream_qsa.Qwen4ExpQSABackend = BatchInvariantQSABackend

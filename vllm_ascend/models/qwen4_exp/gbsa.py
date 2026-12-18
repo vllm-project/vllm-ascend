@@ -3,7 +3,7 @@
 
 import torch
 
-from vllm_ascend.batch_invariant import bi_override
+from vllm_ascend.batch_invariant import use_batch_invariant_impl
 from vllm_ascend.ops.gbsa import (
     GBSAQuantMode,
     generic_block_sparse_attention,
@@ -27,7 +27,7 @@ C8_PROBABILITY_QUANT_SCALE = 127.0
 _GBSA_ACCEPTS_OUT = "out" in (getattr(generic_block_sparse_attention, "__kwdefaults__", None) or {})
 
 
-@bi_override("gbsa")
+@use_batch_invariant_impl("gbsa")
 def qsa_gbsa_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
