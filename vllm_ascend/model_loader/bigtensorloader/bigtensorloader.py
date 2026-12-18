@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import gc
 import hashlib
 import json
@@ -22,7 +23,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_ascend.model_loader.weight_state import iter_module_weight_states
 
 from .bigtensordefaultloader import BigTensorDefaultLoader
-from .config import BigTensorConfig, unknown_extra_config_keys
+from .config import KNOWN_EXTRA_CONFIG_KEYS, BigTensorConfig
 
 # torch_npu exposes the ACL Fractal NZ format only as the raw id 29 (there is
 # no named symbol to import); manifest "format" entries and npu_format_cast
@@ -33,14 +34,13 @@ ACL_FORMAT_FRACTAL_NZ = 29
 @register_model_loader("bigtensorloader")
 class BigTensorLoader(BigTensorDefaultLoader):
     def __init__(self, load_config: LoadConfig):
-        super().__init__(load_config)
-        self._config = BigTensorConfig.from_extra_config(load_config.model_loader_extra_config)
-        unknown_keys = unknown_extra_config_keys(load_config.model_loader_extra_config)
-        if unknown_keys:
-            logger.warning(
-                "bigtensorloader ignored unknown model_loader_extra_config keys: %s; check the spelling.",
-                ", ".join(unknown_keys),
-            )
+        extra = load_config.model_loader_extra_config
+        self._config = BigTensorConfig.from_extra_config(extra)
+        parent_config = copy.copy(load_config)
+        parent_config.model_loader_extra_config = {
+            key: value for key, value in (extra or {}).items() if key not in KNOWN_EXTRA_CONFIG_KEYS
+        }
+        super().__init__(parent_config)
         logger.debug(
             "Initializing bigtensorloader with config: fast_restore=%s, checkpoint_path=%s, "
             "verify=%s, bulk_h2d=%s, bulk_chunk_mb=%s",
