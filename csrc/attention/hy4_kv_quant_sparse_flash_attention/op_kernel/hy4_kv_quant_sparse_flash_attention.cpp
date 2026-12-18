@@ -11,7 +11,10 @@ extern "C" __global__ __aicore__ void hy4_kv_quant_sparse_flash_attention(
     GET_TILING_DATA_WITH_STRUCT(Hy4QsfaTilingData, data, tiling);
     TPipe pipe;
     auto user = GetUserWorkspace(workspace);
-    if (TILING_KEY_IS(3)) {
+    if (TILING_KEY_IS(4)) {
+        qsfa_a5_bsnd::Run<true, 2048, 1, true, true>(query, kv, sparseIndices, nullptr, attentionOut, user,
+            data.batch, data.queryRows, data.kvRows, data.scale, sinks, blockTable, data.physicalPages);
+    } else if (TILING_KEY_IS(3)) {
         qsfa_a5_bsnd::Run<true, 2054, 1, true>(query, kv, sparseIndices, actualSeqLengthsKV, attentionOut, user,
                                               data.batch, 1, data.kvRows, data.scale, sinks, blockTable, data.physicalPages);
     } else if (TILING_KEY_IS(2)) {

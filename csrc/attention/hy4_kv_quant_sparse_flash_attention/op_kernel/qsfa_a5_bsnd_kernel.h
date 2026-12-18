@@ -12,6 +12,31 @@ __aicore__ inline int RawLock(int bank, int half) {
     return 8 + bank + (half != 0 ? 6 : 0);
 }
 
+// Four consecutive physical rows can be read in one strided DMA. Check all
+// lanes: the tail can be partial, and arbitrary holes/duplicates must keep order.
+__aicore__ inline void GatherRawChunk(GlobalTensor<uint32_t> gm, int tile, int sub, int half) {
+    constexpr int rows = 32, pitch = RawPitch / sizeof(uint32_t), stride = RawCacheBytes / sizeof(uint32_t);
+    auto ids = Local<uint32_t>(Ub::Id, MaxSlots)[tile * KTile + sub * 64 + half * rows];
+    auto raw = Local<uint32_t>(Ub::Raw + ((tile & 1) * 64 + half * rows) * RawPitch, rows * pitch);
+    DataCopyExtParams single{1, RecordBytes, 0, 0, 0}, four{4, RecordBytes, RawCacheBytes - RecordBytes, 0, 0};
+    DataCopyPadExtParams<uint32_t> pad{false, 0, 0, 0};
+    const int lock = RawLock(tile & 1, half);
+    Acquire<PIPE_MTE2>(lock);
+    for (int r = 0; r < rows; r += 4) {
+        const uint32_t a = ids.GetValue(r);
+        if (a != ~0U && ids.GetValue(r + 1) == a + 1 && ids.GetValue(r + 2) == a + 2 && ids.GetValue(r + 3) == a + 3) {
+            DataCopyPad(raw[r * pitch], gm[static_cast<uint64_t>(a) * stride], four, pad);
+        } else {
+            for (int i = r; i < r + 4; ++i) {
+                const uint32_t id = ids.GetValue(i);
+                if (id != ~0U)
+                    DataCopyPad(raw[i * pitch], gm[static_cast<uint64_t>(id) * stride], single, pad);
+            }
+        }
+    }
+    Release<PIPE_MTE2>(lock);
+}
+
 template <typename Unit>
 __aicore__ inline void GatherChunk(GlobalTensor<Unit> gm, int tile, int sub, int half) {
     constexpr int rows = 32;
@@ -38,10 +63,15 @@ __aicore__ inline void GatherChunk(GlobalTensor<Unit> gm, int tile, int sub, int
     }
     Release<PIPE_MTE2>(lock);
 }
-template <typename Unit>
+template <bool RawPaged, typename Unit>
 __aicore__ inline void Gather(GlobalTensor<Unit> gm, int tile, int sub) {
-    GatherChunk(gm, tile, sub, 0);
-    GatherChunk(gm, tile, sub, 1);
+    if constexpr (RawPaged) {
+        GatherRawChunk(gm, tile, sub, 0);
+        GatherRawChunk(gm, tile, sub, 1);
+    } else {
+        GatherChunk(gm, tile, sub, 0);
+        GatherChunk(gm, tile, sub, 1);
+    }
 }
 __aicore__ inline void PackToL1(int tile, int sub) {
     const int bank = tile & 1, half = sub * 64;
@@ -153,7 +183,7 @@ __aicore__ inline void Credits(bool start) {
     }
 }
 
-template <bool Decode, int Width = TopK, int Groups = 1, bool Paged = false>
+template <bool Decode, int Width = TopK, int Groups = 1, bool Paged = false, bool RawPaged = false>
 __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_ADDR out, GM_ADDR scratch, int batch,
                            int sq, int sk, float scale, GM_ADDR sinks, GM_ADDR table = nullptr, int pages = 0) {
     // Four window tiles have a fixed cost. Avoid publishing a tile count through GM.
@@ -180,7 +210,7 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
     for (int row = core; row < batch * sq * Groups; row += GetBlockNum()) {
         const int request = row / Groups;
         const int b = Decode ? request : 0;
-        const int used = Decode ? Global<int32_t>(lens).GetValue(b) : sk;
+        const int used = Decode && !RawPaged ? Global<int32_t>(lens).GetValue(b) : sk;
         // HY4 supplies causal visibility in the explicit sparse indices (mode 0).
         const int visible = used < 0 ? 0 : (used > sk ? sk : used);
         int tiles = visible > 0 ? (Width + KTile - 1) / KTile : 0;
@@ -192,7 +222,17 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 }
                 auto idx = Local<int32_t>(Ub::Id, MaxSlots);
                 auto src = Global<int32_t>(ids)[static_cast<int64_t>(request) * Width];
-                if constexpr (Paged) {
+                // Reuse the raw input banks for the request table only until ResolveIds finishes.
+                constexpr int tableUb = RawPaged ? Ub::Raw : Ub::Table;
+                if constexpr (RawPaged) {
+                    constexpr int idsUb = tableUb + MaxTablePages * sizeof(int32_t);
+                    static_assert(idsUb + Width * sizeof(int64_t) <= Ub::Pack);
+                    const int columns = sk / 64;
+                    DataCopy(Local<int64_t>(idsUb, Width), Global<int64_t>(ids)[request * Width], Width);
+                    DataCopyPad(Local<int32_t>(tableUb, MaxTablePages), Global<int32_t>(table)[(request / sq) * columns],
+                                DataCopyExtParams{1, static_cast<uint32_t>(columns * 4), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{});
+                } else if constexpr (Paged) {
                     DataCopyPad(idx, src, DataCopyExtParams{1, Width * 4, 0, 0, 0}, DataCopyPadExtParams<int32_t>{});
                     DataCopyPad(Local<int32_t>(Ub::Table, 64), Global<int32_t>(table)[request * 33],
                                 DataCopyExtParams{1, 33 * 4, 0, 0, 0}, DataCopyPadExtParams<int32_t>{});
@@ -201,8 +241,11 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 }
                 Fence<HardEvent::MTE2_V>(0);
                 auto cnt = Local<int32_t>(Ub::Stats + 512, 8);
-                ResolveIds<trim, Width, Paged>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
-                                   UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(Ub::Table), pages);
+                ResolveIds<trim, Width, Paged, RawPaged>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
+                                   UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(tableUb), pages);
+                if constexpr (RawPaged) {
+                    Fence<HardEvent::V_MTE2>(0);
+                }
                 Fence<HardEvent::V_S>(0);
                 if constexpr (trim) {
                     tiles = cnt.GetValue(0);
@@ -270,24 +313,24 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 }
                 if (Decode && tiles <= 3) {
                     for (int t = 0; t < tiles; ++t) {
-                        Gather(kv, t, sub);
+                        Gather<RawPaged>(kv, t, sub);
                         PackToL1(t, sub);
                         MakeProb(t, sub, scale);
                         Consume(t, tiles, sub, row, output);
                     }
                 } else {
-                    Gather(kv, 0, sub);
+                    Gather<RawPaged>(kv, 0, sub);
                     if (tiles > 1)
-                        Gather(kv, 1, sub);
+                        Gather<RawPaged>(kv, 1, sub);
                     PackToL1(0, sub);
                     if (tiles > 2) {
-                        Gather(kv, 2, sub);
+                        Gather<RawPaged>(kv, 2, sub);
                     }
                     for (int t = 0; t < tiles; ++t) {
                         if (t + 1 < tiles) {
                             PackToL1(t + 1, sub);
                             if (t + 3 < tiles) {
-                                Gather(kv, t + 3, sub);
+                                Gather<RawPaged>(kv, t + 3, sub);
                             }
                         }
                         MakeProb(t, sub, scale);

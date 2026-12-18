@@ -8,6 +8,8 @@ import torch_npu  # noqa: F401
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
+from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import attend_compact_c8
+from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_packed_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import _use_hy4_qsfa, c8_sparse_attention
 from vllm_ascend.utils import enable_custom_op
 
@@ -127,3 +129,45 @@ def test_hy4_decode_routes_and_outputs(paged):
     expected = _reference(query, key, value, ids, valid, sinks, scale)
     assert torch.count_nonzero(actual[3]).item() == 0
     torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-2)
+
+
+@pytest.mark.parametrize("slots", [1, 6])
+@torch.inference_mode()
+def test_hy4_raw_paged_decode_matches_compact_pipeline(slots):
+    """Compare direct paged reads against the complete pre-fusion IndexPool path."""
+    assert enable_custom_op()
+    batch, pages, block, width = 3, 37, 64, 2048
+    rows = batch * pages * block
+    rng = torch.Generator().manual_seed(1218)
+    query = torch.randn(batch, slots, 32, 576, generator=rng).bfloat16().npu()
+    sink = torch.linspace(-3.0, 6.0, 32).npu()
+    scale = 576**-0.5
+    cache = torch.full((rows, 1000), 255, dtype=torch.uint8)
+    cache[:, :C8_ROW_BYTES] = pack_c8_components(
+        torch.randn(rows, 512, generator=rng).to(torch.float8_e4m3fn),
+        torch.randn(rows, 64, generator=rng).bfloat16(),
+        torch.rand(rows, 4, generator=rng),
+    )
+    cache = cache.npu()
+    table = torch.randperm(batch * pages, generator=rng).int().view(batch, pages).npu()
+    groups = torch.randint(pages * block // 4, (batch, slots, width // 4), generator=rng)
+    positions = (4 * groups[..., None] + torch.arange(4)).flatten(2)
+    positions[0, :, 1:4] = 0
+    positions[0, :, 5::17] = -1
+    positions[1, :, :-1] = -1
+    positions[1, :, -1] = pages * block - 1
+    positions[-1, -1] = -1
+    positions = positions.npu()
+    packed = gather_packed_c8_rows(cache, table, block, positions.flatten(1))
+    expected = attend_compact_c8(
+        query.flatten(0, 1),
+        packed.view(batch * slots, width, C8_ROW_BYTES),
+        positions.flatten(0, 1),
+        sink,
+        scale,
+        fuse_metadata=True,
+    )
+    actual = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
+        query, cache.view(-1, block, 1, 1000), positions.unsqueeze(2), sink, scale, None, table
+    )
+    torch.testing.assert_close(actual.flatten(0, 1), expected, rtol=0, atol=0)

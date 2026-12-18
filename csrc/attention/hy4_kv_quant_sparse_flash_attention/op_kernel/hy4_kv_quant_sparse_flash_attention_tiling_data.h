@@ -3,6 +3,11 @@
 
 #include <cstdint>
 
+namespace qsfa_a5_bsnd {
+constexpr int RawCacheBytes = 1000;
+constexpr int MaxTablePages = 8192;
+}  // namespace qsfa_a5_bsnd
+
 struct Hy4QsfaTilingData {
     int32_t batch;
     int32_t queryRows;
