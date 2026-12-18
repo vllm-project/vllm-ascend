@@ -46,8 +46,9 @@ It does not forward requests between the proxy and PD.
 
 - Install compatible vLLM, vLLM Ascend, CANN, and Mooncake builds. See [Install Mooncake](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#install-mooncake)
   for installation guidance.
-- Each producer must use TP=1, PP=1, and DP=1. Scale encoding by starting
-  independent producer instances.
+- Use TP=1, PP=1, and DP=1 on each producer by default. Qwen4Exp can also
+  use [two ranks for vision attention](#optional-qwen4exp-encoder-query-sharding)
+  with direct transfer. Store deployments still require one rank per producer.
 - Reserve NPU memory for the model and EC pools, and provision Store storage
   separately for the selected transport. Tune the example pool sizes and
   memory-utilization fractions for your model and hardware.
@@ -339,13 +340,72 @@ role; `ec_connector_extra_config` holds connector-specific options:
 
 `--enable-mm-embeds` explicitly enables received-embedding inputs on PD.
 Cross-Encoder caching requires multimodal processor caching to remain enabled.
-The default already satisfies this requirement. Encoder TP/PP/DP must each be
-one; these example commands use TP=1 and the default PP=1, DP=1.
+The default already satisfies this requirement. These example commands use
+TP=1 and the default PP=1, DP=1 on the encoder.
 
 For the single-worker example, PD listens for EC control requests on `19019`.
 Its OpenAI HTTP API listens on `19537`; these are different services. The
 control port handles reservations and transfer coordination, not the embedding
 payload itself.
+
+### Optional Qwen4Exp encoder query sharding
+
+For an image-only Qwen4Exp encoder on A3, expose one device per tensor
+parallel (TP) rank. Keep PP, DP and prefill context parallelism at one
+on E. For example, use the following options for two ranks.
+
+```bash
+--mm-encoder-only --enforce-eager --tensor-parallel-size 2 \
+--mm-encoder-tp-mode data --limit-mm-per-prompt '{"image":16,"video":0}' \
+--additional-config '{"vision_sp_min_tokens":512}'
+```
+
+Use either a direct `ECMooncakeConnector` producer with cross-Encoder
+caching disabled or the standalone `EMoonCakeStoreConnector` with a
+configured Mooncake Store. Use the matching connector on the consumer.
+Keep encoder compilation and graph capture disabled. Register one HTTP
+endpoint per encoder TP group. The consumer can use a different TP size.
+
+Each rank holds the complete vision weights. By default, the encoder splits attention
+queries evenly across its TP group when every image has at least the
+configured number of visual tokens after spatial merging and each image's
+patch count before merging is divisible by the group size. Every rank uses
+the full keys and values for each image. The ranks gather and restore
+image order before each output projection. If any image fails either
+check, rank 0 processes the whole batch and broadcasts its output.
+Only rank 0 publishes the embeddings to P or to the Store in all modes.
+
+For multi-image batches, you can let ranks encode complete images and
+gather the merged embeddings once in input order. This avoids a collective
+at every attention layer for batches that would otherwise use query
+sharding. To try it, replace the additional configuration above with
+
+```bash
+--additional-config '{"vision_sp_min_tokens":128,"vision_sp_prefer_whole_images":true}'
+```
+
+Whole-image partitioning is off by default and requires a positive
+`vision_sp_min_tokens`. The encoder checks this option before applying
+the per-image threshold and divisibility checks. It assigns whole images
+only when the largest image has at most the average number of patches per
+rank. For example, with TP=2, three images with 256, 128 and 128 patches
+qualify, even if they are below the query sharding threshold. A single
+image or a batch with one image above that average uses the usual checks.
+Measure both time to first token and time per output token under your
+expected traffic, especially when multi-image requests arrive in bursts.
+
+When using the standalone Store with vision sharding, the E scheduler
+uses Mooncake's `rpc_only` client for cache lookups. Only the publishing
+worker contributes a Store segment per encoder group. Size the worker
+segments accordingly and use a Mooncake build with `rpc_only` support.
+
+The threshold applies per image and is independent of prompt length.
+Set it to 1 to shard every evenly divisible batch that does not use
+whole-image partitioning. The default of 0
+disables sharding. A single-rank encoder uses its usual execution path
+even with a positive threshold. Measure end-to-end performance at your
+target request rate before increasing the group size. Extra ranks use
+additional memory and communicate at every sharded attention layer.
 
 ### Consumer TP and DP examples
 
@@ -868,8 +928,10 @@ rewriting can use these fields to avoid forwarding raw images to P and D.
 Keep the raw media fallback when required metadata is missing. The example
 `disagg_epd_proxy.py` does not perform this rewrite automatically.
 
-The E response can precede completion of the Store write. P checks for the
-feature before loading it. Verify the rewrite with a fresh image by checking
+With `--mm-encoder-only`, E drains its Store write queue before returning
+the step result. This also applies to single-device encoders. P checks for
+the feature before loading it. If a write fails, check the E worker logs
+and Store availability. Verify the rewrite with a fresh image by checking
 the E response, the downstream request payloads and the change in P and D
 multimodal cache query counters.
 

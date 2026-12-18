@@ -30,3 +30,15 @@ entries:
       Qwen4 encoder-only workers in EPD deployments no longer reserve host
       memory for unused PLE weights and quantization scales. This takes
       effect automatically without changing prefill or decode workers.
+  - category: performance
+    text: >-
+      Qwen4Exp image encoders on A3 can split attention queries across TP
+      ranks using direct Mooncake transfer or EMoonCakeStoreConnector. Set
+      vision_sp_min_tokens in --additional-config on an eager multi-rank
+      encoder with --mm-encoder-tp-mode data and video disabled. The default
+      of 0 disables sharding. With a positive threshold, optionally enable
+      vision_sp_prefer_whole_images to distribute whole images when no image
+      exceeds the average patch count per rank. Otherwise, small or unevenly
+      divisible images keep the batch on one device. The new option is off
+      by default. Encoder-only Store producers now drain pending
+      writes before returning the step result, including with TP=1.

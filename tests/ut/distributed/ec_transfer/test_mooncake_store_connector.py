@@ -1,11 +1,102 @@
 # SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
+from vllm.config.ec_transfer import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake_store import connector
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake_store.backend import EMooncakeBackend
+
+
+@pytest.mark.parametrize("tp_size,threshold", [(1, 0), (2, 0), (2, 512), (4, 512)])
+def test_encoder_scheduler_uses_rpc_only_for_vision_sp(tp_size, threshold):
+    config = SimpleNamespace(
+        ec_transfer_config=ECTransferConfig(ec_connector="EMoonCakeStoreConnector", ec_role="ec_producer"),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+        is_mm_encoder_only=True,
+        model_config=Mock(),
+    )
+    with (
+        patch.object(connector, "PlaceholderMetadataResolver"),
+        patch.object(connector, "get_vision_sp_min_tokens", return_value=threshold),
+        patch.object(connector, "get_tp_group") as group,
+        patch.object(connector, "EMooncakeBackend") as backend,
+    ):
+        scheduler = connector.EMoonCakeStoreConnector(config, ECConnectorRole.SCHEDULER)
+        group.assert_not_called()
+        if threshold:
+            backend.assert_called_once_with(config.parallel_config, contribute_memory=False)
+        else:
+            backend.assert_called_once_with(config.parallel_config)
+        backend.return_value.exist_single.return_value = True
+        assert scheduler.has_cache_item("image")
+        backend.return_value.exist_single.assert_called_once_with("image")
+        backend.return_value.register_buffer_single.assert_not_called()
+
+
+@pytest.mark.parametrize("tp_size,threshold", [(1, 0), (2, 512), (4, 512)])
+def test_only_one_worker_queues_the_complete_embedding(tp_size, threshold):
+    config = SimpleNamespace(
+        ec_transfer_config=ECTransferConfig(ec_connector="EMoonCakeStoreConnector", ec_role="ec_producer"),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+        is_mm_encoder_only=True,
+    )
+    tensor = torch.ones((4, 8), dtype=torch.bfloat16)
+    staging = torch.zeros_like(tensor)
+    model_stream, copy_stream = Mock(), Mock()
+    with (
+        patch.object(torch, "npu", create=True) as npu,
+        patch.object(connector, "get_vision_sp_min_tokens", return_value=threshold),
+        patch.object(connector, "get_tp_group") as group,
+        patch.object(connector, "EMooncakeBackend") as backend,
+        patch.object(connector, "ThreadPoolExecutor") as executor,
+        patch.object(connector.EMoonCakeStoreConnector, "aligned_empty_tensor", return_value=(staging, None)),
+    ):
+        npu.current_stream.side_effect = [model_stream, copy_stream]
+        store = backend.return_value
+        store.exist_single.return_value = False
+        copies = []
+        copy_stream.wait_event.side_effect = lambda _: copies.append(staging.clone())
+        copy_stream.synchronize.side_effect = lambda: copies.append(staging.clone())
+        store.put_tensor_single.side_effect = lambda *_: copies.append(len(copies))
+        for rank in reversed(range(tp_size)):
+            group.return_value = SimpleNamespace(world_size=tp_size, rank_in_group=rank)
+            worker = connector.EMoonCakeStoreConnector(config, ECConnectorRole.WORKER)
+            worker.save_caches({"image": tensor}, "image")
+            if rank:
+                worker.start_load_caches({})
+                assert worker.get_finished({"request"}) == (None, None)
+                assert worker.build_connector_worker_meta() is None
+                backend.assert_not_called()
+                executor.assert_not_called()
+            else:
+                with patch.object(worker.send_queue, "join") as drain:
+                    assert worker.get_finished(set()) == (None, None)
+                    drain.assert_called_once_with()
+                    config.is_mm_encoder_only = False
+                    worker.get_finished(set())
+                    drain.assert_called_once_with()
+            worker.shutdown()
+            worker.shutdown()
+        # Run the queued callback deterministically through the shutdown sentinel.
+        executor.return_value.submit.call_args.args[0]()
+        assert worker.send_queue.empty() and worker.send_queue.unfinished_tasks == 0
+        npu.set_device.assert_called_once_with(staging.device)
+        npu.Event.return_value.record.assert_called_once_with(model_stream)
+        copy_stream.wait_event.assert_called_once_with(npu.Event.return_value)
+        assert torch.equal(copies[0], torch.zeros_like(tensor))
+        assert torch.equal(copies[1], tensor) and copies[2] == 2
+        store.put_tensor_single.assert_called_once_with(
+            "image", staging.data_ptr(), tensor.numel() * tensor.element_size()
+        )
+    if not threshold:
+        group.assert_not_called()
+    backend.return_value.register_buffer_single.assert_called_once()
+    executor.return_value.submit.assert_called_once()
+    executor.return_value.shutdown.assert_called_once_with(wait=True)
 
 
 @pytest.mark.parametrize(

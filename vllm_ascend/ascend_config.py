@@ -67,6 +67,59 @@ class EngramOffloadConfig:
         return self
 
 
+def get_vision_sp_settings(vllm_config: VllmConfig) -> tuple[int, bool]:
+    """Read the same per-engine settings on the scheduler and the encoder workers."""
+    options = getattr(vllm_config, "additional_config", None)
+    if not isinstance(options, dict) or "vision_sp_min_tokens" not in options:
+        return 0, False
+    if vllm_config.parallel_config.tensor_parallel_size == 1:
+        return 0, False
+    # The EC scheduler can be created outside the model's active config context.
+    config = init_ascend_config(vllm_config)
+    return config.vision_sp_min_tokens, config.vision_sp_prefer_whole_images
+
+
+def get_vision_sp_min_tokens(vllm_config: VllmConfig) -> int:
+    """Both Mooncake connectors use the same publisher for either partitioning strategy."""
+    return get_vision_sp_settings(vllm_config)[0]
+
+
+def _validate_vision_sp(vc: VllmConfig) -> None:
+    ec = vc.ec_transfer_config
+    if (
+        not vc.is_mm_encoder_only
+        or ec is None
+        or not ec.is_encode_only
+        or ec.ec_connector not in ("ECMooncakeConnector", "EMoonCakeStoreConnector")
+    ):
+        raise ValueError(
+            "vision_sp_min_tokens requires --mm-encoder-only with ECMooncakeConnector or EMoonCakeStoreConnector"
+        )
+    if ec.ec_connector == "ECMooncakeConnector" and ec.get_from_extra_config("cross_encoder_cache", False) is not False:
+        raise ValueError("vision_sp_min_tokens does not support cross_encoder_cache on ECMooncakeConnector")
+    parallel = vc.parallel_config
+    if parallel.tensor_parallel_size == 1:
+        # No collective or publisher coordination is needed on a single device.
+        return
+    model = vc.model_config
+    mm = model.multimodal_config
+    if model.architecture != "Qwen4ExpForConditionalGeneration" or mm is None or mm.get_limit_per_prompt("video"):
+        raise ValueError("vision_sp_min_tokens requires Qwen4Exp with video disabled")
+    compilation = vc.compilation_config
+    if not model.enforce_eager or compilation.compile_mm_encoder or compilation.cudagraph_mm_encoder:
+        raise ValueError("vision_sp_min_tokens requires eager vision execution without encoder graph capture")
+    if (
+        mm.mm_encoder_tp_mode != "data"
+        or parallel.tensor_parallel_size < 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.data_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+    ):
+        raise ValueError(
+            "vision_sp_min_tokens requires --mm-encoder-tp-mode data, PP1, DP1 and PCP1 for multi-rank encoders"
+        )
+
+
 def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
@@ -696,6 +749,8 @@ class AscendConfig:
             "enable_cpu_binding": true,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
+            "vision_sp_min_tokens": 0,
+            "vision_sp_prefer_whole_images": false,
             "enable_prefill_mc2": false,
             "enable_moe_allgather_dispatch": false,
             "multistream_overlap_shared_expert": false,
@@ -834,6 +889,8 @@ class AscendConfig:
             get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
         )
     )
+    vision_sp_min_tokens: int = Field(default=0, strict=True, ge=0)
+    vision_sp_prefer_whole_images: bool = Field(default=False, strict=True)
     enable_prefill_mc2: bool = False
     enable_moe_allgather_dispatch: bool = False
     multistream_overlap_shared_expert: bool = False
@@ -968,6 +1025,10 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.vision_sp_prefer_whole_images and not self.vision_sp_min_tokens:
+            raise ValueError("vision_sp_prefer_whole_images requires a positive vision_sp_min_tokens")
+        if self.vision_sp_min_tokens:
+            _validate_vision_sp(vc)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

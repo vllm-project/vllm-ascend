@@ -18,10 +18,13 @@ from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     MMMeta,
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver, collect_ec_item_metadata
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import logger
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from vllm_ascend.ascend_config import get_vision_sp_min_tokens
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake_store.backend import EMooncakeBackend
+from vllm_ascend.distributed.ec_transfer.ec_connector.vision_sp import is_vision_sp_follower
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -47,20 +50,33 @@ class EMoonCakeStoreConnector(ECConnectorBase):
         if transfer_config is None:
             raise ValueError("ec_transfer_config must be set for ECConnectorBase")
 
+        # The scheduler still checks Store hits for the whole TP group. Only
+        # the publisher needs a worker client, registered buffer and send queue.
+        self.thread_executor: ThreadPoolExecutor | None = None
+        vision_sp = transfer_config.is_encode_only and get_vision_sp_min_tokens(vllm_config) > 0
+        self._vision_sp_follower = (
+            role == ECConnectorRole.WORKER and vision_sp and is_vision_sp_follower(vllm_config, get_tp_group())
+        )
+        if self._vision_sp_follower:
+            return
+
         parallel_config = vllm_config.parallel_config
-        self.ec_store = EMooncakeBackend(parallel_config)
+        # The SP scheduler only calls is_exist. Use the RPC-only client so
+        # overlapping encoder groups don't exhaust ADXL streams on rank 0.
+        if vision_sp and role == ECConnectorRole.SCHEDULER:
+            self.ec_store = EMooncakeBackend(parallel_config, contribute_memory=False)
+        else:
+            self.ec_store = EMooncakeBackend(parallel_config)
 
         if role != ECConnectorRole.SCHEDULER:
             ec_extra_config = getattr(transfer_config, "ec_connector_extra_config", {})
-            self.thread_executor = ThreadPoolExecutor(max_workers=getattr(transfer_config, "max_workers", 8) or 8)
             if ec_extra_config:
                 self.aligned_tensor_size = ec_extra_config.get("aligned_tensor_size", 100)
             else:
                 self.aligned_tensor_size = 100
 
             if transfer_config.ec_role == "ec_producer":
-                self.send_queue = queue.Queue[tuple[str, torch.Tensor]]()
-                self.thread_executor.submit(self.producer_run)
+                self.send_queue: queue.Queue[tuple[str, torch.Tensor, Any] | None] = queue.Queue()
                 self.encoder = msgspec.msgpack.Encoder()
                 logger.info("============ Producer init ===============")
             elif transfer_config.ec_role == "ec_consumer":
@@ -72,6 +88,26 @@ class EMoonCakeStoreConnector(ECConnectorBase):
             )
             tensor_bytes = self.aligned_tensor.element_size() * self.aligned_tensor.numel()
             self.ec_store.register_buffer_single(self.aligned_tensor.data_ptr(), tensor_bytes)
+            if transfer_config.ec_role == "ec_producer":
+                self.thread_executor = ThreadPoolExecutor(max_workers=1)
+                self.thread_executor.submit(self.producer_run)
+
+    def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str] | None, set[str] | None]:
+        # The encoder-only API returns placeholders as soon as this step completes.
+        # P checks Store existence before its worker-side load timeout can apply.
+        # Only the publisher has outbound work. Let it finish this batch before
+        # the proxy forwards metadata without pixels to the consumer.
+        if self.thread_executor is not None and self._vllm_config.is_mm_encoder_only:
+            self.send_queue.join()
+        return super().get_finished(finished_req_ids)
+
+    def shutdown(self) -> None:
+        """Drain pending Store writes before releasing the producer thread."""
+        executor = self.thread_executor
+        if executor is not None:
+            self.thread_executor = None
+            self.send_queue.put(None)
+            executor.shutdown(wait=True)
 
     def aligned_empty_tensor(self, shape, dtype=torch.float32, device="npu:0"):
         numel = torch.Size(shape).numel()
@@ -108,7 +144,8 @@ class EMoonCakeStoreConnector(ECConnectorBase):
             kwargs (dict): Additional keyword arguments for the connector.
         """
 
-        # Get the metadata
+        if self._vision_sp_follower:
+            return
         metadata: ECConnectorMetadata = self._get_connector_metadata()
         if metadata is None:
             return
@@ -156,7 +193,7 @@ class EMoonCakeStoreConnector(ECConnectorBase):
                 raise
 
     def request_finished(self, request: "Request") -> tuple[bool, dict[str, Any] | None]:
-        """Return placeholder metadata for proxy rewriting while publication can still be in flight."""
+        """Return placeholder metadata for proxy rewriting after the encoder step."""
         if self._metadata_resolver is None or not request.mm_features:
             return False, None
         items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
@@ -175,14 +212,15 @@ class EMoonCakeStoreConnector(ECConnectorBase):
             mm_hash (str): The hash of the multimodal data whose cache is being saved.
             kwargs (dict): Additional keyword arguments for the connector.
         """
-        # Return if it is PD Instance
-        if not self.is_producer:
+        if not self.is_producer or self._vision_sp_follower:
             return
 
         tensor = encoder_cache[mm_hash]
         if tensor.dtype != self.aligned_tensor.dtype or tensor.numel() > self.aligned_tensor.numel():
             raise ValueError("EC tensor dtype or size does not match the registered staging buffer")
-        self.send_queue.put((mm_hash, tensor))
+        ready = torch.npu.Event()
+        ready.record(torch.npu.current_stream(tensor.device))
+        self.send_queue.put((mm_hash, tensor, ready))
 
     def has_cache_item(
         self,
@@ -236,16 +274,25 @@ class EMoonCakeStoreConnector(ECConnectorBase):
     # ==============================
 
     def producer_run(self):
+        stream = None
         while True:
+            item = self.send_queue.get()
+            if item is None:
+                self.send_queue.task_done()
+                return
+            feat_key, tensor, ready = item
             try:
-                feat_key, tensor = self.send_queue.get()
+                if stream is None:
+                    torch.npu.set_device(self.aligned_tensor.device)
+                    stream = torch.npu.current_stream(self.aligned_tensor.device)
+                stream.wait_event(ready)
                 self.aligned_tensor.view(-1)[: tensor.numel()].copy_(tensor.view(-1), non_blocking=True)
+                stream.synchronize()
                 tensor_bytes = tensor.element_size() * tensor.numel()
 
                 encoded_data = self.encoder.encode((tensor.shape, str(tensor.dtype).split(".")[-1]))
                 if not self.ec_store.exist_single(feat_key + "_info"):
                     self.ec_store.put_tensor_info(feat_key + "_info", encoded_data)
-                torch.npu.current_stream().synchronize()
 
                 if not self.ec_store.exist_single(feat_key):
                     self.ec_store.put_tensor_single(feat_key, self.aligned_tensor.data_ptr(), tensor_bytes)
@@ -255,10 +302,7 @@ class EMoonCakeStoreConnector(ECConnectorBase):
                     tensor,
                     self.aligned_tensor.view(-1)[: tensor.numel()].view(tensor.shape),
                 )
-                self.send_queue.task_done()
-
             except Exception as e:
                 logger.error("send tensor info: %s to consumer, error code: %s", feat_key, e)
-                if "feat_key" in locals():
-                    self.send_queue.task_done()
-                continue
+            finally:
+                self.send_queue.task_done()

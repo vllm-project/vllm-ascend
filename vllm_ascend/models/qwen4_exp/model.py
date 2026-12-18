@@ -29,6 +29,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_vision_sp_settings
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -54,6 +55,7 @@ from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
+from .vision_sp import configure_vision_sp, run_vision_sp
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -458,6 +460,21 @@ class AscendQwen4ExpForConditionalGeneration(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         shared_ple_config(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.vision_sp_min_tokens, self.vision_sp_prefer_whole_images = get_vision_sp_settings(vllm_config)
+        if self.vision_sp_min_tokens:
+            configure_vision_sp(self.visual)
+
+    def _run_visual(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor):
+        if not self.vision_sp_min_tokens:
+            return super()._run_visual(pixel_values, grid_thw)
+        return run_vision_sp(
+            self.visual,
+            pixel_values,
+            grid_thw.tolist(),
+            self.vision_sp_min_tokens,
+            get_tp_group(),
+            prefer_whole_images=self.vision_sp_prefer_whole_images,
+        )
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)

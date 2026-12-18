@@ -1,14 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-from vllm.config import ParallelConfig
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 
 
 class EMooncakeBackend(MooncakeBackend):
-    def __init__(self, parallel_config: ParallelConfig):
-        super().__init__(parallel_config=parallel_config)
-
     def put_tensor_info(self, key: str, value: bytes | None):
         if self.store is not None and value is not None:
             """Put value to Mooncake Store"""
