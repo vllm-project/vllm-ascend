@@ -337,6 +337,76 @@ class AscendDSAC128StateBackend(AscendDSABackend):
         return [8, 16, 32]
 
 
+def _dsv4_ratio4_explicit_context(
+    q, original, compressed, original_indices, compressed_indices, sinks, scale, chunk=16
+):
+    rows = []
+    for start in range(0, len(q), chunk):
+        stop = min(start + chunk, len(q))
+        original_ids = original_indices[start:stop]
+        compressed_ids = compressed_indices[start:stop]
+        keys = torch.cat((original[original_ids.clamp_min(0)], compressed[compressed_ids.clamp_min(0)]), 1).float()
+        mask = torch.cat((original_ids >= 0, compressed_ids >= 0), 1)
+        scores = torch.bmm(q[start:stop].float(), keys.transpose(1, 2)) * scale
+        scores = scores.masked_fill(~mask[:, None], -torch.inf)
+        probs = torch.cat((scores, sinks[None, :, None].expand(len(keys), -1, 1)), dim=-1).softmax(-1)
+        values = keys.masked_fill(~mask[..., None], 0.0)
+        rows.append(torch.bmm(probs[..., :-1], values).to(q.dtype))
+    return torch.cat(rows)
+
+
+def _dsv4_layer2_vision_context(q, native, args):
+    """Re-evaluate changed original-KV rows with the same compressed keys."""
+    ori = args["ori_kv"]
+    cmp = args["cmp_kv"]
+    ends = args["cu_seqlens_q"].tolist()
+    lengths = args["seqused_kv"].tolist()
+    original_indices = args["ori_sparse_indices"].squeeze(1)
+    compressed_indices = args["cmp_sparse_indices"].squeeze(1)
+    for request, (first, last, length) in enumerate(zip(ends[:-1], ends[1:], lengths, strict=True)):
+        if first == last or not length:
+            continue
+        block = ori.size(1)
+        physical_pages = args["ori_block_table"][request, : (length + block - 1) // block].long()
+        sorted_pages, local_pages = physical_pages.sort()
+        slots = original_indices[first:last].long()
+        page_ids = slots.clamp_min(0) // block
+        lookup = torch.searchsorted(sorted_pages, page_ids)
+        safe_lookup = lookup.clamp_max(len(sorted_pages) - 1)
+        exists = (lookup < len(sorted_pages)) & (sorted_pages[safe_lookup] == page_ids)
+        logical = local_pages[safe_lookup] * block + slots % block
+        logical = torch.where((slots >= 0) & exists & (logical < length), logical, -1)
+        pos = torch.arange(length - last + first, length, device=q.device)
+        wider = (
+            ((logical >= 0) & ((logical > pos[:, None]) | (logical < pos[:, None] - args["ori_win_left"])))
+            .any(1)
+            .nonzero()
+            .flatten()
+        )
+        if not len(wider):
+            continue
+        original = ori[physical_pages].flatten(0, 1)[:length, 0]
+        cmp_length = length // 4
+        if not cmp_length:
+            continue
+        width = cmp.size(1)
+        pages = args["cmp_block_table"][request, : (cmp_length + width - 1) // width].long()
+        compressed = cmp[pages].flatten(0, 1)[:cmp_length, 0]
+        selected_cmp = compressed_indices[first:last][wider].long()
+        if (selected_cmp >= cmp_length).any():
+            raise ValueError("Layer 2 Ratio-4 compressed indices outside the logical prefix")
+        native[first + wider] = _dsv4_ratio4_explicit_context(
+            q[first + wider],
+            original,
+            compressed,
+            logical[wider],
+            selected_cmp,
+            args["sinks"].float(),
+            args["softmax_scale"],
+        )
+    return native
+
+
 @dataclass
 class AscendDSAReqMetadata:
     """Unified metadata for all requests in one attention invocation."""
@@ -1586,6 +1656,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     _oproj_send_buf: torch.Tensor
     turboquant: TurboQuantLatent | None = None
     _tq_kv_plan: DsaAttnKvPlan | None = None
+    prepare_c4_pages: Callable | None = None
 
     def get_kv_plan(self) -> DsaAttnKvPlan:
         # Only TQ modules cache their fixed execution plan. Other cache modes
@@ -2375,5 +2446,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         if self.turboquant is not None:
             q = self.turboquant.forward(q)
         with attention_transfer_window():
-            result = attn_op(q, **attn_kwargs)[0]
+            op_kwargs = self.prepare_c4_pages(attn_kwargs) if self.prepare_c4_pages is not None else attn_kwargs
+            result = attn_op(q, **op_kwargs)[0]
+            if has_prefill and self.prepare_c4_pages is not None and swa_req_metadata.vision_swa_indices is not None:
+                result = _dsv4_layer2_vision_context(q, result, attn_kwargs)
+
         return self.turboquant.inverse(result) if self.turboquant is not None else result

@@ -458,6 +458,13 @@ class NPUModelRunner(GPUModelRunner):
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
+            if getattr(self, "_vision_rl", False):
+                from vllm_ascend.models.deepseek_v4.c4_pages import install_v2_table_guard
+
+                install_v2_table_guard(self)
+                self.model_state.vision_span_modulus = getattr(
+                    self.model_config.hf_text_config, "mm_prefix_span_leading_pad_modulus", 4
+                )
             self._uses_flashmla = any(
                 getattr(group.get_metadata_builder(0), "flashmla_state", None) is not None
                 for groups in self.attn_groups

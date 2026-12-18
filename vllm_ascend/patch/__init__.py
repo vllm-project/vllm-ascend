@@ -1678,6 +1678,19 @@
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
 #
+#   4. `vllm.v1.worker.gpu.dp_utils.dist`
+#    Why:
+#       A Vision RL rollout stalled in one of the TP ranks' DP collectives.
+#    How:
+#       In V2 Vision RL workers, reduce graph modes within TP and exchange
+#       CPU batch descriptors across DP once per TP group. Keep upstream
+#       graph selection, padding and sync reuse, including the skip path.
+#    Related PR (if no, explain why):
+#       No upstream PR yet. The stall was observed on Ascend with EP.
+#    Future Plan:
+#       Remove the local binding when vLLM coordinates TP and DP together
+#       or exposes a hook for exchanging the descriptor.
+#
 # ** 34. File: platform/patch_vision.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.vision.FusedInputNorm.forward`

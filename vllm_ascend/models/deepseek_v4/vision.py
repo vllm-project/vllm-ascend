@@ -7,10 +7,12 @@ Ported from the official reference implementation
 checkpoint so no renaming is needed at load time.
 """
 
+import math
 from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
+import torch_npu
 from torch import nn
 
 
@@ -30,13 +32,25 @@ def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch
     return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(dtype)
 
 
+def _fused_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    # Match the Actor's RoPE precision and half-mode layout.
+    cos = cos.to(x.dtype)
+    sin = sin.to(x.dtype)
+    cos2 = torch.cat([cos, cos], dim=-1).unsqueeze(0)
+    sin2 = torch.cat([sin, sin], dim=-1).unsqueeze(0)
+    return torch_npu.npu_rotary_mul(x.unsqueeze(0), cos2, sin2, rotary_mode="half").squeeze(0)
+
+
 class DeepseekV4RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6):
+    def __init__(self, dim: int, eps: float = 1e-6, *, use_fused: bool = False):
         super().__init__()
+        self.use_fused = use_fused
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_fused:
+            return torch_npu.npu_rms_norm(x, self.weight, self.eps)[0]
         dtype = x.dtype
         x = x.float()
         x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)
@@ -53,8 +67,9 @@ class DeepseekV4PatchEmbed(nn.Module):
 
 
 class DeepseekV4VisionAttention(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, use_fused: bool = False):
         super().__init__()
+        self.use_fused = use_fused
         self.n_heads = config.vision_n_heads
         self.head_dim = config.vision_dim // config.vision_n_heads
         self.wqkv = nn.Linear(config.vision_dim, 3 * config.vision_dim)
@@ -63,30 +78,41 @@ class DeepseekV4VisionAttention(nn.Module):
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         n = x.size(0)
         q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in self.wqkv(x).chunk(3, dim=-1))
-        q = apply_rotary(q, cos, sin)
-        k = apply_rotary(k, cos, sin)
-        o = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))
-        return self.wo(o.transpose(0, 1).reshape(n, -1))
+        if not self.use_fused:
+            q = apply_rotary(q, cos, sin)
+            k = apply_rotary(k, cos, sin)
+            o = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))
+            return self.wo(o.transpose(0, 1).reshape(n, -1))
+        q = _fused_rotary(q, cos, sin)
+        k = _fused_rotary(k, cos, sin)
+        q4, k4, v4 = (t.view(1, n, self.n_heads, self.head_dim) for t in (q, k, v))
+        scale = 1.0 / math.sqrt(self.head_dim)
+        y = torch.ops.npu.npu_fusion_attention_v3(q4, k4, v4, self.n_heads, "BSND", scale=scale)
+        o = y[0].view(n, self.n_heads, self.head_dim).to(q.dtype).reshape(n, -1)
+        return self.wo(o)
 
 
 class DeepseekV4VisionMLP(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, use_fused: bool = False):
         super().__init__()
+        self.use_fused = use_fused
         self.w1 = nn.Linear(config.vision_dim, 2 * config.vision_inter_dim, bias=False)
         self.w2 = nn.Linear(config.vision_inter_dim, config.vision_dim, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_fused:
+            return self.w2(torch_npu.npu_swiglu(self.w1(x), dim=-1))
         gate, up = self.w1(x).chunk(2, dim=-1)
         return self.w2(F.silu(gate) * up)
 
 
 class DeepseekV4VisionBlock(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, use_fused: bool = False):
         super().__init__()
-        self.norm1 = DeepseekV4RMSNorm(config.vision_dim)
-        self.attn = DeepseekV4VisionAttention(config)
-        self.norm2 = DeepseekV4RMSNorm(config.vision_dim)
-        self.mlp = DeepseekV4VisionMLP(config)
+        self.norm1 = DeepseekV4RMSNorm(config.vision_dim, use_fused=use_fused)
+        self.attn = DeepseekV4VisionAttention(config, use_fused=use_fused)
+        self.norm2 = DeepseekV4RMSNorm(config.vision_dim, use_fused=use_fused)
+        self.mlp = DeepseekV4VisionMLP(config, use_fused=use_fused)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         x = x + self.attn(self.norm1(x), cos, sin)
@@ -96,13 +122,15 @@ class DeepseekV4VisionBlock(nn.Module):
 class DeepseekV4ViT(nn.Module):
     """DeepSeek-V4 ViT: full bidirectional attention per image, 2D RoPE."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, use_fused: bool = False):
         super().__init__()
         self.rope_dim = config.vision_dim // config.vision_n_heads // 2
         self.rope_theta = config.vision_rope_theta
         self.patch_embed = DeepseekV4PatchEmbed(config)
-        self.blocks = nn.ModuleList([DeepseekV4VisionBlock(config) for _ in range(config.vision_n_layers)])
-        self.norm = DeepseekV4RMSNorm(config.vision_dim)
+        self.blocks = nn.ModuleList(
+            [DeepseekV4VisionBlock(config, use_fused=use_fused) for _ in range(config.vision_n_layers)]
+        )
+        self.norm = DeepseekV4RMSNorm(config.vision_dim, use_fused=use_fused)
 
     def forward(self, patches: torch.Tensor, n_vit_h: int, n_vit_w: int) -> torch.Tensor:
         x = self.patch_embed(patches)
