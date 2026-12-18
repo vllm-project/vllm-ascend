@@ -96,6 +96,11 @@ def gh(endpoint, *args, payload=None, recover=None):
     response.check_returncode()
 
 
+def bot_user_id():
+    """Return the Actions bot user id: the workflow token is an installation token with no user of its own."""
+    return gh("users/github-actions[bot]")["id"]
+
+
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True)
 
@@ -161,7 +166,7 @@ def post_comment(repo, pr, body, *, reply_to=None):
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     def recover():
-        bot_id = gh("user")["id"]
+        bot_id = bot_user_id()
         matches = [
             comment
             for comment in comments(repo, resource, pr)
@@ -210,6 +215,14 @@ def review_mutation(name, fields, **values):
 
     check = recover if name == "addPullRequestReviewThread" else None
     return gh("graphql", payload={"query": query, "variables": {"input": values}}, recover=check)["data"][name]
+
+
+def try_resolve_thread(thread_id):
+    """Keep publishing the review or waiver if GitHub refuses to close the thread."""
+    try:
+        review_mutation("resolveReviewThread", "thread { id }", threadId=thread_id)
+    except subprocess.CalledProcessError as exc:
+        print(f"::warning::Could not resolve review thread {thread_id}: {exc}", file=sys.stderr)
 
 
 def command_feedback(repo, comment_id, level, title, detail, *, focus=None, summary_title=None, summary=None):
@@ -518,7 +531,7 @@ def waive_findings(repo, pr, comment_url, state, summary_id, targets, actor):
             continue
         reason = targets[f["id"]]
         reply_to_finding(repo, pr, f, f"**Waived by `{actor}`**\n\n{reason}", evidence=reason)
-        review_mutation("resolveReviewThread", "thread { id }", threadId=f["thread_id"])
+        try_resolve_thread(f["thread_id"])
         f.update(status="waived", evidence=reason, waived_by=actor)
 
     round_changes(state, before, f"Waived by {actor}", comment_url)
@@ -617,7 +630,7 @@ def authorize(repo, event):
         return
 
     if command in ("/review clean", "/ai-review-clean"):
-        bot_id = gh("user")["id"]
+        bot_id = bot_user_id()
         issue_count, review_count = clean_review_comments(repo, pr, labels, bot_id)
         command_feedback(
             repo,
@@ -640,7 +653,7 @@ def authorize(repo, event):
         return
 
     if command in ("/review waive", "/ai-review-waive"):
-        summary_id, state, _ = load_state(repo, pr, gh("user")["id"])
+        summary_id, state, _ = load_state(repo, pr, bot_user_id())
         try:
             targets = waiver_targets(comment["body"].strip(), state["findings"])
         except ValueError as exc:
@@ -2599,7 +2612,7 @@ def publish_round(repo, pull, state, summary_id, comment_url, result, manifest, 
         evidence = updates_by_id[fid]["evidence"] if fid in updates_by_id else None
         dump_json(out / f"{fid}-reply.json", reply_to_finding(repo, pr, f, body, evidence=evidence))
         if f["status"] == "resolved" and previous[fid][0] != "resolved":
-            review_mutation("resolveReviewThread", "thread { id }", threadId=f["thread_id"])
+            try_resolve_thread(f["thread_id"])
 
     return save_summary(repo, pr, state, summary_id, artifact=out / "summary.json")
 
@@ -2690,7 +2703,7 @@ def review(repo, request, event, workspace, output):
     summary_id = None
     labels = {label["name"] for label in pull["labels"]}
     try:
-        bot_id = gh("user")["id"]
+        bot_id = bot_user_id()
         if command in ("/review restart", "/ai-review-restart"):
             summary_id, state, threads = None, empty_state(), []
         else:

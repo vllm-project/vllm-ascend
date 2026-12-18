@@ -69,7 +69,6 @@ def test_strided_paged_flash_attn_matches_golden(dtype, window, layout, causal, 
     rejected = torch.tensor([0, 2, 0], dtype=torch.int32, device=device)
     mask = torch.triu(torch.ones(2048, 2048, dtype=torch.int8, device=device), diagonal=1)
     builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
-    builder.use_pcp = False
     builder.model_config = SimpleNamespace(runner_type="draft")
     builder.num_heads, builder.num_kv_heads, builder.head_size = 8, 1, physical_dim
     builder.sliding_window, builder.layout_kv = window, layout
@@ -78,6 +77,7 @@ def test_strided_paged_flash_attn_matches_golden(dtype, window, layout, causal, 
         get_splitfuse_attn_mask=lambda: mask,
     )
     common = SimpleNamespace(
+        pcp_partitioned=False,
         num_reqs=3,
         num_actual_tokens=query.shape[0],
         query_start_loc=torch.tensor([0, 6, 12, 12], dtype=torch.int32, device=device),
@@ -128,7 +128,6 @@ def test_pcp_prefill_matches_unsharded_golden():
 
     mask = torch.triu(torch.ones(2048, 2048, dtype=torch.int8, device=device), diagonal=1)
     builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
-    builder.use_pcp = True
     builder.pcp_size = 2
     builder.decode_threshold = 1
     builder.model_config = SimpleNamespace(runner_type="draft")
@@ -149,7 +148,7 @@ def test_pcp_prefill_matches_unsharded_golden():
     slots = history_len + order
     starts = torch.tensor([0, 6, 12], dtype=torch.int32)
     common = SimpleNamespace(
-        pcp_context=object(),
+        pcp_partitioned=True,
         num_reqs=2,
         num_actual_tokens=12,
         query_start_loc_cpu=starts,
@@ -164,7 +163,7 @@ def test_pcp_prefill_matches_unsharded_golden():
     for indices, lengths in zip(order.chunk(2), ([6, 24], [12, 18]), strict=True):
         common.seq_lens = history_len + torch.tensor(lengths, dtype=torch.int32, device=device)
         metadata = builder.build(0, common)
-        assert metadata.uses_pcp_sharded_layout and metadata.pcp_local_num_input_tokens == 12
+        assert metadata.pcp_partitioned and metadata.pcp_local_num_input_tokens == 12
         assert metadata.slot_mapping is slots
         local_q = query[indices]
         output[indices] = impl.forward_impl(local_q, None, None, (key, value), metadata, torch.empty_like(local_q))
