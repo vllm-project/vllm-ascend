@@ -16,7 +16,9 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
 class AscendErgoAttention(ErgoAttention):
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, positions: torch.Tensor, x: torch.Tensor, sequence_parallel: bool = False) -> torch.Tensor:
+        if sequence_parallel:
+            raise NotImplementedError("Ascend Ergo does not support sequence-parallel attention.")
         qkv, _ = self.wqkv(x)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q = self.q_norm(q.reshape(-1, self.wqkv.num_heads, self.head_dim).float())
@@ -68,6 +70,10 @@ def _residual_norm(
 ergo_model.ErgoAttention = AscendErgoAttention
 ergo_model.ErgoMoE = AscendErgoMoE
 ergo_model.residual_norm = _residual_norm
+if hasattr(ergo_model, "allreduce_residual_norm"):
+    from vllm.models.ergo.nvidia.ops import allreduce_norm
+
+    allreduce_norm.residual_norm = _residual_norm
 
 
 class AscendErgoForCausalLM(ergo_model.ErgoForCausalLM):

@@ -24,7 +24,6 @@ from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
-from vllm.model_executor.layers.fused_moe.post_expert_norm import fused_post_expert_finalize
 
 from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
@@ -203,6 +202,8 @@ class MoECommMethod(ABC):
                 combine_metadata=combine_metadata,
             )
         else:
+            from vllm.model_executor.layers.fused_moe.post_expert_norm import fused_post_expert_finalize
+
             assert isinstance(combine_metadata, MoEAllGatherCombineMetadata)
             assert not fused_experts_input.routing.apply_router_weight_on_input
             ids = fused_experts_input.topk_ids
