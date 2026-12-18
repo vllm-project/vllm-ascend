@@ -159,7 +159,7 @@ class MemcacheStoreLayoutIO:
             else:
                 gvas = []
             if not writing and keys:
-                infos = self.backend.batch_get_key_info(keys, for_load=True)
+                infos = self.backend.batch_get_key_info(keys)
                 if len(infos) != len(plans) or any(
                     info is None or info.size() != plan.size for info, plan in zip(infos, plans, strict=True)
                 ):

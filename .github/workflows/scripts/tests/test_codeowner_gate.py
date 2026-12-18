@@ -699,6 +699,19 @@ class TestGetIgnoreSpec:
             "",
         )
 
+    def test_two_level_ci_ignore_owner_commands(self, monkeypatch):
+        assert self._run(monkeypatch, [self._comment("/ci ignore-owner docs/a.md docs/b.md")]) == (
+            "paths",
+            ["docs/a.md", "docs/b.md"],
+            "alice",
+        )
+        assert self._run(monkeypatch, [self._comment("/ci ignore-owner")]) == ("all", [], "alice")
+        assert self._run(monkeypatch, [self._comment("/ci ignore-owner clear")]) == ("clear", [], "")
+        assert self._run(
+            monkeypatch,
+            [self._comment("/ignore-owner docs/a.md"), self._comment("/ci ignore-owner clear")],
+        ) == ("clear", [], "")
+
     def test_command_with_prose_below(self, monkeypatch):
         kind, paths, _by = self._run(monkeypatch, [self._comment("/ignore-owner docs/a.md\nsmall docs fix")])
         assert kind == "paths" and paths == ["docs/a.md"]

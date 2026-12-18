@@ -115,6 +115,7 @@ The image tags below are fixed to the release that matches this guide. If your v
     export CONTAINER_NAME=minimax_m31_flash
     export MODEL_DIR="<MINIMAX_M31_FLASH_W8A8_MXFP8_PATH>"
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
+    mkdir -p "$WORK_DIR"
 
     docker run -it --name "$CONTAINER_NAME" \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
@@ -124,7 +125,6 @@ The image tags below are fixed to the release that matches this guide. If your v
         -v /usr/local/sbin:/usr/local/sbin:ro \
         -v /etc/hccn.conf:/etc/hccn.conf:ro \
         -v /etc/hixlep:/etc/hixlep:ro \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
         -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W8A8-MXFP8:ro \
         -v "$WORK_DIR":/workspace \
         -w /workspace "$IMAGE" bash
@@ -540,7 +540,7 @@ The following values match the configurations in the Prefill and Decode scripts 
 | DP × TP × PP | 1 × 4 × 4 | 8 × 4 × 1 across two nodes |
 | Global DP ranks | 0 | D1: 0–3; D2: 4–7 |
 | API port | 19100 | D1: 19200–19203; D2: 19300–19303 |
-| DP RPC port | 16920 | 16920, D1 is the DP master |
+| DP RPC port | Not set (DP size 1) | 16920, D1 is the DP master |
 | KV port | 24000 | 25000 + rank × 32 (D1); 26000 + local rank × 32 (D2) |
 | PP layer partition | 17,15,15,13 | — |
 | max-num-seqs | 16 | 128 per replica |
@@ -3251,7 +3251,7 @@ curl http://{ip}:{port}/v1/chat/completions \
   "messages": [
     {
       "role": "user",
-      "content": "Answer the following multiple choice question. The last line of your response should be of the following format: 'Answer: LETTER' (without quotes) where LETTER is one of ABCD. Think step by step before answering.\n\nA student regrets that he fell asleep during a lecture in electrochemistry, facing the following incomplete statement in a test:\nThermodynamically, oxygen is a …oxidant in basic solutions. Kinetically, oxygen reacts …in acidic solutions.\nWhich combination of weaker/stronger and faster/slower is correct?\n\nA) weaker —faster\nB) stronger —faster\nC) weaker - slower\nD) stronger —slower"
+      "content": "Answer the following multiple choice question. The last line of your response should be of the following format: 'Answer: LETTER' (without quotes) where LETTER is one of ABCD. Think step by step before answering.\n\nA student regrets that he fell asleep during a lecture in electrochemistry, facing the following incomplete statement in a test:\nThermodynamically, oxygen is a …oxidant in basic solutions. Kinetically, oxygen reacts …in acidic solutions.\nWhich combination of weaker/stronger and faster/slower is correct?\n\nA) weaker - faster\nB) stronger - faster\nC) weaker - slower\nD) stronger - slower"
     }
   ],
   "max_tokens": 8000,
@@ -3347,13 +3347,15 @@ curl http://{ip}:{port}/v1/chat/completions \
       ]
     }
   ],
-  "max_tokens": 512,
+  "max_tokens": 2048,
   "temperature": 0
 }
 EOF
 ```
 
 Expected result: HTTP 200 response with a JSON body containing non-empty `choices` and generated text that describes the image and video separately and explains whether they are related.
+
+Reasoning tokens count toward `max_tokens`. If `choices[0].finish_reason` is `"length"` and `choices[0].message.content` is empty or `null`, increase `max_tokens` within the model's context limit and retry.
 
 ## 7 Accuracy Evaluation
 
@@ -3490,6 +3492,6 @@ The scripts in Section 5.3 already include this setting. It changes only the dra
 
 If logs stop progressing or the process exits, inspect the first error in every affected role log. Check that `MODEL_PATH` points to the matching weight variant mounted in Section 4, confirm the expected devices are visible with `npu-smi info`, and compare the actual startup command with the corresponding platform example. For PD communication failures, also recheck `LOCAL_IP`, `NIC_NAME`, and [inter-node connectivity](#32-verify-multi-node-communication). For memory errors, review the context budget and concurrency described in [Section 5](#5-online-service-deployment) and the [out-of-memory FAQ](../../faqs.md#12-how-to-handle-the-out-of-memory-issue).
 
-### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

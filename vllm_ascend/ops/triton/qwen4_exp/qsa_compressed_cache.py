@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.ops.triton.triton_utils import insert_slice
+
 # QSA ratio-4 keys use a NeoX rotary prefix and an unrotated suffix.
 _COMPRESS_RATIO = 4
 _HEAD_DIM = 128
@@ -137,8 +139,16 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
             pooled_lo = (accumulator_lo / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
             pooled_hi = (accumulator_hi / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
             pooled_tail = (accumulator_tail / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
-            sum_sq = tl.sum(pooled_lo * pooled_lo, 0) + tl.sum(pooled_hi * pooled_hi, 0)
-            sum_sq += tl.sum(pooled_tail * pooled_tail, 0)
+            # Match the reference RMSNorm reduction rank and axis for BF16 rounding on A5.
+            pooled = tl.full((1, HEAD_DIM), 0.0, tl.float32)
+            pooled = insert_slice(pooled, pooled_lo[None, :], offsets=(0, 0), sizes=(1, HALF_ROPE), strides=(1, 1))
+            pooled = insert_slice(
+                pooled, pooled_hi[None, :], offsets=(0, HALF_ROPE), sizes=(1, HALF_ROPE), strides=(1, 1)
+            )
+            pooled = insert_slice(
+                pooled, pooled_tail[None, :], offsets=(0, ROPE_DIM), sizes=(1, TAIL_DIM), strides=(1, 1)
+            )
+            sum_sq = tl.sum(pooled * pooled, axis=1)
             scale = tl.rsqrt(sum_sq / HEAD_DIM + norm_eps)
             w_lo, w_hi, w_tail = _load_segments(norm_weight_ptr, 1, HALF_ROPE, TAIL_DIM)
             n_lo = (pooled_lo * scale * (1.0 + w_lo)).to(tl.bfloat16).to(tl.float32)
