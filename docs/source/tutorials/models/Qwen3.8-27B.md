@@ -303,6 +303,10 @@ Before starting the service:
     export HCCL_BUFFSIZE=512
     export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    # Use the flashinfer pre-compiled AOT kernels (required for INT8 KV cache)
+    export FLASHINFER_NPU_JIT_DISABLE=1
+    # Register the flashinfer QFA operator vendors; see the note below for the path
+    export ASCEND_CUSTOM_OPP_PATH=<FLASHINFER_VENDOR_PATH>
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
@@ -353,7 +357,52 @@ Before starting the service:
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
     - `HCCL_OP_EXPANSION_MODE="AIV"` accelerates decode-side small-message collectives; unset it for long-input prefill-heavy workloads, where AIV slows down prefill.
-    - `--kv-cache-dtype int8` enables the C8 INT8 KV cache on Atlas 800I A3 / Atlas 800I A2. It stores the full-attention layers' KV cache as INT8 instead of BF16, roughly doubling the full-attention KV payload capacity and halving the KV bytes read per attention step in those layers. The hybrid model's recurrent-state cache and page padding are unchanged, so the effect on total usable KV capacity and measured bandwidth depends on the workload. This option requires the `Qwen3.8-27B-w8a8c8` weight. Using it with a weight that does not declare the `QK_INT8_DYNAMIC_V_INT8` quant type raises a `ValueError` at startup naming the expected values. The benefit grows with context length, prefix reuse, and decode concurrency; for short-sequence workloads the difference is marginal, and the plain `Qwen3.8-27B-w8a8` weight remains the simpler choice. After startup, verify the C8 path is active by checking the log for `A3 QFA INT8 KV cache attention enabled`.
+    - `--kv-cache-dtype int8` enables the C8 INT8 KV cache on Atlas 800I A3 / Atlas 800I A2. It stores the full-attention layers' KV cache as INT8 instead of BF16, roughly doubling the full-attention KV payload capacity and halving the KV bytes read per attention step in those layers. The hybrid model's recurrent-state cache and page padding are unchanged, so the effect on total usable KV capacity and measured bandwidth depends on the workload. This option requires the `Qwen3.8-27B-w8a8c8` weight. Using it with a weight that does not declare the `QK_INT8_DYNAMIC_V_INT8` quant type raises a `ValueError` at startup naming the expected values. The benefit grows with context length, prefix reuse, and decode concurrency; for short-sequence workloads the difference is marginal, and the plain `Qwen3.8-27B-w8a8` weight avoids the flashinfer environment setup. After startup, verify the C8 path is active by checking the log for `A3 QFA INT8 KV cache attention enabled`.
+    - `FLASHINFER_NPU_JIT_DISABLE` and `ASCEND_CUSTOM_OPP_PATH` configure the `flashinfer` operator package used by the INT8 KV cache path for its attention kernels. `FLASHINFER_NPU_JIT_DISABLE=1` selects the pre-compiled AOT kernels (the JIT path currently fails to register the main operator's tiling function); `ASCEND_CUSTOM_OPP_PATH` registers the QFA operator vendor directories. Both must be set **before** the service starts — CANN reads `ASCEND_CUSTOM_OPP_PATH` only once, at the first NPU call in the process. The vendor path contains a build hash that changes with every flashinfer wheel release; see the note below for a script that resolves it automatically. If these variables are missing or stale, the service fails with error 561002 or 107000/161001 — see the [FAQ](#flashinfer-env-faq).
+
+    ???+ note "Flashinfer operator vendor path setup"
+
+        **What the path is**: The flashinfer wheel stores each operator's compiled binaries inside the installed Python package, under `data/op_packages/`. CANN loads custom operators only from directories registered in `ASCEND_CUSTOM_OPP_PATH` — for the INT8 KV cache, you need the vendor directories of two operators: `quant_flash_attn` (the INT8 attention kernel) and `quant_flash_attn_metadata` (the per-step plan generator). Each vendor directory sits inside its operator package at `packages/vendors/<operator_name>`.
+
+        **How to locate it manually**: Find the flashinfer installation directory (typically under `site-packages/flashinfer/`), then look inside `data/op_packages/` — each subdirectory there is one operator package, named by a build hash. Each package's `manifest.json` declares its `kernel_id`, which ends with the target SoC (e.g., `Ascend910C` on A3, `Ascend910B` on A2). Match the two operator names below (the SoC suffix varies by hardware) and note their vendor paths:
+
+        - `ascendc/attention/quant_flash_attn/native/<soc>` → the INT8 attention kernel
+        - `ascendc/attention/quant_flash_attn_metadata/native/<soc>` → the per-step plan generator
+
+        Join the two vendor paths with a colon and export the result:
+
+        ```bash
+        export ASCEND_CUSTOM_OPP_PATH=/path/to/vendor_a:/path/to/vendor_b
+        ```
+
+        **Why the path is not a fixed value**: The build hash in the package directory name changes with every flashinfer wheel release. A hard-coded path breaks after any `pip install --upgrade flashinfer*` — the old directory is removed and CANN cannot find the operators (error 561002 or 107000).
+
+        **Reference script** (optional): The following command automates the discovery above for a standard pip installation and exports the result. It is a convenience example, not a guaranteed interface — if your flashinfer package is installed in a non-standard location or uses a different internal layout, the script may fail. The script aborts with an error unless it finds exactly one vendor path per operator, and the error names the affected operator: no match means a missing or non-standard installation, and multiple matches mean flashinfer wheels for several SoCs are installed — uninstall the wheel that does not match this machine. The trailing `echo` shows what was exported — it must print two colon-joined vendor paths; otherwise, fall back to the manual steps described above.
+
+        ```bash
+        export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
+        import json
+        from flashinfer._resources import data_root
+        prefixes=('ascendc/attention/quant_flash_attn/native/',
+                  'ascendc/attention/quant_flash_attn_metadata/native/')
+        matched={p: [] for p in prefixes}
+        for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
+            kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
+            for p in prefixes:
+                if kid.startswith(p):
+                    pkg=json.loads((m.parent/'op-package.json').read_text())
+                    matched[p].append(str(m.parent/pkg['vendor_path']))
+        for p, vs in matched.items():
+            if len(vs) != 1:
+                if not vs:
+                    reason='the operator package is missing (non-standard flashinfer wheel?)'
+                else:
+                    reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
+                raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
+                                 % (p, len(vs), ', '.join(vs) or 'none', reason))
+        print(':'.join(v[0] for v in matched.values()))")
+        echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
+        ```
 
 === "Atlas 300I Duo"
 
@@ -450,6 +499,10 @@ MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8c8
 export ASCEND_RT_VISIBLE_DEVICES=8,9
 export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
 export OMP_NUM_THREADS=1
+# Use the flashinfer pre-compiled AOT kernels (required for INT8 KV cache)
+export FLASHINFER_NPU_JIT_DISABLE=1
+# Register the flashinfer QFA operator vendors; see the section 5.1 note for the path
+export ASCEND_CUSTOM_OPP_PATH=<FLASHINFER_VENDOR_PATH>
 sysctl -w vm.swappiness=0 || true
 sysctl -w kernel.numa_balancing=0 || true
 sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
@@ -527,6 +580,10 @@ MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"
 export ASCEND_RT_VISIBLE_DEVICES=14,15
 export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
 export OMP_NUM_THREADS=1
+# Use the flashinfer pre-compiled AOT kernels (required for INT8 KV cache)
+export FLASHINFER_NPU_JIT_DISABLE=1
+# Register the flashinfer QFA operator vendors; see the section 5.1 note for the path
+export ASCEND_CUSTOM_OPP_PATH=<FLASHINFER_VENDOR_PATH>
 sysctl -w vm.swappiness=0 || true
 sysctl -w kernel.numa_balancing=0 || true
 sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
@@ -604,6 +661,7 @@ The P:D group ratio and the parameter values in the two scripts should be adapte
 
 - P and D must use the same `Qwen3.8-27B-w8a8c8` checkpoint revision, tokenizer, quantization metadata, and `--kv-cache-dtype int8`.
 - `VLLM_KV_CACHE_LAYOUT=HND` selects the HND KV layout required by the Mooncake KV transfer when the cache uses the C8 INT8 layout; set it on both roles.
+- The FlashInfer environment variables follow the same rules as section 5.1: set `FLASHINFER_NPU_JIT_DISABLE=1` and resolve `ASCEND_CUSTOM_OPP_PATH` from the flashinfer wheel in each worker shell before launch.
 - `--distributed-executor-backend mp` runs the local workers as separate processes, and `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled: it manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
 
 - The P:D group ratio follows the workload. Workloads dominated by long, uncached inputs (e.g., long-context summarization over unique documents) need more Prefill groups; workloads with a high prefix-cache hit rate spend most wall time in decode and shift capacity toward Decode (e.g., 1P2D).
@@ -950,3 +1008,23 @@ For common environment, installation, and general parameter issues, refer to the
 ### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### Why Do I Need to Set `FLASHINFER_NPU_JIT_DISABLE` and `ASCEND_CUSTOM_OPP_PATH` for the INT8 KV Cache? {: #flashinfer-env-faq }
+
+The INT8 KV cache path (QFA, quant_mode=12) uses the `flashinfer` operator package for its attention kernels. This package ships as a pip wheel with pre-compiled AOT (ahead-of-time) operator binaries, but CANN only loads custom operators from directories registered in `ASCEND_CUSTOM_OPP_PATH`, and it reads this variable exactly once — at the first NPU call in the process. Setting the variables after the service has started has no effect.
+
+Two constraints follow:
+
+1. The vendor directories inside the wheel are addressed by a **content-addressed path** (a build hash that changes with every wheel release). The discovery script in the [deployment section](#5-online-service-deployment) finds the correct path dynamically. After upgrading the flashinfer wheel, re-run the discovery — the old path points to a directory that no longer exists.
+
+2. The JIT compilation path (used when `FLASHINFER_NPU_JIT_DISABLE` is unset) currently fails to register the main operator's tiling function, so the pre-compiled AOT path is required until this is fixed upstream.
+
+**Common failure symptoms** when these variables are missing:
+
+| Error code | Meaning |
+|---|---|
+| 561002 (tiling function does not exist) | `ASCEND_CUSTOM_OPP_PATH` not set, or points to a stale vendor path from a previous wheel version |
+| 107000 (kernel function query failed) | `ASCEND_CUSTOM_OPP_PATH` not set, or set to a path from a different wheel build |
+| 161001 (SoC verification failed / operator package not installed) | Same as 107000 |
+
+**Future resolution**: this is a deployment-only requirement. The flashinfer package team is working on automatic vendor registration at import time, which would remove both environment variables. Once that lands, the INT8 KV cache will work with zero additional configuration — the same as the MXFP8 path on 950 series. Until then, the two variables and the discovery script above are the complete setup procedure.
