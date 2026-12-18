@@ -8,7 +8,7 @@ meta:
   provider: "Qwen"
   description: "Qwen3-VL-32B-Instruct on Ascend — A3 BF16 image-text serving verified with vLLM Ascend 0.23.0 (TP2)."
   date_added: "2026-10-19"
-  date_updated: "2026-12-09"
+  date_updated: "2026-12-18"
   tasks:
     - multimodal
   performance_headline: "A3 BF16 image-text serving for Qwen3-VL-32B-Instruct (TP2)"
@@ -22,6 +22,7 @@ meta:
 model:
   model_id: "Qwen/Qwen3-VL-32B-Instruct"
   min_vllm_version: "0.23.0"
+  rust_frontend: unsupported
   install:
     docker:
       command: "docker pull quay.io/ascend/vllm-ascend:v0.23.0-a3"
@@ -45,10 +46,10 @@ model:
   base_env:
     HCCL_OP_EXPANSION_MODE: "AIV"
     PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
-    VLLM_USE_MODELSCOPE: "True"
 
 variants:
   default:
+    hub: modelscope
     precision: bf16
     vram_minimum_gb: 77  # schema total ceil(32*2*1.2); not per-die
     description: "BF16 Qwen3-VL-32B-Instruct TP=2 on Ascend 910C"
@@ -64,6 +65,8 @@ compatible_strategies:
 
 guide: |
   ## Overview
+
+  The pinned v0.23.0-a3 image has no Rust frontend (rust_frontend: unsupported).
 
   context_length is the model card value (256k). Lab smoke uses
   --max-model-len 4096 for A3 TP2 headroom; raise it for real
