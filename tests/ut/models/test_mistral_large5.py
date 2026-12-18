@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 from vllm.config import CacheConfig, CompilationConfig, CompilationMode, CUDAGraphMode, ParallelConfig
-
 from vllm_ascend.models.mistral_large5.config import NanoConfig
 from vllm_ascend.models.mistral_large5.gdp_metadata import NanoGDPMetadataBuilder
 from vllm_ascend.models.mistral_large5.ops import (
@@ -22,6 +22,15 @@ from vllm_ascend.models.mistral_large5.ops import (
 
 
 class TestMistral5Nano(unittest.TestCase):
+    def _require_upstream_gdp(self):
+        name = "vllm.models.mistral.mistral_large5.nvidia.gdp"
+        try:
+            return import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name and (exc.name == name or name.startswith(f"{exc.name}.")):
+                self.skipTest("requires vLLM's Mistral Large 5 implementation")
+            raise
+
     def test_dense_mqa_stops_at_indexer_budget(self):
         quant = {"quant_method": "mistral_large5", "mxfp8_linears": True}
         text = SimpleNamespace(
@@ -126,6 +135,102 @@ class TestMistral5Nano(unittest.TestCase):
         torch.testing.assert_close(final, expected.float())
         torch.testing.assert_close(output, readout.float())
 
+    def test_gdp_prefill_hands_off_both_caches_to_decode(self):
+        gdp = self._require_upstream_gdp()
+        from vllm_ascend.models.mistral_large5 import attention
+
+        # Run the adapter around a CPU reference for the device recurrence.
+        # Asymmetric dimensions make a missing state transpose observable.
+        def chunk_reference(q, k, v, g, beta, *, initial_state, cu_seqlens, prebuilt_meta, **kwargs):
+            self.assertTrue(kwargs["output_final_state"])
+            self.assertTrue(kwargs["use_qk_l2norm_in_kernel"])
+            self.assertEqual(cu_seqlens.tolist(), [0, 66])
+            self.assertEqual(prebuilt_meta.chunk_indices_chunk64.tolist(), [[0, 0], [0, 1]])
+            state = initial_state
+            outputs = []
+            for step in range(q.size(1)):
+                key = k[:, step].double()
+                key = key / (key.square().sum(-1, keepdim=True) + 1e-6).sqrt()
+                state = state * g[:, step].double().exp()[..., None, None]
+                error = v[:, step] - (key.unsqueeze(-2) @ state).squeeze(-2)
+                state = state + key.unsqueeze(-1) * (error * beta[:, step, :, None]).unsqueeze(-2)
+                query = q[:, step].double()
+                query = query / (query.square().sum(-1, keepdim=True) + 1e-6).sqrt()
+                outputs.append(((query.unsqueeze(-2) @ state).squeeze(-2) / q.size(-1) ** 0.5).to(q.dtype))
+            return torch.stack(outputs, dim=1), state.float()
+
+        gen = torch.Generator().manual_seed(21)
+        hidden = torch.randn(23, 22, generator=gen)
+        weight = torch.randn(22, 4, generator=gen) / 4
+        conv_cache = torch.full((2, 22, 3), 5.0)
+        state_cache = torch.full((2, 1, 2, 4), 5.0)
+        cfg = SimpleNamespace(
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+            scheduler_config=SimpleNamespace(max_num_seqs=1),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_num_value_heads=1)),
+        )
+        layer = SimpleNamespace(
+            num_householder=3,
+            local_k_heads=1,
+            local_v_heads=1,
+            head_k_dim=4,
+            head_v_dim=2,
+            q_dim=4,
+            k_dim=12,
+            v_dim=6,
+            output_dim=2,
+            tp_size=1,
+            vllm_config=cfg,
+            conv1d=SimpleNamespace(weight=weight),
+            kv_cache=(conv_cache, state_cache),
+            get_state_dtype=lambda: (torch.float32, torch.float32),
+            wqkv_gate=lambda x: (F.pad(x, (0, 2)), None),
+            w_decay_beta=lambda x: (x[:, :4], None),
+            _gates=lambda decay, beta: (-decay.abs(), beta.sigmoid() * 0.5),
+            o_norm=lambda x, gate: x,
+            o_proj=lambda x: (x, None),
+        )
+        for name in ("_project", "_prefill", "_profile_prefill"):
+            setattr(layer, name, getattr(attention.NanoGDP, name).__get__(layer))
+        for name in ("_split_qkv", "_beta_logits"):
+            setattr(layer, name, getattr(gdp.MistralGDPAttention, name).__get__(layer))
+        layer._conv_state_and_weight = lambda: (conv_cache, weight)
+        prefill_offsets = torch.tensor([0, 66], dtype=torch.int32)
+        prefill = SimpleNamespace(
+            chunk=SimpleNamespace(cu_seqlens_host=(0, 22)),
+            step_offsets=prefill_offsets,
+            step_chunks=SimpleNamespace(chunk_indices_chunk64=torch.tensor([[0, 0], [0, 1]])),
+        )
+
+        def run(start, end, slot, prompt=False):
+            layer._metadata = lambda: SimpleNamespace(
+                num_decodes=int(not prompt),
+                num_decode_tokens=int(not prompt),
+                num_actual_tokens=end - start,
+                num_prefills=int(prompt),
+                non_spec_query_start_loc=torch.tensor([0, end - start]),
+                non_spec_state_indices_tensor=torch.tensor([slot]),
+                non_spec_prefill_metadata=prefill,
+            )
+            return attention.NanoGDP.forward(layer, torch.arange(start, end), hidden[start:end])
+
+        with patch.object(attention, "chunk_gated_delta_rule", chunk_reference):
+            prompt_output = run(0, 22, 0, prompt=True)
+            next_output = run(22, 23, 0)
+            token_outputs = torch.cat([run(i, i + 1, 1) for i in range(23)])
+            torch.testing.assert_close(prompt_output, token_outputs[:-1])
+            torch.testing.assert_close(next_output, token_outputs[-1:])
+            torch.testing.assert_close(conv_cache[0], conv_cache[1])
+            torch.testing.assert_close(state_cache[0], state_cache[1])
+
+            before = (conv_cache.clone(), state_cache.clone())
+            layer._metadata = lambda: None
+            with patch.object(attention, "get_forward_context", return_value=SimpleNamespace(attn_metadata=None)):
+                profiled = attention.NanoGDP.forward(layer, torch.arange(22), hidden[:22])
+            torch.testing.assert_close(profiled, prompt_output)
+            torch.testing.assert_close((conv_cache, state_cache), before)
+
     def test_decode_writeback_skips_null_and_empty_rows(self):
         def copy_rows(cache, packed, indices, starts, packed_indices, *, write_back):
             self.assertTrue(write_back)
@@ -163,6 +268,53 @@ class TestMistral5Nano(unittest.TestCase):
             torch.testing.assert_close(torch.cat(shards, axis), expected.T.bfloat16(), rtol=0, atol=0)
         with self.assertRaisesRegex(ValueError, "scale group"):
             copy_expert_shard(scales, "w2", 0, 8)
+
+    def test_expert_loader_bounds_pending_shards_for_unpaired_input(self):
+        self._require_upstream_gdp()
+        from vllm_ascend.models.mistral_large5 import model
+
+        params = {f"layer.experts.{p}": torch.zeros(2, 32, 2, dtype=torch.bfloat16) for p in ("w1", "w2")}
+        loader = SimpleNamespace(
+            config=SimpleNamespace(hybrid_layer_pattern=""),
+            num_moe_layers=1,
+            num_routed_experts=2,
+            named_parameters=params.items,
+            named_modules=lambda: (),
+            _packed_weights_mapper=lambda: None,
+        )
+
+        def checkpoint(first, second):
+            weight = torch.empty(2, 16, dtype=torch.uint8)
+            scale = torch.empty(2, 1, dtype=torch.uint8)
+            for leaf in (first, second):
+                if leaf == second:
+                    # The first shard fits the host budget. The remaining
+                    # unmatched tensors are staged in their BF16 destinations.
+                    self.assertFalse(params["layer.experts.w1"][0].any())
+                    self.assertTrue(params["layer.experts.w2"][0].any())
+                for i in range(2):
+                    for projection in ("w1", "w2"):
+                        name = f"layer.experts.{i}.{projection}.{leaf}"
+                        yield name, weight.fill_(0x21 + i) if leaf == "weight" else scale.fill_(127 + i)
+
+        with (
+            patch.object(model, "blocks_of_sublayers", return_value=None),
+            patch.object(model, "map_ml5_weight_name", side_effect=lambda name, _: name),
+            patch.object(model, "get_tensor_model_parallel_rank", return_value=0),
+            patch.object(model, "get_tensor_model_parallel_world_size", return_value=1),
+        ):
+            for first, second in (("weight", "weight_scale"), ("weight_scale", "weight")):
+                for target in params.values():
+                    target.zero_()
+                with (
+                    self.subTest(first=first),
+                    patch.object(model, "_MAX_PENDING_EXPERT_BYTES", 32 if first == "weight" else 2),
+                ):
+                    loaded = model.AscendNanoForCausalLM.load_weights(loader, checkpoint(first, second))
+                    self.assertEqual(loaded, set(params))
+                    expected = torch.tensor([[0.5, 1.0] * 16, [2.0, 2.0] * 16]).bfloat16()
+                    for target in params.values():
+                        torch.testing.assert_close(target, expected[:, :, None].expand_as(target), rtol=0, atol=0)
 
     def test_routing_restores_order_with_padding_and_unused_experts(self):
         x = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])

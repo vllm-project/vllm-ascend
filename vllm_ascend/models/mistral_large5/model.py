@@ -29,6 +29,8 @@ from .attention import NanoGDP, NanoMQA
 from .moe import NanoFFN, NanoMoE
 from .ops import copy_expert_shard, dequantize_expert_shard
 
+_MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
+
 
 class NanoBlock(nn.Module):
     def __init__(self, vllm_config, spec, prefix):
@@ -130,10 +132,12 @@ class AscendNanoForCausalLM(MistralLarge5ForCausalLM):
         rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
         loaded_experts = set()
-        pending: dict[tuple[str, int], dict[str, torch.Tensor]] = {}
+        pending: dict[tuple[str, int], tuple[str, torch.Tensor | torch.Size]] = {}
+        pending_bytes = 0
         params = dict(self.named_parameters())
 
         def text_weights():
+            nonlocal pending_bytes
             seen = set()
             for raw_name, tensor in weights:
                 name = map_ml5_weight_name(raw_name, blocks)
@@ -155,18 +159,39 @@ class AscendNanoForCausalLM(MistralLarge5ForCausalLM):
                 if not 0 <= index < self.num_routed_experts:
                     raise ValueError(f"Invalid expert index in {raw_name}")
                 key = (destination, index)
-                pair = pending.setdefault(key, {})
-                if key in loaded_experts or leaf in pair or leaf not in ("weight", "weight_scale"):
+                previous = pending.get(key)
+                if (
+                    key in loaded_experts
+                    or leaf not in ("weight", "weight_scale")
+                    or (previous and previous[0] == leaf)
+                ):
                     raise ValueError(f"Unexpected or duplicate expert tensor {raw_name}")
-                pair[leaf] = copy_expert_shard(tensor, projection, rank, tp_size)
-                if len(pair) == 2:
-                    shard = dequantize_expert_shard(pair["weight"], pair["weight_scale"])
-                    target = params[destination][index]
-                    if target.shape != shard.shape:
-                        raise ValueError(f"Unexpected shape for {raw_name}: {shard.shape}")
-                    target.copy_(shard)
-                    loaded_experts.add(key)
-                    del pending[key]
+                shard = copy_expert_shard(tensor, projection, rank, tp_size)
+                target = params[destination][index]
+                rows, packed_cols = shard.shape
+                expanded_cols = packed_cols * (2 if leaf == "weight" else 32)
+                if target.shape != (expanded_cols, rows):
+                    raise ValueError(f"Unexpected {leaf} shape for {raw_name}: {shard.shape}")
+
+                if previous is None:
+                    if pending_bytes + shard.nbytes <= _MAX_PENDING_EXPERT_BYTES:
+                        pending[key] = (leaf, shard)
+                        pending_bytes += shard.nbytes
+                    else:
+                        # The final BF16 parameter already owns storage for this
+                        # projection. BF16 represents every packed byte exactly.
+                        target.view(-1)[: shard.numel()].copy_(shard.view(-1))
+                        pending[key] = (leaf, shard.shape)
+                    continue
+
+                _, other = pending.pop(key)
+                if isinstance(other, torch.Size):
+                    other = target.view(-1)[: other.numel()].to(device="cpu", dtype=torch.uint8).view(other)
+                else:
+                    pending_bytes -= other.nbytes
+                weight, scale = (shard, other) if leaf == "weight" else (other, shard)
+                target.copy_(dequantize_expert_shard(weight, scale))
+                loaded_experts.add(key)
 
         loaded = AutoWeightsLoader(self).load_weights(text_weights(), mapper=self._packed_weights_mapper())
         expected = self.num_moe_layers * self.num_routed_experts * 2

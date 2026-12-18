@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+from itertools import accumulate
+
 import torch
 from torch import nn
 from vllm.config import CUDAGraphMode
@@ -10,10 +12,10 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp import (  # type: ignore[impo
     MistralGDPAttention,
     _expand_householder_updates,
 )
-
+from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
-from .gdp_metadata import NanoGDPBackend, NanoGDPPrefillMetadata
+from .gdp_metadata import NanoGDPBackend
 from .ops import batch_causal_conv, gdp_decode, write_decode_states
 
 
@@ -35,7 +37,7 @@ class NanoGDP(MistralGDPAttention):
             spec, {"q": self.q_dim // self.tp_size, "k": self.k_dim // self.tp_size, "v": self.v_dim // self.tp_size}
         )
 
-    def _prefill(self, q, k, v, decay, beta, initial_state, prefill: NanoGDPPrefillMetadata):
+    def _prefill(self, q, k, v, decay, beta, initial_state, step_offsets, step_chunks):
         q, k, v, decay, beta = _expand_householder_updates(q, k, v, decay, beta)
         output, state = chunk_gated_delta_rule(
             q=q,
@@ -45,19 +47,53 @@ class NanoGDP(MistralGDPAttention):
             beta=beta,
             initial_state=initial_state.transpose(-1, -2).contiguous(),
             output_final_state=True,
-            cu_seqlens=prefill.step_offsets,
-            prebuilt_meta=prefill.step_chunks,
+            cu_seqlens=step_offsets,
+            prebuilt_meta=step_chunks,
             use_qk_l2norm_in_kernel=True,
         )
         return output[0, self.num_householder - 1 :: self.num_householder], state.transpose(-1, -2)
+
+    def _project(self, hidden_states):
+        projected, _ = self.wqkv_gate(hidden_states)
+        mixed, gate = projected.split(
+            [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, self.output_dim // self.tp_size], dim=-1
+        )
+        decay_beta, _ = self.w_decay_beta(hidden_states)
+        decay, beta = decay_beta.split([self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1)
+        decay, beta = self._gates(decay, self._beta_logits(beta))
+        return mixed, gate, decay, beta
+
+    def _profile_prefill(self, hidden_states):
+        # The memory profile has no bound cache or request metadata. Use the
+        # full token budget and scratch state for a batch of synthetic prefills.
+        num_tokens = hidden_states.size(0)
+        num_reqs = min(num_tokens, self.vllm_config.scheduler_config.max_num_seqs)
+        lengths = [num_tokens]
+        if num_reqs > 1:
+            longest = min(self.vllm_config.model_config.max_model_len, num_tokens - num_reqs + 1)
+            lengths[0] = longest
+            length, extra = divmod(num_tokens - longest, num_reqs - 1)
+            lengths.extend(length + (i < extra) for i in range(num_reqs - 1))
+        offsets = tuple(accumulate(lengths, initial=0))
+        steps_cpu = torch.tensor(offsets, device="cpu", dtype=torch.int32) * self.num_householder
+        step_chunks = _build_non_spec_chunked_prefill_metadata(self, steps_cpu, hidden_states.device)
+        step_offsets = steps_cpu.to(hidden_states.device)
+        mixed, gate, decay, beta = self._project(hidden_states)
+        weight = self.conv1d.weight
+        conv_dtype, state_dtype = self.get_state_dtype()
+        history = mixed.new_zeros((num_reqs, mixed.size(1), weight.size(1) - 1), dtype=conv_dtype)
+        state = mixed.new_zeros((num_reqs, self.local_v_heads, self.head_v_dim, self.head_k_dim), dtype=state_dtype)
+        q, k, v = self._split_qkv(batch_causal_conv(mixed, history, weight, 0, offsets))
+        output, _ = self._prefill(q, k, v, decay, beta, state, step_offsets, step_chunks)
+        output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
+        return output
 
     def forward(self, positions, hidden_states):
         metadata = self._metadata()
         if metadata is None:
             if get_forward_context().attn_metadata is not None:
                 raise RuntimeError(f"Missing GDP attention metadata for {self.prefix}")
-            # Memory profiling runs before the worker has bound the state cache.
-            return torch.zeros_like(hidden_states)
+            return self._profile_prefill(hidden_states) if hidden_states.size(0) else torch.zeros_like(hidden_states)
 
         num_decodes = metadata.num_decodes
         if metadata.num_decode_tokens != num_decodes:
@@ -67,13 +103,7 @@ class NanoGDP(MistralGDPAttention):
         offsets = metadata.non_spec_query_start_loc
         slots = metadata.non_spec_state_indices_tensor[: offsets.numel() - 1].long()
         num_tokens = metadata.num_actual_tokens
-        projected, _ = self.wqkv_gate(hidden_states[:num_tokens])
-        mixed, gate = projected.split(
-            [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, self.output_dim // self.tp_size], dim=-1
-        )
-        decay_beta, _ = self.w_decay_beta(hidden_states[:num_tokens])
-        decay, beta = decay_beta.split([self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1)
-        decay, beta = self._gates(decay, self._beta_logits(beta))
+        mixed, gate, decay, beta = self._project(hidden_states[:num_tokens])
 
         conv_cache, weight = self._conv_state_and_weight()
         state_cache = self.kv_cache[1]
@@ -95,7 +125,14 @@ class NanoGDP(MistralGDPAttention):
         if metadata.num_prefills:
             rows = slice(num_decodes, None)
             output[rows], state[rows] = self._prefill(
-                q[rows], k[rows], v[rows], decay[rows], beta[rows], state[rows], prefill
+                q[rows],
+                k[rows],
+                v[rows],
+                decay[rows],
+                beta[rows],
+                state[rows],
+                prefill.step_offsets,
+                prefill.step_chunks,
             )
         # Use the same masked stores during graph warmup, which runs in eager mode.
         if (
