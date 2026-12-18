@@ -220,7 +220,8 @@ class RuntimeGuardDumpMixin:
         # Prefer the dump_root frozen on the job at arm time so request_info,
         # shards, and skip markers for one arm stay under a single tree when
         # dump_dir is hot-reloaded between arm and drain. Fall back to the
-        # live config for older jobs that omit the field.
+        # live config for older jobs that omit the field. Jobs carry the value
+        # as a ``str`` (see ``_queue_kv_dumps``); the live config returns ``Path``.
         live_dump_root = Path(self.runtime_config.dump_root())
         rank_tag = dump_rank_tag(self.runner)
         store = RequestGuardStore.get()

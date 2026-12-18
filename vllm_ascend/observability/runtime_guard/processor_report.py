@@ -121,7 +121,9 @@ class RuntimeGuardReportMixin:
             )
 
         # Same arm-time dump_root freeze as ``_queue_kv_dumps`` (auto path).
-        dump_root = cfg.dump_root()
+        # Local path: each rank freezes its own value (no job broadcast), as a
+        # ``str`` so the job payload keeps the same shape as the auto path.
+        dump_root = str(cfg.dump_root())
         jobs = [
             {
                 "req_id": str(req_id),

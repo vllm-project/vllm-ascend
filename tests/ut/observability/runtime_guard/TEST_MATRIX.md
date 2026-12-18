@@ -92,6 +92,7 @@ Throughput / µs budgets need Ascend hardware and are not gated here.
 | — | — | Due-broadcast `wave_idx` / cpu_group | Receiver mismatch → `RuntimeError`; wraparound mod 2^24 matches; missing `cpu_group` raises (`test_dist.py`) |
 | V21* | — | default-path merge | Missing JSON keys fall back to `_DEFAULTS` |
 | V23* | — | dump_root / ReportWriter dump_dir | JSON / startup seed / provider |
+| V23e | — | Arm-time dump_root | Drain (shards + skip markers) lands under the `dump_root` frozen on the job, not the live config; the job carries it as `str` (`test_dump_kv_job_freezes_dump_root_as_str`) |
 | V25* | — | rank gate TP0-only | last PP + TP0 detect; leftover exec_scope / detector_placement ignored |
 
 Related behavior contracts changed by the review fixes (mirrored in old UTs):

@@ -1436,6 +1436,51 @@ def test_dump_kv_arms_when_request_finished_stamps_flag(tmp_path):
         RequestGuardStore.reset_for_tests()
 
 
+def test_dump_kv_job_freezes_dump_root_as_str(tmp_path: Path):
+    """Queued job carries the arm-time ``dump_root`` as a ``str`` (leader value).
+
+    ``RuntimeConfig.dump_root()`` returns a ``Path``; the job dict crosses the
+    pickle boundary of the dump-lane broadcast and lands in log lines, so the
+    frozen value must be a primitive.
+    """
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    pages = torch.arange(8, dtype=torch.float32).view(-1, 1)
+    guard = MagicMock()
+    guard.queue_kv_dump.side_effect = lambda job: True
+    runner = SimpleNamespace(
+        kv_caches={"L0": pages},
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["L0"])]),
+        block_tables=SimpleNamespace(blocks_per_kv_block=1),
+        requests={"r1": SimpleNamespace(block_ids=([1],))},
+        runtime_guard=guard,
+    )
+    arm_root = tmp_path / "arm_root"
+    live = {"root": arm_root}
+    # Path, like production (``dump_root() -> Path``).
+    rc = _dump_rc(tmp_path, dump_root=lambda: live["root"])
+    RequestGuardStore.reset_for_tests()
+    try:
+        ctx = _dump_ctx(
+            tmp_path=tmp_path,
+            incident=Incident(incident_type="token_repeat", req_id="r1", block_ids=[1], wave=1),
+            runner=runner,
+            kv_reader=KvCacheReader(runner),
+            rc=rc,
+        )
+        DumpKvAction().run(ctx)
+        guard.queue_kv_dump.assert_called_once()
+        job = guard.queue_kv_dump.call_args.args[0]
+        assert isinstance(job["dump_root"], str)
+        assert job["dump_root"] == str(arm_root)
+        # The job is a frozen copy, not a live view of the config.
+        live["root"] = tmp_path / "other_root"
+        assert job["dump_root"] == str(arm_root)
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
 def test_dump_kv_skips_when_request_reaped(tmp_path):
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore

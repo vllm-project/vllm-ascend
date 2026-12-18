@@ -1357,8 +1357,13 @@ def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int, job_field
     assert payload["dump_copy_wave"] == 2
 
 
-def test_v18f_drain_uses_arm_time_dump_root(tmp_path: Path):
-    """Drain must write under the job's arm-time dump_root, not the live config."""
+def test_v23e_drain_uses_arm_time_dump_root(tmp_path: Path):
+    """Drain (shards *and* skip markers) lands under the job's arm-time ``dump_root``.
+
+    ``dump.dump_dir`` may be hot-reloaded between arm and drain; the drain must
+    keep the root frozen on the job so one arm stays under a single tree, and
+    the live config must not receive anything.
+    """
     from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
     from vllm_ascend.observability.runtime_guard.rank_gate import dump_rank_tag
@@ -1385,7 +1390,8 @@ def test_v18f_drain_uses_arm_time_dump_root(tmp_path: Path):
     proc = SimpleNamespace(
         runner=runner,
         runtime_config=SimpleNamespace(
-            dump_root=lambda: str(live_root),
+            # Path, like production (``RuntimeConfig.dump_root() -> Path``).
+            dump_root=lambda: live_root,
             report_save_sensitive_info=lambda: False,
             report_decode_token_ids=lambda: True,
             report_max_prompt_token_ids=lambda: 100000,
@@ -1400,21 +1406,35 @@ def test_v18f_drain_uses_arm_time_dump_root(tmp_path: Path):
         _settled_dump_arms=set(),
         _settled_dump_arm_order=[],
     )
+    rank_tag = dump_rank_tag(runner)
     jobs = [
         {
             "req_id": "r1",
             "incident_type": "token_repeat",
             "manager_block_ids_by_group": [[0]],
             "dump_block_table_wave": 1,
+            # str, like production (frozen by ``_queue_kv_dumps``).
             "dump_root": str(arm_root),
             "wave": 5,
-        }
+        },
+        {
+            # Same arm, no blocks -> drain-time skip marker; must stay in the same tree.
+            "req_id": "r2",
+            "incident_type": "token_repeat",
+            "manager_block_ids_by_group": [[]],
+            "dump_root": str(arm_root),
+            "wave": 5,
+        },
     ]
     RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
-    shard = arm_root / "token_repeat" / "r1" / "wave_5" / dump_rank_tag(runner)
-    assert shard.is_dir()
-    assert list(shard.glob("*.pt"))
+    shard_dir = arm_root / "token_repeat" / "r1" / "wave_5" / rank_tag
+    assert shard_dir.is_dir()
+    assert list(shard_dir.glob("*.pt"))
+    marker = arm_root / "token_repeat" / "r2" / "wave_5" / rank_tag / "dump_skipped.json"
+    assert marker.is_file()
+    assert json.loads(marker.read_text(encoding="utf-8"))["reason"] == "empty_block_ids"
     assert not live_root.exists() or not any(live_root.rglob("*.pt"))
+    assert not live_root.exists() or not any(live_root.rglob("dump_skipped.json"))
 
 
 def test_v18e_local_stash_drops_when_dump_inactive():

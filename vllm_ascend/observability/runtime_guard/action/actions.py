@@ -484,7 +484,14 @@ def _queue_kv_dumps(
     wave = ctx.incident.wave
     # Freeze dump_root at arm time so drain + request_info + skip markers
     # stay under one tree even if dump_dir is hot-reloaded mid-window.
-    dump_root = ctx.runtime_config.dump_root()
+    # TP0 builds this job and the merged due-bus broadcasts it to the other TP
+    # ranks (``broadcast_when_due`` -> ``broadcast_object``), so peers write
+    # under the *leader's* root. That requires ``dump.dump_dir`` to be identical
+    # on all TP ranks of the group — which hot-reload already guarantees by
+    # applying the leader's config on every rank. Per-node dump dirs that
+    # differ across the group are not supported. ``str`` keeps the pickled job
+    # payload and the log lines primitive (``dump_root()`` returns a ``Path``).
+    dump_root = str(ctx.runtime_config.dump_root())
     queued: set[str] = set()
     for target in targets:
         rid = target.req_id
