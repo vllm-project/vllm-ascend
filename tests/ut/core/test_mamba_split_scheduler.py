@@ -379,7 +379,6 @@ def test_copy_scheduler_reserves_distinct_tail_pages(monkeypatch, start, end, ta
         m.block_size = 1024
         m.cache_hit_alignment_tokens = unit
         m.has_prefill_checkpoint_blocks = True
-        m.mamba_cache_mode = "align"
         m._checkpoints = {}
         m.req_to_blocks = {"r": [NS(is_null=True) for _ in range(col + 1)] + [NS(is_null=False)]}
         m.block_pool = NS(get_new_blocks=Mock(side_effect=lambda n: [object()]))
@@ -394,7 +393,7 @@ def test_copy_scheduler_reserves_distinct_tail_pages(monkeypatch, start, end, ta
     scheduler.connector = None
     scheduler.num_spec_tokens = 0
     scheduler.mamba_has_prefill_checkpoint_blocks = scheduler.mamba_partial_cache_hit = True
-    scheduler.cache_config = NS(block_size=1024)
+    scheduler.cache_config = NS(block_size=1024, enable_prefix_caching=True)
     scheduler.hash_block_size = unit
     scheduler.mamba_prefill_checkpoint_alignment = 64
     scheduler.use_eagle_block_drop = False
@@ -558,7 +557,9 @@ def test_final_decode_graph_turn(monkeypatch, emitted, pending, other, expected)
     s.connector = None
     s.mamba_has_prefill_checkpoint_blocks = s.mamba_partial_cache_hit = True
     s._prefill_capacity = lambda: 3584
-    req = NS(num_computed_tokens=0, num_prompt_tokens=7012, num_tokens=7012, num_preemptions=0, has_encoder_inputs=False)
+    req = NS(
+        num_computed_tokens=0, num_prompt_tokens=7012, num_tokens=7012, num_preemptions=0, has_encoder_inputs=False
+    )
     dec = NS(
         num_computed_tokens=7012,
         num_prompt_tokens=7012,
