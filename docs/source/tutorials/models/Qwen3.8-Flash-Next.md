@@ -227,6 +227,7 @@ Verify that all host device and file paths exist before running Docker.
       -e MEMCACHE_CONFIG_DIR \
       --net=host \
       --shm-size=128g \
+      --security-opt seccomp=unconfined \
       -e ASCEND_VISIBLE_DEVICES=0-15 \
       --device "${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}" \
       -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
@@ -248,7 +249,10 @@ Verify that all host device and file paths exist before running Docker.
       -e MEMCACHE_CONFIG_DIR \
       --net=host \
       --shm-size=500g \
+      --security-opt seccomp=unconfined \
       -e ASCEND_VISIBLE_DEVICES=0-7 \
+      --device /dev/ummu \
+      --device /dev/uburma \
       --device "${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}" \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
       -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
@@ -2623,6 +2627,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     # Terminal 1: MetaService
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
     export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, pathlib; print(":".join(str(pathlib.Path(next(iter(m.__path__))) / "lib") for m in (memcache_hybrid, memfabric_hybrid)))'):${LD_LIBRARY_PATH:-}"
     python -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
 
     # Terminal 2: Standalone storage provider
@@ -2824,21 +2829,24 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ubsio.mem.size_in_gb = 10
     ubsio.standalone.device_count = 8
     ubsio.standalone.force_new_disk = true
+    ubsio.wcache.evict_water_level = 0
+    ubsio.wcache.disk_evict_water_level = 90
     ```
 
     !!! warning "Dedicated SSD / block device and `force_new_disk`"
 
-        Point `<SSD_DEVICE_PATH>` only to a dedicated empty SSD or loop block device. `ubsio.standalone.force_new_disk = true` re-initializes (wipes) the target device during initial pool creation; set `device_count` to the number of DRAM-enabled `LocalService` workers on the host, and do not re-apply `force_new_disk = true` when reconnecting to an existing pool whose third-tier data must be preserved.
+        Point `<SSD_DEVICE_PATH>` only to a dedicated empty SSD or loop block device. `ubsio.standalone.force_new_disk = true` re-initializes (wipes) the target device during initial pool creation; set `device_count` to the number of DRAM-enabled `LocalService` workers on the host (`8` for 4 Prefill + 4 Decode workers), and do not re-apply `force_new_disk = true` when reconnecting to an existing pool whose third-tier data must be preserved.
 
     **Start MetaService (new pool only):**
 
     ```bash
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
     export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, pathlib; print(":".join(str(pathlib.Path(next(iter(m.__path__))) / "lib") for m in (memcache_hybrid, memfabric_hybrid)))'):${LD_LIBRARY_PATH:-}"
     python -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    Wait until ports `5017`, `6017`, and `8017` are listening (`ss -lntp`), then start Prefill and Decode in separate terminals.
+    Wait until ports `5017`, `6017`, and `8017` are listening (`ss -lntp`), then start Prefill and Decode in separate terminals; once Prefill and Decode finish initializing, confirm both DRAM and SSD capacities (`> 0`) are registered via `curl -fsS --noproxy '*' "http://<LOCAL_SERVICE_IP>:8017/metrics" | grep '^memcache_total_capacity_bytes'`.
 
     **Prefill (950DT W4A8C8, devices `0–3`, TP2 × DP2):**
 
