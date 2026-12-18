@@ -162,7 +162,13 @@ class QLIMetadataBuffers:
             # reading device values or sharing group-specific page and slot maps.
             schedule_key = (
                 self.config,
-                (query_start_loc.device, query_start_loc.dtype, query_start_loc.data_ptr(), query_start_loc.shape, query_start_loc.stride()),
+                (
+                    query_start_loc.device,
+                    query_start_loc.dtype,
+                    query_start_loc.data_ptr(),
+                    query_start_loc.shape,
+                    query_start_loc.stride(),
+                ),
                 (seq_lens.device, seq_lens.dtype, seq_lens.data_ptr(), seq_lens.shape, seq_lens.stride()),
             )
             if schedule_key in shared:
