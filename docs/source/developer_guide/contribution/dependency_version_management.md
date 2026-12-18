@@ -56,6 +56,26 @@ Change a pin only together with the changes that make the branch work with the n
 
 The versions of torch, torch-npu, torchvision, torchaudio, and triton-ascend that the documentation shows for the development branch are read from `requirements.txt` at build time. They need no separate update.
 
+### Check the pins before building
+
+Run these checks in Bash from the repository root. The diff should be empty for
+the shared pins below. Check that `TORCH_REQUIRED_VERSION` matches the torch
+pin. Compare the CANN base image and FLA version across the
+Ubuntu and openEuler Dockerfiles for each chip. The two 310P files omit FLA.
+
+```bash
+pins='(torch|torch-npu|triton-ascend|memcache-hybrid|memfabric-hybrid|mindie-motor-coord)==[^",[:space:]]+'
+diff -u <(grep -Eo "$pins" requirements.txt | sort) \
+        <(grep -Eo "$pins" pyproject.toml | sort)
+git grep -nE '^(FROM |ARG FLA_VERSION=)' -- 'Dockerfile*'
+git grep -nE '^(torch==|set\(TORCH_REQUIRED_VERSION)' -- requirements.txt CMakeLists.txt
+git diff --check HEAD
+```
+
+For a PR that changes an image, [build and test a presmoke image](./nightly_ci_test.md#trigger-tests-from-your-pr)
+before merging. After the change lands, [rebuild the nightly images and run a test](./nightly_ci_test.md#rebuild-images-after-a-dependency-change)
+to verify the published versions.
+
 ### Pin nightly builds with ==
 
 A nightly build is published as `<version>+<commit>`, for example `1.0.0.dev20260101+abcdef`. Pin it with `==<version>`. PEP 440 ignores the local part after `+` for `==`, so pip selects the wheel for `<version>`. The `===` operator compares the whole string and would require the `+<commit>` part.
