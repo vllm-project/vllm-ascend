@@ -3,6 +3,7 @@
 
 from copy import copy
 
+from vllm.distributed.utils import get_pp_indices
 from vllm.models.hy_v4_flash.dfly_config import HYV4FlashDFlySpeculatorConfig
 
 
@@ -10,6 +11,29 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
     """Use the upstream draft policy with an embedded ModelSlim draft."""
 
     speculator_class = "vllm_ascend.worker.v2.spec_decode.dfly.speculator.AscendFlashDFlySpeculator"
+
+    @classmethod
+    def verify_target_parallel_config(cls, spec) -> None:
+        super().verify_target_parallel_config(spec)
+        pp_size = spec.target_parallel_config.pipeline_parallel_size
+        if pp_size == 1:
+            return
+
+        # The drafter reads the target's local Top-K snapshots and KV pages.
+        # Neither is sent with the hidden states across PP boundaries.
+        num_layers = spec.target_model_config.hf_text_config.num_hidden_layers
+        start, end = get_pp_indices(num_layers, pp_size - 1, pp_size)
+        draft = spec.draft_model_config.hf_config
+        indices = draft.target_index_layer
+        # Upstream expands a shared index only after parallel validation.
+        sources = set(draft.target_kv_layers)
+        sources.update([indices] if isinstance(indices, int) else indices)
+        missing = sorted(sources.difference(range(start, end)))
+        if missing:
+            raise ValueError(
+                f"HY4 DFly target index and KV layers must belong to the last PP stage [{start}, {end}). "
+                f"Off-stage layers: {missing}"
+            )
 
     @classmethod
     def apply_options(cls, spec) -> None:
