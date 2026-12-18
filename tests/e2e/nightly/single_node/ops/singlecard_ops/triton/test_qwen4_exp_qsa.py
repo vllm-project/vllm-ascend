@@ -319,7 +319,6 @@ def test_qsa_decode_across_residency_changes():
         if resident:
             packed[block].copy_(host[1])
 
-        # Use the native resolver as the reference even when the layer bypasses it.
         plan, ids = run_resolver(
             logical.cpu(),
             hot_table,
@@ -344,10 +343,7 @@ def test_qsa_decode_across_residency_changes():
         resolve.reset_mock()
         resolve.return_value = ids
         run_qsa_hisparse(layer, metadata, None, selected, query, query, query, output)
-        if resident:
-            resolve.assert_not_called()
-        else:
-            torch.testing.assert_close(resolve.call_args.kwargs["logical_topk_indices"], logical)
+        torch.testing.assert_close(resolve.call_args.kwargs["logical_topk_indices"], logical)
         torch.testing.assert_close(output.cpu().float(), reference, atol=0.008, rtol=0.015)
 
 
@@ -367,7 +363,7 @@ def test_qsa_resolved_attention_replays_changed_rows(num_kv_heads: int) -> None:
     physical = torch.full((2, width), -1, device="npu", dtype=torch.int32)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        _attend_resolved_rows(q, packed, physical, num_kv_heads, output, compact_rows=True)
+        _attend_resolved_rows(q, packed, physical, num_kv_heads, output)
 
     # Exercise a page gap, duplicates, an empty request and a full selection.
     short = torch.full((2, width), -1, dtype=torch.int32)
@@ -380,14 +376,6 @@ def test_qsa_resolved_attention_replays_changed_rows(num_kv_heads: int) -> None:
         physical.copy_(ids)
         graph.replay()
         expected = _reference_attention(query, rows, ids)
-        torch.testing.assert_close(output.cpu().float(), expected, atol=0.008, rtol=0.015)
-
-        # Insert a hole and an out-of-range row in the resident fallback.
-        resident_ids = torch.full_like(ids, -1)
-        resident_ids[0, :10:2] = ids[0, :5]
-        resident_ids[0, 1] = rows.shape[0]
-        resident_ids[1] = ids[1].flip(0)
-        _attend_resolved_rows(q, packed, resident_ids.npu(), num_kv_heads, output)
         torch.testing.assert_close(output.cpu().float(), expected, atol=0.008, rtol=0.015)
 
 

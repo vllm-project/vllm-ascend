@@ -717,7 +717,8 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
         assert not main_view.qsa_dcp_prefill_views
 
 
-def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch):
+@pytest.mark.parametrize("speculative_config", [None, SimpleNamespace(method="mtp")])
+def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, speculative_config):
     def init_parent(state, *args):
         state.uses_ngram_embedding = False
 
@@ -725,7 +726,7 @@ def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch):
     layer = SimpleNamespace(layer_name="qsa", rotary_emb=None, hisparse_cache=object())
     monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda *_: {"qsa": layer})
     config = SimpleNamespace(
-        speculative_config=None,
+        speculative_config=speculative_config,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, data_parallel_size=1),
     )
     state = AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))

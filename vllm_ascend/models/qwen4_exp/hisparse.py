@@ -93,6 +93,7 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
                     common.seq_lens[num_decodes:],
                     block_size,
                     hisparse_staging_block_capacity(lengths[num_decodes:], block_size),
+                    first_request=num_decodes,
                 )
             )
         return AscendQSAHiSparseMetadata(
@@ -171,25 +172,13 @@ def _attend_resolved_rows(
     physical: torch.Tensor,
     num_kv_heads: int,
     output: torch.Tensor,
-    *,
-    compact_rows: bool = False,
 ) -> None:
-    """Attend to the selected BF16 KV rows.
-
-    With compact_rows, the resolver returns a prefix of in-bounds row IDs
-    followed by -1 padding. The first ID is negative iff the query is empty.
-    Resident lookups can have holes anywhere, including the first lane.
-    """
+    """Attend to in-bounds rows compacted by the resolver, followed by -1 padding."""
     num_queries, _, dim = query.shape
     num_rows = packed_cache_row_capacity(packed)
     rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (packed.stride(1), 2 * dim, 1))
     invalid = physical < 0
-    if compact_rows:
-        # The resolver bounds rows by attention_capacity and packs valid IDs first.
-        fallback = physical[:, :1]
-    else:
-        invalid = invalid | (physical >= num_rows)
-        fallback = physical.masked_fill(invalid, -1).amax(dim=1, keepdim=True)
+    fallback = physical[:, :1]
 
     # Keep masked lanes away from unmapped storage, which may contain NaNs.
     source_indices = torch.where(invalid, fallback.clamp_min(0), physical)
@@ -208,24 +197,6 @@ def _attend_resolved_rows(
         atten_mask=invalid[:, None, None, :],
     )
     output.copy_(result.squeeze(2)).masked_fill_(empty[:, :, None], 0)
-
-
-def _resident_row_indices(
-    cache: HiSparseCacheHandle, resident: torch.Tensor, logical: torch.Tensor, request_ids: torch.Tensor
-) -> torch.Tensor:
-    """Map logical token IDs through the persistent request states to resident KV rows."""
-    block_table = cast(torch.Tensor, cache.block_table)
-    request_states = cast(torch.Tensor, cache.runtime.request_state_indices)
-    states = request_states.index_select(0, request_ids.long())
-    block_size = resident.shape[1]
-    logical_pages = logical // block_size
-    page_indices = logical_pages.clamp(0, block_table.shape[1] - 1).long()
-    state_rows = states.clamp_min(0).long()
-    pages = block_table[state_rows[:, None], page_indices]
-    physical = pages * (resident.stride(0) // resident.stride(1)) + logical.remainder(block_size)
-    # Core reserves resident block zero for unmapped pages.
-    valid = (states[:, None] >= 0) & (pages > 0) & (logical_pages < block_table.shape[1]) & (logical >= 0)
-    return physical.masked_fill_(~valid, -1)
 
 
 def run_qsa_hisparse(
@@ -258,34 +229,22 @@ def run_qsa_hisparse(
             expand_qsa_decode_indices(compact[decode], logical, GBSA_COMPRESS_RATIO)
         else:
             logical.copy_(_expand_decode_indices(compact[decode]))
-        # Captured graphs must handle later evictions even when all pages fit at capture time.
-        fully_resident = (
-            num_decode_tokens == num_tokens
-            and not metadata.hisparse_for_capture
-            and (cache.all_context_pages_resident if vllm_version_is("0.35.0") else cache.all_context_pages_on_device)
-        )
-        if fully_resident:
-            physical = _resident_row_indices(cache, resident, logical, metadata.req_id_per_token[decode])
-            packed = resident
+        group.set_logical_topk_ready(0)
+        if vllm_version_is("0.35.0"):
+            resolve_residency = cache.swap_in
+            host_block_table = cache.source_block_table
         else:
-            group.set_logical_topk_ready(0)
-            if vllm_version_is("0.35.0"):
-                resolve_residency = cache.swap_in
-                host_block_table = cache.source_block_table
-            else:
-                resolve_residency = cache.resolve_residency
-                host_block_table = cache.host_block_table
-            physical = resolve_residency(
-                metadata.req_id_per_token[decode],
-                block_table=host_block_table,
-                logical_topk_indices=logical,
-                block_size=metadata.block_size,
-                num_valid_rows=metadata.query_start_loc[-1:],
-            )
-            packed = group.physical_kv_cache(0)
-        _attend_resolved_rows(
-            query[decode], packed, physical, layer.num_kv_heads, output[decode], compact_rows=not fully_resident
+            resolve_residency = cache.resolve_residency
+            host_block_table = cache.host_block_table
+        physical = resolve_residency(
+            metadata.req_id_per_token[decode],
+            block_table=host_block_table,
+            logical_topk_indices=logical,
+            block_size=metadata.block_size,
+            num_valid_rows=metadata.query_start_loc[-1:],
         )
+        packed = group.physical_kv_cache(0)
+        _attend_resolved_rows(query[decode], packed, physical, layer.num_kv_heads, output[decode])
     if num_decode_tokens == num_tokens:
         return
 
