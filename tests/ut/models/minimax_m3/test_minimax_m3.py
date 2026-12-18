@@ -192,6 +192,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
             patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
             patch.object(MiniMaxM3Model, "get_expert_mapping", return_value=[]),
+            patch.object(MiniMaxM3Model, "_init_m3_qkv_fusion", return_value=None),
         ):
             model = MiniMaxM3Model(vllm_config=config)
             weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
@@ -275,6 +276,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                 patch(f"{module}.make_layers", return_value=(0, 6, nn.ModuleList([_TargetLayer() for _ in range(6)]))),
                 patch(f"{module}.GemmaRMSNorm", return_value=_PairNorm()),
                 patch(f"{module}.make_pp_empty_intermediate_tensors"),
+                patch.object(MiniMaxM3Model, "_init_m3_qkv_fusion", return_value=None),
             ):
                 model = MiniMaxM3Model(vllm_config=config)
                 model.set_aux_hidden_state_layers((1, 2, 3, 4, 5, 6))
