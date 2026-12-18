@@ -1,7 +1,0 @@
-pr: 26634
-entries:
-  - category: performance
-    text: >-
-      Qwen4Exp BF16 users on Atlas A3 can build the optional AscendC libraries
-      and set `qwen4_exp.fused_hc_combine_mix` to true to fuse residual updates
-      during prefill. The option defaults to false.

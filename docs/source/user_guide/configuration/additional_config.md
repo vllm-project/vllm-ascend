@@ -77,21 +77,10 @@ The following table lists additional configuration options available in vLLM Asc
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
-| `qwen4_exp` | dict | `{}` | Qwen4Exp performance options. See [Qwen4Exp optimizations](#qwen4_exp). |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
-
-<span id="qwen4_exp"></span>**Qwen4Exp optimizations**
-
-Pass `--additional-config '{"qwen4_exp":{"fused_hc_combine_mix":true}}'`
-after building both AscendC libraries as described in
-`csrc/kernels/hc_combine_mix/README.md` in the source tree.
-
-| Option | Type | Behavior when enabled |
-| --- | --- | --- |
-| `fused_hc_combine_mix` | bool | Defaults to `false`. On A3, fuse the pending HC residual into the BF16 TextGatedResidual input stage for eligible prefill shapes. Other shapes use the original path. |
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
