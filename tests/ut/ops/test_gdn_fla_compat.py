@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
-from types import ModuleType
+from functools import partial
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -105,3 +106,68 @@ def test_chunk32_opaque_fla_keeps_ordinary_prefill():
         for _ in range(2):
             assert not _fla_prefill_exports_checkpoints(kernel, torch.bfloat16)
         assert probe.call_count == 2  # One probe for beta, one for checkpoint support.
+
+
+@pytest.mark.parametrize("device,expected", [(AscendDeviceType.A5, True), (AscendDeviceType.A3, False)])
+def test_fp32_checkpoint_requires_chunk32_overlay(device, expected):
+    def kernel(*, output_beta_eff=True, checkpoint_offsets=None, checkpoint_state=None):
+        pass
+
+    kernel.fp32_checkpoint_chunk_sizes = (32,)
+    with patch("vllm_ascend.attention.gdn.get_current_hardware_profile", return_value=get_hardware_profile(device)):
+        assert _fla_prefill_exports_checkpoints(partial(kernel, output_beta_eff=False), torch.float32) is expected
+
+
+def test_fp32_checkpoint_uses_final_state_only_at_sequence_end():
+    from vllm_ascend.ops import gdn_checkpoint
+
+    metadata = SimpleNamespace(
+        checkpoint=SimpleNamespace(checkpoint_offsets=torch.tensor([32, 48, 0])),
+        prefill_query_start_loc=torch.tensor([0, 96, 144, 208]),
+    )
+    states = torch.tensor([1.25, 2.5, 3.75]).view(3, 1, 1, 1)
+    with patch.object(gdn_checkpoint, "_write_gdn_checkpoint") as write:
+        gdn_checkpoint.export_fla_fp32_checkpoint(None, metadata, None, states, states + 4)
+    torch.testing.assert_close(write.call_args.args[3].flatten(), torch.tensor([1.25, 6.5, 3.75]))
+
+
+def test_fp32_checkpoint_compacts_offsets_and_restores_rows():
+    from vllm_ascend.device.device_op import A5DeviceAdaptor
+
+    keep = torch.tensor([False, True, False, True])
+    meta = SimpleNamespace(
+        cu_seqlens_host=(0, 0, 64, 64, 160),
+        cu_seqlens_kern=(0, 64, 160),
+        keep_meta=keep,
+        chunk_indices_chunk32_host=(0, 0, 0, 1, 1, 0, 1, 1, 1, 2),
+    )
+    initial = torch.arange(4, dtype=torch.float32).view(4, 1, 1, 1)
+    workspace = torch.zeros_like(initial)
+    q = torch.zeros(1, 160, 1, 1, dtype=torch.bfloat16)
+
+    def fused(*args, initial_state, checkpoint_offsets, checkpoint_state, **kwargs):
+        assert "return_intermediate_states" not in kwargs
+        assert checkpoint_offsets.tolist() == [32, 64]
+        torch.testing.assert_close(initial_state, initial[keep])
+        checkpoint_state.copy_(initial_state + 0.0001)
+        return q, initial_state + 10
+
+    with patch(
+        "vllm_ascend.device.device_op.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    ):
+        _, final = A5DeviceAdaptor.fla_gdn_prefill(
+            q,
+            q,
+            q,
+            q,
+            q,
+            initial,
+            1.0,
+            meta,
+            fused,
+            checkpoint_offsets=torch.tensor([0, 32, 0, 64], dtype=torch.int32),
+            checkpoint_state=workspace,
+        )
+    torch.testing.assert_close(workspace[keep], initial[keep] + 0.0001, rtol=0, atol=0)
+    torch.testing.assert_close(final.flatten(), torch.tensor([0.0, 11.0, 2.0, 13.0]))

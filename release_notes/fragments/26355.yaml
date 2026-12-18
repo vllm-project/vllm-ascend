@@ -2,6 +2,7 @@ pr: 26355
 entries:
   - category: performance
     text: >-
-      With local prefix caching, BF16 SSM state and a compatible FLA operator,
+      With local prefix caching and a compatible FLA operator,
       GDN can export internal prefill checkpoints using the default vLLM
-      scheduler. Enable gdn_internal_prefill_checkpoints to opt in.
+      scheduler. A5 CHUNK32 operators with FP32 snapshot support also preserve
+      FP32 SSM state. Enable gdn_internal_prefill_checkpoints to opt in.

@@ -2103,6 +2103,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         fused_fwd,
         *,
         return_intermediate_states: bool = False,
+        checkpoint_offsets: torch.Tensor | None = None,
+        checkpoint_state: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run the A5 arch35 FLA NPU GDN prefill kernel."""
         use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
@@ -2139,6 +2141,15 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         use_exp2 = not use_chunk32
         disable_recompute = not use_chunk32
         intermediate_options = {"return_intermediate_states": True} if return_intermediate_states else {}
+        if checkpoint_offsets is not None:
+            # FLA indexes snapshots by compact sequence ID, just like initial_state.
+            assert checkpoint_state is not None and not return_intermediate_states
+            if keep_meta is not None:
+                checkpoint_offsets = checkpoint_offsets[keep_meta]
+            intermediate_options = dict(
+                checkpoint_offsets=checkpoint_offsets,
+                checkpoint_state=checkpoint_state[: initial_state_kern.shape[0]],
+            )
         result = fused_fwd(
             q,
             k,
@@ -2162,6 +2173,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         )
         output, final_state, *_ = result
         if keep_meta is not None:
+            if checkpoint_state is not None:
+                # Source and destination overlap in the reusable workspace.
+                checkpoint_state[keep_meta] = checkpoint_state[: initial_state_kern.shape[0]].clone()
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
             final_state = full_final_state

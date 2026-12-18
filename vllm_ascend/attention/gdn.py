@@ -56,6 +56,7 @@ from vllm_ascend.device.hardware_profile import (
 from vllm_ascend.ops.gdn_checkpoint import (
     ensure_gdn_checkpoint_workspace,
     export_fla_checkpoint_states,
+    export_fla_fp32_checkpoint,
     run_gdn_checkpoint_prefill,
 )
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
@@ -103,8 +104,18 @@ def _get_fla_gdn_prefill_op():
 
 @lru_cache(maxsize=4)
 def _fla_prefill_exports_checkpoints(fused_fwd, state_dtype: torch.dtype) -> bool:
-    """BF16 FLA states match a BF16 cache. Wider caches keep the Triton recurrence."""
-    if fused_fwd is None or state_dtype != torch.bfloat16:
+    """FP32 snapshots require kernel support, never a cast of BF16 h."""
+    if fused_fwd is None:
+        return False
+    if state_dtype == torch.float32:
+        op = fused_fwd.func if isinstance(fused_fwd, partial) else fused_fwd
+        sizes = getattr(op, "fp32_checkpoint_chunk_sizes", ())
+        return (
+            isinstance(sizes, tuple)
+            and 32 in sizes
+            and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+        )
+    if state_dtype != torch.bfloat16:
         return False
     try:
         return "return_intermediate_states" in signature(fused_fwd).parameters
@@ -1271,7 +1282,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and query_non_spec.device.type != "cpu"
                 and AscendGatedDeltaNetAttention._probe_fused_chunk()
             )
-            # Wider caches and older FLA packages keep the Triton recurrence,
+            # Keep the same recurrence for unsupported checkpoint formats,
             # including batches that do not create a new checkpoint.
             if use_triton_checkpoint:
                 initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
@@ -1296,6 +1307,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # Reuse this prefill for checkpoint export. Ask for chunk states
                 # only when this batch has a checkpoint target.
                 prefill_checkpoint = attn_metadata.checkpoint if use_checkpoint_prefill else None
+                snapshot = None
+                snapshot_args = {}
+                if prefill_checkpoint is not None and ssm_state.dtype == torch.float32:
+                    snapshot = self._ascend_checkpoint_workspace[: initial_state.shape[0]]
+                    snapshot_args = dict(
+                        checkpoint_offsets=prefill_checkpoint.checkpoint_offsets, checkpoint_state=snapshot
+                    )
                 core_attn_out_non_spec, last_recurrent_state, *chunk_states = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,
@@ -1306,9 +1324,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     scale=key_non_spec.shape[-1] ** -0.5,
                     prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
                     fused_fwd=fla_gdn_prefill_op,
-                    return_intermediate_states=prefill_checkpoint is not None,
+                    return_intermediate_states=prefill_checkpoint is not None and snapshot is None,
+                    **snapshot_args,
                 )
-                if prefill_checkpoint is not None:
+                if snapshot is not None:
+                    export_fla_fp32_checkpoint(self, attn_metadata, raw_prefill_qkv, snapshot, last_recurrent_state)
+                elif prefill_checkpoint is not None:
                     export_fla_checkpoint_states(
                         self, attn_metadata, raw_prefill_qkv, chunk_states[0], last_recurrent_state
                     )
