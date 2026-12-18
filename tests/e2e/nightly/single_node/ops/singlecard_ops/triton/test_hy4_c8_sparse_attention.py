@@ -105,6 +105,22 @@ def test_c8_candidate_metadata_reads_strides_and_replayed_visibility(window, bat
         check(actual)
 
 
+@torch.inference_mode()
+def test_c8_ring_copy_preserves_empty_tiles_and_masked_slots():
+    cache = torch.zeros(128, 656, dtype=torch.uint8, device="npu")
+    table = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    positions = torch.full((1, 129), -1, dtype=torch.int64, device="npu")
+    slots = torch.arange(129, dtype=torch.int64, device="npu").view(1, -1)
+    output = torch.ones((129, 576), dtype=torch.bfloat16, device="npu")
+    # Leave the first tiles empty, mask one valid row and write the partial tail.
+    positions[0, 127:] = 0
+    slots[0, 127] = -1
+    expected = output.cpu()
+    expected[128] = 0
+    c8_ops.copy_c8_rows_to_bf16(cache, table, 128, positions, slots, output)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("block_size,candidates", [(64, 1), (128, 2048)])
 @torch.inference_mode()
 def test_native_gather_preserves_pages_fp8_scales_rope_and_padding(block_size, candidates):
