@@ -59,7 +59,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_META_MSG
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import MooncakeKVCacheMixin, global_te
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     align_memory,
@@ -746,7 +746,7 @@ class MooncakeLayerwiseConnectorMetadata(KVConnectorMetadata):
         )
 
 
-class MooncakeLayerwiseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
+class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
     requires_full_blocks_on_update_after_alloc = True
     supports_layerwise_buffer_reuse = True
 
