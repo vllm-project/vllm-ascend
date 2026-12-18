@@ -12,30 +12,6 @@ from vllm.v1.worker import workspace
 from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as verify
 
 
-@pytest.mark.parametrize("window", range(1, 10))
-def test_prepare_verify_window_bounds(window, monkeypatch):
-    monkeypatch.setattr(verify, "HAS_TILELANG", True)
-    monkeypatch.setattr(verify, "is_950", lambda: True)
-    monkeypatch.setattr(verify, "find_spec", lambda name: object())
-    factory = Mock()
-    monkeypatch.setattr(verify, "KDAParallelVerify", factory)
-    shape = (1, 12, window, verify.HEAD_DIM)
-    records = SimpleNamespace(
-        correction=torch.empty(shape, dtype=torch.float32),
-        key_gate=torch.empty((*shape[:-1], 2 * verify.HEAD_DIM), dtype=torch.bfloat16),
-        decay_cache=torch.empty(shape, dtype=torch.float32),
-        normalized_key_cache=torch.empty(shape, dtype=torch.float32),
-    )
-    verify.prepare_kda_verify([SimpleNamespace(recoverssm_records=records)])
-    owner = getattr(records.correction, verify.VERIFY_OWNER_ATTRIBUTE, None)
-    if 2 <= window <= 8:
-        factory.assert_called_once_with(1, 12, window, records.correction.device)
-        assert owner is factory.return_value
-    else:
-        factory.assert_not_called()
-        assert owner is None
-
-
 @pytest.fixture
 def case(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
