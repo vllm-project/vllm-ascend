@@ -39,9 +39,17 @@ For example, use the following flags with a model configured for FP32 SSM.
 ```bash
 VLLM_ASCEND_GDN_PREFILL_REUSE=1 vllm serve "$MODEL" \
     --tensor-parallel-size 1 \
-    --enable-prefix-caching --prefix-match-unit 32 \
+    --enable-prefix-caching \
     --additional-config '{"gdn_internal_prefill_checkpoints":true}'
 ```
+
+The example uses APC alone. You may also set any supported
+`--prefix-match-unit`. The same opt-in enables both workspace and Triton
+launch handle reuse. It leaves checkpoint alignment unchanged. Eligible
+PMU32 layers retain 32-token alignment. APC alone and other PMU settings
+retain 64-token alignment. A step without an export target can still reuse
+the gate and state-gather buffers. Check for
+`Dispatching A5 GDN prefill with shared batch workspace` on the worker.
 
 Merge the additional configuration with any existing options. The specialization
 requires BF16 activations, 16 key heads, 32 value heads, head dimension 128,
