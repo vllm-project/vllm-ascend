@@ -45,6 +45,7 @@ class AscendQuickGELU(QuickGELU):
 def _can_use_triton_swiglu(x: torch.Tensor) -> bool:
     return (
         swiglu_triton_op is not None
+        and x.device.type == "npu"
         and x.dtype in (torch.bfloat16, torch.float16)
         and x.ndim > 0
         and x.shape[-1] % 2 == 0

@@ -91,7 +91,7 @@ class SwiGluKernel(AscendTritonJitKernel["SwiGluKernel.CompileKey"]):
         if hf_config is None:
             hf_config = getattr(model_config, "hf_config", None)
         halves = []
-        for name in ("intermediate_size", "shared_expert_intermediate_size"):
+        for name in ("intermediate_size", "shared_expert_intermediate_size", "moe_intermediate_size"):
             value = getattr(hf_config, name, None)
             if isinstance(value, int) and value > 0:
                 halves.append(value)
@@ -111,13 +111,13 @@ class SwiGluKernel(AscendTritonJitKernel["SwiGluKernel.CompileKey"]):
             x=TritonWarmupTensor(
                 compile_key.dtype,
                 aligned=True,
-                shape=(1, 2 * compile_key.half),
+                shape=(compile_key.block_m, 2 * compile_key.half),
                 strides=(2 * compile_key.half, 1),
             ),
             out=TritonWarmupTensor(
                 compile_key.dtype,
                 aligned=True,
-                shape=(1, compile_key.half),
+                shape=(compile_key.block_m, compile_key.half),
                 strides=(compile_key.half, 1),
             ),
             num_tokens=1,
