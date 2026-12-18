@@ -14,7 +14,7 @@
 # limitations under the License.
 
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -164,9 +164,25 @@ class GDNSpecCausalConv1dMetadata:
 
 
 @dataclass
+class GDNMixedBatch:
+    """Views shared by serial GDN layers in one non-speculative mixed batch."""
+
+    decode_indices: torch.Tensor
+    decode_starts: torch.Tensor
+    recurrent_indices: torch.Tensor
+    prefill_indices: torch.Tensor
+    prefill_starts: torch.Tensor
+    prefill_init: torch.Tensor | None
+    gates: tuple[torch.Tensor, torch.Tensor] | None = None
+    initial_state: torch.Tensor | None = None
+
+
+@dataclass
 class GDNPrefillMetadata:
     causal_conv1d: GDNCausalConv1dMetadata
     chunk: GDNChunkedPrefillMetadata
+    # dataclasses.replace must discard group-local views when rebinding block tables.
+    mixed_batch: GDNMixedBatch | None = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass

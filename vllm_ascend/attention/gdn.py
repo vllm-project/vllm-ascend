@@ -42,7 +42,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend, GDNMixedBatch
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -330,17 +330,35 @@ def _flatten_recurrent_state_indices(
     return state_indices[seq_ids, slot_ids].contiguous()
 
 
+def _mixed_batch_views(metadata: GDNAttentionMetadata) -> GDNMixedBatch:
+    prefill = metadata.non_spec_prefill_metadata
+    if prefill.mixed_batch is None:
+        rows = metadata.num_decodes
+        tokens = metadata.num_decode_tokens
+        dec = metadata.non_spec_decode_metadata.causal_conv1d
+        conv = prefill.causal_conv1d
+        starts = metadata.prefill_query_start_loc
+        if starts.numel() != conv.query_start_loc.numel() - rows:
+            # Convolution retains rows omitted by the recurrence.
+            starts = conv.query_start_loc[rows:] - tokens
+        prefill.mixed_batch = GDNMixedBatch(
+            decode_indices=_normalize_causal_cache_indices(dec.cache_indices[:rows]),
+            decode_starts=dec.query_start_loc[: rows + 1],
+            recurrent_indices=_flatten_recurrent_state_indices(metadata.non_spec_state_indices_tensor, tokens),
+            prefill_indices=_normalize_causal_cache_indices(conv.cache_indices[rows:]),
+            prefill_starts=starts,
+            prefill_init=conv.initial_state_mode[rows:] if conv.initial_state_mode is not None else None,
+        )
+    return prefill.mixed_batch
+
+
 _MAX_RECURRENT_GDN_DMA_GAP_BYTES = (1 << 32) - 1
 
 
 def _split_head_first_conv_output(
-    output: torch.Tensor, num_k_heads: int, num_v_heads: int
+    output: torch.Tensor, num_k_heads: int, num_v_heads: int, *, head_first: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Expose FLA's [H, T, D] convolution output as sequence-major Q/K/V.
-
-    Keep the common attention interface [1, T, H, D] for mixed batches,
-    the A5 BSND kernel, and fallback backends. These are views, not copies.
-    """
+    """Keep BNSD for split mixed convolutions, otherwise expose BSND views."""
     total_heads = 2 * num_k_heads + num_v_heads
     if output.ndim != 3 or output.shape[0] != total_heads:
         raise ValueError(f"Expected convolution output [{total_heads}, T, D], got {tuple(output.shape)}")
@@ -356,7 +374,7 @@ def _split_head_first_conv_output(
             stride,
             base_offset + start * stride[0],
         )
-        return part.transpose(0, 1).unsqueeze(0)
+        return (part if head_first else part.transpose(0, 1)).unsqueeze(0)
 
     return (
         head_view(0, num_k_heads),
@@ -880,6 +898,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_decodes > 0
             and not exchange_conv_state
         )
+        mixed = _mixed_batch_views(attn_metadata) if split_conv else None
         decode_conv_qkv = None
 
         # 1.2: Process the remaining part
@@ -929,10 +948,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                             -1, ...
                         ].transpose(-1, -2)
                 else:
-                    if split_conv:
-                        num_decodes = attn_metadata.num_decodes
+                    if mixed is not None:
                         num_decode_tokens = attn_metadata.num_decode_tokens
-                        decode_meta = attn_metadata.non_spec_decode_metadata.causal_conv1d
                         decode_input = mixed_qkv_non_spec[:num_decode_tokens]
                         decode_output = causal_conv1d_update(
                             decode_input,
@@ -940,8 +957,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                             conv_weights_T,
                             bias=self.conv1d.bias,
                             activation="silu" if self.activation else None,
-                            conv_state_indices=_normalize_causal_cache_indices(decode_meta.cache_indices[:num_decodes]),
-                            query_start_loc=decode_meta.query_start_loc[: num_decodes + 1],
+                            conv_state_indices=mixed.decode_indices,
+                            query_start_loc=mixed.decode_starts,
                             max_query_len=1,
                             null_block_id=0,
                             out=torch.empty_like(decode_input),
@@ -955,22 +972,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                             allow_strided=fuse_recurrent,
                         )
                         mixed_qkv_non_spec = mixed_qkv_non_spec[num_decode_tokens:]
-                        prefill_starts = attn_metadata.prefill_query_start_loc
-                        if prefill_starts.numel() != query_start_loc_opt.numel() - num_decodes:
-                            # Convolution retains rows omitted by the recurrence.
-                            query_start_loc_opt = query_start_loc_opt[num_decodes:] - num_decode_tokens
-                        else:
-                            query_start_loc_opt = prefill_starts
-                        cache_indices_opt = cache_indices_opt[num_decodes:]
-                        if initial_state_mode_opt is not None:
-                            initial_state_mode_opt = initial_state_mode_opt[num_decodes:]
+                        query_start_loc_opt = mixed.prefill_starts
+                        cache_indices_opt = mixed.prefill_indices
+                        initial_state_mode_opt = mixed.prefill_init
+                    else:
+                        cache_indices_opt = _normalize_causal_cache_indices(cache_indices_opt)
                     mixed_qkv_non_spec_output = causal_conv1d_fn(
                         mixed_qkv_non_spec,
                         conv_weights_T,
                         self.conv1d.bias,
                         conv_states=self_kv_cache[0],
                         query_start_loc=query_start_loc_opt,
-                        cache_indices=_normalize_causal_cache_indices(cache_indices_opt),
+                        cache_indices=cache_indices_opt,
                         has_initial_state=initial_state_mode_opt,
                         activation="silu" if self.activation else None,
                         pad_slot_id=PAD_SLOT_ID,
@@ -1009,11 +1022,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
+        # Split convolution has removed decode rows, so contiguous prefill
+        # head ranges can go straight to FLA without a BSND round trip.
+        head_first = False
         if attn_metadata.num_prefills > 0 and mixed_qkv_non_spec is not None and conv_head_num:
+            head_first = split_conv and mixed_qkv_non_spec.is_contiguous()
             query_non_spec, key_non_spec, value_non_spec = _split_head_first_conv_output(
                 mixed_qkv_non_spec,
                 self.num_k_heads // self.tp_size,
                 self.num_v_heads // self.tp_size,
+                head_first=head_first,
             )
         elif attn_metadata.num_prefills == 0 and mixed_qkv_non_spec is not None:
             query_non_spec, key_non_spec, value_non_spec = _rearrange_decode_qkv(
@@ -1183,10 +1201,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
                 scale=key_decode.shape[-1] ** -0.5,
                 actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
+                ssm_state_indices=mixed.recurrent_indices
+                if mixed is not None
+                else _flatten_recurrent_state_indices(non_spec_state_indices_tensor, num_decode_tokens),
                 **recurrent_fusion_kwargs,
             ).unsqueeze(0)
         else:
@@ -1229,6 +1246,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL_CHUNK32
             )
+            if head_first and fla_gdn_prefill_op is None:
+                query_non_spec, key_non_spec, value_non_spec = (
+                    x.transpose(1, 2) for x in (query_non_spec, key_non_spec, value_non_spec)
+                )
+            # Reuse only on the native A5 chunk32 path. Each launch overwrites
+            # all active rows before FLA reads them on the same stream.
+            scratch = mixed if use_chunk32 else None
             if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
                 # decode, prefill reuses the suffix of the ordinary gates.
@@ -1244,7 +1268,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     self.dt_bias,
                     # Chunk32 applies sigmoid internally.
                     output_raw_beta=use_chunk32,
+                    workspace=scratch.gates if scratch is not None else None,
                 )
+                if scratch is not None:
+                    scratch.gates = (g_non_spec, beta_non_spec)
             # The built-in fused operator is NPU-only. Keep CPU/unit-test
             # dispatch on the Triton-compatible path even when its availability
             # probe was cached globally.
@@ -1275,7 +1302,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ssm_state,
                     prefill_state_indices,
                     prefill_has_initial_state,
+                    workspace=scratch.initial_state if scratch is not None else None,
                 )
+                if scratch is not None:
+                    scratch.initial_state = initial_state
                 (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,
@@ -1286,6 +1316,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     scale=key_non_spec.shape[-1] ** -0.5,
                     prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
                     fused_fwd=fla_gdn_prefill_op,
+                    head_first=head_first,
                 )
                 scatter_ssm_states_(
                     ssm_state,
