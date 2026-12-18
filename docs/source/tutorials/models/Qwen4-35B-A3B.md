@@ -823,6 +823,10 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
 This section extends the PD separation deployment in [Section 5.2](#52-basic-pd-separation-deployment) with a Memcache-backed KV cache pool supporting two-tier (`HBM + DRAM`) and three-tier (`HBM + DRAM + dedicated SSD / loop block device`) storage. Each engine mounts `MultiConnector` combining `MooncakeConnectorV2` (direct Prefill-to-Decode transfer) and `AscendStoreConnector` (`backend: memcache`).
 
+!!! important "Enable `--enable-prefix-caching` on both Prefill and Decode nodes"
+
+    Unlike non-pooled direct PD separation in [Section 5.2](#52-basic-pd-separation-deployment) (where Decode disables local prefix caching), **both Prefill and Decode nodes must enable `--enable-prefix-caching`** when KV cache pooling (`AscendStoreConnector`) is enabled on `Qwen4-35B-A3B`. Disabling prefix caching on Decode causes Mamba/GDN hybrid cache alignment (`mamba_cache_mode="align"`) and pooling validation to fail.
+
 **Container and dedicated storage device prerequisites (all platforms):**
 
 Before starting the container for a **new three-tier pool**, prepare a personal configuration directory (`<MEMCACHE_CONFIG_DIR>`) and verify that `<SSD_DEVICE_PATH>` (or `<LOOP_DEVICE>`) is a **dedicated blank block or loop device** with no filesystem signature or mountpoint (never point UBS IO at a system disk or an active pool whose cached data must be preserved):
@@ -966,6 +970,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
+        --enable-prefix-caching \
         --enforce-eager \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
@@ -1025,6 +1030,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
+        --enable-prefix-caching \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
@@ -1036,7 +1042,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     - Uses RoCE (`HCCL_INTRA_ROCE_ENABLE=1`) and unsets `ASCEND_ENABLE_USE_FABRIC_MEM`, `ASCEND_GLOBAL_RESOURCE_CONFIG`, and `ASCEND_LOCAL_COMM_RES`.
     - Loads `memcache_hybrid` and `memfabric_hybrid` libraries via `LD_LIBRARY_PATH` and points `MMC_LOCAL_CONFIG_PATH` to `mmc-local.conf`.
-    - Prefill enables layerwise pool access (`use_layerwise: true`, `lookup_rpc_port: "qwen4_35b_pool_p"`); Decode writes decode cache back to the pool (`use_layerwise: false`, `save_decode_cache: true`, `prefill_pp_size: 2`, `lookup_rpc_port: "qwen4_35b_pool_d"`).
+    - Prefill enables layerwise pool access (`use_layerwise: true`, `lookup_rpc_port: "qwen4_35b_pool_p"`); Decode writes decode cache back to the pool (`use_layerwise: false`, `save_decode_cache: true`, `prefill_pp_size: 2`, `lookup_rpc_port: "qwen4_35b_pool_d"`), and **both Prefill and Decode enable `--enable-prefix-caching`**.
     - Leaves `enable_static_kernel` set to `false` on both roles.
 
     After both APIs are ready, start the A2 proxy (`18510`) and run the verification `curl` commands from [Section 5.2](#52-basic-pd-separation-deployment). This pooling deployment reuses the Section 5.2 A2 API, DP RPC, master, and proxy ports (`18511`/`18513`, `19511`/`19513`, `29610`/`29630`, `18510`), so stop the Section 5.2 A2 deployment before starting it.
@@ -1493,7 +1499,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 **Key pooling parameters:**
 
 - Keep `PYTHONHASHSEED=0` identical across Prefill and Decode workers. Use distinct `lookup_rpc_port` IPC identifiers on Prefill and Decode (`qwen4_35b_pool_p` / `qwen4_35b_pool_d` on A2; `qwen4_pool_p` / `qwen4_pool_d` on A3; `qwen4_a5_pool_p` / `qwen4_a5_pool_d` on 950DT), and add an instance suffix when running multiple instances on the same host.
-- **Mamba / hybrid prefix-caching compatibility on vLLM Ascend v0.35.0rc1+:** `vllm_ascend` derives `mamba_cache_mode="align"` from `--enable-prefix-caching` (`vllm_ascend.utils.get_mamba_cache_mode`), and `AscendStore` requires `"align"` mode when validating Mamba/GDN hybrid cache groups (`pool_scheduler.py`). Keep `--enable-prefix-caching` enabled on roles mounting `AscendStoreConnector`, check the resolved `CacheConfig` log at startup, and verify startup, initial pool write, repeat external hit, and P→D generation on your target image.
+- **Enable `--enable-prefix-caching` on both Prefill and Decode (Mamba / hybrid compatibility on vLLM Ascend v0.35.0rc1+):** On `Qwen4-35B-A3B` pooling deployments, **both Prefill and Decode nodes must pass `--enable-prefix-caching`** (do not pass `--no-enable-prefix-caching` on Decode). `vllm_ascend` derives `mamba_cache_mode="align"` from `--enable-prefix-caching` (`vllm_ascend.utils.get_mamba_cache_mode`), and `AscendStore` requires `"align"` mode when validating Mamba/GDN hybrid cache groups (`pool_scheduler.py`). Check the resolved `CacheConfig` log at startup, and verify startup, initial pool write, repeat external hit, and P→D generation on your target image.
 - **Layerwise shared-buffer reuse applicability (`cache_planner.py`):** Parameters such as `layerwise_num_shared_buffers` and `layerwise_independent_layers` take effect only when `hf_text_config.model_type` matches an entry in `CACHE_REUSE_POLICIES` (`vllm_ascend/.../layerwise/cache_planner.py`, which currently registers `qwen4_exp` and `qwen4_exp_text`). Checkpoints whose `text_config.model_type` is `qwen4_moe_text` return an empty shared-buffer reuse layout unless registered (while `layerwise_prefetch_layers` is processed separately by the layerwise pool worker); verify `hf_text_config.model_type` and buffer-reuse initialization logs before relying on shared-buffer parameters.
 - **Sub-connector layerwise configuration (A3 series & 950DT products with Layerwise Proxy):**
 
