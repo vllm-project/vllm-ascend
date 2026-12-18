@@ -363,6 +363,15 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         kwargs_mc2 = self.get_combine_mc_kwargs(hidden_states, combine_metadata)
         combined_output = torch_npu.npu_moe_distribute_combine_v2(**kwargs_mc2)
 
+        x_active_mask = kwargs_mc2.get("x_active_mask")
+        if x_active_mask is not None:
+            # The combine operator skips inactive rows, leaving whatever was
+            # already in its output buffer there. Overwrite those rows with
+            # exact zeros; masked_fill_ also clears NaN/Inf bit patterns,
+            # unlike multiplication by a zero mask.
+            inactive_mask = ~x_active_mask if x_active_mask.dtype == torch.bool else x_active_mask == 0
+            combined_output.masked_fill_(inactive_mask.reshape(-1, *([1] * (combined_output.ndim - 1))), 0)
+
         return combined_output
 
 
