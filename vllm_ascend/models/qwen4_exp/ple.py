@@ -20,7 +20,7 @@ from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from functools import wraps
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 import torch
 import torch.nn.functional as F
@@ -487,7 +487,7 @@ class AscendPCPPLELayer(AscendPLELayer):
         return AscendPCPPLEBackend
 
 
-def _is_npu_tensor(tensor: Any) -> bool:
+def _is_npu_tensor(tensor: Any) -> TypeGuard[torch.Tensor]:
     return isinstance(tensor, torch.Tensor) and tensor.device.type == "npu"
 
 
@@ -548,7 +548,12 @@ def _try_ple_spec_metadata_fast(
     masks_buf = getattr(builder, "spec_sequence_masks", None)
     query_start_loc_buf = getattr(builder, "spec_query_start_loc", None)
     accepted_buf = getattr(builder, "num_accepted_tokens", None)
-    if not all(_is_npu_tensor(buf) for buf in (state_indices_buf, masks_buf, query_start_loc_buf, accepted_buf)):
+    if (
+        not _is_npu_tensor(state_indices_buf)
+        or not _is_npu_tensor(masks_buf)
+        or not _is_npu_tensor(query_start_loc_buf)
+        or not _is_npu_tensor(accepted_buf)
+    ):
         return None
     if (
         state_indices_buf.ndim != 1

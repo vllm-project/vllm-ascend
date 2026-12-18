@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -126,8 +127,8 @@ def installed_build(monkeypatch: pytest.MonkeyPatch):
             builder_cls._ascend_spec_fast_path_installed = saved_marker
 
 
-def _make_builder_instance(builder_cls: type, attrs: SimpleNamespace) -> object:
-    builder = object.__new__(builder_cls)
+def _make_builder_instance(builder_cls: type, attrs: SimpleNamespace) -> Any:
+    builder: Any = object.__new__(builder_cls)
     builder.__dict__.update(attrs.__dict__)
     return builder
 
