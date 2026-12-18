@@ -34,7 +34,6 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm_ascend.ops.triton.qwen4_exp import mtp_embedding as _mtp_embedding  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp import mtp_sampling as _mtp_sampling  # noqa: F401
-from vllm_ascend.ops.triton.qwen4_exp.hc import gather_mtp_step0_rows
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
@@ -42,6 +41,15 @@ from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from .capabilities import use_fused_mtp_entry, use_mtp_local_argmax
 from .model import filter_skipped_qsa_scales, prepare_qwen4_exp_lm_head_nz
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
+
+try:
+    from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import (  # type: ignore[import-not-found,import-untyped]
+        prepare_gbsa_visible_and_counts as _prepare_gbsa,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_metadata":
+        raise
+    _prepare_gbsa = None
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
 
@@ -164,6 +172,45 @@ def _remap_modelslim_mtp_layer_ids(
 
 
 _upstream_make_draft_vllm_config = upstream_mtp._make_draft_vllm_config
+
+
+@contextmanager
+def _qsa_metadata_stream(meta_stream):
+    """Join partial submissions if launch fails before the speculator owns the events."""
+    main_stream = torch.npu.current_stream()
+    try:
+        with torch.npu.stream(meta_stream):
+            meta_stream.wait_stream(main_stream)
+            yield
+    except BaseException:
+        main_stream.wait_stream(meta_stream)
+        raise
+
+
+def _fill_mtp_gbsa_lengths(raw_meta, visible, sparse_count, compress_ratio: int, max_groups: int) -> None:
+    """Fill the decode scratch buffers on the metadata stream."""
+    rows = visible.shape[0]
+    if visible.device.type == "npu" and _prepare_gbsa is not None:
+        from . import capabilities
+
+        use_fused = getattr(capabilities, "use_fused_step_metadata", None)
+        if use_fused is not None and use_fused():
+            _prepare_gbsa(
+                raw_meta.logical_positions[:rows],
+                raw_meta.seq_lens,
+                raw_meta.token_to_req[:rows],
+                visible,
+                sparse_count,
+                rows=rows,
+                max_groups=max_groups,
+                compress_ratio=compress_ratio,
+                num_kv_heads=sparse_count.shape[0],
+            )
+            return
+    lengths = raw_meta.seq_lens[raw_meta.token_to_req[:rows].long()]
+    positions = raw_meta.logical_positions[:rows]
+    visible.copy_(torch.minimum((positions + 1).clamp_min(0), lengths))
+    sparse_count.copy_(visible.floor_divide(compress_ratio).clamp_max(max_groups))
 
 
 def _make_draft_vllm_config(
@@ -344,10 +391,6 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         if positions.ndim > 1:
             positions = positions[0]
 
-        current_step_idx = spec_step_idx % self.num_mtp_layers
-        layer = self.layers[current_step_idx]
-        attn_hc = layer.attn_hyper_connection
-
         # The V2 speculator builds the complete local drafter on the last
         # target PP rank. Follow the upstream Qwen4Exp contract: the absence
         # of transported intermediates identifies that local drafter entry,
@@ -368,6 +411,8 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         else:
             hidden_states = intermediate_tensors["hidden_states"]
 
+        current_step_idx = spec_step_idx % self.num_mtp_layers
+        layer = self.layers[current_step_idx]
         # Match the upstream transport contract: the drafter boundary is
         # full-token, and HC SP owns the local shard independently of MoE SP.
         if self.use_hc_sequence_parallel and not already_sp_sharded:
@@ -376,10 +421,11 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         indices = None if torch.compiler.is_compiling() else getattr(self, "_step0_early_slice_indices", None)
         if indices is not None and indices.shape[0] < hidden_states.shape[0]:
             from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+            from vllm_ascend.ops.triton.qwen4_exp.hc import gather_mtp_step0_rows
 
             # Attention must populate KV for every token. The single remaining
             # MLP and the final HC mix need only the selected request rows.
-            hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+            hidden_states, block_input, injection = layer.attn_hyper_connection.mix(hidden_states)
             attn_out = layer.self_attn(hidden_states=block_input, positions=positions)
             hidden_states, attn_out, injection = gather_mtp_step0_rows(hidden_states, attn_out, injection, indices)
             hidden_states, block_input, injection = layer.mlp_hyper_connection.combine_and_mix(
@@ -478,6 +524,44 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
                 )
         return super().load_weights(weights)
 
+    @property
+    def prefers_local_argmax_reduction(self) -> bool:
+        return use_mtp_local_argmax() and self.lm_head.parallel_mode is VocabParallelMode.STANDARD
+
+    def get_top_tokens(self, hidden_states: torch.Tensor, spec_step_idx: int = 0) -> torch.Tensor:
+        """Greedy Qwen draft token IDs using the standard TP vocabulary shards."""
+        del spec_step_idx
+        lm_head = self.lm_head
+        processor = self.logits_processor
+        if lm_head.parallel_mode is not VocabParallelMode.STANDARD:
+            logits = self.compute_logits(hidden_states)
+            assert logits is not None
+            return logits.argmax(dim=-1)
+        if processor.scale <= 0:
+            raise ValueError("Local argmax requires positive logit scaling")
+        rows = hidden_states.shape[0]
+        if rows == 0:
+            return torch.empty((0,), dtype=torch.int64, device=hidden_states.device)
+
+        logits = processor._apply_head(lm_head, hidden_states, None)
+        if processor.soft_cap is not None:
+            logits = torch.tanh(logits / processor.soft_cap) * processor.soft_cap
+        if processor.scale != 1.0:
+            logits = logits * processor.scale
+        processor._mask_outside_vocab(logits, lm_head)
+
+        # Use torch.argmax (ArgMaxV2 on AIV, deterministic lowest-index tie-break)
+        # + fused int32 pair packing and dim=0 AllGather (zero transpose).
+        local_max_indices = torch.argmax(logits, dim=-1).to(torch.int64)
+        vocab_start = int(lm_head.shard_indices.org_vocab_start_index)
+        tp_size = int(lm_head.tp_size)
+        if tp_size <= 1:
+            return local_max_indices + vocab_start
+
+        local_pair = torch.ops.vllm.ascend_pack_local_argmax_pair(logits, local_max_indices, vocab_start)
+        gathered = get_tp_group().all_gather(local_pair, dim=0)
+        return torch.ops.vllm.ascend_reduce_tp_argmax_pairs(gathered, tp_size)
+
     def process_weights_after_loading(self) -> None:
         # Keep entry projection weights in ND so both FP16 and BF16 use the
         # baseline matmul path at decode shapes such as M=80.
@@ -486,8 +570,8 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
             parent_hook()
-        prepare_model_textgr_weights(self)
         prepare_qwen4_exp_lm_head_nz(self)
+        prepare_model_textgr_weights(self)
         # Pre-materialize rotary caches on the layer device/dtype so MTP FULL
         # ACLGraph capture never allocates a temporary rotary workspace.
         for layer in getattr(self.model, "layers", ()):
@@ -619,7 +703,6 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
 
         from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
         from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
-        from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import prepare_gbsa_visible_and_counts
 
         num_kv_heads, layout_kv = resolve_qsa_kv_layout(kv_cache[0])
         compress_ratio = int(attn.indexer.compress_ratio)
@@ -630,10 +713,7 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         cu_q_req = getattr(main_meta, "qsa_request_cu_q", None)
         cu_q_arg = cu_q_req if cu_q_req is not None else cu_q
         kv_lengths = raw_meta.seq_lens if cu_q_req is not None else visible
-        main_stream = torch.npu.current_stream()
-        start_evt = main_stream.record_event()
-        with torch.npu.stream(meta_stream):
-            meta_stream.wait_event(start_evt)
+        with _qsa_metadata_stream(meta_stream):
             li_meta = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
                 int(attn.indexer.index_n_heads),
                 1,
@@ -649,17 +729,7 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
                 cmp_ratio=compress_ratio,
             )
             li_evt = meta_stream.record_event()
-            prepare_gbsa_visible_and_counts(
-                raw_meta.logical_positions[:rows],
-                raw_meta.seq_lens,
-                raw_meta.token_to_req[:rows],
-                visible,
-                sparse_count,
-                rows=rows,
-                max_groups=max_groups,
-                compress_ratio=GBSA_COMPRESS_RATIO,
-                num_kv_heads=num_kv_heads,
-            )
+            _fill_mtp_gbsa_lengths(raw_meta, visible, sparse_count, GBSA_COMPRESS_RATIO, max_groups)
             gbsa_meta = generic_block_sparse_attention_metadata(
                 sparse_idx,
                 sparse_count,
@@ -684,44 +754,6 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         comp_meta._async_li_meta = (li_meta, li_evt)
         main_meta._async_gbsa_meta = (gbsa_meta, gbsa_evt)
         return (comp_meta, main_meta, li_evt, gbsa_evt)
-
-    @property
-    def prefers_local_argmax_reduction(self) -> bool:
-        return use_mtp_local_argmax() and self.lm_head.parallel_mode is VocabParallelMode.STANDARD
-
-    def get_top_tokens(self, hidden_states: torch.Tensor, spec_step_idx: int = 0) -> torch.Tensor:
-        """Greedy Qwen draft token IDs using the standard TP vocabulary shards."""
-        del spec_step_idx
-        lm_head = self.lm_head
-        processor = self.logits_processor
-        if lm_head.parallel_mode is not VocabParallelMode.STANDARD:
-            logits = self.compute_logits(hidden_states)
-            assert logits is not None
-            return logits.argmax(dim=-1)
-        if processor.scale <= 0:
-            raise ValueError("Local argmax requires positive logit scaling")
-        rows = hidden_states.shape[0]
-        if rows == 0:
-            return torch.empty((0,), dtype=torch.int64, device=hidden_states.device)
-
-        logits = processor._apply_head(lm_head, hidden_states, None)
-        if processor.soft_cap is not None:
-            logits = torch.tanh(logits / processor.soft_cap) * processor.soft_cap
-        if processor.scale != 1.0:
-            logits = logits * processor.scale
-        processor._mask_outside_vocab(logits, lm_head)
-
-        # Use torch.argmax (ArgMaxV2 on AIV, deterministic lowest-index tie-break)
-        # + fused int32 pair packing and dim=0 AllGather (zero transpose).
-        local_max_indices = torch.argmax(logits, dim=-1).to(torch.int64)
-        vocab_start = int(lm_head.shard_indices.org_vocab_start_index)
-        tp_size = int(lm_head.tp_size)
-        if tp_size <= 1:
-            return local_max_indices + vocab_start
-
-        local_pair = torch.ops.vllm.ascend_pack_local_argmax_pair(logits, local_max_indices, vocab_start)
-        gathered = get_tp_group().all_gather(local_pair, dim=0)
-        return torch.ops.vllm.ascend_reduce_tp_argmax_pairs(gathered, tp_size)
 
     def embed_input_ids(
         self,

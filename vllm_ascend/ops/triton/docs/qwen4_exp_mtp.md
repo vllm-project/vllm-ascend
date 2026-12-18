@@ -1,21 +1,17 @@
-# Qwen4Exp MTP row selection, embedding and sampling
+# Qwen4Exp MTP step 0 row selection
 
 ## Description
 
 On Ascend, the Qwen4Exp drafter runs attention on all rows to keep the KV cache
 current. For a single indexed-attention layer, it can then select the last row
 of each request before the MLP. One kernel gathers the residual, attention
-output and optional injection weights. The embedding lookup and TP sampling
-kernels avoid intermediate tensors at the input and output of the model.
+output and optional injection weights.
 
 ## Parameters
 
 | Wrapper | Inputs | Result |
 | --- | --- | --- |
 | `gather_mtp_step0_rows` | Hidden states [T, C*H], attention [T, H], optional injection [T, C], int32 or int64 indices [R] | Corresponding rows in request order with leading dimension R and unchanged dtypes |
-| `vocab_parallel_embedding_lookup` | Integer token IDs, local weight [V, H], inclusive start and exclusive end of the original vocab shard | Embeddings with the input ID shape followed by H, zero for IDs outside the shard |
-| `pack_local_argmax_pair` | Logits [R, V], local maximum indices [R], shard start | INT32 [R, 2] with ordered keys and global token IDs |
-| `reduce_tp_argmax_pairs` | Rank-major INT32 pairs [TP*R, 2], TP size | INT64 token IDs [R] |
 
 ## Constraints
 
@@ -27,17 +23,10 @@ index vector uses PyTorch. The kernel specializes on feature widths, including
 the optional injection width. The row count determines the launch grid.
 The Qwen4 BF16 path uses H=2048 and C=4 on the tested A3 model.
 
-The lookup requires a standard unquantized embedding with no added vocabulary.
-The caller performs TP reduction. Sampling masks padded logits before local
-argmax, gathers pairs in TP order, then resolves ties in favor of the first
-rank. Sampling is restricted to compatible greedy draft configurations.
-
 ## Origin and Differences
 
-The row gather replaces three independent row selections. The lookup combines
-range checking, offset calculation and local embedding access. The argmax
-reduction exchanges two integers per row per rank in place of full logits.
-The PyTorch implementations provide CPU references.
+The row gather replaces three independent row selections. The PyTorch
+implementation provides a CPU reference and handles strided indices.
 
 ## A3 Step 0 data movement
 
@@ -52,9 +41,8 @@ other devices and packages without TLA keep the existing dispatch.
 ## Test Cases
 
 Run the A3 tests with `pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_mtp_step0.py`.
-They check exact row selection for contiguous and strided indices, eager execution
-and graph replay with each input in FRACTAL_NZ format, vocab shard boundaries
-and argmax ties across two and four simulated ranks.
+They check exact row selection for contiguous and strided indices, plus eager
+execution and graph replay with each input in FRACTAL_NZ format.
 
 ## Example
 
