@@ -1,28 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Muse Spark Open on two NPUs, with and without expert parallelism.
-
-The reduced config and the dummy-weight harness come from the one-card test;
-the parallel layout differs, and under expert parallelism the expert hidden
-size is widened to what the MC2 dispatch kernel accepts. What this adds over
-that test:
-
-* under expert parallelism the experts are really sharded (``ep_size == 2``,
-  half the experts per rank), the MoE communication method the selector lands
-  on is recorded, and the one path that cannot carry Muse Spark's per-route
-  norm is rejected,
-* under plain tensor parallelism every expert is sliced along its
-  intermediate size, so the down-projection rows are summed over TP before the
-  per-route norm, and the runner skips its final all-reduce,
-* in both layouts the decode still replays, so the routing is deterministic.
-
-What it does not check is the *value* of the per-route norm in either layout.
-Dummy weights are sharded differently per layout, so there is no one-card
-output to compare against. ``tests/ut/models/test_muse_spark.py`` pins the
-properties the norm rests on: under expert parallelism it is a row-wise norm
-that commutes with the dispatch permutation, and under tensor parallelism the
-summed TP partials are the unsharded rows.
-"""
+"""Verify expert layout, communication and deterministic generation under TP2 with and without EP."""
 
 from typing import Any, cast
 
@@ -44,11 +22,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 TENSOR_PARALLEL_SIZE = 2
-# The MC2 dispatch kernel wants the expert hidden size in [1024, 8192]
-# (``npu_moe_distribute_dispatch_v2`` fails tiling below it), so the latent
-# width the one-card test uses is too narrow here. The released model sits at
-# 4096. Widening it makes the pooler expand rather than reduce, which the code
-# does not care about and no assertion here reads.
+# MC2 dispatch requires an expert hidden size of at least 1024.
 EP_TEXT_CONFIG = TEXT_CONFIG | {
     "moe_hidden_size": 1024,
     "moe_intermediate_size": 1024,
@@ -115,11 +89,7 @@ def test_muse_spark_expert_parallel_shards_and_replays(tmp_path):
 
     assert len(comm_methods) == TENSOR_PARALLEL_SIZE
     assert len(set(comm_methods)) == 1, f"ranks disagree on the MoE comm method: {comm_methods}"
-    # Which of these the selector picks depends on the device policy: A5 and A3
-    # reach MC2 at two ranks, A2 requires a 16-rank EP group and stays on
-    # ALLGATHER. Both keep the MLP stage, and therefore the per-route norm.
-    # FUSED_MC2 fuses dispatch, MLP and combine into one operator and has no
-    # place for that norm, which is why the model rejects it at construction.
+    # FUSED_MC2 would bypass the per-route norm.
     assert comm_methods[0] in {"MC2", "ALLGATHER"}, f"unexpected MoE comm method {comm_methods[0]}"
     print(f"MoE comm method under EP=2: {comm_methods[0]}")
 

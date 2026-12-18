@@ -1,30 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Muse Spark Open bring-up on one NPU: a reduced model with dummy weights.
-
-Functional smoke, not accuracy: no checkpoint or tokenizer is downloaded. The
-reduced text config keeps every Muse Spark per-layer pattern (3:1 sliding to
-full attention, NoPE on the full layer, dense and latent-MoE feed-forwards)
-at small widths, and the sliding window is shorter than the prompt so the
-windowed path is exercised. One case runs it with the decode graphs captured,
-since that is a different code path and not the one the other cases take.
-"""
+"""Check attention and graph replay on a small Muse Spark model with dummy weights."""
 
 import json
 import math
 from typing import Any
 
 import pytest
-import torch
 from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from vllm_ascend.models import _upstream_has_module
 
-# The same gate the registration uses, so the test skips exactly when the adapter
-# is inert. A marker rather than ``importorskip``: the release pin carries no Muse
-# Spark, and a module-level skip there collects no tests at all, which the job
-# reports as a failure instead of a skip.
+# Keep the tests collectable on vLLM versions without Muse Spark.
 pytestmark = pytest.mark.skipif(
     not _upstream_has_module("vllm.models.muse_spark.amd.model"),
     reason="vLLM without Muse Spark",
@@ -99,14 +87,7 @@ class MuseSparkWorker:
         return True
 
     def decode_graphs_captured(self) -> tuple[bool, str]:
-        """Whether the decode path really ended up captured, and what it is.
-
-        What the engine settles on is not what was asked: the platform lowers
-        cudagraph_mode for a model it will not capture, so a test that only
-        passed the flag would pass against a run that fell back to eager. The
-        mode is read rather than its name matched, because it can be a pair of
-        values whose string form says neither.
-        """
+        """Check the effective graph mode after platform adjustments."""
         from vllm.config import CUDAGraphMode
 
         mode = self.model_runner.compilation_config.cudagraph_mode

@@ -96,12 +96,7 @@ EPS = 1e-5
 
 
 def _reference_fused_rmsnorm(x, weight, eps, *, out_dtype=None, gain_center=0.0, input_scale=False, **_):
-    """What upstream's fused RMSNorm kernel computes, on CPU.
-
-    Same contract as the kernel: fp32 throughout, ``weight + gain_center`` for
-    the zero-centered gammas, the weight applied before the norm instead of
-    after when ``input_scale`` is set, and one rounding at the end.
-    """
+    """Compute RMSNorm in FP32 with a single output cast."""
     out_dtype = out_dtype or x.dtype
     x32 = x.float()
     gamma = None if weight is None else weight.float() + gain_center
@@ -116,14 +111,7 @@ def _reference_fused_rmsnorm(x, weight, eps, *, out_dtype=None, gain_center=0.0,
 
 @pytest.fixture(autouse=True)
 def _rmsnorm_on_cpu():
-    """Stand in for the fused RMSNorm kernel for the whole module.
-
-    The norms keep upstream's Triton kernel on Ascend, and these tests run on
-    CPU, so anything calling a norm's ``forward`` -- the attention tests reach
-    ``qk_norm`` through ``_qk_norm_rope_kv_insert`` -- would launch a device
-    kernel with no device under it. Patched rather than switched off by a flag,
-    so the tests exercise the path that ships.
-    """
+    """Replace the Triton RMSNorm kernel for CPU tests."""
     with (
         patch.object(upstream_layers, "fused_rmsnorm_fwd", side_effect=_reference_fused_rmsnorm),
         patch.object(muse_spark, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=None)),
@@ -191,27 +179,6 @@ def _bare_moe_method(rows: torch.Tensor | None = None) -> nn.Module:
     return method
 
 
-def test_the_pre_norm_all_reduce_reaches_a_quantized_checkpoints_scheme():
-    """A quantized checkpoint's MLP stage is the scheme the adapter wraps, and
-    the TP all-reduce has to land there too.
-
-    This is what a subclass of the unquantized MoE method cannot do: the
-    quantized path never constructs one, so the partial rows would be
-    normalized unreduced and every TP rank would return a different answer.
-    """
-    experts = object.__new__(muse_spark.AscendMuseSparkRoutedExperts)
-    nn.Module.__init__(experts)
-    experts.moe_config = SimpleNamespace(moe_parallel_config=SimpleNamespace(tp_size=2))
-    scheme = _StubMlpStage()
-    adapter = _StubAdapter(scheme)
-    experts.quant_method = adapter
-
-    assert experts.adopt_mlp_stage() is scheme
-
-    assert scheme.pre_norm_all_reduce is True
-    assert not muse_spark.has_post_expert_norm(adapter)
-
-
 def test_muse_restores_activation_dtype_before_moe_finalize():
     layer = object.__new__(muse_spark.AscendMuseSparkRoutedExperts)
     combined = torch.tensor([[0.12345, -0.6789]], dtype=torch.float32)
@@ -223,11 +190,7 @@ def test_muse_restores_activation_dtype_before_moe_finalize():
 
 
 def test_tp_partial_rows_are_summed_before_the_norm():
-    """Without expert parallelism each TP rank holds half of every expert's
-    intermediate size, so its down-projection rows are partial sums. Summing
-    them before the norm gives the unsharded rows' norm on every rank;
-    normalizing the partials and summing afterwards does not.
-    """
+    """TP partials must be summed before normalization."""
     torch.manual_seed(0)
     hidden_size, intermediate_size, num_rows = 8, 6, NUM_TOKENS * 3
     norm = _post_expert_norm(hidden_size)
@@ -257,26 +220,29 @@ def test_tp_partial_rows_are_summed_before_the_norm():
     assert not torch.allclose(normalized_partials, expected)
 
 
-def test_the_norm_lands_on_the_scheme_a_quantized_checkpoint_installs():
-    """Quantized, ``apply_gmm2`` runs on the scheme the adapter wraps, not the
-    adapter, because that is the object handed to ``fused_experts``."""
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_quantized_scheme_reduces_tp_partials_before_norm(tp_size):
     torch.manual_seed(0)
     hidden_size = 8
     routed_rows = torch.randn(NUM_TOKENS, hidden_size)
     scheme = _StubMlpStage()
     scheme.rows = routed_rows
-    adapter = _StubAdapter(scheme)
+    experts = object.__new__(muse_spark.AscendMuseSparkRoutedExperts)
+    nn.Module.__init__(experts)
+    experts.moe_config = SimpleNamespace(moe_parallel_config=SimpleNamespace(tp_size=tp_size))
+    experts.quant_method = _StubAdapter(scheme)
 
-    target = muse_spark.adopt_post_expert_norm(adapter)
-
-    assert target is scheme
-    assert not muse_spark.has_post_expert_norm(adapter)
+    assert experts.adopt_mlp_stage() is scheme
+    assert scheme.pre_norm_all_reduce is (tp_size > 1)
+    assert not muse_spark.has_post_expert_norm(experts.quant_method)
     norm = _post_expert_norm(hidden_size)
-    target.post_expert_norm_fn = norm.forward
-    torch.testing.assert_close(
-        scheme.apply_gmm2(None, None, None),
-        norm.forward_native(routed_rows, out_dtype=routed_rows.dtype),
-    )
+    experts.attach_post_expert_norm(norm.forward)
+    reduced = routed_rows + torch.randn_like(routed_rows)
+    with patch.object(muse_spark, "tensor_model_parallel_all_reduce", return_value=reduced) as reduce:
+        actual = scheme.apply_gmm2(None, None, None)
+    assert reduce.call_count == int(tp_size > 1)
+    expected = reduced if tp_size > 1 else routed_rows
+    torch.testing.assert_close(actual, norm.forward_native(expected, out_dtype=routed_rows.dtype))
 
 
 def _attention(rotary_emb=None) -> muse_spark.AscendMuseSparkAttention:
@@ -313,12 +279,7 @@ def test_attention_hands_the_kv_cache_write_back_to_the_backend():
 
 
 class _Rope:
-    """A rotary embedding that records how it was entered.
-
-    ``forward_native`` is here to fail the test if it is ever taken again: the
-    real rotary embedding is an ``AscendRotaryEmbedding``, so the model must
-    call it rather than step around it.
-    """
+    """Record the RoPE inputs and reject calls that bypass the Ascend operator."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, torch.Tensor, torch.Tensor]] = []
@@ -434,11 +395,7 @@ class _StubLinear(nn.Module):
 
 
 class _FakeRoutedExperts(nn.Module):
-    """The container the factory returns, with the real norm plumbing on it.
-
-    The methods are taken from the class under test rather than reimplemented,
-    so a change to how the norm is installed shows up here.
-    """
+    """Stub the factory output while keeping the real norm hooks."""
 
     mlp_stage_method = muse_spark.AscendMuseSparkRoutedExperts.mlp_stage_method
     attach_post_expert_norm = muse_spark.AscendMuseSparkRoutedExperts.attach_post_expert_norm
@@ -458,10 +415,7 @@ def _ep_group(world_size: int, rank: int = 0) -> SimpleNamespace:
 
 
 def _build_moe(*, vllm_config=None, ep_world_size: int = 1, ep_rank: int = 0, enable_fused_mc2: int = 0):
-    """Build the MoE with the factory, the vLLM linears and the groups stubbed.
-
-    Returns the layer and the keyword arguments the factory was called with.
-    """
+    """Return the MoE and the arguments passed to its expert factory."""
     if vllm_config is None:
         vllm_config = _moe_vllm_config(enable_expert_parallel=False)
     factory = patch.object(muse_spark, "FusedMoEFactory", side_effect=lambda **kwargs: _FakeRunner())
@@ -480,29 +434,20 @@ def _build_moe(*, vllm_config=None, ep_world_size: int = 1, ep_rank: int = 0, en
     return moe, fused_moe.call_args.kwargs
 
 
-def test_moe_builds_under_tensor_parallelism_without_ep():
-    # vLLM builds the EP group over the TP ranks of every MoE model, so TP=2
-    # yields a two-rank EP group even with expert parallelism disabled.
-    moe, _ = _build_moe(ep_world_size=2)
+@pytest.mark.parametrize("use_ep", [False, True])
+def test_moe_expert_layout_and_pooled_width(use_ep):
+    # TP2 creates a two-rank EP group even when EP is disabled.
+    cfg = _moe_vllm_config(enable_expert_parallel=use_ep)
+    config = cfg.model_config.hf_text_config
+    moe, kwargs = _build_moe(vllm_config=cfg, ep_world_size=2, ep_rank=1)
 
-    assert moe.ep_size == 1
-    assert moe.n_local_physical_experts == moe.n_physical_experts == 4
-
-
-def test_moe_shards_the_experts_across_the_expert_parallel_group():
-    """The per-route norm is row-wise, so a rank normalizing its own rows is
-    still normalizing per route. Only the expert bookkeeping changes."""
-    moe, _ = _build_moe(
-        vllm_config=_moe_vllm_config(enable_expert_parallel=True),
-        ep_world_size=2,
-        ep_rank=1,
-    )
-
-    assert moe.use_ep
-    assert moe.ep_size == 2
-    assert moe.n_physical_experts == 4
-    assert moe.n_local_physical_experts == 2
-    assert (moe.physical_expert_start, moe.physical_expert_end) == (2, 4)
+    assert moe.use_ep is use_ep
+    assert moe.ep_size == (2 if use_ep else 1)
+    assert moe.n_physical_experts == kwargs["num_experts"] == config.num_local_experts
+    assert moe.n_local_physical_experts == (2 if use_ep else 4)
+    assert (moe.physical_expert_start, moe.physical_expert_end) == ((2, 4) if use_ep else (0, 4))
+    assert kwargs["hidden_size"] == config.moe_hidden_size != config.hidden_size
+    assert kwargs["intermediate_size"] == config.moe_intermediate_size
 
 
 def test_moe_rejects_the_fused_dispatch_mlp_combine_path():
@@ -534,23 +479,8 @@ def test_runner_skips_the_final_all_reduce_after_the_pre_norm_one():
     assert runner._fused_output_is_reduced
 
 
-def test_moe_sizes_the_experts_to_the_pooled_width():
-    """The experts live after the pooler, so they take the latent width."""
-    config = _moe_vllm_config(enable_expert_parallel=False).model_config.hf_text_config
-    _, kwargs = _build_moe()
-
-    assert kwargs["hidden_size"] == config.moe_hidden_size
-    assert kwargs["hidden_size"] != config.hidden_size
-    assert kwargs["intermediate_size"] == config.moe_intermediate_size
-    assert kwargs["num_experts"] == config.num_local_experts
-
-
 def _bare_routed_experts(num_experts: int, hidden_size: int, intermediate_size: int):
-    """The routed experts without their constructor, which needs a live vLLM config.
-
-    Each expert parameter records what reaches its weight loader. The real
-    loader is upstream's: it keeps this rank's experts and TP slice.
-    """
+    """Construct routed experts without a distributed group."""
     experts = object.__new__(muse_spark.AscendMuseSparkRoutedExperts)
     nn.Module.__init__(experts)
     experts.layer_name = "model.layers.1.feed_forward.experts"
@@ -572,12 +502,7 @@ def _bare_routed_experts(num_experts: int, hidden_size: int, intermediate_size: 
 
 
 def test_routed_experts_load_the_consolidated_checkpoint_tensors():
-    """The checkpoint stacks every expert into one tensor per projection.
-
-    The generic ``RoutedExperts.load_weights`` matches neither ``w13_weight``
-    nor ``w2_weight`` and skips them without an error, which the loader's
-    unloaded-weight check does not catch for MoE parameters.
-    """
+    """Load stacked expert tensors into their local shards."""
     num_experts, hidden_size, intermediate_size = 3, 4, 2
     experts, calls = _bare_routed_experts(num_experts, hidden_size, intermediate_size)
     w13 = torch.randn(num_experts, 2 * intermediate_size, hidden_size)
