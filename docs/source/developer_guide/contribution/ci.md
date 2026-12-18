@@ -8,7 +8,7 @@ One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/
 
 | Mode | When it runs | What it does | Status |
 | --- | --- | --- | --- |
-| `basic` | PR opened or reopened | The lightweight tier: PR title check, secret scan, lint hooks and mypy (`pre-commit`), CodeQL (`codeql`), the coverage recommendation, test selection, and the selected unit tests on CPU (`unit-test`). | `ci-basic` |
+| `basic` | PR opened or reopened | The lightweight tier: PR title check, secret scan, lint hooks and mypy (`pre-commit`), advisory CodeQL (`codeql`), the coverage recommendation, test selection, and the selected unit tests on CPU (`unit-test`). | `ci-basic` |
 | `e2e` | `/ci run` | Runs whatever the PR's current labels authorize: the lightweight tier if `ci-basic` is not already green on this commit, plus the precise NPU E2E with `ready-precise`. Dispatches the `a5` and `main2main` modes when those labels are present. | `ci-e2e` |
 | `a5` | `/ci run` with `ready-a5` | The curated A5 tests, independently of the precise suite. | `ci-e2e-a5` |
 | `main2main` | `/ci run` with `main2main` | The full suite on both the verified vLLM main commit and the matched release tag. | `ci-e2e-main2main` |
@@ -18,6 +18,8 @@ One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/
 Modes run in isolated concurrency groups, so an A5 dispatch never cancels a precise run in flight; the per-suite statuses are what prevents one suite's result from being overwritten by another's.
 
 The last row matters most for you. `ci-gate` is the status that blocks or allows the merge, and it fails when a required suite failed or when something is still missing, such as a test label or an owner approval.
+
+CodeQL (`codeql`) runs as an advisory security scan: a failed or cancelled scan reports a warning but does not block `ci-gate` and does not skip `unit-test` or the E2E jobs.
 
 The repository does not run the full test suite on every pull request. The NPU runners are a shared resource, so the run is limited to what the change can affect.
 
