@@ -4,5 +4,5 @@ entries:
     text: >-
       Added a Hy4 Flash recipe for Ascend 950DT, including a two-host P4D8
       guide for W4A4 Prefill and W4A8 Decode configured for a 1,048,576-token
-      context limit and 128-token KV blocks. The guide uses MindIE Motor
+      context limit. The guide uses MindIE Motor
       Coordinator to route requests.
