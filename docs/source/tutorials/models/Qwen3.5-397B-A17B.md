@@ -1690,7 +1690,7 @@ This section covers two pooled deployments. Sections 5.9.1–5.9.3 add a shared 
 
 | Role | Physical devices | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
-| Prefill | 0-7 | 1 / 8 | 30060 | 55220 | `memcache / false` |
+| Prefill | 0-7 | 1 / 8 | 30060 | 55220 | `memcache / true` |
 | Decode | 8-15 | 2 / 4 | 30050 | 56010 | `memcache / false` |
 
 #### 5.9.1 Prepare MemCache {: #591-prepare-memcache }
@@ -1730,7 +1730,6 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
       "kv_connector": "MultiConnector",
       "kv_role": "kv_producer",
       "kv_port": "55220",
-      "engine_id": "0",
       "kv_connector_extra_config": {
         "connectors": [
           {
@@ -1755,8 +1754,8 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
             "kv_connector_extra_config": {
               "backend": "memcache",
               "lookup_rpc_port": "0",
-              "use_layerwise": false,
-              "enable_lookup": true
+              "use_layerwise": true,
+              "layerwise_prefetch_layers": 3
             }
           }
         ]
@@ -1771,7 +1770,6 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
       "kv_connector": "MultiConnector",
       "kv_role": "kv_consumer",
       "kv_port": "56010",
-      "engine_id": "2",
       "kv_connector_extra_config": {
         "connectors": [
           {
@@ -1796,8 +1794,7 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
             "kv_connector_extra_config": {
               "backend": "memcache",
               "lookup_rpc_port": "1",
-              "use_layerwise": false,
-              "enable_lookup": false
+              "use_layerwise": false
             }
           }
         ]
@@ -1841,7 +1838,6 @@ Replace each launcher's `--kv-transfer-config` JSON with the corresponding block
       "kv_buffer_device": "npu",
       "kv_role": "kv_producer",
       "kv_port": "55220",
-      "engine_id": "0",
       "kv_connector_extra_config": {
         "connectors": [
           {
@@ -1883,7 +1879,6 @@ Replace each launcher's `--kv-transfer-config` JSON with the corresponding block
       "kv_buffer_device": "npu",
       "kv_role": "kv_consumer",
       "kv_port": "56010",
-      "engine_id": "2",
       "kv_connector_extra_config": {
         "connectors": [
           {
