@@ -18,7 +18,11 @@ Prefill and mixed batches run eagerly. Use eager execution or
 `FULL_DECODE_ONLY` for decode. Prefix caching reuses compressed pages.
 Experimental Qwen MTP verification uses per-query causal limits and requires
 uniform verification batches in graph mode. The draft and recurrent states
-retain their native formats.
+retain their native formats. With TP2 and MTP, the plugin splits tensor-parallel
+all-gathers into chunks of at most 256 KiB per rank to avoid a large-message
+HCCL connection timeout observed during profiling on Ascend 950. The chunks
+preserve element order and precision. Extra collective calls and temporary
+buffers can increase latency and peak memory.
 
 KV transfer, context parallelism, FlashComm sequence parallelism, NZ KV layout,
 cross-layer KV sharing, sliding windows, ALiBi, attention sinks and logits soft
