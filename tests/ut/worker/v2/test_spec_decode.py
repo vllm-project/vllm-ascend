@@ -71,6 +71,7 @@ def test_eager_ngram_forwards_current_request_state(monkeypatch):
         "vllm.v1.worker.gpu.spec_decode.ngram.speculator",
         "NgramGPUSpeculator",
     )
+    assert not v2_spec_decode.can_reuse_speculator(config)
     result = init_speculator(config, device, req_states)
     assert result is speculator_cls.return_value
     speculator_cls.assert_called_once()
@@ -103,6 +104,7 @@ def test_draft_compilation_config_respects_enforce_eager(monkeypatch, enforce_ea
         cudagraph_capture_sizes=[6, 12, 24],
         max_cudagraph_capture_size=24,
     )
+    assert not v2_spec_decode.can_reuse_speculator(config)
     target_compilation = config.compilation_config
     speculator_cls = _mock_speculator_module(
         monkeypatch,
@@ -463,6 +465,12 @@ def test_init_speculator_main_supports_custom_speculator(custom_speculators):
 
     with pytest.raises(ValueError, match="requires request states"):
         init_speculator(cfg_with_req, device, None)
+
+    cfg_with_req.speculative_config.enforce_eager = True
+    cfg_with_req.compilation_config = SimpleNamespace(mode=CompilationMode.NONE)
+    assert v2_spec_decode.can_reuse_speculator(cfg_with_req)
+    cfg_with_req.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    assert not v2_spec_decode.can_reuse_speculator(cfg_with_req)
 
     cfg_invalid = _make_config(
         "eagle",

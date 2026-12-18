@@ -75,6 +75,20 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
 }
 
 
+def can_reuse_speculator(vllm_config: VllmConfig) -> bool:
+    """Keep vLLM's instance when Ascend changes neither its class nor its compilation mode."""
+    spec = vllm_config.speculative_config
+    assert spec is not None
+    if spec.enforce_eager and vllm_config.compilation_config.mode != CompilationMode.NONE:
+        return False
+    qualname = spec.speculator_config.speculator_class
+    assert qualname is not None
+    target = _UPSTREAM_TO_ASCEND_SPECULATOR.get(qualname)
+    if target is not None:
+        return target == qualname
+    return spec.custom_method is not None
+
+
 def init_speculator(
     vllm_config: VllmConfig,
     device: torch.device,
