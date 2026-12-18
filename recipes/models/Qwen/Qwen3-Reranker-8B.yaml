@@ -9,7 +9,7 @@ meta:
   provider: "Qwen"
   description: "Qwen3-Reranker-8B on Ascend with pooling runner and /v1/rerank, verified on Atlas 800 A3 (single NPU, v0.23.0-a3)."
   date_added: "2026-11-04"
-  date_updated: "2026-12-09"
+  date_updated: "2026-12-18"
   tasks:
     - embedding
   related_recipes:
@@ -23,6 +23,7 @@ meta:
 model:
   model_id: "Qwen/Qwen3-Reranker-8B"
   min_vllm_version: "0.23.0"
+  rust_frontend: unsupported
   install:
     docker:
       command: "docker pull quay.io/ascend/vllm-ascend:v0.23.0-a3"
@@ -69,6 +70,8 @@ strategy_overrides:
 
 guide: |
   ## Overview
+
+  The pinned v0.23.0-a3 image has no Rust frontend (rust_frontend: unsupported).
 
   context_length reflects the model card (40k). The launch defaults to
   --max-model-len 8192 for A3 single-NPU headroom; raise toward 40960 only
