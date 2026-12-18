@@ -733,8 +733,9 @@ class ExpertOffloadConfig:
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
     suffix_experts: int | None = None
-    # Unset keeps offload exact. The band is relative, so the value is a fraction.
-    resident_substitution_threshold: float | None = Field(default=None, gt=0, le=1)
+    # Unset keeps offload exact. The band is relative, so the value is a fraction, and strict
+    # typing keeps a boolean from reading as the widest band.
+    resident_substitution_threshold: float | None = Field(default=None, gt=0, le=1, strict=True)
 
     @model_validator(mode="after")
     def _validate_capacity(self):

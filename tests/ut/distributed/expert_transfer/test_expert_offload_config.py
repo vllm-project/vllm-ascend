@@ -70,10 +70,13 @@ def test_default_off_and_explicit_enable(options):
 def test_the_substitution_threshold_needs_offload_and_a_unit_fraction():
     config = ExpertOffloadConfig(enabled=True, num_device_experts=4, resident_substitution_threshold=0.04)
     assert config.resident_substitution_threshold == 0.04
+    whole = ExpertOffloadConfig(enabled=True, num_device_experts=4, resident_substitution_threshold=1)
+    assert whole.resident_substitution_threshold == 1.0
     for options in (
         {"enabled": False, "resident_substitution_threshold": 0.04},
         {"enabled": True, "num_device_experts": 4, "resident_substitution_threshold": 0.0},
         {"enabled": True, "num_device_experts": 4, "resident_substitution_threshold": 1.5},
+        {"enabled": True, "num_device_experts": 4, "resident_substitution_threshold": True},
     ):
         with pytest.raises(ValueError):
             ExpertOffloadConfig(**options)
