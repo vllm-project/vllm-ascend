@@ -44,6 +44,7 @@ class FakeGitHub:
         self.pull_comments = {}
         self.statuses = []
         self.resolved_threads = []
+        self.unresolvable_threads = set()
         self.deleted_reviews = []
         self.submitted_reviews = []
         self.fail_inline_paths = {}
@@ -191,6 +192,10 @@ class FakeGitHub:
             self.deleted_reviews.append(values["pullRequestReviewId"])
             return {"data": {"deletePullRequestReview": {"clientMutationId": None}}}
         if "resolveReviewThread(" in query:
+            if values["threadId"] in self.unresolvable_threads:
+                raise subprocess.CalledProcessError(
+                    1, ["gh", "api", "graphql"], stderr="Resource not accessible by integration"
+                )
             self.resolved_threads.append(values["threadId"])
             return {"data": {"resolveReviewThread": {"thread": {"id": values["threadId"]}}}}
         raise AssertionError(f"Unhandled graphql query: {query}")
@@ -743,6 +748,20 @@ def test_authorize_waive_same_head_and_cross_commit(env_gh):
     assert all(len(c["body"].encode("utf-16-le")) // 2 < 65536 for c in threads)
     assert ai.AI_REVIEW_PASSED_LABEL in fake.label_names
     assert fake.statuses == [(HEAD_SHA, "success")]
+
+
+def test_batch_waiver_survives_thread_resolution_failure(env_gh, capsys):
+    fake, _ = env_gh
+    seed_open_findings(fake)
+    fake.unresolvable_threads.add("T1")
+
+    ai.authorize("repos/org/repo", fake.command_event("/ai-review-waive all accepted risk", actor="maintainer"))
+
+    _, state, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
+    assert [f["status"] for f in state["findings"]] == ["waived", "waived"]
+    assert fake.resolved_threads == ["T2"]
+    assert fake.statuses == [(HEAD_SHA, "success")]
+    assert "Could not resolve review thread T1" in capsys.readouterr().err
 
 
 def test_batch_waiver_validates_all_rows_before_writing(env_gh):
@@ -1530,8 +1549,11 @@ def test_post_batch_review_fallback_and_rollback(tmp_path, env_gh):
     assert len(fake.submitted_reviews) == 1
 
 
-def test_publish_round_updates_replies_and_resolution(tmp_path, env_gh):
+@pytest.mark.parametrize("resolve_fails", [False, True])
+def test_publish_round_updates_replies_and_resolution(tmp_path, env_gh, resolve_fails):
     fake, _ = env_gh
+    if resolve_fails:
+        fake.unresolvable_threads.add("T1")
     out = tmp_path / "out"
     (out / "context").mkdir(parents=True)
     root1 = fake.add_pull_comment(f"{ai.FINDING_MARKER}\nF001", login="ai-bot", user_id=BOT_ID, user_type="Bot")
@@ -1600,7 +1622,7 @@ def test_publish_round_updates_replies_and_resolution(tmp_path, env_gh):
     assert f1_reply.startswith(f"**R2** · `{HEAD_SHA[:12]}` · Resolved\n\n> Re: [`@author`](https://reply9)")
     assert "<details>" not in f1_reply
     assert "Redundant update text" not in f1_reply.partition(ai.STATE_DATA_MARKER)[0]
-    assert fake.resolved_threads == ["T1"]
+    assert fake.resolved_threads == ([] if resolve_fails else ["T1"])
 
     # Long reply dynamically folds into <details> with plain-text severity in header.
     f2_reply = next(c["body"] for c in fake.pull_comments.values() if c["in_reply_to_id"] == root2["id"])
@@ -1611,6 +1633,7 @@ def test_publish_round_updates_replies_and_resolution(tmp_path, env_gh):
 
     # Even when a direct reply replaces the visible evidence, follow-up reviews still get the exact evidence.
     _, loaded, threads = ai.load_state("repos/org/repo", 42, BOT_ID)
+    assert loaded["findings"][0]["status"] == "resolved"
     restored = ai.collect_interactions(loaded, threads, BOT_ID)["findings"]
     assert restored[0]["evidence"] == "Redundant update text"
     assert restored[1]["evidence"] == long_evidence
