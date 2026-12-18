@@ -1,0 +1,14 @@
+# Rename this file to the actual PR number once the PR is opened, then push
+# it to the same PR (release notes are merged into the PR, not pre-registered).
+pr: 27055
+entries:
+  - category: feature
+    # One to three short English sentences for users of the released artifact.
+    text: >-
+      Users can now run GLM-5.3-Flash KDA prefill with the flashinfer-ascend
+      fused chunk-32 operator on A3 by setting
+      kda_prefill_backend=flashinfer (--kda-prefill-backend or
+      --additional-config). The switch is opt-in and requires a
+      flashinfer_ascend wheel that ships glm.flash_kda plus 4 or 8 local KDA
+      heads and a bounded gate; the default keeps the FLA NPU kernels.
+    hardware: [A3]
