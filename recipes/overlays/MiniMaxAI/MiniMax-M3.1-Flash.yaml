@@ -577,6 +577,7 @@ presets:
     label: A2 W4A8 two-node co-located (DP4 x TP4)
     hardware: ascend_910b
     strategy: multi_node_dep
+    data_parallel_lb: internal
     variants: [ascend_w4a8_a2]
     workload: 131K input / 1K output chat and agentic traffic, vision input
     default: true
@@ -635,10 +636,10 @@ presets:
       HCCL_CONNECT_TIMEOUT: '600'
       HCCL_SOCKET_IFNAME: $IFACE_NAME
       GLOO_SOCKET_IFNAME: $IFACE_NAME
-    # multi_node_dep appends --data-parallel-hybrid-lb, which makes node 1 a
-    # hybrid-LB worker instead of a plain --headless follower. The tutorial's
-    # node-1 command passes --headless and no LB mode flag, so the inherited
-    # switch has to be dropped; a bare boolean cannot be negated any other way.
+    # multi_node_dep appends --data-parallel-hybrid-lb, which conflicts with
+    # data_parallel_lb: internal. The tutorial's node-1 command passes --headless
+    # and no LB mode flag, so the inherited switch has to be dropped; the
+    # renderer then emits --headless on node 1 for the internal DP peer.
     #
     # --block-size is dropped too: the base recipe pins 128 for the NVIDIA/AMD
     # MSA kernels, where the default is 16 and a mismatch aborts with "No common
@@ -664,15 +665,15 @@ presets:
 
       ## Launch order and flags
 
-      **Node 1** — add `--headless` manually; the renderer's multi-node DEP
-      path does not emit it.
+      **Node 1** — `data_parallel_lb: internal` makes the renderer emit
+      `--headless` on node 1 automatically; keep it.
 
       Without `--headless` node 0 aborts with `Remote engine N must use
       --headless unless in external or hybrid dp lb mode`.
 
-      Do not re-add `--data-parallel-hybrid-lb`: the preset removes it, and
-      passing it would make node 1 a load-balancing worker instead of a plain
-      headless follower.
+      Do not re-add `--data-parallel-hybrid-lb`: it conflicts with
+      `data_parallel_lb: internal` and would make node 1 a load-balancing
+      worker instead of a plain headless follower.
 
       ## Evidence
 
@@ -727,6 +728,7 @@ presets:
       prefill:
         nodes: 2
         parallelism: tep
+        dp: 1
         tp: 4
         pp: 4
         args:
@@ -762,17 +764,11 @@ presets:
             kv_connector_extra_config:
               use_ascend_direct: true
               prefill:
-                dp_size: 1
-                tp_size: 4
-                pp_size: 4
                 pp_layer_partition: '17,15,15,13'
-              decode:
-                dp_size: 8
-                tp_size: 4
-                pp_size: 1
       decode:
         nodes: 4
         parallelism: dep
+        dp: 8
         tp: 4
         pp: 1
         args:
@@ -801,14 +797,7 @@ presets:
             kv_connector_extra_config:
               use_ascend_direct: true
               prefill:
-                dp_size: 1
-                tp_size: 4
-                pp_size: 4
                 pp_layer_partition: '17,15,15,13'
-              decode:
-                dp_size: 8
-                tp_size: 4
-                pp_size: 1
     runbook: |
       ## Topology
 
@@ -993,12 +982,13 @@ guide_sections:
     `--data-parallel-address` ($HEAD_IP, node 0's business IP). Start node 0
     first so the coordinator is listening, then node 1.
 
-    Node 1 takes `--data-parallel-start-rank 2` and **`--headless`**. The
-    headless flag is not emitted by the renderer's multi-node DEP path, so append
-    it by hand on node 1; without it node 0 aborts with `Remote engine N must
+    Node 1 takes `--data-parallel-start-rank 2` and **`--headless`**.
+    `data_parallel_lb: internal` makes the renderer emit `--headless` on node 1
+    automatically; keep it. Without it node 0 aborts with `Remote engine N must
     use --headless unless in external or hybrid dp lb mode`. Do not re-add
-    `--data-parallel-hybrid-lb` — the preset removes it, and passing it turns
-    node 1 into a load-balancing worker instead of a plain follower.
+    `--data-parallel-hybrid-lb` — it conflicts with `data_parallel_lb: internal`,
+    and passing it turns node 1 into a load-balancing worker instead of a plain
+    follower.
 
     The A2 colocation lane uses the W4A8 checkpoint, drafts seven DSpark tokens
     eagerly from the built-in draft, and keeps tool calling, the MiniMax
