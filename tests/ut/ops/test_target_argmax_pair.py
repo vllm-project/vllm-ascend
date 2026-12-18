@@ -123,13 +123,13 @@ def test_target_get_top_tokens_pair_fallbacks_and_empty(monkeypatch) -> None:
     hidden = torch.zeros(2, 4)
 
     # Disabled rollback flag.
-    monkeypatch.setattr(vocab_mod, "_TARGET_TOP_TOKENS_PAIR_DISABLED", True)
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR", "1")
     head = SimpleNamespace(parallel_mode=VocabParallelMode.STANDARD, tp_size=2)
     processor = make_processor()
     assert processor.get_top_tokens(head, hidden) is sentinel
     fallback.assert_called_once_with(head, hidden, None)
     fallback.reset_mock()
-    monkeypatch.setattr(vocab_mod, "_TARGET_TOP_TOKENS_PAIR_DISABLED", False)
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR", "0")
 
     # Non-standard layout, TP1, bias, non-positive scale, missing shard metadata.
     for head, kwargs in (
@@ -161,7 +161,7 @@ def test_target_get_top_tokens_pair_fallbacks_and_empty(monkeypatch) -> None:
         fallback.reset_mock()
 
     # Empty row batch avoids the head projection and collective.
-    monkeypatch.setattr(vocab_mod, "_TARGET_TOP_TOKENS_PAIR_DISABLED", False)
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR", "0")
     fallback.reset_mock()
     processor = object.__new__(AscendLogitsProcessor)
     nn.Module.__init__(processor)
@@ -176,3 +176,26 @@ def test_target_get_top_tokens_pair_fallbacks_and_empty(monkeypatch) -> None:
     empty = processor.get_top_tokens(head, torch.empty(0, 4))
     assert empty.dtype == torch.int64 and empty.shape == (0,)
     fallback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "tp_size, expected",
+    [(2, [0, 4, 2]), (4, [0, 4, 8])],
+)
+def test_reduce_tp_argmax_pairs_accepts_noncontiguous_gather(tp_size: int, expected: list[int]) -> None:
+    rows = 3
+    keys = torch.tensor(
+        [[5, 3, 7], [5, 4, 7], [1, 2, 9], [5, 0, 0]][:tp_size],
+        dtype=torch.int32,
+    )
+    ids = torch.arange(tp_size * rows, dtype=torch.int32).reshape(tp_size, rows)
+    # Slice a wider contiguous buffer so the [tp_size * rows, 2] view passed
+    # to the fallback path is non-contiguous.
+    storage = torch.zeros((tp_size * rows, 4), dtype=torch.int32)
+    storage[:, 0] = keys.reshape(-1)
+    storage[:, 1] = ids.reshape(-1)
+    gathered = storage[:, :2]
+    assert not gathered.is_contiguous()
+
+    out = reduce_tp_argmax_pairs(gathered, tp_size)
+    assert torch.equal(out, torch.tensor(expected, dtype=torch.int64))

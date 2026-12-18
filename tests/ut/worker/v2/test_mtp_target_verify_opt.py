@@ -16,10 +16,48 @@ from vllm_ascend.worker.v2.model_runner import (
 )
 from vllm_ascend.worker.v2.spec_decode import rejection_sampler_utils as utils
 
+_SELECT_KERNEL_ARG_NAMES = (
+    "sampled_ptr",
+    "sampled_stride",
+    "num_sampled_ptr",
+    "target_top_ptr",
+    "draft_sampled_ptr",
+    "cu_num_logits_ptr",
+    "MAX_SPEC_STEPS",
+)
+_VERIFY_KERNEL_ARG_NAMES = (
+    "sampled_ptr",
+    "sampled_stride",
+    "num_sampled_ptr",
+    "num_rejected_ptr",
+    "target_top_ptr",
+    "input_ids_ptr",
+    "positions_ptr",
+    "logits_indices_ptr",
+    "expanded_idx_mapping_ptr",
+    "expanded_local_pos_ptr",
+    "cu_num_logits_ptr",
+    "seq_lens_ptr",
+    "idx_mapping_ptr",
+    "prefill_len_ptr",
+    "MAX_SPEC_STEPS",
+)
+
+
+@pytest.fixture(autouse=True)
+def _clear_rollback_envs(monkeypatch):
+    for name in (
+        "VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR",
+        "VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY",
+        "VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
 
 class _FakeKernel:
-    def __init__(self, fn):
+    def __init__(self, fn, arg_names):
         self.fn = fn
+        self.arg_names = arg_names
         self.calls = []
 
     def __getitem__(self, grid):
@@ -99,7 +137,7 @@ def test_gate_allows_missing_may_mask_attribute():
 
 
 def test_gate_env_rollback(monkeypatch):
-    monkeypatch.setattr(model_runner, "_TARGET_ARGMAX_VERIFY_DISABLED", True)
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY", "1")
     assert not _can_use_greedy_target_argmax_verify(**_base_gate_kwargs())
 
 
@@ -245,6 +283,9 @@ def _make_sample_runner():
     runner.adaptive_verification = None
     runner.batch_sharder = None
     runner.pcp_manager = None
+    runner.req_states = SimpleNamespace(
+        prefill_len=SimpleNamespace(gpu=torch.zeros(1, dtype=torch.int32))
+    )
     return runner, kwargs
 
 
@@ -272,7 +313,7 @@ def test_sample_dispatches_to_target_argmax_without_compute_logits(monkeypatch):
     verify.assert_called_once_with(
         runner.model.get_top_tokens.return_value,
         input_batch,
-        runner.sampler,
+        runner.req_states,
         2,
     )
     assert result[0] is sampler_output
@@ -329,16 +370,17 @@ def _cpu_gather_sampled(
 
 def _cpu_select(
     grid,
-    sampled,
-    sampled_stride,
-    num_sampled,
-    target_top,
-    draft_sampled,
-    cu_num_logits,
     *,
+    sampled_ptr,
+    sampled_stride,
+    num_sampled_ptr,
+    target_top_ptr,
+    draft_sampled_ptr,
+    cu_num_logits_ptr,
     MAX_SPEC_STEPS,
 ):
-    cu = cu_num_logits.tolist()
+    del sampled_stride
+    cu = cu_num_logits_ptr.tolist()
     for req_idx in range(grid[0]):
         start = int(cu[req_idx])
         end = int(cu[req_idx + 1])
@@ -348,15 +390,15 @@ def _cpu_select(
         for i in range(MAX_SPEC_STEPS + 1):
             if i < num_tokens:
                 row = start + i
-                token = int(target_top[row])
-                sampled[req_idx, i] = token
+                token = int(target_top_ptr[row])
+                sampled_ptr[req_idx, i] = token
                 is_verify = i < num_tokens - 1
                 draft_idx = row + 1 if is_verify else start
-                draft_token = int(draft_sampled[draft_idx])
+                draft_token = int(draft_sampled_ptr[draft_idx])
                 accepted = accepted and is_verify and token == draft_token
                 if accepted:
                     accepted_steps = i + 1
-        num_sampled[req_idx] = accepted_steps + 1
+        num_sampled_ptr[req_idx] = accepted_steps + 1
 
 
 def _cpu_num_sampled(
@@ -381,24 +423,25 @@ def _cpu_num_sampled(
 
 def _cpu_fused_verify(
     grid,
-    sampled,
-    sampled_stride,
-    num_sampled,
-    num_rejected,
-    target_top,
-    input_ids,
-    positions,
-    logits_indices,
-    expanded_idx_mapping,
-    expanded_local_pos,
-    cu_num_logits,
-    seq_lens,
-    idx_mapping,
-    prefill_len,
     *,
+    sampled_ptr,
+    sampled_stride,
+    num_sampled_ptr,
+    num_rejected_ptr,
+    target_top_ptr,
+    input_ids_ptr,
+    positions_ptr,
+    logits_indices_ptr,
+    expanded_idx_mapping_ptr,
+    expanded_local_pos_ptr,
+    cu_num_logits_ptr,
+    seq_lens_ptr,
+    idx_mapping_ptr,
+    prefill_len_ptr,
     MAX_SPEC_STEPS,
 ):
-    cu = cu_num_logits.tolist()
+    del sampled_stride
+    cu = cu_num_logits_ptr.tolist()
     for req_idx in range(grid[0]):
         start = int(cu[req_idx])
         end = int(cu[req_idx + 1])
@@ -408,37 +451,37 @@ def _cpu_fused_verify(
         for i in range(MAX_SPEC_STEPS + 1):
             if i < num_tokens:
                 row = start + i
-                token = int(target_top[row])
-                sampled[req_idx, i] = token
+                token = int(target_top_ptr[row])
+                sampled_ptr[req_idx, i] = token
                 is_verify = i < num_tokens - 1
                 draft_row = row + 1 if is_verify else start
-                token_idx = int(logits_indices[draft_row])
-                token_id = int(input_ids[token_idx])
-                position = int(positions[token_idx])
-                draft_state = int(expanded_idx_mapping[draft_row])
-                local_pos = int(expanded_local_pos[draft_row])
-                draft_prefill = int(prefill_len[draft_state])
+                token_idx = int(logits_indices_ptr[draft_row])
+                token_id = int(input_ids_ptr[token_idx])
+                position = int(positions_ptr[token_idx])
+                draft_state = int(expanded_idx_mapping_ptr[draft_row])
+                local_pos = int(expanded_local_pos_ptr[draft_row])
+                draft_prefill = int(prefill_len_ptr[draft_state])
                 placeholder = local_pos > 0 and position - local_pos < draft_prefill
                 draft_token = -1 if placeholder else token_id
                 accepted = accepted and is_verify and token == draft_token
                 if accepted:
                     accepted_steps = i + 1
-        state = int(idx_mapping[req_idx])
-        chunked = int(seq_lens[req_idx]) < int(prefill_len[state])
+        state = int(idx_mapping_ptr[req_idx])
+        chunked = int(seq_lens_ptr[req_idx]) < int(prefill_len_ptr[state])
         if chunked:
-            num_sampled[req_idx] = 0
-            num_rejected[req_idx] = 0
+            num_sampled_ptr[req_idx] = 0
+            num_rejected_ptr[req_idx] = 0
         else:
-            num_sampled[req_idx] = accepted_steps + 1
-            num_rejected[req_idx] = num_tokens - (accepted_steps + 1)
+            num_sampled_ptr[req_idx] = accepted_steps + 1
+            num_rejected_ptr[req_idx] = num_tokens - (accepted_steps + 1)
 
 
 def _make_fused_batch():
     # req0: normal 3-draft decode, accepted prefix 2; req1: draft placeholders;
     # req2: chunked prefill request whose counts must be zeroed.
     tokens = [100, 11, 12, 13, 200, 21, 22, 23, 300, 31]
-    input_ids = torch.tensor(tokens, dtype=torch.int64)
-    positions = torch.tensor([10, 11, 12, 13, 10, 11, 12, 13, 2, 3], dtype=torch.int32)
+    input_ids = torch.tensor(tokens, dtype=torch.int32)
+    positions = torch.tensor([10, 11, 12, 13, 10, 11, 12, 13, 2, 3], dtype=torch.int64)
     logits_indices = torch.arange(len(tokens), dtype=torch.int64)
     expanded_idx = torch.tensor([10, 10, 10, 10, 20, 20, 20, 20, 30, 30], dtype=torch.int64)
     expanded_local_pos = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3, 0, 1], dtype=torch.int32)
@@ -461,15 +504,15 @@ def _make_fused_batch():
         seq_lens=seq_lens,
         idx_mapping=idx_mapping,
     )
-    sampler = SimpleNamespace(req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=prefill_len)))
-    return batch, target_top, sampler
+    req_states = SimpleNamespace(prefill_len=SimpleNamespace(gpu=prefill_len))
+    return batch, target_top, req_states
 
 
 def test_fused_greedy_verify_matches_legacy_path(monkeypatch):
-    batch, target_top, sampler = _make_fused_batch()
+    batch, target_top, req_states = _make_fused_batch()
 
     # Legacy path result.
-    monkeypatch.setattr(utils, "_GREEDY_VERIFY_FUSION_DISABLED", True)
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION", "1")
     gather_calls = []
 
     def fake_gather(*args):
@@ -477,19 +520,19 @@ def test_fused_greedy_verify_matches_legacy_path(monkeypatch):
         return _cpu_gather_sampled(*args)
 
     monkeypatch.setattr(utils, "gather_draft_sampled", fake_gather)
-    select_kernel = _FakeKernel(_cpu_select)
-    monkeypatch.setattr(utils, "_greedy_select_from_argmax_kernel", select_kernel)
+    select_kernel = _FakeKernel(_cpu_select, _SELECT_KERNEL_ARG_NAMES)
+    monkeypatch.setattr(utils._GREEDY_SELECT_FROM_ARGMAX_KERNEL, "kernel", select_kernel)
     monkeypatch.setattr(utils, "get_num_sampled_and_rejected", _cpu_num_sampled)
-    legacy = utils.verify_greedy_from_target_tokens(target_top, batch, sampler, 3)
+    legacy = utils.verify_greedy_from_target_tokens(target_top, batch, req_states, 3)
     assert len(gather_calls) == 1
     assert len(select_kernel.calls) == 1
 
     # Fused path result, with fresh caller-visible outputs across calls.
-    monkeypatch.setattr(utils, "_GREEDY_VERIFY_FUSION_DISABLED", False)
-    fused_kernel = _FakeKernel(_cpu_fused_verify)
-    monkeypatch.setattr(utils, "_greedy_verify_from_argmax_kernel", fused_kernel)
-    out1 = utils.verify_greedy_from_target_tokens(target_top, batch, sampler, 3)
-    out2 = utils.verify_greedy_from_target_tokens(target_top, batch, sampler, 3)
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION", "0")
+    fused_kernel = _FakeKernel(_cpu_fused_verify, _VERIFY_KERNEL_ARG_NAMES)
+    monkeypatch.setattr(utils._GREEDY_VERIFY_FROM_ARGMAX_KERNEL, "kernel", fused_kernel)
+    out1 = utils.verify_greedy_from_target_tokens(target_top, batch, req_states, 3)
+    out2 = utils.verify_greedy_from_target_tokens(target_top, batch, req_states, 3)
 
     for field in ("num_sampled", "num_rejected"):
         assert torch.equal(getattr(out1, field), getattr(legacy, field))
@@ -509,18 +552,28 @@ def test_fused_greedy_verify_matches_legacy_path(monkeypatch):
     assert len(gather_calls) == 1
     assert len(select_kernel.calls) == 1
     assert len(fused_kernel.calls) == 2
-    args = fused_kernel.calls[0][1]
-    assert args[0] is out1.sampled_token_ids
-    assert args[2] is out1.num_sampled
-    assert args[3] is out1.num_rejected
-    assert args[4] is target_top
-    assert args[5] is batch.input_ids
-    assert args[13] is sampler.req_states.prefill_len.gpu
-    assert fused_kernel.calls[0][2] == {"MAX_SPEC_STEPS": 3}
+    assert fused_kernel.calls[0][0] == (3,)
+    assert fused_kernel.calls[0][1] == ()
+    kwargs = fused_kernel.calls[0][2]
+    assert kwargs["sampled_ptr"] is out1.sampled_token_ids
+    assert kwargs["sampled_stride"] == 4
+    assert kwargs["num_sampled_ptr"] is out1.num_sampled
+    assert kwargs["num_rejected_ptr"] is out1.num_rejected
+    assert kwargs["target_top_ptr"] is target_top
+    assert kwargs["input_ids_ptr"] is batch.input_ids
+    assert kwargs["positions_ptr"] is batch.positions
+    assert kwargs["logits_indices_ptr"] is batch.logits_indices
+    assert kwargs["expanded_idx_mapping_ptr"] is batch.expanded_idx_mapping
+    assert kwargs["expanded_local_pos_ptr"] is batch.expanded_local_pos
+    assert kwargs["cu_num_logits_ptr"] is batch.cu_num_logits
+    assert kwargs["seq_lens_ptr"] is batch.seq_lens
+    assert kwargs["idx_mapping_ptr"] is batch.idx_mapping
+    assert kwargs["prefill_len_ptr"] is req_states.prefill_len.gpu
+    assert kwargs["MAX_SPEC_STEPS"] == 3
 
     # Rollback flag restores the legacy launch path.
-    monkeypatch.setattr(utils, "_GREEDY_VERIFY_FUSION_DISABLED", True)
-    legacy2 = utils.verify_greedy_from_target_tokens(target_top, batch, sampler, 3)
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION", "1")
+    legacy2 = utils.verify_greedy_from_target_tokens(target_top, batch, req_states, 3)
     assert len(gather_calls) == 2
     assert len(select_kernel.calls) == 2
     assert len(fused_kernel.calls) == 2
@@ -529,17 +582,17 @@ def test_fused_greedy_verify_matches_legacy_path(monkeypatch):
 
 
 def test_verify_greedy_zero_logits_returns_safe_empty_output(monkeypatch):
-    monkeypatch.setattr(utils, "_GREEDY_VERIFY_FUSION_DISABLED", False)
-    fused_kernel = _FakeKernel(_cpu_fused_verify)
-    monkeypatch.setattr(utils, "_greedy_verify_from_argmax_kernel", fused_kernel)
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION", "0")
+    fused_kernel = _FakeKernel(_cpu_fused_verify, _VERIFY_KERNEL_ARG_NAMES)
+    monkeypatch.setattr(utils._GREEDY_VERIFY_FROM_ARGMAX_KERNEL, "kernel", fused_kernel)
     batch = SimpleNamespace(
         cu_num_logits=torch.tensor([0, 0], dtype=torch.int32),
         idx_mapping=torch.tensor([0], dtype=torch.int64),
     )
-    sampler = SimpleNamespace(req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.zeros(1))))
+    req_states = SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.zeros(1)))
 
     out = utils.verify_greedy_from_target_tokens(
-        torch.empty(0, dtype=torch.int64), batch, sampler, 2
+        torch.empty(0, dtype=torch.int64), batch, req_states, 2
     )
 
     assert out.sampled_token_ids.shape == (1, 3)

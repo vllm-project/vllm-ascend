@@ -16,7 +16,6 @@
 #
 
 
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -30,6 +29,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
@@ -46,6 +46,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend import envs
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     get_embed_tp_group,
@@ -58,12 +59,6 @@ from vllm_ascend.utils import (
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
 )
-
-
-_TARGET_TOP_TOKENS_PAIR_DISABLED = os.environ.get(
-    "VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR", "0"
-).lower() in ("1", "true", "yes")
-_TARGET_TOP_TOKENS_PAIR_LOGGED = False
 
 
 class VocabParallelMode(Enum):
@@ -683,7 +678,7 @@ class AscendLogitsProcessor(LogitsProcessor):
         shard_indices = getattr(lm_head, "shard_indices", None)
         tp_size = int(getattr(lm_head, "tp_size", 1) or 1)
         if (
-            _TARGET_TOP_TOKENS_PAIR_DISABLED
+            envs.VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR
             or embedding_bias is not None
             or tp_size <= 1
             or getattr(lm_head, "parallel_mode", None) is not VocabParallelMode.STANDARD
@@ -715,15 +710,10 @@ class AscendLogitsProcessor(LogitsProcessor):
         local_pair = pack_local_argmax_pair(logits, local_max_indices, vocab_start)
         gathered = get_tp_group().all_gather(local_pair, dim=0)
         reduced = reduce_tp_argmax_pairs(gathered, tp_size)
-        global _TARGET_TOP_TOKENS_PAIR_LOGGED
-        if not _TARGET_TOP_TOKENS_PAIR_LOGGED:
-            _TARGET_TOP_TOKENS_PAIR_LOGGED = True
-            from vllm.logger import init_logger
-
-            init_logger(__name__).info_once(
-                "AscendLogitsProcessor.get_top_tokens using TP argmax pair reduction (tp_size=%d)",
-                tp_size,
-            )
+        logger.info_once(
+            "AscendLogitsProcessor.get_top_tokens using TP argmax pair reduction (tp_size=%d)",
+            tp_size,
+        )
         return reduced
 
     def _get_logits(

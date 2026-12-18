@@ -9,12 +9,22 @@ by preferring the first (lowest-rank) shard for equal keys.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend import envs
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+
 _NAN_ORDERED_KEY = 0x7FFFFFFF
+_ARGMAX_PAIR_BLOCK_M = 16
 
 
 def _float32_to_ordered_int32_torch(vals: torch.Tensor) -> torch.Tensor:
@@ -77,6 +87,137 @@ def _reduce_tp_argmax_pairs_kernel(
     tl.store(out_ids_ptr + row, best_id, mask=mask)
 
 
+class PackLocalArgmaxPairKernel(AscendTritonJitKernel["PackLocalArgmaxPairKernel.CompileKey"]):
+    """Compile-only warmup owner for ``_pack_local_argmax_pair_kernel``."""
+
+    kernel = _pack_local_argmax_pair_kernel
+    bind_launch_inputs = False
+
+    # Runtime logits are contiguous [rows, local_vocab] with stride(1) == 1.
+    # The shard width is a multiple of 64 / tp_size, so stride(0) is either a
+    # multiple of 16 or an unaligned scalar; both Triton specialization classes
+    # are warmed regardless of the configured TP size.
+    _ROW_STRIDE_REPS = (16, 2)
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        logits_dtype: torch.dtype
+        row_stride_rep: int
+
+    def dispatch(self, *, logits_dtype: torch.dtype, row_stride_rep: int) -> CompileKey:
+        return self.CompileKey(logits_dtype=logits_dtype, row_stride_rep=int(row_stride_rep))
+
+    def get_warmup_keys(self, logits_dtype: torch.dtype) -> list[CompileKey]:
+        return [
+            self.dispatch(logits_dtype=logits_dtype, row_stride_rep=rep)
+            for rep in self._ROW_STRIDE_REPS
+        ]
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        stride = compile_key.row_stride_rep
+        return dict(
+            logits=TritonWarmupTensor(compile_key.logits_dtype, shape=(1, stride), strides=(stride, 1)),
+            local_max_indices=TritonWarmupTensor(torch.int64, shape=(1,)),
+            out_pair=TritonWarmupTensor(torch.int32, shape=(1, 2)),
+            rows=1,
+            vocab_start=0,
+            BLOCK_M=_ARGMAX_PAIR_BLOCK_M,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        local_max_indices: torch.Tensor,
+        out_pair: torch.Tensor,
+        *,
+        rows: int,
+        vocab_start: int,
+        BLOCK_M: int,
+    ) -> LaunchSpec:
+        return (cdiv(rows, BLOCK_M),), dict(
+            logits_ptr=logits,
+            indices_ptr=local_max_indices,
+            out_pair_ptr=out_pair,
+            logits_stride_0=logits.stride(0),
+            logits_stride_1=logits.stride(1),
+            rows=rows,
+            vocab_start=vocab_start,
+            NAN_KEY=_NAN_ORDERED_KEY,
+            BLOCK_M=BLOCK_M,
+            num_warps=1,
+        )
+
+
+class ReduceTpArgmaxPairsKernel(AscendTritonJitKernel["ReduceTpArgmaxPairsKernel.CompileKey"]):
+    """Compile-only warmup owner for ``_reduce_tp_argmax_pairs_kernel``."""
+
+    kernel = _reduce_tp_argmax_pairs_kernel
+    bind_launch_inputs = False
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        tp_size: int
+
+    def dispatch(self, *, tp_size: int) -> CompileKey:
+        return self.CompileKey(tp_size=tp_size)
+
+    def get_warmup_keys(self, tp_size: int) -> list[CompileKey]:
+        return [self.dispatch(tp_size=int(tp_size))]
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        return dict(
+            gathered_pair=TritonWarmupTensor(torch.int32, shape=(compile_key.tp_size, 2)),
+            out_ids=TritonWarmupTensor(torch.int64, shape=(1,)),
+            rows=1,
+            TP_SIZE=compile_key.tp_size,
+            BLOCK_M=_ARGMAX_PAIR_BLOCK_M,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        gathered_pair: torch.Tensor,
+        out_ids: torch.Tensor,
+        *,
+        rows: int,
+        TP_SIZE: int,
+        BLOCK_M: int,
+    ) -> LaunchSpec:
+        return (cdiv(rows, BLOCK_M),), dict(
+            gathered_pair_ptr=gathered_pair,
+            out_ids_ptr=out_ids,
+            rows=rows,
+            TP_SIZE=TP_SIZE,
+            BLOCK_M=BLOCK_M,
+            num_warps=1,
+        )
+
+
+_PACK_LOCAL_ARGMAX_PAIR_KERNEL = PackLocalArgmaxPairKernel()
+_REDUCE_TP_ARGMAX_PAIRS_KERNEL = ReduceTpArgmaxPairsKernel()
+
+
+def register_argmax_pair_warmup(*, tp_size: int, logits_dtypes: Iterable[torch.dtype]) -> int:
+    """Register packed TP argmax pair kernels with the active warmup registry.
+
+    ``AscendLogitsProcessor.get_top_tokens`` uses both kernels for standard
+    vocabulary-parallel heads with TP > 1, so one pack variant per runtime
+    logits dtype and one reduce variant for the configured TP size cover the
+    hot path. No-op outside an active ``JitWarmupRegistry`` window.
+    """
+    tp_size = int(tp_size)
+    if not HAS_TRITON or envs.VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR or tp_size <= 1:
+        return 0
+    registered = 0
+    for dtype in sorted(set(logits_dtypes), key=str):
+        _PACK_LOCAL_ARGMAX_PAIR_KERNEL.register_warmup(dtype)
+        registered += len(_PACK_LOCAL_ARGMAX_PAIR_KERNEL.get_warmup_keys(dtype))
+    _REDUCE_TP_ARGMAX_PAIRS_KERNEL.register_warmup(tp_size)
+    registered += len(_REDUCE_TP_ARGMAX_PAIRS_KERNEL.get_warmup_keys(tp_size))
+    return registered
+
+
 def pack_local_argmax_pair(
     logits: torch.Tensor,
     local_max_indices: torch.Tensor,
@@ -88,18 +229,13 @@ def pack_local_argmax_pair(
     if rows == 0:
         return out_pair
     if logits.device.type == "npu" and HAS_TRITON:
-        block_m = 16
-        _pack_local_argmax_pair_kernel[(cdiv(rows, block_m),)](
+        _PACK_LOCAL_ARGMAX_PAIR_KERNEL(
             logits,
             local_max_indices,
             out_pair,
-            logits.stride(0),
-            logits.stride(1),
-            rows,
-            int(vocab_start),
-            NAN_KEY=_NAN_ORDERED_KEY,
-            BLOCK_M=block_m,
-            num_warps=1,
+            rows=rows,
+            vocab_start=int(vocab_start),
+            BLOCK_M=_ARGMAX_PAIR_BLOCK_M,
         )
         return out_pair
 
@@ -130,18 +266,16 @@ def reduce_tp_argmax_pairs(gathered_pair: torch.Tensor, tp_size: int) -> torch.T
     if rows == 0:
         return out_ids
     if gathered_pair.device.type == "npu" and HAS_TRITON and gathered_pair.is_contiguous():
-        block_m = 16
-        _reduce_tp_argmax_pairs_kernel[(cdiv(rows, block_m),)](
+        _REDUCE_TP_ARGMAX_PAIRS_KERNEL(
             gathered_pair,
             out_ids,
-            rows,
+            rows=rows,
             TP_SIZE=int(tp_size),
-            BLOCK_M=block_m,
-            num_warps=1,
+            BLOCK_M=_ARGMAX_PAIR_BLOCK_M,
         )
         return out_ids
 
-    reshaped = gathered_pair.view(int(tp_size), rows, 2)
+    reshaped = gathered_pair.reshape(int(tp_size), rows, 2)
     keys = reshaped[:, :, 0]
     ids = reshaped[:, :, 1].to(torch.int64)
     if int(tp_size) == 2:

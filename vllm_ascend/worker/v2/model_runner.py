@@ -19,7 +19,6 @@
 
 import inspect
 import logging
-import os
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
@@ -64,6 +63,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -150,6 +150,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import (
+    register_greedy_verify_warmup,
     verify_greedy_from_target_tokens,
 )
 from vllm_ascend.worker.v2.utils import (
@@ -162,11 +163,6 @@ from vllm_ascend.worker.v2.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
-
-
-_TARGET_ARGMAX_VERIFY_DISABLED = os.environ.get(
-    "VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY", "0"
-).lower() in ("1", "true", "yes")
 
 
 def _sampling_states_all_greedy(sampling_states: Any, idx_mapping_np: np.ndarray) -> bool:
@@ -202,7 +198,7 @@ def _can_use_greedy_target_argmax_verify(
     verification, ...) or an attribute needed by the fast path is unavailable,
     leaving the original sample path untouched.
     """
-    if _TARGET_ARGMAX_VERIFY_DISABLED or grammar_output is not None or masked_token_ids is not None:
+    if envs.VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY or grammar_output is not None or masked_token_ids is not None:
         return False
     try:
         if getattr(input_batch, "num_draft_tokens", 0) <= 0:
@@ -481,6 +477,32 @@ class NPUModelRunner(GPUModelRunner):
             # device and must not outlive this call. Joining here is also before
             # memory profiling.
             join_nz_warm_thread()
+
+        # Register the hot-path Triton kernels once the sampler/rejection
+        # sampler configuration is final; kernel_warmup compiles them before
+        # dummy runs and graph capture.
+        registry = getattr(self, "jit_warmup_registry", None)
+        if registry is not None:
+            rejection_sampler = getattr(self, "rejection_sampler", None)
+            num_speculative_steps = int(
+                getattr(rejection_sampler, "num_speculative_steps", getattr(self, "num_speculative_steps", 0)) or 0
+            )
+            with registry.activate():
+                register_greedy_verify_warmup(num_speculative_steps)
+                if num_speculative_steps > 0:
+                    from vllm_ascend.ops.triton.qwen4_exp.mtp_sampling import register_argmax_pair_warmup
+
+                    logits_dtypes = set()
+                    self_dtype = getattr(self, "dtype", None)
+                    if self_dtype is not None:
+                        logits_dtypes.add(self_dtype)
+                    head_dtype = getattr(getattr(self, "model_config", None), "head_dtype", None)
+                    if head_dtype is not None:
+                        logits_dtypes.add(head_dtype)
+                    register_argmax_pair_warmup(
+                        tp_size=int(getattr(getattr(self, "parallel_config", None), "tensor_parallel_size", 1)),
+                        logits_dtypes=logits_dtypes,
+                    )
 
         if self.is_pooling_model:
             from vllm.model_executor.models.transformers.pooling import (
@@ -1490,7 +1512,7 @@ class NPUModelRunner(GPUModelRunner):
                 sampler_output = verify_greedy_from_target_tokens(
                     target_top,
                     input_batch,
-                    self.sampler,
+                    self.req_states,
                     num_speculative_steps,
                 )
                 return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
