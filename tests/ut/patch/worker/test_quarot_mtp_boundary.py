@@ -9,11 +9,12 @@ import torch
 from safetensors.torch import save
 
 from vllm_ascend.patch.worker.gate_adapter import adapt_mtp_shared_expert_gate
-from vllm_ascend.patch.worker.r6_mtp_boundary import (
-    load_r6_mtp_boundary,
-    load_r6_mtp_weights,
-    r6_mtp_final_states,
-    restore_r6_target_hidden,
+from vllm_ascend.patch.worker.quarot_mtp_boundary import (
+    QUAROT_MTP_SCHEME,
+    load_quarot_mtp_boundary,
+    load_quarot_mtp_weights,
+    quarot_mtp_final_states,
+    restore_quarot_target_hidden,
 )
 
 _GATE = "mtp.layers.0.mlp.shared_expert_gate"
@@ -22,7 +23,7 @@ _GATE = "mtp.layers.0.mlp.shared_expert_gate"
 def _write_boundary(root, rotation, gamma):
     data = save({"rotation_block": rotation, "main_norm_gamma": gamma})
     manifest = {
-        "scheme": "R6 MTP final norm original-basis evaluation + main-head gamma compensation",
+        "scheme": QUAROT_MTP_SCHEME,
         "runtime_overlay_required": True,
         "sidecar": "optional/mtp-boundary.safetensors",
         "sha256": hashlib.sha256(data).hexdigest(),
@@ -34,7 +35,7 @@ def _write_boundary(root, rotation, gamma):
     return sidecar
 
 
-def test_gate_conversion_only_for_r6_checkpoints(tmp_path):
+def test_gate_conversion_only_for_quarot_checkpoints(tmp_path):
     model = torch.nn.Module()
     model.norm = torch.nn.LayerNorm(32)
     draft = SimpleNamespace(
@@ -53,19 +54,19 @@ def test_gate_conversion_only_for_r6_checkpoints(tmp_path):
     def collect(draft, items):
         return dict(items)
 
-    plain = load_r6_mtp_weights(draft, iter(weights), collect)
+    plain = load_quarot_mtp_weights(draft, iter(weights), collect)
     assert plain == dict(weights)
-    assert not hasattr(model, "r6_mtp_rotation")
+    assert not hasattr(model, "quarot_mtp_rotation")
 
     rotation = torch.eye(32).roll(1, 0)
     gamma = torch.linspace(0.5, 1.5, 32)
     _write_boundary(tmp_path, rotation, gamma)
-    loaded = load_r6_mtp_weights(draft, iter(weights), collect)
+    loaded = load_quarot_mtp_weights(draft, iter(weights), collect)
     assert set(loaded) == {"mtp.norm.weight", _GATE + ".weight"}
     torch.testing.assert_close(loaded[_GATE + ".weight"], (weight.float() / 8).bfloat16())
-    torch.testing.assert_close(model.r6_mtp_rotation, rotation)
-    torch.testing.assert_close(model.r6_mtp_main_gamma, gamma)
-    assert not any(key.startswith("r6_mtp_") for key in model.state_dict())
+    torch.testing.assert_close(model.quarot_mtp_rotation, rotation)
+    torch.testing.assert_close(model.quarot_mtp_main_gamma, gamma)
+    assert not any(key.startswith("quarot_mtp_") for key in model.state_dict())
 
 
 @pytest.mark.parametrize("corruption", ["checksum", "zero_gamma", "nonorthogonal"])
@@ -79,8 +80,8 @@ def test_reject_invalid_boundary_before_drafting(tmp_path, corruption):
     sidecar = _write_boundary(tmp_path, rotation, gamma)
     if corruption == "checksum":
         sidecar.write_bytes(b"truncated")
-    with pytest.raises(ValueError, match="hash mismatch|Invalid R6|not orthogonal"):
-        load_r6_mtp_boundary(str(tmp_path), 32)
+    with pytest.raises(ValueError, match="hash mismatch|Invalid QuaRot|not orthogonal"):
+        load_quarot_mtp_boundary(str(tmp_path), 32)
 
 
 @pytest.mark.parametrize("offset", [None, 1.0])
@@ -105,10 +106,10 @@ def test_rotated_mtp_matches_unrotated_shared_head_and_feedback(use_residual):
     hidden = torch.randn(3, 64, generator=rng)
     residual = torch.randn(3, 64, generator=rng) if use_residual else None
     head = torch.randn(7, 64, generator=rng)
-    target = restore_r6_target_hidden(hidden @ rotation, block, gamma)
+    target = restore_quarot_target_hidden(hidden @ rotation, block, gamma)
     torch.testing.assert_close(target, (hidden * gamma) @ rotation)
 
-    logits_input, feedback = r6_mtp_final_states(
+    logits_input, feedback = quarot_mtp_final_states(
         hidden @ rotation, residual @ rotation if use_residual else None, norm_weight, 1e-6, block, gamma
     )
     summed = hidden + residual if use_residual else hidden

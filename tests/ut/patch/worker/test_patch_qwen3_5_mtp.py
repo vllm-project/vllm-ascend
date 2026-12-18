@@ -159,7 +159,7 @@ def test_qwen3_5_mtp_forward_returns_intermediate_tensors_on_non_last_pp_rank():
     ),
     reason="The standard Qwen3.5 MTP worker patch is unavailable.",
 )
-def test_qwen3_5_prepares_target_only_with_r6_buffers():
+def test_qwen3_5_prepares_target_only_with_quarot_buffers():
     draft = SimpleNamespace(model=SimpleNamespace())
     prepare = patch_qwen3_5.Qwen3_5MTP.prepare_target_hidden_states
     hidden = torch.arange(64, dtype=torch.float32).reshape(2, 32)
@@ -167,8 +167,8 @@ def test_qwen3_5_prepares_target_only_with_r6_buffers():
 
     rotation = torch.eye(32).roll(3, 0)
     gamma = torch.linspace(0.5, 1.5, 32)
-    draft.model.r6_mtp_rotation = rotation
-    draft.model.r6_mtp_main_gamma = gamma
+    draft.model.quarot_mtp_rotation = rotation
+    draft.model.quarot_mtp_main_gamma = gamma
     torch.testing.assert_close(prepare(draft, hidden @ rotation), (hidden * gamma) @ rotation)
 
 
@@ -177,7 +177,7 @@ def test_qwen3_5_prepares_target_only_with_r6_buffers():
     reason="Qwen3.5 MTP model is not available in this vLLM version.",
 )
 @pytest.mark.parametrize("sequence_parallel", [False, True])
-def test_qwen3_5_r6_keeps_head_and_feedback_aligned(sequence_parallel):
+def test_qwen3_5_quarot_keeps_head_and_feedback_aligned(sequence_parallel):
     # Three tokens span two ranks with one padding row on the second rank.
     hidden = torch.arange(1, 97, dtype=torch.float32).reshape(3, 32)
     gamma = torch.linspace(0.5, 1.5, 32)
@@ -192,8 +192,8 @@ def test_qwen3_5_r6_keeps_head_and_feedback_aligned(sequence_parallel):
         pre_fc_norm_hidden=torch.nn.Identity(),
         fc=lambda x: x[:, 32:],
         norm=norm,
-        r6_mtp_rotation=torch.eye(32),
-        r6_mtp_main_gamma=gamma,
+        quarot_mtp_rotation=torch.eye(32),
+        quarot_mtp_main_gamma=gamma,
     )
 
     def gather(local, dim):
