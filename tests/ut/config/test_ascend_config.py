@@ -2928,6 +2928,25 @@ class TestEplbConfig(TestBase):
         config.parallel_config.enable_eplb = enable_eplb
         return config
 
+    def test_cross_layer_config(self):
+        config = self._vllm_config()
+        upstream = config.parallel_config.eplb_config
+        upstream.policy, upstream.communicator = "stair", "torch_gloo"
+        args = {"mode": "cross_layer"}
+        config.model_config = SimpleNamespace(enforce_eager=False)
+        with self.assertRaisesRegex(ValueError, "enforce-eager"):
+            self._validate(args, config)
+        config.model_config.enforce_eager = True
+        self.assertEqual(self._validate(args, config).eplb_config.mode, "cross_layer")
+        with self.assertRaisesRegex(ValueError, "own placement"):
+            self._validate({**args, "expert_placement_path": "saved.json"}, config)
+        upstream.communicator = "hixl"
+        with self.assertRaisesRegex(ValueError, "torch_gloo"):
+            self._validate(args, config)
+        upstream.num_redundant_experts = 2
+        with self.assertRaisesRegex(ValueError, "own placement"):
+            self._validate(args, config)
+
     def test_static_config(self):
         config = self._vllm_config()
         config.parallel_config.pipeline_parallel_size = 2

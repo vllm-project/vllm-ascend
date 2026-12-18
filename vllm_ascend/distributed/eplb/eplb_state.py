@@ -37,6 +37,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 from vllm_ascend import ascend_config
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
+from vllm_ascend.distributed.eplb.online import OnlineReplicas
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
@@ -285,6 +286,7 @@ class AscendEplbState(_eplb_state.EplbState):
         if policy is not None:
             self.policy = policy
         self.static_mode = False
+        self._online: OnlineReplicas | None = None
         self._has_fresh_recorded_load = False
         self._is_load_sampling_step = False
         self._should_collect_local_load = False
@@ -327,7 +329,7 @@ class AscendEplbState(_eplb_state.EplbState):
         if self.should_record_tensor is not None:
             self.should_record_tensor.fill_(False)
         self._should_record_value = False
-        self.model_states[hash_config_cached(model_config)] = _eplb_state.EplbModelState(
+        self.model_states[hash_config_cached(model_config)] = self.model_state_cls(
             physical_to_logical_map=p2l,
             physical_to_logical_map_buffer=p2l,
             logical_to_physical_map=l2p,
@@ -344,6 +346,31 @@ class AscendEplbState(_eplb_state.EplbState):
             device_index=self.device_index,
             communicator=None,  # type: ignore[arg-type]
             num_unpadded_tokens_tensors=unpadded,
+        )
+
+    def enable_online_replicas(self, rows: list[list[int]]) -> None:
+        """Collect the STAIR window on the same slots used for loading."""
+        (model_state,) = self.model_states.values()
+        group = get_eplb_group()
+        if group.world_size != get_ep_group().world_size or group.rank_in_group != get_ep_group().rank_in_group:
+            raise ValueError("Online EPLB requires identical EP and EPLB rank order")
+        self._online = OnlineReplicas(model_state, rows, group.cpu_group)
+        config = self.parallel_config.eplb_config
+        self.expert_rearrangement_step = 0
+        self.expert_rearrangement_step_interval = config.step_interval
+        self.expert_load_window_size = min(config.window_size, config.step_interval)
+        self.expert_load_window_step = 0
+        buffer = model_state.expert_load_pass
+        model_state.expert_load_window = buffer.new_zeros((self.expert_load_window_size, *buffer.shape))
+        model_state._allgather_physical_map = model_state.physical_to_logical_map.clone()
+        self._initialize_load_stats_state(model_state)
+        self._update_layer_should_record(log_stats=config.log_balancedness)
+        logger.info(
+            "Online cross-layer EPLB rank=%d budget=%d staging_slots=1 interval=%d window=%d",
+            group.rank_in_group,
+            1,
+            config.step_interval,
+            self.expert_load_window_size,
         )
 
     def create_policy(self) -> AbstractEplbPolicy:
@@ -881,7 +908,19 @@ class AscendEplbState(_eplb_state.EplbState):
         is_profile: bool = False,
         rank_mapping: dict[int, int] | None = None,
     ) -> torch.Tensor | None:
-        if self._suspended or getattr(self, "static_mode", False):
+        if self._suspended:
+            return None
+        online = getattr(self, "_online", None)
+        if online is not None:
+            if not is_profile and rank_mapping is None and self._has_global_fresh_recorded_load():
+                stats = self.collect_global_load_stats()
+                if stats is not None:
+                    (sample,) = stats.values()
+                    online.rebalance(sample.values)
+                    self._discard_samples_from_old_mapping()
+                self._has_fresh_recorded_load = False
+            return None
+        if getattr(self, "static_mode", False):
             return None
         use_custom_async_stats = (
             self.is_async and not is_profile and rank_mapping is None and self.uses_custom_load_stats

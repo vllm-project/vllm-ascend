@@ -546,9 +546,9 @@ def apply_static_rows_to_model(
     start = ep_rank * slots_per_rank
     for idx, (layer, row) in enumerate(zip(moe_model.moe_layers, rows)):
         slot_slice = row[start : start + slots_per_rank]
-        getattr(layer, "routed_experts", layer)._static_logical_to_local_slot = {
-            eid: slot for slot, eid in enumerate(slot_slice)
-        }
+        routed = getattr(layer, "routed_experts", layer)
+        routed._static_logical_to_local_slot = {eid: slot for slot, eid in enumerate(slot_slice) if eid >= 0}
+        routed._static_eplb_padding = slot_slice.count(-1)
         layer.set_eplb_state(idx, load_buf, l2p, rep)
         if log_state is None and layer.eplb_state is not None:
             layer.eplb_state.should_record_tensor = record_off

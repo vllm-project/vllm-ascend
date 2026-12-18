@@ -132,6 +132,38 @@ Ascend extends the upstream `policy` field without adding a second selector.
 For example, use `--eplb-config.policy default` to run the upstream policy;
 omit it or set it to `stair` to run STAIR.
 
+### Online cross-layer placement
+
+For Model Runner V2, add these options to an expert-parallel deployment with
+checkpoint weights and compatible W4A8 or W8A8 operator lists.
+
+```bash
+--enforce-eager --enable-expert-parallel --enable-eplb \
+--eplb-config '{"policy":"stair","communicator":"torch_gloo"}' \
+--additional-config '{"eplb_config":{"mode":"cross_layer"}}'
+```
+
+The model starts with equal primary partitions. A rank can hold one extra
+expert across all its layers, plus a staging buffer. An inactive suffix in a
+layer references an existing weight and cannot receive tokens. The two buffers
+are reserved before KV profiling. Do not specify a replica count or a placement
+file. This mode requires a single pipeline stage, fixed EP membership, and no
+speculative decoding or mixed placement.
+
+Each update uses STAIR's global load samples. The planner estimates the
+reduction in peak rank load assuming equal traffic across copies. It charges
+for retiring a replica and can replace a cold expert in the same layer.
+A move needs a net improvement above 1% of the target layer's peak.
+On the first useful update, ranks can fill empty slots in parallel. Each
+rank can send or receive once and each layer can gain at most one copy in
+that update. The group commits or rolls back the entire batch. Subsequent
+intervals move at most one replica. Primaries stay in place.
+
+Weight transfer uses Gloo CPU staging between forwards. This blocks serving
+and can outweigh the balancing benefit. All ranks vote before accepting the
+new assignment. A rejected publication restores the previous mapping and
+weight references. A broken process group requires a restart.
+
 ### Static Deployment Import
 
 `eplb_config.mode="static"` loads expert weights directly into the physical

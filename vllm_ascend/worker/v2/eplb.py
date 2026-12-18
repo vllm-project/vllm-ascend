@@ -25,6 +25,7 @@ from vllm.v1.worker.gpu.eplb_utils import (
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState, _get_pp_topology
+from vllm_ascend.distributed.eplb.online import initial_online_layout
 from vllm_ascend.distributed.eplb.placement import (
     ACTIVE_STATIC_CONTROLLER,
     apply_static_rows_to_model,
@@ -34,6 +35,7 @@ from vllm_ascend.distributed.eplb.placement import (
 )
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected, resolve_ascend_eplb_communicator
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -73,11 +75,14 @@ class AscendEPLBController(EPLBController):
         self.load_collection_phase = ascend_eplb_config.load_collection_phase
         self.expert_placement_path = ascend_eplb_config.expert_placement_path
         self.mode = ascend_eplb_config.mode
+        self._online_rows: list[list[int]] | None = None
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
         self.eplb_policy = None
-        if self.mode == "static":
+        if self.mode in ("static", "cross_layer"):
             _clear_auto_selected(parallel_config.eplb_config)
+            if self.mode == "cross_layer":
+                self.eplb_policy = create_eplb_policy("stair", ascend_eplb_config.stair_config)
         elif parallel_config.enable_eplb:
             stair_config = resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
             self.eplb_policy = create_eplb_policy(parallel_config.eplb_config.policy, stair_config)
@@ -93,8 +98,13 @@ class AscendEPLBController(EPLBController):
         self._snapshot = None
         self._spec_config = None
         self._draft_bound = False
-        ACTIVE_STATIC_CONTROLLER.set(self if self.parallel_config.enable_eplb and self.mode == "static" else None)
-        if self.parallel_config.enable_eplb and self.mode != "static":
+        enabled = self.parallel_config.enable_eplb
+        self._online_rows = None
+        ACTIVE_STATIC_CONTROLLER.set(self if enabled and self.mode in ("static", "cross_layer") else None)
+        if enabled and self.mode == "cross_layer":
+            # One addressable suffix per rank. Padding shares an existing weight until activated.
+            self.parallel_config.eplb_config.num_redundant_experts = get_ep_group().world_size
+        if enabled and self.mode == "dynamic":
             self.state = AscendEplbState(self.parallel_config, self.device, self.eplb_policy)
             if self.expert_placement_path is not None:
                 self.state.enable_placement_export(self.expert_placement_path)
@@ -105,6 +115,12 @@ class AscendEPLBController(EPLBController):
         load_dummy_weights: bool = False,
     ) -> None:
         ACTIVE_STATIC_CONTROLLER.set(None)
+        if self.mode == "cross_layer":
+            if self.state is None or self._online_rows is None:
+                raise RuntimeError("Cross-layer EPLB requires a registered MoE model")
+            self.state.enable_online_replicas(self._online_rows)
+            self._online_rows = None
+            return
         if self.mode == "static":
             if not load_dummy_weights and self._snapshot is not None:
                 _, pp_size, pp_cpu_group = _get_pp_topology()
@@ -133,7 +149,7 @@ class AscendEPLBController(EPLBController):
         )
 
     def bind_model_for_static_load(self, model: nn.Module, vllm_config: Any, model_config: Any) -> None:
-        if self.mode != "static" or not vllm_config.parallel_config.enable_eplb:
+        if self.mode == "dynamic" or not vllm_config.parallel_config.enable_eplb:
             return
         moe_model = get_mixture_of_experts_model(_unwrap_moe(model))
         has_layers = moe_model is not None and bool(getattr(moe_model, "moe_layers", ()))
@@ -163,7 +179,17 @@ class AscendEPLBController(EPLBController):
         is_draft = (
             spec_config is not None and model_config is getattr(spec_config, "draft_model_config", None)
         ) or getattr(model_config, "runner_type", None) == "draft"
-        if is_draft:
+        if self.mode == "cross_layer":
+            if is_draft or not has_layers or moe_model.num_redundant_experts != ep_group.world_size:
+                raise ValueError("Cross-layer EPLB requires one suffix per EP rank on the target MoE model")
+            for layer in moe_model.moe_layers:
+                if getattr(layer, "routed_experts", layer).quant_type not in (QuantType.W4A8, QuantType.W8A8):
+                    raise ValueError("Cross-layer EPLB requires W4A8 or W8A8 expert weight lists")
+            rows = initial_online_layout(len(moe_model.moe_layers), moe_model.num_logical_experts, ep_group.world_size)
+            self._online_rows = rows
+            self.state = AscendEplbState(self.parallel_config, self.device, self.eplb_policy)
+            model_name: str | None = None
+        elif is_draft:
             if not has_layers or (
                 spec_config is not None
                 and (
@@ -175,7 +201,7 @@ class AscendEPLBController(EPLBController):
             if self._snapshot is None:
                 raise RuntimeError("Static EPLB draft model cannot load before the target snapshot")
             rows = slice_static_role_rows(self._snapshot, "draft", moe_model, ep_group.cpu_group)
-            model_name: str | None = eplb_draft_model_name(model_config)
+            model_name = eplb_draft_model_name(model_config)
             self._draft_bound = True
         else:
             assert self.expert_placement_path is not None
@@ -209,7 +235,7 @@ class AscendEPLBController(EPLBController):
                 self._has_registered_models = True
 
     def maybe_register_model(self, model: nn.Module, model_config: Any, *args: Any, **kwargs: Any) -> bool:
-        if self.mode == "static":
+        if self.mode in ("static", "cross_layer"):
             return bool(self.state is not None and self._has_registered_models)
         return super().maybe_register_model(model, model_config, *args, **kwargs)
 
@@ -219,7 +245,7 @@ class AscendEPLBController(EPLBController):
         speculative_config: Any | None,
         load_dummy_weights: bool,
     ) -> bool:
-        if self.mode == "static":
+        if self.mode in ("static", "cross_layer"):
             if self.state is not None and self._draft_bound and speculator is not None and not load_dummy_weights:
                 speculator.set_eplb_state(self.state)
                 return True
@@ -252,7 +278,7 @@ class AscendEPLBController(EPLBController):
         supports_allgather = get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
         if not state.uses_custom_load_stats or supports_allgather:
             state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
-            if not supports_allgather and self.mode != "static" and self.expert_placement_path is None:
+            if not supports_allgather and self.mode == "dynamic" and self.expert_placement_path is None:
                 return
         if supports_allgather:
             state._uses_phase_filter = self.mode != "static" and self.load_collection_phase != "all"

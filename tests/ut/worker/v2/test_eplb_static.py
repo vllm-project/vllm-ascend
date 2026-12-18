@@ -21,6 +21,7 @@ from vllm_ascend.distributed.eplb.placement import (
 from vllm_ascend.ops.fused_moe.eplb import record_expert_tokens
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 
 
@@ -85,7 +86,7 @@ def _payload(*, with_draft: bool = True) -> dict:
     return data
 
 
-def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLBController:
+def _make_controller(path: str | None, *, log_balancedness: bool = False, mode="static") -> AscendEPLBController:
     parallel_cfg = SimpleNamespace(
         enable_eplb=True,
         enable_elastic_ep=False,
@@ -103,7 +104,7 @@ def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLB
     ctrl = AscendEPLBController(
         parallel_cfg,
         torch.device("cpu"),
-        EplbConfig(mode="static", expert_placement_path=path, load_collection_phase="decode"),
+        EplbConfig(mode=mode, expert_placement_path=path, load_collection_phase="decode"),
     )
     assert not hasattr(parallel_cfg.eplb_config, "_vllm_ascend_eplb_auto_selected")
     return ctrl
@@ -292,3 +293,50 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         assert bool(log_ctrl.state.should_record_tensor.item()) is True
         log_ctrl.step(is_dummy=True, is_profile=True)
         assert log_ctrl.state.expert_rearrangement_step == 2
+
+
+def test_cross_layer_collects_on_primary_slots():
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=_FakeCpuGroup(), device_group=_FakeCpuGroup())
+    target = SimpleNamespace(model="target", compile_factors=lambda: {"model": "target"})
+    with (
+        patch("vllm_ascend.worker.v2.eplb.get_ep_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.eplb_state.get_ep_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.eplb_state.get_eplb_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.eplb_state.all_reduce"),
+        patch.object(upstream_eplb_state, "get_ep_group", return_value=ep_group),
+        patch.object(upstream_eplb_state, "CpuGpuEvent", MagicMock),
+        patch("torch.Event", side_effect=lambda *_, **__: SimpleNamespace(record=lambda *_: None, query=lambda: True)),
+        patch("vllm_ascend.worker.v2.eplb.get_mixture_of_experts_model", side_effect=lambda m: m),
+        patch("torch.distributed.get_global_rank", return_value=0),
+        patch("torch.distributed.broadcast_object_list"),
+        patch("vllm_ascend.distributed.eplb.eplb_state.OnlineReplicas") as replicas,
+    ):
+        ctrl = _make_controller(None, mode="cross_layer")
+        ctrl.parallel_config.eplb_config.window_size = 4
+        ctrl.parallel_config.eplb_config.step_interval = 4
+        cfg = SimpleNamespace(
+            parallel_config=ctrl.parallel_config, load_config=SimpleNamespace(load_format="safetensors")
+        )
+        ctrl.prepare_load()
+        assert ctrl.parallel_config.eplb_config.num_redundant_experts == 2
+        model = _FakeMoEModel(2)
+        model.num_moe_layers = 2
+        for layer in model.moe_layers:
+            layer.routed_experts.quant_method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=QuantType.W4A8))
+        ctrl.bind_model_for_static_load(model, cfg, target)
+        assert ctrl.maybe_register_model(model, target)
+        ctrl.maybe_start_async_loop(True)
+        assert not ctrl.state.is_async
+        primary = [0, 1, -1, 2, 3, -1]
+        expected = [primary, primary]
+        assert replicas.call_args.args[1] == expected
+        ctrl.step(is_dummy=True, is_profile=True)
+        assert ctrl.state.expert_rearrangement_step == 0
+        for _ in range(4):
+            ctrl.prepare_forward(target, 5)
+            for layer in model.moe_layers:
+                layer.eplb_state.expert_load_view.copy_(torch.tensor([1, 2, 0, 0, 0, 0]))
+            ctrl.step()
+        replicas.return_value.rebalance.assert_called_once()
+        counts = replicas.return_value.rebalance.call_args.args[0].sum(dim=0)
+        assert counts.tolist() == [[4, 8, 0, 0], [4, 8, 0, 0]]
