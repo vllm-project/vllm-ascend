@@ -424,7 +424,7 @@ class SparseMLAMetadataState:
 
 
 # Preserve the existing BMM cutoff outside batch-invariant mode.
-TRANSPOSE_BMM_TOKEN_THRESHOLD = 65536
+TRANSPOSE_BMM_MAX_SUPPORTED_DIM = 65536
 
 
 def _get_indexer_types(configs: tuple[Any, ...]) -> Any | None:
@@ -1563,7 +1563,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         if (
             q_nope.dtype in (torch.float16, torch.bfloat16)
             and hasattr(torch_npu, "npu_transpose_batchmatmul")
-            and (q_nope.shape[0] < TRANSPOSE_BMM_TOKEN_THRESHOLD or envs_vllm.VLLM_BATCH_INVARIANT)
+            and (q_nope.shape[0] < TRANSPOSE_BMM_MAX_SUPPORTED_DIM or envs_vllm.VLLM_BATCH_INVARIANT)
         ):
             if q_nope.shape[0] == 0:
                 return q_nope.new_empty(0, self.local_num_heads, self.W_UK_T.shape[-1]), q_pe
