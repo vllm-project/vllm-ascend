@@ -46,7 +46,6 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
-from vllm_ascend.quantization.quant_type import NOVA_KV_CACHE_DTYPE
 
 # isort: off
 from vllm_ascend.utils import (
@@ -474,19 +473,14 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
-        # Check the effective layer dtype without bypassing required backend selection.
-        nova = getattr(attn_selector_config, "kv_cache_dtype", None) == NOVA_KV_CACHE_DTYPE
+        from vllm_ascend.core.kv_cache_dtype_handlers import NovaKVAscendHandler
+
+        nova = getattr(attn_selector_config, "kv_cache_dtype", None) == NovaKVAscendHandler.name
         if nova:
-            if selected_backend is not None and getattr(selected_backend, "name", selected_backend) != "CUSTOM":
-                raise ValueError("NOVA-KV conflicts with an explicitly selected attention backend")
-            if any(
-                getattr(attn_selector_config, flag, False)
-                for flag in ("use_mla", "use_sparse", "use_compress", "use_pcp")
-            ):
-                raise ValueError("NOVA-KV requires dense decoder attention without context parallelism")
+            from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv_selector
+
+            validate_nova_kv_selector(selected_backend, attn_selector_config)
         backend = cls._select_attn_backend_cls(attn_selector_config)
-        if nova and backend != "vllm_ascend.attention.attention_v1.AscendAttentionBackend":
-            raise ValueError(f"NOVA-KV requires the native Ascend GQA backend, got {backend}")
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls
         # (vllm/platforms/rocm.py:594). Ascend selects its backend with a lookup
@@ -497,11 +491,16 @@ class NPUPlatform(Platform):
         try:
             backend_cls = resolve_obj_by_qualname(backend)
         except ImportError:
+            if nova:
+                raise
             # The backend's own module can need a package this install may not have:
             # the FA3 backend imports ``flash_attn_npu_v3``. A backend that cannot be
             # imported declares nothing, and selecting it will report the missing
             # package far more clearly than a dtype check could.
             return backend
+        # Subclasses with different kernels must opt in to packed pages themselves.
+        if nova and backend_cls.__dict__.get("supports_nova_kv") is not True:
+            raise ValueError(f"NOVA-KV requires the native Ascend GQA backend, got {backend}")
         # Only a backend that states the set itself is checked. The inherited
         # upstream default is a CUDA-oriented one that would reject configurations
         # working today, so a backend that stays silent must not be judged by it.
@@ -952,10 +951,9 @@ class NPUPlatform(Platform):
             compile_backend=cls.get_compile_backend(),
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
         )
-        if vllm_config.cache_config.cache_dtype == NOVA_KV_CACHE_DTYPE:
-            from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv
+        from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv
 
-            validate_nova_kv(vllm_config)
+        validate_nova_kv(vllm_config)
 
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)

@@ -11,6 +11,7 @@ from vllm_ascend.worker.v2.attn_utils import _reshape_packed_attention_cache
     "layout,reason",
     [
         ({"block_size": 192}, "divisible by 128"),
+        ({"block_size": 128, "state_content_bytes": 134}, "unpacked"),
         ({"block_size": 128, "num_head_slots": 1}, "one slot per KV head"),
         ({"block_size": 128, "tokens_per_state": 2}, "one state per token"),
     ],

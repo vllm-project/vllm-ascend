@@ -46,6 +46,11 @@ tokens per kernel page.
 
 ### Workspace and warmup
 
+The [decode wrapper](../nova_kv/decode.py) loads the
+[TileLang kernel factories](../nova_kv/kernels.py) on the worker when
+it first resolves a compile key. Warmup and execution share the same
+JIT instance for each key.
+
 Create the wrapper before memory profiling. It reserves FP16 queries, FP32
 bias, partials, log-sum-exp and outputs, and an INT32 table buffer through
 the worker workspace manager. The largest partial allocation is the maximum
@@ -89,7 +94,7 @@ pytest -q tests/e2e/nightly/single_node/ops/tilelang/test_nova_kv_decode.py
 ## Example
 
 ```python
-from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
+from vllm_ascend.ops.tilelang.nova_kv import NovaKVDecode
 
 decoder = NovaKVDecode(max_tokens, max_batch, heads, groups, device, scale)
 with registry.activate():

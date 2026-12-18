@@ -105,7 +105,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE
-from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import NovaKVGQACacheSpec
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import nova_kv_cache_spec
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -246,16 +246,14 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         # Dispatch and allocation must agree on the layer's physical format.
         if getattr(attn_module, "kv_cache_dtype", None) == NOVA_KV_CACHE_DTYPE:
-            if not full_attention or type(spec) is not FullAttentionSpec:
-                raise ValueError(f"NOVA-KV requires unpacked full attention for {layer_name}")
-            spec = NovaKVGQACacheSpec.from_spec(spec)
+            spec = nova_kv_cache_spec(spec, full_attention=full_attention, layer_name=layer_name)
         kv_cache_spec[layer_name] = spec
         is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
         if (
             isinstance(spec, AttentionSpec)
             and not is_hisparse_mla
             and getattr(attn_module, "align_kv_cache_with_mamba", True)
-            and not isinstance(spec, NovaKVGQACacheSpec)
+            and getattr(spec, "align_kv_cache_with_mamba", True)
         ):
             attention_layer_names.append(layer_name)
             continue
@@ -1609,6 +1607,15 @@ def _resolve_cache_attention_groups(
     return attn_layers, shared_layers, attn_groups
 
 
+def _layouts_support_unified_kv_cache(kv_cache_groups: Sequence["KVCacheGroup"]) -> bool:
+    # A backend can provide dense runtime views but not every packed layout.
+    return all(
+        not getattr(spec, "store_on_host", False) and getattr(spec, "supports_unified_kv_cache", True)
+        for group in kv_cache_groups
+        for spec in get_group_layer_layouts(group).values()
+    )
+
+
 def can_use_unified_kv_cache(
     vllm_config: VllmConfig,
     kv_cache_groups: Sequence["KVCacheGroup"],
@@ -1634,11 +1641,7 @@ def can_use_unified_kv_cache(
     additional_config = getattr(vllm_config, "additional_config", None) or {}
     if additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
-    return not any(
-        getattr(spec, "store_on_host", False) or isinstance(spec, NovaKVGQACacheSpec)
-        for group in kv_cache_groups
-        for spec in get_group_layer_layouts(group).values()
-    )
+    return _layouts_support_unified_kv_cache(kv_cache_groups)
 
 
 def unified_allocate_kv_cache(
@@ -1698,9 +1701,8 @@ def _can_use_unified_kv_cache(
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES:
         return can_use_unified_kv_cache(vllm_config, kv_cache_config.kv_cache_groups)
-    layer_specs = _get_layer_kv_cache_specs(kv_cache_config)
-    if KVPPConfig.from_vllm_config(vllm_config).size > 1 or any(
-        getattr(spec, "store_on_host", False) for spec in layer_specs.values()
+    if KVPPConfig.from_vllm_config(vllm_config).size > 1 or not _layouts_support_unified_kv_cache(
+        kv_cache_config.kv_cache_groups
     ):
         return False
     if not layout.is_block_compact or layout.is_block_outermost:

@@ -2,8 +2,10 @@
 """Physical layout of the NOVA-KV dual-vector GQA cache."""
 
 from dataclasses import dataclass, fields
+from typing import ClassVar
 
 import torch
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendPackedAttentionSpec
@@ -17,6 +19,11 @@ SLOT_BYTES = 2 * NUM_GROUPS + 2 * _SCALE_LANES
 
 @dataclass(frozen=True, kw_only=True)
 class NovaKVGQACacheSpec(AscendPackedAttentionSpec):
+    # Keep the compressed page size in hybrid groups. The unified allocator
+    # cannot build the three strided views used by the GQA kernels.
+    align_kv_cache_with_mamba: ClassVar[bool] = False
+    supports_unified_kv_cache: ClassVar[bool] = False
+
     @classmethod
     def from_spec(cls, spec: FullAttentionSpec) -> "NovaKVGQACacheSpec":
         if spec.head_size != HEAD_DIM or spec.head_size_v != HEAD_DIM or spec.state_content_bytes is not None:
@@ -38,3 +45,10 @@ class NovaKVGQACacheSpec(AscendPackedAttentionSpec):
         codes = (self.num_kv_heads, NUM_GROUPS, kernel_block_size)
         scales = (self.num_kv_heads, _SCALE_LANES, kernel_block_size)
         return (codes, codes, scales), (torch.uint8, torch.uint8, torch.bfloat16)
+
+
+def nova_kv_cache_spec(spec: KVCacheSpec, *, full_attention: bool, layer_name: str) -> NovaKVGQACacheSpec:
+    """Only convert plain full attention, both before and after layout bridging."""
+    if not full_attention or type(spec) is not FullAttentionSpec:
+        raise ValueError(f"NOVA-KV requires unpacked full attention for {layer_name}")
+    return NovaKVGQACacheSpec.from_spec(spec)

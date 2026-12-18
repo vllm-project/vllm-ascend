@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """NOVA-KV inference limits and vector quantization constants."""
 
-from vllm_ascend.quantization.quant_type import NOVA_KV_CACHE_DTYPE
+NOVA_KV_CACHE_DTYPE = "nova_kv_2bit"
 
 HEAD_DIM = 256
 GROUP_SIZE = 4

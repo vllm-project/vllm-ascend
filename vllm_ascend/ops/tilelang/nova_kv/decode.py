@@ -69,7 +69,7 @@ class _DecodeJit(AscendTileLangJitKernel[_Key]):
         if key not in self._implementations:
             # The factories use TileLang tensor annotations. Only import them
             # after the worker has selected its device.
-            from ._nova_kv_decode import build_attention, build_merge, build_prepare
+            from .kernels import build_attention, build_merge, build_prepare
 
             if isinstance(key, _PrepareKey):
                 kernel = build_prepare(key.rows, key.groups, _TILE)

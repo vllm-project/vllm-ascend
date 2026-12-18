@@ -52,7 +52,8 @@ and resolves per-device kernels without storing them in the context.
 
 | Module | Production callers | Documentation |
 | --- | --- | --- |
-| [nova_kv_decode.py](nova_kv_decode.py) | NOVA-KV full attention on Ascend 950 | [Compressed decode](docs/nova_kv_decode.md) |
+| [nova_kv/decode.py](nova_kv/decode.py) | NOVA-KV full attention on Ascend 950 | [Compressed decode](docs/nova_kv_decode.md) |
+| [nova_kv/kernels.py](nova_kv/kernels.py) | `vllm_ascend.ops.tilelang.nova_kv.decode` (prepare, attention and merge) | [Compressed decode](docs/nova_kv_decode.md) |
 | [gdn_recoverssm_adapter.py](gdn_recoverssm_adapter.py) | GDN attention, group commit and Qwen model warmup | [GDN RecoverSSM adapter](#gdn-recoverssm-adapter) |
 | [candidate_block_max.py](candidate_block_max.py) | DeepSeek V4.1 C1 indexer | [Candidate block scores](docs/candidate_block_max.md) |
 | [candidate_compact_lengths.py](candidate_compact_lengths.py) | DeepSeek V4.1 C1 indexer | [Visible token counts](docs/candidate_compact_lengths.md) |

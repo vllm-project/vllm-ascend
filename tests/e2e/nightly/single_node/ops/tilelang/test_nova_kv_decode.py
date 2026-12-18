@@ -32,7 +32,7 @@ def device():
     [(1, 6, 2, False), (1, 4, 4, True), (4, 6, 1, False)],
 )
 def test_production_splits_and_padded_table(device, batch, groups, query_tokens, batch_invariant):
-    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
+    from vllm_ascend.ops.tilelang.nova_kv import NovaKVDecode
 
     # Zero keys produce uniform attention. Assign each physical page a
     # different V center so an incorrect stride, page ID or merge is visible.

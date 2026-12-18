@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from vllm_ascend.attention.attention_v1 import AscendMetadata
-    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
+    from vllm_ascend.ops.tilelang.nova_kv import NovaKVDecode
 
 
 def _bounds(device: torch.device, batch: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -53,7 +53,7 @@ def prepare_nova_kv(layers: Mapping[str, Any], config: VllmConfig, device: torch
     """Load codebooks and reserve per-device decode storage before memory profiling."""
     from vllm.model_executor.models.utils import extract_layer_index
 
-    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
+    from vllm_ascend.ops.tilelang.nova_kv import NovaKVDecode
 
     model = config.model_config
     owners = {}

@@ -63,7 +63,7 @@ def _reconstruct(books, k, v, scales):
 
 @pytest.mark.parametrize("batch", [1, 2, 4])
 def test_windowless_replay_writes_live_slots_only(batch):
-    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
+    from vllm_ascend.ops.tilelang.nova_kv import NovaKVDecode
 
     torch.manual_seed(319)
     device, heads, groups, dim, capacity = torch.device("npu", 0), 1, 6, 256, 768
@@ -151,7 +151,7 @@ def test_windowless_replay_writes_live_slots_only(batch):
 
 @pytest.mark.parametrize("rows", [3, 129])
 def test_prefill_attends_to_compressed_prefix_and_current_causal_chunk(rows):
-    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
+    from vllm_ascend.ops.tilelang.nova_kv import NovaKVDecode
 
     torch.manual_seed(222)
     device = torch.device("npu", 0)

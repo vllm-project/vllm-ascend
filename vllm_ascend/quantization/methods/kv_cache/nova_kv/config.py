@@ -5,6 +5,7 @@ from pathlib import Path
 
 import torch
 from vllm.triton_utils import HAS_TRITON
+from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.quantization.methods.kv_cache.nova_kv import (
@@ -53,6 +54,14 @@ def decode_capture_sizes(config) -> tuple[int, ...]:
         return ()
     sizes = getattr(compilation, "decode_cudagraph_capture_request_sizes", None)
     return tuple(sizes or getattr(compilation, "cudagraph_capture_sizes", None) or ())
+
+
+def validate_nova_kv_selector(selected_backend, selector) -> None:
+    """Reject incompatible per-layer overrides before the platform's backend lookup."""
+    if selected_backend is not None and getattr(selected_backend, "name", selected_backend) != "CUSTOM":
+        raise ValueError("NOVA-KV conflicts with an explicitly selected attention backend")
+    if any(getattr(selector, flag, False) for flag in ("use_mla", "use_sparse", "use_compress", "use_pcp")):
+        raise ValueError("NOVA-KV requires dense decoder attention without context parallelism")
 
 
 def _validate_gqa_model(config) -> None:
@@ -131,3 +140,23 @@ def validate_nova_kv(config) -> None:
     model = config.model_config
     expected = {layer_filename(i) for i in full_attention_layers(model.hf_text_config)}
     validate_artifacts(model, artifact_directory(model), expected)
+
+
+def validate_nova_kv_attention(
+    *,
+    attn_type: str,
+    kv_sharing_target_layer_name: str | None,
+    sliding_window: int | None,
+    alibi_slopes: list[float] | None,
+    sinks: torch.Tensor | None,
+    logits_soft_cap: float | None,
+    head_size: int,
+    num_queries_per_kv: int,
+) -> None:
+    """Check the effective per-layer attention settings before allocating device tensors."""
+    if attn_type != AttentionType.DECODER or kv_sharing_target_layer_name is not None:
+        raise ValueError("NOVA-KV requires full decoder attention without cross-layer KV sharing")
+    if sliding_window is not None or alibi_slopes is not None or sinks is not None or logits_soft_cap:
+        raise ValueError("NOVA-KV does not support sliding windows, ALiBi, sinks or logits soft capping")
+    if head_size != HEAD_DIM or not 1 <= num_queries_per_kv <= 6:
+        raise ValueError("NOVA-KV requires D256 with 1 to 6 query heads per KV head")

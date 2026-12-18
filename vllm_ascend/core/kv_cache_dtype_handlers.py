@@ -17,8 +17,6 @@ import torch
 from vllm.config.cache import register_kv_cache_dtype
 from vllm.v1.kv_cache_interface import KVQuantMode
 
-from vllm_ascend.quantization.quant_type import NOVA_KV_CACHE_DTYPE
-
 
 @register_kv_cache_dtype("fp8")
 class Fp8AscendHandler:
@@ -102,11 +100,11 @@ class Hif8AscendHandler:
         return KVQuantMode.CUSTOM
 
 
-@register_kv_cache_dtype(NOVA_KV_CACHE_DTYPE)
+@register_kv_cache_dtype("nova_kv_2bit")
 class NovaKVAscendHandler:
     """The per-layer packed spec describes the index and scale planes."""
 
-    name = NOVA_KV_CACHE_DTYPE
+    name = "nova_kv_2bit"
 
     def torch_dtype(self) -> torch.dtype:
         return torch.uint8

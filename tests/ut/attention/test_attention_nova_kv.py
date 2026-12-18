@@ -5,9 +5,10 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 
-from vllm_ascend.attention import nova_kv
+import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+from vllm_ascend.attention import attention_v1, nova_kv
 from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec as AttentionSpec
 from vllm_ascend.platform import NPUPlatform
@@ -15,25 +16,100 @@ from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYP
 from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import NovaKVGQACacheSpec
 
 
+def test_selector_uses_native_backend_lookup():
+    selector = SimpleNamespace(kv_cache_dtype=NOVA_KV_CACHE_DTYPE, use_mla=False, use_sparse=False, use_pcp=False)
+    with (
+        patch("vllm_ascend.platform.get_ascend_config") as config,
+        patch("vllm_ascend.platform.get_current_hardware_profile") as profile,
+    ):
+        config.return_value.rl_config.enabled = False
+        profile.return_value.supports.return_value = False
+        backend = NPUPlatform.get_attn_backend_cls("CUSTOM", selector)
+        assert backend == "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
+
+
+@pytest.mark.parametrize("flag", ["use_mla", "use_sparse", "use_compress", "use_pcp"])
+def test_selector_rejects_incompatible_layouts_before_lookup(flag):
+    selector = SimpleNamespace(kv_cache_dtype=NOVA_KV_CACHE_DTYPE, **{flag: True})
+    with pytest.raises(ValueError, match="dense decoder"):
+        NPUPlatform.get_attn_backend_cls(None, selector)
+
+
 def test_selector_uses_effective_layer_dtype(monkeypatch):
     selector = SimpleNamespace(kv_cache_dtype=NOVA_KV_CACHE_DTYPE, use_mla=False, use_sparse=False, use_pcp=False)
-    monkeypatch.delitem(sys.modules, "vllm_ascend.ops.tilelang.nova_kv_decode", raising=False)
+    monkeypatch.delitem(sys.modules, "vllm_ascend.ops.tilelang.nova_kv", raising=False)
     backend = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
     with patch.object(NPUPlatform, "_select_attn_backend_cls", return_value=backend) as select:
         assert NPUPlatform.get_attn_backend_cls(None, selector) == backend
-        assert "vllm_ascend.ops.tilelang.nova_kv_decode" not in sys.modules
+        assert "vllm_ascend.ops.tilelang.nova_kv" not in sys.modules
         with pytest.raises(ValueError, match="explicitly selected"):
             NPUPlatform.get_attn_backend_cls("FLASH_ATTN", selector)
-        selector.use_mla = True
-        with pytest.raises(ValueError, match="dense decoder"):
-            NPUPlatform.get_attn_backend_cls(None, selector)
-        selector.use_mla = False
-        select.return_value = "vllm_ascend.attention.fa3_v1.AscendFABackend"
+        # Inheriting AscendAttentionBackend does not opt a different kernel into packed KV.
+        select.return_value = "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
         with pytest.raises(ValueError, match="native Ascend GQA"):
             NPUPlatform.get_attn_backend_cls(None, selector)
+        with (
+            patch("vllm.utils.import_utils.resolve_obj_by_qualname", side_effect=ImportError("missing kernel")),
+            pytest.raises(ImportError, match="missing kernel"),
+        ):
+            NPUPlatform.get_attn_backend_cls(None, selector)
         selector.kv_cache_dtype = "bfloat16"
-        select.return_value = backend
-        assert NPUPlatform.get_attn_backend_cls(None, selector) == backend
+        assert NPUPlatform.get_attn_backend_cls(None, selector) == select.return_value
+
+
+@pytest.fixture
+def layer_args(monkeypatch):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pcp_shard_decode_requests=False),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        quant_config=SimpleNamespace(enable_c8_quant=True),
+        kv_transfer_config=None,
+    )
+    monkeypatch.setattr(attention_v1, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attention_v1, "needs_layer_aware_fia_graph_replay", lambda: False)
+    return dict(
+        num_heads=6,
+        num_kv_heads=1,
+        head_size=256,
+        scale=1 / 16,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype=NOVA_KV_CACHE_DTYPE,
+        logits_soft_cap=None,
+        attn_type=AttentionType.DECODER,
+        kv_sharing_target_layer_name=None,
+    )
+
+
+def test_packed_layer_uses_registered_dtype_and_owns_cache_write(layer_args):
+    impl = attention_v1.AscendAttentionBackendImpl(**layer_args)
+    assert impl.kv_cache_dtype == torch.uint8
+    assert not impl.enable_c8_quant
+    with pytest.raises(NotImplementedError, match="inside forward"):
+        impl.do_kv_cache_update(None, None, None, [], None)
+
+    layer_args["kv_cache_dtype"] = "int8"
+    c8 = attention_v1.AscendAttentionBackendImpl(**layer_args)
+    assert c8.kv_cache_dtype == torch.int8
+    assert c8.enable_c8_quant
+
+
+@pytest.mark.parametrize(
+    "override, error",
+    [
+        ({"attn_type": AttentionType.ENCODER_DECODER}, "full decoder"),
+        ({"kv_sharing_target_layer_name": "other"}, "KV sharing"),
+        ({"sliding_window": 128}, "sliding windows"),
+        ({"alibi_slopes": [0.1] * 6}, "ALiBi"),
+        ({"sinks": torch.zeros(6)}, "sinks"),
+        ({"logits_soft_cap": 1.0}, "soft capping"),
+        ({"head_size": 128}, "D256"),
+        ({"num_heads": 7}, "1 to 6"),
+    ],
+)
+def test_packed_layer_rejects_unsupported_attention(layer_args, override, error):
+    with pytest.raises(ValueError, match=error):
+        attention_v1.AscendAttentionBackendImpl(**(layer_args | override))
 
 
 def test_cache_type_validation():
@@ -77,7 +153,7 @@ def test_prepare_binds_only_full_attention_and_shares_decoder(tmp_path, monkeypa
         impl = SimpleNamespace(_uses_nova_kv=True, num_kv_heads=1, num_queries_per_kv=6, scale=1 / 16)
         return SimpleNamespace(impl=impl, kv_cache_dtype=NOVA_KV_CACHE_DTYPE, kv_cache=object())
 
-    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.nova_kv_decode", SimpleNamespace(NovaKVDecode=Decoder))
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.nova_kv", SimpleNamespace(NovaKVDecode=Decoder))
     monkeypatch.setattr(nova_kv, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(nova_kv, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(nova_kv, "_bounds", lambda *args: None)

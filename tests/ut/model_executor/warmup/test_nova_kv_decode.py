@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import torch
 
-from vllm_ascend.ops.tilelang import nova_kv_decode as decode
+from vllm_ascend.ops.tilelang.nova_kv import decode
 
 
 class _Workspace:

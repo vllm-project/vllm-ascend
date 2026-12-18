@@ -68,7 +68,6 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
-from vllm_ascend.quantization.methods.kv_cache.nova_kv import HEAD_DIM as NOVA_HEAD_DIM
 from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import NovaKVGQACacheSpec
 
@@ -92,6 +91,7 @@ def _uses_hnd_kv_cache(vllm_config: VllmConfig | None) -> bool:
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
+    supports_nova_kv = True
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so GQA (and its
     # fa_v1.AscendFlashAttentionBackend subclass) stays compatible with
@@ -630,47 +630,39 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.hidden_size = self.num_heads * self.head_size
         self.sliding_window = sliding_window
         self._non_causal_swa_attn_mask: torch.Tensor | None = None
+        assert self.num_heads % self.num_kv_heads == 0
+        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
+        self._uses_nova_kv = kv_cache_dtype == NOVA_KV_CACHE_DTYPE
+        if self._uses_nova_kv:
+            from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv_attention
+
+            validate_nova_kv_attention(
+                attn_type=attn_type,
+                kv_sharing_target_layer_name=kv_sharing_target_layer_name,
+                sliding_window=sliding_window,
+                alibi_slopes=alibi_slopes,
+                sinks=sinks,
+                logits_soft_cap=logits_soft_cap,
+                head_size=head_size,
+                num_queries_per_kv=self.num_queries_per_kv,
+            )
         if alibi_slopes is not None:
             alibi_slopes = torch.tensor(alibi_slopes, dtype=torch.float32, device="npu")
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
 
-        assert self.num_heads % self.num_kv_heads == 0
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
         self.key_cache = None
         self.value_cache = None
         self.is_kv_producer = (
             self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.is_kv_producer
         )
-        self.sinks = sinks
-        if kv_cache_dtype == NOVA_KV_CACHE_DTYPE:
-            if attn_type != AttentionType.DECODER or kv_sharing_target_layer_name is not None:
-                raise ValueError("NOVA-KV requires full decoder attention without cross-layer KV sharing")
-            if sliding_window is not None or alibi_slopes is not None or sinks is not None or logits_soft_cap:
-                raise ValueError("NOVA-KV does not support sliding windows, ALiBi, sinks or logits soft capping")
-            if head_size != NOVA_HEAD_DIM or not 1 <= self.num_queries_per_kv <= 6:
-                raise ValueError("NOVA-KV requires D256 with 1 to 6 query heads per KV head")
-            self._uses_nova_kv = True
-            self.kv_cache_dtype = torch.uint8
-            self.enable_c8_quant = False
-        else:
-            self._init_kv_cache_dtype(kv_cache_dtype, logits_soft_cap)
-        self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
-        self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
-        self.layerIndex = 0
-        # Some mixed-attention models cannot rely on the iteration order of
-        # attn_metadata during graph replay. Record the captured layer name only
-        # for that path.
-        self._layer_name: str | None = None
-
-    def _init_kv_cache_dtype(self, kv_cache_dtype: str, logits_soft_cap: float | None) -> None:
         self.kv_cache_dtype = kv_cache_dtype_str_to_dtype(kv_cache_dtype, self.vllm_config.model_config)
         self.enable_c8_quant = self.vllm_config.quant_config is not None and getattr(
             self.vllm_config.quant_config, "enable_c8_quant", False
         )
-        # Note: Some embedding model weights are in float32 format.
-        if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
+        # Packed NOVA-KV pages use a byte storage dtype independent of the C8 recipe.
+        if self._uses_nova_kv or self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
             from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
@@ -689,6 +681,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type, QFA INT8) or C8 "
                     "(kv_cache_type), or run with --kv-cache-dtype mxfp8."
                 )
+        self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
+        self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
+        self.sinks = sinks
+        self.layerIndex = 0
+        # Some mixed-attention models cannot rely on the iteration order of
+        # attn_metadata during graph replay. Record the captured layer name only
+        # for that path.
+        self._layer_name: str | None = None
 
     @property
     def use_bnsd_kv_cache(self) -> bool:

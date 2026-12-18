@@ -62,7 +62,7 @@ def workspace():
 def test_paged_attention_and_dynamic_graph_replay(workspace, batch, heads, padded):
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 
-    from vllm_ascend.ops.tilelang.nova_kv_decode import NovaKVDecode
+    from vllm_ascend.ops.tilelang.nova_kv import NovaKVDecode
 
     torch.manual_seed(9413)
     device = torch.device("npu:0")
