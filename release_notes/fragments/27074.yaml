@@ -1,0 +1,4 @@
+pr: 27074
+entries:
+  - category: feature
+    text: Users running supported Qwen3 GDN models with `--use-replayssm` on Ascend 950 can now use the existing TileLang recovery backend when its other prerequisites are met.
