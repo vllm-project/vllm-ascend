@@ -32,11 +32,8 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
     @wraps(AscendTargetDependentARSpeculator.propose)
     @torch.inference_mode()
     def propose(self, input_batch, attn_metadata, slot_mappings, last_hidden_states, *args, **kwargs):
-        draft = getattr(self.model, "model", None)
-        rotation = getattr(draft, "r6_mtp_rotation", None)
-        if rotation is not None:
-            # Importing the worker patch package installs model patches as a side effect.
-            from vllm_ascend.patch.worker.r6_mtp_boundary import restore_r6_target_hidden
-
-            last_hidden_states = restore_r6_target_hidden(last_hidden_states, rotation, draft.r6_mtp_main_gamma)
+        # Only target states need preparation. Subsequent steps consume draft feedback directly.
+        prepare = getattr(self.model, "prepare_target_hidden_states", None)
+        if prepare is not None:
+            last_hidden_states = prepare(last_hidden_states)
         return super().propose(input_batch, attn_metadata, slot_mappings, last_hidden_states, *args, **kwargs)

@@ -51,7 +51,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
-from vllm_ascend.patch.worker.r6_mtp_boundary import load_r6_mtp_weights, r6_mtp_final_states
+from vllm_ascend.patch.worker.r6_mtp_boundary import load_r6_mtp_weights, r6_mtp_final_states, restore_r6_target_hidden
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -394,8 +394,10 @@ if Qwen3_5MultiTokenPredictor is not None:
                 self.r6_mtp_main_gamma,
             )
             if mtp_layer.use_attn_reduce_scatter_for_moe:
-                logits_hidden = tensor_model_parallel_all_gather(logits_hidden, 0)[: positions.shape[-1]]
-                feedback_hidden = tensor_model_parallel_all_gather(feedback_hidden, 0)[: positions.shape[-1]]
+                # Pack each token's two outputs so both follow the same rank order and padding trim.
+                combined = torch.cat((logits_hidden, feedback_hidden), dim=-1)
+                gathered = tensor_model_parallel_all_gather(combined, 0)[: positions.shape[-1]]
+                logits_hidden, feedback_hidden = gathered.chunk(2, dim=-1)
             return logits_hidden, feedback_hidden
 
         hidden_states, _ = self.norm(hidden_states, residual)
@@ -445,7 +447,14 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         def _load_qwen3_5_mtp_weights(self, weights):
             return load_r6_mtp_weights(self, weights, _original_mtp_load_weights)
 
+        def _prepare_target_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            rotation = getattr(self.model, "r6_mtp_rotation", None)
+            if rotation is None:
+                return hidden_states
+            return restore_r6_target_hidden(hidden_states, rotation, self.model.r6_mtp_main_gamma)
+
         Qwen3_5MTP.load_weights = _load_qwen3_5_mtp_weights
+        Qwen3_5MTP.prepare_target_hidden_states = _prepare_target_hidden_states
 
     Qwen3NextAttention.forward = AscendQwen3NextAttention.forward
     # Sequence-parallel decoder layout (upstream SP-MoE contract plus the dense
