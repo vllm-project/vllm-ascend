@@ -239,15 +239,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
                 "decode": {
                     "tp_size": 1,
                     "dp_size": 4
-                },
-                "extra_config": {
-                    "hixl_engine": {
-                        "options": {
-                            "GlobalResourceConfig": {
-                                "comm_resource_config.link_priority": "PEER2PEER"
-                            }
-                        }
-                    }
                 }
             }
         }' \
@@ -341,15 +332,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
                 "decode": {
                     "tp_size": 1,
                     "dp_size": 4
-                },
-                "extra_config": {
-                    "hixl_engine": {
-                        "options": {
-                            "GlobalResourceConfig": {
-                                "comm_resource_config.link_priority": "PEER2PEER"
-                            }
-                        }
-                    }
                 }
             }
         }' \
