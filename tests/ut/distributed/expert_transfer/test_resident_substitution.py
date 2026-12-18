@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_ascend.distributed.expert_transfer import expert_offload_manager
 from vllm_ascend.distributed.expert_transfer.resident_substitution import (
     ResidentSubstitution,
     biased_routing_scores,
@@ -217,9 +218,13 @@ def test_only_globally_ranked_learned_routing_substitutes():
         assert ResidentSubstitution.for_layer(layer, 0.04, 8, 2, 4, cpu) is None
 
 
-def test_eager_decode_substitutes_before_loading(expert_factory, manager_factory):
-    layer, _ = expert_factory(router=ROUTER, resident_substitution=True, substitution_band=0.5)
+def test_eager_decode_substitutes_before_loading(expert_factory, manager_factory, monkeypatch):
+    layer, _ = expert_factory(
+        router=ROUTER, resident_substitution=True, substitution_band=0.5, cache_stats_log_interval=1
+    )
     manager = manager_factory(layer)
+    logged: list[str] = []
+    monkeypatch.setattr(expert_offload_manager, "logger", SimpleNamespace(info=lambda f, *a: logged.append(f % a)))
     # Arm one decode token, as a real decode batch does: substitution runs for a step a request
     # produced, and a synthetic warmup forward reports none.
     manager.prepare_cache_observation(1, has_prefill=False)
@@ -239,10 +244,18 @@ def test_eager_decode_substitutes_before_loading(expert_factory, manager_factory
         torch.testing.assert_close(
             getattr(view, name)[physical.long()].float(), reference[name][torch.tensor([[4, 1]])].float()
         )
+    # The gate asked for 4 and 5 and held neither, so both are misses; expert 5 read resident
+    # expert 1, which leaves expert 4 as the only one fetched. The misses are counted on the
+    # routes the gate produced, so substituted_misses is the part of them no copy answered.
+    assert (binding.cache_hits, binding.cache_misses) == (0, 2)
+    assert binding.cache_substituted_misses == 1 and binding.cache_loads == 1
+    assert len(logged) == 1 and "hits=0 misses=2 substituted_misses=1" in logged[0]
 
 
 def test_graph_replay_substitutes_before_loading(expert_factory, manager_factory, native_runtime):
-    layer, _ = expert_factory(router=ROUTER, resident_substitution=True, substitution_band=0.5)
+    layer, _ = expert_factory(
+        router=ROUTER, resident_substitution=True, substitution_band=0.5, cache_stats_log_interval=1
+    )
     manager = manager_factory(layer)
     binding = layer._expert_offload_binding
     binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
@@ -257,6 +270,9 @@ def test_graph_replay_substitutes_before_loading(expert_factory, manager_factory
     assert physical.tolist() == [[0, 1]]
     for name in binding.adapter.output_names:
         torch.testing.assert_close(binding.resident[name][physical.long()], reference[name][torch.tensor([[4, 1]])])
+    # The callback sees the same step as the eager path and accounts for it the same way.
+    assert (binding.cache_hits, binding.cache_misses) == (0, 2)
+    assert binding.cache_substituted_misses == 1 and binding.cache_loads == 1
 
     # A step no request produced is not rewritten, but still has to publish a slot for every
     # route, or the replay reads whatever the previous step happened to stage.
@@ -267,6 +283,8 @@ def test_graph_replay_substitutes_before_loading(expert_factory, manager_factory
     assert native_runtime.calls == []
     assert binding.slot_to_expert == (4, 1)
     assert binding.resident_substitution.slot_ids_cpu[:2].tolist() == [0, 1]
+    # A step with no observed tokens is left out of the statistics, not counted as a perfect one.
+    assert (binding.cache_calls, binding.cache_substituted_misses) == (1, 1)
 
 
 def test_graph_substitution_spares_the_stand_in_and_credits_the_router(expert_factory, manager_factory, native_runtime):
