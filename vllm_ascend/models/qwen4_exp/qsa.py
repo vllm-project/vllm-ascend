@@ -1469,13 +1469,11 @@ class _UnionConfig:
     candidate_slots: int
     gbsa_metadata_config: tuple[int, int, int, str]
 
-    def matches(self, context, layer_names: list[str]) -> bool:
-        # MRV2 can replace a cache directly. Guard against tuple id reuse without retaining old pages.
-        if len(layer_names) != len(self.bindings):
-            return False
-        for name, (expected, cache_id, key) in zip(layer_names, self.bindings):
+    def matches(self, context) -> bool:
+        # Each builder owns a fixed layer group. MRV2 may replace its KV caches.
+        for name, cache_id, key in self.bindings:
             cache = getattr(context.get(name), "kv_cache", None)
-            if name != expected or id(cache) != cache_id:
+            if id(cache) != cache_id:
                 return False
             if not isinstance(cache, tuple) or not cache or cache[0] is not key():
                 return False
@@ -1654,7 +1652,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
         # build() only plans quantized Union batches for a dedicated KV producer.
         config = getattr(self, "_union_config", None) if request_plan.union_batches else None
-        if config is not None and config.matches(context, layer_names):
+        if config is not None and config.matches(context):
             candidate_slots = config.candidate_slots
         else:
             candidate_slots = _compact_qsa_width(layer) - 3
