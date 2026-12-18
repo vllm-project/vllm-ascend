@@ -1331,9 +1331,11 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             with self.subTest(method=method_name):
                 b = self._make_backend()
                 b._key_codec = KVPoolKeyCodec()
-                with patch.object(b._key_codec, "encode", side_effect=ValueError("fingerprint collision")):
-                    with self.assertRaisesRegex(ValueError, "fingerprint collision"):
-                        getattr(b, method_name)(*args)
+                with (
+                    patch.object(b._key_codec, "encode", side_effect=ValueError("fingerprint collision")),
+                    self.assertRaisesRegex(ValueError, "fingerprint collision"),
+                ):
+                    getattr(b, method_name)(*args)
                 getattr(b.store, store_method_name).assert_not_called()
 
     def test_layerwise_batch_result_shape_is_rejected(self):
