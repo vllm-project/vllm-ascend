@@ -73,6 +73,8 @@ spec:
                 value: {{ vllm_ascend_ref | default("main") }}
               - name: AOP_MULTI_ENABLED
                 value: "{{ aop_multi_enabled | default("false") }}"
+              - name: PREP_HOST_PINNED_MEMORY
+                value: "{{ prep_host_pinned_memory | default("false") }}"
               - name: GOOD_TABLE
                 value: "{{ good_table | default("/root/.cache/vllm-ascend/nightly/good_table.csv") }}"
               - name: BISECT_GOOD_COMMIT
@@ -250,6 +252,8 @@ spec:
                 value: {{ runner | default("linux-aarch64-a3-800t-0") }}
               - name: AOP_MULTI_ENABLED
                 value: "{{ aop_multi_enabled | default("false") }}"
+              - name: PREP_HOST_PINNED_MEMORY
+                value: "{{ prep_host_pinned_memory | default("false") }}"
               - name: GOOD_TABLE
                 value: "{{ good_table | default("/root/.cache/vllm-ascend/nightly/good_table.csv") }}"
               - name: BISECT_GOOD_COMMIT
