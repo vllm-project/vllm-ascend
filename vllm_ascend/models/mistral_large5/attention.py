@@ -61,8 +61,8 @@ class NanoGDP(MistralGDPAttention):
         output = output[0, self.num_householder - 1 :: self.num_householder, :, :value_dim]
         return output, state[..., :value_dim].transpose(-1, -2)
 
-    def _project(self, hidden_states):
-        projected, _ = self.wqkv_gate(hidden_states)
+    def _project(self, hidden_states, qkv_gate_input=None):
+        projected, _ = self.wqkv_gate(hidden_states if qkv_gate_input is None else qkv_gate_input)
         mixed, gate = projected.split(
             [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, self.output_dim // self.tp_size], dim=-1
         )
@@ -96,7 +96,7 @@ class NanoGDP(MistralGDPAttention):
         output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
         return output
 
-    def forward(self, positions, hidden_states):
+    def forward(self, positions, hidden_states, *, qkv_gate_input=None):
         metadata = self._metadata()
         if metadata is None:
             if get_forward_context().attn_metadata is not None:
@@ -111,7 +111,9 @@ class NanoGDP(MistralGDPAttention):
         offsets = metadata.non_spec_query_start_loc
         slots = metadata.non_spec_state_indices_tensor[: offsets.numel() - 1].long()
         num_tokens = metadata.num_actual_tokens
-        mixed, gate, decay, beta = self._project(hidden_states[:num_tokens])
+        if qkv_gate_input is not None:
+            qkv_gate_input = qkv_gate_input[:num_tokens]
+        mixed, gate, decay, beta = self._project(hidden_states[:num_tokens], qkv_gate_input)
 
         conv_cache, weight = self._conv_state_and_weight()
         state_cache = self.kv_cache[1]
@@ -161,9 +163,10 @@ class NanoGDP(MistralGDPAttention):
 class NanoMQA(nn.Module):
     """Within the indexer's top-k budget every causal key is visible."""
 
-    def __init__(self, vllm_config, prefix):
+    indexer = None
+
+    def __init__(self, *, vllm_config, config, prefix, topk_indices_buffer, has_indexer, reduce_results):
         super().__init__()
-        config = vllm_config.model_config.hf_text_config
         dim = config.head_dim
         self.qkv_proj = QKVParallelLinear(
             config.hidden_size,
@@ -184,10 +187,14 @@ class NanoMQA(nn.Module):
             prefix=f"{prefix}.attn",
         )
         self.o_proj = RowParallelLinear(
-            config.num_attention_heads * dim, config.hidden_size, bias=False, prefix=f"{prefix}.o_proj"
+            config.num_attention_heads * dim,
+            config.hidden_size,
+            bias=False,
+            reduce_results=reduce_results,
+            prefix=f"{prefix}.o_proj",
         )
 
-    def forward(self, positions, hidden_states):
+    def forward(self, hidden_states, *, normed_hidden_states=None):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split(self.sizes, dim=-1)
         output, _ = self.o_proj(self.attn(q, k, v))

@@ -32,6 +32,28 @@ class TestMistral5Nano(unittest.TestCase):
             raise
         return import_module(f"vllm_ascend.models.mistral_large5.{module}")
 
+    def test_upstream_construction_restores_factories_on_failure(self):
+        model = self._import_nano("model")
+        config = SimpleNamespace()
+        vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=config))
+        original_attention = model.ml5.MistralSparseMQAAttention
+        original_experts = model.moe.FusedMoEFactory
+
+        def fail_after_construction_starts(instance, *, vllm_config, prefix):
+            self.assertIs(model.ml5.MistralSparseMQAAttention, model.NanoMQA)
+            self.assertIs(model.moe.FusedMoEFactory, model.NanoExperts)
+            self.assertEqual(vllm_config.model_config.hf_text_config.index_topk, 0)
+            raise RuntimeError("failed to allocate layer")
+
+        with (
+            patch.object(model.ml5.MistralLarge5ForCausalLM, "__init__", fail_after_construction_starts),
+            self.assertRaisesRegex(RuntimeError, "failed to allocate layer"),
+        ):
+            model.AscendNanoForCausalLM(vllm_config=vllm_config)
+        self.assertIs(model.ml5.MistralSparseMQAAttention, original_attention)
+        self.assertIs(model.moe.FusedMoEFactory, original_experts)
+        self.assertFalse(hasattr(config, "index_topk"))
+
     def test_dense_mqa_stops_at_indexer_budget(self):
         quant = {"quant_method": "mistral_large5", "mxfp8_linears": True}
         text = SimpleNamespace(
@@ -169,7 +191,7 @@ class TestMistral5Nano(unittest.TestCase):
             head_v_dim=1,
             kv_cache=(conv, state),
             vllm_config=SimpleNamespace(compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)),
-            _project=lambda x: (x, None, -x[:, :1].abs(), x[:, None, :3].sigmoid()),
+            _project=lambda x, qkv_gate_input=None: (x, None, -x[:, :1].abs(), x[:, None, :3].sigmoid()),
             _split_qkv=split,
             _conv_state_and_weight=lambda: (conv, weight),
             o_norm=lambda x, _: x,
@@ -256,7 +278,7 @@ class TestMistral5Nano(unittest.TestCase):
 
         with (
             patch.object(model, "blocks_of_sublayers", return_value=None),
-            patch.object(model, "map_ml5_weight_name", side_effect=lambda name, _: name),
+            patch.object(model.ml5, "map_ml5_weight_name", side_effect=lambda name, _: name),
             patch.object(model, "get_tensor_model_parallel_rank", return_value=0),
             patch.object(model, "get_tensor_model_parallel_world_size", return_value=1),
             patch.object(model, "_MAX_PENDING_EXPERT_BYTES", 16),
