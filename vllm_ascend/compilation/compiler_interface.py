@@ -158,26 +158,6 @@ def _configure_backend(
             )
 
 
-def _save_compiled_graph(compiled_gm: Any, cache_path: str) -> None:
-    py_code = compiled_gm.get_code()
-    if not py_code:
-        return
-
-    # Triton kernel_side_table indices are process-local and cannot be reused after a restart.
-    if "triton_kernel_wrapper" in py_code:
-        logger.info(
-            "Skipping npugraph_ex cache for graph containing Triton kernels "
-            "(kernel_side_table indices are process-local): %s",
-            cache_path,
-        )
-        return
-
-    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-    with open(cache_path, "w") as f:
-        f.write(py_code)
-    logger.info("Saved compiled graph to cache: %s", cache_path)
-
-
 @contextmanager
 def _patch_compiled_graph_cache(cache_path: str | None) -> Iterator[None]:
     """Scope the cache path to this compilation, even if the backend raises."""
@@ -187,18 +167,36 @@ def _patch_compiled_graph_cache(cache_path: str | None) -> Iterator[None]:
 
     import npugraph_ex.npu_fx_compiler as nfx
 
-    original = nfx._NpuFxCompiler._get_compiled_gm
+    _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm
 
-    def patched_get_compiled_gm(self, graph: fx.GraphModule, example_inputs: list[Any]) -> Any:
-        compiled_gm = original(self, graph, example_inputs)
-        _save_compiled_graph(compiled_gm, cache_path)
+    def patched_get_compiled_gm(self, graph, example_inputs):
+        compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
+        if cache_path:
+            py_code = compiled_gm.get_code()
+            if py_code:
+                # Triton kernel indices (kernel_side_table) are registered in-process
+                # at compile time and are not serializable across process boundaries.
+                # Graphs containing triton_kernel_wrapper calls must not be cached,
+                # because loading the py_code in a new process will hit an
+                # AssertionError in kernel_side_table.get_kernel().
+                if "triton_kernel_wrapper" in py_code:
+                    logger.info(
+                        "Skipping npugraph_ex cache for graph containing Triton kernels "
+                        "(kernel_side_table indices are process-local): %s",
+                        cache_path,
+                    )
+                else:
+                    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                    with open(cache_path, "w") as f:
+                        f.write(py_code)
+                    logger.info("Saved compiled graph to cache: %s", cache_path)
         return compiled_gm
 
     try:
         nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
         yield
     finally:
-        nfx._NpuFxCompiler._get_compiled_gm = original
+        nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
 
 
 @_without_aot_autograd_cache()
