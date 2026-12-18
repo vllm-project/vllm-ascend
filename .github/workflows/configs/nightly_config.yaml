@@ -360,7 +360,7 @@ a5:
         config_file_path: Qwen3_5_35B_A3B_FP8_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: DeepSeek_V4_Flash_A5
-        os: linux-aarch64-a5-wlcb002-8
+        os: linux-aarch64-a5-fed-8
         config_file_path: DeepSeek_V4_Flash_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: DeepSeek_V41_Flash_FP8_A5_Mixed
