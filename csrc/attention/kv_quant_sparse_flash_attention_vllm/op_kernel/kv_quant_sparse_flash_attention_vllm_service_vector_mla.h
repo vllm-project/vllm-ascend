@@ -2165,9 +2165,6 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
                 {1, 1, 0, 16, 16, 1});
         }
         PipeBarrier<PIPE_V>();
-        if (i == 0) {
-            WaitFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-        }
         if constexpr (QSFAT::noRope && IsSameType<K_ROPE_T, bfloat16_t>::value) {
             // FP32 conversion has consumed the entire 16-row half tile. Reuse its
             // storage with one extra block per row to avoid a 32-block bank stride.
@@ -2179,6 +2176,9 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
                          LIMIT_DEAL_ROW, {1, 1, paddedBlocks, 64});
                 }
                 PipeBarrier<PIPE_V>();
+                // Only the NZ copy writes outputBuff1. Let the preceding DMA
+                // run while the cast writes the private padded tile in tmpBuff1.
+                WaitFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
                 for (uint32_t row = 0; row < LIMIT_DEAL_ROW; row += 8) {
                     Copy(antiKvTensorAsB16[row * outputBlockElements],
                          padded[row * paddedBlocks * outputBlockElements], 8 * outputBlockElements, 32,
@@ -2187,6 +2187,9 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
                 PipeBarrier<PIPE_V>();
                 continue;
             }
+        }
+        if (i == 0) {
+            WaitFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
         }
         // Write each 16-channel block directly to its final NZ tile.
         const UnaryRepeatParams castParams{
@@ -2221,8 +2224,9 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
     if (vec2Resident_) {
         return;
     }
-    WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF2_FLAG);
+    // No-RoPE has no second output DMA. Leave its event for the next real user.
     if constexpr (!QSFAT::noRope) {
+        WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF2_FLAG);
         LocalTensor<K_ROPE_T> kRopeUb = srcTensor[512].template ReinterpretCast<K_ROPE_T>();
         LocalTensor<K_ROPE_T> kRopeUbNz = outputBuff2.template Get<K_ROPE_T>();
         Copy(kRopeUbNz, kRopeUb, ropeDim, static_cast<uint8_t>(dealRow),
@@ -2233,8 +2237,8 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
         DataCopyPad(kvMergeGm_[kvVecRunInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 + 512 * 512 +
                                (s2GmStartOffset + mte3Size) * outputBlockElements],
                     kRopeUbNz, dataCopyParams);
+        SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF2_FLAG);
     }
-    SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF2_FLAG);
 }
 
 #endif // KV_QUANT_SPARSE_FLASH_ATTENTION_VLLM_SERVICE_VECTOR_MLA_H
