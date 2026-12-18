@@ -1,0 +1,7 @@
+pr: 26919
+entries:
+  - category: performance
+    text: >-
+      AscendStore reduces repeated Mooncake reads across chunked prefill steps and
+      Python overhead in layerwise transfers. Set `use_scheduler_lookup=true` on
+      single-group Mooncake prefill producers to reuse prefix keys on workers.
