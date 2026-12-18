@@ -20,6 +20,13 @@ table layout or arithmetic.
 ## Current hardware usage
 
 Hash generation and lookback gathering are shared model paths, including A3.
+On A2, the MRV2 Engram host preparation may use `try_stage_graph_inputs()`
+for persistent graph buffers. It gathers lookback rows, copies the live query
+boundaries, fills padded boundaries with the live token count, and publishes
+that count in one launch. It uses the existing output storage and issues no
+host synchronization. The fast path accepts 32–1024 request slots, history
+depth 2 or 3, contiguous INT32 metadata, and INT32/INT64 request IDs. Other
+devices, dummy batches and unsupported layouts use the original preparation.
 Lookup also serves A3 BF16/INT8 tables; its MXFP8 path is selected by
 `ENGRAM_MXFP8`, currently an A5 capability. The fused `engram_gate.py` path is
 selected by `ENGRAM_UNROTATED_GATE`, also currently an A5 capability. Moving
