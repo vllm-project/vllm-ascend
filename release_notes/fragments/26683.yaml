@@ -2,6 +2,5 @@ pr: 26683
 entries:
   - category: performance
     text: >-
-      Qwen4Exp uses fused BF16 MTP projections, prepares sparse attention
-      metadata alongside draft decoding, and runs the first draft MLP on
-      selected request rows when the attention layout supports it.
+      Qwen4Exp fuses eligible BF16 draft projections and prepares sparse
+      attention metadata in parallel with MTP decoding on Ascend.

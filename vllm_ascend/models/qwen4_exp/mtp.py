@@ -28,12 +28,20 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
 
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
-from vllm_ascend.ops.triton.qwen4_exp.hc import gather_mtp_step0_rows
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
 from .model import filter_skipped_qsa_scales
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
+
+try:
+    from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import (  # type: ignore[import-not-found,import-untyped]
+        prepare_gbsa_visible_and_counts as _prepare_gbsa,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_metadata":
+        raise
+    _prepare_gbsa = None
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
 
@@ -121,6 +129,45 @@ def _remap_modelslim_mtp_layer_ids(
 _upstream_make_draft_vllm_config = upstream_mtp._make_draft_vllm_config
 
 
+@contextmanager
+def _qsa_metadata_stream(meta_stream):
+    """Join partial submissions if launch fails before the speculator owns the events."""
+    main_stream = torch.npu.current_stream()
+    try:
+        with torch.npu.stream(meta_stream):
+            meta_stream.wait_stream(main_stream)
+            yield
+    except BaseException:
+        main_stream.wait_stream(meta_stream)
+        raise
+
+
+def _fill_mtp_gbsa_lengths(raw_meta, visible, sparse_count, compress_ratio: int, max_groups: int) -> None:
+    """Fill the decode scratch buffers on the metadata stream."""
+    rows = visible.shape[0]
+    if visible.device.type == "npu" and _prepare_gbsa is not None:
+        from . import capabilities
+
+        use_fused = getattr(capabilities, "use_fused_step_metadata", None)
+        if use_fused is not None and use_fused():
+            _prepare_gbsa(
+                raw_meta.logical_positions[:rows],
+                raw_meta.seq_lens,
+                raw_meta.token_to_req[:rows],
+                visible,
+                sparse_count,
+                rows=rows,
+                max_groups=max_groups,
+                compress_ratio=compress_ratio,
+                num_kv_heads=sparse_count.shape[0],
+            )
+            return
+    lengths = raw_meta.seq_lens[raw_meta.token_to_req[:rows].long()]
+    positions = raw_meta.logical_positions[:rows]
+    visible.copy_(torch.minimum((positions + 1).clamp_min(0), lengths))
+    sparse_count.copy_(visible.floor_divide(compress_ratio).clamp_max(max_groups))
+
+
 def _make_draft_vllm_config(
     vllm_config: VllmConfig,
     mtp_start_layer_idx: int,
@@ -165,37 +212,6 @@ def _make_draft_vllm_config(
 
 
 upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config
-
-
-@contextmanager
-def _qsa_metadata_stream(meta_stream):
-    """Join partial submissions if launch fails before the speculator owns the events."""
-    main_stream = torch.npu.current_stream()
-    try:
-        with torch.npu.stream(meta_stream):
-            meta_stream.wait_stream(main_stream)
-            yield
-    except BaseException:
-        main_stream.wait_stream(meta_stream)
-        raise
-
-
-def _fill_mtp_gbsa_lengths(raw_meta, visible, sparse_count, compress_ratio: int, max_groups: int) -> None:
-    """Fill the decode scratch buffers using only tensor operations on the metadata stream."""
-    rows = visible.shape[0]
-    lengths = raw_meta.seq_lens[raw_meta.token_to_req[:rows].long()]
-    positions = raw_meta.logical_positions[:rows]
-    visible.copy_(torch.minimum((positions + 1).clamp_min(0), lengths))
-    sparse_count.copy_(visible.floor_divide(compress_ratio).clamp_max(max_groups))
-
-
-def _can_split_mtp_layer(layer) -> bool:
-    # Splitting the decoder bypasses the PLE, linear-attention and MoE SP branches.
-    return (
-        getattr(layer, "layer_type", None) == "indexed_attention"
-        and not getattr(layer, "use_sequence_parallel", False)
-        and getattr(layer, "ple", None) is None
-    )
 
 
 class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor):
@@ -248,42 +264,15 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         # full-token, and HC SP owns the local shard independently of MoE SP.
         if self.use_hc_sequence_parallel:
             hidden_states = sp_shard(hidden_states)
-
-        indices = None if torch.compiler.is_compiling() else getattr(self, "_step0_early_slice_indices", None)
-        if indices is not None and indices.shape[0] < hidden_states.shape[0]:
-            from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-
-            # Attention must populate KV for every token. The single remaining
-            # MLP and the final HC mix need only the selected request rows.
-            hidden_states, block_input, injection = layer.attn_hyper_connection.mix(hidden_states)
-            attn_out = layer.self_attn(hidden_states=block_input, positions=positions)
-            hidden_states, attn_out, injection = gather_mtp_step0_rows(hidden_states, attn_out, injection, indices)
-            hidden_states, block_input, injection = layer.mlp_hyper_connection.combine_and_mix(
-                hidden_states, attn_out, injection
-            )
-            new_n = int(block_input.shape[0])
-            prev_padded = _EXTRA_CTX.padded_num_tokens
-            prev_mc2_mask = _EXTRA_CTX.mc2_mask
-            try:
-                _EXTRA_CTX.padded_num_tokens = new_n
-                # Selected requests are packed at the front, with graph
-                # padding at the end. The DP=1 guard excludes rank padding.
-                if prev_mc2_mask is not None:
-                    _EXTRA_CTX.mc2_mask = prev_mc2_mask[:new_n]
-                block_output = layer.mlp(block_input)
-            finally:
-                _EXTRA_CTX.padded_num_tokens = prev_padded
-                _EXTRA_CTX.mc2_mask = prev_mc2_mask
-        else:
-            hidden_states, block_output, injection = layer(
-                hidden_states=hidden_states,
-                prev_block_output=None,
-                prev_injection=None,
-                positions=positions,
-                input_ids=None,
-                query_start_loc=None,
-                ngram_context=None,
-            )
+        hidden_states, block_output, injection = layer(
+            hidden_states=hidden_states,
+            prev_block_output=None,
+            prev_injection=None,
+            positions=positions,
+            input_ids=None,
+            query_start_loc=None,
+            ngram_context=None,
+        )
         if not get_pp_group().is_last_rank:
             hidden_states = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
             return IntermediateTensors({"hidden_states": hidden_states})
@@ -307,32 +296,6 @@ upstream_mtp.Qwen4ExpMultiTokenPredictor = AscendQwen4ExpMultiTokenPredictor
 
 class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
-
-    def step0_early_slice(self, indices: torch.Tensor):
-        """Offer post-attention slicing only for a single, token-independent MTP tail."""
-        inner = self.model
-        if inner.num_mtp_layers != 1 or inner.use_hc_sequence_parallel or len(inner.layers) != 1:
-            return None
-        if not _can_split_mtp_layer(inner.layers[0]):
-            return None
-        return self._step0_slice_context(indices)
-
-    @contextmanager
-    def _step0_slice_context(self, indices: torch.Tensor):
-        # The sliced forward has a different output shape. Keep it out of
-        # the full-token compiled path and restore any enclosing invocation.
-        inner = self.model
-        prev_outer = getattr(self, "do_not_compile", False)
-        prev_inner = getattr(inner, "do_not_compile", False)
-        prev_indices = getattr(inner, "_step0_early_slice_indices", None)
-        try:
-            self.do_not_compile = inner.do_not_compile = True
-            inner._step0_early_slice_indices = indices
-            yield
-        finally:
-            inner._step0_early_slice_indices = prev_indices
-            inner.do_not_compile = prev_inner
-            self.do_not_compile = prev_outer
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         cache_config = self.vllm_config.cache_config
