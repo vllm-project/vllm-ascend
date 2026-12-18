@@ -1,8 +1,0 @@
-pr: 26674
-entries:
-  - category: bugfix
-    text: >-
-      Fixed the fine-grained TP groups (`finegrained_tp_config`) so they follow the global rank
-      layout. A deployment that combines fine-grained TP with pipeline parallelism or prefill
-      context parallelism no longer fails at startup, and the cross-DP collectives of those groups
-      no longer span a pipeline stage boundary.
