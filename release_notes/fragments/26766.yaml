@@ -1,4 +1,0 @@
-pr: 26766
-entries:
-  - category: dependency
-    text: A2 and A3 Docker images now include FlashInfer Ascend 0.1.0b2, upgraded from 0.1.0.dev0.
