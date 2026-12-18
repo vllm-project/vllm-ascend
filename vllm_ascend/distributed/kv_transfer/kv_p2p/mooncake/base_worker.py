@@ -69,6 +69,16 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
+def resolve_kv_cache_layout(kv_cache_config: "KVCacheConfig", vllm_config: VllmConfig) -> str | None:
+    # Prefer the allocator's resolved layout over the environment requested at startup.
+    layout = getattr(kv_cache_config, "kv_cache_layout", None)
+    if layout is None:
+        layout = getattr(getattr(vllm_config, "cache_config", None), "kv_cache_layout", None)
+    if layout is None:
+        layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
+    return getattr(layout, "name", layout)
+
+
 def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tensor, ...]) -> bool:
     """Whether NoPE and RoPE are component-major views of one MLA slot.
 
@@ -627,13 +637,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         block_size_scales_per_layer: list[list[int]] = []
         indexer_replication_sizes: list[int] = []
         configured_layer_names: set[str] = set()
-        # Prefer the allocator's resolved layout over the environment requested at startup.
-        layout = getattr(self.kv_cache_config, "kv_cache_layout", None)
-        if layout is None:
-            layout = getattr(getattr(self.vllm_config, "cache_config", None), "kv_cache_layout", None)
-        if layout is None:
-            layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
-        layout_name = getattr(layout, "name", layout)
+        layout_name = resolve_kv_cache_layout(self.kv_cache_config, self.vllm_config)
 
         for tensor_config in self.kv_cache_config.kv_cache_tensors:
             for layer_name in get_kv_cache_tensor_layers(tensor_config):

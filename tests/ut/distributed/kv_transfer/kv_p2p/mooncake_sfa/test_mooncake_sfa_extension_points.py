@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread, PullLayerGroup
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa import worker as worker_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.adapter import MooncakeSFAPDState
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
@@ -185,18 +185,19 @@ def _prepare_sfa_receive(thread, pp_ranks=(0,)):
         },
     )
     remote = SimpleNamespace(metadata_by_pp_rank={rank: pp for rank in pp_ranks}, pcp_size=1, tp_size=1, dcp_size=1)
+    remote = SimpleNamespace(remote=remote)
     thread._get_remote_metadata = MagicMock(return_value=remote)
-    thread.remote_tp_rank_groups = {"engine": {rank: {(0, 0): [[0]]} for rank in pp_ranks}}
-    thread.remote_layer_index_pairs = {"engine": {rank: [(0, 0)] for rank in pp_ranks}}
     thread.layer_names = ["main"]
+    thread.spec_indices = [0]
     thread.local_metadata = SimpleNamespace(local_ip="local")
     thread.tp_rank = 0
     thread._transfer_targets = None
     seen = []
 
-    def buckets(_metadata, _layers, _groups, _pcp, _dcp, requests, _cache, **_kwargs):
+    def buckets(layout, requests):
         entries = [(req_id, [1], [2]) for req_id in requests]
-        return {(0, 0): {0: {(0, 0): entries}}}, {(0, 0): set(requests)}
+        buckets = {(pp, 0, 0): {PullLayerGroup(0, [(0, 0)]): entries} for pp in pp_ranks}
+        return buckets, {rank: set(requests) for rank in buckets}
 
     def additional(_metadata, _pcp, _tp, entries, requests, src, dst, lengths, _targets):
         request_ids = {req_id for spec in entries.values() for pairs in spec.values() for req_id, _, _ in pairs}
@@ -231,10 +232,10 @@ def test_executor_tasks_keep_private_request_context_after_queue_advances(pp_ran
         blocker = executor.submit(block_pool)
         try:
             assert entered.wait(timeout=5)
-            first_tasks, error = thread._submit_transfer_group("engine", remote, first)
+            first_tasks, error = thread._submit_transfer_group(remote, first)
             assert error is None
             first.clear()
-            second_tasks, error = thread._submit_transfer_group("engine", remote, second)
+            second_tasks, error = thread._submit_transfer_group(remote, second)
             assert error is None
         finally:
             release.set()
@@ -246,25 +247,17 @@ def test_executor_tasks_keep_private_request_context_after_queue_advances(pp_ran
 
 
 @pytest.mark.parametrize("mode", ["request", "batch"])
-def test_sfa_submission_preserves_request_selection_offsets(mode):
+def test_sfa_submission_preserves_request_batches(mode):
     reader = MagicMock()
     reader.batch_transfer_sync_read.return_value = 0
     thread = make_thread(staging_reader=reader, pull_transfer_mode=mode)
-    _prepare_sfa_receive(thread)
-    build_buckets = thread._build_transfer_block_buckets
-    offsets = []
-
-    def record_offset(*args, selection_index_offset=0, **kwargs):
-        offsets.append(selection_index_offset)
-        return build_buckets(*args, selection_index_offset=selection_index_offset, **kwargs)
-
-    thread._build_transfer_block_buckets = record_offset
+    _, seen = _prepare_sfa_receive(thread)
     thread.add_requests("engine", {"a": make_req_meta(), "b": make_req_meta()})
     with ThreadPoolExecutor(max_workers=2) as executor:
         thread.executor = executor
         thread._process_next()
 
-    assert offsets == ([0, 1] if mode == "request" else [0])
+    assert sorted(sorted(ids) for ids, _ in seen) == ([["a"], ["b"]] if mode == "request" else [["a", "b"]])
     assert sorted(thread.finished_requests.get_nowait() for _ in range(2)) == [("a", False), ("b", False)]
     assert thread.request_queue.unfinished_tasks == 0
 

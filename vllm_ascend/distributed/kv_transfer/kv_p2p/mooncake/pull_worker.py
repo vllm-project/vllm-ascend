@@ -8,7 +8,10 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import suppress
-from typing import Any, TypeVar
+from dataclasses import dataclass, field
+from functools import cached_property
+from itertools import groupby
+from typing import Any, NamedTuple, TypeVar
 
 import msgspec
 import numpy as np
@@ -34,12 +37,14 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
 )
 from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     is_circular_kv_cache_spec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
     MooncakeTransferAddressMixin,
+    resolve_kv_cache_layout,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -56,6 +61,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     ensure_zmq_send,
     get_spec_dcp_rank,
     get_spec_dcp_size,
+    string_to_int64_hash,
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
@@ -67,6 +73,113 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
     concat_uint64_chunks,
 )
+
+
+class PullBlockMapping(NamedTuple):
+    """Layers sharing a block mapping must use the same tables and sequence layout."""
+
+    spec_index: int
+    local_group: int
+    remote_group: int
+    local_dcp: int
+    remote_dcp: int
+    local_block_size: int
+    remote_block_size: int
+    local_scale: int
+    remote_scale: int
+    remote_interleave: int
+    remote_indexer_replication: int
+
+
+class _RankLayout(NamedTuple):
+    """Head and sequence partition shared by layers, independent of page geometry."""
+
+    local_dcp: int
+    remote_dcp: int
+    total_heads: int | None  # None for Mamba
+    tp_replicated: bool = False
+
+
+@dataclass(frozen=True)
+class RemoteRankGroup:
+    """One required head piece. Each replica lists workers in DCP shard order."""
+
+    replicas: tuple[tuple[int, ...], ...]
+
+    @classmethod
+    def from_workers(cls, workers: list[int], dcp_size: int, offset: int = 0) -> "RemoteRankGroup":
+        if dcp_size < 1 or not workers or len(workers) % dcp_size:
+            raise ValueError(f"Incomplete Mooncake DCP replica: ranks={workers}, remote_dcp={dcp_size}")
+        replicas = tuple(tuple(workers[i : i + dcp_size]) for i in range(0, len(workers), dcp_size))
+        # Stagger local replicas without changing the order of sequence shards.
+        start = offset % len(replicas)
+        return cls(replicas[start:] + replicas[:start])
+
+    def select(self, index: int) -> tuple[int, ...]:
+        return self.replicas[index % len(self.replicas)]
+
+
+PullEntries = list[tuple[str, list[int], list[int]]]
+_AddressPlan = list[tuple[bool, npt.NDArray[np.uint64]]]
+
+
+@dataclass(eq=False)
+class PullLayerGroup:
+    """Layers sharing a block mapping within one producer PP snapshot."""
+
+    spec_index: int
+    layer_pairs: list[tuple[int, int]]
+    remote_pp_rank: int = 0
+    rank_groups: tuple[RemoteRankGroup, ...] = ()
+    # Plans are independent of requests. Each peer owns one fixed layout.
+    address_plans: dict[tuple[int, int], _AddressPlan] = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class MooncakePullMetadata:
+    """One handshake snapshot. Each mapping fans out to PP stages and owners."""
+
+    remote: MooncakeTransferMetadataGroups
+    transfer_groups: dict[PullBlockMapping, list[PullLayerGroup]]
+    has_replicas: bool
+
+    @property
+    def engine_id(self) -> str:
+        return self.remote.engine_id
+
+
+class _TransferBlock(NamedTuple):
+    local_base: int
+    remote_base: int
+    local_stride: int
+    remote_stride: int
+    size: int
+
+    def fills_block(self) -> bool:
+        return self.local_stride == self.remote_stride == self.size
+
+
+def _merge_contiguous_layers(rows: list[_TransferBlock]) -> list[_TransferBlock]:
+    """Fuse consecutive subpages only if they are adjacent on both endpoints.
+
+    With at least two blocks, adjacent views fitting inside a shared stride
+    have overlapping storage spans. Never join separate contiguous allocations.
+    """
+    merged: list[_TransferBlock] = []
+    for row in rows:
+        if merged:
+            prev = merged[-1]
+            if (
+                prev.local_stride == row.local_stride
+                and prev.remote_stride == row.remote_stride
+                and prev.size + row.size <= min(row.local_stride, row.remote_stride)
+                and prev.local_base + prev.size == row.local_base
+                and prev.remote_base + prev.size == row.remote_base
+            ):
+                merged[-1] = prev._replace(size=prev.size + row.size)
+                continue
+        merged.append(row)
+    return merged
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
@@ -153,23 +266,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             MooncakeTransferMetadataGroups
         )
         self.remote_metadata_lock = threading.Lock()
-        self.remote_metadata: LRUCache[str, MooncakeTransferMetadataGroups] = LRUCache(
-            maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
-        )
-        # Candidate producer TP ranks cached independently for each engine:
-        # engine_id -> remote_pp_rank -> (local_layer_index, remote_layer_index)
-        # -> candidate_groups. Each outer candidate group represents one
-        # remote head/TP piece required by this local worker. With remote DCP=1,
-        # ranks inside a group are interchangeable replicas and one is selected;
-        # with remote DCP>1, they are the DCP shards that jointly provide it.
-        self.remote_tp_rank_groups: LRUCache[str, dict[int, dict[tuple[int, int], list[list[int]]]]] = LRUCache(
-            maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
-        )
-        # engine_id -> remote_pp_rank
-        # -> [(local_layer_index, remote_layer_index), ...]
-        self.remote_layer_index_pairs: LRUCache[str, dict[int, list[tuple[int, int]]]] = LRUCache(
-            maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
-        )
+        self.remote_metadata: LRUCache[str, MooncakePullMetadata] = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
         self.request_queue: queue.Queue[tuple[str, dict[str, ReqMeta]]] = queue.Queue()
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
@@ -238,11 +335,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     self._finish_request(request_id, request, True)
                 return
 
-            for selection_index, (request_id, request) in enumerate(requests.items()):
+            for request_id, request in requests.items():
                 try:
-                    futures, error = self._submit_transfer_group(
-                        remote_engine_id, remote_metadata, {request_id: request}, selection_index
-                    )
+                    futures, error = self._submit_transfer_group(remote_metadata, {request_id: request})
                     # Partial submission failures must drain already submitted READs too.
                     self._track_request(request_id, request, futures, error)
                 except Exception:
@@ -268,9 +363,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
                 remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
-                future_to_task, submission_error = self._submit_transfer_group(
-                    remote_engine_id, remote_metadata, requests
-                )
+                future_to_task, submission_error = self._submit_transfer_group(remote_metadata, requests)
                 for future in as_completed(future_to_task):
                     remote_pp_rank, remote_pcp_rank, remote_tp_rank, request_ids = future_to_task[future]
                     try:
@@ -390,149 +483,179 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             )
         return next(iter(endpoints))
 
-    def _build_remote_transfer_layout(
-        self,
-        remote_metadata: MooncakeTransferMetadataGroups,
-    ) -> tuple[
-        dict[int, dict[tuple[int, int], list[list[int]]]],
-        dict[int, list[tuple[int, int]]],
-    ]:
-        """Build per-PP layer matches and producer PCP/TP candidates.
-
-        Candidate ranks are TP-major/PCP-minor flattened worker ranks. Groups
-        use the same layout as ``remote_tp_rank_groups``:
-        one outer entry per required remote head/TP piece and one inner list of
-        replica candidates (DCP=1) or participating DCP shards (DCP>1).
-        """
+    def _build_remote_transfer_layout(self, remote_metadata: MooncakeTransferMetadataGroups) -> MooncakePullMetadata:
+        """Match registered layers once, sharing block tables across PP stages and KVPP owners."""
         if remote_metadata.use_kv_pp and (
             remote_metadata.dcp_size != 1
             or any(size > 1 for pp in remote_metadata.metadata_by_pp_rank.values() for size in pp.layer_dcp_sizes)
         ):
             raise ValueError("Mooncake producer cannot enable KV parallel and DCP together")
-        groups_by_pp_rank: dict[int, dict[tuple[int, int], list[list[int]]]] = {}
-        layer_pairs_by_pp_rank: dict[int, list[tuple[int, int]]] = {}
-        matched_local_layer_indices: set[int] = set()
-        # Local spec and remote sequence layout -> topology-derived candidate
-        # groups before the per-layer KVPP owner filter.
-        raw_tp_rank_groups_by_spec: dict[tuple[int, int, tuple[int, ...]], list[list[int]]] = {}
-
-        for remote_pp_rank, pp_metadata in sorted(remote_metadata.metadata_by_pp_rank.items()):
-            layer_index_pairs: list[tuple[int, int]] = []
-            groups_by_layer_pair: dict[tuple[int, int], list[list[int]]] = {}
-            remote_layer_index_by_name = {
-                layer_name: layer_index for layer_index, layer_name in enumerate(pp_metadata.layer_names)
-            }
-            # remote_layer_index -> TP-major/PCP-minor flattened worker ranks
-            # that physically own this layer.
-            owner_worker_ranks_by_layer_index: list[set[int]] = [set() for _ in pp_metadata.layer_names]
+        transfer_groups: dict[PullBlockMapping, list[PullLayerGroup]] = {}
+        candidates_by_layout: dict[_RankLayout, list[list[int]]] = {}
+        rank_groups: dict[tuple[_RankLayout, frozenset[int] | None], tuple[RemoteRankGroup, ...]] = {}
+        mla_specs: dict[int, int] = {}
+        local_indices = {name: i for i, name in enumerate(self.layer_names)}
+        missing = set(local_indices)
+        has_replicas = False
+        for pp_rank, pp in sorted(remote_metadata.metadata_by_pp_rank.items()):
+            # PP-local layer indices and addresses cannot be shared across stages.
+            layer_groups: dict[tuple[PullBlockMapping, tuple[RemoteRankGroup, ...]], PullLayerGroup] = {}
+            owners: dict[int, set[int]] = {}
             if remote_metadata.use_kv_pp:
-                for remote_pcp_rank, pcp_metadata in pp_metadata.metadata_by_pcp_rank.items():
-                    for remote_tp_rank, tp_metadata in pcp_metadata.metadata_by_tp_rank.items():
-                        worker_rank = remote_tp_rank * remote_metadata.pcp_size + remote_pcp_rank
-                        for owned_remote_layer_index in tp_metadata.layer_indices:
-                            owner_worker_ranks_by_layer_index[owned_remote_layer_index].add(worker_rank)
+                for pcp_rank, pcp in pp.metadata_by_pcp_rank.items():
+                    for tp_rank, tp in pcp.metadata_by_tp_rank.items():
+                        worker = tp_rank * remote_metadata.pcp_size + pcp_rank
+                        for index in tp.layer_indices:
+                            owners.setdefault(index, set()).add(worker)
 
-            for local_layer_index, layer_name in enumerate(self.layer_names):
-                remote_layer_index = remote_layer_index_by_name.get(layer_name)
-                if remote_layer_index is None:
+            for remote, name in enumerate(pp.layer_names):
+                local = local_indices.get(name)
+                if local is None:
                     continue
-
-                layer_pair = (local_layer_index, remote_layer_index)
-                layer_index_pairs.append(layer_pair)
-                matched_local_layer_indices.add(local_layer_index)
-                local_spec_index = self.spec_indices[local_layer_index]
-                layout_key = (
-                    local_spec_index,
-                    pp_metadata.layer_dcp_sizes[remote_layer_index],
-                    tuple(pp_metadata.block_size_scales[remote_layer_index]),
+                missing.discard(name)
+                spec_index = self.spec_indices[local]
+                spec = self.kv_cache_specs[spec_index]
+                # Tensor widths and block scales do not affect head placement.
+                layout = self._get_rank_layout(
+                    local, remote, spec, pp, remote_metadata.pcp_size, remote_metadata.tp_size
                 )
-                raw_tp_rank_groups = raw_tp_rank_groups_by_spec.get(layout_key)
-                if raw_tp_rank_groups is None:
-                    raw_tp_rank_groups = self._get_layer_remote_tp_rank_groups(
-                        local_layer_index,
-                        remote_layer_index,
-                        self.kv_cache_specs[local_spec_index],
-                        pp_metadata,
-                        remote_metadata.pcp_size,
-                        remote_metadata.tp_size,
-                        remote_metadata.dcp_size,
-                    )
-                    raw_tp_rank_groups_by_spec[layout_key] = raw_tp_rank_groups
-
-                remote_tp_rank_groups = raw_tp_rank_groups
-                if remote_metadata.use_kv_pp:
-                    owner_worker_ranks = owner_worker_ranks_by_layer_index[remote_layer_index]
-                    remote_tp_rank_groups = [
-                        [worker_rank for worker_rank in group if worker_rank in owner_worker_ranks]
-                        for group in remote_tp_rank_groups
-                    ]
-                    if any(not group for group in remote_tp_rank_groups):
-                        raise ValueError(
-                            "Mooncake KV parallel metadata has no producer PCP/TP worker owning "
-                            f"layer {layer_name!r} for every required TP group on PP rank {remote_pp_rank}"
+                owned = frozenset(owners.get(remote, set())) if remote_metadata.use_kv_pp else None
+                ranks = rank_groups.get((layout, owned))
+                if ranks is None:
+                    candidates = candidates_by_layout.get(layout)
+                    if candidates is None:
+                        candidates = self._get_remote_tp_rank_groups(
+                            layout, remote_metadata.pcp_size, remote_metadata.tp_size
                         )
-                groups_by_layer_pair[layer_pair] = remote_tp_rank_groups
+                        candidates_by_layout[layout] = candidates
+                    if owned is not None:
+                        # KVPP has DCP=1. Filter before rotating so even sparse owner sets are balanced.
+                        candidates = [[worker for worker in piece if worker in owned] for piece in candidates]
+                        if not all(candidates):
+                            raise ValueError(
+                                "Mooncake KV parallel metadata has no producer PCP/TP worker owning "
+                                f"layer {name!r} for every required TP group on PP rank {pp_rank}"
+                            )
+                    offset = self._local_replica_index(layout)
+                    ranks = tuple(
+                        RemoteRankGroup.from_workers(piece, layout.remote_dcp, offset) for piece in candidates
+                    )
+                    rank_groups[layout, owned] = ranks
+                    has_replicas |= any(len(group.replicas) > 1 for group in ranks)
 
-            layer_pairs_by_pp_rank[remote_pp_rank] = layer_index_pairs
-            groups_by_pp_rank[remote_pp_rank] = groups_by_layer_pair
+                group_index = self.group_indices[local]
+                # Long KV and index tensors may differ in width but share one page table.
+                if (
+                    type(spec) is AscendMLAAttentionSpec
+                    and not self.kv_cache_config.kv_cache_groups[group_index].host_resident
+                ):
+                    spec_index = mla_specs.setdefault(group_index, spec_index)
+                key = PullBlockMapping(
+                    spec_index,
+                    group_index,
+                    pp.group_indices[remote],
+                    layout.local_dcp,
+                    layout.remote_dcp,
+                    self.layer_block_sizes[local],
+                    pp.layer_block_sizes[remote],
+                    self.block_size_scales[local][0],
+                    pp.block_size_scales[remote][0],
+                    pp.cp_kv_cache_interleave_size,
+                    pp.indexer_replication_sizes[remote],
+                )
+                layer_group = layer_groups.get((key, ranks))
+                if layer_group is None:
+                    self._validate_block_mapping(key, remote_metadata)
+                    layer_group = PullLayerGroup(spec_index, [], pp_rank, ranks)
+                    layer_groups[key, ranks] = layer_group
+                    transfer_groups.setdefault(key, []).append(layer_group)
+                layer_group.layer_pairs.append((local, remote))
 
-        missing_local_layer_indices = set(range(len(self.layer_names))) - matched_local_layer_indices
-        if missing_local_layer_indices:
-            missing_local_layers = [
-                self.layer_names[layer_index] for layer_index in sorted(missing_local_layer_indices)
-            ]
-            raise ValueError(
-                f"Mooncake producer metadata is missing layers required by this worker: {missing_local_layers}"
+        if missing:
+            raise ValueError(f"Mooncake producer metadata is missing layers required by this worker: {sorted(missing)}")
+        return MooncakePullMetadata(remote_metadata, transfer_groups, has_replicas)
+
+    def _validate_block_mapping(self, key: PullBlockMapping, metadata: MooncakeTransferMetadataGroups) -> None:
+        if key.remote_scale <= 0 or key.local_scale <= 0:
+            raise ValueError(f"Mooncake block size scales must be positive: {key.local_scale}, {key.remote_scale}")
+        if not isinstance(self.kv_cache_specs[key.spec_index], MambaSpec):
+            local_size = key.local_block_size // key.local_scale
+            remote_size = key.remote_block_size // key.remote_scale
+            assert local_size == remote_size, (
+                "MooncakeConnector does not support different local and remote kernel block size "
+                f"{local_size} | {remote_size}."
             )
-        return groups_by_pp_rank, layer_pairs_by_pp_rank
 
-    def _get_layer_remote_tp_rank_groups(
+    def _get_rank_layout(
         self,
-        local_layer_index: int,
-        remote_layer_index: int,
+        local: int,
+        remote: int,
         spec: KVCacheSpec,
-        remote_metadata: MooncakePPTransferMetadata,
+        pp: MooncakePPTransferMetadata,
         remote_pcp_size: int,
         remote_tp_size: int,
-        remote_dcp_size: int,
-    ) -> list[list[int]]:
-        """Infer one matched layer's TP strategy and remote rank groups."""
+    ) -> _RankLayout:
         if isinstance(spec, MambaSpec):
-            if getattr(spec, "tp_replicated", False):
-                # PLE keeps the complete state on every PCP/TP worker.
-                return [list(range(remote_pcp_size * remote_tp_size))]
-            return self._get_mamba_remote_tp_rank_groups(
-                remote_pcp_size,
-                remote_tp_size,
-            )
-
-        local_dcp_size, remote_dcp_size = self._get_attention_dcp_sizes(spec, remote_layer_index, remote_metadata)
-        fixed_total_num_kv_heads = None
+            return _RankLayout(1, 1, None, getattr(spec, "tp_replicated", False))
+        local_dcp, remote_dcp = self._get_attention_dcp_sizes(spec, remote, pp)
         if is_circular_kv_cache_spec(spec) or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
-            local_num_kv_heads = remote_num_kv_heads = 1
-            fixed_total_num_kv_heads = 1
-        elif isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
-            local_num_kv_heads = self.block_shapes[local_layer_index][0][0]
-            remote_num_kv_heads = remote_metadata.block_shapes[remote_layer_index][0][0]
-        else:
+            return _RankLayout(local_dcp, remote_dcp, 1)
+        if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
             raise NotImplementedError(f"Mooncake pull has no TP grouping rule for KV cache spec {type(spec).__name__}")
 
-        total_num_kv_heads = self._infer_total_num_kv_heads(
-            local_num_kv_heads=local_num_kv_heads,
-            remote_num_kv_heads=remote_num_kv_heads,
-            local_pcp_size=self.pcp_size,
-            remote_pcp_size=remote_pcp_size,
-            remote_tp_size=remote_tp_size,
-            local_dcp_size=local_dcp_size,
-            remote_dcp_size=remote_dcp_size,
-            fixed_total_num_kv_heads=fixed_total_num_kv_heads,
+        local_heads = self.block_shapes[local][0][0]
+        remote_heads = pp.block_shapes[remote][0][0]
+        # A one-head cache alone cannot distinguish replicated GQA from one
+        # distinct head per TP rank. Only use a hint compatible with both peers.
+        hint = None
+        if local_heads == remote_heads == 1:
+            total = self._get_layer_kv_heads(local)
+            local_width = self.tp_size // max(1, local_dcp // self.pcp_size)
+            remote_width = remote_tp_size // max(1, remote_dcp // remote_pcp_size)
+            if total and local_width % total == remote_width % total == 0:
+                hint = total
+        total_heads = self._infer_total_num_kv_heads(
+            local_heads, remote_heads, self.pcp_size, remote_pcp_size, remote_tp_size, local_dcp, remote_dcp, hint
         )
+        return _RankLayout(local_dcp, remote_dcp, total_heads)
+
+    def _get_layer_kv_heads(self, local: int) -> int | None:
+        """Only use a global count for a uniform model without draft layers."""
+        compilation = getattr(self.vllm_config, "compilation_config", None)
+        layer = getattr(compilation, "static_forward_context", {}).get(self.layer_names[local])
+        count = getattr(layer, "total_num_kv_heads", None)
+        if (
+            count is None
+            and len(self.kv_cache_specs) == 1
+            and not getattr(self.vllm_config, "speculative_config", None)
+        ):
+            model = getattr(self.vllm_config, "model_config", None)
+            config = getattr(model, "hf_text_config", None)
+            if not getattr(model, "is_hybrid", False) and not getattr(config, "layer_types", None):
+                count = self.num_key_value_heads
+        return count if type(count) is int and count > 0 else None
+
+    def _local_replica_index(self, layout: _RankLayout) -> int:
+        if layout.total_heads is None:
+            return self.tp_rank * self.pcp_size + self.pcp_rank if layout.tp_replicated else 0
+        dcp_tp = max(1, layout.local_dcp // self.pcp_size)
+        copies = max(1, self.tp_size // dcp_tp // layout.total_heads)
+        index = self.tp_rank // dcp_tp % copies
+        return index if layout.local_dcp > 1 else index * self.pcp_size + self.pcp_rank
+
+    def _get_remote_tp_rank_groups(
+        self, layout: _RankLayout, remote_pcp_size: int, remote_tp_size: int
+    ) -> list[list[int]]:
+        if layout.tp_replicated:
+            return [list(range(remote_pcp_size * remote_tp_size))]
+        if layout.total_heads is None:
+            return self._get_mamba_remote_tp_rank_groups(remote_pcp_size, remote_tp_size)
         return self._get_attention_remote_tp_rank_groups(
             remote_tp_size=remote_tp_size,
             remote_pcp_size=remote_pcp_size,
-            local_dcp_size=local_dcp_size,
-            remote_dcp_size=remote_dcp_size,
-            total_num_kv_heads=total_num_kv_heads,
+            local_dcp_size=layout.local_dcp,
+            remote_dcp_size=layout.remote_dcp,
+            total_num_kv_heads=layout.total_heads,
         )
 
     def _get_attention_dcp_sizes(
@@ -669,185 +792,87 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
     def _submit_transfer_group(
         self,
-        remote_engine_id: str,
-        remote_metadata: MooncakeTransferMetadataGroups,
+        layout: MooncakePullMetadata,
         requests: dict[str, ReqMeta],
-        selection_index_offset: int = 0,
     ) -> tuple[dict[Future[None], tuple[int, int, int, set[str]]], Exception | None]:
-        """Submit buckets, retaining submitted futures if a later submission fails."""
-        # Cache block mappings for this producer-engine batch:
-        # request_id -> (local_spec_index, normalized_remote_tp_rank_groups) ->
-        # [(selected_remote_tp_rank, local_kernel_block_ids,
-        #   remote_kernel_block_ids), ...].
-        # Layers with the same spec and candidate topology share their block
-        # mapping across PP ranks. Candidate groups are part of the key because
-        # KVPP layers using the same spec can have different owner TP ranks.
-        transfer_block_ids_by_spec: dict[
-            str,
-            dict[
-                tuple[int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
-                list[tuple[int, list[int], list[int]]],
-            ],
-        ] = {}
-        # future -> (remote_pp_rank, remote_pcp_rank, remote_tp_rank,
-        # affected_request_ids). A failed replica/TP task marks only the
-        # requests represented in that bucket.
+        """Keep submitted futures if a later submission fails."""
         future_to_task: dict[Future[None], tuple[int, int, int, set[str]]] = {}
-        submission_error: Exception | None = None
         try:
-            tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
-            layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
-            for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
-                pp_metadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
-                transfer_block_buckets, request_ids_by_remote_rank = self._build_transfer_block_buckets(
-                    pp_metadata,
-                    layer_pairs,
-                    tp_rank_groups_by_pp_rank[remote_pp_rank],
-                    remote_metadata.pcp_size,
-                    remote_metadata.dcp_size,
-                    requests,
-                    transfer_block_ids_by_spec,
-                    selection_index_offset=selection_index_offset,
-                )
-                for (remote_pcp_rank, remote_tp_rank), transfer_entries_by_spec in transfer_block_buckets.items():
-                    request_ids = request_ids_by_remote_rank[(remote_pcp_rank, remote_tp_rank)]
-                    future = self.executor.submit(
-                        self._execute_tp_transfer_bucket,
-                        remote_pp_rank,
-                        remote_pcp_rank,
-                        remote_tp_rank,
-                        remote_metadata.pcp_size,
-                        remote_metadata.tp_size,
-                        remote_metadata.dcp_size,
-                        pp_metadata,
-                        transfer_entries_by_spec,
-                        metadata_snapshot=remote_metadata,
-                    )
-                    future_to_task[future] = (
-                        remote_pp_rank,
-                        remote_pcp_rank,
-                        remote_tp_rank,
-                        request_ids,
-                    )
+            buckets, requests_by_rank = self._build_transfer_block_buckets(layout, requests)
+            for rank, bucket in buckets.items():
+                request_ids = requests_by_rank[rank]
+                future = self._submit_pull_bucket(layout, rank, bucket, request_ids, requests)
+                future_to_task[future] = (*rank, request_ids)
         except Exception as exc:
-            submission_error = exc
+            return future_to_task, exc
+        return future_to_task, None
 
-        return future_to_task, submission_error
+    def _submit_pull_bucket(
+        self,
+        layout: MooncakePullMetadata,
+        rank: tuple[int, int, int],
+        bucket: dict[PullLayerGroup, PullEntries],
+        request_ids: set[str],
+        requests: dict[str, ReqMeta],
+    ) -> Future[None]:
+        remote = layout.remote
+        return self.executor.submit(
+            self._execute_pull_bucket,
+            *rank,
+            remote.pcp_size,
+            remote.tp_size,
+            request_ids,
+            remote.metadata_by_pp_rank[rank[0]],
+            bucket,
+            metadata_snapshot=layout,
+        )
+
+    @cached_property
+    def _block_major(self) -> bool:
+        layout = resolve_kv_cache_layout(self.kv_cache_config, self.vllm_config)
+        return self.local_metadata.num_blocks > 1 and layout in ("BLHNC", "BLNHC")
 
     def _build_transfer_block_buckets(
-        self,
-        remote_metadata: MooncakePPTransferMetadata,
-        layer_pairs: list[tuple[int, int]],
-        tp_rank_groups_by_layer: dict[tuple[int, int], list[list[int]]],
-        remote_pcp_size: int,
-        remote_dcp_size: int,
-        requests: dict[str, ReqMeta],
-        transfer_block_ids_by_spec: dict[
-            str,
-            dict[
-                tuple[int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
-                list[tuple[int, list[int], list[int]]],
-            ],
-        ],
-        selection_index_offset: int = 0,
+        self, layout: MooncakePullMetadata, requests: dict[str, ReqMeta]
     ) -> tuple[
-        dict[tuple[int, int], dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]]],
-        dict[tuple[int, int], set[str]],
+        dict[tuple[int, int, int], dict[PullLayerGroup, PullEntries]],
+        dict[tuple[int, int, int], set[str]],
     ]:
-        """Bucket one PP rank's requests by PCP replica, TP, spec, and layer."""
-        # (remote_pcp_rank, remote_tp_rank) -> local_spec_index ->
-        # (local_layer_index, remote_layer_index) ->
-        # [(request_id, local_kernel_block_ids, remote_kernel_block_ids), ...]
-        transfer_block_buckets: dict[
-            tuple[int, int],
-            dict[
-                int,
-                dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
-            ],
-        ] = {}
-        # (remote_pcp_rank, remote_tp_rank) -> requests with at least one
-        # transfer entry in the bucket.
-        request_ids_by_remote_rank: dict[tuple[int, int], set[str]] = {}
-        for selection_index, (request_id, request_metadata) in enumerate(
-            requests.items(), start=selection_index_offset
-        ):
-            request_block_ids_by_spec = transfer_block_ids_by_spec.setdefault(request_id, {})
-            for local_layer_index, remote_layer_index in layer_pairs:
-                spec_index = self.spec_indices[local_layer_index]
-                spec = self.kv_cache_specs[spec_index]
-                layer_pair = (local_layer_index, remote_layer_index)
-                remote_tp_rank_groups = tp_rank_groups_by_layer[layer_pair]
-                local_dcp_size, layer_remote_dcp_size = self._get_attention_dcp_sizes(
-                    spec, remote_layer_index, remote_metadata
+        """Map logical sequence shards to a stable producer replica per request."""
+        buckets: dict[tuple[int, int, int], dict[PullLayerGroup, PullEntries]] = {}
+        requests_by_rank: dict[tuple[int, int, int], set[str]] = {}
+        for request_id, request in requests.items():
+            selection_index = string_to_int64_hash(request_id) if layout.has_replicas else 0
+            for key, groups in layout.transfer_groups.items():
+                blocks = self._compute_group_block_ids(
+                    request_id,
+                    key.remote_dcp,
+                    key.local_block_size,
+                    key.remote_block_size,
+                    request.local_block_ids[key.local_group],
+                    request.local_full_block_ids[key.local_group],
+                    request.remote_block_ids[key.remote_group],
+                    request.local_num_prompt_tokens,
+                    request.remote_num_prompt_tokens,
+                    request.num_computed_tokens,
+                    key.local_scale,
+                    key.remote_scale,
+                    self.kv_cache_specs[key.spec_index],
+                    key.remote_interleave,
+                    key.local_dcp,
+                    key.remote_indexer_replication,
+                    include_last_prompt_token=self.kv_cache_config.kv_cache_groups[key.local_group].host_resident,
                 )
-                cache_key = (
-                    spec_index,
-                    layer_remote_dcp_size,
-                    tuple(tuple(group) for group in remote_tp_rank_groups),
-                    remote_metadata.group_indices[remote_layer_index],
-                    # Request mappings can span PP ranks with different layouts.
-                    (
-                        local_dcp_size,
-                        layer_remote_dcp_size,
-                        remote_metadata.layer_block_sizes[remote_layer_index],
-                        remote_metadata.block_size_scales[remote_layer_index][0],
-                        remote_metadata.cp_kv_cache_interleave_size,
-                        remote_metadata.indexer_replication_sizes[remote_layer_index],
-                    ),
-                )
-                transfer_block_ids = request_block_ids_by_spec.get(cache_key)
-                if transfer_block_ids is None:
-                    group_index = self.group_indices[local_layer_index]
-                    if not isinstance(spec, MambaSpec):
-                        local_kernel_block_size = (
-                            self.layer_block_sizes[local_layer_index] // self.block_size_scales[local_layer_index][0]
-                        )
-                        remote_kernel_block_size = (
-                            remote_metadata.layer_block_sizes[remote_layer_index]
-                            // remote_metadata.block_size_scales[remote_layer_index][0]
-                        )
-                        assert local_kernel_block_size == remote_kernel_block_size, (
-                            "MooncakeConnector does not support different local and remote kernel block size %s | %s.",
-                            local_kernel_block_size,
-                            remote_kernel_block_size,
-                        )
-                    transfer_block_ids = self._compute_group_block_ids(
-                        request_id,
-                        remote_tp_rank_groups,
-                        layer_remote_dcp_size,
-                        spec_index,
-                        self.layer_block_sizes[local_layer_index],
-                        remote_metadata.layer_block_sizes[remote_layer_index],
-                        request_metadata.local_block_ids[group_index],
-                        request_metadata.local_full_block_ids[group_index],
-                        request_metadata.remote_block_ids[remote_metadata.group_indices[remote_layer_index]],
-                        request_metadata.local_num_prompt_tokens,
-                        request_metadata.remote_num_prompt_tokens,
-                        request_metadata.num_computed_tokens,
-                        self.block_size_scales[local_layer_index][0],
-                        remote_metadata.block_size_scales[remote_layer_index][0],
-                        spec,
-                        selection_index,
-                        remote_metadata.cp_kv_cache_interleave_size,
-                        local_dcp_size,
-                        remote_metadata.indexer_replication_sizes[remote_layer_index],
-                        include_last_prompt_token=self.kv_cache_config.kv_cache_groups[group_index].host_resident,
-                    )
-                    request_block_ids_by_spec[cache_key] = transfer_block_ids
-
-                for remote_worker_rank, local_block_ids, remote_block_ids in transfer_block_ids:
-                    remote_tp_rank, remote_pcp_rank = divmod(
-                        remote_worker_rank,
-                        remote_pcp_size,
-                    )
-                    remote_rank = (remote_pcp_rank, remote_tp_rank)
-                    request_ids_by_remote_rank.setdefault(remote_rank, set()).add(request_id)
-                    transfer_entries_by_spec = transfer_block_buckets.setdefault(remote_rank, {})
-                    transfer_entries_by_layer = transfer_entries_by_spec.setdefault(spec_index, {})
-                    transfer_entries_by_layer.setdefault(layer_pair, []).append(
-                        (request_id, local_block_ids, remote_block_ids)
-                    )
-        return transfer_block_buckets, request_ids_by_remote_rank
+                for group in groups:
+                    for piece in group.rank_groups:
+                        replica = piece.replicas[0] if len(piece.replicas) == 1 else piece.select(selection_index)
+                        for shard, local_ids, remote_ids in blocks:
+                            tp, pcp = divmod(replica[shard], layout.remote.pcp_size)
+                            rank = (group.remote_pp_rank, pcp, tp)
+                            requests_by_rank.setdefault(rank, set()).add(request_id)
+                            bucket = buckets.setdefault(rank, {})
+                            bucket.setdefault(group, []).append((request_id, local_ids, remote_ids))
+        return buckets, requests_by_rank
 
     @staticmethod
     def _expand_block_ids(block_ids: list[int], scale: int) -> list[int]:
@@ -856,16 +881,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             return block_ids
         return [block_id * scale + offset for block_id in block_ids for offset in range(scale)]
 
-    def _select_remote_tp_rank(self, candidate_tp_ranks: list[int], selection_index: int) -> int:
-        """Select a replicated producer TP rank using round-robin."""
-        return candidate_tp_ranks[selection_index % len(candidate_tp_ranks)]
-
     def _compute_group_block_ids(
         self,
         request_id: str,
-        remote_tp_rank_groups: list[list[int]],
         remote_dcp_size: int,
-        spec_index: int,
         local_block_size: int,
         remote_block_size: int,
         local_group_block_ids: list[int],
@@ -877,14 +896,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         local_block_size_scale: int,
         remote_block_size_scale: int,
         spec: KVCacheSpec,
-        selection_index: int,
         remote_interleave_size: int,
         local_dcp_size: int | None = None,
         remote_indexer_replication_size: int = 1,
         *,
         include_last_prompt_token: bool = False,
     ) -> list[tuple[int, list[int], list[int]]]:
-        """Pair remote TP ranks with local and remote kernel block IDs."""
+        """Compute kernel block pairs by logical remote DCP shard, independent of physical owners."""
         if local_dcp_size is None:
             local_dcp_size = get_spec_dcp_size(spec, self.dcp_size)
         local_dcp_rank = get_spec_dcp_rank(spec, self.dcp_rank, self.tp_rank) if local_dcp_size > 1 else 0
@@ -1028,29 +1046,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             + remote_offset // kernel_block_size
                         )
 
-                transfer_block_ids: list[tuple[int, list[int], list[int]]] = []
-                for candidate_tp_ranks in remote_tp_rank_groups:
-                    if remote_dcp_size == 1:
-                        remote_tp_ranks = [self._select_remote_tp_rank(candidate_tp_ranks, selection_index)]
-                    else:
-                        if len(candidate_tp_ranks) % remote_dcp_size != 0:
-                            raise ValueError(
-                                "Mooncake DCP candidate rank count must be a multiple of remote DCP size: "
-                                f"ranks={candidate_tp_ranks}, remote_dcp={remote_dcp_size}"
-                            )
-                        num_remote_replicas = len(candidate_tp_ranks) // remote_dcp_size
-                        replica_start = selection_index % num_remote_replicas * remote_dcp_size
-                        remote_tp_ranks = candidate_tp_ranks[replica_start : replica_start + remote_dcp_size]
-                    transfer_block_ids.extend(
-                        (remote_tp_ranks[rank], local_ids, remote_ids)
-                        for rank, (local_ids, remote_ids) in block_ids_by_remote_dcp_rank.items()
-                    )
-                return transfer_block_ids
+                return [(shard, local, remote) for shard, (local, remote) in block_ids_by_remote_dcp_rank.items()]
             local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
             remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
             kernel_block_size = local_block_size // local_block_size_scale
             remote_start_block_idx = num_computed_tokens // kernel_block_size
-            remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
+            if remote_start_block_idx:
+                remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
         elif isinstance(spec, MambaSpec):
             local_kernel_block_ids = [local_group_block_ids[-spec.num_speculative_blocks - 1]]
             remote_kernel_block_ids = [remote_group_block_ids[-1]]
@@ -1058,18 +1060,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             raise NotImplementedError(f"Mooncake block ID expansion does not support {type(spec).__name__}")
 
         num_kernel_blocks = min(len(local_kernel_block_ids), len(remote_kernel_block_ids))
-        local_kernel_block_ids = local_kernel_block_ids[:num_kernel_blocks]
-        remote_kernel_block_ids = remote_kernel_block_ids[:num_kernel_blocks]
-        return [
-            (
-                candidate_tp_ranks[0]
-                if len(candidate_tp_ranks) == 1
-                else self._select_remote_tp_rank(candidate_tp_ranks, selection_index),
-                local_kernel_block_ids,
-                remote_kernel_block_ids,
-            )
-            for candidate_tp_ranks in remote_tp_rank_groups
-        ]
+        if len(local_kernel_block_ids) > num_kernel_blocks:
+            local_kernel_block_ids = local_kernel_block_ids[:num_kernel_blocks]
+        if len(remote_kernel_block_ids) > num_kernel_blocks:
+            remote_kernel_block_ids = remote_kernel_block_ids[:num_kernel_blocks]
+        return [(0, local_kernel_block_ids, remote_kernel_block_ids)]
 
     @staticmethod
     def _prepare_block_transfer_ranges(
@@ -1078,9 +1073,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         """Return local/remote start block IDs and block counts for each transfer range."""
         local_ids = np.asarray(local_block_ids, dtype=np.uint64)
         remote_ids = np.asarray(remote_block_ids, dtype=np.uint64)
-        if not coalesce or not local_ids.size:
+        if not coalesce or local_ids.size <= 1:
             return local_ids, remote_ids, np.ones(local_ids.size, dtype=np.uint64)
         breaks = np.flatnonzero((np.diff(local_ids) != 1) | (np.diff(remote_ids) != 1)) + 1
+        if not breaks.size:
+            return local_ids[:1], remote_ids[:1], np.array([local_ids.size], dtype=np.uint64)
+        if breaks.size == local_ids.size - 1:
+            return local_ids, remote_ids, np.ones(local_ids.size, dtype=np.uint64)
         starts = np.concatenate(([0], breaks))
         lengths = np.diff(np.concatenate((starts, [local_ids.size]))).astype(np.uint64)
         return local_ids[starts], remote_ids[starts], lengths
@@ -1098,68 +1097,32 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         length_list: list[npt.NDArray[np.uint64]],
         local_inner_offset: int = 0,
         remote_inner_offset: int = 0,
-        address_components_cache: dict[tuple[str, tuple[str, bool] | None, int], Any] | None = None,
-        request_cache_key: tuple[str, bool] | None = None,
     ) -> None:
-        """Append addresses from block transfer ranges prepared for one request."""
+        """Single-component reads used by HiSparse host pages."""
         local_starts, remote_starts, block_counts = block_transfer_ranges
         if transfer_len <= 0 or not local_starts.size:
             return
-        if local_starts.size == 1:
-            src_list.append(
-                np.array(
-                    [local_base_addr + int(local_starts[0]) * local_block_stride + local_inner_offset],
-                    dtype=np.uint64,
-                )
-            )
-            dst_list.append(
-                np.array(
-                    [remote_base_addr + int(remote_starts[0]) * remote_block_stride + remote_inner_offset],
-                    dtype=np.uint64,
-                )
-            )
-            length_list.append(np.array([transfer_len * int(block_counts[0])], dtype=np.uint64))
-            return
-        if address_components_cache is None:
-            address_components_cache = {}
-        # Byte offsets and lengths are shared across layers with matching layouts.
-        # Keep bases and head offsets outside the cache; cached arrays stay read-only.
-        local_key = ("local", request_cache_key, local_block_stride)
-        local_offsets = address_components_cache.get(local_key)
-        if local_offsets is None:
-            local_offsets = local_starts * np.uint64(local_block_stride)
-            address_components_cache[local_key] = local_offsets
-        remote_key = ("remote", request_cache_key, remote_block_stride)
-        remote_offsets = address_components_cache.get(remote_key)
-        if remote_offsets is None:
-            remote_offsets = remote_starts * np.uint64(remote_block_stride)
-            address_components_cache[remote_key] = remote_offsets
-        src_addrs = local_offsets + np.uint64(local_base_addr + local_inner_offset)
-        dst_addrs = remote_offsets + np.uint64(remote_base_addr + remote_inner_offset)
-        length_key = ("lengths", request_cache_key, transfer_len)
-        lengths = address_components_cache.get(length_key)
-        if lengths is None:
-            lengths = block_counts * np.uint64(transfer_len)
-            address_components_cache[length_key] = lengths
-        src_list.append(src_addrs)
-        dst_list.append(dst_addrs)
-        length_list.append(lengths)
+        src_list.append(local_starts * np.uint64(local_block_stride) + np.uint64(local_base_addr + local_inner_offset))
+        dst_list.append(
+            remote_starts * np.uint64(remote_block_stride) + np.uint64(remote_base_addr + remote_inner_offset)
+        )
+        length_list.append(block_counts * np.uint64(transfer_len))
 
     def _append_spec_transfer_addresses(
         self,
-        spec_index: int,
+        group: PullLayerGroup,
         remote_pcp_rank: int,
         remote_tp_rank: int,
         remote_pcp_size: int,
         remote_tp_size: int,
-        remote_dcp_size: int,
-        transfer_entries_by_layer: dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
+        entries: PullEntries,
         remote_metadata: MooncakePPTransferMetadata,
         src_list: list[npt.NDArray[np.uint64]],
         dst_list: list[npt.NDArray[np.uint64]],
         length_list: list[npt.NDArray[np.uint64]],
     ) -> Callable[[], None] | None:
-        """Append all layers and requests belonging to one local spec."""
+        """Apply one endpoint's layer addresses to this group's request ranges."""
+        spec_index = group.spec_index
         spec = self.kv_cache_specs[spec_index]
         if isinstance(spec, MambaSpec):
             mamba_src: list[int] = []
@@ -1170,7 +1133,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 remote_pcp_rank,
                 remote_tp_rank,
                 remote_tp_size,
-                transfer_entries_by_layer,
+                dict.fromkeys(group.layer_pairs, entries),
                 remote_metadata,
                 mamba_src,
                 mamba_dst,
@@ -1182,110 +1145,89 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 length_list.append(as_uint64_transfer_array(mamba_lengths))
             return None
 
-        block_ids_by_request: dict[str, tuple[list[int], list[int]]] = {}
-        for (local_layer_index, _), transfer_entries in transfer_entries_by_layer.items():
-            for request_id, local_block_ids, remote_block_ids in transfer_entries:
-                if len(local_block_ids) != len(remote_block_ids):
-                    raise ValueError(
-                        f"Mooncake block ID count mismatch for request {request_id!r}, "
-                        f"layer {self.layer_names[local_layer_index]!r}: "
-                        f"local={len(local_block_ids)}, remote={len(remote_block_ids)}"
-                    )
-                block_ids = (local_block_ids, remote_block_ids)
-                previous_block_ids = block_ids_by_request.setdefault(request_id, block_ids)
-                if previous_block_ids != block_ids:
-                    raise ValueError(f"Mooncake block IDs differ within spec {spec_index} for request {request_id!r}")
-
-        if not any(local_block_ids for local_block_ids, _ in block_ids_by_request.values()):
-            return None
-
-        # Scope all derived arrays/lists to this spec and remote transfer bucket.
-        address_components_cache: dict[tuple[str, tuple[str, bool] | None, int], Any] = {}
-        block_transfer_ranges_by_request: dict[tuple[str, bool], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-
-        def get_block_transfer_ranges(request_id: str, coalesce: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-            # Some layouts only need single blocks (padding or partial heads).
-            # Build each required representation once and reuse it across layers.
-            key = (request_id, coalesce)
-            if key not in block_transfer_ranges_by_request:
-                local_ids, remote_ids = block_ids_by_request[request_id]
-                block_transfer_ranges_by_request[key] = self._prepare_block_transfer_ranges(
-                    local_ids, remote_ids, coalesce
+        for request_id, local_ids, remote_ids in entries:
+            if len(local_ids) != len(remote_ids):
+                raise ValueError(
+                    f"Mooncake block ID count mismatch for request {request_id!r}, "
+                    f"layer {self.layer_names[group.layer_pairs[0][0]]!r}: "
+                    f"local={len(local_ids)}, remote={len(remote_ids)}"
                 )
-            return block_transfer_ranges_by_request[key]
-
-        remote_tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-        transfer_whole_block = is_circular_kv_cache_spec(spec) or isinstance(
-            spec,
-            (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
-        )
-        if transfer_whole_block:
-            for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
-                local_base_addrs = self.kv_caches_base_addr[local_layer_index]
-                remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
-                if len(local_base_addrs) != len(remote_base_addrs):
-                    raise ValueError(
-                        f"Mooncake KV tensor count mismatch for layer {self.layer_names[local_layer_index]!r}: "
-                        f"local={len(local_base_addrs)}, remote={len(remote_base_addrs)}"
-                    )
-                for cache_index, (local_base_addr, remote_base_addr) in enumerate(
-                    zip(local_base_addrs, remote_base_addrs)
-                ):
-                    if is_circular_kv_cache_spec(spec):
-                        local_shape = self.block_shapes[local_layer_index][cache_index]
-                        remote_shape = remote_metadata.block_shapes[remote_layer_index][cache_index]
-                        if local_shape != remote_shape:
-                            raise ValueError(
-                                f"Mooncake circular cache layout mismatch for layer "
-                                f"{self.layer_names[local_layer_index]!r}, cache {cache_index}: "
-                                f"local={local_shape}, remote={remote_shape}"
-                            )
-                    local_block_stride = self.block_strides[local_layer_index][cache_index]
-                    remote_block_stride = remote_metadata.block_strides[remote_layer_index][cache_index]
-                    local_block_len = self.block_lens[local_layer_index][cache_index]
-                    remote_block_len = remote_metadata.block_lens[remote_layer_index][cache_index]
-                    if local_block_len != remote_block_len:
-                        raise ValueError(
-                            f"Mooncake whole-block length mismatch for layer "
-                            f"{self.layer_names[local_layer_index]!r}, cache {cache_index}: "
-                            f"local={local_block_len}, remote={remote_block_len}"
-                        )
-                    coalesce = local_block_stride == remote_block_stride == local_block_len
-                    for request_id, _, _ in transfer_entries:
-                        self._append_block_transfer_addresses(
-                            block_transfer_ranges=get_block_transfer_ranges(request_id, coalesce),
-                            local_base_addr=local_base_addr,
-                            remote_base_addr=remote_base_addr,
-                            local_block_stride=local_block_stride,
-                            remote_block_stride=remote_block_stride,
-                            transfer_len=local_block_len,
-                            src_list=src_list,
-                            dst_list=dst_list,
-                            length_list=length_list,
-                            address_components_cache=address_components_cache,
-                            request_cache_key=(request_id, coalesce),
-                        )
+        if not entries or (len(entries) == 1 and not entries[0][1]):
             return None
 
-        if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
-            raise NotImplementedError(f"Mooncake transfer address calculation does not support {type(spec).__name__}")
+        rank = (remote_pcp_rank, remote_tp_rank)
+        plan = group.address_plans.get(rank)
+        if plan is None:
+            # Concurrent first reads can compute the same immutable plan.
+            plan = self._build_address_plan(
+                spec_index,
+                remote_pcp_rank,
+                remote_tp_rank,
+                remote_pcp_size,
+                remote_tp_size,
+                group.layer_pairs,
+                remote_metadata,
+            )
+            plan = group.address_plans.setdefault(rank, plan)
 
-        first_local_layer_index, first_remote_layer_index = next(iter(transfer_entries_by_layer))
+        ranges: dict[bool, tuple[np.ndarray, ...]] = {}
+        for coalesce, columns in plan:
+            local_base, remote_base, local_stride, remote_stride, size = columns
+            if len(entries) == 1:
+                _, local_ids, remote_ids = entries[0]
+                # A window often occupies one page or straddles two pages.
+                # Check the only possible boundary directly in that case.
+                count = len(local_ids)
+                if count == 1 or (
+                    count == 2 and coalesce and local_ids[1] == local_ids[0] + 1 and remote_ids[1] == remote_ids[0] + 1
+                ):
+                    src_list.append((local_base + local_stride * local_ids[0]).ravel())
+                    dst_list.append((remote_base + remote_stride * remote_ids[0]).ravel())
+                    length_list.append(size.ravel() if count == 1 else (size * count).ravel())
+                    continue
+                if not coalesce or count == 2:
+                    src_list.append((local_base + local_stride * np.asarray(local_ids, dtype=np.uint64)).ravel())
+                    dst_list.append((remote_base + remote_stride * np.asarray(remote_ids, dtype=np.uint64)).ravel())
+                    length_list.append(size.repeat(count))
+                    continue
+
+            if coalesce not in ranges:
+                # Contiguous blocks from different requests must stay separate.
+                parts = [self._prepare_block_transfer_ranges(local, remote, coalesce) for _, local, remote in entries]
+                ranges[coalesce] = parts[0] if len(parts) == 1 else tuple(np.concatenate(col) for col in zip(*parts))
+            local, remote, counts = ranges[coalesce]
+            if not local.size:
+                continue
+            # [component, range] in C order preserves the original READ order.
+            src = local_stride * local
+            src += local_base
+            dst = remote_stride * remote
+            dst += remote_base
+            src_list.append(src.ravel())
+            dst_list.append(dst.ravel())
+            length_list.append((size * counts).ravel())
+        return None
+
+    def _get_transfer_head_slice(
+        self,
+        spec_index: int,
+        layer_pair: tuple[int, int],
+        remote_metadata: MooncakePPTransferMetadata,
+        remote_pcp_size: int,
+        remote_tp_size: int,
+        remote_tp_rank: int,
+    ) -> tuple[int, int, int, int, int]:
+        """Resolve each endpoint's head count and the intersecting TP slice."""
+        spec = self.kv_cache_specs[spec_index]
+        first_local_layer_index, first_remote_layer_index = layer_pair
         local_num_heads = self.block_shapes[first_local_layer_index][0][0]
         remote_num_heads = remote_metadata.block_shapes[first_remote_layer_index][0][0]
-        local_attention_dcp_size, remote_attention_dcp_size = self._get_attention_dcp_sizes(
-            spec, first_remote_layer_index, remote_metadata
+        layout = self._get_rank_layout(
+            first_local_layer_index, first_remote_layer_index, spec, remote_metadata, remote_pcp_size, remote_tp_size
         )
-        total_num_kv_heads = self._infer_total_num_kv_heads(
-            local_num_kv_heads=local_num_heads,
-            remote_num_kv_heads=remote_num_heads,
-            local_pcp_size=self.pcp_size,
-            remote_pcp_size=remote_pcp_size,
-            remote_tp_size=remote_tp_size,
-            local_dcp_size=local_attention_dcp_size,
-            remote_dcp_size=remote_attention_dcp_size,
-            fixed_total_num_kv_heads=None,
-        )
+        local_attention_dcp_size, remote_attention_dcp_size = layout.local_dcp, layout.remote_dcp
+        total_num_kv_heads = layout.total_heads
+        assert total_num_kv_heads is not None
         local_dcp_tp_size = 1 if local_attention_dcp_size == 1 else local_attention_dcp_size // self.pcp_size
         remote_dcp_tp_size = 1 if remote_attention_dcp_size == 1 else remote_attention_dcp_size // remote_pcp_size
         local_head_tp_size = self.tp_size // local_dcp_tp_size
@@ -1318,7 +1260,39 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         local_head_offset = transfer_head_start - local_head_start
         remote_head_offset = transfer_head_start - remote_head_start
         num_transfer_heads = transfer_head_end - transfer_head_start
-        for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
+        return local_num_heads, remote_num_heads, local_head_offset, remote_head_offset, num_transfer_heads
+
+    def _build_address_plan(
+        self,
+        spec_index: int,
+        remote_pcp_rank: int,
+        remote_tp_rank: int,
+        remote_pcp_size: int,
+        remote_tp_size: int,
+        layer_pairs: list[tuple[int, int]],
+        remote_metadata: MooncakePPTransferMetadata,
+    ) -> _AddressPlan:
+        """Validate fixed geometry once per peer snapshot, outside the block loop."""
+        spec = self.kv_cache_specs[spec_index]
+        remote_tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
+        transfer_whole_block = is_circular_kv_cache_spec(spec) or isinstance(
+            spec,
+            (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
+        )
+        if not transfer_whole_block:
+            if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+                raise NotImplementedError(
+                    f"Mooncake transfer address calculation does not support {type(spec).__name__}"
+                )
+
+            local_num_heads, remote_num_heads, local_head_offset, remote_head_offset, num_transfer_heads = (
+                self._get_transfer_head_slice(
+                    spec_index, layer_pairs[0], remote_metadata, remote_pcp_size, remote_tp_size, remote_tp_rank
+                )
+            )
+
+        rows: list[_TransferBlock] = []
+        for local_layer_index, remote_layer_index in layer_pairs:
             local_base_addrs = self.kv_caches_base_addr[local_layer_index]
             remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
             if len(local_base_addrs) != len(remote_base_addrs):
@@ -1326,112 +1300,110 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     f"Mooncake KV tensor count mismatch for layer {self.layer_names[local_layer_index]!r}: "
                     f"local={len(local_base_addrs)}, remote={len(remote_base_addrs)}"
                 )
-            if self.block_shapes[local_layer_index][0][0] != local_num_heads:
-                raise ValueError(f"Mooncake local head count differs within spec {spec_index}")
-            if remote_metadata.block_shapes[remote_layer_index][0][0] != remote_num_heads:
-                raise ValueError(f"Mooncake remote head count differs within local spec {spec_index}")
+            if not transfer_whole_block:
+                if self.block_shapes[local_layer_index][0][0] != local_num_heads:
+                    raise ValueError(f"Mooncake local head count differs within spec {spec_index}")
+                if remote_metadata.block_shapes[remote_layer_index][0][0] != remote_num_heads:
+                    raise ValueError(f"Mooncake remote head count differs within local spec {spec_index}")
 
             for cache_index, (local_base_addr, remote_base_addr) in enumerate(zip(local_base_addrs, remote_base_addrs)):
-                local_block_shape = self.block_shapes[local_layer_index][cache_index]
-                remote_block_shape = remote_metadata.block_shapes[remote_layer_index][cache_index]
-                if not local_block_shape or local_block_shape[0] != local_num_heads:
-                    raise ValueError(
-                        f"Mooncake local K/V head counts differ for layer {self.layer_names[local_layer_index]!r}"
-                    )
-                if not remote_block_shape or remote_block_shape[0] != remote_num_heads:
-                    raise ValueError(
-                        f"Mooncake remote K/V head counts differ for layer {self.layer_names[local_layer_index]!r}"
-                    )
-
                 local_block_stride = self.block_strides[local_layer_index][cache_index]
                 remote_block_stride = remote_metadata.block_strides[remote_layer_index][cache_index]
                 local_block_len = self.block_lens[local_layer_index][cache_index]
                 remote_block_len = remote_metadata.block_lens[remote_layer_index][cache_index]
-                if local_block_len % local_num_heads or remote_block_len % remote_num_heads:
-                    raise ValueError(
-                        f"Mooncake HND block length is not divisible by head count for layer "
-                        f"{self.layer_names[local_layer_index]!r}, cache {cache_index}"
-                    )
-                local_head_len = local_block_len // local_num_heads
-                remote_head_len = remote_block_len // remote_num_heads
-                if local_head_len != remote_head_len:
-                    raise ValueError(
-                        f"Mooncake P/D head length mismatch for layer {self.layer_names[local_layer_index]!r}, "
-                        f"cache {cache_index}: local={local_head_len}, remote={remote_head_len}"
-                    )
-                transfer_len = num_transfer_heads * local_head_len
-                local_inner_offset = local_head_offset * local_head_len
-                remote_inner_offset = remote_head_offset * remote_head_len
-                coalesce = (
-                    local_block_stride == local_block_len == transfer_len
-                    and remote_block_stride == remote_block_len == transfer_len
-                )
-                for request_id, _, _ in transfer_entries:
-                    self._append_block_transfer_addresses(
-                        block_transfer_ranges=get_block_transfer_ranges(request_id, coalesce),
-                        local_base_addr=local_base_addr,
-                        remote_base_addr=remote_base_addr,
-                        local_block_stride=local_block_stride,
-                        remote_block_stride=remote_block_stride,
-                        transfer_len=transfer_len,
-                        local_inner_offset=local_inner_offset,
-                        remote_inner_offset=remote_inner_offset,
-                        src_list=src_list,
-                        dst_list=dst_list,
-                        length_list=length_list,
-                        address_components_cache=address_components_cache,
-                        request_cache_key=(request_id, coalesce),
+                if transfer_whole_block:
+                    if is_circular_kv_cache_spec(spec):
+                        local_shape = self.block_shapes[local_layer_index][cache_index]
+                        remote_shape = remote_metadata.block_shapes[remote_layer_index][cache_index]
+                        if local_shape != remote_shape:
+                            raise ValueError(
+                                f"Mooncake circular cache layout mismatch for layer "
+                                f"{self.layer_names[local_layer_index]!r}, cache {cache_index}: "
+                                f"local={local_shape}, remote={remote_shape}"
+                            )
+                    if local_block_len != remote_block_len:
+                        raise ValueError(
+                            f"Mooncake whole-block length mismatch for layer "
+                            f"{self.layer_names[local_layer_index]!r}, cache {cache_index}: "
+                            f"local={local_block_len}, remote={remote_block_len}"
+                        )
+                    transfer_len = local_block_len
+                else:
+                    local_block_shape = self.block_shapes[local_layer_index][cache_index]
+                    remote_block_shape = remote_metadata.block_shapes[remote_layer_index][cache_index]
+                    if not local_block_shape or local_block_shape[0] != local_num_heads:
+                        raise ValueError(
+                            f"Mooncake local K/V head counts differ for layer {self.layer_names[local_layer_index]!r}"
+                        )
+                    if not remote_block_shape or remote_block_shape[0] != remote_num_heads:
+                        raise ValueError(
+                            f"Mooncake remote K/V head counts differ for layer {self.layer_names[local_layer_index]!r}"
+                        )
+
+                    if local_block_len % local_num_heads or remote_block_len % remote_num_heads:
+                        raise ValueError(
+                            f"Mooncake HND block length is not divisible by head count for layer "
+                            f"{self.layer_names[local_layer_index]!r}, cache {cache_index}"
+                        )
+                    local_head_len = local_block_len // local_num_heads
+                    remote_head_len = remote_block_len // remote_num_heads
+                    if local_head_len != remote_head_len:
+                        raise ValueError(
+                            f"Mooncake P/D head length mismatch for layer {self.layer_names[local_layer_index]!r}, "
+                            f"cache {cache_index}: local={local_head_len}, remote={remote_head_len}"
+                        )
+                    transfer_len = num_transfer_heads * local_head_len
+                    local_base_addr += local_head_offset * local_head_len
+                    remote_base_addr += remote_head_offset * remote_head_len
+                if transfer_len > 0:
+                    rows.append(
+                        _TransferBlock(
+                            local_base_addr, remote_base_addr, local_block_stride, remote_block_stride, transfer_len
+                        )
                     )
 
-        return None
+        full_heads = transfer_whole_block or local_num_heads == remote_num_heads == num_transfer_heads
+        if full_heads and self._block_major and remote_metadata.num_blocks > 1:
+            rows = _merge_contiguous_layers(sorted(rows, key=lambda row: row.local_base))
 
-    def _execute_tp_transfer_bucket(
+        # A range can span blocks only if it fills the entire stride at both ends.
+        return [
+            (full_heads and coalesce, np.asarray(list(group), dtype=np.uint64).T.copy()[:, :, None])
+            for coalesce, group in groupby(rows, key=_TransferBlock.fills_block)
+        ]
+
+    def _execute_pull_bucket(
         self,
         remote_pp_rank: int,
         remote_pcp_rank: int,
         remote_tp_rank: int,
         remote_pcp_size: int,
         remote_tp_size: int,
-        remote_dcp_size: int,
+        request_ids: set[str],
         remote_metadata: MooncakePPTransferMetadata,
-        transfer_entries_by_spec: dict[
-            int,
-            dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
-        ],
-        metadata_snapshot: MooncakeTransferMetadataGroups | None = None,
+        transfer_entries_by_group: dict[PullLayerGroup, PullEntries],
+        metadata_snapshot: MooncakePullMetadata | None = None,
     ) -> None:
-        """Calculate addresses and execute one remote PP/PCP/TP transfer bucket.
-
-        ``transfer_entries_by_spec`` maps local spec index to layer-index pairs,
-        then to ``(request_id, local_block_ids, remote_block_ids)`` records.
-        """
+        """Calculate addresses and execute one remote PP/PCP/TP transfer bucket."""
         post_read_actions: list[Callable[[], None]] = []
         src_chunks: list[npt.NDArray[np.uint64]] = []
         dst_chunks: list[npt.NDArray[np.uint64]] = []
         length_chunks: list[npt.NDArray[np.uint64]] = []
-        for spec_index, transfer_entries_by_layer in transfer_entries_by_spec.items():
-            # Equal local specs can correspond to different remote sequence
-            # layouts. Only share block/address caches within one such layout.
-            entries_by_dcp_size: dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]] = {}
-            for layer_pair, entries in transfer_entries_by_layer.items():
-                layer_dcp_size = remote_metadata.layer_dcp_sizes[layer_pair[1]]
-                entries_by_dcp_size.setdefault(layer_dcp_size, {})[layer_pair] = entries
-            for grouped_entries in entries_by_dcp_size.values():
-                post_read_action = self._append_spec_transfer_addresses(
-                    spec_index=spec_index,
-                    remote_pcp_rank=remote_pcp_rank,
-                    remote_tp_rank=remote_tp_rank,
-                    remote_pcp_size=remote_pcp_size,
-                    remote_tp_size=remote_tp_size,
-                    remote_dcp_size=remote_dcp_size,
-                    transfer_entries_by_layer=grouped_entries,
-                    remote_metadata=remote_metadata,
-                    src_list=src_chunks,
-                    dst_list=dst_chunks,
-                    length_list=length_chunks,
-                )
-                if post_read_action is not None:
-                    post_read_actions.append(post_read_action)
+        for group, entries in transfer_entries_by_group.items():
+            post_read_action = self._append_spec_transfer_addresses(
+                group=group,
+                remote_pcp_rank=remote_pcp_rank,
+                remote_tp_rank=remote_tp_rank,
+                remote_pcp_size=remote_pcp_size,
+                remote_tp_size=remote_tp_size,
+                entries=entries,
+                remote_metadata=remote_metadata,
+                src_list=src_chunks,
+                dst_list=dst_chunks,
+                length_list=length_chunks,
+            )
+            if post_read_action is not None:
+                post_read_actions.append(post_read_action)
 
         src_addrs = concat_uint64_chunks(src_chunks)
         if not src_addrs.size:
@@ -1440,14 +1412,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         lengths = concat_uint64_chunks(length_chunks)
         tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         session_id = f"{tp_metadata.local_ip}:{tp_metadata.te_rpc_port}"
-        request_ids = sorted(
-            {
-                request_id
-                for transfer_entries_by_layer in transfer_entries_by_spec.values()
-                for transfer_entries in transfer_entries_by_layer.values()
-                for request_id, _, _ in transfer_entries
-            }
-        )
         transfer_start_time = time.perf_counter()
         ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
         if ret < 0:
@@ -1468,7 +1432,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         logger.info(
             "KV cache transfer for requests %s took %.2f ms (%d ranges, %d bytes). "
             "local_ip %s local_device_id %s remote_session_id %s",
-            request_ids,
+            sorted(request_ids),
             transfer_elapsed_ms,
             int(lengths.size),
             int(lengths.sum()),
@@ -1546,15 +1510,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_engine_id: str,
         remote_host: str,
         remote_port: int,
-    ) -> MooncakeTransferMetadataGroups:
-        # Refresh all three LRUs together; re-fetch an incomplete layout.
+    ) -> MooncakePullMetadata:
         with self.remote_metadata_lock:
             cached_metadata = self.remote_metadata.get(remote_engine_id)
-            if (
-                cached_metadata is not None
-                and self.remote_tp_rank_groups.get(remote_engine_id) is not None
-                and self.remote_layer_index_pairs.get(remote_engine_id) is not None
-            ):
+            if cached_metadata is not None:
                 return cached_metadata
 
         path = make_zmq_path("tcp", remote_host, remote_port)
@@ -1575,18 +1534,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
         transfer_metadata = self.decoder.decode(metadata_bytes)
         self._validate_remote_metadata(transfer_metadata, remote_engine_id)
-        remote_tp_rank_groups, remote_layer_index_pairs = self._build_remote_transfer_layout(transfer_metadata)
+        layout = self._build_remote_transfer_layout(transfer_metadata)
         with self.remote_metadata_lock:
-            self.remote_tp_rank_groups[remote_engine_id] = remote_tp_rank_groups
-            self.remote_layer_index_pairs[remote_engine_id] = remote_layer_index_pairs
-            self.remote_metadata[remote_engine_id] = transfer_metadata
-        logger.debug(
-            "Mooncake remote transfer layout for engine %s: TP candidates=%s, layer index pairs=%s",
-            remote_engine_id,
-            remote_tp_rank_groups,
-            remote_layer_index_pairs,
-        )
-        return transfer_metadata
+            self.remote_metadata[remote_engine_id] = layout
+        return layout
 
 
 _ReceivingThreadT = TypeVar("_ReceivingThreadT", bound=MooncakePullRecvingThread)

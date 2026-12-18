@@ -16,6 +16,7 @@ from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.heartbeat import MooncakeHeartbeatThread
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import PullLayerGroup
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa import worker as sfa_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.adapter import (
     MooncakeSFAHostKV,
@@ -635,7 +636,14 @@ def test_bucket_groups_remote_dcp_layouts_with_real_addresses(factory, invalid):
 
     transfer = reader.batch_transfer_sync_read if factory is make_thread else thread.engine.batch_transfer_sync_read
     transfer.side_effect = read
-    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 4, 1, metadata, entries)
+    if factory is make_base_thread:
+        grouped = {
+            PullLayerGroup(0, [(0, 0), (2, 2)]): entries[0][(0, 0)],
+            PullLayerGroup(0, [(1, 1)]): entries[0][(1, 1)],
+        }
+        thread._execute_pull_bucket(0, 0, 0, 1, 4, {"r"}, metadata, grouped)
+    else:
+        thread._execute_tp_transfer_bucket(0, 0, 0, 1, 4, 1, metadata, entries)
     args = ("10.0.0.1:9000", expected_local, expected_remote, expected_lengths)
     transfer.assert_called_once_with(*args, *(("r",) if factory is make_thread else ()))
     for i in (0, 2):

@@ -79,8 +79,6 @@ def _restore_pull_transfers(self) -> None:
         recv.get_and_clear_finished_requests()
         recv.get_and_clear_invalid_block_ids()
         recv.remote_metadata.clear()
-        recv.remote_tp_rank_groups.clear()
-        recv.remote_layer_index_pairs.clear()
 
 
 def _release_pull_transfers(self, timeout: float) -> None:

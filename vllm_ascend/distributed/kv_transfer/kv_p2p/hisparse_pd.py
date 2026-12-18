@@ -27,7 +27,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
+    MooncakePullMetadata,
     MooncakePullRecvingThread,
+    PullBlockMapping,
+    PullEntries,
+    PullLayerGroup,
     _MemFabricPullWorker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
@@ -274,97 +278,65 @@ def _contiguous_page_ranges(
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
-    def _check_p_dcp_d_hisparse_constraint(
-        self,
-        remote_metadata: MooncakeTransferMetadataGroups,
-        layer_pairs_by_pp_rank: dict[int, list[tuple[int, int]]],
-    ) -> None:
-        """Ensure local kernel block size == remote kernel block size == Host Source page size."""
-        for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
-            pp_metadata: MooncakePPTransferMetadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
-            for local_index, remote_index in layer_pairs:
-                kv_cache_group = self.kv_cache_config.kv_cache_groups[self.group_indices[local_index]]
-                if not kv_cache_group.host_resident:
-                    continue
-                local_scale: int = self.block_size_scales[local_index][0]
-                if local_scale != 1:
-                    raise ValueError(
-                        "HiSparse DCP Pull requires local kernel block size == Host Source page size "
-                        f"(local_scale must be 1, got {local_scale})"
-                    )
-                host_source_page_size: int = self.kv_cache_specs[self.spec_indices[local_index]].block_size
-                remote_layer_block_size: int = pp_metadata.layer_block_sizes[remote_index]
-                remote_scale: int = pp_metadata.block_size_scales[remote_index][0]
-                # check remote_layer_block_size // remote_scale == host_source_page_size
-                if remote_scale <= 0 or remote_layer_block_size != host_source_page_size * remote_scale:
-                    raise ValueError(
-                        "HiSparse DCP Pull requires remote kernel block size "
-                        "(remote_layer_block_size / remote_scale) == Host Source page size "
-                        f"(remote_layer_block_size={remote_layer_block_size}, remote_scale={remote_scale}, "
-                        f"host_source_page_size={host_source_page_size})"
-                    )
-
     @override
-    def _build_remote_transfer_layout(
-        self,
-        remote_metadata: MooncakeTransferMetadataGroups,
-    ) -> tuple[
-        dict[int, dict[tuple[int, int], list[list[int]]]],
-        dict[int, list[tuple[int, int]]],
-    ]:
+    def _build_remote_transfer_layout(self, remote_metadata: MooncakeTransferMetadataGroups) -> MooncakePullMetadata:
         if self.pcp_size != 1:
             raise ValueError("HiSparse Pull requires D PCP=1")
         if remote_metadata.dcp_size > 1 and self.dcp_size != 1:
             raise ValueError("HiSparse Pull from a DCP producer requires D DCP=1")
+        return super()._build_remote_transfer_layout(remote_metadata)
 
-        layout = super()._build_remote_transfer_layout(remote_metadata)
-        if remote_metadata.dcp_size > 1:
-            _, layer_pairs_by_pp_rank = layout
-            self._check_p_dcp_d_hisparse_constraint(remote_metadata, layer_pairs_by_pp_rank)
-        return layout
+    @override
+    def _validate_block_mapping(self, key: PullBlockMapping, metadata: MooncakeTransferMetadataGroups) -> None:
+        if metadata.dcp_size > 1 and self.kv_cache_config.kv_cache_groups[key.local_group].host_resident:
+            if key.local_scale != 1:
+                raise ValueError(
+                    "HiSparse DCP Pull requires local kernel block size == Host Source page size "
+                    f"(local_scale must be 1, got {key.local_scale})"
+                )
+            page_size = self.kv_cache_specs[key.spec_index].block_size
+            if key.remote_scale <= 0 or key.remote_block_size != page_size * key.remote_scale:
+                raise ValueError(
+                    "HiSparse DCP Pull requires remote kernel block size "
+                    "(remote_layer_block_size / remote_scale) == Host Source page size "
+                    f"(remote_layer_block_size={key.remote_block_size}, remote_scale={key.remote_scale}, "
+                    f"host_source_page_size={page_size})"
+                )
+        super()._validate_block_mapping(key, metadata)
 
     @override
     def _append_spec_transfer_addresses(
         self,
-        spec_index: int,
+        group: PullLayerGroup,
         remote_pcp_rank: int,
         remote_tp_rank: int,
         remote_pcp_size: int,
         remote_tp_size: int,
-        remote_dcp_size: int,
-        transfer_entries_by_layer: dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
+        entries: PullEntries,
         remote_metadata: MooncakePPTransferMetadata,
         src_list: list[npt.NDArray[np.uint64]],
         dst_list: list[npt.NDArray[np.uint64]],
         length_list: list[npt.NDArray[np.uint64]],
     ) -> Callable[[], None] | None:
-        host_layers = {
-            pair: entries
-            for pair, entries in transfer_entries_by_layer.items()
-            if self.kv_cache_config.kv_cache_groups[self.group_indices[pair[0]]].host_resident
-        }
-        ordinary = {pair: entries for pair, entries in transfer_entries_by_layer.items() if pair not in host_layers}
-        if ordinary:
-            super()._append_spec_transfer_addresses(
-                spec_index,
+        group_index = self.group_indices[group.layer_pairs[0][0]]
+        if not self.kv_cache_config.kv_cache_groups[group_index].host_resident:
+            return super()._append_spec_transfer_addresses(
+                group,
                 remote_pcp_rank,
                 remote_tp_rank,
                 remote_pcp_size,
                 remote_tp_size,
-                remote_dcp_size,
-                ordinary,
+                entries,
                 remote_metadata,
                 src_list,
                 dst_list,
                 length_list,
             )
-        if not host_layers:
-            return None
 
         pages_to_reorder: dict[int, tuple[int, int, int]] = {}
-        spec = self.kv_cache_specs[spec_index]
+        spec = self.kv_cache_specs[group.spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-        for (local_index, remote_index), entries in host_layers.items():
+        for local_index, remote_index in group.layer_pairs:
             self._append_host_layer_reads(
                 spec,
                 local_index,

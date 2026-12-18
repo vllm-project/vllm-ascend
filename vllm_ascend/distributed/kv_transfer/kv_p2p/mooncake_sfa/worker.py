@@ -24,7 +24,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullConnectorWorker,
+    MooncakePullMetadata,
     MooncakePullRecvingThread,
+    PullEntries,
+    PullLayerGroup,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
@@ -53,74 +56,37 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         self._transfer_targets = staging_reader.get_transfer_targets(self.layer_names, self.kv_caches_base_addr)
 
     def _get_remote_metadata(self, *args):
-        metadata = super()._get_remote_metadata(*args)
+        layout = super()._get_remote_metadata(*args)
+        metadata = layout.remote
         if hasattr(self._sfa_host_kv, "append_prefill_reads") and (metadata.pcp_size != 1 or metadata.dcp_size != 1):
             raise ValueError("Mooncake V2 SFA PD hot/tail reads require a producer without context parallelism")
-        return metadata
+        return layout
 
-    def _submit_transfer_group(
+    def _submit_pull_bucket(
         self,
-        remote_engine_id: str,
-        remote_metadata: MooncakeTransferMetadataGroups,
+        layout: MooncakePullMetadata,
+        rank: tuple[int, int, int],
+        bucket: dict[PullLayerGroup, PullEntries],
+        request_ids: set[str],
         requests: dict[str, ReqMeta],
-        selection_index_offset: int = 0,
-    ) -> tuple[dict[Future[None], tuple[int, int, int, set[str]]], Exception | None]:
-        """Submit SFA buckets with request context retained by each task.
-
-        Keep submission bookkeeping aligned with the common implementation;
-        only SFA binds metadata needed for hot/tail reads to each bucket.
-        The inherited queue processors and Future tracking own completion.
-        """
-        transfer_block_ids_by_spec: dict[
-            str,
-            dict[
-                tuple[int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
-                list[tuple[int, list[int], list[int]]],
-            ],
-        ] = {}
-        future_to_task: dict[Future[None], tuple[int, int, int, set[str]]] = {}
-        submission_error: Exception | None = None
-        try:
-            # A queued task can outlive this queue item. Retain its own request
-            # mapping instead of borrowing mutable state from the receive loop.
-            run_bucket = partial(self._execute_tp_transfer_bucket, requests=dict(requests))
-            tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
-            layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
-            for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
-                pp_metadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
-                transfer_block_buckets, request_ids_by_remote_rank = self._build_transfer_block_buckets(
-                    pp_metadata,
-                    layer_pairs,
-                    tp_rank_groups_by_pp_rank[remote_pp_rank],
-                    remote_metadata.pcp_size,
-                    remote_metadata.dcp_size,
-                    requests,
-                    transfer_block_ids_by_spec,
-                    selection_index_offset=selection_index_offset,
-                )
-                for (remote_pcp_rank, remote_tp_rank), transfer_entries_by_spec in transfer_block_buckets.items():
-                    request_ids = request_ids_by_remote_rank[(remote_pcp_rank, remote_tp_rank)]
-                    future = self.executor.submit(
-                        run_bucket,
-                        remote_pp_rank,
-                        remote_pcp_rank,
-                        remote_tp_rank,
-                        remote_metadata.pcp_size,
-                        remote_metadata.tp_size,
-                        remote_metadata.dcp_size,
-                        pp_metadata,
-                        transfer_entries_by_spec,
-                    )
-                    future_to_task[future] = (
-                        remote_pp_rank,
-                        remote_pcp_rank,
-                        remote_tp_rank,
-                        request_ids,
-                    )
-        except Exception as exc:
-            submission_error = exc
-
-        return future_to_task, submission_error
+    ) -> Future[None]:
+        # Staging targets are indexed by the original spec and layer. Retain
+        # the request context while the task waits for hot/tail reads.
+        by_spec: dict[int, dict[tuple[int, int], PullEntries]] = {}
+        for group, entries in bucket.items():
+            for pair in group.layer_pairs:
+                by_spec.setdefault(self.spec_indices[pair[0]], {})[pair] = entries
+        run_bucket = partial(self._execute_tp_transfer_bucket, requests=dict(requests))
+        remote = layout.remote
+        return self.executor.submit(
+            run_bucket,
+            *rank,
+            remote.pcp_size,
+            remote.tp_size,
+            remote.dcp_size,
+            remote.metadata_by_pp_rank[rank[0]],
+            by_spec,
+        )
 
     def _wait_for_pending_landing(self) -> None:
         while True:
@@ -315,54 +281,16 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
             raise NotImplementedError(f"Mooncake transfer address calculation does not support {type(spec).__name__}")
 
-        first_local_layer_index, first_remote_layer_index = next(iter(transfer_entries_by_layer))
-        local_num_heads = self.block_shapes[first_local_layer_index][0][0]
-        remote_num_heads = remote_metadata.block_shapes[first_remote_layer_index][0][0]
-        local_attention_dcp_size, remote_attention_dcp_size = self._get_attention_dcp_sizes(
-            spec, first_remote_layer_index, remote_metadata
-        )
-        total_num_kv_heads = self._infer_total_num_kv_heads(
-            local_num_kv_heads=local_num_heads,
-            remote_num_kv_heads=remote_num_heads,
-            local_pcp_size=self.pcp_size,
-            remote_pcp_size=remote_pcp_size,
-            remote_tp_size=remote_tp_size,
-            local_dcp_size=local_attention_dcp_size,
-            remote_dcp_size=remote_attention_dcp_size,
-            fixed_total_num_kv_heads=None,
-        )
-        local_dcp_tp_size = 1 if local_attention_dcp_size == 1 else local_attention_dcp_size // self.pcp_size
-        remote_dcp_tp_size = 1 if remote_attention_dcp_size == 1 else remote_attention_dcp_size // remote_pcp_size
-        local_head_tp_size = self.tp_size // local_dcp_tp_size
-        remote_head_tp_size = remote_tp_size // remote_dcp_tp_size
-        local_head_tp_rank = self.tp_rank // local_dcp_tp_size
-        remote_head_tp_rank = remote_tp_rank // remote_dcp_tp_size
-        local_head_start, local_head_end = self._get_head_interval(
-            local_head_tp_rank, local_head_tp_size, total_num_kv_heads
-        )
-        remote_head_start, remote_head_end = self._get_head_interval(
-            remote_head_tp_rank, remote_head_tp_size, total_num_kv_heads
-        )
-        transfer_head_start = max(local_head_start, remote_head_start)
-        transfer_head_end = min(local_head_end, remote_head_end)
-        if transfer_head_start >= transfer_head_end:
-            raise ValueError(
-                f"Mooncake found no head overlap for local TP {self.tp_rank} and remote TP {remote_tp_rank}"
+        local_num_heads, remote_num_heads, local_head_offset, remote_head_offset, num_transfer_heads = (
+            self._get_transfer_head_slice(
+                spec_index,
+                next(iter(transfer_entries_by_layer)),
+                remote_metadata,
+                remote_pcp_size,
+                remote_tp_size,
+                remote_tp_rank,
             )
-        if local_head_end - local_head_start != local_num_heads:
-            raise ValueError(
-                f"Mooncake local HND head shape does not match inferred topology for spec {spec_index}: "
-                f"shape={local_num_heads}, interval={local_head_end - local_head_start}"
-            )
-        if remote_head_end - remote_head_start != remote_num_heads:
-            raise ValueError(
-                f"Mooncake remote HND head shape does not match inferred topology for spec {spec_index}: "
-                f"shape={remote_num_heads}, interval={remote_head_end - remote_head_start}"
-            )
-
-        local_head_offset = transfer_head_start - local_head_start
-        remote_head_offset = transfer_head_start - remote_head_start
-        num_transfer_heads = transfer_head_end - transfer_head_start
+        )
         for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
             local_base_addrs = self.kv_caches_base_addr[local_layer_index]
             remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]

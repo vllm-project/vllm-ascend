@@ -3,6 +3,7 @@
 
 import ast
 import math
+from collections import namedtuple
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,21 +126,24 @@ def worker():
         "MooncakePullRecvingThread",
         {
             "_get_attention_dcp_sizes",
-            "_get_layer_remote_tp_rank_groups",
+            "_get_rank_layout",
+            "_get_remote_tp_rank_groups",
             "_infer_total_num_kv_heads",
             "_get_attention_remote_tp_rank_groups",
             "_get_head_interval",
             "_compute_group_block_ids",
             "_expand_block_ids",
-            "_select_remote_tp_rank",
         },
         dependencies={
+            "_RankLayout": namedtuple("RankLayout", "local_dcp remote_dcp total_heads tp_replicated", defaults=[False]),
             "worker_rank_to_dcp_rank": single_pcp_dcp_rank,
             "get_spec_dcp_size": load_helper("utils.py", "get_spec_dcp_size"),
             "get_spec_dcp_rank": load_helper("utils.py", "get_spec_dcp_rank"),
         },
     )
     worker = cls()
+    worker.layer_names = ["layer"]
+    worker._get_layer_kv_heads = lambda _: None
     worker.tp_size = 4
     worker.tp_rank = 0
     worker.pcp_size = 1
@@ -179,14 +183,12 @@ def test_routing_and_block_mapping_follow_layout(
     spec = FullAttentionSpec(dcp_sharded=local_sharded)
     worker.block_shapes = [[(local_heads, 16, 4)]]
     remote = SimpleNamespace(layer_dcp_sizes=[2 if remote_sharded else 1], block_shapes=[[(remote_heads, 16, 4)]])
-    groups = worker._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, 4, 2)
+    groups = worker._get_remote_tp_rank_groups(worker._get_rank_layout(0, 0, spec, remote, 1, 4), 1, 4)
     assert groups == expected
     local_size, remote_size = worker._get_attention_dcp_sizes(spec, 0, remote)
     result = worker._compute_group_block_ids(
         "request",
-        groups,
         remote_size,
-        0,
         16,
         16,
         [10, 11],
@@ -198,10 +200,10 @@ def test_routing_and_block_mapping_follow_layout(
         1,
         1,
         spec,
-        0,
         remote_interleave_size=16,
         local_dcp_size=local_size,
     )
+    result = [(ranks[shard], local, peer) for ranks in groups for shard, local, peer in result]
     if local_sharded and not remote_sharded:
         assert result == [(0, [10, 11], [20, 22]), (1, [10, 11], [20, 22])]
     elif remote_sharded and not local_sharded:

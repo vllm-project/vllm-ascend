@@ -22,7 +22,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker, PullLayerGroup
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
     LayerTransferBatch,
     LayerTransferRequest,
@@ -165,7 +165,9 @@ def test_pull_coalesces_only_byte_contiguous_host_pages(local_stride, remote_str
     sizes: list[npt.NDArray[np.uint64]] = []
     entries = [("r1", [1, 2, 4, 5], [3, 4, 5, 7]), ("r2", [6], [8])]
 
-    after_read = thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): entries}, remote, local, peer, sizes)
+    after_read = thread._append_spec_transfer_addresses(
+        PullLayerGroup(0, [(0, 0)]), 0, 0, 1, 2, entries, remote, local, peer, sizes
+    )
 
     assert after_read is None
     local_addrs, peer_addrs, lengths = _flatten_chunks(local, peer, sizes)
@@ -193,7 +195,7 @@ def test_pull_coalesces_matching_descending_host_pages():
     sizes: list[npt.NDArray[np.uint64]] = []
     entries = [("r", [5, 4, 3, 8, 9, 11, 10], [12, 11, 10, 18, 19, 25, 26])]
 
-    thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): entries}, remote, local, peer, sizes)
+    thread._append_spec_transfer_addresses(PullLayerGroup(0, [(0, 0)]), 0, 0, 1, 2, entries, remote, local, peer, sizes)
 
     assert list(zip(*_flatten_chunks(local, peer, sizes), strict=True)) == [
         (118, 1060, 18),
@@ -209,7 +211,7 @@ def test_pull_reads_split_mla_components_into_one_host_page():
     peer: list[npt.NDArray[np.uint64]] = []
     sizes: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(
-        0, 0, 0, 1, 2, 1, {(0, 0): [("r", [1, 3], [1, 4])]}, remote, local, peer, sizes
+        PullLayerGroup(0, [(0, 0)]), 0, 0, 1, 2, [("r", [1, 3], [1, 4])], remote, local, peer, sizes
     )
     assert _flatten_chunks(local, peer, sizes) == ([106, 110, 118, 122], [1004, 2002, 1016, 2008], [4, 2, 4, 2])
 
@@ -258,7 +260,9 @@ def test_pull_reorders_split_mla_page_before_bucket_completes(api_mode, tokens, 
         NS(batch_transfer_sync_read_arrays=read) if api_mode == "arrays" else NS(batch_transfer_sync_read=read)
     )
     blocks = [0, 1, 0] if duplicate_page else [0, 1]
-    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 2, 1, remote, {0: {(0, 0): [("req", blocks, blocks)]}})
+    thread._execute_pull_bucket(
+        0, 0, 0, 1, 2, {"req"}, remote, {PullLayerGroup(0, [(0, 0)]): [("req", blocks, blocks)]}
+    )
     expected = b"".join(
         nope_data[page * nope_page_bytes + token * nope_bytes : page * nope_page_bytes + (token + 1) * nope_bytes]
         + rope_data[page * rope_page_bytes + token * rope_bytes : page * rope_page_bytes + (token + 1) * rope_bytes]
@@ -279,7 +283,7 @@ def test_pull_reads_one_descriptor_per_packed_mla_page():
     peer: list[npt.NDArray[np.uint64]] = []
     sizes: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(
-        0, 0, 0, 1, 2, 1, {(0, 0): [("r", [1, 3], [2, 5])]}, remote, local, peer, sizes
+        PullLayerGroup(0, [(0, 0)]), 0, 0, 1, 2, [("r", [1, 3], [2, 5])], remote, local, peer, sizes
     )
 
     assert _flatten_chunks(local, peer, sizes) == ([108, 124], [1020, 1050], [6, 6])
@@ -309,7 +313,9 @@ def test_pull_uses_selected_prefill_pcp_rank():
     local: list[npt.NDArray[np.uint64]] = []
     peer: list[npt.NDArray[np.uint64]] = []
     sizes: list[npt.NDArray[np.uint64]] = []
-    thread._append_spec_transfer_addresses(0, 1, 0, 2, 2, 1, {(0, 0): [("r", [1], [1])]}, remote, local, peer, sizes)
+    thread._append_spec_transfer_addresses(
+        PullLayerGroup(0, [(0, 0)]), 1, 0, 2, 2, [("r", [1], [1])], remote, local, peer, sizes
+    )
     assert _flatten_chunks(local, peer, sizes) == ([106, 110], [3004, 4002], [4, 2])
 
 
@@ -317,7 +323,9 @@ def test_pull_rejects_different_component_sizes():
     thread, remote = pull_layout()
     remote.block_lens = [[4, 4]]
     with pytest.raises(ValueError, match="component sizes"):
-        thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): [("r", [1], [1])]}, remote, [], [], [])
+        thread._append_spec_transfer_addresses(
+            PullLayerGroup(0, [(0, 0)]), 0, 0, 1, 2, [("r", [1], [1])], remote, [], [], []
+        )
 
 
 @pytest.mark.parametrize(
@@ -411,7 +419,9 @@ def test_pull_unpacks_flat_component_major_mla_slot():
     local: list[npt.NDArray[np.uint64]] = []
     peer: list[npt.NDArray[np.uint64]] = []
     sizes: list[npt.NDArray[np.uint64]] = []
-    thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): [("r", [1], [1])]}, remote, local, peer, sizes)
+    thread._append_spec_transfer_addresses(
+        PullLayerGroup(0, [(0, 0)]), 0, 0, 1, 2, [("r", [1], [1])], remote, local, peer, sizes
+    )
     assert _flatten_chunks(local, peer, sizes) == ([106, 110], [1006, 1010], [4, 2])
 
 
