@@ -873,36 +873,48 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # its logical hash boundary. Never slice a head-major page by bytes.
         if current_event is not None:
             current_event.synchronize()
-        boundary_values = {}
+        boundary_values: dict[str, tuple[int, list[int], list[int]]] = {}
         assert req_meta.boundary_puts is not None
-        for group, block, boundary in req_meta.boundary_puts:
+        for group_id, block, boundary in req_meta.boundary_puts:
             if block <= 0 or boundary <= 0 or boundary % self.token_database.hash_block_size:
                 raise ValueError("Invalid Core boundary-state handoff")
             index = boundary // self.token_database.hash_block_size - 1
             if index >= len(req_meta.block_hashes):
                 raise ValueError("Boundary state has no committed hash")
-            key = self.token_database._get_key_prefix(group) + block_hash_to_str(req_meta.block_hashes[index])
-            page = self._get_block_size(group)
-            addrs, sizes, _ = self._prepare_value(0, page, [], kv_cache_group_id=group, block_id=block)
+            key = self.token_database._get_key_prefix(group_id) + block_hash_to_str(req_meta.block_hashes[index])
+            page = self._get_block_size(group_id)
+            addrs, sizes, _ = self._prepare_value(0, page, [], kv_cache_group_id=group_id, block_id=block)
             if not addrs or len(addrs) != len(sizes):
                 raise ValueError("Boundary state has no transferable buffers")
-            boundary_values[key] = (addrs, sizes)
+            boundary_values[key] = (group_id, addrs, sizes)
         keys = list(boundary_values)
-        missing_indices = self._get_missing_indices(keys)
-        if not missing_indices:
-            return True
-        keys = [keys[index] for index in missing_indices]
-        adds = [boundary_values[key][0] for key in keys]
-        sizes = [boundary_values[key][1] for key in keys]
-        # Boundary keys belong to the same conversation as normal saves,
-        # so keep session affinity for their placement as well.
-        session_ids = [req_meta.affinity_session_id] * len(keys)
-        result = self.m_store.put(keys, adds, sizes, session_ids)
-        if isinstance(result, list):
-            if len(result) != len(keys) or not all(result):
+
+        # Keep a single batch without a memory location for device-only stores.
+        batches: dict[MemoryLocation | None, list[str]] = {}
+        for index in self._get_missing_indices(keys):
+            key = keys[index]
+            location = None
+            if self.host_memory_group_ids:
+                group_id, _, _ = boundary_values[key]
+                location = MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
+            batches.setdefault(location, []).append(key)
+
+        for location, batch_keys in batches.items():
+            batch_addrs = [boundary_values[key][1] for key in batch_keys]
+            batch_sizes = [boundary_values[key][2] for key in batch_keys]
+
+            session_ids = [req_meta.affinity_session_id] * len(batch_keys)
+            if location is None:
+                result = self.m_store.put(batch_keys, batch_addrs, batch_sizes, session_ids)
+            else:
+                result = self.m_store.put(batch_keys, batch_addrs, batch_sizes, session_ids, memory_location=location)
+                if result is None:
+                    return False
+            if isinstance(result, list):
+                if len(result) != len(batch_keys) or not all(result):
+                    return False
+            elif result is False:
                 return False
-        elif result is False:
-            return False
         return True
 
     def _build_cpu_stored_events(

@@ -1,0 +1,8 @@
+pr: 24068
+entries:
+  - category: feature
+    text: >-
+      Colocated HiSparse can reuse prefixes through experimental Mooncake Store
+      transfers over HIXL ub_ctp. AscendStore uses the existing Host and Device
+      buffers directly. Use an isolated DDR pool because a timed-out PUT can
+      corrupt another object if its destination is reused.

@@ -20,7 +20,15 @@ class MooncakeMemFabricBackend(MooncakeBackend):
     direct_registration_alignment = DEVICE_BUFFER_ALIGNMENT
     layerwise_data_plane = None
 
-    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
+    @classmethod
+    def validate_hisparse_colocated_config(cls) -> None:
+        # MemFabric does not use the HIXL configuration validated by MooncakeBackend.
+        raise ValueError(
+            "HiSparse with mooncake_memfabric is disabled because a timed-out PUT can overwrite "
+            "another pool object (kvcache-ai/Mooncake#4491)."
+        )
+
+    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None, *, use_hisparse: bool) -> None:
         # Store setup sets the engine role that selects MF_STORE_PROTOCOL.
         self._use_store_independent_te = True
         self._use_fabric_mem = False
@@ -111,4 +119,4 @@ class MooncakeMemFabricBackend(MooncakeBackend):
 
     def get(self, keys, addrs, sizes, *, memory_location: MemoryLocation | None = None) -> list[int]:
         values = self._transfer(keys, addrs, sizes, put=False)
-        return [0 if size == sum(parts) else -1 for size, parts in zip(values, sizes)]
+        return self._validate_get_results(zip(values, sizes, strict=False))

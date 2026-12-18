@@ -45,13 +45,10 @@ def test_pool_closes_store_only_after_transfers_exit(alive):
 
 
 def test_normal_shutdown_does_not_native_close_mooncake_store():
-    backend_tree = ast.parse((ROOT / BACKEND).read_text())
-    backend = next(
-        node for node in backend_tree.body if isinstance(node, ast.ClassDef) and node.name == "MooncakeBackend"
-    )
-    backend_methods = {node.name for node in backend.body if isinstance(node, ast.FunctionDef)}
-    assert "release_for_recovery" in backend_methods
-    assert "close" not in backend_methods
+    close = load_method(BACKEND, "MooncakeBackend", "close")
+    backend = NS(store=Mock(), _has_host_buffers=False)
+    close(backend)
+    backend.store.close.assert_not_called()
 
     base_tree = ast.parse((ROOT / BASE).read_text())
     base = next(node for node in base_tree.body if isinstance(node, ast.ClassDef) and node.name == "Backend")
@@ -70,7 +67,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     backend = NS(
         store=calls.store,
         _store_init_lock=threading.Lock(),
-        _device_regions={100: 20},
+        _registered_regions={100: 20},
         _released_regions={100},
     )
     calls.store.close.return_value = None
@@ -104,7 +101,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
         )
         if name.startswith("release"):
             regions = method([pool, pd], 1)
-            assert not backend._device_regions and not backend._released_regions
+            assert not backend._registered_regions and not backend._released_regions
         else:
             method(NS(), [pool, pd], regions)
     assert backend.store.engine is manager.transfer_engine

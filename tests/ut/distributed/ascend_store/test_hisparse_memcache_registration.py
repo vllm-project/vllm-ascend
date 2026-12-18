@@ -713,15 +713,9 @@ def test_hisparse_rejects_partial_chunk_saves():
         AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
 
 
-@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
-@pytest.mark.parametrize(
-    ("extra_config", "error"),
-    [
-        pytest.param({}, r"timed-out PUT.*backend=memcache.*host_tcp", id="default-mooncake"),
-        pytest.param({"backend": "yuanrong"}, "does not support mixed Host/Device bulk transfers", id="yuanrong"),
-    ],
-)
-def test_hisparse_rejects_incompatible_backend_before_creating_pool(role, extra_config, error):
+@pytest.fixture
+def hisparse_pool(request):
+    extra_config = request.param
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(rank=1),
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True)),
@@ -736,8 +730,67 @@ def test_hisparse_rejects_incompatible_backend_before_creating_pool(role, extra_
     with (
         patch(f"{module}.create_kv_pool_scheduler") as scheduler,
         patch(f"{module}.create_kv_pool_worker") as worker,
-        pytest.raises(ValueError, match=error),
     ):
+        yield config, cache, scheduler, worker
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize("hisparse_pool", [{}, {"backend": "mooncake"}], indirect=True, ids=["default", "explicit"])
+def test_hisparse_accepts_mooncake_ub_ctp(role, hisparse_pool, monkeypatch):
+    monkeypatch.setenv(
+        "ASCEND_GLOBAL_RESOURCE_CONFIG",
+        '{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub_ctp"}',
+    )
+    config, cache, scheduler, worker = hisparse_pool
+    with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.logger") as log:
+        connector = AscendStoreConnector(config, role, cache)
+    log.warning.assert_not_called()
+    assert connector.backend_name == "mooncake"
+    if role == KVConnectorRole.SCHEDULER:
+        assert connector.connector_scheduler is scheduler.return_value
+        worker.assert_not_called()
+    else:
+        assert connector.connector_worker is worker.return_value
+        scheduler.assert_not_called()
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize("hisparse_pool", [{}], indirect=True)
+@pytest.mark.parametrize(
+    "resources",
+    [
+        None,
+        "[]",
+        '{"comm_resource_config.link_priority":"PEER2PEER"}',
+        '{"comm_resource_config.protocol_desc":"ub_ctp"}',
+        '{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub"}',
+    ],
+)
+def test_hisparse_warns_on_other_mooncake_transports(role, hisparse_pool, resources, monkeypatch):
+    if resources is None:
+        monkeypatch.delenv("ASCEND_GLOBAL_RESOURCE_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", resources)
+    config, cache, scheduler, worker = hisparse_pool
+    with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.logger") as log:
+        AscendStoreConnector(config, role, cache)
+    log.warning.assert_called_once()
+    assert "PEER2PEER and ub_ctp" in log.warning.call_args.args[0]
+    (scheduler if role == KVConnectorRole.SCHEDULER else worker).assert_called_once()
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize(
+    ("hisparse_pool", "error"),
+    [
+        pytest.param({"backend": "mooncake_memfabric"}, "timed-out PUT", id="direct-memfabric"),
+        pytest.param({"backend": "yuanrong"}, "does not support mixed Host/Device bulk transfers", id="yuanrong"),
+    ],
+    indirect=["hisparse_pool"],
+)
+def test_hisparse_rejects_incompatible_backend_before_creating_pool(role, hisparse_pool, error):
+    config, cache, scheduler, worker = hisparse_pool
+    with pytest.raises(ValueError, match=error):
         AscendStoreConnector(config, role, cache)
     scheduler.assert_not_called()
     worker.assert_not_called()
