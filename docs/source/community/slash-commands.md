@@ -333,9 +333,10 @@ opens from the `submitter-dev` fork. The command only acts on the PR it is
 commented on, and refuses personal `main2main` PRs whose author is not
 `submitter-dev`.
 
-**Permission:** the PR author, a user listed in the repository variable
+**Permission:** a user listed in the repository variable
 `MAIN2MAIN_OPERATORS` (ask a repository admin to be added), or a user with
-triage+ permission.
+triage+ permission. The PR author has no exception — eligible PRs are authored
+by the `submitter-dev` flow account, which never comments.
 
 **Usage:**
 
@@ -603,7 +604,7 @@ use the general dispatcher flow:
 | `/review restart` / `/review clean` / `/review stop` | Users with triage+ permission only (requires `ai-review` label) |
 | `/pr cherry-pick` | PR author, or users with triage+ permission on the repository |
 | `/pr revert` | PR author, or users with triage+ permission on the repository |
-| `/pr main2main` | PR author, users listed in `MAIN2MAIN_OPERATORS`, or users with triage+ permission on the repository |
+| `/pr main2main` | Users listed in `MAIN2MAIN_OPERATORS` or users with triage+ permission on the repository (no PR-author exception) |
 | `/issue wait-feedback` | Allowlisted users only (a fixed list in the handler workflow, not repository roles) |
 
 Commands that require a repository role verify it via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).
