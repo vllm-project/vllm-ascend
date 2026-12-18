@@ -31,7 +31,7 @@ The following model weights are available:
 |  Weight Version                              | Hardware Requirements | Download Links |
 |----------------------------------------------|-----------------------|----------------|
 | `Qwen3.8-27B` (BF16 version)                 | 1 950DT Products (96GB × 8) node or 1 950PR Products (128GB × 8) node or 1 Atlas 800I A3 (64GB × 16) node <br>or 1 Atlas 800I A2 (64GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B) |
-| `Qwen3.8-27B-w8a8` (Quantized version)       | 1 950PR Products (128GB × 8) node or 1 Atlas 800I A3 (64GB × 16) node or 1 Atlas 800I A2 (64GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) |
+| `Qwen3.8-27B-w8a8` (Quantized version)       | 1 Atlas 800I A3 (64GB × 16) node or 1 Atlas 800I A2 (64GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) |
 | `Qwen3.8-27B-w8a8c8` (Quantized version)     | 1 Atlas 800I A3 (64GB × 16) node or 1 Atlas 800I A2 (64GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8) |
 | `Qwen3.8-27B-w8a8-mxfp8-mtp` (Quantized version) | 1 950DT Products (96GB × 8) node or 1 950PR Products (128GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8-mtp) |
 | `Qwen3.8-27B-w8a8c8-mxfp8` (Quantized version) | 1 950DT Products (96GB × 8) node or 1 950PR Products (128GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) |
@@ -232,12 +232,12 @@ Before starting the service:
 
 === "950PR Products"
 
-    The following example is for 950PR Products. On 950PR Products, `Qwen3.8-27B-w8a8` is the current recommended weight; switch to `Qwen3.8-27B-w8a8-mxfp8-mtp` later after further optimization.
+    The following example is for 950PR Products. It uses the same W8A8C8 MXFP8 configuration (`Qwen3.8-27B-w8a8c8-mxfp8` with `--kv-cache-dtype mxfp8`) as the 950DT example, on a single NPU.
 
     ```bash
     #!/bin/sh
-    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
-    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
+    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) or a local directory path
+    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=512
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -250,6 +250,7 @@ Before starting the service:
         --port 8000 \
         --data-parallel-size 1 \
         --tensor-parallel-size 1 \
+        --kv-cache-dtype mxfp8 \
         --served-model-name qwen3.8 \
         --max-num-seqs 32 \
         --max-model-len 262144 \
@@ -276,6 +277,8 @@ Before starting the service:
         - Generally, if `--max-num-batched-tokens` is set to a larger value, the overall latency will be lower, but the pressure on HBM memory (activation value usage) will be greater.
     - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv cache size. During the warm-up phase (referred to as profile run in vLLM), vLLM records the peak HBM memory usage during an inference process with an input size of `--max-num-batched-tokens`. The available kv cache size is then calculated as: `--gpu-memory-utilization` * HBM size - peak HBM memory usage. Therefore, the larger the value of `--gpu-memory-utilization`, the more kv cache can be used. However, since the HBM memory usage during the warm-up phase may differ from that during actual inference (e.g., due to uneven EP load), setting `--gpu-memory-utilization` too high may lead to OOM (Out of Memory) issues during actual inference. The default value is `0.9`.
     - The ModelSlim quantization of the weight is detected automatically from the checkpoint; explicitly passing `--quantization ascend` is not required.
+    - `--kv-cache-dtype mxfp8` enables the C8 (MXFP8 KV cache) and is required by the `Qwen3.8-27B-w8a8c8-mxfp8` weights. It stores the KV cache of the full-attention layers as FP8 (E4M3) with E8M0 scales, and runs the full-attention layers on the dedicated QFA (quant flash attention) kernel. The W8A8C8 weights bring performance gains in long-sequence scenarios. With this option, `--block-size` must be a multiple of `512` (it defaults to `512` if unset).
+    - For short-sequence scenarios (e.g., 16k input length), the W8A8 weights (e.g., `Qwen3.8-27B-w8a8-mxfp8-mtp`) are recommended instead. When serving a W8A8 weight, remove `--kv-cache-dtype mxfp8` from the startup command. Note that the MXFP8 KV cache (`--kv-cache-dtype mxfp8`) is only supported on 950PR&950DT Products; on Atlas 800I A3 / Atlas 800I A2, use the INT8 KV cache (`--kv-cache-dtype int8`) with the `Qwen3.8-27B-w8a8c8` weight instead.
     - Prefix caching is enabled by default; disable it with `--no-enable-prefix-caching`. For workloads with long shared prefixes, finer-grained hybrid prefix matching can be enabled with `--prefix-match-unit 16`. The match unit must divide every KV cache group's block size. A smaller unit can reuse more of a partial physical page, at the cost of additional hash metadata, copy-on-write operations, and an extra prefill split at the final matching boundary.
     - `--speculative-config` enables the MTP head shipped with `Qwen3.8-27B` via the `mtp` method; earlier releases spelled this method `qwen3_5_mtp`.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
