@@ -36,3 +36,5 @@ class MoeRouterInput:
     mc2_mask: torch.Tensor | None
     apply_router_weight_on_input: bool
     pertoken_scale: torch.Tensor | None = None
+    # Layer-level eligibility. AllGather also checks the runtime routing shape.
+    allow_key_value_groups: bool = False
