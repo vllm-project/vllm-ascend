@@ -1,0 +1,60 @@
+# GDN prefill workspace reuse on Ascend A5
+
+For non-speculative TP1 inference, the GDN prefill implementation can reuse
+temporary buffers across layers of the same batch. It refreshes the gate,
+beta and recurrent inputs for each layer. The optimization is disabled by
+default and does not require a vLLM Core patch.
+
+## Check the operator package
+
+Use a matching A5 FLA wheel and OPP installer built for your CANN environment.
+FP32 export requires a CHUNK32 implementation that advertises
+`fp32_checkpoint_chunk_sizes` containing 32 and accepts `checkpoint_offsets`
+and `checkpoint_state`. Install the two artifacts into the same container
+before starting a new server process. With an image that provides
+`fla_npu_opp_manage`, run the following commands from the verified package directory.
+
+```bash
+sha256sum -c SHA256SUMS
+python3 -m fla_npu_opp_manage --overlay --source ./flash_linear_attention_npu_a5-*.whl
+python3 -m fla_npu_opp_manage --overlay --source ./fla_npu_linux-aarch64.run
+python3 - <<'PY'
+import torch
+from vllm_ascend.attention.gdn import (
+    _fla_prefill_exports_checkpoints,
+    _get_fla_gdn_prefill_op,
+)
+assert _fla_prefill_exports_checkpoints(_get_fla_gdn_prefill_op(), torch.float32)
+PY
+```
+
+Use exactly one wheel in that directory. Check that the final combination
+is active. Installing the wheel alone can leave the overlay pending.
+
+## Enable the path
+
+Keep the model's SSM dtype by omitting the SSM cache dtype override.
+For example, use the following flags with a model configured for FP32 SSM.
+
+```bash
+VLLM_ASCEND_GDN_PREFILL_REUSE=1 vllm serve "$MODEL" \
+    --tensor-parallel-size 1 \
+    --enable-prefix-caching --prefix-match-unit 32 \
+    --additional-config '{"gdn_internal_prefill_checkpoints":true}'
+```
+
+Merge the additional configuration with any existing options. The specialization
+requires BF16 activations, 16 key heads, 32 value heads, head dimension 128,
+aligned Mamba caching and a compatible FLA operator. Disable speculative
+decoding, prefill context parallelism and microbatching for this setup.
+
+BF16 SSM uses chunk intermediates. FP32 SSM uses the fused FP32 snapshot
+output for internal boundaries and the final recurrent state for sequence-end
+boundaries. A batch without checkpoint targets does not request snapshots.
+The active state is still updated. Incompatible operators retain the regular
+dispatch and alignment checks. They cannot enable this FP32 specialization
+by casting BF16 intermediates.
+
+After a prefill with an interior target, verify the log entry
+`GDN prefill reuse with FLA snapshot`. For FP32, the cache, initial state,
+snapshot and final state should all report `torch.float32`.
