@@ -12,6 +12,7 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp import (  # type: ignore[impo
     MistralGDPAttention,
     _expand_householder_updates,
 )
+
 from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
