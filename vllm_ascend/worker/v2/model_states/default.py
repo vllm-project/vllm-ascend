@@ -258,10 +258,18 @@ class AscendModelState(DefaultModelState):
         compilation = self.vllm_config.compilation_config
         parallel = self.vllm_config.parallel_config
         model = getattr(self, "model", None)
-        engram_uncapturable = (
-            bool(getattr(model, "has_engram", False))
-            and not getattr(model, "can_capture_engram_producer", lambda: False)()
-        )
+        # The state holds the outer CausalLM wrapper; `has_engram` and
+        # `can_capture_engram_producer` live on its inner model. The wrapper only
+        # exposes `supports_engram_graph_producer`, which is also False when
+        # Engram is absent, so read the inner model's attributes.
+        inner_model = getattr(model, "model", model)
+        has_engram = bool(getattr(inner_model, "has_engram", False))
+        can_capture_engram = getattr(inner_model, "can_capture_engram_producer", None)
+        if can_capture_engram is not None:
+            engram_capturable = bool(can_capture_engram())
+        else:
+            engram_capturable = bool(getattr(model, "supports_engram_graph_producer", False))
+        engram_uncapturable = has_engram and not engram_capturable
         max_capture = getattr(compilation, "max_cudagraph_capture_size", 0)
         configured_replay = getattr(compilation, "decoder_replay_cudagraph_capture_sizes", None)
         if configured_replay:

@@ -507,17 +507,27 @@ def test_trim_threshold_gate_expert_parallel_checks_selected_comm_method(monkeyp
 def test_trim_threshold_gate_requires_capturable_engram_lookups(capturable, expected):
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
-    state = _gate_state(
-        model=SimpleNamespace(
-            has_engram=True,
-            can_capture_engram_producer=lambda: capturable,
-        )
-    )
+    inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
+    state = _gate_state(model=SimpleNamespace(model=inner))
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     AscendModelState._initialize_replay_trim_threshold(state, layers)
 
     assert layers.trim_threshold == expected
+
+
+def test_trim_threshold_gate_reads_engram_state_from_the_inner_model():
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    # The outer CausalLM wrapper has no `has_engram` attribute; a missing read
+    # would silently treat an uncapturable Engram producer as capturable.
+    inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: False)
+    state = _gate_state(model=SimpleNamespace(model=inner, supports_engram_graph_producer=False))
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold is None
 
 
 @pytest.mark.parametrize(("dp_size", "expected"), [(1, 768), (2, None)])
