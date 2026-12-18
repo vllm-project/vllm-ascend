@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
+from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.worker.v2 import aclgraph_recapture as recapture_mod
@@ -888,3 +889,107 @@ def test_updatable_graph_reset_clears_metadata_and_calls_base_reset():
     assert graph.provider_sizes == {}
     assert graph.capture_resources == {}
     mock_super_reset.assert_called_once_with()
+
+
+def test_recapture_composite_dmtp_speculator_full_and_speculator_only():
+    """Composite speculators (e.g., DMTP native AR + DFlash tail) traverse recursively."""
+    h = _build_harness(num_spec_tokens_for_verification=7, updatable_graphs=True)
+
+    class _StubSpeculator(BaseSpeculator):
+        def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+            pass
+
+        def propose(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+    class _CompositeNative(_StubSpeculator):
+        def __init__(self) -> None:
+            self.num_speculative_steps = 1
+            self.prefill_cudagraph_manager = _TestAscendSpecManager(
+                mode=CUDAGraphMode.FULL_DECODE_ONLY,
+                descs=[_make_desc(8), _make_desc(4)],
+                pool=h.old_pool,
+                captured=True,
+                events=h.events,
+                event_prefix="native_prefill_",
+                updatable_graphs=True,
+            )
+            # 1-token first drafter does not capture decode_cudagraph_manager even when K=7.
+            self.decode_cudagraph_manager = _TestAscendSpecManager(
+                mode=CUDAGraphMode.FULL_DECODE_ONLY,
+                descs=[_make_desc(4)],
+                pool=h.old_pool,
+                captured=False,
+                events=h.events,
+                event_prefix="native_decode_",
+                updatable_graphs=True,
+            )
+
+        def capture(self) -> None:
+            self.prefill_cudagraph_manager.populate_fresh_graphs()
+
+    class _CompositeTail(_StubSpeculator):
+        def __init__(self) -> None:
+            self.draft_graph_replay_metadata = {"stale": True}
+            self.cudagraph_manager = _TestDFlashManager(
+                speculator=self,
+                mode=CUDAGraphMode.FULL_DECODE_ONLY,
+                descs=[_make_desc(16), _make_desc(8)],
+                pool=h.old_pool,
+                captured=True,
+                events=h.events,
+                event_prefix="tail_",
+                updatable_graphs=True,
+            )
+
+        def capture(self) -> None:
+            self.cudagraph_manager.populate_fresh_graphs()
+
+    class _CompositeDMTP(_StubSpeculator):
+        def __init__(self) -> None:
+            self.native = _CompositeNative()
+            self.tail = _CompositeTail()
+            # Cycle back-reference must not loop during discovery.
+            self.tail.parent = self
+
+        def capture(self) -> None:
+            h.events.append("composite_capture")
+            self.native.capture()
+            self.tail.capture()
+
+    spec = _CompositeDMTP()
+    h.runner.speculator = spec
+    old_target = dict(h.mgr.graphs)
+    old_native = dict(spec.native.prefill_cudagraph_manager.graphs)
+    old_tail = dict(spec.tail.cudagraph_manager.graphs)
+
+    with h.patches():
+        state = h.worker.get_acl_graph_state()
+        assert set(state["speculator"]) == {
+            "native.prefill_cudagraph_manager",
+            "native.decode_cudagraph_manager",
+            "tail.cudagraph_manager",
+        }
+
+        # Selective speculator-only recapture preserves target and clears tail metadata.
+        spec_only = h.worker.recapture_acl_graphs(include_target=False, include_speculator=True)
+        assert spec_only["pool_isolated"] is True
+        assert spec_only["target_recaptured_graphs"] == 0
+        assert spec_only["speculator_recaptured_graphs"] == 4
+        assert h.mgr.graphs == old_target
+        assert spec.tail.draft_graph_replay_metadata is None
+        assert spec.native.prefill_cudagraph_manager.pool is h.isolated_pools[0]
+        assert spec.tail.cudagraph_manager.pool is h.isolated_pools[0]
+        assert spec.native.decode_cudagraph_manager.graphs == {}
+        for d, g in old_native.items():
+            assert spec.native.prefill_cudagraph_manager.graphs[d] is not g
+        for d, g in old_tail.items():
+            assert spec.tail.cudagraph_manager.graphs[d] is not g
+
+        # Full target + composite speculator recapture resets the global pool.
+        full = h.worker.recapture_acl_graphs(include_target=True, include_speculator=True)
+        assert full["pool_reset"] is True
+        assert full["pool_isolated"] is False
+        assert full["recaptured_graphs"] == 6
+        assert spec.native.prefill_cudagraph_manager.pool is h.fresh_pool
+        assert spec.tail.cudagraph_manager.pool is h.fresh_pool
