@@ -1573,54 +1573,52 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         self.assertFalse(t.is_stored_request("r1"))
         self.assertEqual(t.request_queue.unfinished_tasks, 0)
 
-    def _assert_save_skipped(self, sender, *, num_blocks=1, boundary=False):
-        event = MagicMock()
-        token_len = 16 * num_blocks
+    def _assert_save_skipped(self, backend, outcome, mode="regular"):
+        backend.store = MagicMock()
+        check = backend.store.batch_is_exist
+        check.side_effect = [outcome]
+        sender = KVCacheStoreSendingThread(backend, FakeTokenDatabase(), 16, tp_rank=0, enable_kv_event=True)
+        if mode == "prefill_pp":
+            sender.kv_role = "kv_consumer"
+            sender.token_database.partitions = [1, 1]
+        boundary = mode == "boundary"
+        num_blocks = 1 if mode == "prefill_pp" else 2
         req = ReqMeta(
             "r-fail",
-            token_len_chunk=0 if boundary else token_len,
-            block_ids=list(range(1, num_blocks + 1)),
+            token_len_chunk=0 if boundary else 16 * num_blocks,
+            block_ids=[1, 2][:num_blocks],
             block_hashes=[b"h0", b"h1"][:num_blocks],  # type: ignore[arg-type]
             boundary_puts=[BoundaryPut(0, 1, 16), BoundaryPut(0, 2, 32)] if boundary else None,
-            token_ids=None if boundary else list(range(token_len)),
+            token_ids=None if boundary else list(range(16 * num_blocks)),
             original_block_size=16,
-            current_event=event,
+            current_event=MagicMock(),
             event_id=uuid4().int,
         )
         sender.add_stored_request(req)
         sender.request_queue.put(req)
-        with self.assertLogs("vllm", level="WARNING"):
+        with self.assertLogs("vllm", level="WARNING"), patch.object(backend, "put") as put:
             sender._handle_request(sender.request_queue.get_nowait())
 
-        event.synchronize.assert_not_called()
-        self.assertEqual(sender.get_saved_offset(req.req_id), 0)
+        check.assert_called_once()
+        self.assertEqual(len(check.call_args.args[0]), 2)
+        put.assert_not_called()
+        req.current_event.synchronize.assert_not_called()
+        self.assertNotIn(req.req_id, sender._saved_offsets)
         self.assertEqual(sender.get_completed_events(), {req.event_id: 1})
         self.assertEqual(sender.get_and_clear_finished_requests(), {req.req_id})
         self.assertEqual(sender.get_kv_events(), [])
         self.assertEqual(sender.request_queue.unfinished_tasks, 0)
 
     def test_failed_existence_check_skips_put_and_completes_save(self):
-        for mode, num_blocks in (("regular", 2), ("boundary", 2), ("prefill_pp", 1)):
-            for outcome in ([0, -900], [0, 2], [0], RuntimeError("rpc fail")):
+        for mode in ("regular", "boundary", "prefill_pp"):
+            for outcome in ([0, -900], [0, 2], [0], [0, False], RuntimeError("rpc fail")):
                 with self.subTest(mode=mode, outcome=outcome):
-                    sender, store = self._make_thread(enable_kv_event=True)
-                    if mode == "prefill_pp":
-                        sender.kv_role = "kv_consumer"
-                        sender.token_database.partitions = [1, 1]
-                    store.exists = MagicMock(side_effect=[outcome])
-                    self._assert_save_skipped(sender, num_blocks=num_blocks, boundary=mode == "boundary")
-                    self.assertEqual(len(store.exists.call_args.args[0]), 2)
-                    self.assertEqual(store.put_calls, [])
+                    backend = MemcacheBackend.__new__(MemcacheBackend)
+                    backend._lazy_init = False
+                    self._assert_save_skipped(backend, outcome, mode)
 
     def test_yuanrong_exists_exception_skips_put_and_completes_save(self):
-        backend = YuanrongBackend.__new__(YuanrongBackend)
-        backend._ds_set_param = object()
-        backend.store = MagicMock()
-        backend.store.batch_is_exist.side_effect = RuntimeError("rpc fail")
-        sender = KVCacheStoreSendingThread(backend, FakeTokenDatabase(), 16, tp_rank=0, enable_kv_event=True)
-        self._assert_save_skipped(sender)
-        backend.store.batch_is_exist.assert_called_once()
-        backend.store.mset_d2h_from_multi_buffers.assert_not_called()
+        self._assert_save_skipped(YuanrongBackend.__new__(YuanrongBackend), RuntimeError("rpc fail"))
 
     def test_invalid_pp_lookup_logs_without_claiming_a_hit(self):
         t, store = self._make_thread(kv_role="kv_consumer")
