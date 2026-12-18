@@ -570,6 +570,9 @@ class NPUWorker(GPUWorker):
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.shutdown()
 
+        if not vllm_version_is("0.35.0"):
+            if (staging_executor := getattr(self, "_staging_executor", None)) is not None:
+                staging_executor.shutdown(wait=False, cancel_futures=True)
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
@@ -1473,6 +1476,13 @@ class NPUWorker(GPUWorker):
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         """Return the sleep-mode pool for ``tag``, or a no-op context."""
+        if (
+            not vllm_version_is("0.35.0")
+            and tag == "kv_cache"
+            and self.vllm_config.cache_config.kv_cache_host_pinned is True  # type: ignore[attr-defined]
+        ):
+            self._check_host_pinned_kv_cache()  # type: ignore[attr-defined]
+            return nullcontext()
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             return allocator.use_memory_pool(tag=tag)

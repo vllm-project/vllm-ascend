@@ -194,6 +194,9 @@ def _mooncake_consumer() -> tuple[AscendECMooncakeConnector, AscendECMooncakeSch
     consumer._is_consumer = True
     consumer._local_cache = set()
     consumer._failed_saves = set()
+    consumer._needed_by = {}
+    consumer._needs = {}
+    consumer._dropped = []
     consumer._store_candidates = []
     consumer._cross_encoder_cache = False
     consumer._pushes_to_prepare = {}
@@ -591,7 +594,7 @@ def test_running_request_reloads_evicted_encoder_output(scheduler_cls):
     assert request.request_id not in deferred.num_scheduled_tokens
     assert _loads(deferred) == ["second"]
 
-    consumer._transfers.complete_load("second")
+    consumer._transfers.complete_load("second" if vllm_version_is("0.35.0") else "xfer-second")
     resumed = scheduler.schedule()
     assert resumed.num_scheduled_tokens == {request.request_id: 4}
     assert request.request_id not in resumed.scheduled_encoder_inputs
@@ -613,7 +616,7 @@ def test_resumed_waiting_request_loads_encoder_output_first(scheduler_cls):
     assert request.status == RequestStatus.WAITING
     assert _loads(deferred) == ["second"]
 
-    consumer._transfers.complete_load("second")
+    consumer._transfers.complete_load("second" if vllm_version_is("0.35.0") else "xfer-second")
     resumed = scheduler.schedule()
     assert resumed.num_scheduled_tokens == {request.request_id: PROMPT_TOKENS - 2}
     assert request.request_id not in resumed.scheduled_encoder_inputs

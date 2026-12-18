@@ -266,7 +266,7 @@ def _make_builder(
     properties = SimpleNamespace(cube_core_num=48, vector_core_num=96)
     with patch.object(torch.npu, "get_device_properties", return_value=properties):
         builder = AscendDSAMetadataBuilder(
-            kv_cache_spec=_make_kv_cache_spec(compressor_ratio),
+            kv_cache_spec=_make_kv_cache_spec(compressor_ratio),  # type: ignore[arg-type]
             layer_names=["model.layers.0.self_attn.attn"],
             vllm_config=vllm_config,
             device=torch.device("cpu"),
@@ -355,7 +355,7 @@ def _build_draft_req_metadata(
     )
     return builder.build_req_metadata_for_drafting(
         1,
-        common_attn_metadata,
+        common_attn_metadata,  # type: ignore[arg-type]
         torch.ones(num_tokens),
         torch.zeros(num_tokens),
     )
@@ -417,13 +417,16 @@ def test_draft_swa_and_sas_share_attention_task():
         )
         task = builder.take_device_metadata_tasks()
         metadata_op.assert_not_called()
-        assert metadata.dspark_swa_indices.data_ptr() == builder.dspark_swa_indices_buffer.data_ptr()
+        assert (
+            metadata.dspark_swa_indices.data_ptr()  # type: ignore[union-attr]
+            == builder.dspark_swa_indices_buffer.data_ptr()  # type: ignore[union-attr]
+        )
         assert task[0].stage == DeviceMetadataStage.ATTENTION
         assert task[0].group_id == id(metadata.sas_metadata)
 
         task[0].run()
 
-        first_indices = metadata.dspark_swa_indices.clone()
+        first_indices = metadata.dspark_swa_indices.clone()  # type: ignore[union-attr]
         next_metadata = _build_draft_req_metadata(
             builder,
             torch.tensor([12], dtype=torch.int32),
@@ -431,7 +434,10 @@ def test_draft_swa_and_sas_share_attention_task():
             torch.tensor([0, 3], dtype=torch.int32),
         )
         next_task = builder.take_device_metadata_tasks()
-        assert next_metadata.dspark_swa_indices.data_ptr() == metadata.dspark_swa_indices.data_ptr()
+        assert (
+            next_metadata.dspark_swa_indices.data_ptr()  # type: ignore[union-attr]
+            == metadata.dspark_swa_indices.data_ptr()  # type: ignore[union-attr]
+        )
         next_task[0].run()
 
     assert metadata_op.call_count == 2
@@ -480,15 +486,15 @@ def test_build_req_metadata_defers_device_work_to_fixed_buffers(
         query_start_loc_cpu=query_start_loc,
         causal=True,
     )
-    builder._build_sas_metadata = MagicMock()
-    builder._build_qli_metadata = MagicMock()
+    builder._build_sas_metadata = MagicMock()  # type: ignore[method-assign]
+    builder._build_qli_metadata = MagicMock()  # type: ignore[method-assign]
 
     with patch(
         "vllm_ascend.attention.dsa_v1.get_full_cos_and_sin_dsa",
         return_value=(torch.ones(1), torch.zeros(1)),
     ):
         req_metadata = builder.build_req_metadata(
-            common_attn_metadata=common_attn_metadata,
+            common_attn_metadata=common_attn_metadata,  # type: ignore[arg-type]
             seq_lens_cpu=builder.seq_lens,
             num_actual_reqs=None,
             cos=torch.ones(3),
@@ -540,15 +546,15 @@ def test_full_graph_compressor_metadata_uses_capture_bucket_extent():
         query_start_loc_cpu=query_start_loc,
         causal=True,
     )
-    builder._build_sas_metadata = MagicMock()
-    builder._build_qli_metadata = MagicMock()
+    builder._build_sas_metadata = MagicMock()  # type: ignore[method-assign]
+    builder._build_qli_metadata = MagicMock()  # type: ignore[method-assign]
 
     with patch(
         "vllm_ascend.attention.dsa_v1.get_full_cos_and_sin_dsa",
         return_value=(torch.ones(1), torch.zeros(1)),
     ):
         capture_metadata = builder.build_req_metadata(
-            common_attn_metadata,
+            common_attn_metadata,  # type: ignore[arg-type]
             builder.seq_lens,
             num_actual_reqs=4,
             cos=torch.ones(4),
@@ -557,7 +563,7 @@ def test_full_graph_compressor_metadata_uses_capture_bucket_extent():
         )
         builder.num_actual_tokens = 3
         metadata = builder.build_req_metadata(
-            common_attn_metadata,
+            common_attn_metadata,  # type: ignore[arg-type]
             builder.seq_lens,
             num_actual_reqs=3,
             cos=torch.ones(4),
@@ -667,9 +673,9 @@ def test_build_classifies_short_speculative_extends_as_decodes(
         attn_state=MagicMock(),
     )
     req_metadata = MagicMock()
-    builder._build_sas_metadata = MagicMock()
+    builder._build_sas_metadata = MagicMock()  # type: ignore[method-assign]
     common_attn_metadata.causal = True
-    builder.build_req_metadata_for_drafting = MagicMock(return_value=req_metadata)
+    builder.build_req_metadata_for_drafting = MagicMock(return_value=req_metadata)  # type: ignore[method-assign]
     builder.spec_slot_mapping = [torch.zeros((16, 2), dtype=torch.int32)]
     rope_buffer = torch.ones(14)
     shared_metadata: dict[str, Any] = {}
@@ -696,7 +702,7 @@ def test_build_classifies_short_speculative_extends_as_decodes(
     ):
         if for_drafting:
             metadata = builder.build_for_drafting(
-                common_attn_metadata=common_attn_metadata,
+                common_attn_metadata=common_attn_metadata,  # type: ignore[arg-type]
                 draft_index=1,
             )
         else:
@@ -705,7 +711,7 @@ def test_build_classifies_short_speculative_extends_as_decodes(
             )
             metadata = builder.build(
                 common_prefix_len=0,
-                common_attn_metadata=common_attn_metadata,
+                common_attn_metadata=common_attn_metadata,  # type: ignore[arg-type]
                 common_ratio_to_sas_metadata=shared_metadata,
                 **cache_kwargs,
             )
@@ -743,7 +749,7 @@ def test_build_matches_rope_positions_to_graph_mode(full_graph_mode: bool, expec
         block_table_tensor=torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
         attn_state=MagicMock(),
     )
-    builder._build_sas_metadata = MagicMock()
+    builder._build_sas_metadata = MagicMock()  # type: ignore[method-assign]
     common_attn_metadata.causal = True
     captured: dict[str, int] = {}
 
@@ -769,7 +775,7 @@ def test_build_matches_rope_positions_to_graph_mode(full_graph_mode: bool, expec
     ):
         builder.build(
             common_prefix_len=0,
-            common_attn_metadata=common_attn_metadata,
+            common_attn_metadata=common_attn_metadata,  # type: ignore[arg-type]
             common_ratio_to_sas_metadata={},
             full_graph_mode=full_graph_mode,
         )
@@ -788,7 +794,7 @@ def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal
         builder = _make_builder(compressor_ratio=1, num_speculative_tokens=5)
     if deferred:
         builder.enable_device_metadata()
-    builder._build_qli_metadata = MagicMock(return_value=None)
+    builder._build_qli_metadata = MagicMock(return_value=None)  # type: ignore[method-assign]
     builder.num_actual_tokens = 5
     builder.num_decodes = 1
     builder.num_decode_tokens = 5
@@ -814,7 +820,7 @@ def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal
         patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size", return_value=1),
     ):
         metadata = builder.build_req_metadata(
-            common_attn_metadata=common,
+            common_attn_metadata=common,  # type: ignore[arg-type]
             seq_lens_cpu=builder.seq_lens,
             num_actual_reqs=None,
             cos=torch.ones(5),
@@ -833,7 +839,10 @@ def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal
     expected_visible = seq_len if causal else min(seq_len, 133)
     assert metadata_op.call_args.kwargs["seqused_kv"].tolist() == [expected_visible]
     if not causal:
-        assert (metadata.dspark_swa_indices >= 0).sum(-1).tolist() == [[expected_visible]] * 5
+        assert (
+            (metadata.dspark_swa_indices >= 0).sum(-1).tolist()  # type: ignore[operator, union-attr]
+            == [[expected_visible]] * 5
+        )
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -866,7 +875,10 @@ def test_build_draft_req_metadata_plans_shared_visible_kv(deferred: bool, seq_le
     assert metadata_op.call_args.kwargs["ori_mask_mode"] == 0
     assert metadata_op.call_args.kwargs["seqused_kv"].tolist() == [expected_visible]
     assert metadata.seq_lens.tolist() == [seq_len]
-    assert (metadata.dspark_swa_indices >= 0).sum(-1).tolist() == [[expected_visible]] * 5
+    assert (
+        (metadata.dspark_swa_indices >= 0).sum(-1).tolist()  # type: ignore[operator, union-attr]
+        == [[expected_visible]] * 5
+    )
 
 
 def test_build_reuses_batched_slot_values_in_persistent_buffer():
@@ -896,9 +908,14 @@ def test_build_reuses_batched_slot_values_in_persistent_buffer():
         cos=torch.ones(count),
         sin=torch.zeros(count),
     )
-    builder._build_sas_metadata = MagicMock()
+    builder._build_sas_metadata = MagicMock()  # type: ignore[method-assign]
     with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan") as plan:
-        builder.build(0, common, common_ratio_to_sas_metadata=shared, formatted_slot_mapping=expected)
+        builder.build(
+            0,
+            common,  # type: ignore[arg-type]
+            common_ratio_to_sas_metadata=shared,
+            formatted_slot_mapping=expected,
+        )
     plan.assert_not_called()
     assert builder.slot_mapping.data_ptr() == pointer
     torch.testing.assert_close(builder.slot_mapping[:count], expected, rtol=0, atol=0)
@@ -921,11 +938,15 @@ def test_build_req_metadata_preserves_zero_max_sequence_lengths():
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
     )
-    builder._build_sas_metadata = MagicMock(return_value=torch.zeros(SAS_METADATA_BUFFER_SIZE, dtype=torch.int32))
-    builder._build_qli_metadata = MagicMock(return_value=torch.zeros(QLI_METADATA_BUFFER_SIZE, dtype=torch.int32))
+    builder._build_sas_metadata = MagicMock(  # type: ignore[method-assign]
+        return_value=torch.zeros(SAS_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    )
+    builder._build_qli_metadata = MagicMock(  # type: ignore[method-assign]
+        return_value=torch.zeros(QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    )
 
     metadata = builder.build_req_metadata(
-        common_attn_metadata=common_attn_metadata,
+        common_attn_metadata=common_attn_metadata,  # type: ignore[arg-type]
         seq_lens_cpu=torch.zeros(2, dtype=torch.int32),
         num_actual_reqs=None,
         cos=torch.empty(0),
@@ -959,11 +980,15 @@ def test_build_req_metadata_clears_graph_padding_rows():
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
     )
-    builder._build_sas_metadata = MagicMock(return_value=torch.zeros(SAS_METADATA_BUFFER_SIZE, dtype=torch.int32))
-    builder._build_qli_metadata = MagicMock(return_value=torch.zeros(QLI_METADATA_BUFFER_SIZE, dtype=torch.int32))
+    builder._build_sas_metadata = MagicMock(  # type: ignore[method-assign]
+        return_value=torch.zeros(SAS_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    )
+    builder._build_qli_metadata = MagicMock(  # type: ignore[method-assign]
+        return_value=torch.zeros(QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    )
 
     metadata = builder.build_req_metadata(
-        common_attn_metadata=common_attn_metadata,
+        common_attn_metadata=common_attn_metadata,  # type: ignore[arg-type]
         seq_lens_cpu=torch.tensor([8, 6, 7], dtype=torch.int32),
         num_actual_reqs=1,
         cos=torch.ones(2),
@@ -1032,7 +1057,7 @@ def test_build_req_metadata_for_drafting_uses_decode_buffer_and_cpu_lengths(use_
     ):
         metadata = builder.build_req_metadata_for_drafting(
             draft_index=1,
-            common_attn_metadata=common_attn_metadata,
+            common_attn_metadata=common_attn_metadata,  # type: ignore[arg-type]
             cos=cos,
             sin=sin,
         )
@@ -1862,13 +1887,13 @@ def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream():
 
     # Use a separate KV quantizer so the first fork is exercised too.
     impl.cv_wkv = MagicMock(_quant_method=None)
-    impl.cv_wq_a.quantize = MagicMock(return_value=(hidden_states, None))
-    impl.cv_wq_a.matmul = MagicMock(return_value=hidden_states)
+    impl.cv_wq_a.quantize = MagicMock(return_value=(hidden_states, None))  # type: ignore[method-assign]
+    impl.cv_wq_a.matmul = MagicMock(return_value=hidden_states)  # type: ignore[method-assign]
     impl.cv_wkv.quantize = MagicMock(return_value=(hidden_states, None))
     impl.cv_wkv.matmul = MagicMock(return_value=hidden_states)
     impl.kv_norm = MagicMock(side_effect=lambda tensor: tensor)
     impl.q_norm = MagicMock(side_effect=lambda tensor: tensor)
-    impl.cv_wq_b.matmul = MagicMock(return_value=q_out)
+    impl.cv_wq_b.matmul = MagicMock(return_value=q_out)  # type: ignore[method-assign]
     plan = _mock_dsa_kv_plan()
     plan.dsa_kv_compress_scatter.side_effect = fake_scatter
     main_stream = MagicMock()
@@ -2024,8 +2049,8 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     pcp_manager = AscendPCPManager.__new__(AscendPCPManager)
     pcp_manager._kernel_block_table_groups = {}
     pcp_manager.dcp_world_size = 1
-    pcp_manager._global_batch = global_batch
-    pcp_manager._local_batch = SimpleNamespace(
+    pcp_manager._global_batch = global_batch  # type: ignore[assignment]
+    pcp_manager._local_batch = SimpleNamespace(  # type: ignore[assignment]
         num_tokens=local_common.num_actual_tokens,
         num_tokens_after_padding=local_common.num_input_tokens,
         idx_mapping=global_batch.idx_mapping,
@@ -2052,7 +2077,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
         num_decode_tokens=0,
         num_prefills=1,
     )
-    builder._global_metadata_builder = SimpleNamespace(
+    builder._global_metadata_builder = SimpleNamespace(  # type: ignore[assignment]
         build=MagicMock(return_value=global_metadata),
     )
 
@@ -2067,7 +2092,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
         common_attn_metadata.pcp_cache_group_idx = 1
         actual = builder.build(
             0,
-            common_attn_metadata,
+            common_attn_metadata,  # type: ignore[arg-type]
             common_ratio_to_sas_metadata={"local": True},
             num_actual_reqs=2,
         )
@@ -2085,7 +2110,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     replace_kwargs = common_attn_metadata.replace.call_args.kwargs
     assert torch.equal(replace_kwargs["slot_mapping"], raw_slot_mapping.view(2, 3)[1])
     assert "block_table_tensor" not in replace_kwargs
-    global_call = builder._global_metadata_builder.build.call_args
+    global_call = builder._global_metadata_builder.build.call_args  # type: ignore[attr-defined]
     global_common = global_call.args[1]
     assert global_common.num_actual_tokens == global_batch.num_tokens
     assert global_common.block_table_tensor is global_block_table
@@ -2146,7 +2171,7 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
         torch.tensor([3, 1, 2, 0], dtype=torch.int64) if is_dummy else torch.tensor([1, 0, 7, 6], dtype=torch.int64)
     )
     pcp_context = AscendPCPAttentionContext(
-        global_batch=global_batch,
+        global_batch=global_batch,  # type: ignore[arg-type]
         global_block_tables=(torch.arange(graph_size, dtype=torch.int32).view(-1, 1),),
         global_slot_mappings=global_slot_mappings,
         hidden_restore_idx=original_hidden_restore_idx,
@@ -2180,7 +2205,7 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
         num_decode_tokens=num_actual_tokens,
         num_prefills=0,
     )
-    builder._global_metadata_builder = SimpleNamespace(
+    builder._global_metadata_builder = SimpleNamespace(  # type: ignore[assignment]
         build=MagicMock(),
     )
     shared_local_metadata = {"local": True}
@@ -2200,6 +2225,7 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
     ):
         local_common.pcp_context = pcp_context
         local_common.pcp_cache_group_idx = 0
+        local_common.pcp_partitioned = True
         actual = builder.build(
             0,
             local_common,
@@ -2215,7 +2241,7 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
 
     assert actual is local_metadata
     prepare_pcp_context.assert_not_called()
-    builder._global_metadata_builder.build.assert_not_called()
+    builder._global_metadata_builder.build.assert_not_called()  # type: ignore[attr-defined]
 
     local_call = build_local.call_args
     built_local_common = local_call.args[2]
@@ -2237,13 +2263,13 @@ def test_pcp_metadata_provider_discards_unused_global_tasks():
     global_compressor_task = DeviceMetadataTask(DeviceMetadataStage.COMPRESSOR, MagicMock(), 2)
     global_attention_task = DeviceMetadataTask(DeviceMetadataStage.ATTENTION, MagicMock(), 3)
     builder._device_metadata_tasks = (local_task,)
-    builder._global_metadata_builder = SimpleNamespace(
+    builder._global_metadata_builder = SimpleNamespace(  # type: ignore[assignment]
         take_device_metadata_tasks=MagicMock(return_value=(global_compressor_task, global_attention_task)),
     )
 
     assert builder.take_device_metadata_tasks() == (global_compressor_task, local_task)
     assert builder._device_metadata_tasks == ()
-    builder._global_metadata_builder.take_device_metadata_tasks.assert_called_once_with()
+    builder._global_metadata_builder.take_device_metadata_tasks.assert_called_once_with()  # type: ignore[attr-defined]
 
 
 def test_pcp_graph_metadata_restores_mtp_query_offsets():
@@ -2452,7 +2478,7 @@ def test_pcp_forward_updates_global_caches_before_local_attention(
                 layer_name="layer",
                 hidden_states=hidden_states,
                 kv_cache=caches,
-                attn_metadata=attn_metadata,
+                attn_metadata=attn_metadata,  # type: ignore[arg-type]
                 output=output,
             )
             assert events[0] == "hidden"
@@ -2559,7 +2585,7 @@ def test_dsa_pcp_exchange_buffer_uses_attention_output_width():
     impl.n_local_heads = 32
     impl.n_local_groups = 2
     impl.head_dim = 512
-    impl.o_proj_full_pools = {}
+    impl.o_proj_full_pools = {}  # type: ignore[misc]
     impl.wo_a = SimpleNamespace(
         input_size=32 * 512,
         input_size_per_partition=32 * 512,
@@ -2587,9 +2613,9 @@ def test_dsa_pcp_exchange_buffer_uses_attention_output_width():
     assert impl._parallel_o_proj.o_proj is impl.wo_b
     assert impl._parallel_o_proj.input_size == 32 * 512
     assert impl._parallel_o_proj.output_size == 4096
-    assert impl._parallel_o_proj.all_gather_input.shape == (16, 32 * 512)
-    assert impl._parallel_o_proj.all_gather_output.shape == (32, 32 * 512)
-    assert impl._parallel_o_proj.reduce_scatter_input.shape == (32, 4096)
+    assert impl._parallel_o_proj.all_gather_input.shape == (16, 32 * 512)  # type: ignore[union-attr]
+    assert impl._parallel_o_proj.all_gather_output.shape == (32, 32 * 512)  # type: ignore[union-attr]
+    assert impl._parallel_o_proj.reduce_scatter_input.shape == (32, 4096)  # type: ignore[union-attr]
 
 
 @pytest.mark.parametrize("tp_size", [1, 2])
@@ -2617,7 +2643,7 @@ def test_pcp_local_o_projection_adds_static_quant_bias_once(tp_size, reduce_resu
             layer.aclnn_input_scale = torch.ones(2)
             layer.aclnn_input_scale_reciprocal = torch.ones(2)
             layer.aclnn_input_offset = torch.zeros(2)
-            layer.bias = None
+            layer.bias = None  # type: ignore[assignment]
             layer.input_is_parallel = True
             layer.skip_bias_add = False
             layer.return_bias = False
@@ -2791,7 +2817,9 @@ def test_pcp_o_projection_preserves_ordinary_bias_and_collective_order(
                 project_full=MagicMock(side_effect=AssertionError("local projection must use resident weights")),
                 decode_sharded=decode_sharded,
                 input_layer=SimpleNamespace(weight=torch.eye(2).unsqueeze(0)),
-                input_projection=lambda value, kernel=grouped_matmul: kernel(value, torch.eye(2).unsqueeze(0)),
+                input_projection=lambda value, kernel=grouped_matmul: kernel(  # type: ignore[misc]
+                    value, torch.eye(2).unsqueeze(0)
+                ),
                 num_input_groups=2,
             )
             projection._weight_switch_enabled = True
@@ -2893,11 +2921,13 @@ def test_forward_empty_rank_still_participates_in_otp_collectives():
     swa_name = "model.layers.0.self_attn.swa_cache"
     impl.swa_cache_layer = SimpleNamespace(prefix=swa_name)
     impl.turboquant = None
-    impl._get_o_proj_input_shape = lambda metadata: (4, 1, 2)
+    impl._get_o_proj_input_shape = lambda metadata: (4, 1, 2)  # type: ignore[assignment, method-assign]
     layer_metadata = SimpleNamespace(attention=None, swa=SimpleNamespace(num_actual_tokens=0))
-    impl._get_layer_metadata = lambda layer_name, metadata: layer_metadata
-    impl._prepare_caches_and_query = lambda *args: (False, None)
-    impl._forward_o_proj = MagicMock()
+    impl._get_layer_metadata = (  # type: ignore[assignment, method-assign, return-value]
+        lambda layer_name, metadata: layer_metadata  # type: ignore[assignment, return-value]
+    )
+    impl._prepare_caches_and_query = lambda *args: (False, None)  # type: ignore[method-assign]
+    impl._forward_o_proj = MagicMock()  # type: ignore[method-assign]
     output = torch.ones((4, 2))
 
     with (
@@ -3061,14 +3091,14 @@ def test_o_proj_profile_runs_only_decode_capacity(profile_tokens, capacity):
     impl.turboquant = None
     impl.enable_pcp_o_proj_weight_sharding = False
     impl._oproj_send_buf = torch.empty((2, capacity, 1, 2))
-    impl._get_o_proj_input_shape = lambda metadata: (profile_tokens, 2, 2)
+    impl._get_o_proj_input_shape = lambda metadata: (profile_tokens, 2, 2)  # type: ignore[assignment, method-assign]
     seen = []
 
     def project(inputs, outputs):
         seen.append((inputs.shape, outputs.shape, torch.count_nonzero(inputs).item()))
         outputs.fill_(1)
 
-    impl._forward_o_proj = project
+    impl._forward_o_proj = project  # type: ignore[method-assign]
     output = torch.full((profile_tokens, 2), -1.0)
     with patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=True):
         result = impl.forward("layer", torch.empty(profile_tokens, 2), None, None, output)
@@ -3139,7 +3169,7 @@ def test_kv_plan_reuse_is_turboquant_only(use_tq):
     impl = AscendDSAImpl.__new__(AscendDSAImpl)
     impl.vllm_config = _make_vllm_config()
     impl.compress_ratio = 4
-    impl.turboquant = object() if use_tq else None
+    impl.turboquant = object() if use_tq else None  # type: ignore[assignment]
     with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan") as planner:
         first = impl.get_kv_plan()
         second = impl.get_kv_plan()
@@ -3160,7 +3190,7 @@ def test_dspark_compressed_tq_metadata_keeps_full_context(use_tq, ratio, deferre
         builder = _make_builder(compressor_ratio=ratio, num_speculative_tokens=5)
     if deferred:
         builder.enable_device_metadata()
-    builder._build_qli_metadata = MagicMock(return_value=None)
+    builder._build_qli_metadata = MagicMock(return_value=None)  # type: ignore[method-assign]
     builder.num_actual_tokens = builder.num_decode_tokens = 5
     builder.num_decodes = 1
     builder.num_prefills = 0
@@ -3188,7 +3218,7 @@ def test_dspark_compressed_tq_metadata_keeps_full_context(use_tq, ratio, deferre
         patch("vllm_ascend.attention.dsa_v1.build_compressor_metadata_out"),
     ):
         metadata = builder.build_req_metadata(
-            common_attn_metadata=common,
+            common_attn_metadata=common,  # type: ignore[arg-type]
             seq_lens_cpu=builder.seq_lens,
             num_actual_reqs=None,
             cos=torch.ones(5),
@@ -3210,7 +3240,7 @@ def test_o_proj_without_sharding_skips_buffers_and_collectives(otp_size):
     impl = AscendDSAImpl.__new__(AscendDSAImpl)
     impl.n_local_groups = 2
     impl._oproj_buffer_pool = OProjBufferPool()
-    impl._wo_a_bmm = lambda x: x + 1
+    impl._wo_a_bmm = lambda x: x + 1  # type: ignore[assignment, method-assign]
     impl.wo_b = lambda x: x * 2
     config = SimpleNamespace(finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=otp_size))
     inputs = torch.arange(24, dtype=torch.float32).reshape(6, 2, 2)
@@ -3256,14 +3286,18 @@ def test_adaptive_query_bound_reaches_metadata(adaptive, prefill_tokens, expecte
         query_start_loc=torch.tensor([0] + device_lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32),
         causal=True,
     )
-    builder._build_sas_metadata = MagicMock()
-    builder._build_qli_metadata = MagicMock()
+    builder._build_sas_metadata = MagicMock()  # type: ignore[method-assign]
+    builder._build_qli_metadata = MagicMock()  # type: ignore[method-assign]
     with (
         patch("vllm_ascend.attention.dsa_v1.get_full_cos_and_sin_dsa", return_value=(None, None)),
         patch("vllm_ascend.attention.dsa_v1.build_compressor_metadata_out"),
     ):
         builder.build_req_metadata(
-            common, builder.seq_lens, None, torch.ones(common.num_input_tokens), torch.zeros(common.num_input_tokens)
+            common,  # type: ignore[arg-type]
+            builder.seq_lens,
+            None,
+            torch.ones(common.num_input_tokens),
+            torch.zeros(common.num_input_tokens),
         )
     assert builder._build_sas_metadata.call_args.kwargs["max_seqlen_q"] == expected
     assert builder._build_qli_metadata.call_args.kwargs["max_seqlen_q"] == expected

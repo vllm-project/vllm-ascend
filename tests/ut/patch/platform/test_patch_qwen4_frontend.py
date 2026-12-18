@@ -198,6 +198,7 @@ def _call_preprocess_chat(serving: Any, request: ChatCompletionRequest, default_
             chat_template_content_format="auto",
             default_chat_template_kwargs=default_kwargs,
             resolve_reasoning_effort=lambda effort: effort,
+            resolve_content_format=lambda content_format: content_format,
         )
     return asyncio.run(OnlineRenderer.preprocess_chat(serving, request, request.messages))
 
