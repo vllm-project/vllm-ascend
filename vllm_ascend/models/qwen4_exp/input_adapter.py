@@ -56,6 +56,8 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
         super().__init__()
         self.delegate = delegate
         self._prepared_cos_sin: torch.Tensor | None = None
+        self._prepared_cos: torch.Tensor | None = None
+        self._prepared_sin: torch.Tensor | None = None
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -66,6 +68,12 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
 
     def set_prepared_cos_sin(self, cos_sin: torch.Tensor) -> None:
         self._prepared_cos_sin = cos_sin
+        self._prepared_cos = None
+        self._prepared_sin = None
+
+    def set_prepared_cos_sin_pair(self, cos: torch.Tensor, sin: torch.Tensor) -> None:
+        self._prepared_cos = cos
+        self._prepared_sin = sin
 
     def _can_use_prepared(
         self,
@@ -104,10 +112,16 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
         query: torch.Tensor,
         key: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        prepared = self._prepared_cos_sin
-        if prepared is None:
-            raise RuntimeError("Qwen4Exp prepared RoPE rows are unavailable")
-        cos, sin = prepared.chunk(2, dim=-1)
+        cos = self._prepared_cos
+        sin = self._prepared_sin
+        if cos is None or sin is None:
+            prepared = self._prepared_cos_sin
+            if prepared is None:
+                raise RuntimeError("Qwen4Exp prepared RoPE rows are unavailable")
+            cos, sin = prepared.chunk(2, dim=-1)
+            if positions.ndim == 2:
+                cos = cos.contiguous()
+                sin = sin.contiguous()
         query_shape = query.shape
         key_shape = key.shape
         if positions.ndim == 2:
@@ -116,8 +130,8 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
             query, key = triton_mrope(
                 query,
                 key,
-                cos.contiguous(),
-                sin.contiguous(),
+                cos,
+                sin,
                 self.delegate.mrope_section,
                 self.delegate.head_size,
                 self.delegate.rotary_dim,
@@ -160,7 +174,11 @@ class Qwen4ExpPreparedInputAdapter:
     def __init__(self, layers: Iterable[torch.nn.Module], *, max_num_tokens: int) -> None:
         self._max_num_tokens = max_num_tokens
         self._layers: tuple[Any, ...] = ()
+        self._prepare_rope_cache_npu: Any = None
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
+        self._rope_pair_buffers: dict[
+            tuple[int, tuple[int, ...], torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
         self.register_layers(layers)
@@ -198,7 +216,7 @@ class Qwen4ExpPreparedInputAdapter:
         if not 0 <= num_tokens <= positions.shape[-1]:
             raise ValueError(f"Invalid QSA token count {num_tokens} for position length {positions.shape[-1]}")
         positions = positions[..., :num_tokens]
-        prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
+        prepared_by_cache: dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = {}
         layout = tuple(positions.shape[:-1])
         for layer in self._layers:
             if getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp."):
@@ -206,31 +224,80 @@ class Qwen4ExpPreparedInputAdapter:
             cache = layer.rotary_emb.cos_sin_cache
             weight = layer.q_norm.weight
             cache_key = (cache.data_ptr(), (*layout, cache.shape[-1]), weight.dtype, weight.device)
-            buffer = prepared_by_cache.get(cache_key)
-            if buffer is None:
+            prepared = prepared_by_cache.get(cache_key)
+            if prepared is None:
+                width = int(cache.shape[-1])
+                half_width = width // 2
                 storage = self._rope_buffers.get(cache_key)
                 if storage is None:
                     # MRV2 prepares dummy inputs before entering ACL graph capture
                     # and live inputs before replay, so storage lives outside the graph pool.
-                    storage = weight.new_empty((math.prod(layout) * self._max_num_tokens, cache.shape[-1]))
+                    storage = weight.new_empty((math.prod(layout) * self._max_num_tokens, width))
                     self._rope_buffers[cache_key] = storage
                 # Pack the axes into consecutive rows so short batches keep the
                 # captured address and contiguous strides without padding gaps.
                 rows = storage[: positions.numel()]
-                indices = positions.clamp(0, cache.shape[0] - 1).reshape(-1)
                 # index_select can resize a mismatched out tensor and invalidate the captured address.
-                expected_shape = (indices.numel(), *cache.shape[1:])
-                if rows.shape != expected_shape:
-                    raise RuntimeError(f"QSA RoPE gather shape mismatch: expected {expected_shape}, got {rows.shape}")
-                if cache.dtype == rows.dtype and cache.device == rows.device:
-                    torch.index_select(cache, 0, indices, out=rows)
-                else:
-                    rows.copy_(cache[indices])
-                buffer = rows.view(*positions.shape, cache.shape[-1])
+                expected_shape = (positions.numel(), *cache.shape[1:])
+                if tuple(rows.shape) != expected_shape:
+                    raise RuntimeError(
+                        f"QSA RoPE gather shape mismatch: expected {expected_shape}, got {tuple(rows.shape)}"
+                    )
+                buffer = rows.view(*positions.shape, width)
+                cos_buffer: torch.Tensor | None = None
+                sin_buffer: torch.Tensor | None = None
+                cos_rows: torch.Tensor | None = None
+                sin_rows: torch.Tensor | None = None
+                if width % 2 == 0:
+                    pair = self._rope_pair_buffers.get(cache_key)
+                    if pair is None:
+                        capacity = math.prod(layout) * self._max_num_tokens
+                        pair = (weight.new_empty((capacity, half_width)), weight.new_empty((capacity, half_width)))
+                        self._rope_pair_buffers[cache_key] = pair
+                    cos_rows = pair[0][: positions.numel()]
+                    sin_rows = pair[1][: positions.numel()]
+                    cos_buffer = cos_rows.view(*positions.shape, half_width)
+                    sin_buffer = sin_rows.view(*positions.shape, half_width)
+                fused = False
+                # Gather packed and split rotary rows in one NPU launch; CPU
+                # tensors and unsupported layouts keep the eager fallback below.
+                if (
+                    positions.device.type == "npu"
+                    and cache.device.type == "npu"
+                    and positions.device == cache.device
+                    and cache.dtype == buffer.dtype
+                    and cache.device == buffer.device
+                    and buffer.is_contiguous()
+                    and cos_buffer is not None
+                    and sin_buffer is not None
+                ):
+                    if self._prepare_rope_cache_npu is None:
+                        from vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_rope_cache import (
+                            prepare_qsa_rope_cache_npu,
+                        )
+
+                        self._prepare_rope_cache_npu = prepare_qsa_rope_cache_npu
+                    fused = self._prepare_rope_cache_npu(positions, cache, buffer, cos_buffer, sin_buffer)
+                if not fused:
+                    indices = positions.clamp(0, cache.shape[0] - 1).reshape(-1)
+                    if cache.dtype == rows.dtype and cache.device == rows.device:
+                        torch.index_select(cache, 0, indices, out=rows)
+                    else:
+                        rows.copy_(cache[indices])
+                    if cos_rows is not None and sin_rows is not None:
+                        cos_rows.copy_(rows[:, :half_width])
+                        sin_rows.copy_(rows[:, half_width:])
                 torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
-                prepared_by_cache[cache_key] = buffer
+                if cos_buffer is not None and sin_buffer is not None:
+                    torch._dynamo.maybe_mark_dynamic(cos_buffer, positions.ndim - 1)
+                    torch._dynamo.maybe_mark_dynamic(sin_buffer, positions.ndim - 1)
+                prepared = (buffer, cos_buffer, sin_buffer)
+                prepared_by_cache[cache_key] = prepared
+            buffer, cos_buffer, sin_buffer = prepared
             if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
                 layer.rotary_emb.set_prepared_cos_sin(buffer)
+                if cos_buffer is not None and sin_buffer is not None:
+                    layer.rotary_emb.set_prepared_cos_sin_pair(cos_buffer, sin_buffer)
             else:
                 layer._qsa_prepared_cos_sin = buffer
 
