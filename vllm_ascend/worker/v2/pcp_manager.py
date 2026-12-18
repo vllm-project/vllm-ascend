@@ -226,29 +226,25 @@ class AscendPCPManager(PCPManager):
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
         global_input_buffers: AscendInputBuffers,
+        *,
+        capped_attention_split: int | None = None,
     ) -> None:
         """Set runner state that upstream's constructor does not receive."""
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
 
-        # Four virtual rows must fit the existing PCP buffers. Resolve the
-        # model and cache policy once, outside the per-step partition path.
-        config = vllm_config.model_config.hf_text_config
-        topk = getattr(config, "index_topk", None)
-        cache_config = getattr(vllm_config, "cache_config", None)
+        # A model-declared split needs four local rows and equal head/tail chunks.
         self._sfa_topk = 0
         if (
-            self.dcp_world_size == 1
+            isinstance(capped_attention_split, int)
+            and capped_attention_split > 0
+            and capped_attention_split % (2 * self.pcp_world_size) == 0
+            and self.dcp_world_size == 1
             and self._input_buffers is not None
             and self._input_buffers.max_num_reqs >= 4
-            and getattr(config, "model_type", None) == "glm_moe_dsa"
-            and getattr(cache_config, "cache_dtype", None) == "int8"
-            and isinstance(topk, int)
-            and topk > 0
-            and topk % (2 * self.pcp_world_size) == 0
         ):
-            self._sfa_topk = topk
+            self._sfa_topk = capped_attention_split
 
     def set_speculator(self, speculator: "DraftModelSpeculator") -> None:
         """Only target-dependent AR drafts consume the local prefill batch."""

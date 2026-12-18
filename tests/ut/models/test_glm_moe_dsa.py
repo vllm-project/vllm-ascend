@@ -10,6 +10,24 @@ from vllm.model_executor.models.deepseek_v2 import GlmMoeDsaForCausalLM
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 
 
+@pytest.mark.parametrize(
+    "cache_dtype,topk,expected", [("int8", 1024, 1024), ("auto", 1024, None), ("int8", None, None)]
+)
+def test_glm_declares_pcp_split_for_int8_kv(cache_dtype, topk, expected):
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+
+    def init(self, *, vllm_config, prefix):
+        nn.Module.__init__(self)
+        self.config = SimpleNamespace(index_topk=topk)
+
+    with patch.object(GlmMoeDsaForCausalLM, "__init__", init):
+        model = AscendGlmMoeDsaForCausalLM(vllm_config=config)
+    assert model.pcp_capped_attention_split == expected
+
+
 @pytest.mark.parametrize("pp_size,local_layers", [(1, 75), (2, 39), (2, 36), (2, 0), (3, 24)])
 def test_eplb_layer_count_matches_local_weights_only_for_v2_pp(pp_size, local_layers):
     config = SimpleNamespace(

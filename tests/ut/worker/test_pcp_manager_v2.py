@@ -207,13 +207,17 @@ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
 
 
 @pytest.mark.parametrize(
-    "length,prompt_len,cache_dtype,expected_rows",
-    [(16384, 16384, "int8", 4), (16384, 131072, "int8", 2), (16385, 16385, "int8", 2), (16384, 16384, "auto", 2)],
+    "length,prompt_len,split,expected_rows",
+    [
+        (16384, 16384, 2048, 4),
+        (16384, 131072, 2048, 2),
+        (16385, 16385, 2048, 2),
+        (16384, 16384, None, 2),
+        (16384, 16384, 2047, 2),
+    ],
 )
-def test_glm_pcp_balances_capped_attention_for_complete_aligned_prefill(length, prompt_len, cache_dtype, expected_rows):
-    config = _make_pcp_config(CUDAGraphMode.NONE)
-    config.model_config.hf_text_config.model_type = "glm_moe_dsa"
-    config.cache_config = SimpleNamespace(cache_dtype=cache_dtype)
+def test_pcp_balances_capped_attention_for_complete_aligned_prefill(length, prompt_len, split, expected_rows):
+    config = _make_pcp_config(CUDAGraphMode.NONE, sparse_mla=False)
     config.parallel_config = ParallelConfig(prefill_context_parallel_size=16)
     buffers = AscendInputBuffers(max_num_reqs=8, max_num_tokens=length, device=torch.device("cpu"))
     batch = _make_policy_batch([length], [True])
@@ -226,7 +230,7 @@ def test_glm_pcp_balances_capped_attention_for_complete_aligned_prefill(length, 
     positions = []
     for rank in range(config.parallel_config.prefill_context_parallel_size):
         manager = _make_factory_pcp_manager(config, rank, batch_capacity=length)
-        manager.set_runner_state(config, KVCacheConfig(0, [], []), buffers)
+        manager.set_runner_state(config, KVCacheConfig(0, [], []), buffers, capped_attention_split=split)
         expected_tokens = manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np)
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             local = _partition_batch(manager, batch)
@@ -237,8 +241,7 @@ def test_glm_pcp_balances_capped_attention_for_complete_aligned_prefill(length, 
     torch.testing.assert_close(torch.cat(positions).sort().values, batch.positions)
     if expected_rows == 4:
         visible = torch.stack(positions) + 1
-        topk = config.model_config.hf_text_config.index_topk
-        assert visible.clamp_max(topk).sum(1).unique().numel() == 1
+        assert visible.clamp_max(split).sum(1).unique().numel() == 1
         assert visible.sum(1).unique().numel() == 1
 
 
