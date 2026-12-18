@@ -1,0 +1,7 @@
+pr: 26902
+entries:
+  - category: documentation
+    text: >-
+      Added v0.34.0 recipe examples for Qwen3.6-35B-A3B Prefill/Decode
+      deployment on one 950DT host, with direct Mooncake and MemCache presets
+      for W8A8 MXFP8 and W8A8C8 MXFP8 checkpoints.
