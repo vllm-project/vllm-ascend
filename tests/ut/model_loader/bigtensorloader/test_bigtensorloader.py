@@ -167,6 +167,8 @@ class TestLoadPathIsChosenByTheWholeEngine(_SnapshotTestCase):
             patch.object(self.loader, "save_snapshot", return_value=(0, {})),
             patch.object(self.loader, "_make_snapshot_writer"),
             patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_world_size", return_value=1),
+            patch("torch.distributed.get_rank", return_value=0),
             patch("torch.distributed.all_reduce", fake_all_reduce),
         ):
             returned = self.loader.load_model(self.vllm_config, _model_config(self.weights))
