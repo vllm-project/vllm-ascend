@@ -164,7 +164,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
     | Decode | 4–7 | 1 | 4 | 8200–8203 | 15645 | 30100 |
     | Coordinator | — | — | — | 8000 | — | — |
 
-    The examples use the shared launcher [`examples/external_online_dp/launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py). It starts one `vllm serve` process per local DP rank and passes the rank-specific device, API port, DP rank, and parallelism values to the role template.
+    The examples use the shared launcher [`examples/external_online_dp/launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py). It starts one `vllm serve` process per local DP rank and passes the rank-specific device, API port, DP rank, and parallelism values to the role template. Copy the launcher to the working directory, or run the commands below from `examples/external_online_dp`, and save both role templates in that directory.
 
     **Prefill Node (P)**
 
@@ -598,6 +598,6 @@ For common environment and installation issues, refer to the [Public FAQs](../..
 
 ### 10.2 Model Loading Is Still in Progress or Startup Fails
 
-Follow the per-rank Prefill and Decode logs while weights load and Decode graphs are captured. Start the coordinator after all eight engine endpoints report `Application startup complete` and their `/health` endpoints return `200`.
+Follow the Prefill and Decode launcher output while weights load and Decode graphs are captured. Start the coordinator after all eight engine endpoints report `Application startup complete` and their `/health` endpoints return `200`.
 
 If a service exits, inspect its first error and check the model/source paths, visible NPUs, Engram configuration, and UB endpoint directory against the corresponding role script.
