@@ -348,9 +348,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     defer_hybrid_cache_alignment = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
-    # Ascend RecoverSSM only implements the Triton commit path; the upstream
-    # metadata builder reads this attribute when creating the commit context.
-    recoverssm_backend = "triton"
 
     tp_size: int
     head_dim: int
@@ -429,11 +426,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.pcp_size = self.pcp_group.world_size
         self.pcp_rank = self.pcp_group.rank_in_group
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
-        self.use_pcp_head_sharding = self.pcp_size > 1
         column_linear = ColumnParallelLinear
         merged_linear = _Glm5NextMergedColumnParallelLinear
         row_linear = RowParallelLinear
-        if self.use_pcp_head_sharding:
+        if self.pcp_size > 1:
             self.tp_size = get_kda_parallel_size(vllm_config.parallel_config)
             self.tp_rank = _get_kda_parallel_rank(get_tp_group(), self.pcp_group)
             column_linear = PCPColumnParallelLinear
@@ -516,6 +512,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
             max_num_seqs = vllm_config.scheduler_config.max_num_seqs
             chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
+            # Preserve decay and normalized-key precision across both verify paths.
             self.recoverssm_records = KDARecords.allocate(
                 max_num_seqs,
                 self.local_num_heads,
@@ -523,6 +520,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.A_log.device,
+                verify_dtype=torch.float32,
                 chunked_workspace=chunked_workspace,
             )
 
@@ -806,7 +804,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if use_spec:
             assert spec_state_indices_tensor is not None
             assert num_accepted_tokens is not None
-            conv_meta = attn_metadata_narrowed.spec_decode_metadata.spec_causal_conv1d
+            spec_meta = attn_metadata_narrowed.spec_decode_metadata
+            conv_meta = spec_meta.spec_causal_conv1d
             qkv_spec = causal_conv1d(
                 qkv_spec,
                 conv_weights,
@@ -816,6 +815,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 run_mode=1,
                 num_accepted_tokens=conv_meta.num_accepted_tokens,
                 output_buffer=conv_meta.output_buffer,
+                use_upstream_conv=spec_meta.use_upstream_conv,
+                max_query_len=self.num_spec + 1,
             )
             q_spec, k_spec, v_spec = qkv_spec.split(self.local_projection_size, dim=-1)
 
@@ -896,6 +897,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.dt_bias,
                     lower_bound,
                     num_accepted_tokens,
+                    use_upstream_recurrent=spec_meta.use_upstream_recurrent,
                 )
             if spec_token_indx is None:
                 core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)

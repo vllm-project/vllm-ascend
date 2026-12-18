@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+from vllm.model_executor.layers.linear import ColumnParallelLinear, LinearBase
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Attention,
     DFlashQwen3DecoderLayer,
@@ -179,6 +180,18 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         config = self.config
+        if self.use_aux_hidden_state:
+            # Keep DFlash's input width and checkpoint prefix, but shard the FC output across TP.
+            self.fc: LinearBase = ColumnParallelLinear(
+                self.fc.input_size,
+                self.fc.output_size,
+                bias=False,
+                return_bias=False,
+                params_dtype=self.fc.params_dtype,
+                quant_config=self.quant_config,
+                prefix=self.fc.prefix,
+                gather_output=True,
+            )
         for name, choice in (
             ("hidden_norm", getattr(config, "dspark_hidden_norm_type", "gemma")),
             ("norm", getattr(config, "dspark_final_norm_type", "gemma")),
@@ -192,6 +205,12 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
         # Native MXFP8 projections retain their packed weights and scales.
         if self.quant_config is None:
             super()._build_fused_kv_buffers()
+
+    def context_kv_modules(self) -> list[nn.Module]:
+        # The quantized writer reads packed per-layer weights without fused buffers.
+        if self.quant_config is not None:
+            return [self]
+        return super().context_kv_modules()
 
     def precompute_and_store_context_kv(self, context_states, context_positions, context_slot_mapping=None):
         # Use the actual norm modules (including Gemma's +1) and assign RoPE's

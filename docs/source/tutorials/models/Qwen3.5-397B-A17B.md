@@ -6,13 +6,13 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 Qwen3.5-397B-A17B is a large-scale Qwen3.5 MoE model that combines multimodal capability, long-context inference, MTP speculative decoding, and W8A8 quantized deployment for production serving on Ascend hardware.
 
 This document describes the main validation steps for the model, including supported features, prerequisites, installation, single-node online deployment, multi-node deployment, Prefill-Decode (PD) disaggregation, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-`Qwen3.5-397B-A17B` is supported starting from **vLLM-Ascend v0.17.0rc1**. For 950DT Products, model support starts from **vLLM-Ascend v0.23.0rc1**. This document is written based on **vLLM-Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
+`Qwen3.5-397B-A17B` is supported starting from **vLLM Ascend v0.17.0rc1**. For 950DT Products, model support starts from **vLLM Ascend v0.23.0rc1**. This document is written based on **vLLM Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
 
 ## 2 Supported Features
 
@@ -52,8 +52,6 @@ For multi-node deployment, verify inter-node connectivity by following [Verify M
 
 Use mutually reachable service IPs on all nodes. In the scripts below, `local_ip` must belong to `nic_name`.
 
-For 950DT PD deployment, prepare the communication environment in [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md) and mount the required host-specific communication resources into each serving container. When `ascend_local_comm_res_path=/etc/hixlep` is set, ensure that `/etc/hixlep` contains the configuration required for that host.
-
 ## 4 Installation
 
 ### 4.1 Docker Image Installation
@@ -64,7 +62,7 @@ For 950DT PD deployment, prepare the communication environment in [Prefill-Decod
 
 Select an image for your hardware and start a container on each node. Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
-For PD deployment, use the same vLLM-Ascend release image and dependency versions on P and D.
+For PD deployment, use the same vLLM Ascend release image and dependency versions on P and D.
 
 Run the following commands as root on the **host** before starting the container. Do not run them inside the serving container: the container mounts `/sys` and `/proc/sys` read-only, so the CPU governor write fails and `sysctl` is silently ignored (it still returns 0), which makes the tuning appear to succeed without taking effect.
 
@@ -91,7 +89,6 @@ sysctl kernel.sched_migration_cost_ns=50000
       --shm-size=64g \
       --ulimit memlock=-1 \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
       -v /etc/hixlep/:/etc/hixlep/ \
       -v /root/.cache:/root/.cache \
       -v /usr/local/sbin:/usr/local/sbin \
@@ -177,7 +174,7 @@ If you want to deploy a multi-node service, set up the same environment on each 
 
 You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-existing-cann-install).
 
-If you want to deploy a multi-node service, install the same version of vLLM and vLLM-Ascend on each node.
+If you want to deploy a multi-node service, install the same version of vLLM and vLLM Ascend on each node.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
@@ -685,7 +682,7 @@ This performance-oriented example deploys 1P1D on two 8-NPU 950DT hosts with the
 
 Both nodes must use the same checkpoint revision, tokenizer, quantization metadata, and `--kv-cache-dtype mxfp8`. This example uses `MooncakeConnectorV2`: the proxy calls Prefill first, and Decode pulls the KV cache. The connector topology must remain DP1/TP8 for Prefill and DP4/TP2 for Decode.
 
-Use a high-speed service network that is reachable in both directions. On each host, `local_ip` must be the IP assigned to `nic_name`. Prepare and mount that host's own HIXL communication resources at `/etc/hixlep` as described in [Section 3.2](#32-verify-multi-node-communication). Do not reuse another host's endpoint resources.
+Use a high-speed service network that is reachable in both directions. On each host, `local_ip` must be the IP assigned to `nic_name`.
 
 #### 5.5.1 Prefill Node
 
@@ -713,6 +710,7 @@ export HCCL_SOCKET_IFNAME="${nic_name}"
 
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=AIV
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 export VLLM_USE_FASTOKENS=1
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
@@ -763,9 +761,7 @@ vllm serve "${MODEL_PATH}" \
     "kv_buffer_device": "npu",
     "kv_role": "kv_producer",
     "kv_port": "55220",
-    "engine_id": "0",
     "kv_connector_extra_config": {
-      "ascend_local_comm_res_path": "/etc/hixlep",
       "prefill": {
         "dp_size": 1,
         "tp_size": 8
@@ -792,7 +788,7 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
-Common Issues Tip: If Prefill does not become ready, verify the checkpoint metadata, all eight visible NPUs, the selected high-speed IP/NIC pair, port 30060, Mooncake port 55220, and the host-specific `/etc/hixlep` resources.
+Common Issues Tip: If Prefill does not become ready, verify the checkpoint metadata, all eight visible NPUs, the selected high-speed IP/NIC pair, port 30060, and Mooncake port 55220.
 
 #### 5.5.2 Decode Node
 
@@ -820,6 +816,7 @@ export HCCL_SOCKET_IFNAME="${nic_name}"
 
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=AIV
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 export VLLM_USE_FASTOKENS=1
 export VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
@@ -874,9 +871,7 @@ vllm serve "${MODEL_PATH}" \
     "kv_buffer_device": "npu",
     "kv_role": "kv_consumer",
     "kv_port": "56010",
-    "engine_id": "2",
     "kv_connector_extra_config": {
-      "ascend_local_comm_res_path": "/etc/hixlep",
       "prefill": {
         "dp_size": 1,
         "tp_size": 8
@@ -909,7 +904,7 @@ Common Issues Tip: If Decode fails to initialize, confirm that `--data-parallel-
 
 After both services report ready, start the standard Pull proxy on the Prefill host. Use the same reachable service IPs assigned to `local_ip` in the P and D commands. The Decode backend is the HTTP port `30050`, not the DP RPC port `6884`.
 
-Run the command from the directory containing `load_balance_proxy_server_example.py` (for example, `examples/disaggregated_prefill_v1/` in the matching vLLM-Ascend revision):
+Run the command from the directory containing `load_balance_proxy_server_example.py` (for example, `examples/disaggregated_prefill_v1/` in the matching vLLM Ascend revision):
 
 ```shell
 unset ftp_proxy
@@ -1139,7 +1134,7 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 | `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A2 PD recipe in [Section 5.6](#56-prefill-decode-disaggregation-a2) |
 | `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 PD in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [pooled A3 PD in Section 5.9](#59-pooled-prefill-decode-disaggregation-a3), plus 950DT W4A8C8 unequal-TP PD in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and [pooled 950DT PD in Section 5.8](#58-pooled-prefill-decode-disaggregation-950dt-products) |
 
-Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM-Ascend revision as the serving stack.
+Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM Ascend revision as the serving stack.
 
 Use the complete proxy command for the selected deployment:
 
@@ -1150,10 +1145,6 @@ Use the complete proxy command for the selected deployment:
 Do not use a DP RPC port or Mooncake KV-transfer port as a proxy backend. If requests reach the proxy but return no output, verify the P and D `/health` endpoints from the proxy host, confirm that the configured backend addresses exactly match each service's `--host` and HTTP port, and then run the end-to-end checks in [Section 6](#6-functional-verification).
 
 ### 5.8 Pooled Prefill-Decode Disaggregation (950DT Products)
-
-!!! warning "Validation only"
-
-    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists layerwise MemCache KV pooling as unsupported for Qwen3.5-397B-A17B on 950DT. Use the following example only to validate this configuration.
 
 This example deploys Qwen3.5-397B-A17B W4A8C8 on two 8-NPU 950DT hosts connected over UB. It adds a shared MemCache DRAM pool to the PD workflow in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products). Prefill loads reusable prefixes from the pool through AscendStore. Decode receives the current request's KV from Prefill through Mooncake.
 
@@ -1248,7 +1239,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
       --enable-expert-parallel \
       --seed 1024 \
       --served-model-name qwen3.5 \
-      --max-model-len 133120 \
+      --max-model-len 262144 \
       --max-num-batched-tokens 20480 \
       --max-num-seqs 64 \
       --enforce-eager \
@@ -1285,7 +1276,6 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
         "kv_connector": "MultiConnector",
         "kv_role": "kv_producer",
         "kv_port": "55220",
-        "engine_id": "0",
         "kv_connector_extra_config": {
           "connectors": [
             {
@@ -1358,7 +1348,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
       --enable-expert-parallel \
       --seed 1024 \
       --served-model-name qwen3.5 \
-      --max-model-len 133120 \
+      --max-model-len 262144 \
       --max-num-batched-tokens 300 \
       --max-num-seqs 100 \
       --trust-remote-code \
@@ -1395,7 +1385,6 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
         "kv_connector": "MultiConnector",
         "kv_role": "kv_consumer",
         "kv_port": "56010",
-        "engine_id": "2",
         "kv_connector_extra_config": {
           "connectors": [
             {
@@ -1404,7 +1393,6 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
               "kv_buffer_device": "npu",
               "kv_port": "56010",
               "kv_connector_extra_config": {
-                "ascend_local_comm_res_path": "/etc/hixlep",
                 "prefill": {"dp_size": 1, "tp_size": 8},
                 "decode": {"dp_size": 4, "tp_size": 2}
               }
@@ -1431,16 +1419,12 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
 ### 5.9 Pooled Prefill-Decode Disaggregation (A3)
 
-!!! warning "Validation only"
-
-    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists non-layerwise MemCache KV pooling as unsupported for Qwen3.5-397B-A17B on A2/A3. Use the following example only to validate the A3 configuration.
-
 This example adds a shared MemCache DRAM pool to the single-host A3 deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3). Both service groups run on one 16-NPU host. Use the same W4A8 checkpoint revision and tokenizer for both groups.
 
 | Role | Physical devices | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
-| Prefill | 0–7 | 1 / 8 | 30060 | 55220 | `memcache / false` |
-| Decode | 8–15 | 2 / 4 | 30050 | 56010 | `memcache / false` |
+| Prefill | 0-7 | 1 / 8 | 30060 | 55220 | `memcache / false` |
+| Decode | 8-15 | 2 / 4 | 30050 | 56010 | `memcache / false` |
 
 #### 5.9.1 Prepare MemCache
 
@@ -1658,7 +1642,7 @@ ais_bench --models vllm_api_general_chat \
   --datasets gpqa_gen_0_shot_cot_chat_prompt --debug
 ```
 
-The following result for `Qwen3.5-397B-A17B-w8a8-mtp` on `vLLM-Ascend v0.30.0 release` is provided for reference only.
+The following result for `Qwen3.5-397B-A17B-w8a8-mtp` on `vLLM Ascend v0.30.0 release` is provided for reference only.
 
 | dataset | version | metric   | mode | vllm-api-general-chat |
 | ------- | ------- | -------- | ---- | --------------------- |
@@ -1693,7 +1677,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Performance Tuning
 
@@ -1781,6 +1765,6 @@ Inspect predictions for empty responses, truncated outputs, and answer-extractio
 
 HTTP readiness does not verify KV transfer. Check P/D service IPs, NICs, routes, physical NPU IDs, communication resource mounts, and KV ports using [Section 3.2](#32-verify-multi-node-communication) and the [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md). Ensure both nodes use matching runtime environments. After correcting the configuration, restart both services and send a request through the proxy as described in [Section 6](#6-functional-verification).
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

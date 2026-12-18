@@ -22,7 +22,7 @@ def _warmup(norm):
 
 
 def _reference():
-    values = np.arange(256, dtype=np.float32)
+    values: np.ndarray = np.arange(256, dtype=np.float32)
     lut = (values / 255.0 - np.float32(0.5)) * (np.float32(1.0) / np.float32(0.5))
     return torch.from_numpy(lut).reshape(256, 1).expand(-1, 3).contiguous()
 

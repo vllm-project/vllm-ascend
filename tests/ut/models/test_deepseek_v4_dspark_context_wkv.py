@@ -3,13 +3,16 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 
+from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
 from vllm_ascend.models.deepseek_v4 import dspark as dspark_module
 from vllm_ascend.models.deepseek_v4.dspark import DeepseekV4DSparkModel
 
 
-def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch):
+@pytest.mark.parametrize("context_only", [False, True])
+def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, context_only):
     config = SimpleNamespace(
         hc_mult=4,
         hidden_size=8,
@@ -28,6 +31,7 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch):
     quant_config = object()
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
+            prefill_context_kv_only=context_only,
             draft_model_config=SimpleNamespace(hf_config=config),
         ),
         model_config=SimpleNamespace(dtype=torch.float16),
@@ -38,9 +42,11 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch):
     def layer(*args, **kwargs):
         result = torch.nn.Module()
         result.use_sequence_parallel_moe = False
-        impl = MagicMock(spec=dspark_module.AscendDSAImpl)
+        impl = MagicMock(spec=AscendDSAImpl)
         draft_impls.append(impl)
-        result.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=impl)))
+        cache = torch.nn.Module()
+        cache.impl = impl
+        result.self_attn = SimpleNamespace(kv_norm=torch.nn.Identity(), dsa_attn=SimpleNamespace(dsa_attn=cache))
         return result
 
     monkeypatch.setattr(dspark_module, "DeepseekV4DecoderLayer", layer)
@@ -54,8 +60,17 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch):
     ):
         model = DeepseekV4DSparkModel(vllm_config=vllm_config, prefix="model")
 
+    if context_only:
+        expected = {model.main_proj, model.main_norm, model.context_wkv_proj}
+        for draft_layer in model.layers.values():
+            expected.update((draft_layer.self_attn.kv_norm, draft_layer.self_attn.dsa_attn.dsa_attn))
+        assert set(model.context_kv_modules()) == expected
+
     assert len(draft_impls) == 3
     for impl in draft_impls:
+        if context_only:
+            impl.reserve_oproj_buffers.assert_not_called()
+            continue
         assert impl._oproj_buffer_pool is model._oproj_buffer_pool
         impl.reserve_oproj_buffers.assert_called_once_with(
             torch.device(dspark_module.current_platform.device_type), torch.float16

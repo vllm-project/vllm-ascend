@@ -132,3 +132,38 @@ def test_fused_norm_quant_producers_and_key_helper(monkeypatch):
         quantized, _ = fq.maybe_fused_add_norm_quant(hidden, residual, norm, linear)
         assert quantized is hidden
     fq._fused_add_norm_quant_producers.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["no_linear", "batch_invariant", "unsupported_hardware", "disabled", "group_size"],
+)
+def test_maybe_fused_rms_norm_quant(monkeypatch, reason):
+    hidden = torch.ones(4, 64, dtype=torch.bfloat16)
+    weight = torch.ones(64, dtype=hidden.dtype)
+    linear = MagicMock(custom_op=None, requires_unquantized_input=False)
+    linear.quant_method.quant_method.group_size = 32
+    linear.quant_method.quant_method.dynamic_mx_quant_scale_alg = 1
+    linear.quant_method.quant_method.input_quant_key.return_value = kMxfp8Dynamic
+    profile = MagicMock()
+    profile.supports.return_value = reason != "unsupported_hardware"
+    config = MagicMock()
+    config.ascend_compilation_config.fuse_norm_quant = reason != "disabled"
+    monkeypatch.setattr(fq, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(fq, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(fq.envs, "VLLM_BATCH_INVARIANT", reason == "batch_invariant")
+    if reason == "group_size":
+        linear.quant_method.quant_method.group_size = 64
+    test_linear = None if reason == "no_linear" else linear
+    fallback = torch.zeros_like(hidden)
+    fq._fused_norm_quant_producers.cache_clear()
+    with (
+        patch.object(fq.torch, "ops") as ops,
+        patch.object(fq.torch_npu, "npu_rms_norm", return_value=(fallback,)) as norm,
+    ):
+        fused = ops.npu.npu_rms_norm_dynamic_mx_quant
+        result = fq.maybe_fused_rms_norm_quant(hidden, weight, 1e-6, test_linear)
+    fq._fused_norm_quant_producers.cache_clear()
+    assert result is fallback
+    fused.assert_not_called()
+    norm.assert_called_once_with(hidden, weight, epsilon=1e-6)
