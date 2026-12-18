@@ -554,6 +554,7 @@ presets:
     # together so that the MXFP8 KV scales travel with the cache.
     roles:
       prefill:
+        instances: [{}]
         nodes: 1
         parallelism: tep
         args:
@@ -585,6 +586,7 @@ presets:
               prefill: { pp_size: null }
               decode: { pp_size: null }
       decode:
+        instances: [{}]
         nodes: 1
         parallelism: dep
         tp: 2
