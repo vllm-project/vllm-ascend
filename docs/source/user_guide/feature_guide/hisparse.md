@@ -113,6 +113,8 @@ HiSparse layout selection unchanged. HiSparse Pull receives the separate K/V
 planes and reorders them into token-major Host rows; layerwise Push writes each
 head's K/V components into those same rows. Prefill and Decode must use matching
 TP sizes. This does not enable TP-size mismatch or quantized multi-head transfer.
+Ordinary K/V planes retained by a HiSparse instance keep their token-major
+Decode layout; the boundary adapter maps their heads without changing the cache writer.
 
 #### Prefill DCP with HiSparse on Decode
 
