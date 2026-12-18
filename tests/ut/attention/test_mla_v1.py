@@ -395,11 +395,13 @@ class TestAscendMLABackend(TestBase):
 
         self.utils_patcher = patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=self.mock_config)
         self.utils_patcher.start()
+        self.addCleanup(self.utils_patcher.stop)
         self.mla_config_patcher = patch(
             "vllm_ascend.attention.mla_v1.get_current_vllm_config",
             return_value=self.mock_config,
         )
         self.mla_config_patcher.start()
+        self.addCleanup(self.mla_config_patcher.stop)
 
     def test_get_name(self):
         self.assertEqual(AscendMLABackend.get_name(), "ASCEND_MLA")
@@ -1294,8 +1296,8 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             kv_cache_group_id=0,
             metadata_builders=[builder],
         )
-        group = KVCacheGroup({"layer_0": self.kv_cache_spec}, FullAttentionManager.config(), 16)
-        cache_config = KVCacheConfig(1, [], [group])
+        kv_group = KVCacheGroup({"layer_0": self.kv_cache_spec}, FullAttentionManager.config(), 16)
+        cache_config = KVCacheConfig(1, [], [kv_group])
         with (
             patch(
                 "vllm_ascend.worker.v2.model_states.default.get_ascend_config",
