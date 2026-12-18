@@ -70,6 +70,43 @@ def _is_host_offloaded_param(name: str, tensor: torch.Tensor, modules_by_name: d
     return owner is not None and _owns_host_offload(owner)
 
 
+# Files that carry a checkpoint's weights. Their size and modification time
+# identify a revision of a local checkpoint in the snapshot fingerprint.
+_WEIGHT_FILE_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".index.json")
+
+
+def _checkpoint_revision(model_config: ModelConfig) -> str | None:
+    """Identify the weights a snapshot was built from.
+
+    Two revisions of one model repository share architecture, dtype and
+    loader role, so no config field tells them apart; without this key a
+    snapshot saved from revision A would be restored for revision B. A local
+    checkpoint is identified by the size and modification time of its weight
+    files, a Hub repository by the commit its config was resolved to.
+    ``None`` means the revision could not be determined.
+    """
+    model = model_config.model
+    try:
+        if os.path.isdir(model):
+            names = sorted(name for name in os.listdir(model) if name.endswith(_WEIGHT_FILE_SUFFIXES))
+            entries = []
+            for name in names:
+                weight_stat = os.stat(os.path.join(model, name))
+                entries.append((name, weight_stat.st_size, weight_stat.st_mtime_ns))
+        elif os.path.isfile(model):
+            weight_stat = os.stat(model)
+            entries = [(os.path.basename(model), weight_stat.st_size, weight_stat.st_mtime_ns)]
+        else:
+            commit = getattr(getattr(model_config, "hf_config", None), "_commit_hash", None)
+            return commit or getattr(model_config, "revision", None)
+    except OSError:
+        logger.warning(
+            "bigtensorloader: could not read checkpoint %r; its snapshots are not separated by revision", model
+        )
+        return None
+    return hashlib.sha256(json.dumps(entries).encode("utf-8")).hexdigest()
+
+
 class _SnapshotBlobWriter:
     """Bounded hand-off between weight serialization and the background writer.
 
@@ -333,6 +370,8 @@ class BigTensorLoader(BigTensorDefaultLoader):
             "architectures": architectures,
             "num_hidden_layers": getattr(hf_config, "num_hidden_layers", None),
             "num_nextn_predict_layers": getattr(hf_config, "num_nextn_predict_layers", None),
+            # Two revisions of one model share every field above.
+            "checkpoint_revision": _checkpoint_revision(model_config),
         }
 
     def _resolve_param(
@@ -397,16 +436,42 @@ class BigTensorLoader(BigTensorDefaultLoader):
         onto the fresh path.
         """
         local = self._has_snapshot(fingerprint)
-        if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
-            return local
-        flag = torch.tensor(1 if local else 0, dtype=torch.int32, device=target_device)
-        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
-        agreed = bool(flag.item())
+        agreed = self._group_agrees(local, target_device)
         if local and not agreed:
             logger.warning(
                 "bigtensorloader: another rank of this engine has no usable snapshot; "
                 "every rank falls back to a fresh load + process so the group stays "
                 "consistent"
+            )
+        return agreed
+
+    @staticmethod
+    def _group_agrees(local_ok: bool, target_device: torch.device) -> bool:
+        """True only when every rank of the engine reports ``local_ok``.
+
+        Startup only: reading the flag back synchronizes the device once.
+        """
+        if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+            return local_ok
+        flag = torch.tensor(1 if local_ok else 0, dtype=torch.int32, device=target_device)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
+        return bool(flag.item())
+
+    def _all_ranks_restored(self, restored: bool, target_device: torch.device) -> bool:
+        """Second half of the group-wide decision: agree on the restore result.
+
+        The existence check above cannot see a snapshot that is present but
+        fails validation or restore. A rank that did restore must not return
+        while a peer falls back to the fresh path: the collectives there (for
+        example the PCP weight-switch all-gathers) would run without the
+        restored ranks. Any failure therefore moves the whole group to the
+        fresh path.
+        """
+        agreed = self._group_agrees(restored, target_device)
+        if restored and not agreed:
+            logger.warning(
+                "bigtensorloader: another rank of this engine failed to restore its snapshot; "
+                "every rank falls back to a fresh load + process so the group stays consistent"
             )
         return agreed
 
@@ -1753,7 +1818,8 @@ class BigTensorLoader(BigTensorDefaultLoader):
         """Load model. fast_restore=true: snapshot present -> restore-only; absent -> load+process+async save.
 
         Restore failures never kill startup: loading falls back to the fresh
-        path (which re-saves a new, correct snapshot). Existing files are
+        path (which re-saves a new, correct snapshot), and every rank of the
+        engine takes that path together. Existing files are
         preserved for concurrent same-role readers and replaced atomically
         only after the fresh snapshot has been serialized. Mirrors netloader's
         revert_to_default philosophy -- degrade to the known-good path instead
@@ -1777,12 +1843,13 @@ class BigTensorLoader(BigTensorDefaultLoader):
                 self._config = dataclasses.replace(self._config, bulk_h2d=False)
             model = None
             context_baseline = self._snapshot_forward_context(vllm_config)
+            restored = False
             try:
                 with set_default_torch_dtype(model_config.dtype), target_device:
                     model = initialize_model(vllm_config=vllm_config, model_config=model_config, prefix=prefix)
                 self.restore_snapshot(model, target_device, fingerprint)
                 self._reload_host_offload_tables(model)
-                return model.eval()
+                restored = True
             except Exception:
                 logger.exception(
                     "bigtensorloader: snapshot restore failed; preserving the shared snapshot "
@@ -1792,6 +1859,12 @@ class BigTensorLoader(BigTensorDefaultLoader):
                 # the same role/rank may have passed _has_snapshot() and be
                 # about to open it. The fresh path atomically replaces it after
                 # serialization; a failed save leaves it for the next retry.
+
+            # Called even by the rank whose restore failed: a collective that
+            # only the successful ranks enter would leave them waiting forever.
+            if self._all_ranks_restored(restored, target_device):
+                assert model is not None
+                return model.eval()
 
             # Cleanup must run after leaving the except block. The active
             # exception traceback owns restore_snapshot's frame and its model
