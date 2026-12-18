@@ -468,29 +468,9 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        pivot_confidence = getattr(self, "pivot_draft_confidence", None)
-        relay_confidence = pivot_confidence is not None and state is not None and state.num_spec_tokens_to_schedule > 0
-        if relay_confidence:
-            pivot_confidence.proposal.zero_()
+        relay_confidence = self._maybe_reset_pivot_draft_confidence(state)
         output = super().sample_tokens(grammar_output)
-        if relay_confidence:
-            # Use the same batch and source ranks as draft-token synchronization.
-            batch = self.pcp_manager.global_batch if self.pcp_manager is not None else state.input_batch
-            proposal = pivot_confidence.proposal[: batch.num_reqs]
-            if self.is_last_pp_rank and self.pcp_manager is not None:
-                get_pcp_group().broadcast(proposal, src=0)
-            if self.pp_handler is not None:
-                # Keep confidence on the sampled-token communicator so it
-                # cannot interleave with PP hidden-state sends.
-                stream = torch.npu.current_stream()
-                broadcast_stream = self.pp_handler.broadcast_stream
-                broadcast_stream.wait_stream(stream)
-                with torch.npu.stream(broadcast_stream):
-                    torch.distributed.broadcast(
-                        proposal, src=self.pp_handler.last_rank, group=self.pp_handler.broadcast_group
-                    )
-                stream.wait_stream(broadcast_stream)
-            pivot_confidence.store_proposal(batch)
+        self._maybe_relay_pivot_draft_confidence(state, relay_confidence)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -499,6 +479,36 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.join_pending()
         return output
+
+    def _maybe_reset_pivot_draft_confidence(self, state) -> bool:
+        pivot_confidence = getattr(self, "pivot_draft_confidence", None)
+        if pivot_confidence is None or state is None or state.num_spec_tokens_to_schedule <= 0:
+            return False
+        pivot_confidence.proposal.zero_()
+        return True
+
+    def _maybe_relay_pivot_draft_confidence(self, state, relay_confidence: bool) -> None:
+        if not relay_confidence:
+            return
+        pivot_confidence = self.pivot_draft_confidence
+        assert pivot_confidence is not None
+        # Use the same batch and source ranks as draft-token synchronization.
+        batch = self.pcp_manager.global_batch if self.pcp_manager is not None else state.input_batch
+        proposal = pivot_confidence.proposal[: batch.num_reqs]
+        if self.is_last_pp_rank and self.pcp_manager is not None:
+            get_pcp_group().broadcast(proposal, src=0)
+        if self.pp_handler is not None:
+            # Keep confidence on the sampled-token communicator so it
+            # cannot interleave with PP hidden-state sends.
+            stream = torch.npu.current_stream()
+            broadcast_stream = self.pp_handler.broadcast_stream
+            broadcast_stream.wait_stream(stream)
+            with torch.npu.stream(broadcast_stream):
+                torch.distributed.broadcast(
+                    proposal, src=self.pp_handler.last_rank, group=self.pp_handler.broadcast_group
+                )
+            stream.wait_stream(broadcast_stream)
+        pivot_confidence.store_proposal(batch)
 
     def pool(self):
         output = super().pool()
