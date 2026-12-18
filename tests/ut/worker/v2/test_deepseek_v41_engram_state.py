@@ -314,3 +314,15 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
     assert captured["model_specific_attn_metadata"] is not None
     expected = torch.tensor([12, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32)
     torch.testing.assert_close(state.decoder_replay_state.calls[-1][0], expected)
+
+    # 6. A PIECEWISE break refreshes the boundaries even without prefix replay,
+    #    so the device buffer cannot keep the previous step's replay_start.
+    state._replay_start_np[0] = 0
+    state.prepare_attn(batch, CUDAGraphMode.PIECEWISE, (), slots, [], None)
+    assert state._replay_start.copy_count == 4
+    assert captured["model_specific_attn_metadata"] is None
+    torch.testing.assert_close(state.decoder_replay_state.calls[-1][0], torch.zeros(1, dtype=torch.int32))
+
+    # 7. Capture still skips the upload; capture never reads the boundaries.
+    state.prepare_attn(batch, CUDAGraphMode.PIECEWISE, (), slots, [], None, for_capture=True)
+    assert state._replay_start.copy_count == 4
