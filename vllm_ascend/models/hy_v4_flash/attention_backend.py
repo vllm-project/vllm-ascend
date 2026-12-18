@@ -1255,8 +1255,10 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             layer.indexer.ratio,
         )
     batched_selected = None
-    # Keep paged selection within request counts with validated model accuracy.
-    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
+    # The 16-slot C8 graph reuses two independent eight-request tiles. Keep
+    # BF16 and non-paged selection within their existing accuracy boundary.
+    tiled_c8 = batch_size == 16 and use_c8_pages and layer.decode_index_pages is not None
+    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and (batch_size in (2, 4, 8) or tiled_c8):
         from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection, select_pages
 
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")

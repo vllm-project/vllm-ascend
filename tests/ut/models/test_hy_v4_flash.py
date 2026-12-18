@@ -616,9 +616,10 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     out = torch.empty_like(rows)
     query = torch.zeros(batch * queries, 1, 576)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
-    if batch in (2, 4, 8):
-        assert request_tiles == [batch]
-        assert update_tiles == [batch]
+    if batch in (2, 4, 8) or (quantized and batch == 16):
+        expected_tiles = [8, 8] if batch == 16 else [batch]
+        assert request_tiles == expected_tiles
+        assert update_tiles == expected_tiles
         assert not single_requests
     else:
         assert not request_tiles
