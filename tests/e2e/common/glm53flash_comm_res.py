@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generate complete HIXL resources before isolating the P/D compute devices.
 
-Probe the installed Mooncake/HIXL in a private process group. Preserve the
-generated endpoint values from DEBUG logs.
+For PEER2PEER, prefer the matching hixl_tool on PATH. GLM and runners
+without the tool use isolated Mooncake probes with full device visibility.
 The resulting files use the existing ascend_local_comm_res_path loader.
 """
 
 import gzip
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -183,10 +184,11 @@ def read_endpoints(log_dir, *, include_planes=False):
 
 
 def mesh_pair_count(left, right):
+    # hixl_tool omits empty fields. A switch plane alone cannot satisfy a direct pair.
     return sum(
-        a["comm_id"] == b["dst_eid"]
-        and b["comm_id"] == a["dst_eid"]
-        and a["plane"] == b["plane"]
+        a["comm_id"] == b.get("dst_eid")
+        and b["comm_id"] == a.get("dst_eid")
+        and a.get("plane", "") == b.get("plane", "")
         and a["net_instance_id"] == b["net_instance_id"]
         for a in left
         for b in right
@@ -225,6 +227,107 @@ def probe_device(output, device, host_ip, expected_count):
     print(json.dumps(record), flush=True)
 
 
+def _run_hixl_tool(tool: str, root: Path, environment: dict[str, str], device_count: int) -> list[dict]:
+    """Run local_comm_res once for the whole mask, before any worker narrows it."""
+    output = root / "tool"
+    output.mkdir()
+    command = [
+        tool,
+        "local_comm_res",
+        "--protocol_desc",
+        "ub_ctp:device",
+        "--comm_resource_config",
+        '{"link_priority":"PEER2PEER"}',
+        "--output",
+        str(output),
+    ]
+    log = root / "hixl_tool.log"
+    print(f"Flash PD: generating endpoint tables with {tool}, log: {log}", flush=True)
+    with log.open("wb") as stream:
+        subprocess.run(
+            command,
+            env=environment,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            check=True,
+            timeout=PROBE_TIMEOUT_SECONDS * device_count,
+        )
+
+    records = {}
+    for path in sorted(output.glob("local_comm_res_*.json")):
+        match = re.fullmatch(r"local_comm_res_([0-9]+)_([0-9]+)\.json", path.name)
+        if not match:
+            raise ValueError(f"Unexpected hixl_tool filename: {path}")
+        # CANN resolves container remapping. The last ID is the host physical NPU.
+        device, physical = map(int, match.groups())
+        if device in records:
+            raise ValueError(f"Duplicate hixl_tool device ordinal {device} in {output}")
+        try:
+            data = json.loads(path.read_text())
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Invalid hixl_tool JSON in {path}") from error
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected a LocalCommRes object in {path}")
+        network = data.get("net_instance_id")
+        endpoints = data.get("endpoint_list")
+        if data.get("version") != "1.3" or not isinstance(network, str) or not network.strip():
+            raise ValueError(f"Invalid LocalCommRes version or net_instance_id in {path}")
+        if not isinstance(endpoints, list) or not endpoints:
+            raise ValueError(f"Missing HIXL endpoints in {path}")
+        for ep in endpoints:
+            if not isinstance(ep, dict) or ep.setdefault("net_instance_id", network) != network:
+                raise ValueError(f"Invalid endpoint or inconsistent net_instance_id in {path}")
+        records[device] = {"device": device, "physical": physical, "endpoints": endpoints, "source": str(path)}
+    if set(records) != set(range(device_count)):
+        raise ValueError(f"Expected hixl_tool ordinals 0..{device_count - 1}, got {sorted(records)} in {output}")
+    return [records[i] for i in range(device_count)]
+
+
+def _validate_pd_endpoints(results):
+    """Check device-side UB CTP addresses for this eight-NPU direct mesh."""
+    owners = {}
+    for record in results:
+        physical = record["physical"]
+        for ep in record["endpoints"]:
+            if ep.get("protocol") != "ub_ctp" or ep.get("placement") != "device":
+                raise ValueError(f"Expected ub_ctp:device on physical NPU {physical}")
+            comm_id = ep.get("comm_id")
+            dst = ep.get("dst_eid", "")
+            if not isinstance(comm_id, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", comm_id):
+                raise ValueError(f"Invalid comm_id on physical NPU {physical}")
+            if not isinstance(dst, str) or (dst and not re.fullmatch(r"[0-9a-fA-F]{32}", dst)):
+                raise ValueError(f"Invalid dst_eid on physical NPU {physical}")
+            if not dst and ep.get("plane") not in ("plane_pg_0", "plane_pg_1"):
+                raise ValueError(f"Missing direct peer or switch plane on physical NPU {physical}")
+            key = comm_id.lower()
+            if key in owners:
+                raise ValueError(f"Duplicate comm_id on physical NPUs {owners[key]} and {physical}")
+            owners[key] = physical
+
+
+def _discover_endpoints(root, assigned, environment, peer_to_peer):
+    environment["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(assigned)
+    if peer_to_peer:
+        if environment.get("HCCL_INTRA_ROCE_ENABLE") == "1":
+            raise ValueError("HCCL_INTRA_ROCE_ENABLE=1 forces Host RoCE, incompatible with this UB device mesh")
+        tool = shutil.which("hixl_tool", path=environment.get("PATH"))
+        if tool:
+            return _run_hixl_tool(tool, root, environment, len(assigned))
+        if shutil.which("hixl_tool", mode=os.F_OK, path=environment.get("PATH")):
+            raise PermissionError("hixl_tool is on PATH but is not executable")
+        print("Flash PD: hixl_tool absent from PATH, using Mooncake probes", flush=True)
+    # Only discovery needs DEBUG endpoint records; serving uses INFO.
+    log_levels = [
+        item
+        for item in environment.get("ASCEND_MODULE_LOG_LEVEL", "").split(":")
+        if item and item.partition("=")[0] != "GE"
+    ]
+    environment["ASCEND_MODULE_LOG_LEVEL"] = ":".join([*log_levels, "GE=0"])
+    return [
+        run_probe(root, index, assigned, environment, include_planes=peer_to_peer) for index in range(len(assigned))
+    ]
+
+
 def prepare_comm_resources(root, serving_environment, *, device_count=4, peer_to_peer=False):
     """Discover the full allocation using the same link preference as the serving workers."""
     environment = {**os.environ, **serving_environment}
@@ -242,20 +345,12 @@ def prepare_comm_resources(root, serving_environment, *, device_count=4, peer_to
     assert json.loads(environment.get("ASCEND_LOCAL_COMM_RES", "{}")) == {"version": "1.3"}
     assigned, _ = comm_resource_signature(serving_environment, device_count)
     root.mkdir(parents=True, exist_ok=False)
-    # Only discovery needs DEBUG endpoint records; serving uses INFO.
-    log_levels = [
-        item
-        for item in environment.get("ASCEND_MODULE_LOG_LEVEL", "").split(":")
-        if item and item.partition("=")[0] != "GE"
-    ]
-    environment["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(assigned)
-    environment["ASCEND_MODULE_LOG_LEVEL"] = ":".join([*log_levels, "GE=0"])
-    results = [
-        run_probe(root, index, assigned, environment, include_planes=peer_to_peer) for index in range(device_count)
-    ]
-
+    results = _discover_endpoints(root, assigned, environment, peer_to_peer)
     full_ids = [item["physical"] for item in results]
-    assert len(set(full_ids)) == device_count, f"Duplicate physical NPU IDs in HIXL discovery: {full_ids}"
+    if len(set(full_ids)) != device_count:
+        raise ValueError(f"Duplicate physical NPU IDs in HIXL discovery: {full_ids}")
+    if peer_to_peer:
+        _validate_pd_endpoints(results)
     matrix = [[mesh_pair_count(a["endpoints"], b["endpoints"]) for b in results] for a in results]
     (root / "discovery.json").write_text(
         json.dumps({"assigned": assigned, "probes": results, "matrix": matrix}, indent=2)
@@ -271,6 +366,11 @@ def prepare_comm_resources(root, serving_environment, *, device_count=4, peer_to
     resources = root / "resources"
     resources.mkdir()
     for record in results:
+        target = resources / f"ub_endpoint_npu_{record['physical']}.json"
+        if "source" in record:
+            # Preserve hixl_tool's exact JSON, including any additional fields.
+            shutil.copyfile(record["source"], target)
+            continue
         endpoints = record["endpoints"]
         instances = {entry["net_instance_id"] for entry in endpoints}
         assert len(instances) == 1
@@ -279,7 +379,7 @@ def prepare_comm_resources(root, serving_environment, *, device_count=4, peer_to
             # are omitted and net_instance_id belongs to the enclosing LocalCommRes.
             endpoints = [{k: v for k, v in ep.items() if v and k != "net_instance_id"} for ep in endpoints]
         data = {"version": "1.3", "net_instance_id": instances.pop(), "endpoint_list": endpoints}
-        (resources / f"ub_endpoint_npu_{record['physical']}.json").write_text(json.dumps(data, indent=2))
+        target.write_text(json.dumps(data, indent=2))
     return resources
 
 
