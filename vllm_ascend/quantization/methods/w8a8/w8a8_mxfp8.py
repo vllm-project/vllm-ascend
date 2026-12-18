@@ -848,9 +848,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
-        hidden_states, pertoken_scale = self._quant_hidden_states(
-            mlp_compute_input.hidden_states, mlp_compute_input.dynamic_scale
-        )
+        hidden_states = mlp_compute_input.hidden_states
+        hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
         layer = mlp_compute_input.layer
         assert layer is not None
         hidden_states = torch_npu.npu_grouped_matmul(
