@@ -2575,92 +2575,85 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
 === "A3 series"
 
-    The 128k/1k multi-prefix pooling example uses 16 devices, eight per role. Prefill uses TP2 × PP2 × DP2 (EP4) on devices 0–7, and Decode uses TP2 × DP4 (EP8) on devices 8–15. Both Mooncake configurations declare this topology. Both roles enable Engram CPU offload and DP shared memory.
+    This A3 W4A8C8 three-tier pooling example uses 16 devices, eight per role (`Eco-Tech/Qwen3.8-Flash-Next-w4a8c8`, served as `qwen38-pool-pd-slo`). Prefill uses TP2 × PP4 × DP1 on devices 0–7, and Decode uses TP2 × PP1 × DP4 on devices 8–15. Both `MooncakeConnectorV2` and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`), routed by `load_balance_proxy_layerwise_server_example.py`.
 
     **Prepare a new pool:**
 
-    MetaService, one standalone Memcache provider, and P/D share the host network. The provider owns the DRAM pool and the two SSD-backed devices already mapped in Section 4.3. If reusing an existing pool, check that it already has a standalone provider and a zero-capacity worker configuration.
+    MetaService, one standalone MemCache storage provider (`mmc-standalone.conf`, `protocol = device_sdma`), and P/D workers (`mmc-local.conf`) share the host network. Create the three INI files in `<MEMCACHE_CONFIG_DIR>`, replacing `<LOCAL_SERVICE_IP>` with the host communication IP and `<LOOP_DEVICE>` with the dedicated block or loop device mapped into the container.
 
-    ```bash
-    export MEMCACHE_META_URL="tcp://127.0.0.1:15000"
-    export MEMCACHE_CONFIG_STORE_URL="tcp://127.0.0.1:16000"
-    export MEMCACHE_METRICS_URL="http://127.0.0.1:18000"
-    export MEMCACHE_EVICT_HIGH=70
-    export MEMCACHE_EVICT_LOW=60
-    export MEMCACHE_SSD_PATHS="/dev/loop0:/dev/loop1"
-    export MEMCACHE_WORLD_SIZE=256
-    export MEMCACHE_DRAM_SIZE=160GB
-    export MEMCACHE_MAX_DRAM_SIZE=1024GB
-    export MEMCACHE_UBS_IO_MEM_GB=160
-    export MEMCACHE_DEVICE_COUNT=1
-    export MEMCACHE_FORCE_NEW_DISK=true
-    ```
-
-    Replace `/dev/loop0:/dev/loop1` with the two device paths already mapped in Section 4.3. Size ordinary pool DRAM and the separate UBS IO memory for this host. With `force_new_disk=true`, provider startup reinitializes SSD cache storage.
-
-    After a host reboot, confirm that the backing filesystem is mounted and check the loop mappings with `losetup -l`. Identify any dedicated NVMe device by its serial number or WWN. If a device path changes, update both the Docker mapping and `ubsio.disk.path`. Run `blockdev --getsize64` on each configured device inside the container before starting the provider.
-
-    ```bash
-    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-meta.conf" "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
-    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local-standalone.conf"
-    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
-    ```
-
-    In the copied `${MEMCACHE_CONFIG_DIR}/mmc-meta.conf`, edit the following keys:
+    **`mmc-meta.conf`:**
 
     ```ini
-    ock.mmc.meta_service_url = <MEMCACHE_META_URL>
-    ock.mmc.meta_service.config_store_url = <MEMCACHE_CONFIG_STORE_URL>
-    ock.mmc.meta_service.metrics_url = <MEMCACHE_METRICS_URL>
+    ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5027
+    ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6027
+    ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:8027
     ock.mmc.log_level = info
-    ock.mmc.evict_threshold_high = <MEMCACHE_EVICT_HIGH>
-    ock.mmc.evict_threshold_low = <MEMCACHE_EVICT_LOW>
     ```
 
-    Fill all three INI files with the selected values; running `export` later does not update them.
-
-    Configure the standalone provider in `${MEMCACHE_CONFIG_DIR}/mmc-local-standalone.conf`.
+    **`mmc-standalone.conf` (storage provider process):**
 
     ```ini
-    ock.mmc.meta_service_url = <MEMCACHE_META_URL>
-    ock.mmc.local_service.config_store_url = <MEMCACHE_CONFIG_STORE_URL>
+    ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5027
+    ock.mmc.local_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6027
     ock.mmc.log_level = info
-    ock.mmc.local_service.world_size = <MEMCACHE_WORLD_SIZE>
+    ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = <MEMCACHE_DRAM_SIZE>
-    ock.mmc.local_service.max.dram.size = <MEMCACHE_MAX_DRAM_SIZE>
+    ock.mmc.local_service.dram.size = 50GB
+    ock.mmc.local_service.max.dram.size = 2048GB
     ock.mmc.local_service.storage.enabled = true
-    ubsio.disk.path = <MEMCACHE_SSD_PATHS>
-    ubsio.mem.size_in_gb = <MEMCACHE_UBS_IO_MEM_GB>
-    ubsio.standalone.device_count = <MEMCACHE_DEVICE_COUNT>
-    ubsio.standalone.force_new_disk = <MEMCACHE_FORCE_NEW_DISK>
+    ubsio.disk.path = <LOOP_DEVICE>
+    ubsio.mem.size_in_gb = 10
+    ubsio.standalone.device_count = 1
     ```
 
-    Edit the copied worker file `mmc-local.conf` to use the same endpoints, protocol, `world_size`, and maximum DRAM size as the provider. In the worker file, set `ock.mmc.local_service.dram.size=0GB`, `ock.mmc.local_service.hbm.size=0GB`, and `ock.mmc.local_service.storage.enabled=false`. Keep the `ubsio.*` entries in the provider file.
+    **`mmc-local.conf` (engine client):**
 
-    **Start MetaService and the standalone provider**
+    ```ini
+    ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5027
+    ock.mmc.local_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6027
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_sdma
+    ock.mmc.local_service.dram.size = 0GB
+    ock.mmc.local_service.max.dram.size = 2048GB
+    ock.mmc.local_service.hbm.size = 0GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
 
-    Start MetaService in the serving container with the library exports above, unless the pool is already running:
+    **Start MetaService and the standalone provider:**
 
     ```bash
-    export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
-    python -c "from memcache_hybrid import MetaService; MetaService.main()"
+    # Terminal 1: MetaService
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    python -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
+
+    # Terminal 2: Standalone storage provider
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-standalone.conf"
+    export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, pathlib; print(":".join(str(pathlib.Path(next(iter(m.__path__))) / "lib") for m in (memcache_hybrid, memfabric_hybrid)))'):${LD_LIBRARY_PATH:-}"
+    python -u -c 'import time; from memcache_hybrid import DistributedObjectStore; s = DistributedObjectStore(); rc = s.init(0); assert rc == 0, rc; print("MemCache storage provider ready"); time.sleep(10**9)'
     ```
 
-    After the MetaService ports are listening (`ss -lntp`), [start the standalone provider](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment) and wait for its capacity to register. Initialize the model runtime from Section 4 and run the Prefill and Decode commands below in separate terminals. Use the library directories and mounted `MEMCACHE_CONFIG_DIR` from the preparation steps.
+    After MetaService ports (`5027`/`6027`/`8027`) are listening and the standalone provider reports ready, run Prefill and Decode in separate terminals.
 
-    **Prefill:**
+    **Prefill (A3 W4A8C8, devices `0–7`, TP2 × PP4 × DP1):**
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
     nic_name="<SERVICE_NETWORK_INTERFACE>"
 
-    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
 
-    unset VLLM_PP_LAYER_PARTITION
+    export VLLM_USE_MODELSCOPE=True
+    export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export PYTHONHASHSEED=0
+    export VLLM_ASCEND_PLE_BACKEND=torch
+    export VLLM_USE_FASTOKENS=1
+    export ACL_OP_INIT_MODE=1
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -2668,59 +2661,66 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export HCCL_SOCKET_IFNAME="${nic_name}"
     export no_proxy="localhost,127.0.0.1,${local_ip}"
     export NO_PROXY="${no_proxy}"
-    export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
-    export VLLM_USE_MODELSCOPE=True
+    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-    export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
-    export HCCL_BUFFSIZE=8192
+    export HCCL_BUFFSIZE=4096
+    export HCCL_BUFFSIZE_EP=4096
+    export HCCL_NPU_SOCKET_PORT_RANGE=62400-62499
+    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
-    export MEMCACHE_LIB_DIR="<MEMCACHE_LIBRARY_DIRECTORY>"
-    export MEMFABRIC_LIB_DIR="<MEMFABRIC_LIBRARY_DIRECTORY>"
-    export PYTHON_LIB_DIR="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-    export LD_LIBRARY_PATH="${MEMCACHE_LIB_DIR}:${MEMFABRIC_LIB_DIR}:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}"
-    export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
-    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES
-    export ACL_OP_INIT_MODE=1
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
-
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
-        --host 0.0.0.0 \
-        --port 25568 \
-        --served-model-name qwen38-flash-next-a3-pd \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --host 127.0.0.1 \
+        --port 18347 \
+        --served-model-name qwen38-pool-pd-slo \
+        --generation-config auto \
         --trust-remote-code \
         --quantization ascend \
         --tensor-parallel-size 2 \
-        --pipeline-parallel-size 2 \
-        --data-parallel-size 2 \
-        --max-model-len 262144 \
+        --pipeline-parallel-size 4 \
+        --prefill-context-parallel-size 1 \
+        --data-parallel-size 1 \
+        --data-parallel-address "${local_ip}" \
+        --data-parallel-rpc-port 19345 \
+        --master-addr "${local_ip}" \
+        --master-port 29450 \
+        --max-model-len 143360 \
         --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.90 \
+        --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
+        --prefix-match-unit 128 \
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32600,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":2},"decode":{"dp_size":4,"tp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":false}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"33470","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
     ```
 
-    **Decode:**
+    **Decode (A3 W4A8C8, devices `8–15`, TP2 × PP1 × DP4):**
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
     nic_name="<SERVICE_NETWORK_INTERFACE>"
 
-    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
 
-    unset VLLM_PP_LAYER_PARTITION
+    export VLLM_USE_MODELSCOPE=True
+    export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export HCCL_OP_EXPANSION_MODE=AIV
+    export PYTHONHASHSEED=0
+    export VLLM_ASCEND_PLE_BACKEND=torch
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export OMP_PROC_BIND=false
+    export ACL_OP_INIT_MODE=1
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -2728,250 +2728,279 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export HCCL_SOCKET_IFNAME="${nic_name}"
     export no_proxy="localhost,127.0.0.1,${local_ip}"
     export NO_PROXY="${no_proxy}"
-    export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
-    export VLLM_USE_MODELSCOPE=True
+    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_RT_VISIBLE_DEVICES=8,9,10,11,12,13,14,15
-    export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
-    export HCCL_BUFFSIZE=512
+    export HCCL_BUFFSIZE=1024
+    export HCCL_NPU_SOCKET_PORT_RANGE=62500-62599
+    export VLLM_ENGINE_READY_TIMEOUT_S=21600
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
-    export MEMCACHE_LIB_DIR="<MEMCACHE_LIBRARY_DIRECTORY>"
-    export MEMFABRIC_LIB_DIR="<MEMFABRIC_LIBRARY_DIRECTORY>"
-    export PYTHON_LIB_DIR="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-    export LD_LIBRARY_PATH="${MEMCACHE_LIB_DIR}:${MEMFABRIC_LIB_DIR}:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}"
-    export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
-    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES
-    export ACL_OP_INIT_MODE=1
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
-
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
-        --host 0.0.0.0 \
-        --port 25569 \
-        --served-model-name qwen38-flash-next-a3-pd \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --host 127.0.0.1 \
+        --port 18348 \
+        --served-model-name qwen38-pool-pd-slo \
+        --generation-config auto \
         --trust-remote-code \
         --quantization ascend \
         --tensor-parallel-size 2 \
+        --pipeline-parallel-size 1 \
         --data-parallel-size 4 \
-        --max-model-len 262144 \
+        --data-parallel-address "${local_ip}" \
+        --data-parallel-rpc-port 19346 \
+        --master-addr "${local_ip}" \
+        --master-port 29460 \
+        --max-model-len 143360 \
         --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.90 \
+        --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
+        --prefix-match-unit 128 \
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,12,16,32,40,44,48,64,96,128,160,192,224,256],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":32700,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":2},"decode":{"dp_size":4,"tp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_d","use_layerwise":false}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p"}}]}}'
     ```
 
-    Check the startup logs for the Prefill and Decode topologies above. Use the A3 API checks and Proxy command from Section 5.2, then perform the cache-reuse checks below.
+    **Layerwise Proxy (port `8100`):**
+
+    ```bash
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
+    export no_proxy="127.0.0.1,localhost"
+    export NO_PROXY="${no_proxy}"
+
+    python -u examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
+        --host 127.0.0.1 \
+        --port 8100 \
+        --prefiller-hosts 127.0.0.1 \
+        --prefiller-ports 18347 \
+        --decoder-hosts 127.0.0.1 \
+        --decoder-ports 18348
+    ```
+
+    Verify `http://127.0.0.1:8100/v1/models` and send a chat-completion request for `qwen38-pool-pd-slo`, then perform the cache-reuse checks below.
 
 === "950DT products"
 
-    This single-host example uses TP2 × DP2 (EP4) per role, with Prefill on devices 0–3 and Decode on devices 4–7. Use the prepared runtime from Section 4.3 and the same W4A8-MXFP checkpoint for both roles. Both roles use Mamba cache mode `align` and Mamba SSM cache dtype `bfloat16`.
+    This single-host 950DT example uses TP2 × DP2 (EP4) per role, with Prefill on devices `0–3` and Decode on devices `4–7`, using `Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp` (`served-model-name: qwen38-a5-pipeline`). Both `MooncakeConnectorV2` and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`) over `device_urma`, routed by `load_balance_proxy_layerwise_server_example.py`.
 
-    **Prepare a new pool:**
+    **Prepare `mmc-meta.conf` and `mmc-local.conf` in `<MEMCACHE_CONFIG_DIR>`:**
 
-    For a new pool, replace `<LOCAL_SERVICE_IP>` with the host address for MetaService, ConfigStore, and metrics. Replace `<SSD_DEVICE_PATH>` with the dedicated SSD device path mapped into the container in Section 4.3. For an existing pool, skip this preparation block and continue at **Set the service environment** with the existing configuration files.
+    Replace `<LOCAL_SERVICE_IP>` with the host communication IP. To enable third-tier SSD storage via UBS IO in `mmc-local.conf`, uncomment the `storage.enabled` and `ubsio.*` lines and point `ubsio.disk.path` to your dedicated SSD device.
 
-    ```bash
-    local_ip="<LOCAL_SERVICE_IP>"
-    export MEMCACHE_META_URL="tcp://${local_ip}:25250"
-    export MEMCACHE_CONFIG_STORE_URL="tcp://${local_ip}:25251"
-    export MEMCACHE_METRICS_URL="http://${local_ip}:25252"
-    export MEMCACHE_EVICT_HIGH=70
-    export MEMCACHE_EVICT_LOW=60
-    export MEMCACHE_SSD_PATHS="<SSD_DEVICE_PATH>"
-    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-meta.conf" "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
-    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local-p.conf"
-    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local-d.conf"
-    ```
-
-    In the copied `${MEMCACHE_CONFIG_DIR}/mmc-meta.conf`, edit the following keys:
+    **`mmc-meta.conf`:**
 
     ```ini
-    ock.mmc.meta_service_url = <MEMCACHE_META_URL>
-    ock.mmc.meta_service.config_store_url = <MEMCACHE_CONFIG_STORE_URL>
-    ock.mmc.meta_service.metrics_url = <MEMCACHE_METRICS_URL>
+    ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5017
+    ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6017
+    ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:8017
     ock.mmc.log_level = info
-    ock.mmc.log_output_target = screen
-    ock.mmc.evict_threshold_high = <MEMCACHE_EVICT_HIGH>
-    ock.mmc.evict_threshold_low = <MEMCACHE_EVICT_LOW>
     ```
 
-    Set the resource values for both P/D LocalService copies:
-
-    ```bash
-    export MEMCACHE_WORLD_SIZE=256
-    export MEMCACHE_DRAM_SIZE=10GB
-    export MEMCACHE_MAX_DRAM_SIZE=1024GB
-    export MEMCACHE_UBS_IO_MEM_GB=10
-    export MEMCACHE_DEVICE_COUNT=8
-    export MEMCACHE_FORCE_NEW_DISK=true
-    ```
-
-    In the copied `${MEMCACHE_CONFIG_DIR}/mmc-local-p.conf` and `${MEMCACHE_CONFIG_DIR}/mmc-local-d.conf`, edit the following keys:
+    **`mmc-local.conf`:**
 
     ```ini
-    ock.mmc.meta_service_url = <MEMCACHE_META_URL>
-    ock.mmc.local_service.config_store_url = <MEMCACHE_CONFIG_STORE_URL>
+    ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5017
+    ock.mmc.local_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6017
     ock.mmc.log_level = info
-    ock.mmc.local_service.world_size = <MEMCACHE_WORLD_SIZE>
+    ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = <MEMCACHE_DRAM_SIZE>
-    ock.mmc.local_service.max.dram.size = <MEMCACHE_MAX_DRAM_SIZE>
-    ock.mmc.local_service.storage.enabled = true
-    ubsio.disk.path = <MEMCACHE_SSD_PATHS>
-    ubsio.mem.size_in_gb = <MEMCACHE_UBS_IO_MEM_GB>
-    ubsio.standalone.device_count = <MEMCACHE_DEVICE_COUNT>
-    ubsio.standalone.force_new_disk = <MEMCACHE_FORCE_NEW_DISK>
-    ```
-
-    The eight embedded LocalServices each contribute `10GB` of pool DRAM and reserve `10` GB for UBS IO; no separate storage process is needed. `force_new_disk=true` recreates the SSD cache at stack startup, so keep the stack running during cache-reuse tests.
-
-    **Set the service environment:**
-
-    Open separate P, D, and Proxy terminals in the same container, plus a MetaService terminal only when creating a new pool. Initialize the runtime as described in Section 4.3, apply the library exports at the beginning of this section, and run the following in each terminal.
-
-    `local_ip` is the model service IP; `nic_name` is the socket network interface that owns that IP. MetaService/ConfigStore URLs are separate TCP control endpoints and need only be reachable from all clients; loopback is suitable when all processes share the host network. `device_urma` selects the UB data path and does not make the socket interface a UB interface. The supplied example uses the same host IP for both purposes, but this is not a general requirement.
-
-    ```bash
-    local_ip="<LOCAL_SERVICE_IP>"
-    nic_name="<SERVICE_NETWORK_INTERFACE>"
-
-    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY ALL_PROXY all_proxy
-    unset HCCL_INTRA_ROCE_ENABLE ASCEND_ENABLE_USE_FABRIC_MEM ASCEND_GLOBAL_RESOURCE_CONFIG
-    unset ASCEND_RT_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES MMC_LOCAL_CONFIG_PATH MMC_META_CONFIG_PATH
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export VLLM_HOST_IP="${local_ip}"
-    export HCCL_IF_IP="${local_ip}"
-    export GLOO_SOCKET_IFNAME="${nic_name}"
-    export TP_SOCKET_IFNAME="${nic_name}"
-    export HCCL_SOCKET_IFNAME="${nic_name}"
-    export NO_PROXY="localhost,127.0.0.1,${local_ip}"
-    export no_proxy="${NO_PROXY}"
-    export PYTHONHASHSEED=0
-    export VLLM_USE_MODELSCOPE=True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export HCCL_BUFFSIZE=512
-    ulimit -l unlimited
-    ulimit -s 65536
+    ock.mmc.local_service.dram.size = 50GB
+    ock.mmc.local_service.max.dram.size = 2048GB
+    # Optional third-tier SSD storage via UBS IO:
+    # ock.mmc.local_service.storage.enabled = true
+    # ubsio.disk.path = <SSD_DEVICE_PATH>
+    # ubsio.mem.size_in_gb = 10
+    # ubsio.standalone.device_count = 8
+    # ubsio.standalone.force_new_disk = true
     ```
 
     **Start MetaService (new pool only):**
 
-    Skip this command when reusing a running pool.
-
     ```bash
-    export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
-    python -c "from memcache_hybrid import MetaService; MetaService.main()"
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    python -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    For a new pool, wait until the ports configured in `mmc-meta.conf` are listening (`ss -lntp`); the example uses `25250`, `25251`, and `25252`. For an existing pool, check its actual configured endpoints instead. Then start Prefill.
+    Wait until ports `5017`, `6017`, and `8017` are listening (`ss -lntp`), then start Prefill and Decode in separate terminals.
 
-    **Prefill:**
-
-    In the Prefill terminal, first apply the library exports at the beginning of Section 5.5 and the **Set the service environment** block above, then run the following commands.
+    **Prefill (950DT, devices `0–3`, TP2 × DP2):**
 
     ```bash
-    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local-p.conf"
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
+
+    export VLLM_USE_MODELSCOPE=True
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export VLLM_RPC_TIMEOUT=3600000
+    export PYTHONHASHSEED=0
+    export ACL_OP_INIT_MODE=1
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+    export no_proxy="localhost,127.0.0.1,${local_ip}"
+    export NO_PROXY="${no_proxy}"
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_CONNECT_TIMEOUT=120
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export ASCEND_BUFFER_POOL=0:0
+    export VLLM_USE_FASTOKENS=1
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+    export HCCL_BUFFSIZE=8192
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
+    export HCCL_IF_BASE_PORT=62000
+    export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
       --host 0.0.0.0 \
-      --port 8247 \
-      --served-model-name qwen38-megamoe-sp-pd \
+      --port 18347 \
+      --served-model-name qwen38-a5-pipeline \
+      --generation-config auto \
       --trust-remote-code \
       --quantization ascend \
       --tensor-parallel-size 2 \
+      --pipeline-parallel-size 1 \
       --data-parallel-size 2 \
-      --max-model-len 262144 \
+      --data-parallel-address "${local_ip}" \
+      --data-parallel-rpc-port 19345 \
+      --master-addr "${local_ip}" \
+      --master-port 29450 \
+      --max-model-len 143360 \
       --max-num-seqs 64 \
-      --max-num-batched-tokens 4096 \
+      --max-num-batched-tokens 16384 \
       --gpu-memory-utilization 0.9 \
-      --enable-prefix-caching \
-      --mamba-ssm-cache-dtype bfloat16 \
+      --no-enable-prefix-caching \
       --async-scheduling \
       --enable-expert-parallel \
+      --mamba-cache-mode align \
+      --mamba-ssm-cache-dtype bfloat16 \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --compilation-config '{"cudagraph_mode":"NONE"}' \
       --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
       --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"32470","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}' \
-      --enable-auto-tool-choice \
-      --tool-call-parser qwen3_coder \
-      --reasoning-parser qwen3 \
-      --data-parallel-address "${VLLM_HOST_IP}" \
-      --data-parallel-rpc-port 29770
+      --api-server-count 1 \
+      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"33470","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
     ```
 
-    Wait for the Prefill API on port `8247` to become ready, then start Decode in a new terminal.
-
-    **Decode:**
-
-    In the Decode terminal, first apply the library exports at the beginning of Section 5.5 and the **Set the service environment** block above, then run the following commands.
+    **Decode (950DT, devices `4–7`, TP2 × DP2):**
 
     ```bash
-    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local-d.conf"
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP VLLM_USE_FASTOKENS
+
+    export VLLM_USE_MODELSCOPE=True
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export VLLM_RPC_TIMEOUT=3600000
+    export PYTHONHASHSEED=0
+    export ACL_OP_INIT_MODE=1
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+    export no_proxy="localhost,127.0.0.1,${local_ip}"
+    export NO_PROXY="${no_proxy}"
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_CONNECT_TIMEOUT=120
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export ASCEND_BUFFER_POOL=0:0
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
+    export HCCL_BUFFSIZE=8192
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
+    export HCCL_IF_BASE_PORT=63000
+    export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
       --host 0.0.0.0 \
-      --port 8248 \
-      --served-model-name qwen38-megamoe-sp-pd \
+      --port 18348 \
+      --served-model-name qwen38-a5-pipeline \
+      --generation-config auto \
       --trust-remote-code \
       --quantization ascend \
       --tensor-parallel-size 2 \
+      --pipeline-parallel-size 1 \
       --data-parallel-size 2 \
-      --max-model-len 262144 \
+      --data-parallel-address "${local_ip}" \
+      --data-parallel-rpc-port 19346 \
+      --master-addr "${local_ip}" \
+      --master-port 29460 \
+      --max-model-len 143360 \
       --max-num-seqs 64 \
       --max-num-batched-tokens 4096 \
       --gpu-memory-utilization 0.9 \
-      --enable-prefix-caching \
-      --mamba-ssm-cache-dtype bfloat16 \
+      --no-enable-prefix-caching \
       --async-scheduling \
       --enable-expert-parallel \
+      --mamba-cache-mode align \
+      --mamba-ssm-cache-dtype bfloat16 \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-      --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
+      --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false},"scheduler_config":{"recompute_scheduler_enable":true}}' \
       --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"32480","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"1","use_layerwise":false}}]}}' \
-      --enable-auto-tool-choice \
-      --tool-call-parser qwen3_coder \
-      --reasoning-parser qwen3 \
-      --data-parallel-address "${VLLM_HOST_IP}" \
-      --data-parallel-rpc-port 29780
+      --api-server-count 1 \
+      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p"}}]}}'
     ```
 
-    After the Decode API on port `8248` is ready, start Proxy from the vLLM-Ascend repository root in another terminal.
-
-    **Proxy:**
+    **Layerwise Proxy (port `8100`):**
 
     ```bash
-    python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-        --host 0.0.0.0 --port 8249 \
-        --prefiller-hosts "${VLLM_HOST_IP}" --prefiller-ports 8247 \
-        --decoder-hosts "${VLLM_HOST_IP}" --decoder-ports 8248 \
-        --workers 1
+    local_ip="<LOCAL_SERVICE_IP>"
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+
+    python examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
+        --host "${local_ip}" \
+        --port 8100 \
+        --prefiller-hosts "${local_ip}" \
+        --prefiller-ports 18347 \
+        --decoder-hosts "${local_ip}" \
+        --decoder-ports 18348
     ```
 
     **Service verification:**
 
     ```bash
-    curl --fail "http://127.0.0.1:8249/v1/models"
-    curl --fail "http://127.0.0.1:8249/v1/chat/completions" \
+    local_ip="<LOCAL_SERVICE_IP>"
+    curl --fail "http://${local_ip}:8100/v1/models"
+    curl --fail "http://${local_ip}:8100/v1/chat/completions" \
         -H "Content-Type: application/json" \
-        -d '{"model":"qwen38-megamoe-sp-pd","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":1024,"temperature":0}'
+        -d '{"model":"qwen38-a5-pipeline","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":1024,"temperature":0}'
     ```
-
-    The tested configuration sets `lookup_rpc_port` to `"0"` for Prefill and `"1"` for Decode.
 
 **Verify three-tier cache reuse:**
 
