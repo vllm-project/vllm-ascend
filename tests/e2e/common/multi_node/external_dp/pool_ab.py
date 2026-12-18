@@ -258,9 +258,7 @@ class _ControlChannel:
 class _ControlServer:
     """Accept one control connection per non-driver node."""
 
-    def __init__(
-        self, port: int, host: str, expected_clients: int = 1, timeout: int = READY_TIMEOUT_SECONDS
-    ):
+    def __init__(self, port: int, host: str, expected_clients: int = 1, timeout: int = READY_TIMEOUT_SECONDS):
         self.port = port
         self.host = host
         self.expected_clients = expected_clients

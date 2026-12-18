@@ -430,10 +430,10 @@ jobs:
         run: |
           gate=base-scripts/.github/workflows/scripts/codeql_gate.py
           if [ -f "$gate" ]; then
-            python3 "$gate" sarif-results
+            python3 "$gate" sarif-results --all
           else
             echo "::notice::No codeql_gate.py on the base commit; running the PR copy for this run."
-            python3 .github/workflows/scripts/codeql_gate.py sarif-results
+            python3 .github/workflows/scripts/codeql_gate.py sarif-results --all
           fi
 
       - name: Upload CodeQL SARIF results
