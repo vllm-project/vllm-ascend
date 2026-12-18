@@ -2,8 +2,3 @@ pr: 26186
 entries:
   - category: performance
     text: Qwen4Exp accelerates multi-token prediction by fusing BF16 QSA projections, overlapping attention metadata preparation, and processing only selected rows after attention.
-  - category: performance
-    text: >-
-      Qwen4Exp BF16 users on Atlas A3 can build the optional AscendC extension
-      and set `qwen4_exp.fused_hc_combine_mix` to `true` in `--additional-config`
-      to fuse residual updates during prefill. This option defaults to `false`.

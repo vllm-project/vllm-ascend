@@ -95,7 +95,6 @@ For example, pass `--additional-config '{"qwen4_exp":{"fused_step_metadata":fals
 | `lm_head_nz` | bool | Convert eligible untied, unquantized LM-head weights to FRACTAL_NZ. |
 | `fused_step_metadata` | bool | Use Ascend kernels for QSA, GBSA and PLE metadata. |
 | `fused_mtp_entry` | bool | Combine the MTP entry projections before their tensor-parallel all-gather and fuse eligible vocabulary lookups for the target and draft models. |
-| `fused_hc_combine_mix` | bool | Defaults to `false`. On A3, fuse the pending HC residual into the BF16 TextGatedResidual input stage for eligible prefill shapes. Requires the optional AscendC libraries described in `csrc/kernels/hc_combine_mix/README.md`. Other shapes use the original path. |
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

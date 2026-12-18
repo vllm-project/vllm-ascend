@@ -672,7 +672,6 @@ class Qwen4ExpOptimizationConfig:
     lm_head_nz: bool = True
     fused_step_metadata: bool = True
     fused_mtp_entry: bool = True
-    fused_hc_combine_mix: bool = False
 
 
 @config
