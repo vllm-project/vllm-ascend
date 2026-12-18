@@ -23,3 +23,17 @@ entries:
       DeepSeek V4.1 runs with `--load-format bigtensorloader` and no explicit
       `--engram-config` now resolve the same host-offload Engram default as
       every other load format; explicit engram configurations are unchanged.
+  - category: bugfix
+    text: >-
+      BigTensorLoader snapshots now work for models whose weight containers
+      use keys that are not JSON-native (for example `torch.dtype` or enum
+      keys, as in DeepSeek V4.1 on Ascend 950); previously the snapshot could
+      not be written for such models. Keys that cannot be encoded are skipped
+      with a warning instead of failing the save.
+  - category: bugfix
+    text: >-
+      With DeepSeek V4.1 Engram tables in host-shared memory
+      (`dp_shared_memory`), the BigTensorLoader snapshot no longer contains
+      the Engram tables (about 206 GiB per rank on Ascend 950, which could
+      fill the snapshot storage). The tables are streamed from the checkpoint
+      on every start, including a start that restores from a snapshot.
