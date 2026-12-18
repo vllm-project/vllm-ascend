@@ -1087,6 +1087,24 @@ guide_sections:
     engram keeps the 51B N-gram embedding table in host memory, which is what lets the
     checkpoint fit in 8 x 64 GB per node.
 
+    ### What the page selects on Ascend
+
+    The Variant row lists every checkpoint in the core recipe. NVFP4, FP8 and BF16 are
+    the shared builds, and W4A8-MXFP is the 950DT build; selecting any of them moves
+    Hardware to a profile that runs it. This page carries Ascend commands for W4A8 on
+    A2/A3 and W4A8-MXFP on 950DT only.
+
+    On A2 the W4A8 PD preset selects Ascend Router with `MooncakeConnectorV2`, matching
+    the two-node deployment below. The PD Router and PD Connector rows also offer vLLM
+    Router and NIXL; this guide does not cover that combination on Ascend, so keep Ascend
+    Router with Mooncake (Ascend) unless you have validated another path.
+
+    Frontend, KV Offload, Nodes and Advanced are shared builder controls. The presets
+    select the Python frontend, which is the path the tutorial validates. KV Offload
+    (including LMCache) and the Advanced tuning flags are not validated on Ascend; leave
+    KV Offload Off and Advanced empty unless you have tested the combination on the
+    target NPU.
+
     The weights are the ModelScope build `Eco-Tech/Qwen3.8-Flash-Next-w4a8`.
     `VLLM_USE_MODELSCOPE=True` with the repo id works, and so does a local copy — mount
     it into the container and pass the in-container path to `vllm serve`.
