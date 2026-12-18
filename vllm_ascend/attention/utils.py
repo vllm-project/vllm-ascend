@@ -798,27 +798,16 @@ def _select_seq_lens(
 
     Defaults to the CPU mirror: ``_seq_lens_cpu`` is always available and
     updated during draft iterations, while ``seq_lens_cpu`` is None in async
-    spec decode mode. Cross-attention prefers ``seq_lens_cpu_upper_bound``
-    (populated from the original encoder lengths by ``CrossAttentionBuilder``
-    even when decode rows are zeroed in ``encoder_seq_lens_cpu``), avoiding an
-    NPU->CPU sync at ``seq_lens.tolist()`` while ``seq_lens_gpu`` keeps the
-    device tensor. Generic parallel drafting overrides with the NPU
-    ``seq_lens``; the one exception is DSpark on the GLM5.2 family, whose CPU
-    mirror carries the same post-rejection-sampling lengths across draft
-    iterations.
+    spec decode mode. Cross-attention and generic parallel drafting override
+    this with the NPU ``seq_lens``; the one exception is DSpark on the GLM5.2
+    family, whose CPU mirror carries the same post-rejection-sampling lengths
+    across draft iterations, so building from it skips the NPU->CPU sync at
+    ``seq_lens.tolist()`` in the metadata build.
     """
-    model_config = vllm_config.model_config
-    num_reqs = common_attn_metadata.num_reqs
-    if common_attn_metadata.encoder_seq_lens is not None or common_attn_metadata.encoder_seq_lens_cpu is not None:
-        # CrossAttentionBuilder populates seq_lens_cpu_upper_bound from the
-        # original encoder lengths even when it zeroes decode rows in
-        # encoder_seq_lens_cpu for slot mapping.
-        if common_attn_metadata.seq_lens_cpu_upper_bound is not None:
-            return common_attn_metadata.seq_lens_cpu_upper_bound[:num_reqs]
-        return common_attn_metadata.seq_lens
-
     # Prefer _seq_lens_cpu (always available, updated during draft
     # iterations) over seq_lens_cpu (None in async spec decode mode).
+    model_config = vllm_config.model_config
+    num_reqs = common_attn_metadata.num_reqs
     if common_attn_metadata._seq_lens_cpu is not None:
         seq_lens = common_attn_metadata._seq_lens_cpu[:num_reqs]
     elif common_attn_metadata.seq_lens_cpu is not None:
@@ -826,6 +815,8 @@ def _select_seq_lens(
     else:
         seq_lens = common_attn_metadata.seq_lens[:num_reqs].to("cpu")
 
+    if common_attn_metadata.encoder_seq_lens is not None:
+        seq_lens = common_attn_metadata.seq_lens
     if speculative_config is not None:
         # vLLM #63373 moved this capability off the deprecated legacy field.
         parallel_drafting = speculative_config.speculator_config.parallel_drafting

@@ -288,15 +288,14 @@ class TestAscendAttentionMetadataBuilder(TestBase):
                 self.assertIs(mock_ascend_metadata.call_args.kwargs["causal"], input_causal)
                 self.assertIs(common_attn_metadata.causal, input_causal)
 
-    def test_cross_attention_mixed_prefill_decode_retains_encoder_lengths_without_sync(self):
+    def test_cross_attention_mixed_prefill_decode_retains_encoder_lengths(self):
         import numpy as np
         from vllm.model_executor.layers.attention.cross_attention import create_cross_attention_backend
 
         spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
         builder_cls = create_cross_attention_backend(AscendAttentionBackend).get_builder_cls()
         builder = builder_cls(spec, ["layer.0"], self.mock_vllm_config, torch.device("cpu"))
-        enc_dev = MagicMock(name="encoder_seq_lens_device")
-        enc_dev.tolist.side_effect = enc_dev.to.side_effect = AssertionError("must not sync device encoder_seq_lens")
+        enc_lens = torch.tensor([23, 11], dtype=torch.int32)
         qsl = torch.tensor([0, 1, 4], dtype=torch.int32)
         dec_lens = torch.tensor([5, 3], dtype=torch.int32)
         common = AscendCommonAttentionMetadata(
@@ -306,7 +305,7 @@ class TestAscendAttentionMetadataBuilder(TestBase):
             _seq_lens_cpu=dec_lens,
             seq_lens_cpu=dec_lens,
             seq_lens_cpu_upper_bound=dec_lens,
-            encoder_seq_lens=enc_dev,
+            encoder_seq_lens=enc_lens,
             encoder_seq_lens_cpu=np.array([23, 11], dtype=np.int32),
             num_reqs=2,
             num_actual_tokens=4,
@@ -324,9 +323,8 @@ class TestAscendAttentionMetadataBuilder(TestBase):
 
         self.assertEqual((metadata.num_decodes, metadata.num_prefills, metadata.slot_mapping.numel()), (1, 1, 11))
         self.assertEqual(metadata.seq_lens_list, [23, 11])
-        self.assertTrue(torch.equal(metadata.seq_lens, torch.tensor([23, 11], dtype=torch.int32)))
-        self.assertEqual(metadata.seq_lens.device.type, "cpu")
-        self.assertIs(metadata.seq_lens_gpu, enc_dev)
+        self.assertIs(metadata.seq_lens, enc_lens)
+        self.assertIs(metadata.seq_lens_gpu, enc_lens)
         self.assertFalse(metadata.causal)
 
 
