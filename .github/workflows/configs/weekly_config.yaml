@@ -1,6 +1,4 @@
-# Single source of truth for the Weekly-A2 / Weekly-A3 test matrix.
-# Mirrors nightly_config.yaml's layout but only contains the sections
-# exercised by schedule_weekly_test_a2.yaml and schedule_weekly_test_a3.yaml.
+# Weekly test matrix. Weekly-A5 selects only the Qwen4 GPQA case.
 # Adding a new weekly test case is just appending a `- name: ...` entry
 # under the matching section.
 # Add `/weekly <name> --a3-560t` cases under the dedicated `a3-560t` section.
@@ -256,32 +254,36 @@ a3-560t:
     test_config:
       # pytest-driven tests
 
-  a5:
-    #   multi_node:
-    #     test_config:
-    #       - name: Qwen3-235B-W8A8-EPLB
-    #         size: 2
-    #         config_file_path: Qwen3-235B-W8A8-EPLB.yaml
-    #   single_node:
-    #     test_config:
-    #       - name: Qwen3.5-397B-A17B-w4a8-mtp
-    #         os: linux-aarch64-a5-8
-    #         config_file_path: Qwen3.5-397B-A17B-w4a8-mtp.yaml
-    single_node:
-      test_config:
-        - name: Qwen3_6_27b_A5
-          os: linux-aarch64-a5-8
-          config_file_path: Qwen3_6_27b_A5_weekly.yaml
-          config_base_path: tests/SIT/cases/models/configs/Qwen
-        - name: Qwen3_6_27B_W8A8_A5
-          os: linux-aarch64-a5-8
-          config_file_path: Qwen3_6_27B_W8A8_A5_weekly.yaml
-          config_base_path: tests/SIT/cases/models/configs/Qwen
-        - name: Qwen3_5_35B_A3B_FP8_A5
-          os: linux-aarch64-a5-8
-          config_file_path: Qwen3_5_35B_A3B_FP8_A5_weekly.yaml
-          config_base_path: tests/SIT/cases/models/configs/Qwen
-        - name: DeepSeek_V4_Flash_A5
-          os: linux-aarch64-a5-8
-          config_file_path: DeepSeek_V4_Flash_A5_weekly.yaml
-          config_base_path: tests/SIT/cases/models/configs/DeepSeek
+a5:
+  #   multi_node:
+  #     test_config:
+  #       - name: Qwen3-235B-W8A8-EPLB
+  #         size: 2
+  #         config_file_path: Qwen3-235B-W8A8-EPLB.yaml
+  #   single_node:
+  #     test_config:
+  #       - name: Qwen3.5-397B-A17B-w4a8-mtp
+  #         os: linux-aarch64-a5-8
+  #         config_file_path: Qwen3.5-397B-A17B-w4a8-mtp.yaml
+  single_node:
+    test_config:
+      - name: Qwen4_35B_A3B_BF16_A5
+        os: linux-aarch64-a5-fed-4
+        config_file_path: Qwen4_35B_A3B_BF16_A5_weekly.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
+      - name: Qwen3_6_27b_A5
+        os: linux-aarch64-a5-8
+        config_file_path: Qwen3_6_27b_A5_weekly.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
+      - name: Qwen3_6_27B_W8A8_A5
+        os: linux-aarch64-a5-8
+        config_file_path: Qwen3_6_27B_W8A8_A5_weekly.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
+      - name: Qwen3_5_35B_A3B_FP8_A5
+        os: linux-aarch64-a5-8
+        config_file_path: Qwen3_5_35B_A3B_FP8_A5_weekly.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
+      - name: DeepSeek_V4_Flash_A5
+        os: linux-aarch64-a5-8
+        config_file_path: DeepSeek_V4_Flash_A5_weekly.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek

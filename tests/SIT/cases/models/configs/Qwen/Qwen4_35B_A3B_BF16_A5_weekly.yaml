@@ -1,0 +1,59 @@
+# Each case uses four ranks (TP2 x DP2) with expert parallelism across all four.
+test_cases:
+  - name: Qwen4-35B-A3B-BF16-A5-GPQA
+    model: Qwen/Qwen4-35B-A3B
+    envs:
+      ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3"
+      SERVER_PORT: DEFAULT_PORT
+      VLLM_USE_MODELSCOPE: "true"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "1200"
+      VLLM_ASCEND_ENABLE_FLASHCOMM1: "0"
+      VLLM_ASCEND_ENABLE_NZ: "0"
+      HCCL_OP_EXPANSION_MODE: AIV
+      HCCL_BUFFSIZE: "1024"
+      TASK_QUEUE_ENABLE: "1"
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:False
+    server_cmd:
+      - --host
+      - 0.0.0.0
+      - --port
+      - $SERVER_PORT
+      - --trust-remote-code
+      - --dtype
+      - bfloat16
+      - --tensor-parallel-size
+      - "2"
+      - --data-parallel-size
+      - "2"
+      - --enable-expert-parallel
+      - --additional-config
+      - '{"weight_nz_mode":0,"rl_config":{"enabled":true}}'
+      - --block-size
+      - "1024"
+      - --max-num-batched-tokens
+      - "8192"
+      - --gpu-memory-utilization
+      - "0.8"
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      # Reserve 8192 tokens for the prompt in addition to the generation budget.
+      - --max-model-len
+      - "270336"
+      - --max-num-seqs
+      - "32"
+      - --reasoning-parser
+      - qwen4
+    benchmarks:
+      acc_gpqa:
+        case_type: accuracy
+        dataset_path: vllm-ascend/gpqa
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gpqa/gpqa_gen_0_shot_cot_chat_prompt
+        max_out_len: 262144
+        batch_size: 1024
+        temperature: 0
+        seed: 1234
+        # Mean of 175, 169 and 167 correct out of 198. Allow two percentage points.
+        baseline: 86.03
+        threshold: 2
