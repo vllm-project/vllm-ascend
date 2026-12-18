@@ -143,6 +143,19 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                     public_keys.update(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
         return list(public_keys)
 
+    def _query_resident_gvas(self, keys: list[str]) -> dict[str, int]:
+        infos = self.store_scheduler.batch_get_key_info(keys)
+        if infos is None or len(infos) != len(keys):
+            return {}
+        resident = {}
+        for key, info in zip(keys, infos, strict=True):
+            if info is None or info.size() <= 0:
+                continue
+            gva = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
+            if gva:
+                resident[key] = gva
+        return resident
+
     def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
         prepare_start_monotonic = time.monotonic()
         for event_id, (leased_keys, remaining_workers, cleanup_deadline) in list(self._scheduler_read_leases.items()):
@@ -160,33 +173,40 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not lookup_keys:
             return None
 
+        acquired: list[str] = []
         try:
-            key_info_results = self.store_scheduler.batch_get_key_info(lookup_keys)
-            if key_info_results is None or len(key_info_results) != len(lookup_keys):
+            # This query also rewarms SSD hits. A key can be recreated before
+            # the lease is granted, so only keep the keys from this probe.
+            keys_to_lease = list(self._query_resident_gvas(lookup_keys))
+            if not keys_to_lease:
                 return None
-            key_gva_map: dict[str, int] = {}
-            for key, key_info in zip(lookup_keys, key_info_results, strict=True):
-                if key_info is None or key_info.size() <= 0:
-                    continue
-                gva = next((addr for addr in key_info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
-                if gva:
-                    key_gva_map[key] = gva
-            if not key_gva_map:
-                return None
-            keys_to_lease = list(key_gva_map)
             lease_start_wall_time = time.time()
-            lease_statuses = self.store_scheduler.batch_add_lease(keys_to_lease, LAYERWISE_READ_LEASE_TTL_MS)
+            lease_statuses, gvas = self.store_scheduler.batch_add_lease_with_gva(
+                keys_to_lease, LAYERWISE_READ_LEASE_TTL_MS
+            )
             if lease_statuses is None or len(lease_statuses) != len(keys_to_lease):
                 # We cannot tell which adds succeeded. Removing a key here could release
                 # a lease an earlier step still needs. Let any successful adds expire.
                 return None
-            # The queried address must stay valid until the key's lease is acquired.
-            leased_gva_map = {
-                key: key_gva_map[key] for key, status in zip(keys_to_lease, lease_statuses, strict=True) if status == 0
-            }
+            acquired = [key for key, status in zip(keys_to_lease, lease_statuses, strict=True) if status == 0]
+            if not acquired:
+                return None
+            if gvas is None:
+                # Older SDKs only return statuses. Refresh under the lease.
+                leased_gva_map = self._query_resident_gvas(acquired)
+            else:
+                leased_gva_map = {
+                    key: gva
+                    for key, status, gva in zip(keys_to_lease, lease_statuses, gvas, strict=True)
+                    if status == 0 and 0 < gva < MEMCACHE_SSD_HIT_GVA
+                }
         except Exception:
+            if acquired:
+                self._release_scheduler_read_keys(acquired)
             logger.warning("Scheduler GVA read preparation failed; using worker lookup", exc_info=True)
             return None
+        if len(leased_gva_map) != len(acquired):
+            self._release_scheduler_read_keys([key for key in acquired if key not in leased_gva_map])
         if not leased_gva_map:
             return None
         event_id = next(self._read_lease_ids)
