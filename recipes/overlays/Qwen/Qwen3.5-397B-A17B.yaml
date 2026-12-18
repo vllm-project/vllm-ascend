@@ -896,7 +896,6 @@ presets:
             kv_connector: MultiConnector
             kv_role: kv_producer
             kv_port: '55220'
-            engine_id: '0'
             kv_connector_extra_config:
               connectors:
                 - kv_connector: MooncakeConnectorV2
@@ -941,7 +940,6 @@ presets:
             kv_connector: MultiConnector
             kv_role: kv_consumer
             kv_port: '56010'
-            engine_id: '2'
             kv_connector_extra_config:
               connectors:
                 - kv_connector: MooncakeConnectorV2
@@ -1031,7 +1029,6 @@ presets:
             kv_buffer_device: npu
             kv_role: kv_producer
             kv_port: '55220'
-            engine_id: '0'
             kv_connector_extra_config:
               connectors:
                 - kv_connector: MooncakeConnectorV2
@@ -1069,7 +1066,6 @@ presets:
             kv_buffer_device: npu
             kv_role: kv_consumer
             kv_port: '56010'
-            engine_id: '2'
             kv_connector_extra_config:
               connectors:
                 - kv_connector: MooncakeConnectorV2
