@@ -94,6 +94,23 @@ def _image_request(
     )
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM #65923 added per-group sync load recovery")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+def test_sync_load_records_blocks_for_failure_recovery(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.connector = MagicMock()
+    scheduler.connector.get_num_new_matched_tokens.return_value = (BLOCK_SIZE, False)
+    request = _image_request([])
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert output.has_sync_kv_loads
+    blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    assert any(blocks)
+    assert scheduler._sync_kv_load_blocks == {request.request_id: blocks}
+
+
 @pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
 def test_new_request_block_ids(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
