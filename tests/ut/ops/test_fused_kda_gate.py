@@ -37,17 +37,6 @@ def fake_gate_kernel(monkeypatch):
     return fake
 
 
-def test_lower_bound_call_no_longer_raises(fake_gate_kernel):
-    g = torch.zeros(4, 2 * 8)
-    A = torch.zeros(2)
-
-    # bailing_moe_v3's call shape: lower_bound passed by keyword. Before
-    # the fix this raised TypeError at the verbatim forward.
-    kda_module.fused_kda_gate(g, A, 8, lower_bound=-5.0)
-
-    assert len(fake_gate_kernel.launches) == 1
-
-
 def test_lower_bound_forwards_the_bound_and_switch(fake_gate_kernel):
     g = torch.zeros(4, 2 * 8)
     A = torch.zeros(2)

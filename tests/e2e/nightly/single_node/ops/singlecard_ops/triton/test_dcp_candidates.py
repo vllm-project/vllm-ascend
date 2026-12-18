@@ -20,6 +20,12 @@ from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack
         (16, 48, 2048, 2048, torch.float32, 15, False),
         (17, 49, 2048, 2048, torch.bfloat16, 16, False),
         (8, 65, 2048, 2051, torch.float32, None, False),
+        # M3 TopK16 reuses the same oracle, packing and changed-input graph checks.
+        (1, 2, 16, 16, torch.float32, 0, True),
+        (2, 17, 16, 16, torch.float32, None, True),
+        (2, 17, 16, 16, torch.bfloat16, 1, False),
+        (4, 48, 16, 16, torch.float32, None, False),
+        (4, 48, 16, 16, torch.bfloat16, 2, True),
         # Cover ties on the unsorted and presorted merge paths.
         (3, 17, 31, 33, torch.float32, None, True),
         (8, 128, 2048, 2048, torch.bfloat16, 7, True),

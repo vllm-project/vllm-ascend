@@ -688,6 +688,6 @@ Select TP, PP, DP, and EP together according to model compatibility, weight
 memory, KV-cache capacity, and communication performance. Validate the
 complete topology on the target cluster.
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

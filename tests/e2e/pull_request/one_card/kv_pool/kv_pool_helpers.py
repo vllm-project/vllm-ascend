@@ -109,7 +109,6 @@ from tests.e2e.pull_request.kv_pool_watch import (
     extract_pool_answer,
     snapshot_metrics,
 )
-from vllm_ascend.utils import vllm_version_is
 
 MODEL = os.environ.get("QWEN38_POOL_MODEL", "Eco-Tech/Qwen3.8-27B-w8a8")
 # Performance is measured the way a serving workload meets the pool - and the
@@ -647,11 +646,8 @@ def _leg(
             async_scheduling=True,
             compilation_config={"cudagraph_mode": "PIECEWISE" if use_layerwise else "FULL_DECODE_ONLY"},
         )
-        if vllm_version_is("0.34.0"):
-            kwargs["mamba_cache_mode"] = "align"
-        elif use_pool:
-            # Main requires prefix caching to allocate transferable Mamba
-            # states. Disable the local lookups and writes in the scheduler.
+        if use_pool:
+            # Keep Mamba states aligned and restrict measured hits to the external store.
             kwargs["enable_prefix_caching"] = True
             kwargs["scheduler_cls"] = PoolOnlyAsyncScheduler
         if use_pool:

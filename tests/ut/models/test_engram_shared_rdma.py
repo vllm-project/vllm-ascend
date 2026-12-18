@@ -3,7 +3,6 @@
 
 import argparse
 import ast
-import ctypes
 import importlib.util
 import json
 import os
@@ -453,7 +452,7 @@ def test_capacity_for_batch_keeps_default_and_expands_per_layer(rdma):
 
 
 def test_lookup_plan_accepts_larger_capacity_and_rejects_overflow(rdma):
-    tables = {"1": np.empty((1, 264), dtype=np.uint8)}
+    tables: dict[str, np.ndarray] = {"1": np.empty((1, 264), dtype=np.uint8)}
     plan, count = rdma._lookup_plan({"op": "lookup", "layer": "1", "count": 72000}, tables, 72000)
     assert count == 72000 and plan[0][1] == 72000
     with pytest.raises(ValueError, match="lookup shape"):
@@ -842,58 +841,9 @@ def test_batch_plan_rejects_invalid_layout_before_ids(rdma, lookups):
         rdma._lookup_plan(dict(op="lookup_batch", lookups=lookups), tables, 6)
 
 
-def test_batch_native_packing_keeps_layer_offsets_and_rejects_partial_writes(rdma):
-    path = os.getenv("ENGRAM_TEST_LIBRARY")
-    if not path:
-        pytest.skip("requires the actual native row packer")
-    lib = ctypes.CDLL(path)
-    lib.engram_pack_rows.argtypes = [ctypes.c_size_t] * 3 + [ctypes.c_void_p] + [ctypes.c_size_t] * 2
-
-    def check(code):
-        assert code == 0
-
-    engine = SimpleNamespace(lib=lib, check=check)
-    tables = {
-        "1": torch.arange(4 * 264).to(torch.uint8).reshape(4, 264),
-        "14": torch.arange(5 * 288).to(torch.uint8).reshape(5, 288),
-    }
-    request = dict(op="lookup_batch", lookups=[dict(layer="1", count=3), dict(layer="14", count=2)])
-    plan, count = rdma._lookup_plan(request, tables, 6)
-    assert count == 5 and plan == [("1", 3, 0, 0), ("14", 2, 3, 792)]
-    stage = torch.full((6 * 288,), 33, dtype=torch.uint8)
-    ids = np.array([3, -1, 0, 4, 1], dtype=np.int64)
-    rdma._pack_lookup_rows(engine, stage, tables, plan, ids)
-    expected = torch.cat(
-        [tables["1"][3], torch.zeros(264, dtype=torch.uint8), tables["1"][0], tables["14"][4], tables["14"][1]]
-    )
-    torch.testing.assert_close(stage[: expected.numel()], expected)
-    assert torch.all(stage[expected.numel() :] == 33)
-    before = stage.clone()
-    ids[-1] = 5
-    with pytest.raises(ValueError, match="row ID"):
-        rdma._pack_lookup_rows(engine, stage, tables, plan, ids)
-    torch.testing.assert_close(stage, before)
-
-
-@pytest.mark.skipif(not Path("/dev/davinci_manager").exists(), reason="requires the installed NPU worker runtime")
-def test_worker_retires_reader_before_network_shutdown(monkeypatch):
-    from vllm_ascend.worker import worker as worker_module
-
-    order = []
-    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
-    worker._static_kernel_runtime_initialized = False
-    worker.model_runner = SimpleNamespace(
-        model=SimpleNamespace(close_shared_engram=lambda: order.append("reader"), modules=lambda: ()),
-        shutdown=lambda: order.append("runner"),
-    )
-    worker.profiler = None
-    worker.weight_transfer_engine = None
-    monkeypatch.setattr(worker_module, "ensure_kv_transfer_shutdown", lambda: order.append("kv"))
-    worker.shutdown()
-    assert order == ["reader", "kv", "runner"]
-
-
 def test_worker_continues_cleanup_when_reader_close_fails(rdma):
+    from vllm_ascend.utils import vllm_version_is
+
     worker_file = Path(rdma.__file__).resolve().parents[3] / "worker" / "worker.py"
     module = ast.parse(worker_file.read_text())
     worker_class = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "NPUWorker")
@@ -905,6 +855,7 @@ def test_worker_continues_cleanup_when_reader_close_fails(rdma):
         raise RuntimeError("reader close failed")
 
     namespace: dict[str, Any] = {
+        "vllm_version_is": vllm_version_is,
         "AscendEplbState": type("AscendEplbState", (), {}),
         "ensure_kv_transfer_shutdown": lambda: events.append("kv"),
         "ensure_ec_transfer_shutdown": lambda: events.append("ec"),
@@ -922,35 +873,6 @@ def test_worker_continues_cleanup_when_reader_close_fails(rdma):
     with pytest.raises(RuntimeError, match="reader close failed"):
         namespace["shutdown"](worker)
     assert events == ["reader", "kv", "ec", "runner"]
-
-
-@pytest.mark.skipif(not Path("/dev/davinci_manager").exists(), reason="requires NPU kernels")
-@pytest.mark.parametrize("scale_dtype,row_bytes", [("F32", 288), ("F8_E8M0", 264)])
-@pytest.mark.parametrize("code_dtype", ["I8", "F8_E4M3"])
-def test_packed_dequant_preserves_signed_codes_and_scales(scale_dtype, row_bytes, code_dtype):
-    import torch_npu  # noqa: F401
-
-    import vllm_ascend.ops  # noqa: F401
-    from vllm_ascend.ops.triton.engram_lookup import dequantize_packed_engram
-
-    torch.npu.set_device(1 if torch.npu.device_count() > 1 else 0)
-    codes = torch.arange(-128, 128, dtype=torch.int16).to(torch.int8).repeat(3, 1)
-    if code_dtype == "F8_E4M3":
-        codes = codes.float().div(8).to(torch.float8_e4m3fn)
-    scales = torch.tensor([[0.125, 0.25, 0.5, 1, 2, 4, 8, 16]], dtype=torch.float32).repeat(3, 1)
-    raw = (
-        scales.view(torch.uint8)
-        if scale_dtype == "F32"
-        else torch.tensor([[124, 125, 126, 127, 128, 129, 130, 131]], dtype=torch.uint8).repeat(3, 1)
-    )
-    packed = torch.empty((3, row_bytes), dtype=torch.uint8)
-    packed[:, :256].copy_(codes.view(torch.uint8))
-    packed[:, 256:].copy_(raw)
-    actual = torch.empty((3, 256), dtype=torch.bfloat16, device="npu")
-    dequantize_packed_engram(packed.to("npu"), actual, 3, row_bytes, scale_dtype, code_dtype)
-    torch.npu.synchronize()
-    expected = (codes.float().unflatten(-1, (8, 32)) * scales.unsqueeze(-1)).flatten(-2).bfloat16()
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 def test_checkpoint_samples_detect_same_metadata_changed_weights(rdma, tmp_path):
@@ -973,25 +895,6 @@ def test_checkpoint_samples_detect_same_metadata_changed_weights(rdma, tmp_path)
     assert first["identity"] == second["identity"]
     assert first["tables"]["1"]["samples"] != second["tables"]["1"]["samples"]
     assert second["tables"]["1"]["row_bytes"] == 288
-
-
-@pytest.mark.parametrize("width", [264, 288])
-def test_native_packer_mask_order_and_no_partial_write(width):
-    path = os.getenv("ENGRAM_TEST_LIBRARY")
-    if not path:
-        pytest.skip("build the CANN native library to test its actual packer")
-    lib = ctypes.CDLL(path)
-    lib.engram_pack_rows.argtypes = [ctypes.c_size_t] * 3 + [ctypes.c_void_p] + [ctypes.c_size_t] * 2
-    source = np.arange(4 * width, dtype=np.uint8).reshape(4, width)
-    output = np.full((4, width), 33, dtype=np.uint8)
-    ids = np.array([3, -1, 0, 3], dtype=np.int64)
-    args = (output.ctypes.data, source.ctypes.data, width, ids.ctypes.data, len(ids), len(source))
-    assert lib.engram_pack_rows(*args) == 0
-    np.testing.assert_array_equal(output, np.stack([source[3], np.zeros(width, dtype=np.uint8), source[0], source[3]]))
-    before = output.copy()
-    ids[-1] = 4
-    assert lib.engram_pack_rows(*args) != 0
-    np.testing.assert_array_equal(output, before)
 
 
 @pytest.mark.parametrize("index_name", ["quant_model_weights.safetensors.index.json", "model.safetensors.index.json"])

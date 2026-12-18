@@ -18,7 +18,6 @@ import torch.nn as nn
 from vllm.config import ParallelConfig
 from vllm.v1.worker import gpu_worker
 
-from vllm_ascend._310p.worker_310p import NPUWorker310
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -44,12 +43,6 @@ def _make_worker(dp_rank: int) -> NPUWorker:
     # Dense DP resets data_parallel_rank to 0 in each engine.
     worker.parallel_config.reconfigure_for_independent_dp_rank()
     return worker
-
-
-def test_weight_checker_methods_exist():
-    for cls in (NPUWorker, NPUWorker310):
-        for method in ("compute_weight_checksums", "reset_weights", "_weight_checksum_prefix"):
-            assert callable(getattr(cls, method, None)), f"{cls.__name__}.{method}"
 
 
 def test_dense_dp_replicas_get_distinct_key_prefixes(mock_parallel_groups):

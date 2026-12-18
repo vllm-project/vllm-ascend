@@ -5,7 +5,7 @@ Update estimated_times.yaml from CI timing data.
 Usage:
     python3 update_estimated_times.py \
         --timing-dir ./timing-artifacts \
-        --config .github/workflows/scripts/estimated_times.yaml
+        --config .github/workflows/configs/estimated_times.yaml
 
 Methodology:
   1. Collect all elapsed times per test from timing JSON files
@@ -135,7 +135,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default=".github/workflows/scripts/estimated_times.yaml",
+        default=".github/workflows/configs/estimated_times.yaml",
         type=Path,
         help="Path to estimated_times.yaml",
     )
