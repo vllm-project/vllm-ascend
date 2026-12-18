@@ -1,0 +1,7 @@
+pr: 26985
+entries:
+  - category: performance
+    text: >-
+      Qwen3 vision encoders can process images faster without configuration changes.
+      On one Ascend 950DT, eager vision encoding for a single 512 × 512 image
+      took 4.85% less time with a Qwen3.5-family 27B model.
