@@ -50,8 +50,8 @@ Refer to [using Docker](../../getting_started/installation.md#installation-prebu
 
     ```bash
     # Download the model weight to /root/.cache in advance.
-    export IMAGE=<REPOSITORY_NAME:TAG>
-    export NAME=<DOCKER_NAME>
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
+    export NAME=vllm-ascend
 
     docker run --runtime=runc -u root -it --name $NAME --net=host --privileged=true --shm-size=2g \
       --device=/dev/davinci_manager --device=/dev/hisi_hdc --device=/dev/ummu --device=/dev/uburma \
