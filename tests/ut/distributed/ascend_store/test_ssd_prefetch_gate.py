@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import LAYERWISE_READ_LEASE_TTL_MS
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
     MemCacheLayerwiseKVPoolScheduler,
 )
@@ -172,3 +173,29 @@ def test_probe_client_created_at_startup_only_when_enabled():
             else:
                 create.assert_not_called()
                 assert scheduler._ssd_probe_client is None
+
+
+def test_probe_expiry_uses_successful_attempt_start():
+    ttl_seconds = LAYERWISE_READ_LEASE_TTL_MS / 1000
+    for elapsed, releases in [(ttl_seconds - 1, 1), (ttl_seconds, 0), (ttl_seconds + 1, 0)]:
+        scheduler = _scheduler()
+        probe = scheduler._ssd_probe_client
+        request = SimpleNamespace(request_id="r", block_hashes=[b"a"])
+        with (
+            patch("time.monotonic", return_value=0) as clock,
+            patch.object(LayerwiseKVPoolScheduler, "get_num_new_matched_tokens", return_value=(64, False)),
+        ):
+            probe.batch_add_lease.return_value = [-3101, -3101]
+            assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+            clock.return_value = 29
+
+            def acquire(keys, ttl):
+                clock.return_value = 29.1
+                return [0, 0]
+
+            probe.batch_add_lease.side_effect = acquire
+            assert scheduler.get_num_new_matched_tokens(request, 0) == (64, False)
+            clock.return_value = 29 + elapsed
+            scheduler._finish_probe("r")
+            assert probe.batch_remove_lease.call_count == releases
+            assert "r" not in scheduler._ssd_pending

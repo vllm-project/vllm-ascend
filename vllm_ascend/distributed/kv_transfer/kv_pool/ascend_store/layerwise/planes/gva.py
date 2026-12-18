@@ -86,6 +86,7 @@ class _ProbeState:
     deadline: float
     retry_at: float = 0.0
     ready_keys: list[str] | None = None
+    lease_deadline: float = 0.0
 
 
 class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
@@ -128,7 +129,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         state = self._ssd_pending.pop(request_id, None)
         if state is not None and state.ready_keys:
             # Avoid removing a newer reference after the original lease may have expired.
-            if time.monotonic() < state.deadline - _SSD_WAIT_SECONDS + LAYERWISE_READ_LEASE_TTL_MS / 1000:
+            if time.monotonic() < state.lease_deadline:
                 self._release_probe_keys(state.ready_keys)
 
     def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
@@ -151,12 +152,14 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         if not ssd_keys or self._ssd_probe_client is None:
             return False
 
+        lease_start = time.monotonic()
         results = self._ssd_probe_client.batch_add_lease(ssd_keys, LAYERWISE_READ_LEASE_TTL_MS)
         if results is None or len(results) != len(ssd_keys):
             return False
         acquired = [key for key, status in zip(ssd_keys, results, strict=True) if status == 0]
         if len(acquired) == len(ssd_keys):
             state.ready_keys = acquired
+            state.lease_deadline = lease_start + LAYERWISE_READ_LEASE_TTL_MS / 1000
             return False
         if acquired:
             self._release_probe_keys(acquired)
