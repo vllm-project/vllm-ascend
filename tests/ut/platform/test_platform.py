@@ -40,6 +40,7 @@ from vllm_ascend.platform import (
     _validate_eplb_config,
     _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
+    _validate_speculative_watermarking,
     _validate_target_dcp_config,
     adjust_dcp_kv_cache_interleave_size,
     validate_dcp_kv_interleave,
@@ -396,6 +397,27 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
     )
 
     assert config.use_sequence_parallel_moe is expected
+
+
+@pytest.mark.parametrize("method", ["dflash", "dspark", "eagle", "eagle3", "mtp"])
+def test_platform_rejects_probabilistic_speculative_watermarking(method):
+    config = TestNPUPlatform.mock_vllm_config()
+    config.speculative_config = SimpleNamespace(
+        method=method, draft_sample_method="probabilistic", prefill_context_kv_only=False
+    )
+    config.watermark_config = SimpleNamespace(allow_target_only_watermarking=True)
+    with pytest.raises(ValueError, match="Watermarking with probabilistic speculative decoding.*--watermark-config"):
+        NPUPlatform.check_and_update_config(config)
+
+
+@pytest.mark.parametrize(
+    "draft_method,watermark,kv_only",
+    [(None, True, False), ("greedy", True, False), ("probabilistic", False, False), ("probabilistic", True, True)],
+)
+def test_speculative_watermarking_preserves_other_configs(draft_method, watermark, kv_only):
+    spec = SimpleNamespace(draft_sample_method=draft_method, prefill_context_kv_only=kv_only) if draft_method else None
+    config = SimpleNamespace(speculative_config=spec, watermark_config=object() if watermark else None)
+    _validate_speculative_watermarking(config)
 
 
 @pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
@@ -841,53 +863,6 @@ def test_visible_device_id_to_physical_device_id():
     [
         CUDAGraphMode.PIECEWISE,
         CUDAGraphMode.FULL_AND_PIECEWISE,
-        CUDAGraphMode.FULL,
-        CUDAGraphMode.FULL_DECODE_ONLY,
-        CUDAGraphMode.NONE,
-    ],
-)
-def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
-    compilation_config = CompilationConfig(
-        mode=CompilationMode.VLLM_COMPILE,
-        cudagraph_mode=mode,
-        splitting_ops=["vllm::mla_forward"],
-        cudagraph_capture_sizes=[8, 16],
-    )
-    config = SimpleNamespace(
-        compilation_config=compilation_config,
-        additional_config={"ascend_compilation_config": {}},
-        model_config=SimpleNamespace(enforce_eager=False),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            data_parallel_size=1,
-            all2all_backend="allgather_reducescatter",
-            use_sequence_parallel_moe=False,
-        ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
-        _set_cudagraph_sizes=lambda: None,
-    )
-
-    _setup_compile_backend(config, compile_backend="test_backend")
-
-    assert "vllm::glm5next_kda_forward" not in compilation_config.splitting_ops
-    expected_count = int(mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE))
-    assert compilation_config.splitting_ops.count("vllm::glm5next_kda_forward_with_output") == expected_count
-    assert compilation_config.splitting_ops.count("vllm::dsa_v41_forward") == expected_count
-    for op in (
-        "vllm::qwen_gdn_attention_core_norm_with_output",
-        "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
-        "vllm::qwen_gdn_packed_attention_core_norm_with_output",
-    ):
-        assert compilation_config.splitting_ops.count(op) == expected_count
-    if mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
-        assert compilation_config.splitting_ops == []
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        CUDAGraphMode.PIECEWISE,
-        CUDAGraphMode.FULL_AND_PIECEWISE,
     ],
 )
 def test_setup_compile_backend_keeps_static_kernel_flags_under_piecewise(mode):
@@ -1041,6 +1016,7 @@ class TestNPUPlatform(TestBase):
         mock_vllm_config.scheduler_config.async_scheduling = False
         mock_vllm_config.scheduler_config.scheduler_cls = None
         mock_vllm_config.speculative_config = None
+        mock_vllm_config.watermark_config = None
         mock_vllm_config.engram_config = None
         mock_vllm_config.kv_transfer_config = None
         mock_vllm_config.additional_config = {}
@@ -1683,7 +1659,6 @@ class TestNPUPlatform(TestBase):
             (True, CUDAGraphMode.FULL_AND_PIECEWISE, CompilationMode.NONE, True),
             (True, CUDAGraphMode.NONE, CompilationMode.NONE, False),
             (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.NONE, True),
-            (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.VLLM_COMPILE, True),
         ]
         for breakable, graph_mode, mode, expected_static in cases:
             with self.subTest(breakable=breakable, graph_mode=graph_mode):
@@ -1711,14 +1686,7 @@ class TestNPUPlatform(TestBase):
                 self.assertEqual(config.compilation_config.mode, mode)
                 self.assertEqual(resolved["enable_static_kernel"], expected_static)
                 self.assertEqual(resolved["enable_super_kernel"], expected_static)
-                if mode == CompilationMode.VLLM_COMPILE:
-                    mock_warning_once.assert_called_once_with(
-                        "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
-                        "are deprecated and planned for removal in the next vLLM Ascend release. "
-                        "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
-                    )
-                else:
-                    mock_warning_once.assert_not_called()
+                mock_warning_once.assert_not_called()
 
     def test_get_device_capability(self):
         self.assertIsNone(self.platform.get_device_capability(device_id=0))

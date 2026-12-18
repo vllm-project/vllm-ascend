@@ -586,12 +586,20 @@ guide_sections:
 
     The single-NPU 950PR profile uses W8A8 with TP1.
     On 950DT or 950PR 8x, use [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)
-    for long prompts and keep the default block size of 512. For shorter
-    prompts on 950DT, select [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8)
-    to use the default KV
-    dtype. Both 950DT commands include three-token MTP. FlashComm1 requires
-    TP greater than one. The tutorial does not cover the optional BF16
-    and native FP8 checkpoints.
+    for long prompts. With `--kv-cache-dtype mxfp8`, `--block-size` must
+    be a multiple of 512 (it defaults to 512 if unset). For shorter
+    prompts on 950DT, select
+    [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8)
+    to use the default KV dtype. Both 950DT commands include three-token
+    MTP. FlashComm1 requires TP greater than one. The tutorial does not
+    cover the optional BF16 and native FP8 checkpoints.
+
+    The 950PR and 950DT profiles also offer the reasoning opt-in.
+    `--reasoning-parser qwen3` enables the reasoning output parser for
+    the OpenAI-compatible API: it splits the model's thinking content
+    from the final answer and returns it in the `reasoning_content`
+    field of `chat.completions` responses, so clients get the answer
+    body without the thinking inline.
 
     ### Single-host disaggregation
 
