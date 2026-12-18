@@ -676,6 +676,22 @@ class TestCodeownerNoticeReaders:
         monkeypatch.setattr(cgs.subprocess, "run", lambda *a, **k: _Ok())
         assert cgs.run_codeowners_checks(42) == (True, [], [])
 
+    def test_codeowner_marker_reasons_are_self_contained(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("APPROVAL_FAILURES_OUT", str(tmp_path / "missing.txt"))
+
+        class _Done:
+            returncode = 1
+
+        monkeypatch.setattr(cgs.subprocess, "run", lambda *a, **k: _Done())
+        ok, reasons, failures = cgs.run_codeowners_checks(42)
+        assert ok is False
+        # Each marker is the whole reason: no old run-log suffix glued back on.
+        assert reasons == [
+            "CODEOWNERS coverage health check failed (stale rules or files without a"
+            " CODEOWNERS owner): the file list is in the gate run log.",
+            "CODEOWNERS approval gate failed.",
+        ]
+
 
 class TestApprovalStatusRender:
     """Pin the grouped owner-approval table (ported from the phase-3 comment)."""

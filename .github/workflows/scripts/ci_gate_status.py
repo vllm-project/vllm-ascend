@@ -607,10 +607,7 @@ def run_codeowners_checks(pr_number: int) -> tuple[bool, list[str], list[str]]:
         )
         if completed.returncode != 0:
             ok = False
-            reasons.append(
-                f"{marker}: see the gate run log for which files need attention"
-                " (missing owners, missing owner approvals, or stale rules)."
-            )
+            reasons.append(marker)
     temp_dir = Path(os.environ.get("RUNNER_TEMP", "."))
     failures = Path(os.environ.get("APPROVAL_FAILURES_OUT") or (temp_dir / "approval_failures.txt"))
     if failures.exists():
