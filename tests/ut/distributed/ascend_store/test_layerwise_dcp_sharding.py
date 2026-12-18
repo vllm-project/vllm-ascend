@@ -63,14 +63,25 @@ class TestSaveLeader:
             worker = _bare_worker(tp_rank=r, tp_size=4, put_step=2, dcp_size=2, dcp_rank=r % 2)
             assert worker._is_layerwise_save_leader() is True, f"rank {r}"
 
-    def test_stacked_dcp_election_is_specific_to_block_keys(self):
-        worker = _bare_worker(tp_rank=1, tp_size=2, put_step=2, pcp_size=4, dcp_size=4, dcp_rank=2)
-        # The original GVA election falls back to this rank when there is no matching TP peer.
-        assert worker._is_layerwise_save_leader() is True
-
-        worker.use_block_key_layerwise = True
-        # Mooncake elects TP rank 0 for DCP shard 2.
-        assert worker._is_layerwise_save_leader() is False
+    def test_stacked_dcp_elects_one_writer_per_shard(self):
+        for block_key in (False, True):
+            for dcp_size in (4, 8):
+                writers = []
+                for pcp_rank in range(4):
+                    for tp_rank in range(2):
+                        shard = pcp_rank if dcp_size == 4 else pcp_rank * 2 + tp_rank
+                        worker = _bare_worker(
+                            tp_rank=tp_rank,
+                            tp_size=2,
+                            put_step=2,
+                            pcp_size=4,
+                            dcp_size=dcp_size,
+                            dcp_rank=shard,
+                            use_block_key_layerwise=block_key,
+                        )
+                        if worker._is_layerwise_save_leader():
+                            writers.append(shard)
+                assert sorted(writers) == list(range(dcp_size))
 
 
 class TestGlobalGroupAllocSize:
