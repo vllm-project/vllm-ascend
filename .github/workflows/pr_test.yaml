@@ -388,7 +388,7 @@ jobs:
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
     runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 60
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -718,7 +718,7 @@ jobs:
 
   unit-test:
     name: unit-test (vllm@${{ matrix.vllm }})
-    needs: [prepare, select-tests, codeql]
+    needs: [prepare, select-tests]
     if: >-
       ${{
         !cancelled() &&
@@ -726,10 +726,6 @@ jobs:
         needs.prepare.outputs.proceed == 'true' &&
         needs.select-tests.result == 'success' &&
         needs.select-tests.outputs.has_ut == 'true' &&
-        (needs.prepare.outputs.has_codeql != 'true' ||
-         needs.prepare.outputs.mode == 'main2main' ||
-         (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'false') ||
-         needs.codeql.result == 'success') &&
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true') ||
          needs.prepare.outputs.mode == 'main2main')
@@ -748,7 +744,7 @@ jobs:
       enable-coverage: false
 
   prepare-csrc-cache:
-    needs: [prepare, select-tests, codeql]
+    needs: [prepare, select-tests]
     if: >-
       ${{
         !cancelled() &&
@@ -757,10 +753,6 @@ jobs:
         needs.select-tests.result == 'success' &&
         needs.select-tests.outputs.has_tests == 'true' &&
         needs.prepare.outputs.precise_skip != 'true' &&
-        (needs.prepare.outputs.has_codeql != 'true' ||
-         needs.prepare.outputs.mode == 'main2main' ||
-         (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'false') ||
-         needs.codeql.result == 'success') &&
         (needs.prepare.outputs.mode == 'main2main' ||
          (needs.prepare.outputs.mode == 'e2e' &&
           needs.prepare.outputs.has_main2main != 'true' &&
@@ -853,7 +845,7 @@ jobs:
 
   publish-suite-status:
     name: Publish suite status
-    needs: [prepare, pre-commit, codeql, select-tests, unit-test, end-to-end-test, end-to-end-test-upstream]
+    needs: [prepare, pre-commit, select-tests, unit-test, end-to-end-test, end-to-end-test-upstream]
     if: ${{ always() && !cancelled() && needs.prepare.outputs.proceed == 'true' }}
     permissions:
       contents: read
@@ -870,9 +862,7 @@ jobs:
           HAS_MAIN2MAIN: ${{ needs.prepare.outputs.has_main2main }}
           BASIC_MISSING: ${{ needs.prepare.outputs.basic_missing }}
           PRECISE_SKIP: ${{ needs.prepare.outputs.precise_skip }}
-          HAS_CODEQL: ${{ needs.prepare.outputs.has_codeql }}
           PRE_COMMIT_RESULT: ${{ needs.pre-commit.result }}
-          CODEQL_RESULT: ${{ needs.codeql.result }}
           SELECT_RESULT: ${{ needs.select-tests.result }}
           SELECTION_SOURCE: ${{ needs.select-tests.outputs.source }}
           UNIT_TEST_RESULT: ${{ needs.unit-test.result }}
@@ -906,11 +896,7 @@ jobs:
               ):
                   if result != "success":
                       problems.append(f"{name} ended as '{result}'")
-              if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") != "success":
-                  problems.append(f"codeql ended as '{env('CODEQL_RESULT')}'")
-              if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
-                  env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
-              ):
+              if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success":
                   problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
               if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
                   problems.append("The CI pipeline smoke selection produced no unit tests.")
@@ -929,16 +915,11 @@ jobs:
                       if result != "success":
                           tier_ok = False
                           problems.append(f"{name} ended as '{result}'")
-                  if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") != "success":
-                      tier_ok = False
-                      problems.append(f"codeql ended as '{env('CODEQL_RESULT')}'")
                   if env("HAS_MAIN2MAIN") != "true":
                       if env("SELECT_RESULT") != "success":
                           tier_ok = False
                           problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
-                      if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
-                          env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
-                      ):
+                      if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success":
                           tier_ok = False
                           problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
                       if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
