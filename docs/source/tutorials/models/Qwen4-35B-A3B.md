@@ -862,7 +862,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     #### 5.3.1 Configure MemCache Metadata and Local Services
 
-    Create `mmc-meta.conf` and `mmc-local.conf` in a directory readable inside the container (`<MEMCACHE_CONFIG_DIR>`). Replace `<LOCAL_SERVICE_IP>` with the host IP, `<LOOP_DEVICE>` with the dedicated block or loop device backing the third-tier storage (60 GiB per pooled NPU), and `<WORKERS>` with the number of pooled worker devices. For a **two-tier DRAM-only run (`HBM + DRAM`)**, omit `--device` in `docker run`, keep the eviction thresholds commented out in `mmc-meta.conf`, set `ock.mmc.local_service.storage.enabled = false` in `mmc-local.conf`, and omit the `ubsio.*` block.
+    Create `mmc-meta.conf` and `mmc-local.conf` in a directory readable inside the container (`<MEMCACHE_CONFIG_DIR>`). Replace `<LOCAL_SERVICE_IP>` with the host IP, `<LOOP_DEVICE>` with the dedicated block or loop device backing the third-tier storage (60 GiB per pooled NPU), and `<WORKERS>` with the number of pooled worker devices. The configuration below enables **three-tier pooling (`HBM + DRAM + SSD`)** by default (for a two-tier DRAM-only run without SSD, omit `--device` in `docker run`, comment out `ock.mmc.evict_threshold_*` in `mmc-meta.conf`, set `ock.mmc.local_service.storage.enabled = false` in `mmc-local.conf`, and omit the `ubsio.*` lines).
 
     **`mmc-meta.conf`:**
 
@@ -1072,7 +1072,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ubsio.standalone.force_new_disk = true
     ```
 
-    For a **two-tier DRAM-only run (`HBM + DRAM`)** on A3, omit `--device` in `docker run`, set `ock.mmc.local_service.storage.enabled = false` in `mmc-standalone.conf`, and omit the `ubsio.*` lines (`force_new_disk = true` applies only when initializing a new three-tier pool on dedicated blank storage).
+    For a **two-tier DRAM-only run (`HBM + DRAM`)** on A3, omit `--device` in `docker run`, comment out `ock.mmc.evict_threshold_*` in `mmc-meta.conf`, set `ock.mmc.local_service.storage.enabled = false` in `mmc-standalone.conf`, and omit the `ubsio.*` lines (`force_new_disk = true` applies only when initializing a new three-tier pool on dedicated blank storage).
 
     **`mmc-local.conf` (engine client):**
 
@@ -1477,7 +1477,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         -d '{"model":"Qwen4-35B-A3B-W4A8C8-PLE-MXFP8","messages":[{"role":"user","content":"Reply with OK"}],"temperature":0,"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}'
     ```
 
-**Reproducible two-tier cache-reuse verification and experimental third-tier SSD check:**
+**Verify three-tier KV cache pool reuse (`HBM + DRAM + SSD`):**
 
 1. **Service & P-to-D generation:** Check `/health` and `/v1/models` on the Prefill and Decode ports directly, confirm registered capacity in `MetaService` metrics (`memcache_total_capacity_bytes` > 0 for DRAM and, when enabled, SSD), verify the pooling proxy (`18510` on A2/A3, `8110` on 950DT; `/healthcheck` on the layerwise proxy), and send `/v1/chat/completions` through the proxy. If a benchmark client probes `/v1/models` before sending traffic, point its model-list check at the Prefill/Decode backend port while keeping inference requests on the proxy.
 2. **Two-tier external DRAM reuse (`HBM + DRAM`):** Warm multiple distinct long prefixes so they are written into Memcache. To isolate external pool hits from local HBM cache hits on a dedicated test service, either exceed local HBM retention or reset only local prefix cache after in-flight requests drain (for builds supporting `/reset_prefix_cache?reset_running_requests=false&reset_external=false`), then re-send those prefixes with distinct suffixes. Measure Prefill-side Prometheus counter deltas (`Δvllm:external_prefix_cache_hits_total / Δvllm:prompt_tokens_total`, tracked separately from local `vllm:prefix_cache_hits_total`; exclude Decode's external token counters, which include P→D KV transfer).
