@@ -34,8 +34,8 @@
 - `T>0`; finite inputs, all on the same NPU. For 64-wide tables the second
   half repeats the first.
 - The caller supplies contiguous BF16 or FP32 SSMax vectors. The model computes
-  log positions in FP32. The wrapper checks query, scoring weight and RoPE
-  eligibility and returns `None` when the native fallback is needed.
+  log positions in FP32. The A5 adaptor checks the query, scoring weights
+  and both RoPE tables before calling the wrapper.
 - No input is modified. Contiguous input weights are returned by alias;
   noncontiguous supported weights are copied to a fresh contiguous tensor.
 - `AscendMistralIndexerBackend._prepare_indexer_query` calls
@@ -63,8 +63,9 @@
 
 Tests cover contiguous and stride-160 weights, 32/64-wide and padded RoPE
 tables, BF16/FP32 scaling inputs (including FP32 logs with BF16 parameters),
-decode batches and an 8192-token prefill shape, and
-fallbacks. Query arithmetic uses both BF16 criteria: at least 99% within
+decode batches and an 8192-token prefill shape. A DeviceOperator test
+checks that native preparation preserves stride-33 scoring weights.
+Query arithmetic uses both BF16 criteria: at least 99% within
 `atol=rtol=2**-6`, maximum absolute error at most 1. Packed weights and input
 immutability use exact comparison. Aliasing is asserted separately.
 The single-row stride-160 case remains logically contiguous and returns the
@@ -74,14 +75,18 @@ input weights by alias. Graph replay verifies updated query and packed weights.
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_indexer_q.py
 ```
 
+CPU tests in `tests/ut/attention/test_mistral_fusion_defaults.py` verify
+that unsupported inputs bypass the fused wrapper.
+
 ## Example
+
+Call the wrapper directly only for inputs that satisfy the constraints above.
+Use `DeviceOperator` for automatic fallback.
 
 ```python
 from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
 
-prepared = fused_indexer_query(query, weights, log_positions, slope, bias, cos, sin)
-if prepared is not None:
-    query, weights = prepared
+query, weights = fused_indexer_query(query, weights, log_positions, slope, bias, cos, sin)
 ```
 
 ## Validation evidence

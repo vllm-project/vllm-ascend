@@ -12,6 +12,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.mistral_fusion_test
     ssmax_reference,
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
 
@@ -56,9 +57,7 @@ def test_indexer_query_matches_reference(tokens, packed, width, scalar_dtype, pa
     args = indexer_inputs(tokens, packed, width, scalar_dtype, padded)
     query, weights, logs, slope, bias, cosine, sine = args
     before = tuple(x.clone() for x in args)
-    result = fused_indexer_query(*args)
-    assert result is not None
-    actual, actual_weights = result
+    actual, actual_weights = fused_indexer_query(*args)
     assert_bf16_accuracy(actual, indexer_reference(query, logs, slope, bias, cosine, sine))
     torch.testing.assert_close(actual_weights, weights, rtol=0, atol=0)
     assert actual.is_contiguous() and actual_weights.is_contiguous()
@@ -67,31 +66,15 @@ def test_indexer_query_matches_reference(tokens, packed, width, scalar_dtype, pa
     torch.testing.assert_close(args, before, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "kind", ["empty", "dtype", "query_layout", "heads", "weights_layout", "cos_stride", "sin_stride"]
-)
-def test_indexer_fallback_has_no_side_effects(kind):
-    args = list(indexer_inputs(3, False, 64, torch.float32, False))
-    if kind == "empty":
-        args[0] = args[0][:0]
-    elif kind == "dtype":
-        args[0] = args[0].half()
-    elif kind == "query_layout":
-        query = args[0]
-        args[0] = query.transpose(0, 1).contiguous().transpose(0, 1)
-        assert args[0].shape == query.shape and not args[0].is_contiguous()
-    elif kind == "heads":
-        args[0] = args[0][:, :16]
-    elif kind == "weights_layout":
-        args[1] = torch.zeros((3, 33), dtype=torch.bfloat16, device="npu")[:, :32]
-    elif kind == "cos_stride":
-        args[-2] = torch.cat((args[-2], args[-2]), dim=-1)[..., ::2]
-    elif kind == "sin_stride":
-        args[-1] = torch.cat((args[-1], args[-1]), dim=-1)[..., ::2]
-    before = [x.clone() for x in args]
-    assert fused_indexer_query(*args) is None
-    for value, snapshot in zip(args, before):
-        torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
+def test_indexer_native_preserves_strided_weights():
+    query, _, logs, slope, bias, cos, sin = indexer_inputs(3, False, 64, torch.float32, False)
+    weights = torch.randn(3, 33, dtype=torch.bfloat16, device="npu")[:, :32]
+    args = (query, weights, logs, slope, bias, cos, sin)
+    before = tuple(x.clone() for x in args)
+    actual, actual_weights = DeviceOperator.mistral_indexer_query(*args, rope_dim=64, allow_fusion=True)
+    assert_bf16_accuracy(actual, indexer_reference(query, logs, slope, bias, cos, sin))
+    assert actual_weights is weights
+    torch.testing.assert_close(args, before, rtol=0, atol=0)
 
 
 def test_indexer_graph_replay_updates_query_and_packed_weights():
@@ -103,7 +86,6 @@ def test_indexer_graph_replay_updates_query_and_packed_weights():
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         actual = fused_indexer_query(*args)
-    assert actual is not None
     for delta in (0.25, -0.5):
         query.add_(delta)
         weights.add_(delta)

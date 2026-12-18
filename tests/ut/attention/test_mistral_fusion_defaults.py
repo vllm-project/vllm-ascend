@@ -158,68 +158,115 @@ def test_indexer_default_preserves_existing_eligibility(
     assert backend._enable_indexer_query_fusion is expected
 
 
-@pytest.mark.parametrize("allow_fusion", [True, False])
-def test_indexer_preserves_native_order_and_weights(monkeypatch, allow_fusion):
+QUERY_FALLBACK_CASES = ["empty", "dtype", "query_layout", "cos_stride", "sin_stride", "rope_rows", "rope_dtype"]
+
+
+def query_fallback_inputs(kind, tokens, heads):
+    query = torch.ones(tokens, heads, 128, dtype=torch.float16 if kind == "dtype" else torch.bfloat16)
+    cos = torch.ones(tokens, 1, 1, 64, dtype=query.dtype)
+    sin = torch.zeros_like(cos)
+    if kind == "query_layout":
+        query = query.transpose(0, 1).contiguous().transpose(0, 1)
+    elif kind == "cos_stride":
+        cos = cos.repeat(1, 1, 1, 2)[..., ::2]
+    elif kind == "sin_stride":
+        sin = sin.repeat(1, 1, 1, 2)[..., ::2]
+    elif kind == "rope_rows":
+        sin = sin[:-1]
+    elif kind == "rope_dtype":
+        sin = sin.float()
+    return query, cos, sin
+
+
+@pytest.mark.parametrize(
+    "kind",
+    QUERY_FALLBACK_CASES + ["disabled", "heads", "weights_layout", "weights_dtype", "weights_shape", "rope_width"],
+)
+def test_indexer_preserves_native_order_and_weights(monkeypatch, kind):
     from vllm_ascend.ops import rotary_embedding
     from vllm_ascend.ops.triton.mistral import indexer_q
 
-    query = torch.ones(3, 32, 128)
-    weights = torch.randn(3, 160)[:, 128:]
-    log_positions = torch.arange(3, dtype=torch.float32)
-    scale_weight = torch.ones(32)
-    scale_bias = torch.full((32,), 2.0)
-    kernel = Mock(return_value=None)
+    tokens = 0 if kind == "empty" else 3
+    heads = 16 if kind == "heads" else 32
+    query, cos, sin = query_fallback_inputs(kind, tokens, heads)
+    weights = torch.randn(tokens, 33 if kind == "weights_layout" else 160, dtype=torch.bfloat16)[:, :heads]
+    if kind == "weights_dtype":
+        weights = weights.float()
+    elif kind == "weights_shape":
+        weights = weights[:, :-1].contiguous()
+    elif kind == "rope_width":
+        cos = cos[..., :16]
+
+    log_positions = torch.arange(tokens, dtype=torch.float32)
+    args = (query, weights, log_positions, torch.ones(heads), torch.full((heads,), 2.0), cos, sin)
+    before = tuple(x.clone() for x in args)
+    kernel = Mock(side_effect=AssertionError("unexpected indexer fusion"))
     monkeypatch.setattr(indexer_q, "fused_indexer_query", kernel)
     monkeypatch.setattr(rotary_embedding, "HAS_TRITON", True)
     monkeypatch.setattr(rotary_embedding, "rope_forward_triton_siso", lambda q, *a, **kw: q + 1, raising=False)
-    cos = torch.ones(3, 1, 1, 64)
     actual, actual_weights = device_op.A5DeviceAdaptor.mistral_indexer_query(
-        query,
-        weights,
-        log_positions,
-        scale_weight,
-        scale_bias,
-        cos,
-        torch.zeros_like(cos),
-        rope_dim=64,
-        allow_fusion=allow_fusion,
+        *args, rope_dim=64, allow_fusion=kind != "disabled"
     )
-    assert kernel.called == allow_fusion
-    torch.testing.assert_close(actual, query * (log_positions[:, None, None] + 2) + 1)
+    torch.testing.assert_close(actual, query * (log_positions.to(query.dtype)[:, None, None] + 2) + 1)
     assert actual_weights is weights
+    torch.testing.assert_close(args, before, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("tokens", [17, 129])
-def test_decode_token_limit_uses_native_rope(monkeypatch, tokens):
-    # Run the real wrappers up to the token guards. Neither case should launch Triton.
+@pytest.mark.parametrize(
+    "kind",
+    QUERY_FALLBACK_CASES + ["too_many_tokens", "too_many_heads", "rope_width", "missing_cos", "missing_sin"],
+)
+def test_mla_query_native_dispatch(monkeypatch, kind):
+    from vllm_ascend.ops.triton.mistral import mla_q
+
+    tokens = {"empty": 0, "too_many_tokens": 17}.get(kind, 3)
+    heads = 65 if kind == "too_many_heads" else 2
+    query, cos, sin = query_fallback_inputs(kind, tokens, heads)
+    if kind == "rope_width":
+        cos = cos[..., :32]
+    elif kind == "missing_cos":
+        cos = None
+    elif kind == "missing_sin":
+        sin = None
+
+    monkeypatch.setattr(mla_q, "ssmax_split_rope", Mock(side_effect=AssertionError("unexpected MLA query fusion")))
     monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", lambda x, c, s: x + 2, raising=False)
-    cos = torch.ones(tokens, 1, 1, 64, dtype=torch.bfloat16)
+    args = (torch.ones(tokens), torch.ones(heads), torch.ones(heads), cos, sin)
+    before = tuple(x.clone() if x is not None else None for x in args)
+    content, rope = device_op.A5DeviceAdaptor.mistral_mla_query(
+        query, *args, qk_nope_head_dim=64, qk_rope_head_dim=64, use_rope=True, decode_only=True
+    )
+    torch.testing.assert_close(content, torch.full_like(content, 2))
+    torch.testing.assert_close(rope, torch.full_like(rope, 2 if cos is None or sin is None else 6))
+    # Only the projected RoPE lane is updated in place.
+    torch.testing.assert_close(query[..., :64], torch.ones_like(content))
+    torch.testing.assert_close(query[..., 64:], rope / 2)
+    torch.testing.assert_close(args, before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["empty", "too_many_tokens", "dtype", "kv_layout", "rope_dtype", "rope_rows"])
+def test_mla_key_native_dispatch(monkeypatch, kind):
+    from vllm_ascend.ops.triton.mistral import mla_k_rope
+
+    tokens = {"empty": 0, "too_many_tokens": 129}.get(kind, 3)
+    kv = torch.randn(tokens, 1, 1, 576, dtype=torch.float16 if kind == "dtype" else torch.bfloat16)
+    if kind == "kv_layout":
+        kv = kv.repeat(1, 1, 1, 2)[..., ::2]
+    cos = torch.ones(tokens, 1, 1, 64, dtype=kv.dtype)
     sin = torch.zeros_like(cos)
-    if tokens == 17:
-        query = torch.ones(tokens, 1, 128, dtype=cos.dtype)
-        log_positions = torch.ones(tokens)
-        weight = torch.ones(1)
-        bias = torch.ones(1)
-        content, rope = device_op.A5DeviceAdaptor.mistral_mla_query(
-            query,
-            log_positions,
-            weight,
-            bias,
-            cos,
-            sin,
-            qk_nope_head_dim=64,
-            qk_rope_head_dim=64,
-            use_rope=True,
-            decode_only=True,
-        )
-        torch.testing.assert_close(content, torch.full_like(content, 2))
-        torch.testing.assert_close(rope, torch.full_like(rope, 6))
-    else:
-        kv = torch.randn(tokens, 1, 1, 576, dtype=cos.dtype)
-        rope = device_op.A5DeviceAdaptor.mistral_mla_key_rope(
-            kv, cos, sin, kv_lora_rank=512, cache_dtype=torch.float8_e4m3fn, full_decode=True
-        )
-        torch.testing.assert_close(rope, kv[..., 512:] + 2)
+    if kind == "rope_dtype":
+        cos = cos.float()
+    elif kind == "rope_rows":
+        sin = sin[:-1]
+    args = (kv, cos, sin)
+    before = tuple(x.clone() for x in args)
+    monkeypatch.setattr(mla_k_rope, "slice_k_rope", Mock(side_effect=AssertionError("unexpected key fusion")))
+    monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", lambda x, c, s: x + 2, raising=False)
+    rope = device_op.A5DeviceAdaptor.mistral_mla_key_rope(
+        *args, kv_lora_rank=512, cache_dtype=torch.float8_e4m3fn, full_decode=True
+    )
+    torch.testing.assert_close(rope, kv[..., 512:] + 2)
+    torch.testing.assert_close(args, before, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -241,16 +288,21 @@ def test_decode_token_limit_uses_native_rope(monkeypatch, tokens):
     ],
 )
 def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, kwargs):
-    query = torch.ones(2, 32, 128)
-    table = torch.ones(2, 1, 1, 64)
-    log_positions = torch.zeros(2)
-    weight = torch.ones(32)
-    bias = torch.ones(32)
-    args = {
-        "mla_q": (query, log_positions, weight, bias, table, table),
-        "mla_k_rope": (torch.ones(2, 1, 1, 576), table, table),
-        "indexer_q": (query, torch.ones(2, 32), log_positions, weight, bias, table, table),
-    }[module]
+    tokens = {"mla_q": 16, "mla_k_rope": 128, "indexer_q": 3}[module]
+    heads = 64 if module == "mla_q" else 32
+    query = torch.ones(tokens, heads, 128, dtype=torch.bfloat16)
+    table = torch.ones(tokens, 1, 1, 64, dtype=query.dtype)
+    log_positions = torch.zeros(tokens)
+    weight = torch.ones(heads)
+    bias = torch.ones(heads)
+    if module == "mla_q":
+        args = (query, log_positions, weight, bias, table, table)
+    elif module == "mla_k_rope":
+        args = (torch.ones(tokens, 1, 1, 576, dtype=query.dtype), table, table)
+    else:
+        weights = torch.ones(tokens, 160, dtype=query.dtype)[:, :32]
+        # The indexer accepts 32 or 64 lanes independently for each RoPE table.
+        args = (query, weights, log_positions, weight, bias, table[..., :32], table)
     for adaptor in (device_op.BaseDeviceAdaptor, device_op.Ascend310PDeviceAdaptor):
         with pytest.raises(NotImplementedError, match="requires an Ascend 950"):
             getattr(adaptor, method)(*args, **kwargs)

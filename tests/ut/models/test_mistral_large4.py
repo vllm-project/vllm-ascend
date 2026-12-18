@@ -759,7 +759,7 @@ def test_target_query_preserves_upstream_rope_then_ssmax_rounding(monkeypatch, u
 def test_target_query_trims_padding_before_decode_fusion(monkeypatch):
     from vllm_ascend.ops.triton.mistral import mla_q
 
-    query = torch.zeros(2, 128)
+    query = torch.zeros(2, 128, dtype=torch.bfloat16)
     logs = torch.tensor([0.5, 1.5, 0.0])
     adapter = SimpleNamespace(
         spec=SimpleNamespace(use_rope=True),
@@ -775,7 +775,7 @@ def test_target_query_trims_padding_before_decode_fusion(monkeypatch):
     monkeypatch.setattr(ml4, "DeviceOperator", device_op.A5DeviceAdaptor)
     monkeypatch.setattr(mla_q, "ssmax_split_rope", kernel)
     prepare = ml4.AscendMistralMLAAttention._prepare_sfa_query
-    cos = torch.ones(2, 1, 1, 64)
+    cos = torch.ones(2, 1, 1, 64, dtype=query.dtype)
     sin = torch.zeros_like(cos)
     assert prepare(adapter, query, cos, sin, True) is fused
     args = kernel.call_args.args

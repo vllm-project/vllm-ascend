@@ -78,32 +78,14 @@ def fused_indexer_query(
     bias: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse an A5 indexer query and pack score weights on supported layouts.
 
     SSMax inputs must be contiguous BF16 or FP32 vectors. The model supplies
     FP32 log positions.
     """
-    tokens, heads, head_dim = query.shape
+    tokens = query.shape[0]
     pack_weights = not weights.is_contiguous()
-    if (
-        tokens == 0
-        or (heads, head_dim) != (_HEADS, _HEAD_DIM)
-        or query.dtype != torch.bfloat16
-        or not query.is_contiguous()
-        or weights.shape != (tokens, _HEADS)
-        or weights.dtype != torch.bfloat16
-        or (pack_weights and weights.stride() != (_HEAD_DIM + _HEADS, 1))
-        or not all(
-            t.shape[0] == tokens
-            and t.shape[-1] in (_ROPE_DIM // 2, _ROPE_DIM)
-            and t.stride(-1) == 1
-            and t.dtype == torch.bfloat16
-            for t in (cos, sin)
-        )
-    ):
-        return None
-
     query_out = torch.empty_like(query)
     weights_out = weights.new_empty((tokens, _HEADS)) if pack_weights else weights
     vector_cores = get_vectorcore_num()

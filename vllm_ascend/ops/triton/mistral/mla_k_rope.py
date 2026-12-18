@@ -10,7 +10,6 @@ from .mla_q import _round_bf16
 
 _KV_LORA_RANK = 512
 _ROPE_DIM = 64
-_MAX_FUSED_TOKENS = 128
 
 
 @triton.jit
@@ -38,17 +37,9 @@ def _slice_k_rope(
     tl.store(row + rope_half_dim + pair, _round_bf16(odd * c + even * s))
 
 
-def slice_k_rope(kv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor | None:
+def slice_k_rope(kv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """Rotate a [T, 1, 1, 576] KV view using the worker's RoPE tables."""
     tokens = kv.shape[0]
-    if (
-        not 0 < tokens <= _MAX_FUSED_TOKENS
-        or kv.dtype != torch.bfloat16
-        or not kv.is_contiguous()
-        or any(table.shape[0] != tokens or table.dtype != kv.dtype for table in (cos, sin))
-    ):
-        return None
-
     output = kv.new_empty((tokens, 1, 1, _ROPE_DIM))
     _slice_k_rope[(tokens,)](
         kv,
