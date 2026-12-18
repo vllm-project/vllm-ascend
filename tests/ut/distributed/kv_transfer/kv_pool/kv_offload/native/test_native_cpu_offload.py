@@ -85,7 +85,8 @@ def test_npu_offloading_spec_uses_upstream_cpu_manager() -> None:
     spec = NPUOffloadingSpec(_make_config({"cpu_bytes_to_use": 10 * aligned_bytes_per_chunk}))
 
     assert spec.num_chunks == 10
-    assert isinstance(spec.get_manager(), CPUOffloadingManager)
+    manager = spec.get_manager() if vllm_version_is("0.35.0") else spec.get_manager(None)
+    assert isinstance(manager, CPUOffloadingManager)
 
 
 def test_npu_offloading_spec_loads_through_vllm_factory() -> None:

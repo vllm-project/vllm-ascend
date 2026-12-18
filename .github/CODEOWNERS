@@ -28,20 +28,25 @@
 /DCO @wangxiyuan
 
 # Agent
-/.agents/ @zhangxinyuehfad @czydyy
+/.agents/ @zhangxinyuehfad @czydyy @MrZ20
 /.claude/ @MrZ20
 /AGENTS.md @MrZ20
 /CLAUDE.md @MrZ20
 /GEMINI.md @MrZ20
 /.github/copilot-instructions.md @MrZ20
+/vllm_ascend/AGENTS.md @wxsIcey
+/vllm_ascend/ops/AGENTS.md @ZT-AIA @ShyRa1n
+/vllm_ascend/patch/AGENTS.md @wxsIcey
+/vllm_ascend/worker/AGENTS.md @wangxiyuan
 
 # AI review
-/.github/agent-review/ @wangxiyuan
-/.github/workflows/ai_review.yml @wangxiyuan
-/.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan
-/.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan
-/.github/workflows/scripts/ai_review.py @wangxiyuan
-/.github/workflows/scripts/tests/test_ai_review.py @wangxiyuan
+/.github/agent-review/ @wangxiyuan @MrZ20
+/.github/workflows/ai_review.yml @wangxiyuan @MrZ20
+/.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan @MrZ20
+/.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan @MrZ20
+/.github/workflows/scripts/ai_review.py @wangxiyuan @MrZ20
+/.github/workflows/scripts/tests/test_ai_review.py @wangxiyuan @MrZ20
+/.github/agent-review/L0/general.md @wangxiyuan @MrZ20
 /.github/agent-review/L1/ @wangxiyuan
 /.github/agent-review/L2/ci/ @zhangxinyuehfad
 /.github/agent-review/L2/doc-quality/ @liqian79
@@ -53,6 +58,7 @@
 /.github/agent-review/L2/replay-ssm/ @drslark @ShyRa1n @Biuapha @lijiahang226
 /.github/agent-review/L2/triton/ @ShyRa1n
 /.github/agent-review/L2/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
+/.github/agent-review/L2/agent-instructions/ @MrZ20
 
 # Dockerfiles
 /Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
@@ -131,10 +137,38 @@
 /vllm_ascend/lora @paulyu12 @voidvelocity
 
 # ops
-/vllm_ascend/ops @zzzzwwjj
+/vllm_ascend/ops/__init__.py @zzzzwwjj
+/vllm_ascend/ops/activation.py @zzzzwwjj
+/vllm_ascend/ops/agmm.py @z00995494
+/vllm_ascend/ops/bailing_moe_linear_attn.py @zzzzwwjj
+/vllm_ascend/ops/cann_keypool.py @Biuapha @lijiahang226
+/vllm_ascend/ops/causal_conv1d.py @shaopeng-666
+/vllm_ascend/ops/conv.py @shaopeng-666
+/vllm_ascend/ops/cv_linear.py @lcfenglinwan @GDzhu01 @linfeng-yuan
+/vllm_ascend/ops/fused_rms_norm_gated.py @zzzzwwjj
+/vllm_ascend/ops/gbsa.py @shaopeng-666 @Nothing-98 @Karryking3
+/vllm_ascend/ops/gdn_checkpoint.py @shaopeng-666
+/vllm_ascend/ops/head_parallel.py @pisceskkk
+/vllm_ascend/ops/kda.py @Dawn952 @hust17yixuan
+/vllm_ascend/ops/kda_state_copy_plan.py @Dawn952 @hust17yixuan
+/vllm_ascend/ops/kimi_pixel_norm.py @Dawn952 @hust17yixuan
+/vllm_ascend/ops/layernorm.py @zzzzwwjj
+/vllm_ascend/ops/linear.py @yangwei-7252 @xuchi-0808
+/vllm_ascend/ops/mla.py @Dawn952 @hust17yixuan
+/vllm_ascend/ops/mm_encoder_attention.py @zzzzwwjj
+/vllm_ascend/ops/mmrs.py @z00995494
+/vllm_ascend/ops/mrope_vit_setup.py @realliujiaxu @CXY-Katrina
+/vllm_ascend/ops/packaged_attention.py @lcfenglinwan @GDzhu01 @linfeng-yuan
+/vllm_ascend/ops/qwen2_decoder.py @shaopeng-666
+/vllm_ascend/ops/register_custom_ops.py @zzzzwwjj
+/vllm_ascend/ops/rel_pos_attention.py @Wangbei25
+/vllm_ascend/ops/rope_dsv4.py @lcfenglinwan @GDzhu01 @linfeng-yuan
+/vllm_ascend/ops/rotary_embedding.py @zzzzwwjj
+/vllm_ascend/ops/transformers_rms_norm.py @zzzzwwjj
+/vllm_ascend/ops/triton_ple.py @ShyRa1n
 /vllm_ascend/ops/dsa.py @lcfenglinwan @GDzhu01 @linfeng-yuan
-/vllm_ascend/ops/linear_op.py @xuchi-0808
-/vllm_ascend/ops/vocab_parallel_embedding.py @xuchi-0808
+/vllm_ascend/ops/linear_op.py @yangwei-7252 @xuchi-0808
+/vllm_ascend/ops/vocab_parallel_embedding.py @yangwei-7252 @xuchi-0808
 /vllm_ascend/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 /vllm_ascend/ops/triton @ShyRa1n @ZT-AIA @yiz-liu
 /vllm_ascend/ops/triton/eplb.py @freyfwt
@@ -175,7 +209,7 @@
 /vllm_ascend/core/recompute_scheduler.py @nwpu-zxr
 
 # kv cache
-/vllm_ascend/core/kv_cache_config_builder.py @yzeyu71 @Angazenn @zhenwenqi2024 @@yiz-liu
+/vllm_ascend/core/kv_cache_config_builder.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 /vllm_ascend/core/kv_cache_dtype_handlers.py @kunpengW-code @lcfenglinwan
 /vllm_ascend/core/kv_cache_interface.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 /vllm_ascend/core/kv_cache_placement.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
@@ -199,7 +233,6 @@
 /vllm_ascend/patch @wxsIcey @menogrey
 /vllm_ascend/patch/platform @QwertyJack
 /vllm_ascend/patch/platform/patch_replayssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
-/vllm_ascend/patch/worker/patch_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt
 /vllm_ascend/patch/platform/patch_fused_moe.py @freyfwt
 /vllm_ascend/patch/worker/patch_fused_moe.py @freyfwt
