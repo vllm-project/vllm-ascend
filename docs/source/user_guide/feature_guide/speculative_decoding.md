@@ -335,6 +335,31 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
 The checkpoint's architecture selects the DFlash variant.
 
+##### Qwen3.6 DMTP
+
+Use the standalone `draft/` exported with architecture `DFlash2T1ResidualDraftModel` and its matching Qwen3.6 target. Both a newly trained draft and one initialized from DFlash or DFlash2 use this export format. The target supplies its native MTP weights, token embeddings, and full-vocabulary LM head. The native MTP predicts T1 from the final pre-norm target state. The draft uses its configured auxiliary layers and the T1 residual to propose the remaining tokens.
+
+For an eight-slot export, run the target with seven speculative tokens. Set the paths to the complete target checkpoint (including its `mtp.*` tensors) and the exported draft directory.
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=1
+vllm serve /models/Qwen3.6-35B-A3B \
+  --tensor-parallel-size 2 \
+  --speculative-config '{"method":"dflash","model":"/models/run/draft","num_speculative_tokens":7,"draft_sample_method":"greedy","enforce_eager":true}'
+```
+
+To capture the native MTP and residual draft in separate ACL graphs, set `"enforce_eager": false` in the speculative config and pass `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2]}'` for one- and two-request decode batches with this export. The first graph runs native MTP and T1 selection on exact, uniform verifier batches. The second runs the fixed-width draft and candidate selector using the current KV page tables. Prefill, mixed batches and startup memory profiling run eagerly. The worker logs the first replay of each phase. In the default mode, the draft graph masks both ends of the shared attention window on device. When the next block may exceed the model length, the draft falls back to eager execution.
+
+Use a single pipeline and data-parallel rank, PCP=DCP=1, and an unquantized LM head and draft KV cache. To compare acceptance across checkpoints, send the same prompts with `temperature=0` and compare the per-position acceptance reported by the server.
+
+To compare attention modes on the same residual draft, set `DMTP_ATTENTION=dflash` in your launch shell and add this argument to the command above. Merge the key into your existing JSON if you already pass `--additional-config`.
+
+```bash
+--additional-config "{\"draft_attention_mode\":\"${DMTP_ATTENTION:-anchor}\"}"
+```
+
+The shell expands the variable at startup. Restart with `DMTP_ATTENTION=anchor` to restore the default. The default shares a fixed left context boundary across all draft slots. Standard DFlash attention moves the boundary with each query, so acceptance can change on long prompts. Both modes keep bidirectional attention within the draft block, native MTP for T1, and the same selector. Compare per-position acceptance and latency with identical prompts and graph settings. The worker logs `DMTP2 draft_attention_mode` during initialization.
+
 ##### DFlash2
 
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,

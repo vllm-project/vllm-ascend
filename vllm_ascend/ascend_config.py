@@ -835,6 +835,7 @@ class AscendConfig:
     )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
+    draft_attention_mode: Literal["anchor", "dflash"] = "anchor"
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False

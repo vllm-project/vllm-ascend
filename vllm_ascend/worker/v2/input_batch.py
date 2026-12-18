@@ -98,6 +98,8 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    # Exact target lengths, also copied by the native DMTP T1 input kernel.
+    dmtp_seq_lens_cpu: torch.Tensor | None = None
 
     @classmethod
     def make_dummy(
