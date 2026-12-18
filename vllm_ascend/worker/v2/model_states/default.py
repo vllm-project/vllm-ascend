@@ -240,18 +240,19 @@ class AscendModelState(DefaultModelState):
         the unpadded replay width. Agreeing on a bucket across ranks is not
         implemented, so DP keeps the pre-existing eager replay behavior.
 
-        Expert parallel MoE keeps MC2 inside the graph only as long as every
-        captured width fits MC2's standard capacity (`min(capacity, 512 * tp)`):
-        wider widths select AlltoAllV, whose dynamic dispatch synchronizes on the
-        host and cannot run inside an ACL graph replay, and the MC2 capacity is
-        not sized from the replay batch yet. EP capture sizes above that ceiling
-        stay gated off until the #19286 MoE graph break lands. `enable_expert_parallel`
-        is checked on its own because DP=1 does not mean there is no EP MoE.
+        Expert parallel MoE is gated when the MoE communication selector would
+        pick AlltoAllV for the widest captured width: its dynamic dispatch
+        synchronizes on the host and cannot run inside an ACL graph replay.
+        Asking `select_moe_comm_method` for that width uses the real MC2
+        capacity and the current hardware policy, rather than a bare
+        `512 * tp` ceiling; MC2, Fused MC2 and AllGather remain graph-safe.
+        `enable_expert_parallel` is checked on its own because DP=1 does not
+        mean there is no EP MoE.
 
         An Engram lookup producer that cannot be captured would be read stale by
         a PIECEWISE replay, so those configurations are excluded too.
         """
-        from vllm_ascend.ascend_forward_context import _MC2_TOKENS_PER_RANK_LIMIT
+        from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
         from vllm_ascend.models.deepseek_v41.decoder_replay_layers import supports_replay_graph_mode
 
         compilation = self.vllm_config.compilation_config
@@ -273,9 +274,10 @@ class AscendModelState(DefaultModelState):
                 getattr(self, "max_num_reqs", 0) * layers.window,
             )
         captured_width = max(max_capture, max_replay)
-        ep_capture_unsafe = getattr(parallel, "enable_expert_parallel", False) and captured_width > (
-            _MC2_TOKENS_PER_RANK_LIMIT * getattr(parallel, "tensor_parallel_size", 1)
-        )
+        ep_capture_unsafe = False
+        if getattr(parallel, "enable_expert_parallel", False):
+            comm_type = select_moe_comm_method(captured_width, self.vllm_config)
+            ep_capture_unsafe = comm_type is None or comm_type == MoECommType.ALLTOALL
         if (
             not compilation.cudagraph_decoder_replay
             or not compilation.cudagraph_mode.has_piecewise_cudagraphs()

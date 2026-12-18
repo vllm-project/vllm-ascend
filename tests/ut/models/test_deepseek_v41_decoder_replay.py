@@ -476,29 +476,26 @@ def _gate_state(**overrides):
 
 
 @pytest.mark.parametrize(
-    ("enable_ep", "tp_size", "max_capture", "max_batched", "configured", "expected"),
+    ("enable_ep", "comm_type", "expected"),
     [
-        (False, 8, 2048, 2048, [], 768),
-        # DP=1 does not mean there is no EP MoE, but 512 <= 512 * 8 keeps every
-        # captured width on the graph-safe MC2 path.
-        (True, 8, 512, 8192, [], 768),
-        # 2048 > 512 * 2: AlltoAllV can enter the graph, so EP stays gated off.
-        (True, 2, 2048, 2048, [], None),
-        # A configured replay bucket above the MC2 width is the unsafe case.
-        (True, 2, 512, 2048, [2048], None),
+        (False, None, 768),
+        # DP=1 does not mean there is no EP MoE; the selector decides.
+        (True, "MC2", 768),
+        (True, "ALLGATHER", 768),
+        (True, "ALLTOALL", None),
+        (True, None, None),
     ],
 )
-def test_trim_threshold_gate_expert_parallel_needs_mc2_width(
-    enable_ep, tp_size, max_capture, max_batched, configured, expected
-):
+def test_trim_threshold_gate_expert_parallel_checks_selected_comm_method(monkeypatch, enable_ep, comm_type, expected):
+    from vllm_ascend.ascend_forward_context import MoECommType
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
+    monkeypatch.setattr(
+        "vllm_ascend.ascend_forward_context.select_moe_comm_method",
+        lambda width, config: None if comm_type is None else MoECommType[comm_type],
+    )
     state = _gate_state()
     state.vllm_config.parallel_config.enable_expert_parallel = enable_ep
-    state.vllm_config.parallel_config.tensor_parallel_size = tp_size
-    state.vllm_config.compilation_config.max_cudagraph_capture_size = max_capture
-    state.vllm_config.compilation_config.decoder_replay_cudagraph_capture_sizes = configured
-    state.vllm_config.scheduler_config.max_num_batched_tokens = max_batched
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     AscendModelState._initialize_replay_trim_threshold(state, layers)
