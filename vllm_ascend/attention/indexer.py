@@ -66,6 +66,7 @@ from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
     _round_up,
+    enable_custom_op,
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
@@ -455,6 +456,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
+        self.enable_pivot_lightning_indexer = get_ascend_config().enable_pivot_lightning_indexer
+        if self.enable_pivot_lightning_indexer:
+            if self.enable_sparse_li_c8 or get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix):
+                raise ValueError("Pivot requires unquantized indexer KV")
+            if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "npu_pivot_lightning_indexer"):
+                raise RuntimeError("Pivot operator is missing")
         self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
@@ -1339,6 +1346,22 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
+        if self.enable_pivot_lightning_indexer:
+            key = kv_cache[INDEXER_K_CACHE_SLOT]
+            if self.topk_tokens != 2048 or q_li.dtype != torch.bfloat16 or key.dtype != torch.bfloat16:
+                raise ValueError("A5 Pivot requires BF16 query/key and Top2048")
+            return torch.ops._C_ascend.npu_pivot_lightning_indexer(
+                query=q_li,
+                key=key,
+                weights=weights,
+                actual_seq_lengths_query=indexer_metadata.actual_seq_lengths_query,
+                actual_seq_lengths_key=indexer_metadata.actual_seq_lengths_key,
+                block_table=indexer_metadata.block_table,
+                layout_query="TND",
+                layout_key="PA_BSND",
+                sparse_count=2048,
+                sparse_mode=3,
+            )[0]
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,
