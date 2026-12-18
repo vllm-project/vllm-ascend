@@ -99,6 +99,7 @@ from vllm_ascend.ops.triton.sample.thinking_budget import (
     _update_committed_marker_cache_kernel_ascend,
 )
 from vllm_ascend.ops.triton.spec_decode.fused_add_argmax_to_blk import fused_add_argmax_to_blk
+from vllm_ascend.ops.triton.spec_decode.hierarchical_lm_head import selected_logits
 from vllm_ascend.ops.triton.spec_decode.suffix_corpus import launch_suffix_ingest
 from vllm_ascend.ops.triton.spec_decode.suffix_finalize import launch_suffix_finalize
 from vllm_ascend.ops.triton.spec_decode.suffix_local_scan import launch_suffix_local_scan
@@ -151,8 +152,26 @@ def _xpress_kernel_overrides() -> dict[str, Callable[..., Any]]:
     }
 
 
+def _hierarchical_lm_head_overrides() -> dict[str, Callable[..., Any]]:
+    # Older vLLM releases predate vLLM #67300 (HierarchicalLMHead); skip
+    # cleanly so workers on older versions do not fail to resolve the target.
+    if find_spec("vllm.model_executor.layers.hierarchical_lm_head") is None:
+        return {}
+    # HierarchicalLMHead._select_and_score calls selected_logits from the
+    # defining module. Upstream relies on @torch.compile to fuse the gather
+    # and dot product, which fails to fuse on Ascend NPU (materializing the
+    # [T, K, H] intermediate and incurring cold compile overhead).
+    # TODO: Remove when upstream exposes HierarchicalLMHead as a PluggableLayer
+    # or Ascend Inductor fuses gathered sparse dot products with matching
+    # latency and memory.
+    return {
+        "vllm.model_executor.layers.hierarchical_lm_head.selected_logits": selected_logits,
+    }
+
+
 TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     **_xpress_kernel_overrides(),
+    **_hierarchical_lm_head_overrides(),
     # ---- vllm.v1.worker.gpu.sample.* host wrappers ------------------------
     # gumbel_sample is defined in gumbel.py; the eagle / spec-decode base /
     # dspark speculators and the sampler only from-import it. The identity

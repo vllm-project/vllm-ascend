@@ -44,7 +44,8 @@ from vllm_ascend.utils import vllm_version_is
 # register as raw kernels -- swapped in directly, never wrapped).
 # MRV2 suffix decoding adds four launch adapters.
 # XPress adds two host wrappers.
-EXPECTED_OVERRIDE_COUNT = 29
+# HierarchicalLMHead adds one host wrapper.
+EXPECTED_OVERRIDE_COUNT = 30
 
 # The sampler entry each lane must override. v0.36.0 gates the inner Triton
 # kernel on device support (CUDA/ROCm only), so the target is the outer
@@ -107,6 +108,13 @@ def test_xpress_overrides_target_both_wrappers():
 
     for wrapper in (xpress_latent_pass, fused_add_argmax_to_blk):
         assert TRITON_KERNEL_OVERRIDES[f"{kernels.__name__}.{wrapper.__name__}"] is wrapper
+
+
+def test_hierarchical_lm_head_override_targets_selected_logits():
+    hlh = pytest.importorskip("vllm.model_executor.layers.hierarchical_lm_head")
+    from vllm_ascend.ops.triton.spec_decode.hierarchical_lm_head import selected_logits
+
+    assert TRITON_KERNEL_OVERRIDES[f"{hlh.__name__}.selected_logits"] is selected_logits
 
 
 def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
