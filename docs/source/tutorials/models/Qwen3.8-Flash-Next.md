@@ -12,7 +12,7 @@ Qwen3.8-Flash-Next is a multimodal Mixture-of-Experts (MoE) model and an experim
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated, PD separation, and MemCache three-tier pooling deployment.
 
-`Qwen3.8-Flash-Next` was first supported in **vLLM Ascend v0.26.0rc**, and this document has been validated and refreshed based on **vLLM Ascend v0.34.0** for scenarios such as PD separation and Memcache KV cache pooling. The examples use W4A8 and W4A8C8 checkpoints (MXFP variants on 950DT products). To use the latest features and achieve the best performance, it is recommended to use **vLLM Ascend v0.34.0** or later.
+`Qwen3.8-Flash-Next` was first supported in **vLLM Ascend v0.26.0rc**, and this document has been refreshed based on **vLLM Ascend v0.34.0** for PD separation (Section 5.2 W4A8C8 direct transfer on A3 series and 950DT products) and Memcache KV cache pooling (Section 5.5 on A2 series, A3 series W4A8C8, and 950DT products W4A8-MXFP). The examples use W4A8 and W4A8C8 checkpoints (MXFP variants on 950DT products); validate external cache hits and, when third-tier storage is enabled, SSD eviction and readback on your target runtime image. To use the latest features and achieve the best performance, it is recommended to use **vLLM Ascend v0.34.0** or later.
 
 !!! warning
 
@@ -159,7 +159,7 @@ sudo fallocate -l "${LOOP_BACKING_SIZE}" "${LOOP_BACKING_FILE}"
 sudo losetup --find --show --direct-io=on "${LOOP_BACKING_FILE}"
 ```
 
-Set `SSD_DEVICE_PATH` to the device returned by `losetup`, not the backing-file path. For the A3 two-device example, prepare a second device with a different backing file before continuing. Skip loop-device creation when using dedicated disks.
+Set `SSD_DEVICE_PATH` to the device returned by `losetup`, not the backing-file path. Skip loop-device creation when using a dedicated blank SSD or block device. If you optionally stripe across multiple block devices, prepare each device separately, pass an additional `--device` flag to `docker run`, and join their paths with `:` in `ubsio.disk.path`.
 
 When reusing an existing pool, keep its devices and backing files; skip new-device creation and initialization.
 
@@ -176,7 +176,7 @@ lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS "${SSD_DEVICE_PATH}"
 sudo blkid "${SSD_DEVICE_PATH}"
 ```
 
-For a new pool, proceed only after confirming that each selected device has no filesystem signature or mount point; `blkid` normally prints nothing and returns a nonzero status for a blank device. The A2 and 950DT products commands below map one device; the A3 example maps two. Prepare all devices before creating the container, and separate their matching `ubsio.disk.path` entries with `:`.
+For a new pool, proceed only after confirming that the selected device has no filesystem signature or mount point; `blkid` normally prints nothing and returns a nonzero status for a blank device. The A2, A3, and 950DT products commands below map one dedicated device (`SSD_DEVICE_PATH`); if you optionally use multiple devices, map each one before creating the container and separate their `ubsio.disk.path` entries with `:`.
 
 !!! warning
 
@@ -217,14 +217,9 @@ Verify that all host device and file paths exist before running Docker.
 
 === "A3 series"
 
-    The A3 example in Section 5.5 uses two SSD-backed devices. Set `SSD_DEVICE_PATH` to the first device and `SSD_DEVICE_PATH_2` to the second device prepared above; check both before creating the container. The example device names are `/dev/loop0` and `/dev/loop1`, but use the actual names returned on your host.
+    Map the verified blank block or loop device (`SSD_DEVICE_PATH`, for example `/dev/loop0`) and `MEMCACHE_CONFIG_DIR` into the container. Add extra `--device` flags only if you optionally configure multiple colon-separated paths in `ubsio.disk.path`.
 
     ```bash
-    export SSD_DEVICE_PATH_2="<SECOND_ACTUAL_SSD_DEVICE_PATH>"
-    test -b "${SSD_DEVICE_PATH_2}" || exit 1
-    lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS "${SSD_DEVICE_PATH_2}"
-    sudo blkid "${SSD_DEVICE_PATH_2}"
-
     # Reuse the host model cache at /root/.cache.
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
     export NAME=vllm-ascend-qwen38-pool
@@ -236,7 +231,6 @@ Verify that all host device and file paths exist before running Docker.
       --shm-size=128g \
       -e ASCEND_VISIBLE_DEVICES=0-15 \
       --device "${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}" \
-      --device "${SSD_DEVICE_PATH_2}:${SSD_DEVICE_PATH_2}" \
       -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
       -v /etc/hccn.conf:/etc/hccn.conf:ro \
       -v /root/.cache:/root/.cache \
@@ -2343,7 +2337,7 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
 **Choose a new or existing pool before editing configuration:**
 
 - **New pool:** follow **Prepare a new pool** in the matching hardware tab, using only the devices mapped in Section 4.3. Choose all endpoint and resource values before editing the INI copies.
-- **Existing pool:** skip the new-pool exports, template copying, INI edits, and MetaService startup below. Use the existing pool's MetaService/ConfigStore endpoints and approved LocalService files in `MEMCACHE_CONFIG_DIR` (A2/A3: `mmc-local.conf`; 950DT products: `mmc-local-p.conf` and `mmc-local-d.conf`). Preserve its storage initialization policy; do not apply the new-pool `force_new_disk=true` example. Check the existing service's actual endpoints, then continue with the matching service environment and P/D commands.
+- **Existing pool:** skip the new-pool exports, template copying, INI edits, and MetaService startup below. Use the existing pool's MetaService/ConfigStore endpoints and approved LocalService files in `MEMCACHE_CONFIG_DIR` (`mmc-local.conf`, or existing role-specific files if the pool separates Prefill and Decode configurations). Preserve its existing storage initialization policy; never apply the new-pool `force_new_disk=true` setting to an existing pool. Check the existing service's actual endpoints, then continue with the matching service environment and P/D commands.
 
     On A3, reuse the existing MetaService and ConfigStore, but do not reuse a
     worker configuration that contributes pool memory or enables local SSD.
@@ -2352,9 +2346,9 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     `ock.mmc.local_service.dram.size` and `ock.mmc.local_service.hbm.size` to
     `0GB`, and set `ock.mmc.local_service.storage.enabled` to `false`.
 
-`dram.size` and `ubsio.mem.size_in_gb` apply per DRAM-enabled LocalService. Budget both alongside Engram, vLLM, and operating-system memory. `world_size` is the maximum number of LocalServices MemCache supports in the pool. `device_count` counts the host's DRAM-enabled LocalServices. In the default co-located setup, the P/D workers initialize their LocalServices and read the `ubsio.standalone.*` settings from their worker configuration.
+`dram.size` and `ubsio.mem.size_in_gb` apply per DRAM-enabled LocalService. Budget both alongside Engram, vLLM, and operating-system memory. `world_size` is the maximum number of LocalServices MemCache supports in the pool. `ubsio.standalone.device_count` counts the host's DRAM-providing LocalServices (not the number of physical disks; for example `1` for a single standalone provider on A3). In the default co-located setup, the P/D workers initialize their LocalServices and read the `ubsio.standalone.*` settings from their worker configuration.
 
-For MemCache pooling on A3, follow the A3 tab below to start the standalone provider with `mmc-local-standalone.conf` and point the P/D workers at the zero-capacity `mmc-local.conf`.
+For MemCache pooling on A3, follow the A3 tab below to start the standalone provider with `mmc-standalone.conf` and point the P/D workers at the zero-capacity `mmc-local.conf`.
 
 !!! note "Check host huge pages if pooling stalls"
 
@@ -2579,7 +2573,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
     **Prepare a new pool:**
 
-    MetaService, one standalone MemCache storage provider (`mmc-standalone.conf`, `protocol = device_sdma`), and P/D workers (`mmc-local.conf`) share the host network. Create the three INI files in `<MEMCACHE_CONFIG_DIR>`, replacing `<LOCAL_SERVICE_IP>` with the host communication IP and `<LOOP_DEVICE>` with the dedicated block or loop device mapped into the container.
+    MetaService, one standalone MemCache storage provider (`mmc-standalone.conf`, `protocol = device_sdma`), and P/D workers (`mmc-local.conf`) share the host network. Create the three INI files in `<MEMCACHE_CONFIG_DIR>`, replacing `<LOCAL_SERVICE_IP>` with the host communication IP and `<SSD_DEVICE_PATH>` with the dedicated block or loop device mapped in Section 4.3.
 
     **`mmc-meta.conf`:**
 
@@ -2601,7 +2595,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.local_service.dram.size = 50GB
     ock.mmc.local_service.max.dram.size = 2048GB
     ock.mmc.local_service.storage.enabled = true
-    ubsio.disk.path = <LOOP_DEVICE>
+    ubsio.disk.path = <SSD_DEVICE_PATH>
     ubsio.mem.size_in_gb = 10
     ubsio.standalone.device_count = 1
     ```
@@ -2635,7 +2629,12 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     python -u -c 'import time; from memcache_hybrid import DistributedObjectStore; s = DistributedObjectStore(); rc = s.init(0); assert rc == 0, rc; print("MemCache storage provider ready"); time.sleep(10**9)'
     ```
 
-    After MetaService ports (`5027`/`6027`/`8027`) are listening and the standalone provider reports ready, run Prefill and Decode in separate terminals.
+    Before starting Prefill and Decode, confirm that MetaService ports (`5027`/`6027`/`8027`) are listening, the standalone provider `s.init(0)` returned `0`, and positive DRAM and SSD capacities are registered in MetaService metrics (do not treat process liveness alone as readiness):
+
+    ```bash
+    ss -lnt | grep -E ':(5027|6027|8027) '
+    curl -fsS --noproxy '*' "http://<LOCAL_SERVICE_IP>:8027/metrics" | grep '^memcache_total_capacity_bytes'
+    ```
 
     **Prefill (A3 W4A8C8, devices `0–7`, TP2 × PP4 × DP1):**
 
@@ -2761,10 +2760,10 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,12,16,32,40,44,48,64,96,128,160,192,224,256],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2,3,4,8,10,11,12,16,24,32],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p"}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_d","use_layerwise":false}}]}}'
     ```
 
     **Layerwise Proxy (port `8100`):**
@@ -2783,15 +2782,15 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --decoder-ports 18348
     ```
 
-    Verify `http://127.0.0.1:8100/v1/models` and send a chat-completion request for `qwen38-pool-pd-slo`, then perform the cache-reuse checks below.
+    `load_balance_proxy_layerwise_server_example.py` exposes `GET /healthcheck` and generation routes (`/v1/chat/completions`, `/v1/completions`), not `GET /v1/models`. Query `http://127.0.0.1:18347/v1/models` and `http://127.0.0.1:18348/v1/models` on Prefill and Decode directly, check `http://127.0.0.1:8100/healthcheck` on the proxy, and then send a `/v1/chat/completions` request for `qwen38-pool-pd-slo` through `http://127.0.0.1:8100` before performing the cache-reuse checks below.
 
 === "950DT products"
 
-    This single-host 950DT example uses TP2 × DP2 (EP4) per role, with Prefill on devices `0–3` and Decode on devices `4–7`, using `Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp` (`served-model-name: qwen38-a5-pipeline`). Both `MooncakeConnectorV2` and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`) over `device_urma`, routed by `load_balance_proxy_layerwise_server_example.py`.
+    This single-host 950DT pooling example uses TP2 × DP2 (EP4) per role, with Prefill on devices `0–3` and Decode on devices `4–7`, using `Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp` (`served-model-name: qwen38-a5-pipeline`) routed by `load_balance_proxy_layerwise_server_example.py` on port `8100`. Unlike the Section 5.2 `W4A8C8-MXFP` direct P-to-D deployment (MindIE Coordinator on port `28087`), both `MooncakeConnectorV2` (Prefill and Decode) and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`) over `device_urma`.
 
     **Prepare `mmc-meta.conf` and `mmc-local.conf` in `<MEMCACHE_CONFIG_DIR>`:**
 
-    Replace `<LOCAL_SERVICE_IP>` with the host communication IP. To enable third-tier SSD storage via UBS IO in `mmc-local.conf`, uncomment the `storage.enabled` and `ubsio.*` lines and point `ubsio.disk.path` to your dedicated SSD device.
+    Replace `<LOCAL_SERVICE_IP>` with the host communication IP. The baseline `mmc-local.conf` below starts a **two-tier pool (`HBM + DRAM`)**. To enable **third-tier SSD storage (`HBM + DRAM + SSD`)** via UBS IO, append the optional third-tier block to `mmc-local.conf` and configure eviction watermarks in `mmc-meta.conf`.
 
     **`mmc-meta.conf`:**
 
@@ -2800,9 +2799,12 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6017
     ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:8017
     ock.mmc.log_level = info
+    # Required when third-tier SSD eviction is enabled:
+    # ock.mmc.evict_threshold_high = 70
+    # ock.mmc.evict_threshold_low = 60
     ```
 
-    **`mmc-local.conf`:**
+    **`mmc-local.conf` (two-tier DRAM baseline):**
 
     ```ini
     ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5017
@@ -2812,13 +2814,21 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.local_service.protocol = device_urma
     ock.mmc.local_service.dram.size = 50GB
     ock.mmc.local_service.max.dram.size = 2048GB
-    # Optional third-tier SSD storage via UBS IO:
-    # ock.mmc.local_service.storage.enabled = true
-    # ubsio.disk.path = <SSD_DEVICE_PATH>
-    # ubsio.mem.size_in_gb = 10
-    # ubsio.standalone.device_count = 8
-    # ubsio.standalone.force_new_disk = true
     ```
+
+    **Optional — append to `mmc-local.conf` to enable third-tier SSD via UBS IO:**
+
+    ```ini
+    ock.mmc.local_service.storage.enabled = true
+    ubsio.disk.path = <SSD_DEVICE_PATH>
+    ubsio.mem.size_in_gb = 10
+    ubsio.standalone.device_count = 8
+    ubsio.standalone.force_new_disk = true
+    ```
+
+    !!! warning "Dedicated SSD / block device and `force_new_disk`"
+
+        Point `<SSD_DEVICE_PATH>` only to a dedicated empty SSD or loop block device. `ubsio.standalone.force_new_disk = true` re-initializes (wipes) the target device during initial pool creation; set `device_count` to the number of DRAM-enabled `LocalService` workers on the host, and do not re-apply `force_new_disk = true` when reconnecting to an existing pool whose third-tier data must be preserved.
 
     **Start MetaService (new pool only):**
 
@@ -2891,10 +2901,9 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --max-num-seqs 64 \
       --max-num-batched-tokens 16384 \
       --gpu-memory-utilization 0.9 \
-      --no-enable-prefix-caching \
+      --enable-prefix-caching \
       --async-scheduling \
       --enable-expert-parallel \
-      --mamba-cache-mode align \
       --mamba-ssm-cache-dtype bfloat16 \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --compilation-config '{"cudagraph_mode":"NONE"}' \
@@ -2964,17 +2973,16 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --max-num-seqs 64 \
       --max-num-batched-tokens 4096 \
       --gpu-memory-utilization 0.9 \
-      --no-enable-prefix-caching \
+      --enable-prefix-caching \
       --async-scheduling \
       --enable-expert-parallel \
-      --mamba-cache-mode align \
       --mamba-ssm-cache-dtype bfloat16 \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false},"scheduler_config":{"recompute_scheduler_enable":true}}' \
       --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
       --api-server-count 1 \
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p"}}]}}'
+      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_d","use_layerwise":false}}]}}'
     ```
 
     **Layerwise Proxy (port `8100`):**
@@ -2994,26 +3002,39 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
     **Service verification:**
 
+    `load_balance_proxy_layerwise_server_example.py` registers `GET /healthcheck` and generation routes rather than `GET /v1/models`. Query `/v1/models` on Prefill (`18347`) and Decode (`18348`) directly, check `/healthcheck` on the proxy (`8100`, which reports configured Prefill/Decode instance counts), and then verify end-to-end P-to-D generation through `/v1/chat/completions`:
+
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
-    curl --fail "http://${local_ip}:8100/v1/models"
+    curl --fail "http://${local_ip}:18347/v1/models"
+    curl --fail "http://${local_ip}:18348/v1/models"
+    curl --fail "http://${local_ip}:8100/healthcheck"
     curl --fail "http://${local_ip}:8100/v1/chat/completions" \
         -H "Content-Type: application/json" \
         -d '{"model":"qwen38-a5-pipeline","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":1024,"temperature":0}'
     ```
 
-**Verify three-tier cache reuse:**
+**Verify cache reuse (two-tier DRAM baseline and optional third-tier SSD):**
 
-1. **Service:** Run the Section 5.2 chat-completion request for A2/A3, or the 950DT request above, through the matching proxy and verify correct output and P-to-D transfer.
-2. **External cache:** Send requests with shared prefixes and different suffixes; check MemCache lookup, put, get, and hit activity. A local prefix-cache hit alone does not prove external cache reuse.
-3. **SSD restore:** Fill DRAM past the eviction watermark, confirm SSD eviction, then request an evicted prefix again and verify SSD read/restore activity and correct output. Keep MetaService and P/D running; SSD writes alone do not prove restoration.
+1. **Service & P-to-D generation:** Query `/health` and `/v1/models` on the Prefill and Decode ports directly, verify the pooling proxy (`http://127.0.0.1:25570` on A2, `http://127.0.0.1:8100/healthcheck` on A3, `http://<LOCAL_SERVICE_IP>:8100/healthcheck` on 950DT — checking that Prefill and Decode instance counts are registered), and send `/v1/chat/completions` through that pooling proxy to confirm valid output and P-to-D transfer. If a benchmark client probes `/v1/models` before sending load, point its model-list check at the Prefill/Decode backend port while keeping inference traffic on the proxy.
+2. **Two-tier external DRAM reuse (`HBM + DRAM`):** Warm multiple distinct long prefixes so they are written to the pool. To isolate external pool hits from local HBM hits on a dedicated test service, either exceed local HBM retention or reset only local prefix cache after in-flight requests drain (for builds supporting `/reset_prefix_cache?reset_running_requests=false&reset_external=false`), then send requests that reuse those prefixes with new suffixes. Record Prefill-side Prometheus counter deltas (`Δvllm:external_prefix_cache_hits_total / Δvllm:prompt_tokens_total`, tracked separately from local `vllm:prefix_cache_hits_total`; sum across Prefill instances only and exclude Decode P-to-D transfer counters).
+3. **Three-tier SSD eviction and readback (`storage.enabled = true`):** Only applicable when third-tier UBS IO storage is enabled on a dedicated device with positive SSD capacity registered:
+   - Write one distinct long prefix `P0` into the pool, then send enough other distinct long prefixes (`P1..Pk`) on an isolated host to push DRAM occupancy past `evict_threshold_high` so `P0` is evicted from both HBM and DRAM to SSD.
+   - Re-send `P0` with a new suffix while MetaService, provider (on A3), and P/D remain running, and verify **all three** signals in the same measurement window: Prefill external cache hit increment (`vllm:external_prefix_cache_hits_total`), Memcache SSD restore increments (`memcache_rewarm_bytes_total` with `memcache_rewarm_failed_total` monitored), and dedicated block/loop device read sector/byte increments, alongside valid completion output. Registered capacity, SSD flush/write bytes, or combined prefix hit rate alone cannot prove SSD readback.
 
-Use the MemCache, MemFabric, and UBS IO logs or available metrics to check these results; counter names depend on the installed version.
+Use the startup `CacheConfig` log and Memcache / MemFabric / UBS IO metrics (`metrics_url`) or logs to inspect resolved cache settings and tier counters; exact metric names vary by build.
 
 **Key parameters:**
 
-- Keep `PYTHONHASHSEED=0` consistent across workers. `lookup_rpc_port` identifies a local IPC endpoint with a DP-index suffix; use distinct P/D identifiers and avoid collisions with other pools.
-- Retain `use_layerwise=false`: Prefill performs external prefix lookup and cache writes, while Decode receives KV/state through the P-to-D connector.
+- Keep `PYTHONHASHSEED=0` consistent across workers. `lookup_rpc_port` sets a local IPC identifier suffixed with the DP rank; use distinct Prefill and Decode names (`qwen38_pool_p` and `qwen38_pool_d`), and append an instance suffix when running multiple instances on the same host.
+- **Mamba / hybrid prefix-caching compatibility on vLLM v0.34.0:** Upstream vLLM v0.34.0 deprecates `--mamba-cache-mode` (no longer effective on CLI), while `vllm_ascend` derives `mamba_cache_mode="align"` from `--enable-prefix-caching` (`vllm_ascend.utils.get_mamba_cache_mode`). Because `AscendStore` requires `"align"` mode for Mamba/GDN hybrid cache groups, keep `--enable-prefix-caching` enabled on roles mounting `AscendStoreConnector`, check the resolved `CacheConfig` at startup, and validate startup, first pool write, repeat external hit, and P-to-D generation on your target image.
+- **Decode CUDA graph capture sizes with MTP:** On vLLM v0.34.0+, A3 pooling Decode uses request-count `decode_cudagraph_capture_request_sizes` (`[1,2,3,4,8,10,11,12,16,24,32]`). On older images that only accept token-count `cudagraph_capture_sizes`, every entry must be a multiple of `num_speculative_tokens + 1` (`4` for MTP3).
+- **Connector and layerwise modes by platform and role:** All three platforms mount `MultiConnector` (`MooncakeConnectorV2` + `AscendStoreConnector`). On **A2 series**, `MooncakeConnectorV2` and `AscendStoreConnector` both run non-layerwise (`use_layerwise: false`), routed by the standard PD proxy. On **A3 series and 950DT products** (routed by `load_balance_proxy_layerwise_server_example.py`), configure the two sub-connectors separately:
+
+| Sub-connector | Prefill (`kv_producer`) | Decode (`kv_consumer`) |
+| --- | --- | --- |
+| `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
+| `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true`, `layerwise_num_shared_buffers: 4`, `layerwise_prefetch_layers: 4`, `layerwise_independent_layers: [0,1,2,3]` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
 
 ## 6 Functional Verification
 
@@ -3025,17 +3046,18 @@ Verify generation through `/v1/chat/completions`, using the API address and mode
 | A3 series colocated | `http://127.0.0.1:8088` | `qwen3.8-flash-next` |
 | 950DT products colocated | `http://127.0.0.1:8087` | `qwen3.8-flash-next-950-dt` |
 | A2 series PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a2-pd` |
-| A3 series W4A8C8 PD proxy | `http://127.0.0.1:18349` | `qwen38-pool-pd-slo` |
+| A3 series W4A8C8 PD proxy (Section 5.2) | `http://127.0.0.1:18349` | `qwen38-pool-pd-slo` |
 | A3 series W4A8 PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a3-pd` |
+| A3 series W4A8C8 pooling layerwise proxy (Section 5.5) | `http://127.0.0.1:8100` | `qwen38-pool-pd-slo` |
 | A2 series long-context PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a2-pd` |
 | A3 series long-context PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a3-pd` |
-| 950DT products W4A8C8 Coordinator | `http://<LOCAL_SERVICE_IP>:28087` | `qwen38-flash-next-a5` |
+| 950DT products W4A8C8 Coordinator (Section 5.2) | `http://<LOCAL_SERVICE_IP>:28087` | `qwen38-flash-next-a5` |
 | 950DT products W4A8-MXFP PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
 | 950DT products image-and-text 10k PD proxy | `http://127.0.0.1:8246` | `qwen38-megamoe-sp-pd` |
 | 950DT products long-context PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
-| 950DT products three-tier pooling PD proxy | `http://127.0.0.1:8249` | `qwen38-megamoe-sp-pd` |
+| 950DT products W4A8-MXFP pooling layerwise proxy (Section 5.5) | `http://<LOCAL_SERVICE_IP>:8100` | `qwen38-a5-pipeline` |
 
-For PD, first complete the matching startup and proxy checks in [Section 5.2](#52-basic-pd-separation-deployment), [Section 5.3](#53-image-and-text-10k-pd-separation-deployment), [Section 5.4](#54-long-context-pd-separation-deployment), or [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Pooling also requires the SSD eviction/restore checks in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool).
+For PD, first complete the matching startup and proxy checks in [Section 5.2](#52-basic-pd-separation-deployment), [Section 5.3](#53-image-and-text-10k-pd-separation-deployment), [Section 5.4](#54-long-context-pd-separation-deployment), or [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). On A3 and 950DT pooling deployments, `load_balance_proxy_layerwise_server_example.py` (`8100`) provides `/healthcheck` and generation routes rather than `/v1/models`; query `/v1/models` on the Prefill/Decode ports directly. Pooling deployments also require the external DRAM hit check and, when third-tier UBS IO storage is enabled, the SSD eviction/restore check in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool).
 
 ### 6.1 Basic Chat Completion
 
@@ -3266,14 +3288,14 @@ Use the configuration for your hardware and deployment mode. The table summarize
 | A2 series | Decode (long-context) | 0–7 on decode host | 2 × 1 × 4 (EP8) | 1010000 | 32 | 8192 |
 | A3 series | Decode (long-context) | 8–15 | 2 × 1 × 4 (EP8) | 1010000 | 32 | 8192 |
 | 950DT products | Decode (long-context) | 4–7 | 2 × 1 × 2 (EP4) | 1010000 | 64 | 4096 |
-| A3 series | Prefill (128k/1k three-tier pooling) | 0–7 | 2 × 2 × 2 (EP4) | 262144 | 32 | 8192 |
-| A3 series | Decode (128k/1k three-tier pooling) | 8–15 | 2 × 1 × 4 (EP8) | 262144 | 32 | 8192 |
-| 950DT products | Prefill (three-tier pooling) | 0–3 | 2 × 1 × 2 (EP4) | 262144 | 64 | 4096 |
-| 950DT products | Decode (three-tier pooling) | 4–7 | 2 × 1 × 2 (EP4) | 262144 | 64 | 4096 |
+| A3 series | Prefill (W4A8C8 three-tier pooling) | 0–7 | 2 × 4 × 1 (EP2) | 143360 | 32 | 8192 |
+| A3 series | Decode (W4A8C8 three-tier pooling) | 8–15 | 2 × 1 × 4 (EP8) | 143360 | 32 | 8192 |
+| 950DT products | Prefill (W4A8-MXFP pooling) | 0–3 | 2 × 1 × 2 (EP4) | 143360 | 64 | 16384 |
+| 950DT products | Decode (W4A8-MXFP pooling) | 4–7 | 2 × 1 × 2 (EP4) | 143360 | 64 | 4096 |
 
-Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY` with static kernels enabled.
+Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY`; static kernels are enabled on basic PD and A3 pooling Decode, and disabled by default (`enable_static_kernel: false`) on 950DT pooling Decode.
 
-For MemCache three-tier pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products roles use `HCCL_BUFFSIZE=512`. Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
+For MemCache KV cache pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products pooling roles in Section 5.5 use `HCCL_BUFFSIZE=8192` (basic PD in Section 5.2 uses `512`). Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
 
 ### 9.2 Tuning Guidelines
 
