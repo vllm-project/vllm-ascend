@@ -2580,6 +2580,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6027
     ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:8027
     ock.mmc.log_level = info
+    ock.mmc.evict_threshold_high = 70
+    ock.mmc.evict_threshold_low = 60
     ```
 
     **`mmc-standalone.conf` (storage provider process):**
@@ -2794,7 +2796,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
     **Prepare `mmc-meta.conf` and `mmc-local.conf` in `<MEMCACHE_CONFIG_DIR>`:**
 
-    Replace `<LOCAL_SERVICE_IP>` with the host communication IP. The baseline `mmc-local.conf` below starts a **two-tier pool (`HBM + DRAM`)**. To enable **third-tier SSD storage (`HBM + DRAM + SSD`)** via UBS IO, append the optional third-tier block to `mmc-local.conf` and configure eviction watermarks in `mmc-meta.conf`.
+    Replace `<LOCAL_SERVICE_IP>` with the host communication IP and `<SSD_DEVICE_PATH>` with the dedicated block or loop device mapped in [Section 4.3](#43-docker-for-three-tier-pd-pooling). The configuration below enables **three-tier pooling (`HBM + DRAM + SSD`)** by default via UBS IO (for a two-tier DRAM-only run without SSD, omit `--device` in `docker run`, comment out `ock.mmc.evict_threshold_*` in `mmc-meta.conf`, set `ock.mmc.local_service.storage.enabled = false` in `mmc-local.conf`, and omit the `ubsio.*` lines).
 
     **`mmc-meta.conf`:**
 
@@ -2803,12 +2805,11 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6017
     ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:8017
     ock.mmc.log_level = info
-    # Required when third-tier SSD eviction is enabled:
-    # ock.mmc.evict_threshold_high = 70
-    # ock.mmc.evict_threshold_low = 60
+    ock.mmc.evict_threshold_high = 70
+    ock.mmc.evict_threshold_low = 60
     ```
 
-    **`mmc-local.conf` (two-tier DRAM baseline):**
+    **`mmc-local.conf` (three-tier `HBM + DRAM + SSD`):**
 
     ```ini
     ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5017
@@ -2818,11 +2819,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.local_service.protocol = device_urma
     ock.mmc.local_service.dram.size = 50GB
     ock.mmc.local_service.max.dram.size = 2048GB
-    ```
-
-    **Optional — append to `mmc-local.conf` to enable third-tier SSD via UBS IO:**
-
-    ```ini
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
     ubsio.mem.size_in_gb = 10
