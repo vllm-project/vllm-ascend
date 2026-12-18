@@ -15,6 +15,7 @@ import numpy.typing as npt
 import torch
 from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
@@ -43,11 +44,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
-from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.utils import get_kv_cache_tensor_layers
-
-logger = init_logger_ascend(__name__)
 
 
 class _BlockRegion(NamedTuple):
@@ -64,7 +62,7 @@ class _BlockRegion(NamedTuple):
 class _MLAComponent(NamedTuple):
     region: _BlockRegion  # P-side component base address and block stride.
     bytes_per_token: int  # Component size per token on both P and D.
-    host_row_offset_bytes: int  # Byte offset within a D-side Host Source row.
+    host_row_offset_bytes: int  # Component byte offset within each D-side KV head's row.
     num_heads: int = 1  # Independent head-major planes within this component.
 
 
@@ -190,7 +188,7 @@ class _WriteAddresses:
         row_bytes: int,
         host_region: _BlockRegion,
     ) -> None:
-        """Write component-major NoPE and RoPE into token-fused Host Source rows."""
+        """Write head-major components into token-major destination rows."""
         src_addrs, dst_addrs, lengths = self.src_addrs, self.dst_addrs, self.lengths
 
         def append_page(index: int, start_row: int, stop_row: int) -> None:
@@ -775,11 +773,11 @@ def _mla_components(
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     _qsa: bool
 
-    def _get_transfer_block_shape(self, spec, cache, kv_cache_layout=None):
+    @staticmethod
+    def _get_transfer_block_shape(spec, cache, kv_cache_layout=None):
         shape = tuple(cache.shape[1:])
         if (
-            self._qsa
-            and isinstance(spec, FullAttentionSpec)
+            isinstance(spec, FullAttentionSpec)
             and not isinstance(spec, MLAAttentionSpec)
             and spec.num_kv_heads > 1
             and kv_cache_layout in ("BLNHC", "LBNHC", "NHD")
@@ -790,7 +788,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             if cache.stride(0) < cache[0].numel():
                 raise ValueError("HiSparse attention pages must not overlap")
             return shape
-        return super()._get_transfer_block_shape(spec, cache, kv_cache_layout)
+        return MooncakeBaseConnectorWorker._get_transfer_block_shape(spec, cache, kv_cache_layout)
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
@@ -1027,9 +1025,10 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 remote_index,
                 worker.kv_caches_base_addr[remote_index],
             )
-            return tuple(
-                as_uint64_transfer_array(values)
-                for values in (addresses.src_addrs, addresses.dst_addrs, addresses.lengths)
+            return (
+                as_uint64_transfer_array(addresses.src_addrs),
+                as_uint64_transfer_array(addresses.dst_addrs),
+                as_uint64_transfer_array(addresses.lengths),
             )
         packed_indexer = not host_layer and _is_compressed_indexer(spec) and pp.block_size_scales[remote_index][0] > 1
         if not pp.hisparse_host_layers or (
