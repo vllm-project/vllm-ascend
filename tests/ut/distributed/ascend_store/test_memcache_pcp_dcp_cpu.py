@@ -39,8 +39,13 @@ class _UniformSpecs:
         self.kv_cache_specs = {"layer": spec}
 
 
+@dataclass
 class _NativeKVCacheGroup:
-    """Stand-in for the upstream type; these fixtures use Ascend group views."""
+    """Native group metadata retained when a PP stage has no local layers."""
+
+    kv_cache_specs: dict[str, object]
+    block_size: int
+    dcp_sharded: bool
 
 
 def _config_hash(config):
@@ -391,8 +396,8 @@ class TestMemcachePCPDCP(unittest.TestCase):
                 spec = _MambaSpec()
                 spec.block_size = size
                 global_groups.append(SimpleNamespace(kv_cache_specs={f"state.{i}": spec}))
-                spec = _UniformSpecs(spec) if projected else spec
-                groups.append(SimpleNamespace(layer_names=[f"state.{i}"], kv_cache_spec=spec))
+                local_spec = _UniformSpecs(spec) if projected else spec
+                groups.append(SimpleNamespace(layer_names=[f"state.{i}"], kv_cache_spec=local_spec))
             sizes = infer_sizes(16, groups, dcp_size=8)
             kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=tuple(global_groups))
             return namespace(config, kv, sizes)
@@ -416,10 +421,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
         sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)
         namespace = self.production["_cp_layout_namespace"]
         kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=global_groups)
-        empty = _NativeKVCacheGroup()
-        empty.kv_cache_specs = {}
-        empty.block_size = 32
-        empty.dcp_sharded = False
+        empty = _NativeKVCacheGroup(kv_cache_specs={}, block_size=32, dcp_sharded=False)
         stage = SimpleNamespace(kv_cache_groups=[groups[0], empty], global_kv_cache_groups=global_groups)
         self.assertEqual(self.production["infer_group_block_sizes"](16, stage.kv_cache_groups, dcp_size=8), sizes)
         # Captured on 42858fd61 with this fixture's writer span of 32 and group sizes [128, 32].
