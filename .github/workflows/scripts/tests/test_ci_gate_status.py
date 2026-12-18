@@ -266,13 +266,25 @@ class TestHelpers:
         assert cgs.gate_owns_pr({"ci-basic": suite("failure")}, set()) is True
         assert cgs.gate_owns_pr({"ci-e2e-main2main": suite("pending")}, set()) is True
 
-    def test_long_description_is_truncated_with_ellipsis(self):
+    def test_one_line_keeps_the_alert_banner_on_one_line(self):
+        assert cgs.one_line("Files still missing owner approval:\n  - a.py: waiting\n  - b.py: waiting") == (
+            "Files still missing owner approval: - a.py: waiting - b.py: waiting"
+        )
+
+    def test_long_reason_is_whole_in_the_report_and_capped_in_the_check_title(self):
         suites = green({}, ["ci-basic"])
         suites["ci-e2e"] = suite("failure", "x" * 200)
         gate = cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts())
         verdict = cgs.build_verdict(gate)
-        assert len(verdict.description) <= cgs.STATUS_DESCRIPTION_LIMIT
-        assert verdict.description.endswith("...")
+        # The cap belongs to the Checks API title only: the report quotes the
+        # whole reason, so it never ends mid-word in "...".
+        assert verdict.description == "x" * 200
+        title = cgs.status_description(verdict.description)
+        assert len(title) <= cgs.STATUS_DESCRIPTION_LIMIT
+        assert title.endswith("...")
+        report = cgs.render_report(verdict, gate, "u", "a" * 40, 0.0)
+        assert "x" * 200 in report
+        assert "x" * 197 + "..." not in report
 
 
 class TestVerifyWaiver:
@@ -524,6 +536,22 @@ class TestReport:
         assert "`ci-e2e` | failure" in report
         assert "precision tests red" in report
         assert "https://example/runs/1" in report
+
+    def test_report_stamps_the_commit_and_the_evaluation_time(self):
+        # The gate edits one comment in place, so the header must say which
+        # commit the verdict describes and when it was computed (PR #26893).
+        gate = cgs.GateInput(
+            labels=set(), suites=green({}, ["ci-basic"]), context_facts=source_facts(non_ut_src="false", src="false")
+        )
+        sha = "ca42c3723d44d905e78dad82bcad2731f4c11d76"
+        report = cgs.render_report(cgs.build_verdict(gate), gate, "u", sha, 0.0)
+        assert "commit `ca42c3723d44` · evaluated 1970-01-01 00:00 UTC" in report
+
+    def test_report_stamp_survives_a_missing_sha(self):
+        gate = cgs.GateInput(
+            labels=set(), suites=green({}, ["ci-basic"]), context_facts=source_facts(non_ut_src="false", src="false")
+        )
+        assert "evaluated 1970-01-01 00:00 UTC" in cgs.render_report(cgs.build_verdict(gate), gate, "u", "", 0.0)
 
     def test_success_report_is_a_tip(self):
         gate = cgs.GateInput(

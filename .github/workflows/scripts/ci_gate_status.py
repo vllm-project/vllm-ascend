@@ -140,6 +140,8 @@ class GateVerdict:
     """The gate decision plus everything the PR report renders."""
 
     state: str  # "success", "failure" or "pending"
+    # The full first reason; the report quotes it whole and only the Checks
+    # API title is cut down by status_description().
     description: str
     reasons: list[str]
     required: list[str]
@@ -260,8 +262,6 @@ def build_verdict(gate: GateInput) -> GateVerdict:
     else:
         state = "success"
         description = "all required CI suites and approvals passed"
-    if len(description) > STATUS_DESCRIPTION_LIMIT:
-        description = description[: STATUS_DESCRIPTION_LIMIT - 3].rstrip() + "..."
     return GateVerdict(
         state=state,
         description=description,
@@ -652,9 +652,12 @@ def write_status(
     summary: str = "",
 ) -> None:
     """Write ``ci-gate`` as a GitHub Actions Check Run via the Checks API."""
+    # Only the Checks API title is length-capped; the report body (also the
+    # summary) carries the full reason.
+    title = status_description(verdict.description)
     output = {
-        "title": verdict.description[:255],
-        "summary": (summary or verdict.description)[:65000],
+        "title": title[:255],
+        "summary": (summary or title)[:65000],
     }
     existing = find_gate_check_runs(repo, sha, token)
     in_progress_runs = [cr for cr in existing if cr.get("status") in ("queued", "in_progress")]
@@ -734,14 +737,45 @@ def write_status(
     )
 
 
-def render_report(verdict: GateVerdict, gate: GateInput, target_url: str) -> str:
+def one_line(text: str) -> str:
+    """Collapse a possibly multi-line reason into one Markdown line."""
+    return " ".join(text.split())
+
+
+def status_description(description: str) -> str:
+    """The one-line Checks API title, cut to GitHub's status length limit."""
+    description = one_line(description)
+    if len(description) > STATUS_DESCRIPTION_LIMIT:
+        description = description[: STATUS_DESCRIPTION_LIMIT - 3].rstrip() + "..."
+    return description
+
+
+def evaluation_stamp(sha: str, now: float | None = None) -> str:
+    """Which commit the verdict is about, and when it was computed.
+
+    The gate edits one comment in place, so without this line a reader
+    cannot tell a fresh verdict from a stale one (PR #26893).
+    """
+    evaluated = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now))
+    return f"commit `{sha[:12]}` · evaluated {evaluated}" if sha else f"evaluated {evaluated}"
+
+
+def render_report(
+    verdict: GateVerdict,
+    gate: GateInput,
+    target_url: str,
+    sha: str = "",
+    now: float | None = None,
+) -> str:
     """The PR comment the gate keeps updated in place."""
     icon = {"success": "TIP", "failure": "CAUTION", "pending": "NOTE"}[verdict.state]
     lines = [
         REPORT_MARKER,
         "***",
         f"> [!{icon}]",
-        f"> **🤖 vLLM Ascend Bot** · ci-gate: **{verdict.state}** - {verdict.description}",
+        f"> **🤖 vLLM Ascend Bot** · ci-gate: **{verdict.state}** - {one_line(verdict.description)}",
+        ">",
+        f"> {evaluation_stamp(sha, now)}",
         ">",
     ]
     rows = ["| Suite | Status |", "| --- | --- |"]
@@ -853,7 +887,7 @@ def gather_and_evaluate(
         ignored_files=ignored_files,
     )
     verdict = build_verdict(gate)
-    report = render_report(verdict, gate, target_url)
+    report = render_report(verdict, gate, target_url, sha)
     write_status(repo, sha, verdict, target_url, effective_check_token, summary=report)
     print(f"ci-gate {verdict.state}: {verdict.description}")
     for reason in verdict.reasons:
