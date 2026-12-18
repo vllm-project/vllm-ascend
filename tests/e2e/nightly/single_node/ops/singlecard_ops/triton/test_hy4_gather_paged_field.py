@@ -19,12 +19,13 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
 
 @pytest.mark.parametrize(
     "kind,count",
-    [("field", 0), ("field", 17), ("raw", 65), ("range", 63), ("range", 64), ("range", 65)],
+    [("field", 0), ("field", 17), ("raw", 65), ("raw_padded", 64), ("range", 63), ("range", 64), ("range", 65)],
 )
 @torch.inference_mode()
 def test_paged_fields_preserve_bytes_strides_and_changed_graph_tables(kind, count):
     block_size, batch = 64, 2
-    stride = 2 if kind == "raw" else 1
+    raw = kind in ("raw", "raw_padded")
+    stride = 2 if raw else 1
     generator = torch.Generator().manual_seed(1024)
     source = torch.randint(256, (16 * block_size, 1000 * stride), dtype=torch.uint8, generator=generator)
     device_storage = source.to("npu")
@@ -33,18 +34,20 @@ def test_paged_fields_preserve_bytes_strides_and_changed_graph_tables(kind, coun
     device_tables = torch.empty(batch, 8, dtype=torch.int64, device="npu")[:, ::2]
     device_tables.copy_(tables)
     positions = torch.arange(batch * count).reshape(batch, count).remainder(256)
-    if kind == "raw":
-        positions[:, ::7] = -1
+    if raw:
+        positions[:, 1::7] = -1
+        if kind == "raw_padded":
+            positions[1].fill_(-1)
         device_positions = torch.empty(batch, count * 2, dtype=torch.int64, device="npu")[:, ::2]
         device_positions.copy_(positions)
     else:
         device_positions = positions.to("npu")
-    first, width = (0, 656) if kind == "raw" else (936, 64)
+    first, width = (0, 656) if raw else (936, 64)
 
     def gather():
         if kind == "range":
             return copy_paged_cache_lanes(cache, device_tables[0].contiguous(), count, first, width)
-        if kind == "raw":
+        if raw:
             return gather_packed_c8_rows(cache, device_tables, block_size, device_positions)
         return gather_paged_field(cache, device_tables, device_positions, block_size, first, first + width)
 
@@ -53,6 +56,8 @@ def test_paged_fields_preserve_bytes_strides_and_changed_graph_tables(kind, coun
         table = tables[:1] if kind == "range" else tables
         physical = table.gather(1, pos // block_size) * block_size + pos % block_size
         result = cache.cpu()[physical, first : first + width]
+        if kind == "raw_padded":
+            result[1].zero_()
         return result[0] if kind == "range" else result
 
     gather()
