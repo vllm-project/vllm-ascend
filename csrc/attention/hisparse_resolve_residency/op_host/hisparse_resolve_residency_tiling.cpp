@@ -43,6 +43,7 @@ constexpr size_t kAttentionStrideAttr = 12;
 constexpr size_t kCountsStrideAttr = 13;
 constexpr size_t kByteMissMaskAttr = 14;
 
+template<bool kOverlap>
 ge::graphStatus TileResolve(gert::TilingContext* context,
                             HisparseResolveResidencyTilingData& tiling) {
     using namespace vllm_ascend::hisparse;
@@ -160,6 +161,31 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                     countsStride == nullptr || byteMissMask == nullptr,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
+    if constexpr (kOverlap) {
+        // The overlap compaction reuses the union scratch for two TopK rows.
+        OP_CHECK_IF(arch22 || *attentionCapacity <= 0 || topk > *unionRows,
+                    OP_LOGE(context->GetNodeName(), "overlap requires A5 compact attention and union capacity >= TopK."),
+                    return ge::GRAPH_FAILED);
+        const auto* resolved = context->GetOutputShape(kResolvedOutput);
+        OP_CHECK_IF(resolved == nullptr || resolved->GetOriginShape().GetDimNum() != 2 ||
+                        resolved->GetOriginShape().GetDim(0) != rows,
+                    OP_LOGE(context->GetNodeName(), "overlap plan must have one output row per TopK row."),
+                    return ge::GRAPH_FAILED);
+        const int64_t width = resolved->GetOriginShape().GetDim(1);
+        OP_CHECK_IF(!is_overlap_bitmap_width(topk, width),
+                    OP_LOGE(context->GetNodeName(), "overlap requires a K + 8 bitmap plan."),
+                    return ge::GRAPH_FAILED);
+        const auto* table = context->GetInputShape(kHotTableInput);
+        const auto requestCount = states ? states->GetOriginShape().GetDim(0) : tagShape.GetDim(0);
+        OP_CHECK_IF(table == nullptr || table->GetOriginShape().GetDimNum() != 2 ||
+                        table->GetOriginShape().GetDim(0) < requestCount ||
+                        table->GetOriginShape().GetDim(1) < (hot - 1) / *hotBlockSize + 1 ||
+                        *hotTableStride < table->GetOriginShape().GetDim(1) ||
+                        *attentionBlockStride > INT32_MAX || *sourceBlockSize > INT32_MAX ||
+                        *residentBlockSize > INT32_MAX,
+                    OP_LOGE(context->GetNodeName(), "invalid overlap block table or stride."),
+                    return ge::GRAPH_FAILED);
+    }
     OP_CHECK_IF(*logicalStride <= 0 || *hotTableStride <= 0 ||
                     *attentionStride < topk || *countsStride <= 0,
                 OP_LOGE(context->GetNodeName(), "invalid input or output strides."),
@@ -322,12 +348,13 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     return ge::GRAPH_SUCCESS;
 }
 
+template<bool kOverlap>
 ge::graphStatus TileHisparseResolveResidency(gert::TilingContext* context) {
     OP_CHECK_IF(context == nullptr,
                 OP_LOGE("HisparseResolveResidency", "TilingContext is null."),
                 return ge::GRAPH_FAILED);
     HisparseResolveResidencyTilingData tiling;
-    return TileResolve(context, tiling);
+    return TileResolve<kOverlap>(context, tiling);
 }
 
 ge::graphStatus PrepareHisparseResolveResidency(gert::TilingParseContext*) {
@@ -336,6 +363,11 @@ ge::graphStatus PrepareHisparseResolveResidency(gert::TilingParseContext*) {
 }  // namespace
 
 IMPL_OP_OPTILING(HisparseResolveResidency)
-    .Tiling(TileHisparseResolveResidency)
+    .Tiling(TileHisparseResolveResidency<false>)
     .TilingParse<HisparseResolveResidencyCompileInfo>(PrepareHisparseResolveResidency);
+#ifdef VLLM_ASCEND_HISPARSE_RESOLVER_C8
+IMPL_OP_OPTILING(HisparseResolveResidencyC8)
+    .Tiling(TileHisparseResolveResidency<true>)
+    .TilingParse<HisparseResolveResidencyCompileInfo>(PrepareHisparseResolveResidency);
+#endif
 }  // namespace optiling

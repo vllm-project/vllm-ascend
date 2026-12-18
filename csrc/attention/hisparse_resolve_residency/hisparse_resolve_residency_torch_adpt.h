@@ -47,13 +47,14 @@ inline void validate_resolver_scratch(int64_t hot, int64_t union_rows)
 
 /**
  * HiSparse residency resolution. All outputs are caller-owned and mutated in
- * place; the adapter maps the torch op arguments onto the single ACLNN
+ * place; the adapter maps the torch op arguments onto a shared ACLNN
  * wrapper signature (inputs, attributes, outputs). Invalidation runs as the
  * shared Triton kernel on every SoC, so it never reaches this aclnn wrapper.
  * The aclnn wrapper selects the arch22 scalar-UB kernel or the A5 SIMT kernel
  * through the registered SoC configs. arch22 stats are accumulated below
  * with INT64 tensor operations; the SIMT kernel accumulates stats inline.
  */
+template<bool kOverlap>
 inline void resolve_residency(
     const at::Tensor &logical, const at::Tensor &hot_table,
     const std::optional<at::Tensor> &requests, const std::optional<at::Tensor> &states,
@@ -91,6 +92,16 @@ inline void resolve_residency(
     const int64_t counts_stride = counts ? counts->stride(0) : 1;
     const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
     const bool arch22 = is_arch22_soc();
+    if constexpr (kOverlap) {
+        const bool has_swap = swap_host_t.defined();
+        TORCH_CHECK(has_swap == swap_device_t.defined() && has_swap == swap_counts_t.defined(),
+                    "HiSparse overlap requires all three compact swap outputs together");
+        TORCH_CHECK(!arch22 && attention_capacity > 0 && attention_t.defined() && !miss_mask_t.defined() &&
+                    resolved.is_contiguous() && resolved.scalar_type() == at::kInt &&
+                    resolved.dim() == 2 && resolved.size(0) == logical.size(0) &&
+                    is_overlap_bitmap_width(topk, resolved.size(1)),
+                    "HiSparse overlap requires A5 compact attention and a contiguous K + 8 bitmap plan");
+    }
     const bool may_alloc_coop_workspace =
         hot_block_size == 128 && source_block_size == 128 && resident_block_size == 128 &&
         topk >= 512 && (topk % 512 == 0) &&
@@ -102,23 +113,20 @@ inline void resolve_residency(
         // Submit queued side-stream waits before EXEC_NPU_CMD or arch22 stats reduction allocates graph temporaries.
         c10_npu::getCurrentNPUStream().stream();
     }
-    EXEC_NPU_CMD(
-        aclnnHisparseResolveResidency,
-        logical, hot_table,
-        requests_t, states_t,
-        source_t, resident_t,
-        valid_rows_t,
-        host_rows, hot_block_size, source_block_size, resident_block_size,
-        resident_null_block, attention_block_stride, union_rows, attention_capacity,
-        logical_stride, source_stride,
-        resident_stride, hot_table_stride,
-        attention_stride, counts_stride,
-        miss_mask_bytes,
-        dgi, lru, output, resolved, errors,
-        attention_t, counts_t,
-        swap_host_t, swap_device_t,
-        swap_counts_t, miss_mask_t,
-        stats_t);
+    // Only the entry point differs. Keep the positional CANN ABI in one place.
+#define HISPARSE_RESOLVER_ARGS \
+    logical, hot_table, requests_t, states_t, source_t, resident_t, valid_rows_t, \
+    host_rows, hot_block_size, source_block_size, resident_block_size, resident_null_block, \
+    attention_block_stride, union_rows, attention_capacity, logical_stride, source_stride, \
+    resident_stride, hot_table_stride, attention_stride, counts_stride, miss_mask_bytes, \
+    dgi, lru, output, resolved, errors, attention_t, counts_t, swap_host_t, swap_device_t, \
+    swap_counts_t, miss_mask_t, stats_t
+    if constexpr (kOverlap) {
+        EXEC_NPU_CMD(aclnnHisparseResolveResidencyC8, HISPARSE_RESOLVER_ARGS);
+    } else {
+        EXEC_NPU_CMD(aclnnHisparseResolveResidency, HISPARSE_RESOLVER_ARGS);
+    }
+#undef HISPARSE_RESOLVER_ARGS
     if (stats_t.defined() && arch22) {
         // arch22 DMA atomics cannot carry between the words of an INT64 counter.
         // Reduce per-request counts on the same stream, including during replay.

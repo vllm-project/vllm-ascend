@@ -35,4 +35,9 @@ static ge::graphStatus InferDataType4HisparseResolveResidency(gert::InferDataTyp
 IMPL_OP_INFERSHAPE(HisparseResolveResidency)
     .InferShape(InferShape4HisparseResolveResidency)
     .InferDataType(InferDataType4HisparseResolveResidency);
+#ifdef VLLM_ASCEND_HISPARSE_RESOLVER_C8
+IMPL_OP_INFERSHAPE(HisparseResolveResidencyC8)
+    .InferShape(InferShape4HisparseResolveResidency)
+    .InferDataType(InferDataType4HisparseResolveResidency);
+#endif
 }  // namespace ops
