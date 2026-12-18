@@ -868,6 +868,7 @@ class ExpertOffloadManager:
             suffix_experts,
             num_speculative_tokens=runner.speculative_config.num_speculative_tokens,
             num_device_experts=offload_config.num_device_experts,
+            replay_roles=offload_config.resident_substitution_threshold is not None,
         )
         for layer in layers:
             binding = layer._expert_offload_binding
