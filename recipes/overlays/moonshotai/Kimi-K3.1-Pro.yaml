@@ -196,9 +196,6 @@ presets:
           - '12288'
           - '--gpu-memory-utilization'
           - '0.90'
-          - '--enable-ep-weight-filter'
-          - '--skip-mm-profiling'
-          - '--no-mm-device-do-normalize'
           - '--enforce-eager'
           - '--additional-config'
           - >-
@@ -237,7 +234,6 @@ presets:
           - '18572'
           - '--decode-context-parallel-size'
           - '1'
-          - '--enable-ep-weight-filter'
           - '--safetensors-load-strategy'
           - lazy
           - '--max-num-seqs'
@@ -248,8 +244,6 @@ presets:
           - '128'
           - '--gpu-memory-utilization'
           - '0.93'
-          - '--skip-mm-profiling'
-          - '--no-mm-device-do-normalize'
           - '--compilation-config'
           - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":40}'
           - '--kv-transfer-config'
@@ -308,8 +302,7 @@ presets:
       per eight-rank Decode host. Allow additional RAM for the processes.
       Check the offload allocation in the Decode startup logs. The container's
       `--shm-size=1g` limit applies separately to shared memory.
-      The runtime must include fine-grained TP, EP weight filtering, and
-      multi-port external-DP support.
+      The runtime must support fine-grained TP and multi-port external DP.
 
       Set `ASCEND_LOCAL_COMM_RES` to `{"version":"1.3"}` before launching
       each worker. Decode uses a 1536-token interleave, a maximum graph
