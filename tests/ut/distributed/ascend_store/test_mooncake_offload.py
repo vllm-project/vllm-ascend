@@ -481,15 +481,13 @@ class TestMooncakeOffload(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "speculative prefill"):
             worker.prepare_layerwise_step(metadata)
 
-    def test_recurrent_restore_requires_an_allocated_page_and_exact_endpoint(self):
+    def test_unaligned_recurrent_restore_never_uses_a_later_speculative_endpoint(self):
         worker, _, _ = self.make_ring(hybrid=True)
         request = self.request(32, previous=20)
-        for block_id, endpoint in ((6, 24), (0, 20)):
-            with self.subTest(block_id=block_id, endpoint=endpoint):
-                request.block_ids_by_group = [[1, 2, 3, 4], [5, block_id, 7, 8]]
-                worker._block_key_snapshots[request.req_id] = {1: {1: BlockKeySnapshot("private-1", endpoint)}}
-                with self.assertRaisesRegex(ValueError, "exact saved snapshot endpoint"):
-                    _load_entries(worker, request, 1, [b"hash-0"], None)
+        request.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
+        worker._block_key_snapshots[request.req_id] = {1: {1: BlockKeySnapshot("private-1", 24)}}
+        with self.assertRaisesRegex(ValueError, "exact saved snapshot endpoint"):
+            _load_entries(worker, request, 1, [b"hash-0"], None)
 
     def test_native_mtp_prefix_is_transferred_and_committed_after_its_hook(self):
         worker, arrays, errors = self.make_ring(native_mtp=True)

@@ -604,12 +604,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                 if request.transfer.load_masks is not None and group_id < len(request.transfer.load_masks)
                 else None
             )
-            block_indices = [
-                block_idx
-                for block_idx in _select_block_indices(load_start_block, full_blocks, group_load_mask)
-                if block_idx != partial_block_index
-            ]
-            if any(block_idx >= full_len for block_idx in block_indices):
+            candidates = _select_block_indices(load_start_block, full_blocks, group_load_mask)
+            if any(block_idx >= full_len for block_idx in candidates):
                 logger.error(
                     "Memcache load range exceeds allocated blocks: req=%s group=%d "
                     "load_blocks=[%d,%d) allocated_blocks=%d",
@@ -621,6 +617,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 )
                 return None
 
+            block_indices = [
+                block_idx
+                for block_idx in candidates
+                if block_idx != partial_block_index and block_ids_by_group[block_idx] != NULL_BLOCK_ID
+            ]
             keys: list[str] = []
             snapshot_fallbacks: dict[int, str] = {}
             private_snapshot = (

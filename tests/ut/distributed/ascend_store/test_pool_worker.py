@@ -3610,8 +3610,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         request = ReqMeta(
             req_id="r1",
             token_len_chunk=32,
-            block_ids_by_group=[[0, 1]],
-            block_ids_by_group_np=[np.asarray([0, 1], dtype=np.int64)],
+            block_ids_by_group=[[1, 2]],
+            block_ids_by_group_np=[np.asarray([1, 2], dtype=np.int64)],
             block_hashes=["h0", "h1"],
             load_spec=LoadSpec(
                 vllm_cached_tokens=16,
@@ -5276,7 +5276,6 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         worker.cache_transfer_granularity = 4352
         worker.grouped_block_size = [4352]
         worker.hash_block_size = 4352
-        worker.layerwise_offload = False
         worker.group_uses_align_state = [True]
         worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
         for prompt, target, end, ids, original, expected in [
@@ -5435,14 +5434,16 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
     def test_prepare_load_gvas_queries_only_masked_blocks(self):
         worker = self._make_worker()
         worker.cache_coordinator = object()
-        worker.token_database.load_mask = MagicMock(return_value=([False, True, False, True],))
+        worker.token_database.load_mask = MagicMock(return_value=([False, True, True, True],))
         key_info = MagicMock()
         key_info.size.return_value = 64
         key_info.gva_list.return_value = [201]
-        worker.m_store.batch_get_key_info.return_value = [key_info, key_info]
-        worker.m_store.batch_add_lease.return_value = [0, 0]
+        worker.m_store.batch_get_key_info.side_effect = lambda keys: [key_info] * len(keys)
+        worker.m_store.batch_add_lease.side_effect = lambda keys, ttl: [0] * len(keys)
         request = self._make_request(
             can_save=None,
+            # The mask selects h2, but the request has no destination page for it.
+            block_ids=[10, 11, 0, 13],
             load_spec=LoadSpec(
                 vllm_cached_tokens=0,
                 kvpool_cached_tokens=64,
@@ -5454,7 +5455,7 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
 
         queried_keys = worker.m_store.batch_get_key_info.call_args.args[0]
         self.assertEqual(queried_keys, ["llama-7b@h1@0", "llama-7b@h3@0"])
-        self.assertEqual(request.transfer.load_masks, ([False, True, False, True],))
+        self.assertEqual(request.transfer.load_masks, ([False, True, True, True],))
         self.assertEqual(request.transfer.load_block_gvas_by_group_np[0].tolist(), [0, 201, 0, 201])
 
     def test_restore_rotating_recurrent_state_from_previous_prefill_chunk(self):

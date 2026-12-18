@@ -263,20 +263,20 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.m_store.batch_put_start.return_value = [0]
         request = ReqMeta(
             "r1",
-            token_len_chunk=48,
+            token_len_chunk=32,
             save_start_token=0,
-            save_end_token=48,
-            block_ids=[1, 0, 2],
-            block_hashes=[b"h0", b"h1", b"h2"],
+            save_end_token=32,
+            block_ids=[1, 2],
+            block_hashes=[b"h0", b"h1"],
             can_save=True,
             load_spec=LoadSpec(0, 16, can_load=True),
         )
 
         worker._data_plane._prepare_single_put_session(request)
 
-        worker.m_store.batch_put_start.assert_called_once_with(["model@6832@0"], [60])
+        worker.m_store.batch_put_start.assert_called_once_with(["model@6831@0"], [60])
         self.assertEqual(request.transfer.save_key_block_offset, 1)
-        self.assertEqual(request.transfer.save_block_keys, [None, "model@6832@0"])
+        self.assertEqual(request.transfer.save_block_keys, ["model@6831@0"])
 
     def test_decode_save_starts_only_missing_prefill_ancestors_and_decode_key(self):
         worker = self._make_worker()

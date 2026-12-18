@@ -1671,6 +1671,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         t.request_queue.put(req)
         t._handle_request(req)
         keys, _, _ = store.put_calls[0]
+        # The mask selects h3, but its block is null. Skip it without changing the mask or dropping h4.
         self.assertEqual([key.rsplit("@", 1)[1] for key in keys], ["h1", "h4"])
         self.assertEqual(db.masks[0], [True, True, False, True, True])
 
