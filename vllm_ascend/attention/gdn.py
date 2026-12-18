@@ -490,6 +490,8 @@ def fuse_gdn_input_projections(model: nn.Module) -> int:
             continue
         qkvz_weight = getattr(qkvz, "weight", None)
         ba_weight = getattr(ba, "weight", None)
+        if qkvz_weight is None or ba_weight is None:
+            continue
         if not (_gdn_weight_is_nd_contiguous_bf16(qkvz_weight) and _gdn_weight_is_nd_contiguous_bf16(ba_weight)):
             continue
         if qkvz_weight.shape[1] != ba_weight.shape[1] or qkvz_weight.device != ba_weight.device:
