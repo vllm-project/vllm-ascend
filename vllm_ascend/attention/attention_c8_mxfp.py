@@ -36,6 +36,7 @@ from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
@@ -44,6 +45,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.utils import (
+    KVCacheRuntimeShapes,
     is_dcp_enabled,
     is_pcp_enabled,
     notify_kv_cache_written,
@@ -57,10 +59,9 @@ if TYPE_CHECKING:
 
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
 # reference: quant_flash_attn_golden.py "PA_NZ: fp8=[Bn,N,D//32,Bs,32],
-# Kscale=[Bn,N,Bs//16,D//64,16,2], Vscale=[Bn,N,D//16,Bs//64,16,2]"). The
-# One kernel block owns [K | K_scale | V | V_scale | padding]. All four
-# views share the physical block pitch. Scale tensors retain their own
-# six-dimensional shape; operator stride support requires NPU validation.
+# Kscale=[Bn,N,Bs//16,D//64,16,2], Vscale=[Bn,N,D//16,Bs//64,16,2]").
+# Both allocators expose views in packet order [K | K_scale | V | V_scale | padding].
+# All four views share the physical block pitch.
 # The trailing 2 stores even/odd 32-element MX scale groups.
 # K scale token:  [num_tokens, num_kv_heads, head_dim // 64, 2]
 # K scale cache:  [num_blocks, num_kv_heads, block_size // 16, head_dim // 64, 16, 2]
@@ -89,6 +90,11 @@ def validate_mxfp_v_scale_block_size(block_size: int) -> None:
         raise ValueError(
             f"C8_MXFP V scale cache requires block_size divisible by {MXFP_KV_SCALE_GROUP_SIZE}, got {block_size}."
         )
+
+
+def validate_mxfp_v_scale_head_dim(head_dim: int) -> None:
+    if head_dim <= 0 or head_dim % MXFP_KV_NZ_DIM_FRAG:
+        raise ValueError(f"MXFP V head_dim must be a positive multiple of 32, got {head_dim}.")
 
 
 def mxfp_kv_scale_groups(head_dim: int) -> int:
@@ -135,8 +141,7 @@ def mxfp_v_scale_cache_shape(
     num_kv_heads: int,
     head_dim: int,
 ) -> tuple[int, int, int, int, int, int]:
-    if head_dim <= 0 or head_dim % MXFP_KV_NZ_DIM_FRAG:
-        raise ValueError(f"MXFP V head_dim must be a positive multiple of 32, got {head_dim}.")
+    validate_mxfp_v_scale_head_dim(head_dim)
     return (
         num_blocks,
         num_kv_heads,
@@ -164,7 +169,7 @@ def mxfp_kv_page_size_bytes(
 
 
 def mxfp_packet_section_sizes(num_kv_heads: int, block_size: int, k_dim: int, v_dim: int) -> tuple[int, int, int, int]:
-    """Byte sizes in physical order: K, K_scale, V, V_scale."""
+    """Byte sizes in packet order (K, K_scale, V, V_scale)."""
     if num_kv_heads <= 0:
         raise ValueError("MXFP cache requires at least one KV head.")
     mxfp_v_scale_cache_shape(1, block_size, num_kv_heads, v_dim)
@@ -180,12 +185,35 @@ def mxfp_packet_size_bytes(num_kv_heads: int, block_size: int, k_dim: int, v_dim
     return sum(mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim))
 
 
+def mxfp_packet_shapes_and_dtypes(
+    num_kernel_blocks: int,
+    num_kv_heads: int,
+    k_dim: int,
+    v_dim: int,
+    block_size: int,
+) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+    """Describe PA_NZ components in physical packet order (K, K_scale, V, V_scale)."""
+    prefix = (num_kernel_blocks, num_kv_heads)
+    shapes = (
+        (*prefix, k_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
+        mxfp_k_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, k_dim),
+        (*prefix, v_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
+        mxfp_v_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, v_dim),
+    )
+    return shapes, (torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8)
+
+
 def mxfp_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     """Budget scales through upstream state_content_bytes, preserving real D."""
     k_dim, v_dim = spec.head_size, spec.head_size_v
     if spec.tokens_per_state != 1 or spec.num_heads != spec.num_kv_heads:
         raise ValueError("MXFP cache requires one stored state per token and one slot per KV head.")
-    mxfp_packet_section_sizes(spec.num_kv_heads, spec.block_size, k_dim, v_dim)
+    if spec.num_kv_heads <= 0:
+        raise ValueError("MXFP cache requires at least one KV head.")
+    validate_mxfp_k_scale_head_dim(k_dim)
+    validate_mxfp_v_scale_head_dim(v_dim)
+    # Hybrid page planning first computes the per-token cost with block_size=1.
+    # PA_NZ block dimensions are validated when creating the runtime shapes.
     result = replace(
         spec, dtype=torch.float8_e4m3fn, state_content_bytes=k_dim + v_dim + (k_dim + v_dim) // MXFP8_GROUP_SIZE
     )
@@ -204,7 +232,7 @@ def mxfp_paged_cache_views(
     *,
     page_stride_bytes: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Construct four views without allocating a temporary cache tensor."""
+    """Expose the four PA_NZ views in physical packet order without copying."""
     if raw_tensor.ndim != 1 or raw_tensor.dtype != torch.int8 or raw_tensor.stride(0) != 1:
         raise ValueError("MXFP raw cache must be a contiguous 1-D int8 view.")
     if num_kernel_blocks <= 0:
@@ -214,16 +242,10 @@ def mxfp_paged_cache_views(
     pitch = payload_bytes if page_stride_bytes is None else page_stride_bytes
     if pitch < payload_bytes or raw_tensor.numel() < num_kernel_blocks * pitch:
         raise ValueError("MXFP raw cache or physical page pitch is smaller than the payload.")
-    shapes = (
-        (num_kernel_blocks, num_kv_heads, k_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
-        (num_kernel_blocks, num_kv_heads, v_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
-        mxfp_k_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, k_dim),
-        mxfp_v_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, v_dim),
-    )
-    offsets = (0, k_bytes + ks_bytes, k_bytes, k_bytes + ks_bytes + v_bytes)
-    dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.uint8, torch.uint8)
+    shapes, dtypes = mxfp_packet_shapes_and_dtypes(num_kernel_blocks, num_kv_heads, k_dim, v_dim, block_size)
+    offsets = (0, k_bytes, k_bytes + ks_bytes, k_bytes + ks_bytes + v_bytes)
     views = []
-    for shape, offset, dtype in zip(shapes, offsets, dtypes):
+    for shape, offset, dtype in zip(shapes, offsets, dtypes, strict=True):
         # All elements are one byte. as_strided uses an absolute storage offset,
         # even when raw_tensor is a slice of an aligned/shared allocation.
         strides = (pitch, *(math.prod(shape[i + 1 :]) for i in range(1, len(shape))))
@@ -367,6 +389,28 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     128-token logical block layout when reshaping their KV cache.
     """
 
+    @classmethod
+    def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
+        return mxfp_cache_spec(spec)
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: "AttentionSpec",
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        # PA_NZ has its own physical axes under both compact pool layouts.
+        del layout
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        return mxfp_packet_shapes_and_dtypes(
+            runtime_blocks, spec.num_kv_heads, spec.head_size, spec.head_size_v, block_size
+        )
+
     @staticmethod
     def get_impl_cls() -> type["AscendC8MXFPAttentionBackendImpl"]:
         if is_pcp_enabled() or is_dcp_enabled():
@@ -452,11 +496,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     caches into the paged cache, and calls the QFA metadata + main operators
     directly on the paged cache.
 
-    Layout: PA_NZ, packet-packed. One ``[K | K_scale | V | V_scale]``
-    packet per 512-token kernel block; the four caches are strided views
-    over the packets (K/V in the NZ 5-D shape
+    Each 512-token kernel block holds one PA_NZ packet. Both allocators
+    expose strided views in packet order (K, K_scale, V, V_scale), with
+    K/V in the NZ 5-D shape
     ``(kernel_blocks, num_kv_heads, head_dim//32, block_size, 32)``,
-    scales in the PA_NZ 6-D shapes), built once at allocation. The scatter
+    and scales in the PA_NZ 6-D shapes. The scatter
     writes through the views and QFA reads them directly.
 
     One QFA call per step for the whole batch (decode and prefill alike); a
@@ -640,7 +684,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         num_tokens: int,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        key, value, key_scale, value_scale = kv_cache
+        key, key_scale, value, value_scale = kv_cache
         # The K/V caches are already the packet-packed PA_NZ 5-D strided
         # views (dim0 = kernel block, dim0 stride = packet size; built once
         # at allocation). The scale caches are uint8 strided views
@@ -801,7 +845,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     ) -> None:
         num_actual_tokens = quant_key.shape[0]
         slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
-        key_cache, value_cache = kv_cache[0], kv_cache[1]
+        key_cache, key_scale_cache, value_cache, _ = kv_cache
         # 5-D PA_NZ packet-packed views: (kernel_blocks, N, D//32, Bs, 32).
         block_size = key_cache.shape[3]
 
@@ -820,7 +864,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         scatter_mxfp_k_scale_cache(
             # Byte view: index_put_ on float8 falls back to AICPU.
             key_scale.view(torch.uint8) if key_scale.dtype != torch.uint8 else key_scale,
-            kv_cache[2],
+            key_scale_cache,
             self._qfa_k_scale_slot_index(attn_metadata, slot_mapping, block_size),
         )
         notify_kv_cache_written()
@@ -860,7 +904,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 )
         if kv_cache is None or len(kv_cache) < 4:
             raise RuntimeError(
-                "C8_MXFP attention requires a (k, v, k_scale, v_scale) KV cache "
+                "C8_MXFP attention requires a (k, k_scale, v, v_scale) KV cache "
                 f"tuple, got: {type(kv_cache)} with length "
                 f"{len(kv_cache) if kv_cache is not None else 0}."
             )
