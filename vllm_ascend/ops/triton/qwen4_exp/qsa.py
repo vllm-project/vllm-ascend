@@ -40,14 +40,17 @@ _QSA_PACK_2D_ROWS_PER_BLOCK = 16
 _QSA_COMPRESS_PERSISTENT_MIN_ROWS = 64
 
 
-def _get_max_aiv_blocks(default: int = 48) -> int:
-    try:
-        from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+def _supports_persistent_triton() -> bool:
+    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-        cores = int(get_vectorcore_num())
-        return cores if cores > 0 else default
-    except Exception:
-        return default
+    return get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_PERSISTENT_TRITON)
+
+
+def _get_vectorcore_grid(num_tasks: int) -> int:
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+    init_device_properties_triton()
+    return min(num_tasks, get_vectorcore_num())
 
 
 @triton.jit(do_not_specialize=("rows", "num_requests"))
@@ -213,9 +216,10 @@ def _compress_qsa_groups_fused_persistent_kernel(
                     axis=0,
                 )
                 if LOAD_ROPE_POSITIONS:
-                    pt = tl.load(raw_positions_ptr + raw_first * stride_raw_positions_row + 0 * stride_raw_positions_dim)
-                    ph = tl.load(raw_positions_ptr + raw_first * stride_raw_positions_row + 1 * stride_raw_positions_dim)
-                    pw = tl.load(raw_positions_ptr + raw_first * stride_raw_positions_row + 2 * stride_raw_positions_dim)
+                    raw_pos_base = raw_positions_ptr + raw_first * stride_raw_positions_row
+                    pt = tl.load(raw_pos_base + 0 * stride_raw_positions_dim)
+                    ph = tl.load(raw_pos_base + 1 * stride_raw_positions_dim)
+                    pw = tl.load(raw_pos_base + 2 * stride_raw_positions_dim)
                 else:
                     pt = first_position
                     ph = first_position
@@ -235,25 +239,33 @@ def _compress_qsa_groups_fused_persistent_kernel(
                     pos = end_position - (COMPRESS_RATIO - 1 - g)
                     use_raw = pos >= chunk_start_position
                     raw_r = query_row_start + pos - chunk_start_position
-                    m_raw = valid_row & use_raw & (raw_r >= query_row_start) & (raw_r < query_row_end) & (raw_r < num_rows)
+                    m_raw = (
+                        valid_row & use_raw & (raw_r >= query_row_start) & (raw_r < query_row_end) & (raw_r < num_rows)
+                    )
                     safe_raw_r = tl.minimum(tl.maximum(raw_r, 0), num_rows - 1).to(tl.int64)
                     m_cs = valid_row & (~use_raw) & valid_cs
                     cs_tok = (tl.maximum(pos, 0) % COMPRESSOR_STATE_SIZE).to(tl.int64)
                     cs_base = safe_cs * stride_compressor_state_block + cs_tok * stride_compressor_state_token
+                    raw_key_base = raw_keys_ptr + safe_raw_r * stride_raw_row
+                    cs_key_base = compressor_state_cache_ptr + cs_base
                     a0 += tl.where(
                         use_raw,
-                        tl.load(raw_keys_ptr + safe_raw_r * stride_raw_row + d32 * stride_raw_dim, mask=m_raw, other=0.0).to(tl.float32),
-                        tl.load(compressor_state_cache_ptr + cs_base + d32 * stride_compressor_state_dim, mask=m_cs, other=0.0).to(tl.float32),
+                        tl.load(raw_key_base + d32 * stride_raw_dim, mask=m_raw, other=0.0).to(tl.float32),
+                        tl.load(cs_key_base + d32 * stride_compressor_state_dim, mask=m_cs, other=0.0).to(tl.float32),
                     )
                     a1 += tl.where(
                         use_raw,
-                        tl.load(raw_keys_ptr + safe_raw_r * stride_raw_row + d32_hi * stride_raw_dim, mask=m_raw, other=0.0).to(tl.float32),
-                        tl.load(compressor_state_cache_ptr + cs_base + d32_hi * stride_compressor_state_dim, mask=m_cs, other=0.0).to(tl.float32),
+                        tl.load(raw_key_base + d32_hi * stride_raw_dim, mask=m_raw, other=0.0).to(tl.float32),
+                        tl.load(cs_key_base + d32_hi * stride_compressor_state_dim, mask=m_cs, other=0.0).to(
+                            tl.float32
+                        ),
                     )
                     at += tl.where(
                         use_raw,
-                        tl.load(raw_keys_ptr + safe_raw_r * stride_raw_row + d64_tail * stride_raw_dim, mask=m_raw, other=0.0).to(tl.float32),
-                        tl.load(compressor_state_cache_ptr + cs_base + d64_tail * stride_compressor_state_dim, mask=m_cs, other=0.0).to(tl.float32),
+                        tl.load(raw_key_base + d64_tail * stride_raw_dim, mask=m_raw, other=0.0).to(tl.float32),
+                        tl.load(cs_key_base + d64_tail * stride_compressor_state_dim, mask=m_cs, other=0.0).to(
+                            tl.float32
+                        ),
                     )
                 if LOAD_ROPE_POSITIONS:
                     f_raw = first_position >= chunk_start_position
@@ -263,19 +275,20 @@ def _compress_qsa_groups_fused_persistent_kernel(
                     m_fc = valid_row & (~f_raw) & valid_cs
                     fc_tok = (tl.maximum(first_position, 0) % COMPRESSOR_STATE_SIZE).to(tl.int64)
                     fc_base = safe_cs * stride_rope_block + fc_tok * stride_rope_token
+                    raw_pos_rf_base = raw_positions_ptr + safe_rf * stride_raw_positions_row
                     pt = tl.where(
                         f_raw,
-                        tl.load(raw_positions_ptr + safe_rf * stride_raw_positions_row + 0 * stride_raw_positions_dim, mask=m_fr, other=0),
+                        tl.load(raw_pos_rf_base + 0 * stride_raw_positions_dim, mask=m_fr, other=0),
                         tl.load(rope_cache_ptr + fc_base + 0 * stride_rope_dim, mask=m_fc, other=0),
                     )
                     ph = tl.where(
                         f_raw,
-                        tl.load(raw_positions_ptr + safe_rf * stride_raw_positions_row + 1 * stride_raw_positions_dim, mask=m_fr, other=0),
+                        tl.load(raw_pos_rf_base + 1 * stride_raw_positions_dim, mask=m_fr, other=0),
                         tl.load(rope_cache_ptr + fc_base + 1 * stride_rope_dim, mask=m_fc, other=0),
                     )
                     pw = tl.where(
                         f_raw,
-                        tl.load(raw_positions_ptr + safe_rf * stride_raw_positions_row + 2 * stride_raw_positions_dim, mask=m_fr, other=0),
+                        tl.load(raw_pos_rf_base + 2 * stride_raw_positions_dim, mask=m_fr, other=0),
                         tl.load(rope_cache_ptr + fc_base + 2 * stride_rope_dim, mask=m_fc, other=0),
                     )
                 else:
@@ -767,8 +780,9 @@ def pack_qsa_group_indices_npu(
             and compress_ratio == triton.next_power_of_2(compress_ratio)
             and kv_width <= 512
             and kv_width == triton.next_power_of_2(kv_width)
+            and _supports_persistent_triton()
         ):
-            grid = (min(triton.cdiv(launch_rows, _QSA_PACK_2D_ROWS_PER_BLOCK), _get_max_aiv_blocks()),)
+            grid = (_get_vectorcore_grid(triton.cdiv(launch_rows, _QSA_PACK_2D_ROWS_PER_BLOCK)),)
             _pack_qsa_group_indices_and_store_kv_2d_kernel[grid](
                 block_indices,
                 query_positions,
@@ -809,8 +823,7 @@ def pack_qsa_group_indices_npu(
                 USE_SOURCE_ROW_MAP=source_row_map is not None,
             )
             return out
-        grid = (min(launch_rows, _get_max_aiv_blocks()),) if launch_rows >= 32 else (launch_rows,)
-        _pack_qsa_group_indices_and_store_kv_kernel[grid](
+        _pack_qsa_group_indices_and_store_kv_kernel[(launch_rows,)](
             block_indices,
             query_positions,
             sequence_lengths,
@@ -859,8 +872,9 @@ def pack_qsa_group_indices_npu(
         and block_topk == triton.next_power_of_2(block_topk)
         and compress_ratio <= 16
         and compress_ratio == triton.next_power_of_2(compress_ratio)
+        and _supports_persistent_triton()
     ):
-        grid = (min(triton.cdiv(rows, _QSA_PACK_2D_ROWS_PER_BLOCK), _get_max_aiv_blocks()),)
+        grid = (_get_vectorcore_grid(triton.cdiv(rows, _QSA_PACK_2D_ROWS_PER_BLOCK)),)
         _pack_qsa_group_indices_2d_kernel[grid](
             block_indices,
             query_positions,
@@ -1162,9 +1176,10 @@ def qsa_compress_groups_with_ratio(
         and raw_keys.shape[2] == _FUSED_INDEX_HEAD_DIM
         and compress_ratio <= 16
         and compress_ratio == triton.next_power_of_2(compress_ratio)
+        and _supports_persistent_triton()
     ):
         assert norm_weight is not None and rotary_cache is not None and compressed_codes is not None
-        _compress_qsa_groups_fused_persistent_kernel[(min(rows, _get_max_aiv_blocks()),)](
+        _compress_qsa_groups_fused_persistent_kernel[(_get_vectorcore_grid(rows),)](
             raw_keys,
             raw_positions,
             compressor_state_cache,
@@ -1403,7 +1418,7 @@ def _pack_qsa_group_indices_and_store_kv_2d_kernel(
         rb += stride
 
 
-@triton.jit(do_not_specialize=("rows", "num_store_rows", "num_requests", "num_blocks", "source_rows"))
+@triton.jit
 def _pack_qsa_group_indices_and_store_kv_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -1444,95 +1459,84 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
     BLOCK_SIZE: tl.constexpr,
     USE_SOURCE_ROW_MAP: tl.constexpr,
 ) -> None:
-    pid = tl.program_id(0).to(tl.int64)
-    stride = tl.num_programs(0).to(tl.int64)
-    total_rows = tl.maximum(rows, num_store_rows).to(tl.int64)
+    row = tl.program_id(0)
     columns = tl.arange(0, BLOCK_SIZE)
+    # A fused launch spans both worklists. Mask selection rows independently of cache writes.
+    selection_row = row < rows
+    query_position = tl.load(query_positions_ptr + row, mask=selection_row, other=0)
+    request = tl.load(token_to_req_ptr + row, mask=selection_row, other=-1)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    sequence_length = tl.load(
+        sequence_lengths_ptr + safe_request * stride_sequence_lengths,
+        mask=selection_row & (request >= 0) & (request < num_requests),
+        other=0,
+    )
+    complete_groups = tl.minimum(
+        tl.minimum(
+            (query_position + 1) // COMPRESS_RATIO,
+            sequence_length // COMPRESS_RATIO,
+        ),
+        BLOCK_TOPK,
+    )
+    complete_groups = tl.maximum(complete_groups, 0).to(tl.int32)
     is_group = columns < BLOCK_TOPK
     safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
+    group = tl.load(
+        block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
+        mask=selection_row & (columns < OUTPUT_WIDTH) & is_group & (columns < complete_groups),
+        other=-1,
+    )
     tail_offset = columns - BLOCK_TOPK
-    out_col_mask = columns < OUTPUT_WIDTH
-    kv_col_mask = columns < KV_WIDTH
+    tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
+    tail_count = tl.minimum((query_position + 1) - tail_start, COMPRESS_RATIO - 1)
+    valid_tail_count = tl.maximum(tl.minimum(tail_count, sequence_length - tail_start), 0).to(tl.int32)
+    tail = tail_start.to(tl.int32) + tail_offset
+    valid_tail = (~is_group) & (tail_offset >= 0) & (tail_offset < valid_tail_count)
+    packed = tl.where(is_group, group, tl.where(valid_tail, tail, -1))
+    tl.store(
+        output_ptr + row * stride_output_row + columns * stride_output_column,
+        packed,
+        mask=selection_row & (columns < OUTPUT_WIDTH),
+    )
+
+    store_row = row < num_store_rows
+    slot = tl.load(slots_ptr + row, mask=store_row, other=-1)
+    source_row = row
+    if USE_SOURCE_ROW_MAP:
+        source_row = tl.load(source_row_map_ptr + row, mask=store_row, other=-1)
+    source_valid = store_row & (source_row >= 0) & (source_row < source_rows)
+    safe_source_row = tl.minimum(tl.maximum(source_row, 0), source_rows - 1).to(tl.int64)
     cache_capacity = num_blocks * PAGE_SIZE
-
-    row = pid
-    while row < total_rows:
-        # A fused launch spans both worklists. Mask selection rows independently of cache writes.
-        selection_row = row < rows
-        if selection_row:
-            query_position = tl.load(query_positions_ptr + row)
-            request = tl.load(token_to_req_ptr + row)
-            safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
-            sequence_length = tl.load(
-                sequence_lengths_ptr + safe_request * stride_sequence_lengths,
-                mask=(request >= 0) & (request < num_requests),
-                other=0,
-            )
-            complete_groups = tl.minimum(
-                tl.minimum(
-                    (query_position + 1) // COMPRESS_RATIO,
-                    sequence_length // COMPRESS_RATIO,
-                ),
-                BLOCK_TOPK,
-            )
-            complete_groups = tl.maximum(complete_groups, 0).to(tl.int32)
-            group = tl.load(
-                block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
-                mask=out_col_mask & is_group & (columns < complete_groups),
-                other=-1,
-            )
-            tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-            tail_count = tl.minimum((query_position + 1) - tail_start, COMPRESS_RATIO - 1)
-            valid_tail_count = tl.maximum(tl.minimum(tail_count, sequence_length - tail_start), 0).to(tl.int32)
-            tail = tail_start.to(tl.int32) + tail_offset
-            valid_tail = (~is_group) & (tail_offset >= 0) & (tail_offset < valid_tail_count)
-            packed = tl.where(is_group, group, tl.where(valid_tail, tail, -1))
-            tl.store(
-                output_ptr + row * stride_output_row + columns * stride_output_column,
-                packed,
-                mask=out_col_mask,
-            )
-
-        store_row = row < num_store_rows
-        if store_row:
-            slot = tl.load(slots_ptr + row)
-            source_row = row
-            if USE_SOURCE_ROW_MAP:
-                source_row = tl.load(source_row_map_ptr + row)
-            source_valid = (source_row >= 0) & (source_row < source_rows)
-            valid_slot = (slot >= 0) & (slot < cache_capacity)
-            if valid_slot & source_valid:
-                safe_source_row = source_row.to(tl.int64)
-                safe_slot = slot.to(tl.int64)
-                block = safe_slot // PAGE_SIZE
-                token = safe_slot % PAGE_SIZE
-                key_values = tl.load(
-                    key_ptr + safe_source_row * stride_key_row + columns * stride_key_dim,
-                    mask=kv_col_mask,
-                    other=0,
-                )
-                value_values = tl.load(
-                    value_ptr + safe_source_row * stride_value_row + columns * stride_value_dim,
-                    mask=kv_col_mask,
-                    other=0,
-                )
-                tl.store(
-                    key_cache_ptr
-                    + block * stride_key_cache_block
-                    + token * stride_key_cache_token
-                    + columns * stride_key_cache_dim,
-                    key_values,
-                    mask=kv_col_mask,
-                )
-                tl.store(
-                    value_cache_ptr
-                    + block * stride_value_cache_block
-                    + token * stride_value_cache_token
-                    + columns * stride_value_cache_dim,
-                    value_values,
-                    mask=kv_col_mask,
-                )
-        row += stride
+    valid_slot = store_row & (slot >= 0) & (slot < cache_capacity)
+    safe_slot = tl.minimum(tl.maximum(slot, 0), cache_capacity - 1).to(tl.int64)
+    block = safe_slot // PAGE_SIZE
+    token = safe_slot % PAGE_SIZE
+    key_values = tl.load(
+        key_ptr + safe_source_row * stride_key_row + columns * stride_key_dim,
+        mask=source_valid & (columns < KV_WIDTH),
+        other=0,
+    )
+    value_values = tl.load(
+        value_ptr + safe_source_row * stride_value_row + columns * stride_value_dim,
+        mask=source_valid & (columns < KV_WIDTH),
+        other=0,
+    )
+    tl.store(
+        key_cache_ptr
+        + block * stride_key_cache_block
+        + token * stride_key_cache_token
+        + columns * stride_key_cache_dim,
+        key_values,
+        mask=valid_slot & source_valid & (columns < KV_WIDTH),
+    )
+    tl.store(
+        value_cache_ptr
+        + block * stride_value_cache_block
+        + token * stride_value_cache_token
+        + columns * stride_value_cache_dim,
+        value_values,
+        mask=valid_slot & source_valid & (columns < KV_WIDTH),
+    )
 
 
 @triton.jit

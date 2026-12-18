@@ -143,7 +143,9 @@ def _qsa_rmsnorm_mrope_kernel(
         # Reuse the BF16-rounded normalization in registers. Keep the product
         # casts below: the decomposed BF16 RoPE rounds each product before adding.
         first = extract_slice(normalized, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
-        second = extract_slice(normalized, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
+        second = extract_slice(
+            normalized, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1)
+        )
         first_cos = (first * cos).to(tl.bfloat16)
         second_sin = (second * sin).to(tl.bfloat16)
         second_cos = (second * cos).to(tl.bfloat16)
@@ -152,7 +154,9 @@ def _qsa_rmsnorm_mrope_kernel(
         rotated_second = (second_cos + first_sin).to(tl.bfloat16)
 
         output_row = output_ptr + token_id * output_stride_token + head_safe * output_stride_head
-        output = insert_slice(normalized, rotated_first, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
+        output = insert_slice(
+            normalized, rotated_first, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1)
+        )
         output = insert_slice(
             output, rotated_second, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1)
         )
@@ -201,8 +205,7 @@ def triton_qsa_rmsnorm_mrope(
     block_heads = min(4, triton.next_power_of_2(num_heads))
     num_h_tiles = triton.cdiv(num_heads, block_heads)
     total_tasks = num_tokens * num_h_tiles
-    core_num = max(int(get_vectorcore_num()), 1)
-    num_progs = min(core_num, total_tasks)
+    num_progs = min(get_vectorcore_num(), total_tasks)
     _qsa_rmsnorm_mrope_kernel[(num_progs,)](
         tensor,
         weight,

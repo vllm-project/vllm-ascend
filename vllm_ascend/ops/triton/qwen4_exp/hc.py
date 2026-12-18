@@ -19,20 +19,11 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 _HC_COMBINE_FINAL_MAX_FULL_ROW_BLOCK = 4096
 _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS = 64
-
-
-def _get_max_aiv_blocks(default: int = 48) -> int:
-    try:
-        from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
-
-        cores = int(get_vectorcore_num())
-        return cores if cores > 0 else default
-    except Exception:
-        return default
 
 
 @lru_cache(maxsize=1)
@@ -724,7 +715,8 @@ def _launch_hc_combine_final_persistent(
         )
         vectorize_streams = hc_count == triton.next_power_of_2(hc_count) and hc_count * block_size <= 16384
         num_tiles = triton.cdiv(group_dim, block_size)
-        grid = (min(rows * num_tiles, _get_max_aiv_blocks()),)
+        init_device_properties_triton()
+        grid = (min(rows * num_tiles, get_vectorcore_num()),)
         _hc_combine_final_persistent_kernel[grid](
             residual,
             block_output,
@@ -756,7 +748,9 @@ def _hc_combine_final_rowpair(
     """Launch the row-pair path with metadata validated by the caller."""
     if group_dim == 0:
         return residual.new_empty(residual.shape)
-    if rows >= _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS:
+    if rows >= _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS and get_current_hardware_profile().supports(
+        HardwareCapability.QWEN4EXP_PERSISTENT_TRITON
+    ):
         return _launch_hc_combine_final_persistent(residual, block_output, injection, hc_count, rows, group_dim, rows)
     output = residual.new_empty(residual.shape)
     if rows:
@@ -808,7 +802,11 @@ def _hc_combine_final(
         and group_dim <= _HC_ROWPAIR_MAX_GROUP_DIM
     ):
         return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
-    if rows >= _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS and group_dim:
+    if (
+        rows >= _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS
+        and group_dim
+        and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_PERSISTENT_TRITON)
+    ):
         return _launch_hc_combine_final_persistent(
             residual, block_output, injection, hc_count, rows, group_dim, block_rows
         )

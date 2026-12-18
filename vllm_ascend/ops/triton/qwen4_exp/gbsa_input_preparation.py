@@ -10,14 +10,17 @@ _GBSA_PREP_2D_ROWS_PER_BLOCK = 8
 _GBSA_PREP_2D_MIN_ROWS = 32
 
 
-def _get_max_aiv_blocks(default: int = 48) -> int:
-    try:
-        from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+def _supports_persistent_triton() -> bool:
+    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-        cores = int(get_vectorcore_num())
-        return cores if cores > 0 else default
-    except Exception:
-        return default
+    return get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_PERSISTENT_TRITON)
+
+
+def _get_vectorcore_grid(num_tasks: int) -> int:
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+    init_device_properties_triton()
+    return min(num_tasks, get_vectorcore_num())
 
 
 @triton.jit(do_not_specialize=("requests_count", "rows"))
@@ -291,9 +294,10 @@ def prepare_qsa_gbsa_inputs(
         and rows >= _GBSA_PREP_2D_MIN_ROWS
         and group_block <= 512
         and GBSA_COMPRESS_RATIO == triton.next_power_of_2(GBSA_COMPRESS_RATIO)
+        and _supports_persistent_triton()
     ):
         num_row_blocks = (rows + _GBSA_PREP_2D_ROWS_PER_BLOCK - 1) // _GBSA_PREP_2D_ROWS_PER_BLOCK
-        grid = (min(num_row_blocks, _get_max_aiv_blocks()),)
+        grid = (_get_vectorcore_grid(num_row_blocks),)
         _prepare_qsa_gbsa_rows_2d_kernel[grid](
             compact_indices,
             logical_positions,
