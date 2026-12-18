@@ -51,7 +51,7 @@ The following recommendations are capacity-planning allowances. Size each host f
 
 | Resource | Planning recommendation |
 |---|---|
-| Host RAM | Budget for checkpoint loading, all local workers, the OS, and any CPU KV or MemCache allocations. In [Section 5.4](#54-high-throughput-decode), each D host runs 8 ranks with a 33 GiB KV budget per rank. The [default CPU offload ratio](../../user_guide/feature_guide/preempt_offload_connector.md#configuration-parameters) is one CPU KV block per NPU KV block, so allow approximately `8 × 33 GiB = 264 GiB` per D host for CPU KV cache alone, plus model-loading and OS headroom. This is not a total host-RAM minimum; check available RAM and actual cache allocations in the startup logs. |
+| Host RAM | Budget for checkpoint loading, all local workers, the OS, and any CPU KV or MemCache allocations. In [Section 5.4](#54-high-throughput-decode), each Decode host runs 8 ranks. The [CPU offload budget](../../user_guide/feature_guide/preempt_offload_connector.md#configuration-parameters) is 4 GiB per rank (`cpu_bytes_to_use_per_rank=4294967296`), so allow `8 × 4 GiB = 32 GiB` per Decode host for CPU KV cache alone. Check available RAM and actual cache allocations in the startup logs. |
 | Model storage | As a planning recommendation, reserve available space of at least `2 × (target checkpoint size + draft checkpoint size)` on the filesystem holding a complete checkpoint copy, allowing for a download/cache copy and a serving copy. Budget container images, logs, and any pool/offload files separately. A shared checkpoint filesystem is counted once for capacity, but must be accessible from every model host. |
 
 After downloading the complete checkpoints, check their sizes, the backing filesystems, and available host RAM on every model host:
@@ -1124,12 +1124,12 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --gpu-memory-utilization 0.90 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false,"rejection_sample_method":"synthetic","synthetic_acceptance_length":2.7}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --enable-prefix-caching \
+            --no-enable-prefix-caching \
             --use-replayssm \
             --additional-config '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
@@ -2310,7 +2310,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
 === "Prefill"
 
-    Save the following script as `run_ep64_prefill.sh` on P0-P3. It uses the 950DT 1M Prefill settings from [Section 5.2.1](#521-create-the-engine-templates), with the connector's `decode` topology set to DP64 / TP1 / DCP1 for this deployment. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy.
+    For the high-throughput deployment in Section 5.4, use the complete Prefill script below and save it as `run_ep64_prefill.sh` on P0-P3. The script uses the same Prefill parallelism and 1M context length as the 950DT example in [Section 5.2.1](#521-create-the-engine-templates). It sets `--max-num-batched-tokens 12288`, omits `--num-gpu-blocks-override`, and sets the connector's `decode` topology to DP64 / TP1 / DCP1. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy.
 
     ```bash
     #!/usr/bin/env bash
@@ -2512,7 +2512,6 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --max-num-seqs 9 \
         --max-model-len 1048576 \
         --max-num-batched-tokens 128 \
-        --kv-cache-memory-bytes 35433480192 \
         --gpu-memory-utilization 0.93 \
         --enable-prefix-caching \
         --block-size 1536 \
@@ -2576,7 +2575,10 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
                     },
                     {
                         "kv_connector": "PreemptOffloadConnector",
-                        "kv_role": "kv_consumer"
+                        "kv_role": "kv_consumer",
+                        "kv_connector_extra_config": {
+                            "cpu_bytes_to_use_per_rank": 4294967296
+                        }
                     }
                 ]
             }
