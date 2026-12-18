@@ -427,6 +427,8 @@ def build_attn_metadata(
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[Hashable, Any] = {}
+    # Lengths can change in place on graph replay. Share only within this build.
+    shared_qli_inputs: dict[Hashable, Any] = {}
     flashmla_swa_groups: list[SWAGroup] = []
     packed_slot_groups: list[PackedSlotGroup] | None = (
         [] if full_graph_mode and pcp_context is None and not for_cudagraph_capture else None
@@ -504,6 +506,7 @@ def build_attn_metadata(
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
             draft_index=draft_index,
+            shared_qli_inputs=shared_qli_inputs,
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
             positions=positions,
@@ -634,6 +637,8 @@ def build_attn_metadata(
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
+        # A decoder replay callback may retain the common metadata for later builds.
+        common_attn_metadata.shared_qli_inputs = None
     # Builders queue compatible SWA groups so one launch can refresh their persistent
     # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
     if packed_slot_groups:

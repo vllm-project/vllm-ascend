@@ -1,5 +1,5 @@
 import enum
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib import import_module
@@ -46,6 +46,7 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
+    from vllm_ascend.attention.indexer import QLIMetadata
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
@@ -474,6 +475,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
+    shared_qli_inputs: dict[Hashable, "QLIMetadata"] | None = None
 
     # TODO(vllm-project/vllm#65643): Remove this read-only property when
     # CommonAttentionMetadata adds the writable pcp_partitioned field.

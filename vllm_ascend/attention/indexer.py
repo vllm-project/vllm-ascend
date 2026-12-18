@@ -149,12 +149,24 @@ class QLIMetadataBuffers:
         query_start_loc: torch.Tensor,
         seq_lens: torch.Tensor,
         op: Callable[..., torch.Tensor],
+        *,
+        shared: dict[Hashable, QLIMetadata] | None = None,
     ) -> QLIMetadata:
         num_reqs = seq_lens.numel()
         if query_start_loc.ndim != 1 or seq_lens.ndim != 1 or query_start_loc.numel() != num_reqs + 1:
             raise ValueError("QLI requires one cumulative query boundary per request plus the initial zero")
         if num_reqs > self.max_num_reqs:
             raise ValueError(f"QLI request count {num_reqs} exceeds capacity {self.max_num_reqs}")
+        if shared is not None:
+            # Groups slice the same lengths independently. Match the views without
+            # reading device values or sharing group-specific page and slot maps.
+            def view_key(tensor: torch.Tensor) -> tuple:
+                return tensor.device, tensor.dtype, tensor.data_ptr(), tensor.shape, tensor.stride()
+
+            schedule_key = (self.config, view_key(query_start_loc), view_key(seq_lens))
+            if schedule_key in shared:
+                return shared[schedule_key]
+
         buffers = self._buffers.get(key)
         if buffers is None:
             queries = torch.empty(self.max_num_reqs + 1, dtype=torch.int32, device=query_start_loc.device)
@@ -175,7 +187,10 @@ class QLIMetadataBuffers:
         # FULL graphs retain this address. Rebuilds before replay must update it
         # in place instead of returning a newly allocated operator output.
         output.copy_(result)
-        return QLIMetadata(self.config, query_view, key_view, output)
+        inputs = QLIMetadata(self.config, query_view, key_view, output)
+        if shared is not None:
+            shared[schedule_key] = inputs
+        return inputs
 
 
 def get_qli_metadata(
@@ -1988,6 +2003,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 query_start_loc,
                 actual_seq_lengths_key,
                 DeviceOperator.get_indexer_metadata_op(),
+                shared=common_attn_metadata.shared_qli_inputs,
             )
         if self._device_metadata_enabled and kv_gather_block_ids is None:
             self._defer_local_qli_metadata(metadata)

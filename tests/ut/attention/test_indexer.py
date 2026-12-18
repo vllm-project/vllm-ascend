@@ -979,19 +979,28 @@ def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
 
 @pytest.mark.parametrize("quant_mode", [1, 5])
 def test_builder_prepares_qli_after_lengths_and_refreshes_each_step(monkeypatch, quant_mode):
-    builder = _make_builder()
+    builder, peer = _make_builder(), _make_builder()
     config = QLIMetadataConfig(32, 128, quant_mode)
     builder._qli_metadata_buffers = QLIMetadataBuffers(config, 4)
+    peer._qli_metadata_buffers = QLIMetadataBuffers(config, 4)
     op = Mock(side_effect=lambda **kw: kw["seqused_k"].clone())
     monkeypatch.setattr(indexer_module.DeviceOperator, "get_indexer_metadata_op", lambda: op)
     monkeypatch.setattr(indexer_module, "get_cos_and_sin_mla", lambda *a, **kw: (torch.zeros(5, 1, 1, 8),) * 2)
     common = _make_common_metadata()
+    common.shared_qli_inputs = {}
     first = builder.build(0, common)
     assert first.qli_inputs is not None
     assert first.qli_inputs.config.quant_mode == quant_mode
     torch.testing.assert_close(first.qli_inputs.query_start_loc, common.query_start_loc.to(torch.int32))
+    other = replace(common, block_table_tensor=common.block_table_tensor + 10, slot_mapping=common.slot_mapping + 10)
+    second_group = peer.build(0, other)
+    assert second_group.qli_inputs is first.qli_inputs
+    torch.testing.assert_close(second_group.block_table, other.block_table_tensor[:2])
+    torch.testing.assert_close(second_group.slot_mapping, other.slot_mapping[:4])
+    op.assert_called_once()
+
     common.seq_lens.add_(1)
-    second = builder.build(0, common)
+    second = builder.build(0, replace(common, shared_qli_inputs={}))
     assert second.qli_inputs.metadata.data_ptr() == first.qli_inputs.metadata.data_ptr()
     torch.testing.assert_close(first.qli_inputs.metadata, common.seq_lens[:2].to(torch.int32))
     assert op.call_count == 2
