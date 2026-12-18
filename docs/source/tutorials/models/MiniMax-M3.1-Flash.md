@@ -12,7 +12,7 @@ MiniMax-M3.1-Flash is a multimodal Mixture-of-Experts model with approximately 4
 
 This document covers supported features, environment and model preparation, single-node deployment, PD separation, functional verification, accuracy and performance evaluation, performance tuning, and troubleshooting.
 
-MiniMax-M3.1-Flash was first supported in vLLM Ascend `v0.32.0`. The model configurations in this guide have been updated for `v0.35.0rc1`. Use the deployment image for your hardware from [Section 4](#4-installation).
+MiniMax-M3.1-Flash was first supported in vLLM Ascend `v0.32.0`. This guide updates the PD disaggregation and KV cache pooling configurations for `v0.35.0rc1`. Use the deployment image for your hardware from [Section 4](#4-installation).
 
 The features described below are those enabled by the deployment commands in this guide. Refer to [Supported Features](#2-supported-features) for the model support matrix.
 
