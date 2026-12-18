@@ -441,7 +441,9 @@ presets:
     label: W8A8 PD (2P2D)
     hardware: ascend_910c
     strategy: pd_cluster
-    variants: [ascend_w8a8_pd]
+    variants:
+      - ascend_w8a8_pd
+      - ascend_w8a8
     # Applied by default on ascend_910c x pd_cluster once the QuaRot variant
     # is selected. Picking Baseline drops it.
     default: true
@@ -519,6 +521,10 @@ presets:
         nodes: 2
         parallelism: dep
         tp: 16
+        dp: 2
+        data_parallel_lb: external
+        instances:
+          - {}
         args:
           - '--host'
           - '0.0.0.0'
@@ -567,23 +573,18 @@ presets:
           VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
         json_args:
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
-            kv_role: kv_producer
-            kv_port: '30000'
-            kv_connector_extra_config:
-              # Both roles declare the same prefill and decode metadata; the
-              # placeholders resolve to the rendered pool sizes (2 and 8,
-              # the tutorial's values).
-              prefill:
-                dp_size: '{prefill_dp_size}'
-                tp_size: 16
-              decode:
-                dp_size: '{decode_dp_size}'
-                tp_size: 4
+            MooncakeConnectorV2:
+              kv_connector: MooncakeConnectorV1
+              kv_port: '30000'
+
       decode:
         nodes: 2
         parallelism: dep
         tp: 4
+        dp: 8
+        data_parallel_lb: external
+        instances:
+          - {}
         args:
           - '--host'
           - '0.0.0.0'
@@ -633,18 +634,9 @@ presets:
           TASK_QUEUE_ENABLE: '1'
         json_args:
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
-            kv_role: kv_consumer
-            kv_port: '30100'
-            kv_connector_extra_config:
-              # Mirrors the prefill role's metadata; both sides must agree.
-              prefill:
-                dp_size: '{prefill_dp_size}'
-                tp_size: 16
-              decode:
-                dp_size: '{decode_dp_size}'
-                tp_size: 4
-
+            MooncakeConnectorV2:
+              kv_connector: MooncakeConnectorV1
+              kv_port: '30100'
 hardware_notes:
   ascend_910c:
     title: Two checkpoint families across deployment tiers
