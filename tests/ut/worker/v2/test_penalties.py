@@ -35,6 +35,16 @@ def _cdiv(a: int, b: int) -> int:
     return -(-a // b)
 
 
+def _signed_bit(token: int) -> int:
+    """Bit ``token % 32`` as a value that fits a signed int32 tensor.
+
+    ``1 << 31`` does not fit int32; expressing it as ``(1 << 31) - (1 << 32)``
+    keeps the same bit pattern without relying on wraparound conversion.
+    """
+    bit = 1 << (token % 32)
+    return bit if bit < 2**31 else bit - 2**32
+
+
 class _FakeKernel:
     """Records each launch instead of running it."""
 
@@ -280,7 +290,7 @@ def _penalty_inputs(
     packed = torch.zeros(num_states, num_words, dtype=torch.int32)
     for state, ids in enumerate(prompt_tokens or []):
         for token in ids:
-            packed[state, token // 32] |= 1 << (token % 32)
+            packed[state, token // 32] |= _signed_bit(token)
     counts = torch.zeros(num_states, vocab_size, dtype=torch.int32)
     for state, ids in enumerate(output_tokens or []):
         for token in ids:
@@ -403,7 +413,7 @@ def test_decode_prompt_bin_mask_handles_unpacked_bit_positions(vocab_size: int, 
     """Bit ``b`` of word ``w`` is vocabulary id ``w*32+b``, for a partial last word too."""
     packed = torch.zeros(1, _cdiv(vocab_size, 32), dtype=torch.int32)
     for token in set_tokens:
-        packed[0, token // 32] |= 1 << (token % 32)
+        packed[0, token // 32] |= _signed_bit(token)
     decoded = penalties.decode_prompt_bin_mask(packed, vocab_size)
     assert decoded.shape == (1, vocab_size)
     assert decoded[0].nonzero(as_tuple=False).flatten().tolist() == sorted(set_tokens)
@@ -413,7 +423,7 @@ def test_decode_prompt_bin_mask_ignores_bits_past_vocab_size() -> None:
     """A tail word may carry garbage above vocab_size; it must not reach the mask."""
     packed = torch.zeros(1, _cdiv(66, 32), dtype=torch.int32)
     for token in range(64):
-        packed[0, token // 32] |= 1 << (token % 32)
+        packed[0, token // 32] |= _signed_bit(token)
     decoded = penalties.decode_prompt_bin_mask(packed, 66)
     assert decoded.shape == (1, 66)
     assert int(decoded.sum()) == 64

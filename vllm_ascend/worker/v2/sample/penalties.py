@@ -202,7 +202,6 @@ def apply_penalties_torch(
     """
     out = logits.to(torch.float32).clone()
     num_tokens, vocab_size = out.shape
-    vocab = torch.arange(vocab_size, device=out.device)
     prompt_masks = decode_prompt_bin_mask(prompt_bin_mask, vocab_size)
     for token_idx in range(num_tokens):
         req = int(expanded_idx_mapping[token_idx].item())
@@ -214,7 +213,7 @@ def apply_penalties_torch(
         counts = output_bin_counts[req].to(torch.int32).clone()
         for prev_pos in range(pos):
             prev_token = int(token_ids[start + prev_pos + 1].item())
-            counts = counts + (vocab == prev_token).to(torch.int32)
+            counts[prev_token] += 1
         row = out[token_idx]
         if rep != 1.0:
             scale = torch.where(prompt_masks[req] | (counts != 0), rep, 1.0).to(row.dtype)
