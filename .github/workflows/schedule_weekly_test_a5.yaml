@@ -47,7 +47,7 @@ jobs:
           import yaml
 
           with open(".github/workflows/configs/weekly_config.yaml") as f:
-              cases = yaml.safe_load(f)["a5"]["single_node"]["test_config"]
+              cases = yaml.safe_load(f)["a3-560t"]["a5"]["single_node"]["test_config"]
           case, = [c for c in cases if c["name"] == "Qwen4_35B_A3B_BF16_A5"]
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("config=" + json.dumps(case), file=out)
