@@ -37,6 +37,10 @@ if TYPE_CHECKING:
     )
 
 
+# Chunk end and the (pool key, physical page) for each loaded logical block.
+_PrefixReads = tuple[int, dict[int, tuple[str, int]]]
+
+
 def selected(mask, index: int) -> bool:
     return mask is None or (0 <= index < len(mask) and bool(mask[index]))
 
@@ -46,6 +50,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     def __init__(self, worker: LayerwiseKVPoolWorker):
         self._worker = worker
+        # A GET session alone does not prove that all layers reached the page.
+        self._resident_reads: dict[str, _PrefixReads] = {}
+        self._pending_reads: dict[str, _PrefixReads] = {}
         self._retain_running_prefix = self._can_retain_running_prefix(worker)
         if self._retain_running_prefix:
             logger.info("Mooncake layerwise keeps the full-attention prefix resident across prefill chunks")
@@ -89,7 +96,16 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     def finish_sessions(self) -> None:
         worker = self._worker
-        if worker._layer_load_aborted.is_set() or worker.layerwise_offload:
+        aborted = worker._layer_load_aborted.is_set()
+        if self._pending_reads:
+            with worker._invalid_block_ids_lock:
+                failed = bool(worker._invalid_block_ids or worker._failed_requests)
+            receiver = worker.kv_recv_thread
+            if not aborted and not failed and receiver is not None and not receiver.load_disabled.is_set():
+                self._resident_reads = self._pending_reads
+            self._pending_reads = {}
+        if aborted or worker.layerwise_offload:
+            self._resident_reads.clear()
             req_ids = worker._current_layerwise_request_ids.copy()
             worker._release_layerwise_requests_for_retry(req_ids)
         else:
@@ -105,11 +121,13 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         worker._layer_load_aborted.clear()
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
+        self._pending_reads.clear()
         get_key_slots: list[tuple[ReqMeta, str, int, int | None]] = []
         for request in requests:
             get_key_slots.extend(
                 (request, key, block_id, slot) for key, block_id, slot in self._prepare_single_get_session(request)
             )
+        self._resident_reads.clear()
         worker._open_layerwise_get_sessions(get_key_slots)
         for request in requests:
             self._prepare_single_put_session(request)
@@ -187,6 +205,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         request.load_last_block_key = None
         request.load_keys = []
         current_entries: list[tuple[str, int]] = []
+        full_hits = range(0)
         load_spec = request.load_spec
         if load_spec is not None and load_spec.can_load:
             cached_tokens = load_spec.kvpool_cached_tokens
@@ -196,7 +215,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             cached_full_blocks = cached_tokens // worker.block_size
             group_block_hashes = get_block_hashes(request.block_hashes, worker.block_size, worker.hash_block_size)
             end_block = min(cached_full_blocks, len(group_block_hashes))
-            for block_index in range(start_block, end_block):
+            full_hits = range(start_block, end_block)
+            for block_index in full_hits:
                 current_entries.append(
                     (
                         worker._make_layerwise_full_key(0, block_hash_to_str(group_block_hashes[block_index])),
@@ -219,6 +239,13 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         valid_entries = [
             (key, block_index) for key, block_index in load_entries if 0 <= block_index < len(request.block_ids)
         ]
+        if (
+            valid_entries
+            and worker.kv_role == "kv_producer"
+            and not worker.use_kvpp
+            and worker.num_kv_cache_groups == 1
+        ):
+            valid_entries = self._filter_resident_reads(request, valid_entries, full_hits)
         if not valid_entries:
             return []
         request.load_key_block_offset = 0
@@ -228,6 +255,32 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             request.load_block_keys[block_index] = key
             key_slots.append((key, request.block_ids[block_index], block_index))
         return key_slots
+
+    def _filter_resident_reads(
+        self, request: ReqMeta, entries: list[tuple[str, int]], full_hits: range
+    ) -> list[tuple[str, int]]:
+        """Reuse only full remote hits across consecutive single-group prefill chunks."""
+        previous_end, resident = self._resident_reads.pop(request.req_id, (0, {}))
+        if request.load_spec is not None or previous_end != request.computed_prefix_tokens:
+            resident = {}
+        if not resident and (request.is_last_chunk or not full_hits):
+            return entries
+        completed = request.computed_prefix_tokens // self._worker.block_size
+        pending: dict[int, tuple[str, int]] = {}
+        reads = []
+        for key, index in entries:
+            page = request.block_ids[index]
+            previous = resident.get(index)
+            if index >= completed or previous != (key, page):
+                reads.append((key, index))
+            # A committed PUT or a request-scoped partial key is insufficient
+            # evidence of a full prefix read on this worker.
+            full_hit = index in full_hits or (previous is not None and previous[0] == key)
+            if full_hit and page > 0 and not request.is_last_chunk:
+                pending[index] = (key, page)
+        if pending:
+            self._pending_reads[request.req_id] = (request.target_token_len, pending)
+        return reads
 
     # --- hybrid (multi-group) protocol ---------------------------------------------
 

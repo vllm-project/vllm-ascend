@@ -237,6 +237,14 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.use_block_key_layerwise = True
         worker.layerwise_data_plane = "block_key"
         worker.block_key_hybrid = False
+        worker.num_kv_cache_groups = 1
+        worker.use_kvpp = False
+        worker._layer_load_aborted = threading.Event()
+        worker._load_session_lock = threading.Lock()
+        worker._invalid_block_ids_lock = threading.Lock()
+        worker._invalid_block_ids = set()
+        worker._failed_requests = set()
+        worker.kv_recv_thread = MagicMock(load_disabled=threading.Event())
         worker._data_plane = make_data_plane(worker)
         worker.layerwise_offload = False
         worker.independent_layers = []
@@ -322,6 +330,86 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         self.assertEqual(len(slots), 4)
         self.assertEqual(request.load_block_keys[-1], "model@6833@0")
         self.assertIsNone(request.load_last_block_key)
+
+    def _start_prefix(self, cached_tokens=32):
+        worker = self._make_worker()
+        worker.m_store.batch_get_start.side_effect = lambda keys: [0] * len(keys)
+        worker.m_store.batch_get_end.return_value = 0
+        request = ReqMeta(
+            "r1",
+            token_len_chunk=48,
+            block_ids=[10, 11, 12],
+            block_hashes=[b"h0", b"h1", b"h2"],
+            load_spec=LoadSpec(0, cached_tokens, can_load=True),
+            is_last_chunk=False,
+        )
+        worker._data_plane.prepare_sessions([request])
+        return worker
+
+    def test_continuation_skips_resident_reads_and_reloads_remapped_page(self):
+        worker = self._start_prefix()
+        plane = worker._data_plane
+        plane.finish_sessions()
+        continued = ReqMeta("r1", block_ids=[10, 11, 12, 13], computed_prefix_tokens=48, token_len_chunk=64)
+        plane.prepare_sessions([continued])
+        worker.layer_load_tasks = [[]]
+        worker._process_load_for_layer_batch([continued], 0)
+        self.assertEqual(worker.layer_load_tasks, [[]])
+        worker.m_store.batch_get_start.assert_called_once_with(["model@6830@0", "model@6831@0"])
+        plane.finish_sessions()
+
+        last = ReqMeta("r1", block_ids=[10, 21, 12, 13, 14], computed_prefix_tokens=64, is_last_chunk=True)
+        plane.prepare_sessions([last])
+        self.assertEqual(last.load_block_keys, [None, "model@6831@0"])
+        worker.m_store.batch_get_start.assert_called_with(["model@6831@0"])
+        plane.finish_sessions()
+        self.assertCountEqual(worker.m_store.batch_get_end.call_args.args[0], ["model@6830@0", "model@6831@0"])
+        self.assertEqual(worker._layerwise_session_tracker.prepare_load_entries("r1", []), [])
+
+    def test_partial_block_is_always_reloaded(self):
+        worker = self._start_prefix(cached_tokens=25)
+        worker._data_plane.finish_sessions()
+        continued = ReqMeta("r1", block_ids=[10, 11, 12, 13], computed_prefix_tokens=48, is_last_chunk=True)
+        worker._data_plane.prepare_sessions([continued])
+        self.assertEqual(continued.load_block_keys, [None, "model@r1_lastblock@0"])
+
+    def test_continuation_requires_successful_uninterrupted_load(self):
+        for case in ("unfinished", "invalid", "abort", "rollback", "reload", "disabled", "kvpp"):
+            with self.subTest(case=case):
+                worker = self._start_prefix()
+                if case == "disabled":
+                    worker.kv_recv_thread.load_disabled.set()
+                if case == "kvpp":
+                    worker.use_kvpp = True
+                if case == "invalid":
+                    worker._invalid_block_ids.add(11)
+                if case == "abort":
+                    worker._layer_load_aborted.set()
+                if case != "unfinished":
+                    worker._data_plane.finish_sessions()
+                continued = ReqMeta(
+                    "r1",
+                    block_ids=[10, 11, 12, 13],
+                    block_hashes=[b"h0", b"h1", b"h2"],
+                    computed_prefix_tokens=47 if case == "rollback" else 48,
+                    load_spec=LoadSpec(0, 32, can_load=True) if case == "reload" else None,
+                    is_last_chunk=True,
+                )
+                worker._data_plane.prepare_sessions([continued])
+                self.assertEqual(continued.load_block_keys, ["model@6830@0", "model@6831@0"])
+
+    def test_empty_step_breaks_read_continuity(self):
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                worker = self._start_prefix()
+                if finished:
+                    worker._data_plane.finish_sessions()
+                worker._masked_runs_cache = {}
+                worker.process_layer_data([])
+                worker._data_plane.finish_sessions()
+                continued = ReqMeta("r1", block_ids=[10, 11, 12, 13], computed_prefix_tokens=48, is_last_chunk=True)
+                worker._data_plane.prepare_sessions([continued])
+                self.assertEqual(continued.load_block_keys, ["model@6830@0", "model@6831@0"])
 
     def test_next_chunk_reloads_committed_prefix_without_new_load_spec(self):
         worker = self._make_worker()
