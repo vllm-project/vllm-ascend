@@ -87,8 +87,22 @@ with a valid destination reads from the zero row.
 
 For N = rows × topk, a packet contains N source and N target INT64 byte
 addresses, N INT32 lengths and one INT32 used count per batch of up to
-65,536 entries. Column offsets use N even in a larger bank. The wrapper
-returns `None`. Ignore hole addresses and unused packet tails.
+`MAX_BATCH = 65,536` entries. Column offsets, active byte span and 64-byte
+aligned packet stride are defined once in `vllm_ascend/hisparse/urma_layout.py`
+and shared by bank allocation, Triton descriptor generation and frame unpacking.
+Column offsets use actual N even in a larger bank, while the physical packet
+stride comes from the allocated bank. The wrapper returns `None`. Ignore hole
+addresses and unused packet tails.
+
+When `lanes` is omitted, the wrapper chooses
+`lanes = min(max(1, 32 // rows), ceil_div(topk, block))` and launches
+`grid = rows * lanes` programs (`_URMA_DESCRIPTOR_TARGET_PROGRAMS = 32`). This
+small-batch scheduling heuristic splits column tiles across multiple programs
+for small `rows` while ensuring at least one program per row for larger batches.
+Capping `lanes` by `ceil_div(topk, block)` avoids empty column tiles and limits
+repeated per-program `counts` prefix scans. `32` is a scheduling target rather
+than a hardware core count or global optimum claim; for `topk = 2048` and
+`block = 128`, `rows = 1, 4, 32, 128` yield `grid = 16, 32, 32, 128`.
 
 ### `gather_rows_kernel`
 

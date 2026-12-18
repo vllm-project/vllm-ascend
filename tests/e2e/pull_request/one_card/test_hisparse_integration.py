@@ -48,15 +48,27 @@ def test_urma_triton_descriptors_replay_across_batch_boundary():
         with torch.npu.graph(graph):
             build(src, dst, counts, bank, bindings, layouts)
 
-        # First replay spans two batches. The second compacts the last row to slot 0.
+        # Replay across exact 65535 / 65536 / 65537 / 1 / 0 totals on the same captured graph.
         src[0, 0], src[0, 1] = 8, -1
         dst[-1, 0] = 129
-        for count, last_slot, used, last_src in (
-            (topk + 1, 65536, [65536, 1], 3),
-            (-1, 0, [1, 0], 5),
-        ):
-            counts.fill_(count)
-            counts[-1] = 1
+        replay_cases = [
+            # (row0..row31 counts, row32 count, expected batches, check_slot, last_src)
+            (topk, 0, [65535, 0], 65534, 2),  # row31 adjusted to topk - 1 below
+            (topk, 0, [65536, 0], 65535, 4),
+            (topk + 1, 1, [65536, 1], 65536, 3),
+            (-1, 1, [1, 0], 0, 5),
+            (0, 0, [0, 0], None, 6),
+        ]
+        for idx_case, (prefix_count, last_count, used, check_slot, last_src) in enumerate(replay_cases):
+            counts.fill_(prefix_count)
+            if idx_case == 0:
+                counts[31] = topk - 1
+                src[31, topk - 2] = last_src
+                dst[31, topk - 2] = 129
+            elif idx_case == 1:
+                src[31, topk - 1] = last_src
+                dst[31, topk - 1] = 129
+            counts[-1] = last_count
             src[-1, 0] = last_src
             graph.replay()
             torch.npu.synchronize()
@@ -64,10 +76,11 @@ def test_urma_triton_descriptors_replay_across_batch_boundary():
                 frame = UrmaDescriptorFrame(packet, rows * topk)
                 sources, targets, sizes, batches = frame.columns(frame.npu)
                 assert batches.tolist() == used
-                assert sizes[last_slot].item() == width
-                assert sources[last_slot].item() == host + last_src * width
-                assert targets[last_slot].item() == hot + layout[-1] + width
-                if last_slot:
+                if check_slot is not None:
+                    assert sizes[check_slot].item() == width
+                    assert sources[check_slot].item() == host + last_src * width
+                    assert targets[check_slot].item() == hot + layout[-1] + width
+                if sum(used) >= 2:
                     assert sources[0].item() == zero
                     assert sizes[:2].tolist() == [width, 0]
     finally:

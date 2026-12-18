@@ -155,11 +155,14 @@ class TestUrmaProfile(TestCase):
         self.probe.assert_not_called()
         self.assertIsNone(urma_prefetch.prepare_prefetch(leader.runtime))
 
-    def _pd(self, role="kv_consumer", enabled=True):
+    def _pd(self, role="kv_consumer", enabled=True, *, omit=False):
+        extra = {"transfer_backend": "memfabric"}
+        if not omit:
+            extra["hisparse_shared_urma"] = enabled
         child = {
             "kv_connector": "MooncakeConnectorV2",
             "kv_role": role,
-            "kv_connector_extra_config": {"transfer_backend": "memfabric", "hisparse_shared_urma": enabled},
+            "kv_connector_extra_config": extra,
         }
         self.config.kv_transfer_config = NS(
             kv_connector="MultiConnector", kv_connector_extra_config={"connectors": [child]}
@@ -193,6 +196,170 @@ class TestUrmaProfile(TestCase):
             self.assertEqual(leader.runtime.index_group._ascend_urma_bank is not None, expected.enabled)
         self.probe.assert_called_once_with()
 
+    def test_dp_shared_omitted_enables_auto_and_falls_back_when_ineligible(self):
+        for role, expected in [
+            ("kv_consumer", urma_group.UrmaMode.PD_URMA_AUTO),
+            ("kv_both", urma_group.UrmaMode.PD_URMA_AUTO),
+            ("kv_producer", urma_group.UrmaMode.DISABLED),
+        ]:
+            self._pd(role, omit=True)
+            leader = _leader()
+            self.assertIs(urma_group.resolve_urma_mode(self.config), expected)
+            self.profile(leader)
+            self.assertEqual(leader.runtime.index_group._ascend_urma_bank is not None, expected.enabled)
+
+        # Ineligible parallel/graph/runtime configs under omitted key fall back to PD_MTE cleanly.
+        self._pd(omit=True)
+        self.config.parallel_config.tensor_parallel_size = 8
+        self.assertIs(urma_group.resolve_urma_mode(self.config), urma_group.UrmaMode.PD_MTE)
+
+        self._pd(omit=True)
+        self.config.model_config.enforce_eager = True
+        self.assertIs(urma_group.resolve_urma_mode(self.config), urma_group.UrmaMode.PD_MTE)
+
+        self._pd(omit=True)
+        self.config.model_config.enforce_eager = False
+        self.config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        self.assertIs(urma_group.resolve_urma_mode(self.config), urma_group.UrmaMode.PD_MTE)
+
+        urma_group._select_urma_mode.cache_clear()
+        self._pd(omit=True)
+        self.config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        self.probe.return_value = "Ascend 950 URMA prefetch capability unavailable"
+        self.assertIs(urma_group.resolve_urma_mode(self.config), urma_group.UrmaMode.PD_MTE)
+
+    def test_dp_shared_zero_or_partial_eligible_groups_and_reprofile_isolation(self):
+        # Zero eligible groups: auto succeeds with (True, N, 0); explicit true raises.
+        bf16 = _leader()
+        bf16.runtime.kv_dtype = torch.bfloat16
+        self._pd(omit=True)
+        self.config.compilation_config.static_forward_context = {"0": NS(hisparse_cache=bf16)}
+        self.profile(bf16)
+        self.assertEqual(urma_group.profiled_urma_bank_state(self.config), (True, 1, 0))
+
+        self._pd(enabled=True)
+        with self.assertRaisesRegex(RuntimeError, "no eligible 1\\+3 FP8 C8"):
+            self.profile(bf16)
+
+        # Bank allocation failure on all eligible groups: explicit true raises; auto records 0 ready.
+        good = _leader()
+        with patch.object(urma_prefetch, "allocate_descriptor_bank", side_effect=MemoryError("OOM")):
+            self._pd(omit=True)
+            self.config.compilation_config.static_forward_context = {"0": NS(hisparse_cache=good)}
+            self.profile(good)
+            self.assertEqual(urma_group.profiled_urma_bank_state(self.config), (True, 1, 0))
+
+            self._pd(enabled=True)
+            with self.assertRaisesRegex(RuntimeError, "failed to allocate URMA descriptor banks"):
+                self.profile(good)
+
+        # Partial eligibility: 1 eligible + 1 ineligible enables only the eligible group.
+        valid, draft = _leader(ptr=12), _leader(ptr=12)
+        draft.draft_layer = True
+        self._pd(enabled=True)
+        self.config.compilation_config.static_forward_context = {
+            "0": NS(hisparse_cache=valid),
+            "1": NS(hisparse_cache=draft),
+        }
+        self.profile(valid, draft)
+        self.assertEqual(urma_group.profiled_urma_bank_state(self.config), (True, 2, 1))
+        self.assertIsNotNone(valid.runtime.index_group._ascend_urma_bank)
+        self.assertIsNone(draft.runtime.index_group._ascend_urma_bank)
+
+        # Separate worker's unprofiled config is not polluted by this worker's profile state.
+        other_leader = _leader()
+        other_cfg = NS(compilation_config=NS(static_forward_context={"0": NS(hisparse_cache=other_leader)}))
+        self.assertEqual(urma_group.profiled_urma_bank_state(other_cfg), (False, 1, 0))
+
+    def test_post_bind_all_failed_raises_for_explicit_and_warns_for_auto(self):
+        for omit, should_raise in ((True, False), (False, True)):
+            leader = _leader()
+            leader.runtime.host_cache = None
+            leader.runtime.hot = NS(cache=None)
+            self._pd(enabled=True, omit=omit)
+            self.profile(leader)
+            ops = NS(host_mapping=NS(_urma_pool=object()), urma_group=None, urma_prefetch_workspace=None)
+            with (
+                patch.object(urma_group, "get_current_hardware_profile") as profile,
+                patch.object(urma_group, "_cache_layout", side_effect=ValueError("bad layout")),
+            ):
+                profile.return_value.supports.return_value = True
+                if should_raise:
+                    with self.assertRaisesRegex(RuntimeError, "failed to bind any"):
+                        urma_group.bind_urma_group(leader.runtime, ops)
+                else:
+                    urma_group.bind_urma_group(leader.runtime, ops)
+                self.assertIsNone(ops.urma_group)
+
+    def test_optional_producer_failure_marks_the_runtime_group(self):
+        self._pd(omit=True)
+        leader = _leader()
+        outer = Mock()
+        outer.cache.return_value = leader
+        builder = NS(
+            current_group=None,
+            logical_topk_indices=torch.empty((8, 8), dtype=torch.int32),
+            max_decode_rows=8,
+            register_layer=Mock(return_value=(outer, 0)),
+        )
+        with patch.object(urma_group, "shared_copy_stream", side_effect=RuntimeError("no producer")):
+            group, index = urma_group.register_urma_index_layer(
+                builder, True, self.config, row_width=656, kv_cache_dtype="fp8"
+            )
+        self.assertIs(group, outer)
+        self.assertEqual(index, 0)
+        builder.register_layer.assert_called_once()
+        self.profile(leader)
+        self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
+        self._pd(enabled=True)
+        with (
+            patch.object(urma_group, "shared_copy_stream", side_effect=RuntimeError("no producer")),
+            self.assertRaisesRegex(RuntimeError, "no producer"),
+        ):
+            urma_group.register_urma_index_layer(builder, True, self.config, row_width=656, kv_cache_dtype="fp8")
+        builder.register_layer.assert_called_once()
+
+    def test_follower_registration_error_is_not_retried(self):
+        self._pd(omit=True)
+        group = Mock()
+        group.register_layer.side_effect = RuntimeError("partly registered")
+        builder = NS(current_group=group, register_layer=Mock())
+        with self.assertRaisesRegex(RuntimeError, "partly registered"):
+            urma_group.register_urma_index_layer(builder, False, self.config, row_width=656, kv_cache_dtype="fp8")
+        group.register_layer.assert_called_once()
+        builder.register_layer.assert_not_called()
+
+    def test_bind_round_requires_all_followers_and_resets_on_rebind(self):
+        self._pd(enabled=True)
+        a, b = _leader(), _leader()
+        self.profile(a, b)
+        pool = object()
+
+        def bind(cache, fail_last=False):
+            group = cache.runtime.index_group
+            for member in (group.leader, *group.followers):
+                member.index_group = group
+                member.host_cache = None
+                member.hot = NS(cache=None)
+                mapping = NS(_urma_pool=object() if fail_last and member is group.followers[-1] else pool)
+                ops = NS(host_mapping=mapping, urma_group=None, urma_prefetch_workspace=None)
+                urma_group.bind_urma_group(member, ops)
+                member.cache_ops = ops
+
+        with (
+            patch.object(urma_group, "get_current_hardware_profile") as profile,
+            patch.object(urma_group, "_cache_layout", return_value=(656, 1, 1, 656)),
+            patch.object(urma_prefetch, "prepare_prefetch", return_value=object()),
+            patch.object(urma_group.logger, "info") as info,
+        ):
+            profile.return_value.supports.return_value = True
+            bind(a, fail_last=True)
+            bind(b)
+            self.assertEqual(info.call_args.args[1:3], (1, 2))
+            bind(b, fail_last=True)
+            with self.assertRaisesRegex(RuntimeError, "failed to bind any"):
+                bind(a, fail_last=True)
+
     def test_dp_shared_rejects_invalid_configuration_before_probe(self):
         for field in (
             "tensor_parallel_size",
@@ -217,14 +384,17 @@ class TestUrmaProfile(TestCase):
         child["kv_connector_extra_config"].pop("transfer_backend")
         with self.assertRaisesRegex(ValueError, "transfer_backend=memfabric"):
             urma_group.resolve_urma_mode(self.config)
-        self._pd(enabled="false")
-        with self.assertRaisesRegex(ValueError, "JSON boolean"):
-            urma_group.resolve_urma_mode(self.config)
+        for bad in ("false", "auto", None, 0, 1):
+            self._pd(enabled=bad)
+            with self.assertRaisesRegex(ValueError, "JSON boolean"):
+                urma_group.resolve_urma_mode(self.config)
         self.probe.assert_not_called()
 
     def _allocate_singleton(self, alias_offset, *, invalid=False):
         arena = Mock()
         arena.initialize.return_value = 0
+        arena.free.return_value = 0
+        arena.uninitialize.return_value = None
         backing = ctypes.create_string_buffer(4 * host_pool.mmap.PAGESIZE)
         arena.malloc.return_value = ctypes.addressof(backing)
         arena.get_dva.side_effect = (

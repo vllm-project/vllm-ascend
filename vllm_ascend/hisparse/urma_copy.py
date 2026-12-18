@@ -5,8 +5,7 @@
 import torch
 
 from vllm_ascend.hisparse import urma_sync as sync
-
-MAX_BATCH = 65536  # public DeviceCopy descriptor limit
+from vllm_ascend.hisparse.urma_layout import MAX_BATCH, NUM_FOLLOWERS, urma_packet_layout
 
 
 class UrmaDescriptorFrame:
@@ -14,9 +13,8 @@ class UrmaDescriptorFrame:
 
     def __init__(self, npu, capacity):
         self.capacity = capacity
-        bins = (capacity + MAX_BATCH - 1) // MAX_BATCH
-        used = 20 * capacity + 4 * bins
-        self.npu = npu[:used]
+        self.layout = urma_packet_layout(capacity)
+        self.npu = npu[: self.layout.used_bytes]
         src, dst, sizes, counts = self.columns(self.npu)
         self.batches = [
             (src[i : i + MAX_BATCH], dst[i : i + MAX_BATCH], sizes[i : i + MAX_BATCH], counts[j : j + 1])
@@ -24,12 +22,12 @@ class UrmaDescriptorFrame:
         ]
 
     def columns(self, raw):
-        n = self.capacity
+        layout = self.layout
         return (
-            raw[: 8 * n].view(torch.int64),
-            raw[8 * n : 16 * n].view(torch.int64),
-            raw[16 * n : 20 * n].view(torch.int32),
-            raw[20 * n :].view(torch.int32),
+            raw[layout.src_offset_bytes : layout.dst_offset_bytes].view(torch.int64),
+            raw[layout.dst_offset_bytes : layout.sizes_offset_bytes].view(torch.int64),
+            raw[layout.sizes_offset_bytes : layout.counts_offset_bytes].view(torch.int32),
+            raw[layout.counts_offset_bytes : layout.used_bytes].view(torch.int32),
         )
 
 
@@ -37,10 +35,8 @@ def allocate_descriptor_bank(device, capacity: int) -> torch.Tensor:
     """Allocate one aligned packet per follower, independently of the Host KV pool."""
     if capacity <= 0:
         raise ValueError("Captured follower plan must have positive capacity")
-    bins = (capacity + MAX_BATCH - 1) // MAX_BATCH
-    packet_bytes = 20 * capacity + 4 * bins
-    packet_stride = (packet_bytes + 63) // 64 * 64
-    return torch.empty((3, packet_stride), dtype=torch.uint8, device=device)
+    layout = urma_packet_layout(capacity)
+    return torch.empty((NUM_FOLLOWERS, layout.aligned_stride_bytes), dtype=torch.uint8, device=device)
 
 
 class UrmaPrefetchResources:

@@ -453,6 +453,11 @@ def _invalidate_recycled_flags(
     tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
 
 
+# Small-batch scheduling target for URMA descriptor column parallelism.
+# Balances column tile parallelism against repeated per-program count prefix scans.
+_URMA_DESCRIPTOR_TARGET_PROGRAMS = 32
+
+
 @triton.jit
 def _write_urma_descriptor_packet(
     out64_ptr,
@@ -469,7 +474,8 @@ def _write_urma_descriptor_packet(
     WIDTH: tl.constexpr,
     PAGE: tl.constexpr,
     STRIDE: tl.constexpr,
-    SLOTS: tl.constexpr,
+    DST_OFFSET_I64: tl.constexpr,
+    SIZES_OFFSET_I32: tl.constexpr,
 ):
     valid = (s >= 0) & (d >= 0) & (d < HOT_ROWS)
     # Keep zero-length holes in the packet; an out-of-range positive source_ptr means zero fill.
@@ -478,8 +484,8 @@ def _write_urma_descriptor_packet(
     src = tl.where(valid & (s < HOST_ROWS), host + safe_s.to(tl.int64) * WIDTH, zero)
     dst = hot + (safe_d // PAGE).to(tl.int64) * STRIDE + (safe_d % PAGE).to(tl.int64) * WIDTH
     tl.store(out64_ptr + pos, src, mask=mask)
-    tl.store(out64_ptr + SLOTS + pos, dst, mask=mask)
-    tl.store(out32_ptr + 4 * SLOTS + pos, tl.where(valid, WIDTH, 0), mask=mask)
+    tl.store(out64_ptr + DST_OFFSET_I64 + pos, dst, mask=mask)
+    tl.store(out32_ptr + SIZES_OFFSET_I32 + pos, tl.where(valid, WIDTH, 0), mask=mask)
 
 
 @triton.jit(do_not_specialize=["h0", "d0", "h1", "d1", "h2", "d2", "zero"])
@@ -514,6 +520,11 @@ def _build_urma_descriptors_kernel(
     ROWS: tl.constexpr,
     TOPK: tl.constexpr,
     STRIDE64: tl.constexpr,
+    STRIDE32: tl.constexpr,
+    DST_OFFSET_I64: tl.constexpr,
+    SIZES_OFFSET_I32: tl.constexpr,
+    COUNTS_OFFSET_I32: tl.constexpr,
+    MAX_BATCH_SIZE: tl.constexpr,
     R: tl.constexpr,
     BLOCK: tl.constexpr,
     LANES: tl.constexpr,
@@ -523,7 +534,6 @@ def _build_urma_descriptors_kernel(
     pid = tl.program_id(0)
     row = pid // LANES
     lane = pid % LANES
-    slots: tl.constexpr = ROWS * TOPK
     # No global prefix workspace or cross-program barrier. Each program owns disjoint tuples.
     ids = tl.arange(0, R)
     raw = tl.load(counts_ptr + ids, mask=ids < ROWS, other=0)
@@ -533,9 +543,9 @@ def _build_urma_descriptors_kernel(
     if pid == 0:
         total = tl.sum(clamped, axis=0)
         b = tl.arange(0, B)
-        used = tl.minimum(tl.maximum(total - b * 65536, 0), 65536)
+        used = tl.minimum(tl.maximum(total - b * MAX_BATCH_SIZE, 0), MAX_BATCH_SIZE)
         for layer in tl.static_range(3):
-            tl.store(out32_ptr + layer * (2 * STRIDE64) + 5 * slots + b, used, mask=b < BINS)
+            tl.store(out32_ptr + layer * STRIDE32 + COUNTS_OFFSET_I32 + b, used, mask=b < BINS)
     for base in range(lane * BLOCK, count, LANES * BLOCK):
         col = base + tl.arange(0, BLOCK)
         mask = col < count
@@ -543,13 +553,45 @@ def _build_urma_descriptors_kernel(
         s = tl.load(source_ptr + idx, mask=mask, other=-1)
         d = tl.load(destination_ptr + idx, mask=mask, other=-1)
         pos = start + col
-        _write_urma_descriptor_packet(out64_ptr, out32_ptr, pos, mask, s, d, h0, d0, zero, HR0, DR0, W0, P0, S0, slots)
         _write_urma_descriptor_packet(
-            out64_ptr + STRIDE64, out32_ptr + 2 * STRIDE64, pos, mask, s, d, h1, d1, zero, HR1, DR1, W1, P1, S1, slots
+            out64_ptr,
+            out32_ptr,
+            pos,
+            mask,
+            s,
+            d,
+            h0,
+            d0,
+            zero,
+            HR0,
+            DR0,
+            W0,
+            P0,
+            S0,
+            DST_OFFSET_I64,
+            SIZES_OFFSET_I32,
+        )
+        _write_urma_descriptor_packet(
+            out64_ptr + STRIDE64,
+            out32_ptr + STRIDE32,
+            pos,
+            mask,
+            s,
+            d,
+            h1,
+            d1,
+            zero,
+            HR1,
+            DR1,
+            W1,
+            P1,
+            S1,
+            DST_OFFSET_I64,
+            SIZES_OFFSET_I32,
         )
         _write_urma_descriptor_packet(
             out64_ptr + 2 * STRIDE64,
-            out32_ptr + 4 * STRIDE64,
+            out32_ptr + 2 * STRIDE32,
             pos,
             mask,
             s,
@@ -562,7 +604,8 @@ def _build_urma_descriptors_kernel(
             W2,
             P2,
             S2,
-            slots,
+            DST_OFFSET_I64,
+            SIZES_OFFSET_I32,
         )
 
 
@@ -574,25 +617,34 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
     Layout order matches _cache_layout caller: (host_rows, hot_rows, width, page, stride_bytes).
     Bank is the profiled uint8 storage. Column offsets use actual shape, never max capacity.
     """
+    from vllm_ascend.hisparse.urma_layout import (
+        COUNT_ITEMSIZE,
+        MAX_BATCH,
+        NUM_FOLLOWERS,
+        PACKET_ALIGNMENT,
+        SRC_ITEMSIZE,
+        urma_packet_layout,
+    )
+
     rows, topk = source.shape
     slots = rows * topk
-    bins = (slots + 65535) // 65536
-    if not (0 < rows <= 1024 and topk > 0 and slots < 2**31 and len(bindings) == len(layouts) == 3):
+    if not (0 < rows <= 1024 and topk > 0 and slots < 2**31 and len(bindings) == len(layouts) == NUM_FOLLOWERS):
         raise ValueError("Invalid URMA plan")
+    packet = urma_packet_layout(slots)
     if (
         bank.dtype != torch.uint8
         or bank.ndim != 2
-        or bank.shape[0] != 3
+        or bank.shape[0] != NUM_FOLLOWERS
         or not bank.is_contiguous()
-        or bank.shape[1] % 64
-        or bank.shape[1] < 20 * slots + 4 * bins
+        or bank.shape[1] % PACKET_ALIGNMENT
+        or bank.shape[1] < packet.used_bytes
     ):
         raise ValueError("Invalid URMA descriptor bank")
     if any(min(layout) <= 0 for layout in layouts):
         raise ValueError("Invalid URMA layout")
-    # Spread small batches across up to 32 programs without launching empty column tiles.
+    # Spread small batches across up to _URMA_DESCRIPTOR_TARGET_PROGRAMS without empty tiles.
     if lanes is None:
-        lanes = min(max(1, 32 // rows), (topk + block - 1) // block)
+        lanes = min(max(1, _URMA_DESCRIPTOR_TARGET_PROGRAMS // rows), (topk + block - 1) // block)
     if block not in (64, 128, 256, 512) or not 1 <= lanes <= 64:
         raise ValueError("Invalid launch geometry")
     addresses = tuple(value for _, h, d, _ in bindings for value in (h, d))
@@ -612,10 +664,15 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
         *geometry,
         rows,
         topk,
-        bank.shape[1] // 8,
+        bank.shape[1] // SRC_ITEMSIZE,
+        bank.shape[1] // COUNT_ITEMSIZE,
+        packet.dst_offset_i64,
+        packet.sizes_offset_i32,
+        packet.counts_offset_i32,
+        MAX_BATCH,
         max(8, triton.next_power_of_2(rows)),
         block,
         lanes,
-        bins,
-        max(8, triton.next_power_of_2(bins)),
+        packet.bins,
+        max(8, triton.next_power_of_2(packet.bins)),
     )

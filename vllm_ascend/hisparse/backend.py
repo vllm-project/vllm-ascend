@@ -77,6 +77,7 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
         if runtime is group.leader:
             # Re-profiling may disable FULL graphs or switch the workspace manager.
             group._ascend_urma_bank = None
+            group._ascend_urma_profiled = False
             leaders.append(cache)
         workspace = getattr(group, "_ascend_profiled_resolver", None)
         if workspace is None:

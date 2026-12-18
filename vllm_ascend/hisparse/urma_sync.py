@@ -9,6 +9,7 @@ import threading
 from collections.abc import Iterator
 
 import torch
+from vllm.logger import logger
 
 _SCOPE = threading.local()
 _DEVICE_WAITS_ATTR = "_urma_device_waits"
@@ -96,6 +97,11 @@ def capture_scope(graph) -> Iterator[None]:
             raise RuntimeError("Missing follower completion wait during graph capture")
         if group.tickets:
             setattr(graph, _DEVICE_WAITS_ATTR, tuple(group.tickets))
+            logger.info_once(
+                "HiSparse URMA captured %d follower prefetch group(s) into FULL graph.",
+                len(group.tickets),
+                scope="process",
+            )
     finally:
         del _SCOPE.active
 
