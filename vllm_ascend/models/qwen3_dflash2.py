@@ -116,7 +116,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             type(spec.speculator_config) is DFlash2SpeculatorConfig
             and target is not None
             and target.hf_text_config.model_type.startswith("qwen")
-            and get_ascend_device_type() == AscendDeviceType.A3
+            and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
         ):
             self.attention_conv.use_qwen_two_tap = self.mlp_conv.use_qwen_two_tap = True
 

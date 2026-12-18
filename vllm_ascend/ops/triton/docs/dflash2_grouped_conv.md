@@ -22,7 +22,7 @@ All parameters are required. Let `N` be the number of token rows, `H` the hidden
 
 ## Constraints
 
-- The standard Qwen DFlash2 decoder selects this operator on Ascend A3. MLA layers, other speculators and other devices keep their existing implementation.
+- The standard Qwen DFlash2 decoder selects this operator on Ascend A2 and A3. MLA layers, other speculators and other devices keep their existing implementation.
 - Inputs reside on the same NPU. The optimized path requires BF16, two taps, a block size of 8, a group size of 16 and a hidden size divisible by 1,024. Other valid configurations use the upstream DFlash2 operator.
 - Each request starts on a block boundary. Empty input returns an empty result without launching a kernel.
 - Selecting `projection[:, side]` preserves the original row stride and any storage offset. Only inputs with non-unit innermost stride need a contiguous copy.

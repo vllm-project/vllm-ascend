@@ -179,7 +179,13 @@ def test_decoder_layer_prefers_num_query_tokens_when_available(
 
 @pytest.mark.parametrize(
     "target_type,device,expected",
-    [("qwen3_5_text", "A3", True), ("qwen3", "A5", False), ("llama", "A3", False)],
+    [
+        ("qwen3_5_text", "A2", True),
+        ("qwen3_5_text", "A3", True),
+        ("qwen3", "A5", False),
+        ("llama", "A2", False),
+        ("llama", "A3", False),
+    ],
 )
 def test_qwen_dflash2_grouped_conv_dispatch(monkeypatch, target_type, device, expected):
     _patch_deps(monkeypatch)
