@@ -1,0 +1,6 @@
+pr: 27103
+entries:
+  - category: bugfix
+    text: >-
+      HiSparse PD transfers now support TP1 with multiple local KV heads in Pull
+      and layerwise Push modes. Producers must select VLLM_KV_CACHE_LAYOUT=BLHNC.
