@@ -80,6 +80,7 @@ class TestRecomputeSchedulerWithoutShortRequestFirst(TestBase):
         # vLLM main reads this in ModelConfig.supports_multimodal_inputs; the
         # patched __post_init__ no longer initializes it.
         model_config.runner_type = "generate"
+        model_config.model_arch_config = MagicMock(is_deepseek_mla=False)
 
         cache_config = CacheConfig(
             block_size=BLOCK_SIZE,

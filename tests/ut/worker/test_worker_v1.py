@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, assignment, attr-defined, call-arg, method-assign"
 import importlib
 import unittest
 from contextlib import ExitStack
@@ -1736,6 +1737,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker = object.__new__(NPUWorker)
         worker.weight_transfer_engine = engine
         worker._weight_update_active = False
+        worker._staging_future = None
         worker._static_kernel_runtime_initialized = False
         worker._weight_update_is_draft = False
         worker._incomplete_weight_updates = set()

@@ -8,9 +8,6 @@ from typing import Any
 
 import pytest
 import torch
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
-    OffloadingConnectorWorker,
-)
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu as cpu_npu_mod
@@ -326,7 +323,7 @@ def test_upstream_compatible_layout_uses_upstream_canonicalization(
         head_size=3,
         dtype=torch.bfloat16,
     )
-    worker, _ = _make_layout_worker(
+    worker, captured = _make_layout_worker(
         SimpleNamespace(
             num_blocks=4,
             kv_cache_groups=[SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)],
@@ -337,21 +334,15 @@ def test_upstream_compatible_layout_uses_upstream_canonicalization(
         ),
         monkeypatch,
     )
-    calls = []
-
-    def capture_upstream(self, kv_caches):
-        calls.append(kv_caches)
-
-    monkeypatch.setattr(
-        OffloadingConnectorWorker,
-        "register_kv_caches",
-        capture_upstream,
-    )
     caches = {layer_name: torch.empty((4, 2, 1, 6), dtype=torch.bfloat16)}
 
     worker.register_kv_caches(caches)
 
-    assert calls == [caches]
+    assert len(captured) == 1
+    canonical = captured[0]
+    assert [tensor.tensor.shape for tensor in canonical.tensors] == [(4, 24)]
+    assert [ref.page_size_bytes for ref in canonical.group_data_refs[0]] == [24]
+    assert canonical.tensors[0].tensor.data_ptr() == caches[layer_name].data_ptr()
 
 
 def test_split_attention_cache_is_zero_copy(

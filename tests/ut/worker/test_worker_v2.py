@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, call-arg, method-assign"
 import importlib
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
@@ -709,6 +710,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         draft = torch.nn.Linear(2, 2)
         worker.weight_transfer_engine = MagicMock(supports_draft_weight_update=True)
         worker._weight_update_active = False
+        worker._staging_future = None
         worker._weight_update_is_draft = False
         worker._incomplete_weight_updates = set()
         worker._kv_cache_reclaimable = False

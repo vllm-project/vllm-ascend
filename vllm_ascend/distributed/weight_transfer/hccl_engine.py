@@ -9,7 +9,7 @@ and the layerwise cross-chunk behaviour are unchanged.
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -39,6 +39,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_broadcast_consumer,
     packed_broadcast_producer,
 )
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
@@ -243,6 +244,8 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
             packed_num_buffers=init_info.packed_num_buffers,
         )
+        if not vllm_version_is("0.35.0"):
+            engine._apply_pause_config(init_info)
         # Only the sender joins the trainer-to-worker group and drives the
         # inference side; the other trainer ranks just join the trainer-side
         # collectives in `_broadcast`.
@@ -262,7 +265,10 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         # The worker-side init blocks inside the HCCL rendezvous, so drive the
         # RPC on a side thread while this rank opens rank 0.
         executor = ThreadPoolExecutor(max_workers=1)
+        pause = ExitStack()
         try:
+            if not vllm_version_is("0.35.0"):
+                pause.enter_context(engine._pause_for_init())
             future = executor.submit(client.init_weight_transfer_engine, worker_init_payload(worker_init_info))
             engine.model_update_group = hccl_common.trainer_init(init_info, rank=init_info.rank)
             future.result()
@@ -272,6 +278,7 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             raise
         finally:
             executor.shutdown(wait=False)
+            pause.close()
         return engine
 
     def send_weights(self) -> None:

@@ -234,6 +234,7 @@ def test_shutdown_weight_transfer_engine_releases_trainer_connection(configured)
     engine = Mock() if configured else None
     worker = object.__new__(NPUWorker)
     worker._weight_update_active = False
+    worker._staging_future = None
     worker.weight_transfer_engine = engine
 
     worker.shutdown_weight_transfer_engine()

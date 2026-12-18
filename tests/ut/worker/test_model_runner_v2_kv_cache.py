@@ -155,7 +155,12 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     runner.ascend_config.sparse_kv_offload_config.enabled = False
     host = torch.empty(3 * page, dtype=torch.int8)
     backing = torch.empty(size + alignment - 1, dtype=torch.int8)
-    host_pool = SimpleNamespace(allocate=MagicMock(return_value=host))
+    host_pool = SimpleNamespace(
+        allocate=MagicMock(return_value=host),
+        registered=host,
+        pinned=[host],
+        shared_region=None,
+    )
     allocate = MagicMock(return_value=backing)
 
     def init_cache(

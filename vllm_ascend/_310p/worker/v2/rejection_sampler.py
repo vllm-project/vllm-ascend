@@ -135,6 +135,7 @@ class RejectionSampler310V2(RejectionSampler):
         logits: torch.Tensor,
         input_batch: Ascend310PInputBatch,
         draft_logits: torch.Tensor | None,
+        num_drafts: torch.Tensor | None = None,
     ) -> SamplerOutput:
         del draft_logits
         num_reqs = input_batch.num_reqs

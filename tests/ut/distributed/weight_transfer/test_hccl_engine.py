@@ -23,6 +23,7 @@ from vllm_ascend.distributed.weight_transfer.hccl_engine import (
     HCCLWeightTransferEngine,
     HCCLWeightTransferUpdateInfo,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -156,9 +157,11 @@ def test_rejects_invalid_wire_params(name, value):
 
 
 def _trainer(sender=True):
-    return HCCLTrainerWeightTransferEngine(
+    engine = HCCLTrainerWeightTransferEngine(
         client=MagicMock(), source=MagicMock(), is_sender=sender, device=torch.device("cpu")
     )
+    engine.client.is_paused.return_value = False
+    return engine
 
 
 def test_trainer_defaults_to_packed_like_upstream():
@@ -315,11 +318,19 @@ def test_send_reuses_real_upstream_round_trip(sender):
     broadcast.assert_called_once_with([param], 0)
     sync.assert_called_once_with()
     if sender:
-        assert [call[0] for call in engine.client.method_calls] == [
+        expected = [
             "start_weight_update",
             "update_weights",
             "finish_weight_update",
         ]
+        if not vllm_version_is("0.35.0"):
+            expected = [
+                "is_paused",
+                "pause_generation",
+                *expected,
+                "resume_generation",
+            ]
+        assert [call[0] for call in engine.client.method_calls] == expected
     else:
         assert engine.client.method_calls == []
 

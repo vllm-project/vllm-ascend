@@ -32,7 +32,6 @@ from vllm_ascend.core.kv_cache_interface import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.manager import (
     PreemptOffloadScheduler,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 class Output(SimpleNamespace):
@@ -73,12 +72,7 @@ def scheduler_dependencies(monkeypatch):
     monkeypatch.setattr(
         sched_base_mod,
         "KVCacheManager",
-        lambda **kwargs: Mock(
-            coordinator=Mock(single_type_managers=[]),
-            kv_cache_config=kwargs["kv_cache_config"],
-            group_block_sizes=(16,),
-            enable_partial_hash_hits=False,
-        ),
+        lambda **kwargs: Mock(coordinator=Mock(single_type_managers=[]), group_block_sizes=(16,)),
     )
     monkeypatch.setattr(sched_base_mod, "EventPublisherFactory", SimpleNamespace(create=lambda *args: Mock()))
     monkeypatch.setattr(
@@ -191,8 +185,8 @@ def make_scheduler(cls):
                 SimpleNamespace(
                     prefix_replay_tokens=0,
                     kv_cache_spec=SimpleNamespace(prefix_replay_tokens=0),
-                    manager_cls=FullAttentionManager,
                     manager_config=SimpleNamespace(params=None),
+                    manager_cls=FullAttentionManager,
                 )
             ],
             has_mamba_layers=False,
@@ -203,7 +197,7 @@ def make_scheduler(cls):
         block_size=16,
         include_finished_set=True,
     )
-    empty_blocks = SimpleNamespace(get_block_ids=lambda: ([],), blocks=([],))
+    empty_blocks = SimpleNamespace(get_block_ids=lambda *args, **kwargs: ([],), blocks=([],))
     manager = scheduler.kv_cache_manager
     manager.get_blocks.return_value = empty_blocks
     manager.get_block_ids.return_value = ([],)
@@ -212,10 +206,8 @@ def make_scheduler(cls):
     manager.get_computed_blocks.return_value = (empty_blocks, 0, 0)
     manager.defers_hit.return_value = False
     manager.allocate_slots.return_value = empty_blocks
-    if vllm_version_is("0.35.0"):
-        manager.coordinator.get_num_blocks_to_allocate.return_value = 0
-    else:
-        manager.get_request_remaining_blocks.return_value = 0
+    manager.coordinator.get_num_blocks_to_allocate.return_value = 0
+    manager.get_request_remaining_blocks.return_value = 0
     manager.get_num_common_prefix_blocks.return_value = [0]
     manager.take_boundary_state_offloads.return_value = {}
     manager.take_kv_cache_block_copies.return_value = ([], [])
@@ -601,7 +593,11 @@ def test_restored_a_finishes_and_b_reuses_new_npu_blocks(combined, evict_before_
     assert not {b.block_id for b in old} & {b.block_id for b in restored}
     tables["A"] = restored
     assert manager.get_num_new_matched_tokens(req, 0) == (32, True)
-    manager.update_state_after_alloc(req, SimpleNamespace(get_block_ids=lambda: ([b.block_id for b in restored],)), 32)
+    manager.update_state_after_alloc(
+        req,
+        SimpleNamespace(get_block_ids=lambda *args, **kwargs: ([b.block_id for b in restored],)),
+        32,
+    )
     assert all(block.ref_cnt == 2 for block in restored)  # Request + H2D hold.
     state.load_event = 1
     manager._preempt_load_event_to_reqs[1] = ["A"]
@@ -725,14 +721,14 @@ def test_recompute_builds_auxiliary_metadata_for_local_hit(combined):
     req.sampling_params.routed_experts_prompt_start = 0
     req.block_hashes = [b"a", b"b", b"c", b"d"]
     manager = combined.kv_cache_manager
-    if vllm_version_is("0.35.0"):
-        manager.block_pool.hash_block_size = 8
-        manager.block_pool.get_cached_block.side_effect = [[object()], None]
-        manager.coordinator.full_attention_group_id = 0
-        manager.coordinator.single_type_managers = [SimpleNamespace(block_size=16, block_pool=manager.block_pool)]
-    else:
-        manager.hash_block_size = 8
-        manager.has_cached_block.side_effect = [True, False]
+    manager.block_pool.hash_block_size = 8
+    manager.hash_block_size = 8
+    manager.block_pool.get_cached_block.side_effect = [[object()], None]
+    manager.has_cached_block.side_effect = [[object()], None]
+    manager.coordinator.full_attention_group_id = 0
+    manager.coordinator.single_type_managers = [SimpleNamespace(block_size=16, block_pool=manager.block_pool)]
+    manager.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(manager_cls=FullAttentionManager)])
+    manager.group_block_sizes = (16,)
     connector_cls = getattr(
         aux_connector, "InlineAuxOutputSchedulerConnector", aux_connector.AuxOutputSchedulerConnector
     )

@@ -7,6 +7,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -90,10 +91,21 @@ def test_real_allocator_aliases_only_planned_slots(monkeypatch, reuse_enabled, z
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
     raw = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
-    assert len(allocations) == (1 if shares else 2)
+    if vllm_version_is("0.35.0"):
+        assert len(allocations) == (1 if shares else 2)
+    else:
+        if shares:
+            expected_allocations = [size]
+        elif zero_stride:
+            expected_allocations = [size, size]
+        else:
+            expected_allocations = [2 * size]
+        assert allocations == expected_allocations
     if shares:
         assert allocations == [size]
-        assert {name: tensor.numel() for name, tensor in raw.items()} == view_sizes
+        for layer_name, tensor in raw.items():
+            assert isinstance(tensor, torch.Tensor)
+            assert tensor.numel() == view_sizes[layer_name]
     first = raw[names[0]] if isinstance(raw[names[0]], torch.Tensor) else raw[names[0]][0]
     second = raw[names[1]] if isinstance(raw[names[1]], torch.Tensor) else raw[names[1]][0]
     assert (first.data_ptr() == second.data_ptr()) == shares

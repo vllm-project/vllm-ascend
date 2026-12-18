@@ -34,6 +34,7 @@ from vllm_ascend.distributed.weight_transfer.hccl_engine import (
     HCCLWeightTransferEngine,
     HCCLWeightTransferInitInfo,
 )
+from vllm_ascend.utils import vllm_version_is
 
 __all__ = [
     "SparseWeightPatch",
@@ -149,6 +150,8 @@ class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngin
         source: WeightSource | None = None,
     ) -> "SparseHCCLTrainerWeightTransferEngine":
         engine = cls(client=client, source=source, is_sender=init_info.is_sender)
+        if not vllm_version_is("0.35.0"):
+            engine._apply_pause_config(init_info)
         if not engine.is_sender:
             return engine
         worker_init_info = HCCLWeightTransferInitInfo(
@@ -158,17 +161,23 @@ class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngin
             world_size=init_info.world_size,
         )
 
-        with ExitStack() as cleanup:
-            cleanup.callback(engine.shutdown)
-            # Trainer and workers must enter HCCL initialization concurrently.
-            with ThreadPoolExecutor(max_workers=1) as exe:
-                future = exe.submit(
-                    engine.client.init_weight_transfer_engine,
-                    asdict(worker_init_info),
-                )
-                engine.model_update_group = hccl_common.trainer_init(init_info, rank=init_info.rank)
-                future.result()
-            cleanup.pop_all()
+        pause = ExitStack()
+        try:
+            if not vllm_version_is("0.35.0"):
+                pause.enter_context(engine._pause_for_init())
+            with ExitStack() as cleanup:
+                cleanup.callback(engine.shutdown)
+                # Trainer and workers must enter HCCL initialization concurrently.
+                with ThreadPoolExecutor(max_workers=1) as exe:
+                    future = exe.submit(
+                        engine.client.init_weight_transfer_engine,
+                        asdict(worker_init_info),
+                    )
+                    engine.model_update_group = hccl_common.trainer_init(init_info, rank=init_info.rank)
+                    future.result()
+                cleanup.pop_all()
+        finally:
+            pause.close()
 
         return engine
 
