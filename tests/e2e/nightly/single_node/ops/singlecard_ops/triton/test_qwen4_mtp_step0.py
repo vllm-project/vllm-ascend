@@ -3,11 +3,13 @@
 
 import pytest
 import torch
+import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ops.triton.qwen4_exp.hc import gather_mtp_step0_rows
 from vllm_ascend.ops.triton.qwen4_exp.mtp_embedding import vocab_parallel_embedding_lookup
 from vllm_ascend.ops.triton.qwen4_exp.mtp_sampling import pack_local_argmax_pair, reduce_tp_argmax_pairs
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 
@@ -47,3 +49,29 @@ def test_qwen4_mtp_local_argmax_ties(tp_size):
         pairs.append(pack_local_argmax_pair(local, local.argmax(dim=-1), rank * 512))
     actual = reduce_tp_argmax_pairs(torch.cat(pairs), tp_size)
     torch.testing.assert_close(actual.cpu(), logits.argmax(dim=-1), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("blocked", [0, 1, 2], ids=["hidden", "attention", "injection"])
+def test_qwen4_mtp_step0_nz_graph_replay(blocked):
+    generator = torch.Generator().manual_seed(321)
+    reference = [torch.randn(80, width, dtype=torch.bfloat16, generator=generator) for width in (8192, 2048, 4)]
+    inputs = [t.to("npu") for t in reference]
+    indices = torch.tensor([79, 0, 17, 17], dtype=torch.int64, device="npu")
+    previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
+    try:
+        torch.npu.config.allow_internal_format = True
+        inputs[blocked] = torch_npu.npu_format_cast(inputs[blocked], ACL_FORMAT_FRACTAL_NZ)
+        assert torch_npu.get_npu_format(inputs[blocked]) == ACL_FORMAT_FRACTAL_NZ
+        eager = gather_mtp_step0_rows(*inputs, indices)
+        for full, selected in zip(reference, eager):
+            torch.testing.assert_close(selected.cpu(), full.index_select(0, indices.cpu()), rtol=0, atol=0)
+
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            outputs = gather_mtp_step0_rows(*inputs, indices)
+        indices.copy_(torch.tensor([3, 24, 0, 64], dtype=torch.int64, device="npu"))
+        graph.replay()
+        for full, selected in zip(reference, outputs):
+            torch.testing.assert_close(selected.cpu(), full.index_select(0, indices.cpu()), rtol=0, atol=0)
+    finally:
+        torch.npu.config.allow_internal_format = previous

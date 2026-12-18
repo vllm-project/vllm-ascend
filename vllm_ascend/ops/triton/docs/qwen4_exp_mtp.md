@@ -12,7 +12,7 @@ kernels avoid intermediate tensors at the input and output of the model.
 
 | Wrapper | Inputs | Result |
 | --- | --- | --- |
-| `gather_mtp_step0_rows` | Hidden states [T, C*H], attention [T, H], optional injection [T, C], integer indices [R] | Corresponding rows in request order with leading dimension R and unchanged dtypes |
+| `gather_mtp_step0_rows` | Hidden states [T, C*H], attention [T, H], optional injection [T, C], int32 or int64 indices [R] | Corresponding rows in request order with leading dimension R and unchanged dtypes |
 | `vocab_parallel_embedding_lookup` | Integer token IDs, local weight [V, H], inclusive start and exclusive end of the original vocab shard | Embeddings with the input ID shape followed by H, zero for IDs outside the shard |
 | `pack_local_argmax_pair` | Logits [R, V], local maximum indices [R], shard start | INT32 [R, 2] with ordered keys and global token IDs |
 | `reduce_tp_argmax_pairs` | Rank-major INT32 pairs [TP*R, 2], TP size | INT64 token IDs [R] |
@@ -20,7 +20,9 @@ kernels avoid intermediate tensors at the input and output of the model.
 ## Constraints
 
 Each invocation reads tensors on a single device and writes new outputs. The
-gather requires valid source indices in [0, T). A strided last dimension or
+gather requires valid source indices in [0, T). Internal NPU layouts such as
+FRACTAL_NZ can have contiguous logical strides. The wrapper converts these
+inputs to ND before reading rows. A strided last dimension or
 index vector uses PyTorch. The kernel specializes on feature widths, including
 the optional injection width. The row count determines the launch grid.
 The Qwen4 BF16 path uses H=2048 and C=4 on the tested A3 model.
@@ -40,8 +42,9 @@ The PyTorch implementations provide CPU references.
 ## Test Cases
 
 Run the A3 tests with `pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_mtp_step0.py`.
-They check exact row selection for contiguous and strided indices, vocab shard
-boundaries and argmax ties across two and four simulated ranks.
+They check exact row selection for contiguous and strided indices, eager execution
+and graph replay with each input in FRACTAL_NZ format, vocab shard boundaries
+and argmax ties across two and four simulated ranks.
 
 ## Example
 
