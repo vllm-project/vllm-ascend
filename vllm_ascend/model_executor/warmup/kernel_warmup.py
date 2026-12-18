@@ -203,12 +203,21 @@ def kernel_warmup(worker: NPUWorker) -> None:
     before ACL graph capture."""
     kernel_config = getattr(worker.vllm_config, "kernel_config", None)
     enable_jit_warmup = getattr(kernel_config, "enable_jit_warmup", True)
+    runner = worker.model_runner
+    # Only the last, non-pooling V2 stage owns a sampler. Keep lazy dispatch
+    # available when the user disables precompilation.
+    if HAS_TILELANG and getattr(runner, "sampler", None) is not None:
+        from vllm_ascend.ops.tilelang.top_k_top_p_sampler import configure_top_k_top_p
+
+        configure_top_k_top_p(
+            runner.device, runner.vocab_size, runner.jit_warmup_registry if enable_jit_warmup else None
+        )
     if not enable_jit_warmup:
         return
 
     logger.info("JIT kernel warmup starting.")
     start = time.perf_counter()
-    registry = worker.model_runner.jit_warmup_registry
+    registry = runner.jit_warmup_registry
 
     dspark_registered = 0
     if HAS_TRITON:

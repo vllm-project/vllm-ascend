@@ -1,16 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from importlib.util import find_spec
+
 import pytest
 import torch
 import torch_npu
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.v1.worker.gpu.sample import states
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.top_k_top_p_sampler import TopKTopPKernel, configure_top_k_top_p, try_apply_top_k_top_p
 
-pytestmark = pytest.mark.skipif(not is_950() or not HAS_TILELANG, reason="TileLang requires Ascend 950")
+pytestmark = pytest.mark.skipif(
+    not (HAS_TILELANG and is_950() and find_spec("tile_kernels") is not None),
+    reason="requires TileLang and tile_kernels on Ascend 950",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_kernels(monkeypatch):
+    # Production reuses an owner across configurations. Each test needs a fresh worker.
+    monkeypatch.setattr(TopKTopPKernel, "_by_device", {})
+
+
+@pytest.fixture
+def launched_modes(monkeypatch):
+    modes = []
+    launch = TopKTopPKernel.run
+
+    def record(self, logits, top_k, top_p):
+        output = launch(self, logits, top_k, top_p)
+        if output is not None:
+            modes.append((top_p is not None, top_k is not None))
+        return output
+
+    monkeypatch.setattr(TopKTopPKernel, "run", record)
+    return modes
 
 
 def _cann_baseline(logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None) -> torch.Tensor:
@@ -59,24 +86,59 @@ def _assert_matches_cann(logits: torch.Tensor, k: torch.Tensor | None, p: torch.
 def test_top_k_top_p_rejects_cold_capture(monkeypatch):
     torch.npu.set_device(0)
     device = torch.device("npu", 0)
-    configure_top_k_top_p(device, 64, None)
+    kernel = configure_top_k_top_p(device, 64)
+    assert kernel is not None
     logits = torch.arange(64, dtype=torch.float32, device=device).unsqueeze(0)
     k = torch.tensor([4], dtype=torch.int32, device=device)
     with monkeypatch.context() as capture:
         capture.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
-        with pytest.raises(RuntimeError, match="not warmed"):
+        with pytest.raises(RuntimeError, match="before ACL Graph capture"):
             try_apply_top_k_top_p(logits, k, None)
+    assert not kernel._compiled_cache
     _assert_matches_cann(logits, k, None)
+
+
+def test_top_k_top_p_empty_view_skips_launch(launched_modes):
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    configure_top_k_top_p(device, 64)
+    logits = torch.empty_strided((0, 64), (0, 0), device=device, dtype=torch.float32)
+    p = torch.empty(0, device=device, dtype=torch.float32)
+    assert try_apply_top_k_top_p(logits, None, p) is logits
+    assert not launched_modes
+
+
+@pytest.mark.parametrize("use_k", [True, False])
+def test_fake_sampling_preserves_real_placeholders(launched_modes, use_k):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    kernel = configure_top_k_top_p(device, 64)
+    assert kernel is not None
+    assert kernel._disabled is None
+    with FakeTensorMode():
+        logits = torch.empty((8, 64), device=device)
+        k = torch.empty(8, dtype=torch.int32, device=device) if use_k else None
+        p = None if use_k else torch.empty(8, device=device)
+        out = try_apply_top_k_top_p(logits, k, p)
+        assert isinstance(out, FakeTensor) and out.shape == logits.shape
+    assert not launched_modes
+    assert not kernel._compiled_cache
+    assert kernel._disabled is None
+    logits = torch.arange(64, dtype=torch.float32).repeat(2, 1).to(device)
+    k = torch.full((2,), 4, dtype=torch.int32, device=device) if use_k else None
+    p = None if use_k else torch.full((2,), 0.95, device=device)
+    _assert_matches_cann(logits, k, p)
 
 
 def test_top_k_top_p_rejects_non_fp32_logits():
     torch.npu.set_device(0)
     device = torch.device("npu", 0)
-    configure_top_k_top_p(device, 64, None)
+    configure_top_k_top_p(device, 64)
     logits = torch.arange(64, dtype=torch.bfloat16, device=device).unsqueeze(0)
     k = torch.tensor([4], dtype=torch.int32, device=device)
-    # The sampler always hands over FP32 logits, so anything else falls back
-    # to the aclnn path instead of compiling an unwarmed specialization.
+    # The V2 sampler hands over FP32 logits. Other dtypes use the fallback.
     assert try_apply_top_k_top_p(logits, k, None) is None
 
 
@@ -90,7 +152,7 @@ def test_top_k_top_p_warmup_reuses_executors(monkeypatch):
     def unexpected_compile(self, compile_key):
         pytest.fail(f"Unwarmed runtime specialization: {compile_key}")
 
-    monkeypatch.setattr(TopKTopPKernel, "compile", unexpected_compile)
+    monkeypatch.setattr(TopKTopPKernel, "__call__", unexpected_compile)
     for rows in (1, 3):
         logits = torch.arange(64, dtype=torch.float32).repeat(rows, 1).to(device)
         k = torch.full((rows,), 4, dtype=torch.int32, device=device)
@@ -100,35 +162,87 @@ def test_top_k_top_p_warmup_reuses_executors(monkeypatch):
         _assert_matches_cann(logits, k, p)
 
 
-def test_profile_and_warmup_share_top_k_top_p_executors(monkeypatch):
+def test_profile_and_warmup_share_top_k_top_p_executors(monkeypatch, launched_modes):
     torch.npu.set_device(0)
     device = torch.device("npu", 0)
     registry = JitWarmupRegistry(None)
-    calls = []
-    original = TopKTopPKernel.compile
-
-    def record(self, compile_key):
-        calls.append(compile_key)
-        original(self, compile_key)
-
-    monkeypatch.setattr(TopKTopPKernel, "compile", record)
-    configure_top_k_top_p(device, 64, registry)
-    assert not calls
+    kernel = configure_top_k_top_p(device, 64, registry)
     logits = torch.arange(64, dtype=torch.float32, device=device).unsqueeze(0)
     k = torch.tensor([50], dtype=torch.int32, device=device)
     p = torch.tensor([0.9], device=device)
-    assert try_apply_top_k_top_p(logits, k, p) is not None
-    assert calls == [(True, True)]
+    states.apply_top_k_top_p(logits, k, p)
+    assert launched_modes == [(True, True)]
+    assert set(kernel.get_warmup_keys()) == {(False, True), (True, False)}
     registry.warmup()
     registry.warmup()
-    assert sorted(calls) == [(False, True), (True, False), (True, True)]
+    assert launched_modes == [(True, True)]
+    assert not kernel.get_warmup_keys()
 
-    # A different aligned vocabulary must not trigger an unseen specialization.
-    other = torch.empty((1, 128), device=device)
-    assert try_apply_top_k_top_p(other, k, p) is None
+    def unexpected_build(*args, **kwargs):
+        pytest.fail("Unexpected first-request compilation or TVM host export")
+
+    from tilelang import tvm
+
+    monkeypatch.setattr(kernel.jit, "compile", unexpected_build)
+    monkeypatch.setattr(tvm.runtime.Executable, "export_library", unexpected_build)
+    for top_k, top_p in ((k, None), (None, p), (k, p)):
+        actual = states.apply_top_k_top_p(logits, top_k, top_p)
+        torch.testing.assert_close(actual.cpu(), _cann_baseline(logits, top_k, top_p).cpu(), rtol=0, atol=0)
+    assert launched_modes[1:] == [(False, True), (True, False), (True, True)]
+    assert try_apply_top_k_top_p(torch.empty((1, 128), device=device), k, p) is None
     configure_top_k_top_p(device, 65, registry)
     assert try_apply_top_k_top_p(logits, k, p) is None
-    assert len(calls) == 3
+
+
+@torch.inference_mode()
+def test_registered_top_k_top_p_graph_replay(launched_modes):
+    """Capture the V2 sampling entry registered by the E2E platform hook."""
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    configure_top_k_top_p(device, 64)
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        # Keep both cutoffs away from probability boundaries for exact comparison.
+        rows = 16
+        logits = (torch.arange(64, dtype=torch.float32) * 0.25).repeat(rows, 1).to(device)
+        for has_p, has_k in ((False, True), (True, False), (True, True)):
+            k = torch.full((rows,), 3, dtype=torch.int32, device=device) if has_k else None
+            p = torch.full((rows,), 0.52, dtype=torch.float32, device=device) if has_p else None
+            first = (logits, k, p)
+            second = (
+                -logits,
+                torch.full_like(k, 8) if k is not None else None,
+                torch.full_like(p, 0.88) if p is not None else None,
+            )
+            expected = [_cann_baseline(*args).cpu() for args in (first, second)]
+            assert not torch.equal(expected[0].isfinite(), expected[1].isfinite())
+
+            inputs = tuple(t.clone() if t is not None else None for t in first)
+            # Compile and launch this mode on real inputs outside capture.
+            launched_modes.clear()
+            eager = states.apply_top_k_top_p(*inputs)
+            assert launched_modes == [(has_p, has_k)]
+            torch.testing.assert_close(eager.cpu(), expected[0], rtol=0, atol=0)
+
+            graph = torch.npu.NPUGraph()
+            launched_modes.clear()
+            stream.synchronize()
+            with torch.npu.graph(graph, stream=stream):
+                output = states.apply_top_k_top_p(*inputs)
+            assert launched_modes == [(has_p, has_k)], "V2 did not capture the intended TileLang mode"
+            addresses = [t.data_ptr() for t in (*inputs, output) if t is not None]
+            for args, reference in ((first, expected[0]), (second, expected[1]), (first, expected[0])):
+                for dst, src in zip(inputs, args):
+                    if dst is not None:
+                        dst.copy_(src)
+                output.fill_(float("nan"))
+                graph.replay()
+                stream.synchronize()
+                assert [t.data_ptr() for t in (*inputs, output) if t is not None] == addresses
+                torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
+            assert launched_modes == [(has_p, has_k)]
 
 
 @pytest.mark.parametrize("vocab_size", [64, 320])

@@ -14,12 +14,28 @@ import torch
 
 import vllm_ascend.worker.v2.sample.apply_top_k_top_p as topk_topp_impl_module
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.tilelang import top_k_top_p_sampler as sampler
 from vllm_ascend.triton_kernel_overrides import _TOP_K_TOP_P_TARGET, TRITON_KERNEL_OVERRIDES
 
 
 def _disable_npu_top_k_top_p(monkeypatch):
     """Route the default branch to the reference implementation on CPU."""
     monkeypatch.setattr(topk_topp_impl_module, "_USE_NPU_TOP_K_TOP_P", False)
+
+
+@pytest.mark.parametrize("mask_value", [float("-inf"), -100.0])
+def test_topk_topp_empty_batch_skips_backends(monkeypatch, mask_value):
+    monkeypatch.setattr(topk_topp_impl_module, "HAS_TILELANG", True)
+    monkeypatch.setattr(topk_topp_impl_module, "_USE_NPU_TOP_K_TOP_P", True)
+    unexpected = Mock(side_effect=AssertionError("empty batch reached a sampling backend"))
+    monkeypatch.setattr(sampler, "try_apply_top_k_top_p", unexpected)
+    monkeypatch.setattr(topk_topp_impl_module, "_apply_top_k_top_p_npu", unexpected)
+    monkeypatch.setattr(topk_topp_impl_module, "apply_top_k_top_p_pytorch", unexpected)
+    impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
+    logits = torch.empty(0, 64)
+    k = torch.empty(0, dtype=torch.int32)
+    p = torch.empty(0)
+    assert impl(logits, k, p, mask_value=mask_value) is logits
 
 
 def test_topk_topp_custom_mask_value_no_topk_no_topp_returns_logits(monkeypatch):
@@ -73,14 +89,60 @@ def test_topk_topp_custom_mask_value_kept_vs_masked_input_neginf(monkeypatch):
 
 def test_topk_topp_custom_mask_value_top_p_masks_input_neginf(monkeypatch):
     _disable_npu_top_k_top_p(monkeypatch)
-    # Top-p alone: the sentinel standing in for the input -inf carries
-    # zero probability, so the filter masks it like any other tail
-    # token and it takes the fill value; only the top logit survives.
-    logits = torch.tensor([[4.0, 1.0, float("-inf"), 3.0]])
-    p = torch.tensor([0.5], dtype=torch.float32)
+    # A masked -inf takes the fill value on a valid row. A row with
+    # no valid token must never gain a finite logit.
+    neginf = float("-inf")
+    logits = torch.tensor([[4.0, 1.0, neginf, 3.0], [neginf] * 4, [4.0, 1.0, 2.0, 3.0]])
+    original = logits.clone()
+    p = torch.full((3,), 0.5)
     impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
-    out = impl(logits.clone(), None, p, mask_value=-100.0)
-    assert out.tolist() == [[4.0, -100.0, -100.0, -100.0]]
+    out = impl(logits, None, p, mask_value=-100.0)
+    filtered = [4.0, -100.0, -100.0, -100.0]
+    assert out.tolist() == [filtered, [neginf] * 4, filtered]
+    assert torch.equal(logits, original)
+
+
+def test_topk_topp_registered_entry_returns_tilelang_result(monkeypatch):
+    monkeypatch.setattr(topk_topp_impl_module, "HAS_TILELANG", True)
+    monkeypatch.setattr(topk_topp_impl_module, "_USE_NPU_TOP_K_TOP_P", True)
+    logits = torch.arange(64, dtype=torch.float32).unsqueeze(0)
+    p = torch.tensor([0.95])
+    tilelang = Mock(return_value=logits.masked_fill(logits < 61, float("-inf")))
+    npu = Mock()
+    monkeypatch.setattr(sampler, "try_apply_top_k_top_p", tilelang)
+    monkeypatch.setattr(topk_topp_impl_module, "_apply_top_k_top_p_npu", npu)
+    impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
+    assert impl(logits, None, p) is tilelang.return_value
+    tilelang.assert_called_once_with(logits, None, p)
+    npu.assert_not_called()
+
+
+@pytest.mark.parametrize("wide_k", [True, False], ids=["int64-k", "fp16-logits-fp32-p"])
+def test_topk_topp_incompatible_npu_dtypes_preserve_inputs(monkeypatch, wide_k):
+    monkeypatch.setattr(topk_topp_impl_module, "HAS_TILELANG", True)
+    kernel = Mock(vocab_size=4)
+    monkeypatch.setattr(sampler.TopKTopPKernel, "_by_device", {torch.device("cpu"): kernel})
+    monkeypatch.setattr(topk_topp_impl_module, "_USE_NPU_TOP_K_TOP_P", True)
+    native = Mock(side_effect=AssertionError("incompatible dtypes reached CANN"))
+    monkeypatch.setattr(topk_topp_impl_module.torch_npu, "npu_top_k_top_p", native)
+    neginf = float("-inf")
+    if wide_k:
+        # Narrowing the last k to INT32 would wrap it to 1 and drop valid tokens.
+        logits = torch.tensor([[4.0, 1.0, 3.0, 2.0]]).repeat(3, 1)
+        k, p = torch.tensor([2, 0, 2**32 + 1], dtype=torch.int64), None
+        expected = [[4.0, neginf, 3.0, neginf], [4.0, 1.0, 3.0, 2.0], [4.0, 1.0, 3.0, 2.0]]
+    else:
+        # Rounding p to FP16 gives 0.5, which would discard one of the two tied maxima.
+        logits = torch.tensor([[0.0, -20.0, 0.0, -20.0]], dtype=torch.float16)
+        k, p = None, torch.tensor([0.5001], dtype=torch.float32)
+        expected = [[0.0, neginf, 0.0, neginf]]
+    original = logits.clone()
+    impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
+    out = impl(logits, k, p)
+    kernel.run.assert_not_called()
+    assert out.dtype == logits.dtype
+    assert out.tolist() == expected
+    assert torch.equal(logits, original)
 
 
 def test_topk_topp_default_mask_value_forwards_to_npu_operator(monkeypatch):
@@ -113,7 +175,7 @@ def test_topk_topp_default_mask_value_masks_with_neg_inf(monkeypatch):
     "device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5, AscendDeviceType._310P, None]
 )
 def test_top_k_top_p_capability_dispatch(device_type, monkeypatch):
-    """Only A5 tries TileLang before falling back to the native NPU backend.
+    """Only A5 can register a TileLang kernel. Without one, preserve the native fallback.
 
     Loaded through an isolated module copy so the implementation already
     imported by other tests in this process is not changed.
@@ -138,9 +200,13 @@ def test_top_k_top_p_capability_dispatch(device_type, monkeypatch):
     ):
         spec.loader.exec_module(module)
 
-    # Simulate an unsupported shape and verify that the native fallback still runs.
-    fake_tilelang = Mock(return_value=None)
-    monkeypatch.setattr(module, "_apply_top_k_top_p_tilelang", fake_tilelang)
+    monkeypatch.setattr(sampler, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(sampler, "HAS_TILELANG", True)
+    monkeypatch.setattr(sampler, "HAS_TRITON", True)
+    monkeypatch.setattr(sampler, "find_spec", lambda _: object())
+    monkeypatch.setattr(sampler.TopKTopPKernel, "_by_device", {})
+    with patch("vllm_ascend.triton_kernel_overrides.kernels_registered", return_value=True):
+        assert sampler._sampling_enabled() is (device_type == AscendDeviceType.A5)
     fake_npu = Mock()
     fake_pytorch = Mock()
     monkeypatch.setattr(module, "_apply_top_k_top_p_npu", fake_npu)
@@ -148,10 +214,6 @@ def test_top_k_top_p_capability_dispatch(device_type, monkeypatch):
 
     module.apply_top_k_top_p(torch.zeros(2, 8), torch.tensor([4, 4]), None)
 
-    if device_type == AscendDeviceType.A5:
-        fake_tilelang.assert_called_once()
-    else:
-        fake_tilelang.assert_not_called()
     if device_type is None:
         fake_pytorch.assert_called_once()
         fake_npu.assert_not_called()

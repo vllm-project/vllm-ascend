@@ -82,19 +82,19 @@ def inclusive_scan(dtype: Any, buf_ub: T.Buffer, n_aligned: T.int32) -> None:
         carry_vec[0] = T.simd.vdupv(scan_vecs[SCAN_STEPS], mask, "POS_HIGHEST")
 
 
-@tilelang.jit(
-    target="ascend",
-    pass_configs={
-        tilelang.PassConfigKey.TIR_DISABLE_VECTORIZE: True,
-        tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
-    },
-)
-def top_k_top_p_tl(
-    vocab_size: int,
-    has_top_p: bool = True,
-    has_top_k: bool = True,
-    top_k_dtype: str = "int32",
-) -> Any:
+def make_top_k_top_p_jit():
+    """Give each worker its own lazy factory and native call cache."""
+    return tilelang.jit(
+        target="ascend",
+        execution_backend="tvm_ffi",
+        pass_configs={
+            tilelang.PassConfigKey.TIR_DISABLE_VECTORIZE: True,
+            tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
+        },
+    )(_build_top_k_top_p)
+
+
+def _build_top_k_top_p(vocab_size: int, has_top_p: bool, has_top_k: bool) -> Any:
     """Apply vLLM top-k followed by renormalized top-p without sorting.
 
     Top-k uses an exact FP32-logit bit search and keeps every boundary tie.
@@ -102,7 +102,6 @@ def top_k_top_p_tl(
     The discard budget is (1 - p) * sum(top-k weights).
     A deterministic high-token-ID suffix resolves a top-p boundary tie.
     """
-    assert top_k_dtype in ("int32", "int64")
     assert vocab_size >= VECTOR_WIDTH and vocab_size % VECTOR_WIDTH == 0
 
     num_rows = T.dynamic("num_rows")
@@ -383,7 +382,7 @@ def top_k_top_p_tl(
             T.float32,
         ),
         top_p: T.StridedTensor((num_rows,), (p_stride,), T.float32),
-        top_k: T.StridedTensor((num_rows,), (k_stride,), top_k_dtype),
+        top_k: T.StridedTensor((num_rows,), (k_stride,), T.int32),
         output: T.StridedTensor((num_rows, vocab_size), (output_stride, 1), T.float32),
     ) -> None:
         with T.Kernel(num_rows) as row:
@@ -405,7 +404,7 @@ def top_k_top_p_tl(
 
             neg_inf = T.float32(float("-inf"))
             requested_top_p = T.alloc_var(T.float32, 1.0)
-            requested_top_k = T.alloc_var(top_k_dtype, vocab_size)
+            requested_top_k = T.alloc_var(T.int32, vocab_size)
             if has_top_p:
                 requested_top_p = top_p[row]
             if has_top_k:
@@ -513,7 +512,7 @@ def top_k_top_p_tl(
                 if requested_top_k == 1:
                     top_k_thresholds_ub[0] = stats_ub[0]
                 elif top_k_active:
-                    row_k = T.cast(requested_top_k, T.int32)
+                    row_k = requested_top_k
                     use_candidates = T.alloc_var(T.bool, False)
                     if CACHE_K:
                         with T.SimdVF():
