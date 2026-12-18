@@ -384,7 +384,9 @@ vLLM Ascend revision.
 
     Prefill enables EPLB with the `stair` policy and 16 redundant experts across
     the EP group. The `100`-step load window and `200`-step rearrangement interval
-    suit short benchmarks.
+    suit short benchmarks. For production, set `window_size` to `1000` and
+    `step_interval` to `3000` as recommended in the
+    [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
 
     `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
     preparation (hash calculation, table lookups, and DP/TP exchanges) with
@@ -392,7 +394,9 @@ vLLM Ascend revision.
 
     Prefill and Decode form separate DP groups on different servers, so both
     can use RPC port `12321`. Within each group, all ranks must use the same
-    DP master IP and RPC port.
+    DP master IP and RPC port. In the DP8 examples, `--dp-size-local 8` tells
+    the launcher to start eight child processes on each node. Each child runs
+    one local DP rank, so its template sets `--data-parallel-size-local 1`.
 
     ##### Prepare the 950DT DP Launcher
 
@@ -559,6 +563,11 @@ vLLM Ascend revision.
     launcher runs in the foreground; keep its terminal open.
 
     ##### Start the 950DT Decode Node
+
+    The recompute scheduler does not support bounded replay, so Decode uses
+    `--no-swa-bounded-replay`. Set `max_decode_cudagraph_capture_requests` to
+    `86` to match `--max-num-seqs 86` so graph capture covers the largest
+    scheduled Decode batch.
 
     On Decode, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
     `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` for the
