@@ -342,6 +342,7 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         self.base_layer = base_layer
         _assert_ascend_moe_lora_supported(base_layer)
         self.moe_config = base_layer.moe_config
+        self._validate_expert_placement()
         # Match upstream FusedMoEWithLoRA: EP collapses the MoE TP dimension
         # to one and shards experts across the original TP group.  Using the
         # global TP rank/size here would incorrectly TP-slice every local
@@ -366,6 +367,26 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         shared_experts = getattr(base_layer, "_shared_experts", None)
         if shared_experts is not None:
             self._shared_experts = shared_experts
+
+    def _validate_expert_placement(self) -> None:
+        # Match upstream FusedMoEWithLoRA._ep_check for expert placement while
+        # skipping its GPU-only all2all_backend assertion: Ascend uses its own
+        # MoECommType.ALLTOALL path and defaults all2all_backend to
+        # "flashinfer_all2allv" when FlashComm1 is disabled.
+        if self.use_ep:
+            placement = self.base_layer.expert_placement_strategy
+            # Current MoE LoRA weight loading assumes each EP rank owns a
+            # contiguous range of global experts, which only holds under linear
+            # placement.
+            if placement != "linear":
+                raise ValueError(
+                    "Fused MoE LoRA with EP requires linear expert placement: "
+                    "adapter loading assumes a contiguous range of experts "
+                    f"on each rank, got '{placement}'. "
+                    "Set expert_placement_strategy='linear' "
+                    "(--expert-placement-strategy linear) to use MoE LoRA "
+                    "with expert parallelism."
+                )
 
     def _build_lora_context(self):
         lora_context = super()._build_lora_context()

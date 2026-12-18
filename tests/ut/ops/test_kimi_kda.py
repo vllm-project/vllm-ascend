@@ -124,32 +124,46 @@ class _RecordingStreamSwitch:
         self.trace.append(f"exit:{self.stream.name}")
 
 
-def test_kda_output_norm_uses_checkpoint_epsilon():
+def _make_kda_attention(*, replay_ssm: bool):
     def fake_upstream_init(attention, _config, _vllm_config, _prefix):
         nn.Module.__init__(attention)
-        attention.recoverssm_records = None
+        attention.recoverssm_records = object() if replay_ssm else None
+        attention.local_num_heads = 1
+        attention.head_dim = 128
+        attention.spec_query_len = 4
         attention.o_norm = SimpleNamespace(eps=1e-5)
         attention.conv_size = 4
-        attention.local_projection_size = 2
+        attention.local_projection_size = 128
         attention.model_config = SimpleNamespace(dtype=torch.bfloat16)
         attention.conv1d = nn.Module()
-        attention.conv1d.weight = nn.Parameter(torch.empty(6, 1, 4))
+        attention.conv1d.weight = nn.Parameter(torch.empty(384, 1, 4))
         attention.conv1d.quant_method = SimpleNamespace(process_weights_after_loading=lambda: None)
 
     config = SimpleNamespace(rms_norm_eps=1e-6)
     vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
         model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
             multimodal_config=None,
             enable_prompt_embeds=False,
-        )
+        ),
     )
     with patch(
         "vllm_ascend.ops.kimi_kda.KimiK3DeltaAttention.__init__",
         new=fake_upstream_init,
     ):
-        attention = AscendKimiK3DeltaAttention(config, vllm_config)
+        return AscendKimiK3DeltaAttention(config, vllm_config)
 
-    assert attention.o_norm.eps == config.rms_norm_eps
+
+def test_kda_output_norm_uses_checkpoint_epsilon():
+    attention = _make_kda_attention(replay_ssm=False)
+    assert attention.o_norm.eps == 1e-6
+
+
+def test_kda_replay_preserves_fp32_verify_records():
+    records = _make_kda_attention(replay_ssm=True).recoverssm_records
+    assert records.decay_cache.dtype == torch.float32
+    assert records.normalized_key_cache.dtype == torch.float32
 
 
 def test_prepare_beta_slices_and_applies_sigmoid_in_fp32():
