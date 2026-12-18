@@ -125,12 +125,6 @@ msgid ""
 msgstr "请为目标硬件使用 Qwen4 专用的 0-day 容器镜像，而不要使用较早的商用发布标签。本指南中的部署已通过以下软件栈验证："
 
 msgid ""
-"| Hardware | Image Tag | Ascend HDK | CANN version | torch_npu version | "
-"vLLM | vLLM-Ascend version |"
-msgstr ""
-"| 硬件 | 镜像标签 | Ascend HDK | CANN 版本 | torch_npu 版本 | vLLM | vLLM-Ascend 版本 |"
-
-msgid ""
 "| A2 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` | 26.2.RC1 | CANN "
 "9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |"
 msgstr ""
@@ -151,13 +145,6 @@ msgid ""
 msgstr ""
 "| 950DT系列产品 | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5` | 25.6.RC3.1 | "
 "CANN 9.3.0 | 2.10.0.post7 | v0.34.0（`65ada0c4`） | 基于 v0.34.0rc1 |"
-
-msgid ""
-"Refer to [using docker](../../getting_started/installation.md#installation-"
-"prebuilt-image) for additional container options."
-msgstr ""
-"其他容器选项请参见[使用 Docker](../../getting_started/installation.md#installation-"
-"prebuilt-image)。"
 
 msgid ""
 "Run Docker on the host. `IMAGE` selects the validated 0-day image; `NAME` is"
@@ -228,10 +215,6 @@ msgstr "## 5 在线服务部署 {: #5-online-service-deployment }"
 msgid "### 5.1 Single-Node Online Deployment"
 msgstr "### 5.1 单节点在线部署"
 
-msgid ""
-"Prefill and decode run in the same service. Select the hardware tab below."
-msgstr "Prefill 和 Decode 运行在同一个服务中。请在下方选择对应的硬件标签页。"
-
 msgid "Before starting:"
 msgstr "启动前："
 
@@ -261,13 +244,6 @@ msgstr "本 W4A8 部署采用 TP2 × DP1，最大上下文长度为 1048576 个 
 
 msgid "**Key parameters:**"
 msgstr "**关键参数：**"
-
-msgid ""
-"- TP2 × DP1 uses two devices (`0,1`) with a native `1048576`-token context length and up to `32` concurrent sequences.\n"
-"    - Enables prefix caching, `FULL_DECODE_ONLY` graph capture, three-token MTP, Engram CPU offload (`dp_shared_memory=false`), CPU binding, shared expert DP, and shared expert multistream overlap."
-msgstr ""
-"- TP2 × DP1 使用两个设备（`0,1`），原生上下文长度为 `1048576` 个 token，最多支持 `32` 个并发序列。\n"
-"    - 启用前缀缓存、`FULL_DECODE_ONLY` 图捕获、三 token MTP、Engram CPU 卸载（`dp_shared_memory=false`）、CPU 绑核、共享专家 DP 以及共享专家多流重叠。"
 
 msgid ""
 "This W4A8 colocated deployment uses one A3 physical card (two visible dies "
@@ -328,16 +304,6 @@ msgstr "响应中应列出已配置的模型名称。启动完成后，请使用
 
 msgid "### 5.2 Basic PD Separation Deployment"
 msgstr "### 5.2 基础 PD 分离部署"
-
-msgid ""
-"Prepare the runtime from Section 4 and follow the [Mooncake installation "
-"guide](../features/pd_disaggregation_mooncake_single_node.md#install-"
-"mooncake). Run Prefill and Decode commands in separate terminals, then start"
-" the proxy after both APIs are ready."
-msgstr ""
-"参照第 4 节准备运行时，并按照 [Mooncake "
-"安装指南](../features/pd_disaggregation_mooncake_single_node.md#install-"
-"mooncake)进行操作。在各自的终端中运行 Prefill 和 Decode 命令，待两个 API 均就绪后再启动代理。"
 
 msgid "| Parameter | Prefill | Decode |"
 msgstr "| 参数 | Prefill | Decode |"
@@ -413,17 +379,6 @@ msgstr "在启动代理之前，请确认两个 API 都列出 `Qwen4-35B-A3B-W4A
 
 msgid "**A2 series key parameters:**"
 msgstr "**A2 系列关键参数：**"
-
-msgid ""
-"- Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.\n"
-"- Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode uses `FULL_DECODE_ONLY`.\n"
-"- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{\"image\":{\"count\":1,\"width\":448,\"height\":448},\"video\":0}'` (validated for text and single `448×448` image inputs per prompt).\n"
-"- Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`."
-msgstr ""
-"- Prefill（`0,1`）与 Decode（`2,3`）各自运行 TP2 × PP1 × DP1，并启用 `--enable-expert-parallel`、`--block-size 1024`、`--max-model-len 1048576`、`--max-num-seqs 64` 和 `--max-num-batched-tokens 8192`。\n"
-"- Prefill 使用 `--enforce-eager`、`--enable-chunked-prefill` 和 `--enable-prefix-caching`；Decode 使用 `FULL_DECODE_ONLY`。\n"
-"- 两个角色均启用 Model Runner V2、Engram CPU 卸载（`dp_shared_memory=false`）、三 token MTP、共享专家多流重叠以及 `enable_fused_mc2=0`，并使用各自独立的 HCCL socket 范围（`63000-63099` / `63100-63199`）和缓冲区大小（`512` / `768`）。两个角色均设置 `--limit-mm-per-prompt '{\"image\":{\"count\":1,\"width\":448,\"height\":448},\"video\":0}'`（已验证支持文本输入以及每个提示单个 `448×448` 图像输入）。\n"
-"- Mooncake 通过 `MooncakeConnectorV2` 连接 Prefill（`kv_producer`，端口 `33610`）与 Decode（`kv_consumer`，端口 `33630`）。"
 
 msgid "**A3 series key parameters:**"
 msgstr "**A3 系列关键参数：**"
@@ -579,14 +534,6 @@ msgstr ""
 "None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-"
 "cache-retention-interval)。请检查 HBM 使用情况，因为保留更多检查点会增加缓存占用。"
 
-msgid "#### 9.2.1 Tool-Assisted Tuning with msmodeling"
-msgstr "#### 9.2.1 使用 msmodeling 进行工具辅助调优"
-
-msgid ""
-"MindStudio-Modeling (msmodeling) tunes serving and benchmark parameters "
-"using measured results and its knowledge base."
-msgstr "MindStudio-Modeling（msmodeling）利用实测结果及其知识库来调优服务参数和基准测试参数。"
-
 msgid ""
 "For instructions, see [Optix-for-PD-"
 "disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md)."
@@ -596,16 +543,6 @@ msgstr ""
 
 msgid "### 9.3 Model Runner V2 Decode Submission"
 msgstr "### 9.3 Model Runner V2 的 Decode 提交"
-
-msgid ""
-"Model Runner V2 automatically reduces CPU synchronization during decode when"
-" the target and MTP attention implementations support it; no extra "
-"configuration switch is required. Exact token counts and state remain on the"
-" device. Unsupported configurations retain exact CPU synchronization; "
-"runtime compatibility checks select the behavior."
-msgstr ""
-"当目标模型与 MTP 的注意力实现支持时，Model Runner V2 会在解码过程中自动减少 CPU 同步；无需额外的配置开关。精确的 token "
-"计数与状态保留在设备上。不支持的配置仍保持精确的 CPU 同步；具体行为由运行时兼容性检查决定。"
 
 msgid "## 10 FAQ"
 msgstr "## 10 常见问题"
@@ -630,12 +567,7 @@ msgstr ""
 "%}"
 
 msgid "    | TP × PP × DP | 1 × 2 × 1 | 1 × 1 × 2 |"
-msgstr "    | TP × PP × DP | 1 × 2 × 1 | 1 × 1 × 2 |"
-
-msgid ""
-"### Container Start Fails with a GLIBC Version Error {: #docker-runtime-"
-"glibc-faq }"
-msgstr "### 容器启动失败并报 GLIBC 版本错误 {: #docker-runtime-glibc-faq }"
+msgstr "    | 并行配置（TP × PP × DP） | 1 × 2 × 1 | 1 × 1 × 2 |"
 
 msgid ""
 "{% include "
@@ -654,3 +586,230 @@ msgstr ""
 "- Prefill 使用 `--enforce-eager`、`--enable-chunked-prefill` 和 `--enable-prefix-caching`；Decode 禁用前缀缓存，并使用 `FULL_DECODE_ONLY` 和 `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32]`。\n"
 "- 两种角色均启用 Model Runner V2、Engram CPU 卸载（Prefill 使用 `dp_shared_memory=false`，Decode 使用 `true`）、三 token MTP 以及共享专家多流重叠。两者均设置 `enable_shared_expert_dp=true` 和 `enable_fused_mc2=0`，并使用独立的 HCCL socket 范围（`63000-63099` / `63100-63199`）和缓冲区大小（`512` / `768`）。两种角色均设置 `--limit-mm-per-prompt '{\"image\":{\"count\":1,\"width\":448,\"height\":448},\"video\":0}'`（已验证适用于文本输入以及每个 prompt 的单张 `448×448` 图像输入）。\n"
 "- Mooncake 通过 `MooncakeConnectorV2` 连接 Prefill（`kv_producer`，端口 `33610`）和 Decode（`kv_consumer`，端口 `33630`）。"
+
+msgid ""
+"| Hardware | Image Tag | Ascend HDK | CANN version | TorchNPU version | vLLM"
+" | vLLM-Ascend version |"
+msgstr ""
+"| 硬件 | 镜像标签 | 昇腾 HDK | CANN 版本 | TorchNPU 版本 | vLLM | vLLM-Ascend 版本 |"
+
+msgid ""
+"Refer to [using Docker](../../getting_started/installation.md#installation-"
+"prebuilt-image) for additional container options."
+msgstr ""
+"有关更多容器选项，请参阅[使用 Docker](../../getting_started/installation.md#installation-"
+"prebuilt-image)。"
+
+msgid ""
+"Prefill and Decode run in the same service. Select the hardware tab below."
+msgstr "Prefill 和 Decode 运行在同一个服务中。请在下方选择对应的硬件标签页。"
+
+msgid ""
+"- TP2 × DP1 uses two devices (`0,1`) with a native `1048576`-token context length and up to `32` concurrent sequences.\n"
+"    - Enables prefix caching, `FULL_DECODE_ONLY` graph capture, three-token MTP, Engram CPU offload (`dp_shared_memory=false`), CPU binding, and shared expert DP. Shared expert multistream overlap is left disabled on A2 series."
+msgstr ""
+"- TP2 × DP1 使用两个设备（`0,1`），原生上下文长度为 `1048576` 个 token，最多支持 `32` 个并发序列。\n"
+"    - 启用前缀缓存、`FULL_DECODE_ONLY` 图捕获、三 token MTP、Engram CPU 卸载（`dp_shared_memory=false`）、CPU 绑定以及共享专家 DP。A2 系列上共享专家多流重叠保持禁用。"
+
+msgid ""
+"Prepare the runtime from Section 4 and follow the [Mooncake installation "
+"guide](../features/pd_disaggregation_mooncake_single_node.md). Run Prefill "
+"and Decode commands in separate terminals, then start the proxy after both "
+"APIs are ready."
+msgstr ""
+"按照第 4 节准备运行时，并参照 [Mooncake "
+"安装指南](../features/pd_disaggregation_mooncake_single_node.md) "
+"进行操作。在不同的终端中分别运行 Prefill 和 Decode 命令，待两个 API 均就绪后启动代理。"
+
+msgid ""
+"- Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.\n"
+"- Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode uses `FULL_DECODE_ONLY`.\n"
+"- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, and `enable_fused_mc2=0` (shared expert multistream overlap is left disabled on A2 series), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{\"image\":{\"count\":1,\"width\":448,\"height\":448},\"video\":0}'` (validated for text and single `448×448` image inputs per prompt).\n"
+"- Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`."
+msgstr ""
+"- Prefill（`0,1`）和 Decode（`2,3`）均以 TP2 × PP1 × DP1 运行，并设置 `--enable-expert-parallel`、`--block-size 1024`、`--max-model-len 1048576`、`--max-num-seqs 64` 和 `--max-num-batched-tokens 8192`。\n"
+"- Prefill 使用 `--enforce-eager`、`--enable-chunked-prefill` 和 `--enable-prefix-caching`；Decode 使用 `FULL_DECODE_ONLY`。\n"
+"- 两个角色均启用 Model Runner V2、Engram CPU 卸载（`dp_shared_memory=false`）、三 token MTP 以及 `enable_fused_mc2=0`（A2 系列上共享专家多流重叠保持禁用），并使用各自独立的 HCCL socket 范围（`63000-63099` / `63100-63199`）和缓冲区大小（`512` / `768`）。两个角色均设置 `--limit-mm-per-prompt '{\"image\":{\"count\":1,\"width\":448,\"height\":448},\"video\":0}'`（已验证适用于文本输入以及每个 prompt 单张 `448×448` 图像输入）。\n"
+"- Mooncake 通过 `MooncakeConnectorV2` 连接 Prefill（`kv_producer`，端口 `33610`）和 Decode（`kv_consumer`，端口 `33630`）。"
+
+msgid "#### 9.2.1 Tool-Assisted Tuning with msModeling"
+msgstr "#### 9.2.1 使用 msModeling 进行工具辅助调优"
+
+msgid ""
+"MindStudio-Modeling (msModeling) tunes serving and benchmark parameters "
+"using measured results and its knowledge base."
+msgstr "MindStudio-Modeling（msModeling）利用实测结果及其知识库来调优服务参数和基准测试参数。"
+
+msgid ""
+"Model Runner V2 automatically reduces CPU synchronization during decode when"
+" the target and MTP attention implementations support it; no extra "
+"configuration switch is required. Exact token counts and state remain on the"
+" device. However, unsupported configurations retain exact CPU "
+"synchronization; runtime compatibility checks select the behavior."
+msgstr ""
+"当目标模型和 MTP 的注意力实现支持时，Model Runner V2 会在 decode 期间自动减少 CPU 同步，无需额外的配置开关。精确的 "
+"token 计数和状态仍保留在设备上。不过，不受支持的配置仍会保留精确的 CPU 同步；具体行为由运行时兼容性检查决定。"
+
+msgid ""
+"### Container Start Fails with a Glibc Version Error {: #docker-runtime-"
+"glibc-faq }"
+msgstr "### 容器启动因 Glibc 版本错误而失败 {: #docker-runtime-glibc-faq }"
+
+msgid "| `Qwen4-35B-A3B-w4a8c8` (quantized version) | A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8) |"
+msgstr "| `Qwen4-35B-A3B-w4a8c8`（量化版本） | A3 系列 | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8) |"
+
+msgid "| `Qwen4-35B-A3B-w4a8c8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp) |"
+msgstr "| `Qwen4-35B-A3B-w4a8c8-mxfp`（量化版本） | 950DT系列产品 | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp) |"
+
+msgid "When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only."
+msgstr "使用 ModelScope 时，请勿设置 `VLLM_USE_FASTOKENS`。如果不使用 ModelScope，仅在 Prefill 端的终端中，在 `vllm serve` 前添加 `export VLLM_USE_FASTOKENS=1`。"
+
+msgid "=== \"A3 series (W4A8)\""
+msgstr "=== \"A3系列 (W4A8)\""
+
+msgid "=== \"950DT products (W4A8-MXFP)\""
+msgstr "=== \"950DT系列产品 (W4A8-MXFP)\""
+
+msgid "**A3 series key parameters (W4A8):**"
+msgstr "**A3系列关键参数 (W4A8)：**"
+
+msgid "**950DT products key parameters (W4A8-MXFP):**"
+msgstr "**950DT系列产品关键参数 (W4A8-MXFP)：**"
+
+msgid "| Setting | Prefill | Decode |"
+msgstr "| 配置项 | Prefill | Decode |"
+
+msgid "| Visible devices | 0,1 | 2,3 |"
+msgstr "| 可见设备 | 0,1 | 2,3 |"
+
+msgid "| API port | 18347 | 18348 |"
+msgstr "| API 端口 | 18347 | 18348 |"
+
+msgid "| DP RPC port | 19345 | 19346 |"
+msgstr "| DP RPC 端口 | 19345 | 19346 |"
+
+msgid "| Master port | 29450 | 29460 |"
+msgstr "| Master 端口 | 29450 | 29460 |"
+
+msgid "| Mooncake KV port | 33470 | 33480 |"
+msgstr "| Mooncake KV 端口 | 33470 | 33480 |"
+
+msgid "| Maximum context / sequences / batched tokens | 135168 / 64 / 8192 | 135168 / 64 / 8192 |"
+msgstr "| 最大上下文长度 / 最大序列数 / 每批最大 token 数 | 135168 / 64 / 8192 | 135168 / 64 / 8192 |"
+
+msgid "| Devices | 2 | 3 |"
+msgstr "| 设备 | 2 | 3 |"
+
+msgid "| Parallelism | TP1 × DP1 | TP1 × DP1 |"
+msgstr "| 并行策略 | TP1 × DP1 | TP1 × DP1 |"
+
+msgid "| API ports | 8111 | 8112 |"
+msgstr "| API 端口 | 8111 | 8112 |"
+
+msgid "| Maximum context / sequences / batched tokens | 143360 / 128 / 8192 | 143360 / 128 / 8192 |"
+msgstr "| 最大上下文长度 / 最大序列数 / 每批最大 token 数 | 143360 / 128 / 8192 | 143360 / 128 / 8192 |"
+
+msgid "Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8c8`. Both roles use three MTP draft tokens, BF16 SSM states and direct MooncakeConnectorV2 transfer. The APIs and proxy listen on loopback. Run the commands in separate terminals in the same container."
+msgstr "两端均加载 `Eco-Tech/Qwen4-35B-A3B-w4a8c8`，使用 3 个 MTP 草稿 token 和 BF16 SSM 状态，通过 MooncakeConnectorV2 直传 KV。API 和代理服务均监听本机回环地址。请在同一容器的不同终端中分别运行各条命令。"
+
+msgid "Run this block in both serving terminals. Set the host communication IP and its network interface. If the container entrypoint has already initialized CANN and ATB, skip the two `source` lines. Use the Python environment containing vLLM, vLLM Ascend, the custom operators and Mooncake."
+msgstr "在两个服务终端中分别执行以下命令，设置主机通信 IP 和对应网卡。若容器入口已初始化 CANN 和 ATB，可跳过两行 `source` 命令。请使用已安装 vLLM、vLLM Ascend、自定义算子和 Mooncake 的 Python 环境。"
+
+msgid "Once both health checks return HTTP 200, start the proxy from the vLLM Ascend repository root."
+msgstr "两端健康检查均返回 HTTP 200 后，在 vLLM Ascend 仓库根目录启动代理服务。"
+
+msgid "Verify the PD path in a separate terminal."
+msgstr "在另一个终端中验证 PD 分离服务。"
+
+msgid "This single-host example uses a Qwen4-35B-A3B W4A8C8 checkpoint, MXFP8 KV cache, BF16 SSM states, and two MTP draft tokens. MooncakeConnectorV2 transfers KV directly between roles. MindIE Coordinator routes requests on port `8110`."
+msgstr "本单机示例使用 Qwen4-35B-A3B W4A8C8 权重、MXFP8 KV 缓存、BF16 SSM 状态和 2 个 MTP 草稿 token。两端通过 MooncakeConnectorV2 直传 KV。MindIE Coordinator 在端口 `8110` 上接收并转发请求。"
+
+msgid "Check that every endpoint lists `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` before starting the Coordinator in a separate terminal."
+msgstr "确认每个端点返回的模型列表都包含 `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8`，再在独立终端中启动 Coordinator。"
+
+msgid "Verify the full PD path from another terminal."
+msgstr "在另一个终端中验证完整的 PD 分离流程。"
+
+msgid "**Key parameters (W4A8C8):**"
+msgstr "**关键参数（W4A8C8）：**"
+
+msgid "**Shared environment:**"
+msgstr "**公共环境配置：**"
+
+msgid "**MindIE Coordinator:**"
+msgstr "**MindIE Coordinator：**"
+
+msgid "Set `VLLM_KV_CACHE_LAYOUT=BLHNC` on both sides so that Prefill and Decode use the same KV cache layout. With the A3 checkpoint, `--kv-cache-dtype auto` lets the runtime select the cache dtype. The 950DT example explicitly selects `mxfp8` for its MXFP checkpoint."
+msgstr "两端均设置 `VLLM_KV_CACHE_LAYOUT=BLHNC`，使 Prefill 和 Decode 使用相同的 KV 缓存布局。使用 A3 权重时，`--kv-cache-dtype auto` 由运行时选择缓存数据类型。950DT 示例使用 MXFP 权重，显式指定 `mxfp8`。"
+
+msgid "Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp`. Use matching vLLM and vLLM Ascend builds with MXFP8 support. Both commands set `ASCEND_LOCAL_COMM_RES='{\"version\":\"1.3\"}'`. If single-device process isolation causes HIXL automatic discovery to fail with `No endpoint edges generated`, prepare the host’s [HIXL endpoint files](../../getting_started/installation.md#installation-multi-node-physical), mount `/etc/hixlep` as shown in Section 4.1, and add `\"ascend_local_comm_res_path\":\"/etc/hixlep\"` to `kv_connector_extra_config`."
+msgstr "两端均加载 `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp`。请使用版本匹配且支持 MXFP8 的 vLLM 和 vLLM Ascend。两端命令均设置 `ASCEND_LOCAL_COMM_RES='{\"version\":\"1.3\"}'`。若单卡进程隔离导致 HIXL 自动发现报 `No endpoint edges generated`，请在主机上准备 [HIXL 端点文件](../../getting_started/installation.md#installation-multi-node-physical)，按第 4.1 节挂载 `/etc/hixlep`，并在 `kv_connector_extra_config` 中添加 `\"ascend_local_comm_res_path\":\"/etc/hixlep\"`。"
+
+msgid "Use `VLLM_KV_CACHE_LAYOUT=BLHNC` and `--kv-cache-dtype mxfp8` on both sides so that the KV cache layout and dtype match during transfer. This example uses the checkpoint’s native context settings and a service limit of 143360 tokens. For 1M YaRN, use the W4A8-MXFP example."
+msgstr "两端均使用 `VLLM_KV_CACHE_LAYOUT=BLHNC` 和 `--kv-cache-dtype mxfp8`，确保传输时 KV 缓存布局和数据类型一致。本示例沿用权重的原生上下文设置，服务长度上限为 143360 个 token。1M YaRN 配置请参考 W4A8-MXFP 示例。"
+
+msgid "Check each Prefill and Decode terminal before starting the services. If the container entrypoint already initialized CANN, AscendNPU IR and ATB, skip the three `source` lines. Otherwise, adjust the paths for your installation and load CANN first so that `ASCEND_HOME_PATH` is set."
+msgstr "启动服务前，请检查每个 Prefill 和 Decode 终端。若容器入口已初始化 CANN、AscendNPU IR 和 ATB，可跳过三行 `source` 命令。否则，请按实际安装位置调整路径，先加载 CANN 以设置 `ASCEND_HOME_PATH`。"
+
+msgid "In a separate terminal, run `python -m coord --help`. If `coord` is missing, follow the [standalone Coordinator guide (Chinese)](https://github.com/Ascend/MindIE-Motor/blob/master/docs/zh/user_guide/deployment/standalone.md) to install `mindie-motor-coord`. Check that the CLI supports `--dispatch-mode cpcd`, which routes requests to Prefill and then to Decode."
+msgstr "另开一个终端，执行 `python -m coord --help`。若缺少 `coord`，请参考 [Coordinator 独立部署指南](https://github.com/Ascend/MindIE-Motor/blob/master/docs/zh/user_guide/deployment/standalone.md) 安装 `mindie-motor-coord`。确认命令行支持 `--dispatch-mode cpcd`，该模式将请求依次转发至 Prefill 和 Decode。"
+
+msgid "Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration."
+msgstr "按第 4 节准备运行环境，并参照 [Mooncake 安装指南](../features/pd_disaggregation_mooncake_single_node.md) 安装 Mooncake。在不同终端中分别启动 Prefill 和 Decode。所有端点就绪后，按所选配置启动代理或 MindIE Coordinator。"
+
+msgid "The examples below use the colocated service. For W4A8C8 PD in Section 5.2, replace `http://localhost:8000` and the request’s `model` value with the pair below. The model name must match `--served-model-name` on both roles exactly."
+msgstr "以下示例使用混部服务。若使用第 5.2 节的 W4A8C8 PD 分离配置，请按下表同时替换 `http://localhost:8000` 和请求中的 `model` 值。模型名必须与两端的 `--served-model-name` 完全一致。"
+
+msgid "| Deployment | API address | Model name |"
+msgstr "| 部署方式 | API 地址 | 模型名称 |"
+
+msgid "The W4A8C8 examples set `--max-model-len` to 135168 on A3 and 143360 on 950DT for the workloads in Section 5.2. These values are service settings. For 1M requests, use the separate W4A8 or W4A8-MXFP configuration for your hardware."
+msgstr "第 5.2 节的 W4A8C8 示例针对各自的负载设置服务长度上限 `--max-model-len`，A3 为 135168，950DT 为 143360。这些值仅适用于示例配置。如需处理 1M 请求，请按硬件选择对应的 W4A8 或 W4A8-MXFP 配置。"
+
+msgid "| A3 series W4A8C8 PD proxy | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |"
+msgstr "| A3系列 W4A8C8 PD 代理 | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |"
+
+msgid "| 950DT products W4A8C8 Coordinator | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |"
+msgstr "| 950DT系列产品 W4A8C8 Coordinator | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |"
+
+msgid "| A3 series | Prefill (W4A8C8 PD) | 0–1 | 1 × 2 × 1 | 135168 | 64 | 8192 |"
+msgstr "| A3系列 | Prefill（W4A8C8 PD） | 0–1 | 1 × 2 × 1 | 135168 | 64 | 8192 |"
+
+msgid "| A3 series | Prefill (W4A8 PD) | 0–1 | 1 × 2 × 1 | 1048576 | 32 | 8192 |"
+msgstr "| A3系列 | Prefill（W4A8 PD） | 0–1 | 1 × 2 × 1 | 1048576 | 32 | 8192 |"
+
+msgid "| A3 series | Decode (W4A8C8 PD) | 2–3 | 1 × 1 × 2 | 135168 | 64 | 8192 |"
+msgstr "| A3系列 | Decode（W4A8C8 PD） | 2–3 | 1 × 1 × 2 | 135168 | 64 | 8192 |"
+
+msgid "| A3 series | Decode (W4A8 PD) | 2–3 | 1 × 1 × 2 | 1048576 | 32 | 8192 |"
+msgstr "| A3系列 | Decode（W4A8 PD） | 2–3 | 1 × 1 × 2 | 1048576 | 32 | 8192 |"
+
+msgid "| 950DT products | Prefill (W4A8C8 PD) | 2 | 1 × 1 × 1 | 143360 | 128 | 8192 |"
+msgstr "| 950DT系列产品 | Prefill（W4A8C8 PD） | 2 | 1 × 1 × 1 | 143360 | 128 | 8192 |"
+
+msgid "| 950DT products | Prefill (W4A8-MXFP PD) | 2 | 1 × 1 × 1 | 1010000 | 8 | 8192 |"
+msgstr "| 950DT系列产品 | Prefill（W4A8-MXFP PD） | 2 | 1 × 1 × 1 | 1010000 | 8 | 8192 |"
+
+msgid "| 950DT products | Decode (W4A8C8 PD) | 3 | 1 × 1 × 1 | 143360 | 128 | 8192 |"
+msgstr "| 950DT系列产品 | Decode（W4A8C8 PD） | 3 | 1 × 1 × 1 | 143360 | 128 | 8192 |"
+
+msgid "| 950DT products | Decode (W4A8-MXFP PD) | 3 | 1 × 1 × 1 | 1010000 | 8 | 8192 |"
+msgstr "| 950DT系列产品 | Decode（W4A8-MXFP PD） | 3 | 1 × 1 × 1 | 1010000 | 8 | 8192 |"
+
+msgid "If the image already loads the bundled custom operators, skip the path exports below. For a separate GBSA package, load its environment after setting the paths. Verify the operators in Section 4.3 before continuing."
+msgstr "若镜像已加载随包提供的自定义算子，可跳过下方的路径设置。若另行安装了 GBSA 算子包，请在设置路径后加载该包的环境。继续前请按第 4.3 节验证算子。"
+
+msgid "Only Prefill caches shared prefixes locally in this example. Decode receives KV from Prefill through Mooncake and keeps its local prefix cache disabled. For a 16k run without a shared prefix, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` on Prefill."
+msgstr "本示例仅在 Prefill 端启用本地前缀缓存，以复用共享前缀。Decode 端通过 Mooncake 接收 Prefill 端的 KV，保持本地前缀缓存关闭。测试无共享前缀的 16k 请求时，将 Prefill 端的 `--enable-prefix-caching` 替换为 `--no-enable-prefix-caching`。"
+
+msgid "Only Prefill caches shared prefixes locally in this example. Decode receives KV from Prefill through Mooncake and keeps its local prefix cache disabled. For uncached requests, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` on Prefill."
+msgstr "本示例仅在 Prefill 端启用本地前缀缓存，以复用共享前缀。Decode 端通过 Mooncake 接收 Prefill 端的 KV，保持本地前缀缓存关闭。测试无缓存请求时，请将 Prefill 端的 `--enable-prefix-caching` 替换为 `--no-enable-prefix-caching`。"
+
+msgid "| `HCCL_BUFFSIZE` | 1024 | 1536 |"
+msgstr "| HCCL 缓冲区大小（`HCCL_BUFFSIZE`） | 1024 | 1536 |"
+
+msgid "| `--gpu-memory-utilization` | 0.90 | 0.85 |"
+msgstr "| 显存利用率（`--gpu-memory-utilization`） | 0.90 | 0.85 |"
+
+msgid "First-time Decode startup with `enable_static_kernel=true` compiles static kernels and can take around an hour; keep `VLLM_ENGINE_READY_TIMEOUT_S=10800` and wait for compilation to finish."
+msgstr "首次启动启用 `enable_static_kernel=true` 的 Decode 时会编译静态核，可能耗时约一小时；请保持 `VLLM_ENGINE_READY_TIMEOUT_S=10800` 并等待编译完成。"
