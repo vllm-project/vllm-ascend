@@ -920,7 +920,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             qkv = attention_input = precomputed_qkv
         index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
         if self._can_fuse_sparse_prepare(positions, attention_input):
-            if self._can_reuse_union_output(attention_input.shape[0]):
+            if is_forward_context_available() and self._can_reuse_union_output(attention_input.shape[0]):
                 attn_out = self._run_fused_sparse_attention(qkv, positions, None, index_qk)
             else:
                 attn_out = attention_input.new_empty((attention_input.shape[0], self.q_size))
@@ -1444,10 +1444,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
         self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        # Ascend AddRmsNorm reads the residual and returns a new residual tensor.
-        self._use_residual_view = model_config.enforce_eager and isinstance(
-            self.post_attention_layernorm, AscendGemmaRMSNorm
-        )
+        self.enforce_eager = model_config.enforce_eager
 
     def forward(
         self,
@@ -1508,9 +1505,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # Fully Connected
         if self.use_sequence_parallel and not input_is_sequence_parallel:
             # The O projection already reduced and scattered the attention output.
-            # Slice the aligned residual outside the non-aliasing sp_shard custom op.
+            # Ascend AddRmsNorm reads the local slice and returns a new residual tensor.
             if (
-                self._use_residual_view
+                isinstance(self.post_attention_layernorm, AscendGemmaRMSNorm)
+                and self.enforce_eager
                 and not torch.compiler.is_compiling()
                 and residual.shape[0] == hidden_states.shape[0] * get_tensor_model_parallel_world_size()
             ):
@@ -1657,14 +1655,15 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                     sp_forward_context.is_padding = sp_padding_mask(original_is_padding, positions)
                 elif hidden_states_are_sp and not layer.use_sequence_parallel:
                     sp_forward_context.is_padding = original_is_padding
-            hidden_states, residual = layer(
-                positions,
-                hidden_states,
-                residual,
-                input_is_sequence_parallel=hidden_states_are_sp,
-                prev_layer_aux=pending_aux,
-            )
-            pending_aux = None
+            if pending_aux is None:
+                hidden_states, residual = layer(
+                    positions, hidden_states, residual, input_is_sequence_parallel=hidden_states_are_sp
+                )
+            else:
+                hidden_states, residual = layer(
+                    positions, hidden_states, residual, input_is_sequence_parallel=True, prev_layer_aux=pending_aux
+                )
+                pending_aux = None
             hidden_states_are_sp = layer.use_sequence_parallel
             if hidden_states_are_sp:
                 if idx + 1 in self.aux_hidden_state_layers:
