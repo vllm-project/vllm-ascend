@@ -894,15 +894,20 @@ jobs:
               # error, gate comment); "short" keeps the commit-status
               # description terse (GitHub caps it at ~140 characters).
               upstream_failed = prep != "success" or env("PRE_COMMIT_RESULT") != "success"
-              for name, result in (
-                  ("prepare", prep),
-                  ("pre-commit", env("PRE_COMMIT_RESULT")),
-              ):
-                  if result != "success":
-                      problems.append(
-                          f"the '{name}' job ended as '{result}' - open that job above for the actual error"
-                      )
-                      short.append(f"{name} job {result}")
+              # prepare is the root of the basic chain: its failure is always
+              # a problem of its own, while a later stage's non-success that
+              # it caused is downstream noise (that job never ran) and is not
+              # listed separately.
+              if prep != "success":
+                  problems.append(
+                      f"the 'prepare' job ended as '{prep}' - open that job above for the actual error"
+                  )
+                  short.append(f"prepare job {prep}")
+              if prep == "success" and env("PRE_COMMIT_RESULT") != "success":
+                  problems.append(
+                      f"the 'pre-commit' job ended as '{env('PRE_COMMIT_RESULT')}' - open that job above for the actual error"
+                  )
+                  short.append(f"pre-commit job {env('PRE_COMMIT_RESULT')}")
               # select-tests only runs after prepare and pre-commit pass, so
               # its skip or cancel there is downstream noise, not a problem
               # of its own.
