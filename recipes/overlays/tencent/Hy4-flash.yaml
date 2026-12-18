@@ -11,10 +11,7 @@ strategy_hardware:
   single_node_tep:
     ascend_950dt: unsupported
   single_node_dep:
-    # Declare the DEP pool mode while gating standalone DEP on the only
-    # enabled Ascend hardware profile.
-    npu: supported
-    ascend_950dt: unsupported
+    ascend_950dt: supported
   pd_cluster:
     ascend_950dt: supported
 
@@ -23,11 +20,12 @@ variants:
     hub: modelscope
     model_id: Tencent-Hunyuan/Hy4-flash-FP8
     precision: int4
-    label: W4A4 Prefill / W4A8 Decode (Ascend 950DT)
+    label: W4A8 colocated / W4A4 + W4A8 PD (Ascend 950DT)
     vram_minimum_gb: 345
     description: >-
-      Prepare separate W4A4 Prefill and W4A8 Decode checkpoints from Hy4 Flash.
-      Use their local paths in the generated worker commands.
+      Use a prepared W4A8 checkpoint for colocated serving. For PD deployment,
+      prepare separate W4A4 Prefill and W4A8 Decode checkpoints. Replace the
+      source model ID with the appropriate local checkpoint path.
     supported_hardware: [ascend_950dt]
     supported_frontends: [python]
     supported_features: [tool_calling, reasoning, spec_decoding]
@@ -71,6 +69,47 @@ variants:
           - '1024'
 
 presets:
+  ascend_950dt_w4a8_colocated:
+    label: 950DT W4A8 colocated (DP8 + EP)
+    hardware: ascend_950dt
+    strategy: single_node_dep
+    variants: [ascend_w4a4_w4a8_950dt]
+    default: true
+    description: W4A8 colocated Prefill and Decode on eight NPUs with DP8, TP1, expert parallelism and 1M context.
+    select:
+      frontend: python
+      kv_offload: 'off'
+      features:
+        tool_calling: true
+        reasoning: true
+        spec_decoding: true
+    args:
+      - --tensor-parallel-size
+      - '1'
+      - --data-parallel-size
+      - '8'
+      - --async-scheduling
+    env:
+      VLLM_USE_FASTOKENS: '1'
+      PYTHONHASHSEED: '0'
+    json_args:
+      --compilation-config:
+        mode: 0
+        cudagraph_mode: FULL_DECODE_ONLY
+        decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128]
+        max_decode_cudagraph_capture_tokens: 512
+      --additional-config:
+        enable_mlapo: false
+        enable_fused_mc2: 0
+        multistream_overlap_shared_expert: true
+        enable_flashcomm1: false
+        ascend_compilation_config:
+          enable_npugraph_ex: false
+    runbook: >-
+      Replace the source model ID with the local W4A8 checkpoint including
+      Engram tables and DFly weights. Run the generated serving command on one
+      eight-NPU host. Check cache capacity before sending requests at the
+      configured context limit. KV Offload defaults to Off.
   ascend_950dt_p4d8:
     label: 950DT P4D8 (DP4 + DP8)
     hardware: ascend_950dt
@@ -173,9 +212,10 @@ presets:
 
 hardware_notes:
   ascend_950dt:
-    title: HY4 Flash P4D8 on Ascend 950DT
+    title: HY4 Flash colocated and PD serving on Ascend 950DT
     body: >-
-      Use four NPUs for W4A4 Prefill and eight NPUs for W4A8 Decode on separate
+      For colocated serving, use W4A8 on eight NPUs with DP8 and expert
+      parallelism. For PD, use four NPUs for W4A4 Prefill and eight NPUs for W4A8 Decode on separate
       hosts. Prepare the matching quantized checkpoints, Engram tables and
       embedded Decode DFly weights. Set KV Offload to Off; live Mooncake V2
       transfer and host-resident Engram tables remain enabled.
