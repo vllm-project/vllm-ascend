@@ -37,7 +37,7 @@ from vllm_ascend.patch.platform.patch_mamba_config import (
     _using_kv_store,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import get_mamba_cache_mode
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 
 def _model_config(**text_config):
@@ -260,6 +260,7 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
     backend = SimpleNamespace(
         get_preferred_block_size=lambda _default: 128,
         get_supported_kernel_block_sizes=lambda: [128],
+        customize_spec=AscendSFABackend.customize_spec,
     )
     config.compilation_config = SimpleNamespace(static_forward_context={})
 
@@ -269,15 +270,14 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
         patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
     ):
         HybridAttentionMambaModelConfig.verify_and_update_config(config)
-        # The patch sizes the packed FP4 page itself, so the geometry is already
-        # settled here rather than being left to the backend.
         mamba_raw_page_size = sum(
             math.prod(shape) * get_dtype_size(dtype)
             for shape, dtype in zip(mamba_shapes, mamba_dtypes, strict=True)
         )
         runner_block_size = 14336
-        assert config.cache_config.block_size == runner_block_size
-        assert config.cache_config.block_size * fp4_row_bytes == mamba_raw_page_size
+        if vllm_version_is("0.35.0"):
+            assert config.cache_config.block_size == runner_block_size
+            assert config.cache_config.block_size * fp4_row_bytes == mamba_raw_page_size
 
         for _ in range(2):
             config.cache_config.block_size = backend.get_preferred_block_size(128)

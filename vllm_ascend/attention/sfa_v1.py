@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar, TypeVar
 
 import torch
@@ -99,6 +99,7 @@ from vllm_ascend.utils import (
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
+    vllm_version_is,
 )
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
@@ -672,6 +673,15 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.hisparse.binding import customize_hisparse_source_spec
 
             return customize_hisparse_source_spec(spec)
+        if (
+            not vllm_version_is("0.35.0")
+            and isinstance(spec, MLAAttentionSpec)
+            and spec.cache_dtype_str == "fp4"
+        ):
+            kv_lora_rank = getattr(spec, "kv_lora_rank", None)
+            row_bytes = get_sfa_fp4_packed_head_dim(kv_lora_rank if kv_lora_rank is not None else spec.head_size)
+            if spec.state_content_bytes != row_bytes and spec.head_size != row_bytes:
+                return replace(spec, state_content_bytes=row_bytes)
         return spec
 
     @staticmethod
