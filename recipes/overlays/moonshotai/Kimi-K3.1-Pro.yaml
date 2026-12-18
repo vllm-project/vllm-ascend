@@ -465,7 +465,6 @@ presets:
       long_context:
         label: 1M
         default: true
-        description: A3 1M performance test with simulated DSpark acceptance on Decode.
         env:
           VLLM_KV_CACHE_LAYOUT: BLHNC
         roles:
@@ -474,10 +473,6 @@ presets:
           decode:
             remove_args: ['--enable-prefix-caching']
             args: ['--gpu-memory-utilization', '0.90', '--no-enable-prefix-caching']
-            json_args:
-              '--speculative-config':
-                rejection_sample_method: synthetic
-                synthetic_acceptance_length: 2.7
       basic:
         label: Basic (204800 tokens)
         args: ['--max-model-len', '204800']
@@ -496,10 +491,7 @@ presets:
       Mount any local checkpoint directories at the same container path on
       every host.
 
-      The 1M point disables Decode prefix caching and simulates DSpark
-      acceptance for performance testing. Remove `rejection_sample_method`
-      and `synthetic_acceptance_length` from the Decode speculative config
-      before serving real requests or checking accuracy.
+      The 1M point disables Decode prefix caching.
 
       Start P0 before the other Prefill ranks. The four hosts form one PP4
       instance and share P0's master address and port 29501. P0 serves the
