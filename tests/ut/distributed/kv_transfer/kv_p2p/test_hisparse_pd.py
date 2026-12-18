@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes
+from collections.abc import Sequence
 from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
@@ -12,13 +13,21 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentio
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+    _BlockRegion,
+    _contiguous_page_ranges,
     _HiSparsePDWorker,
     _HiSparsePullThread,
     _MemFabricPushWorker,
+    _MLAComponent,
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
+    LayerTransferBatch,
+    LayerTransferRequest,
+    MooncakePushConnectorWorker,
+)
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
 from .mooncake.helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
@@ -27,8 +36,6 @@ from .mooncake.test_pull_worker import make_thread
 
 @pytest.mark.parametrize("stage_layers", [("layer0",), ("layer1",)])
 def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
-
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size, worker.pcp_size, worker.pp_size, worker.dcp_size = 1, 8, 2, 1
     worker._layer_indices = dict.fromkeys(stage_layers, 0)
@@ -408,55 +415,13 @@ def test_pull_unpacks_flat_component_major_mla_slot():
     assert _flatten_chunks(local, peer, sizes) == ([106, 110], [1006, 1010], [4, 2])
 
 
-@pytest.mark.parametrize("packed", [False, True])
-def test_push_writes_only_valid_host_rows(packed):
-    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
-    width = 3
-    tokens = 4
-    target = ctypes.create_string_buffer(bytes([255]) * 48)
-    nope = bytes(range(16))
-    rope = bytes(range(80, 88))
-    rows = [nope[2 * i : 2 * i + 2] + rope[i : i + 1] for i in range(8)]
-    buffers = (
-        [ctypes.create_string_buffer(b"".join(rows))]
-        if packed
-        else [ctypes.create_string_buffer(nope), ctypes.create_string_buffer(rope)]
+def _push_request(p_ids, d_ids, start, end):
+    return LayerTransferRequest(
+        "req", np.asarray(p_ids, dtype=np.uint64), np.asarray(d_ids, dtype=np.uint64), start, end
     )
-    worker._layer_indices = {"main": 0}
-    worker.layer_name_to_spec_index = {"main": 0}
-    worker.kv_cache_specs = [NS(block_size=tokens)]
-    worker.vllm_config = NS(model_config=NS())
-    worker.transfer_metadata = NS(
-        kv_caches_base_addr=[[ctypes.addressof(buf) for buf in buffers]],
-        block_lens=[[12] if packed else [8, 4]],
-        block_strides=[[12] if packed else [8, 4]],
-        block_shapes=[[(4, 3)] if packed else [(4, 2), (4, 1)]],
-        layer_block_sizes=[tokens],
-        block_size_scales=[[1]],
-    )
-    pp = NS(layer_names=["main"], hisparse_host_layers=("main",), block_lens=[[12]], block_strides=[[16]])
-    dest = NS(kv_caches_base_addr=[[ctypes.addressof(target)]])
-    req = NS(
-        local_block_ids=np.asarray([1, 0], dtype=np.uint64),
-        remote_block_ids=np.asarray([2, 1], dtype=np.uint64),
-        start_token=2,
-        end_token=5,
-    )
-    addresses = worker._build_attention_transfer_arrays(
-        NS(layer_name="main", requests=[req]), 0, 0, pp, dest, worker.kv_cache_specs[0]
-    )
-    for src, dst, size in zip(*addresses, strict=True):
-        ctypes.memmove(int(dst), int(src), int(size))
-    expected = bytearray([255] * 48)
-    expected[32 + 2 * width : 32 + 4 * width] = rows[6] + rows[7]
-    expected[16 : 16 + width] = rows[0]
-    assert target.raw[:48] == expected
 
 
 def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p, strides_d):
-    for req in requests:
-        req.local_block_ids = np.asarray(req.local_block_ids, dtype=np.uint64)
-        req.remote_block_ids = np.asarray(req.remote_block_ids, dtype=np.uint64)
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size = worker.pcp_size = worker.dcp_size = 1
     worker.tp_rank = worker.pcp_rank = 0
@@ -480,13 +445,70 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
         tp_base_addrs={0: [[ctypes.addressof(buf) for buf in dst]]},
     )
     pp = replace(pp, hisparse_host_layers=("main",))
-    batch = NS(
-        layer_name=layer, requests=requests, remote_rank=(0, 0, 0), remote_metadata=make_metadata_groups(pp_metadata=pp)
+    batch = LayerTransferBatch(
+        layer_name=layer,
+        remote_rank=(0, 0, 0),
+        remote_metadata=make_metadata_groups(pp_metadata=pp),
+        requests=tuple(requests),
+        event=None,
+        partition=(0, 0, 1),
     )
     peer = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
     src_addrs, dst_addrs, lengths = worker._build_attention_transfer_arrays(batch, 0, 0, pp, peer, spec)
     assert all(a.dtype == np.uint64 and a.flags.c_contiguous for a in (src_addrs, dst_addrs, lengths))
     return src_addrs.tolist(), dst_addrs.tolist(), lengths.tolist()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    "local_block_ids,remote_block_ids,start_token,end_token",
+    [
+        ([3, 2, 0, 1], [4, 1, 3, 2], 1, 15),
+        ([0, 1, 2, 3], [1, 2, 3, 4], 6, 17),
+    ],
+)
+def test_push_writes_only_valid_host_rows(packed, local_block_ids, remote_block_ids, start_token, end_token):
+    nope_bytes = 2
+    rope_bytes = 1
+    row_bytes = nope_bytes + rope_bytes
+    kernel_block_size = 4
+    nope_page_bytes = kernel_block_size * nope_bytes
+    rope_page_bytes = kernel_block_size * rope_bytes
+    page_bytes = kernel_block_size * row_bytes
+    host_pad_bytes = 4
+    host_stride = page_bytes + host_pad_bytes
+    local_page_count = 4
+    remote_page_count = 5
+    total_rows = local_page_count * kernel_block_size
+    target_bytes = remote_page_count * host_stride
+    sentinel = 255
+    target = ctypes.create_string_buffer(bytes([sentinel]) * target_bytes)
+    nope = bytes(range(total_rows * nope_bytes))
+    rope = bytes(range(80, 80 + total_rows * rope_bytes))
+    rows = [
+        nope[i * nope_bytes : (i + 1) * nope_bytes] + rope[i * rope_bytes : (i + 1) * rope_bytes]
+        for i in range(total_rows)
+    ]
+    buffers = (
+        [ctypes.create_string_buffer(b"".join(rows))]
+        if packed
+        else [ctypes.create_string_buffer(nope), ctypes.create_string_buffer(rope)]
+    )
+    spec = MLAAttentionSpec(block_size=kernel_block_size, num_kv_heads=1, head_size=row_bytes, dtype=torch.uint8)
+    sizes_p = [page_bytes] if packed else [nope_page_bytes, rope_page_bytes]
+    req = _push_request(local_block_ids, remote_block_ids, start_token, end_token)
+    addresses = _push_addresses("main", spec, [req], buffers, [target], sizes_p, [page_bytes], sizes_p, [host_stride])
+    for src_addr, dst_addr, size in zip(*addresses, strict=True):
+        ctypes.memmove(dst_addr, src_addr, size)
+    expected = bytearray([sentinel] * target_bytes)
+    start_page = start_token // kernel_block_size
+    for token in range(start_token, end_token):
+        page_idx = token // kernel_block_size - start_page
+        row_idx = token % kernel_block_size
+        src_row = local_block_ids[page_idx] * kernel_block_size + row_idx
+        dst_offset = remote_block_ids[page_idx] * host_stride + row_idx * row_bytes
+        expected[dst_offset : dst_offset + row_bytes] = rows[src_row]
+    assert target.raw[:target_bytes] == expected
 
 
 @pytest.mark.parametrize(
@@ -517,6 +539,11 @@ def push_layer(request):
     [
         ((1, 2, 3), (2, 3, 4), 0, 12, 8, 8, [24]),  # Full pages
         ((1, 2, 3), (2, 3, 4), 5, 14, 8, 8, [18]),  # Partial first and last pages, nonzero logical page
+        ((1,), (2,), 1, 3, 8, 8, [4]),  # Partial range within one page
+        ((1, 2, 3), (2, 3, 4), 1, 12, 8, 8, [22]),  # Partial first page and two full pages
+        ((1, 2, 3, 4), (2, 3, 4, 5), 0, 15, 8, 8, [30]),  # Full pages followed by a partial last page
+        ((1, 2, 3, 4), (2, 3, 4, 5), 1, 15, 8, 8, [28]),  # Partial edges with two full pages between
+        ((1, 3), (2, 4), 1, 7, 8, 8, [6, 6]),  # Partial first and last pages with no full middle page
         ((1, 2, 3), (2, 4, 5), 1, 10, 8, 8, [6, 12]),  # D page ID gap
         ((1, 2, 3), (2, 3, 4), 1, 10, 8, 10, [6, 8, 4]),  # D padding
         ((1, 2, 3), (2, 3, 4), 1, 10, 10, 8, [6, 8, 4]),  # P padding
@@ -542,7 +569,7 @@ def test_push_coalesces_byte_contiguous_pages(
         expected[d : d + width] = src.raw[p : p + width]
 
     layer, spec = push_layer
-    req = NS(local_block_ids=p_ids, remote_block_ids=d_ids, start_token=start, end_token=end)
+    req = _push_request(p_ids, d_ids, start, end)
     addresses = _push_addresses(layer, spec, [req], [src], [dst], [8], [8], [p_stride], [d_stride])
     assert addresses[2] == expected_lengths
     for p, d, size in zip(*addresses, strict=True):
@@ -550,56 +577,156 @@ def test_push_coalesces_byte_contiguous_pages(
     assert dst.raw == expected
 
 
-@pytest.mark.parametrize("p_packed,d_packed", [(False, False), (True, True), (True, False), (False, True)])
-@pytest.mark.parametrize("start,end", [(0, 12), (1, 10)])
-def test_push_indexer_key_and_scale(p_packed, d_packed, start, end):
-    tokens = 4
+def _assert_push_indexer_key_and_scale(
+    p_packed: bool,
+    d_packed: bool,
+    local_block_ids: Sequence[int],
+    remote_block_ids: Sequence[int],
+    start_token: int,
+    end_token: int,
+    expected_lengths: list[int],
+    *,
+    p_pad_bytes: Sequence[int] | None = None,
+    d_pad_bytes: Sequence[int] | None = None,
+) -> None:
+    kernel_block_size = 4
+    key_bytes = 2
+    scale_bytes = 4
+    sizes = [kernel_block_size * key_bytes, kernel_block_size * scale_bytes]
     spec = replace(
-        make_sfa_indexer_spec(tokens, 1),
-        head_size=2,
+        make_sfa_indexer_spec(kernel_block_size, 1),
+        head_size=key_bytes,
         dtype=torch.float8_e4m3fn,
         scale_dim=1,
         scale_dtype=torch.float32,
         cache_sparse_li_c8=True,
     )
-    sizes = [8, 16]
     p_sizes = [sum(sizes)] if p_packed else sizes
     d_sizes = [sum(sizes)] if d_packed else sizes
-    src = [ctypes.create_string_buffer(bytes(range(80 * plane, 80 * plane + n * 4))) for plane, n in enumerate(p_sizes)]
-    dst = [ctypes.create_string_buffer(bytes([255]) * (n * 4)) for n in d_sizes]
+    p_strides = [size + pad for size, pad in zip(p_sizes, p_pad_bytes or (0,) * len(p_sizes), strict=True)]
+    d_strides = [size + pad for size, pad in zip(d_sizes, d_pad_bytes or (0,) * len(d_sizes), strict=True)]
+    local_page_count = max(local_block_ids) + 1
+    remote_page_count = max(remote_block_ids) + 2
+    sentinel = 255
+    src = [
+        ctypes.create_string_buffer(bytes(range(80 * plane, 80 * plane + local_page_count * stride)))
+        for plane, stride in enumerate(p_strides)
+    ]
+    dst = [ctypes.create_string_buffer(bytes([sentinel]) * (remote_page_count * stride)) for stride in d_strides]
     expected = [bytearray(buf.raw) for buf in dst]
-    for plane, width in enumerate((2, 4)):
-        for token in range(start, end):
-            page, row = divmod(token, tokens)
-            p = page * sum(sizes) + sum(sizes[:plane]) + row * width if p_packed else token * width
-            d = page * sum(sizes) + sum(sizes[:plane]) + row * width if d_packed else token * width
-            expected[0 if d_packed else plane][d : d + width] = src[0 if p_packed else plane].raw[p : p + width]
 
-    req = NS(local_block_ids=(0, 1, 2), remote_block_ids=(0, 1, 2), start_token=start, end_token=end)
-    addresses = _push_addresses("indexer", spec, [req], src, dst, p_sizes, d_sizes, p_sizes, d_sizes)
-    if p_packed and d_packed:
-        assert addresses[2] == ([72] if start == 0 else [6, 40, 8])
-    elif not p_packed and not d_packed:
-        assert addresses[2] == [(end - start) * width for width in (2, 4)]
-    else:
-        assert len(addresses[2]) == 6
-    for p, d, size in zip(*addresses, strict=True):
-        ctypes.memmove(d, p, size)
+    start_page = start_token // kernel_block_size
+    for plane, comp_bytes in enumerate((key_bytes, scale_bytes)):
+        p_plane = 0 if p_packed else plane
+        d_plane = 0 if d_packed else plane
+        p_comp_offset = sum(sizes[:plane]) if p_packed else 0
+        d_comp_offset = sum(sizes[:plane]) if d_packed else 0
+        for token in range(start_token, end_token):
+            page_idx = token // kernel_block_size - start_page
+            row_idx = token % kernel_block_size
+            p_offset = local_block_ids[page_idx] * p_strides[p_plane] + p_comp_offset + row_idx * comp_bytes
+            d_offset = remote_block_ids[page_idx] * d_strides[d_plane] + d_comp_offset + row_idx * comp_bytes
+            expected[d_plane][d_offset : d_offset + comp_bytes] = src[p_plane].raw[p_offset : p_offset + comp_bytes]
+
+    req = _push_request(local_block_ids, remote_block_ids, start_token, end_token)
+    addresses = _push_addresses("indexer", spec, [req], src, dst, p_sizes, d_sizes, p_strides, d_strides)
+    assert addresses[2] == expected_lengths
+    for src_addr, dst_addr, size in zip(*addresses, strict=True):
+        ctypes.memmove(dst_addr, src_addr, size)
     assert [buf.raw for buf in dst] == expected
+
+
+@pytest.mark.parametrize(
+    "p_packed,d_packed,start,end,expected_lengths",
+    [
+        # 4 tokens/page: Key=2B/tok (8B/page), Scale=4B/tok (16B/page), Packed=24B/page.
+        (False, False, 0, 12, [24, 48]),  # Coalesced K and S
+        (False, False, 1, 10, [18, 36]),  # Coalesced partial K and S
+        (True, True, 0, 12, [72]),  # 3 packed pages coalesced
+        (True, True, 1, 10, [6, 40, 8]),  # 3K; 3S + 1 packed + 2K; 2S
+        (True, False, 0, 12, [8, 8, 8, 16, 16, 16]),  # (4, 4, 4) rows of K then S
+        (True, False, 1, 10, [6, 8, 4, 12, 16, 8]),  # (3, 4, 2) rows of K then S
+        (False, True, 0, 12, [8, 8, 8, 16, 16, 16]),  # (4, 4, 4) rows of K then S
+        (False, True, 1, 10, [6, 8, 4, 12, 16, 8]),  # (3, 4, 2) rows of K then S
+    ],
+)
+def test_push_indexer_key_and_scale(p_packed, d_packed, start, end, expected_lengths):
+    _assert_push_indexer_key_and_scale(p_packed, d_packed, (0, 1, 2), (0, 1, 2), start, end, expected_lengths)
+
+
+@pytest.mark.parametrize(
+    "local_block_ids,remote_block_ids,start_token,end_token,expected_lengths",
+    [
+        ((3, 2, 0, 1), (4, 1, 3, 2), 1, 15, [6, 8, 8, 6, 12, 16, 16, 12]),  # (3, 4, 4, 3) rows of K then S
+        ((0, 1, 2, 3), (1, 2, 3, 4), 6, 17, [4, 8, 8, 2, 8, 16, 16, 4]),  # (2, 4, 4, 1) rows of K then S
+    ],
+)
+def test_push_indexer_packed_to_split_permuted_padded_scale(
+    local_block_ids, remote_block_ids, start_token, end_token, expected_lengths
+):
+    _assert_push_indexer_key_and_scale(
+        p_packed=True,
+        d_packed=False,
+        local_block_ids=local_block_ids,
+        remote_block_ids=remote_block_ids,
+        start_token=start_token,
+        end_token=end_token,
+        expected_lengths=expected_lengths,
+        d_pad_bytes=(0, 4),
+    )
 
 
 def test_push_keeps_adjacent_requests_separate(push_layer):
     buf = ctypes.create_string_buffer(32)
     layer, spec = push_layer
-    requests = [NS(local_block_ids=(i,), remote_block_ids=(i,), start_token=0, end_token=4) for i in (1, 2)]
+    requests = [_push_request((i,), (i,), 0, 4) for i in (1, 2)]
     addresses = _push_addresses(layer, spec, requests, [buf], [buf], [8], [8], [8], [8])
     assert addresses[2] == [8, 8]
     # NumPy uint64 IDs must not promote scalar address arithmetic to float64.
     base = (1 << 53) + 1
-    large_addresses = _MemFabricPushWorker._host_write_addresses(requests, 4, [(base, 8, 2, 0)], 2, base + 32, 8)
-    assert all(isinstance(value, int) for values in large_addresses for value in values)
-    assert large_addresses == (
+    large_addresses = _MemFabricPushWorker._host_write_addresses(
+        requests,
+        4,
+        [_MLAComponent(_BlockRegion(base, 8), bytes_per_token=2, host_row_offset_bytes=0)],
+        2,
+        _BlockRegion(base_addr=base + 32, block_stride_bytes=8),
+    )
+    assert all(
+        isinstance(value, int)
+        for values in (large_addresses.src_addrs, large_addresses.dst_addrs, large_addresses.lengths)
+        for value in values
+    )
+    assert (large_addresses.src_addrs, large_addresses.dst_addrs, large_addresses.lengths) == (
         [base + 8, base + 16],
         [base + 40, base + 48],
         [8, 8],
     )
+
+
+@pytest.mark.parametrize(
+    "local_ids,remote_ids,expected",
+    [
+        ([7], [12], ([7], [12], [1])),  # Single page
+        ([1, 2, 3], [10, 11, 12], ([1], [10], [3])),  # Ascending run
+        ([5, 4, 3], [12, 11, 10], ([3], [10], [3])),  # Descending run
+        ([1, 2, 4, 5], [10, 11, 12, 14], ([1, 4, 5], [10, 12, 14], [2, 1, 1])),  # Gaps on local/remote
+        ([1, 2, 3], [12, 11, 10], ([1, 2, 3], [12, 11, 10], [1, 1, 1])),  # Opposite directions
+        ([4, 4], [10, 10], ([4, 4], [10, 10], [1, 1])),  # Duplicate page (step 0)
+        ([1, 2, 1], [10, 11, 10], ([1, 1], [10, 10], [2, 1])),  # Ascending-to-descending turn
+        ([3, 2, 3], [12, 11, 12], ([2, 3], [11, 12], [2, 1])),  # Descending-to-ascending turn
+        ([1, 2, 1, 2], [10, 11, 10, 11], ([1, 1, 2], [10, 10, 11], [2, 1, 1])),  # Consecutive zigzag turns
+        (
+            [5, 4, 3, 8, 9, 11, 10],
+            [12, 11, 10, 18, 19, 25, 26],
+            ([3, 8, 11, 10], [10, 18, 25, 26], [3, 2, 1, 1]),
+        ),  # Mixed descending, ascending, and opposite-direction runs
+    ],
+)
+def test_contiguous_page_ranges(
+    local_ids: list[int],
+    remote_ids: list[int],
+    expected: tuple[list[int], list[int], list[int]],
+) -> None:
+    local_starts, remote_starts, counts = _contiguous_page_ranges(local_ids, remote_ids)
+    assert all(arr.dtype == np.uint64 for arr in (local_starts, remote_starts, counts))
+    assert (local_starts.tolist(), remote_starts.tolist(), counts.tolist()) == expected
