@@ -15,11 +15,9 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack
-from functools import partial
 from itertools import islice
+from types import FunctionType
 from typing import TYPE_CHECKING
-from unittest.mock import patch
 
 import torch
 from typing_extensions import Self
@@ -149,6 +147,30 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+def _with_token_embedding_prefix(init, config, prefix):
+    """Keep the Qwen4Exp input embedding override local to this constructor."""
+    func = init.__func__
+    if "VocabParallelEmbedding" not in func.__code__.co_names:
+        return init
+
+    # The upstream PP first stage builds embed_tokens directly with two
+    # positional arguments. Decoder constructors keep their own globals.
+    namespace = func.__globals__.copy()
+    embedding = namespace["VocabParallelEmbedding"]
+    owner = init.__self__
+
+    def build_embedding(*args, **kwargs):
+        if not kwargs and args == (config.vocab_size, config.hidden_size) and not hasattr(owner, "embed_tokens"):
+            namespace["VocabParallelEmbedding"] = embedding
+            return embedding(*args, prefix=maybe_prefix(prefix, "embed_tokens"))
+        return embedding(*args, **kwargs)
+
+    namespace["VocabParallelEmbedding"] = build_embedding
+    local_init = FunctionType(func.__code__, namespace, func.__name__, func.__defaults__, func.__closure__)
+    local_init.__kwdefaults__ = func.__kwdefaults__
+    return local_init.__get__(owner)
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
@@ -173,13 +195,11 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 head_parallel_group = create_head_parallel_group()
         # PCP has separate cache and graph paths. Keep its scratch buffers private.
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
-        with share_target_topk_buffers(self._share_qsa_topk_buffers), ExitStack() as stack:
+        with share_target_topk_buffers(self._share_qsa_topk_buffers):
+            init = super().__init__
             if use_pcp:
-                # Qwen4Exp builds its input embedding without a prefix. Supply it
-                # before the Ascend layer selects its vocabulary shard.
-                embedding = partial(upstream_model.VocabParallelEmbedding, prefix=maybe_prefix(prefix, "embed_tokens"))
-                stack.enter_context(patch.object(upstream_model, "VocabParallelEmbedding", embedding))
-            super().__init__(vllm_config=vllm_config, prefix=prefix)
+                init = _with_token_embedding_prefix(init, text_config, prefix)
+            init(vllm_config=vllm_config, prefix=prefix)
         self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column

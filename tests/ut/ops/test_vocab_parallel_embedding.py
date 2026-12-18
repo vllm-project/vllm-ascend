@@ -962,8 +962,10 @@ def test_tied_embedding_uses_lmhead_exchange(monkeypatch):
     assert logits.shape == (1, 8)
 
 
-@pytest.mark.parametrize("prefix", ["", "model"])
-@pytest.mark.parametrize("tp,enabled", [(1, True), (2, True), (1, False)])
+@pytest.mark.parametrize(
+    "prefix,tp,enabled",
+    [("", 1, True), ("model", 1, True), ("model", 2, True), ("model", 1, False)],
+)
 def test_issue26735_qwen4exp_input_shards(monkeypatch, prefix, tp, enabled):
     from vllm_ascend.models.qwen4_exp import model
     from vllm_ascend.ops import head_parallel, vocab_parallel_embedding
@@ -997,6 +999,8 @@ def test_issue26735_qwen4exp_input_shards(monkeypatch, prefix, tp, enabled):
         pass
 
     def build_embedding(*args, **kwargs):
+        assert upstream.VocabParallelEmbedding is build_embedding
+        assert kwargs["prefix"] == (f"{prefix}.embed_tokens" if prefix else "embed_tokens")
         layer = AscendVocabParallelEmbedding(*args, **kwargs)
         layer.weight_loader(layer.weight, reference)
         shards.append(layer)
