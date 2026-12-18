@@ -2,7 +2,7 @@
 
 ## Description
 
-The Qwen3 XPress draft head calls this operator in `XPressRefinerHead.jacobi_refine_greedy` when `xpress_topc=0`. For each row it computes the first argmax of the input-dtype sum of base logits and corrections. It writes the winning token ID to `blk[:, 1:]` in request order and leaves the anchor column unchanged. The default Top-C path bypasses this operator.
+The Qwen3 XPress draft head calls this operator in `XPressRefinerHead.jacobi_refine_greedy` when `xpress_topc=0`. For each row it computes the first argmax of the input-dtype sum of base logits and corrections, treating NaNs as negative infinity. It writes the winning token ID to `blk[:, 1:]` in request order and leaves the anchor column unchanged. The default Top-C path bypasses this operator.
 
 ## Parameters
 
@@ -23,9 +23,9 @@ All tensors reside on one NPU. B includes the anchor, R = N × (B − 1), V > 0 
 Adapted from upstream vLLM's XPress full-vocabulary kernel using [drslark's deferred index reduction](https://github.com/vllm-project/vllm-ascend/pull/22520#discussion_r4963069616).
 
 1. Add in FP32 and explicitly round to the input dtype before comparing. Otherwise BF16 sums that should tie can select different tokens on Ascend.
-2. Scan tiles in increasing vocabulary order. Reduce only the maximum value per tile and keep its starting offset. The first NaN wins, even over positive infinity. Equal maxima retain the earlier tile.
-3. Reload only the winning tile in each group for a leftmost indexed maximum. Compare signed zeros as equal and gather the original score for workspace so its sign is preserved. Trailing lanes are padded with negative infinity and lose ties to valid lanes.
-4. Write the ID directly for a single group. Otherwise reduce group winners in order using first-NaN and first-index priorities and write the selected absolute ID.
+2. Scan tiles in increasing vocabulary order. Reduce only the maximum value per tile and keep its starting offset. If the maximum is NaN, replace NaNs in that tile with negative infinity and repeat the reduction. This matches the full-vocabulary policy proposed in [vLLM #73469](https://github.com/vllm-project/vllm/pull/73469) without masking every element on the finite scan path. Equal maxima retain the earlier tile.
+3. Reload only the winning tile in each group and mask NaNs before finding the leftmost maximum. Compare signed zeros as equal and gather the original score for workspace so its sign is preserved. Trailing lanes are padded with negative infinity and lose ties to valid lanes.
+4. Write the ID directly for a single group. Otherwise mask NaNs in the group maxima, take the first maximum and guard the index load against padded lanes. A row containing only NaNs and negative infinity selects token 0.
 
 The scan width is twice `block_v`, capped at 8192 for BF16 and 4096 for FP16/FP32. The larger BF16 tile reduces loop iterations for the checkpoint vocabulary. Narrower tiles bound temporary storage for the other dtypes. On a 48-vector-core A3 with V = 151936 and BF16, 19 tiles cover a row. A single group rereads at most 8192 extra elements per input (5.39% of a row) and performs indexed reduction on only that tile. This avoids computing an index for every losing tile.
 
@@ -43,7 +43,7 @@ Ascend910_9382, vLLM `c5e0ae883657bf60ef160c7bbd2f49a244a0fb51`, torch-npu 2.13.
 
 ### Accuracy
 
-Across three seeds and eight corrections per shape, all 25,200 eager IDs matched CPU PyTorch. Separate changed-input graph replays checked another 8,400 IDs. Anchors were unchanged. Boundary tests checked NaNs, infinities, rounding, ties, tail masking, nonuniform row strides and signed zeros. Only active workspace entries are compared with group references. Guard entries must be unchanged.
+Across three seeds and eight corrections per shape, all 25,200 eager IDs matched CPU PyTorch. Fixed and rotating graph replays checked 6,300 final output IDs. Separate special-value tests covered 7,632 rows across eager execution and changed-input graph replay. Anchors were unchanged. Boundary tests checked NaNs, infinities, rounding, ties, tail masking, nonuniform row strides and signed zeros. Only active workspace entries are compared with group references. Guard entries must be unchanged.
 
 ### Isolated operator latency
 
@@ -51,17 +51,21 @@ Both paths include ID writeback. NPU PyTorch uses add followed by argmax. Each e
 
 | Requests | Steps | PyTorch | Triton | Change | PyTorch rotating | Triton rotating | Change |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 3 | 35.25 | 13.72 | -61.07% | 34.4 | 13.77 | -59.97% |
-| 2 | 7 | 38.59 | 20.49 | -46.92% | 37.65 | 20.53 | -45.48% |
-| 2 | 15 | 44.64 | 28.34 | -36.51% | 44.31 | 28.41 | -35.89% |
-| 8 | 3 | 42.8 | 23.61 | -44.83% | 41.91 | 23.65 | -43.58% |
-| 8 | 7 | 67.57 | 52.63 | -22.11% | 70.63 | 54.67 | -22.6% |
-| 8 | 15 | 106.09 | 77.99 | -26.49% | 128.61 | 90.34 | -29.76% |
-| 32 | 3 | 82.91 | 54.39 | -34.4% | 99.04 | 62.53 | -36.86% |
-| 32 | 7 | 221.2 | 126.34 | -42.88% | 240.19 | 146.34 | -39.07% |
-| 32 | 15 | 630.92 | 289.06 | -54.18% | 629.83 | 293.6 | -53.38% |
+| 2 | 3 | 33.29 | 14.29 | -57.08% | 32.93 | 14.36 | -56.40% |
+| 2 | 7 | 35.68 | 21.11 | -40.85% | 35.62 | 21.11 | -40.74% |
+| 2 | 15 | 42.07 | 28.81 | -31.52% | 41.84 | 28.84 | -31.08% |
+| 8 | 3 | 41.05 | 23.86 | -41.89% | 39.51 | 23.77 | -39.82% |
+| 8 | 7 | 66.37 | 53.09 | -20.01% | 67.59 | 54.07 | -20.00% |
+| 8 | 15 | 104.10 | 78.93 | -24.18% | 125.49 | 90.93 | -27.54% |
+| 32 | 3 | 82.06 | 55.14 | -32.81% | 97.83 | 63.64 | -34.95% |
+| 32 | 7 | 193.19 | 127.73 | -33.88% | 232.80 | 148.56 | -36.19% |
+| 32 | 15 | 629.03 | 295.28 | -53.06% | 627.79 | 295.61 | -52.91% |
 
-### Full-vocabulary serving performance
+### A5 validation
+
+On A5 (r296) with the same torch-npu and triton-ascend versions as A3, accuracy checks passed, including special values, workspace and graph replay. Across the nine shapes, mean operator throughput improved by **23.57%** with fixed inputs and **26.56%** with rotating corrections over NPU PyTorch (arithmetic mean of PyTorch latency / Triton latency - 1). Gains were more pronounced at larger request counts.
+
+### A3 full-vocabulary serving performance (before the NaN masking change)
 
 Qwen3-8B and Qwen3-8B-XPress-b16 used FA3, full decode graphs, greedy drafts, six Jacobi passes and `xpress_topc=0`. Only the full-vocabulary reduction changed. Both paths used the Ascend Triton latent pass. Sampling used temperature and seed zero, thinking off, EOS enabled and up to 2048 output tokens.
 
@@ -76,7 +80,7 @@ Each cell lists PyTorch / Triton medians over three 512-prompt GSM8K runs after 
 
 Isolated savings apply only to the full-vocabulary reduction. Attention, projection, verification and sampling still contribute to service time. Changes in accepted length and request mix also affect throughput.
 
-### Compilation and replay
+### A3 compilation and replay (same serving runs)
 
 With cold per-server caches and decode graph sizes 1, 2, 4, 8, 16 and 32, the 7-step service produced one scan and two merge variants. The 15-step service produced one scan and one merge variant because its smallest graph already has 15 rows. All observed argmax cache entries predated engine initialization completion. No new argmax entries appeared during the measured requests. Both services logged active ACL graph replay.
 

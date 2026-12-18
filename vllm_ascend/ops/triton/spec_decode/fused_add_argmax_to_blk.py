@@ -9,26 +9,6 @@ from vllm.triton_utils import tl, triton
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 DEFAULT_VOCAB_TILE_SIZE = 4096
-_FP32_MAGNITUDE_MASK = tl.constexpr(0x7FFFFFFF)
-_FP32_POSITIVE_INFINITY_BITS = tl.constexpr(0x7F800000)
-
-
-@triton.jit
-def _first_argmax(scores, lane, WIDTH: tl.constexpr):
-    maximum = tl.max(scores, axis=0)
-    is_nan = (scores.to(tl.int32, bitcast=True) & _FP32_MAGNITUDE_MASK) > _FP32_POSITIVE_INFINITY_BITS
-    # NaNs occupy [0, WIDTH), numeric winners [WIDTH, 2*WIDTH).
-    # Within either range the minimum is the first matching lane. These
-    # integer priorities are exactly representable in FP32 for Triton tiles.
-    lane_fp32 = lane.to(tl.float32)
-    priority = tl.where(is_nan, lane_fp32, tl.where(scores == maximum, WIDTH + lane_fp32, 2.0 * WIDTH))
-    first = tl.min(priority, axis=0).to(tl.int32)
-    return first & (WIDTH - 1)
-
-
-@triton.jit
-def _is_nan(value):
-    return (value.to(tl.int32, bitcast=True) & _FP32_MAGNITUDE_MASK) > _FP32_POSITIVE_INFINITY_BITS
 
 
 @triton.jit
@@ -66,16 +46,22 @@ def _argmax_partial_kernel(
     start = group * group_size
     peak = -float("inf")
     winner = start
-    # Scan in vocabulary order. A tie or a later NaN cannot replace the first winner.
+    # Scan in vocabulary order. Keep the first tile on ties, including all -inf.
     for tile in range(tl.cdiv(tl.minimum(group_size, vocab - start), WIDTH)):
         offset = start + tile * WIDTH
-        score = tl.max(_scores(base, bias, offset, vocab, WIDTH), 0).to(tl.float32)
-        take = ~_is_nan(peak) & (_is_nan(score) | (score > peak))
+        scores = _scores(base, bias, offset, vocab, WIDTH)
+        score = tl.max(scores, 0).to(tl.float32)
+        # Some backends propagate NaNs through max. Only rescan affected tiles.
+        if score != score:
+            safe = tl.where(scores == scores, scores, tl.full((), -float("inf"), base_ptr.dtype.element_ty))
+            score = tl.max(safe, 0).to(tl.float32)
+        take = score > peak
         peak = tl.where(take, score, peak)
         winner = tl.where(take, offset, winner)
 
     # Only the winning tile needs an index. Normalize signed zeros for leftmost ties.
     scores = _scores(base, bias, winner, vocab, WIDTH)
+    scores = tl.where(scores == scores, scores, tl.full((), -float("inf"), base.dtype.element_ty))
     zero = tl.full((), 0.0, base_ptr.dtype.element_ty)
     _, pos = tl.max(tl.where(scores == zero, zero, scores), 0, return_indices=True, return_indices_tie_break_left=True)
     token = winner + pos
@@ -92,8 +78,10 @@ def _argmax_to_block_kernel(val_ptr, idx_ptr, blk_ptr, chunks, steps, val_stride
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, TILE)
     values = tl.load(val_ptr + row * val_stride + lane, mask=lane < chunks, other=-float("inf"))
-    chunk = _first_argmax(values, lane, TILE)
-    token = tl.load(idx_ptr + row * idx_stride + chunk)
+    values = tl.where(values == values, values, -float("inf"))
+    values = tl.where(values == 0.0, 0.0, values)
+    chunk = tl.argmax(values, axis=0, tie_break_left=True)
+    token = tl.load(idx_ptr + row * idx_stride + chunk, mask=chunk < chunks, other=0)
     tl.store(blk_ptr + row + row // steps + 1, token)
 
 
@@ -107,8 +95,8 @@ def fused_add_argmax_to_blk(
 ) -> None:
     """Reduce contiguous vocab axes [N*(B-1),V] into blk[:,1:], retaining its anchor column.
 
-    Round to base.dtype before selecting the first maximum. Upstream scratch capacity
-    is unchanged. Only the active group prefix is used for multi-program rows.
+    Round to base.dtype and treat NaNs as -inf before selecting the first maximum.
+    Upstream scratch capacity is unchanged. Only the active group prefix is used for multi-program rows.
     """
     rows, vocab = base.shape
     n, block = blk.shape
