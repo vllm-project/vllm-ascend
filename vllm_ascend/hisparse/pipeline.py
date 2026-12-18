@@ -67,6 +67,21 @@ def adapt_pipeline_validation(original, supported):
     return functools.wraps(original)(namespace[function.name])
 
 
+def wrap_pipeline_validation(original, supported):
+    adapted = None
+
+    @functools.wraps(original)
+    def validate(config):
+        nonlocal adapted
+        if config.parallel_config.pipeline_parallel_size <= 1 or not supported(config):
+            return original(config)
+        if adapted is None:
+            adapted = adapt_pipeline_validation(original, supported)
+        return adapted(config)
+
+    return validate
+
+
 def install_pipeline_validation():
     from vllm.config import VllmConfig
     from vllm.platforms import current_platform
@@ -78,13 +93,12 @@ def install_pipeline_validation():
     def supported(config):
         backend = current_platform.get_hisparse_backend_cls()
         transfer = config.kv_transfer_config
-        return (
-            backend == "vllm_ascend.hisparse.backend.AscendHiSparseBackend"
-            and transfer is not None
-            and transfer.has_connector("HiSparseConnector")
+        return backend == "vllm_ascend.hisparse.backend.AscendHiSparseBackend" and (
+            config.attention_config.hisparse_config is not None
+            or (transfer is not None and transfer.has_connector("HiSparseConnector"))
         )
 
     if not getattr(VllmConfig.__post_init__, "_ascend_hisparse_pp", False):
-        adapted = adapt_pipeline_validation(VllmConfig.__post_init__, supported)
+        adapted = wrap_pipeline_validation(VllmConfig.__post_init__, supported)
         adapted._ascend_hisparse_pp = True
         VllmConfig.__post_init__ = adapted
