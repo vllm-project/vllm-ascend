@@ -106,11 +106,13 @@ The wrapper launches one program per owned head and token. The two cutoff
 sorts each process `TP * 16` candidates. The final sort uses twice that
 width to include forced pages. Head count, TopK, candidate count, page size,
 forced-page settings and the FP32 sentinel are compile-time constants.
-Token count, first head and query length are runtime arguments. Warmup and
-graph capture use the same wrapper as decode.
+Token count, first head and query length are runtime arguments. The merge
+kernel uses `do_not_specialize` for token count and query length. Warmup
+and graph capture use the same wrapper as decode.
 
 In `test_msa_m3_index_postprocess.py`, `test_merge_index_pages` constructs
 all peers on one NPU and checks packed bits, ordered IDs and counts against
-a CPU reference. It covers TP4 with 7 and 12 requests at query length 8,
-plus TP2 partial tiles and overlapping forced pages at query length 1.
+a CPU reference. TP4 covers a single token and batches of 7 and 12 requests
+at query length 8. TP2 covers partial tiles and overlapping forced pages
+at query length 1.
 `test_native_sharded_tp_graph_replay` covers HCCL and changed graph inputs.
