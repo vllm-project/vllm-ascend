@@ -320,10 +320,7 @@ class _CpuKernel:
 
 
 def _load_cpu_kernel() -> _CpuKernel:
-    source = (
-        Path(__file__).resolve().parents[5]
-        / "vllm_ascend/ops/triton/qwen4_exp/prepare_qsa_rope_cache.py"
-    )
+    source = Path(__file__).resolve().parents[5] / "vllm_ascend/ops/triton/qwen4_exp/prepare_qsa_rope_cache.py"
     module = ast.parse(source.read_text(encoding="utf-8"))
     kernel_node = next(
         node

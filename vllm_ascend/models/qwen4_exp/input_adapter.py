@@ -11,6 +11,7 @@ MRoPE cache gather.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from typing import Any
 
@@ -46,6 +47,56 @@ def _layer_indexer_quant_mode(layer: Any) -> int:
     compressed_cache = getattr(layer.indexer, "compressed_key_cache", None)
     dtype = getattr(compressed_cache, "dtype", None)
     return indexer_quant_mode(dtype, getattr(compressed_cache, "head_size", INDEXER_HEAD_DIM + 4))
+
+
+class _GrowableRopeWorkspace:
+    """Reusable packed and split rotary buffers for eager shapes.
+
+    Eager model forwards consume the gathered rows immediately, so different
+    prefill lengths can share one grow-on-demand allocation.  Only shapes
+    registered by graph capture keep fixed per-shape addresses.
+    """
+
+    def __init__(self) -> None:
+        self._packed: torch.Tensor | None = None
+        self._cos: torch.Tensor | None = None
+        self._sin: torch.Tensor | None = None
+        self._capacity_rows = 0
+
+    def buffers(
+        self,
+        positions_shape: tuple[int, ...],
+        width: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        rows = math.prod(positions_shape)
+        if self._packed is None or rows > self._capacity_rows:
+            capacity = max(rows, self._capacity_rows * 2)
+            packed = torch.empty((capacity, width), dtype=dtype, device=device)
+            cos: torch.Tensor | None = None
+            sin: torch.Tensor | None = None
+            if width % 2 == 0:
+                half_width = width // 2
+                cos = torch.empty((capacity, half_width), dtype=dtype, device=device)
+                sin = torch.empty_like(cos)
+            self._packed = packed
+            self._cos = cos
+            self._sin = sin
+            self._capacity_rows = capacity
+        packed = self._packed
+        cos = self._cos
+        sin = self._sin
+        assert packed is not None
+        packed_view = packed[:rows].view(*positions_shape, width)
+        if cos is None or sin is None:
+            return packed_view, None, None
+        half_width = width // 2
+        return (
+            packed_view,
+            cos[:rows].view(*positions_shape, half_width),
+            sin[:rows].view(*positions_shape, half_width),
+        )
 
 
 class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
@@ -173,13 +224,42 @@ class Qwen4ExpPreparedInputAdapter:
     def __init__(self, layers: Iterable[torch.nn.Module]) -> None:
         self._layers: tuple[Any, ...] = ()
         self._prepare_rope_cache_npu: Any = None
+        # Fixed-address buffers registered during graph capture.
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._rope_pair_buffers: dict[
             tuple[int, tuple[int, ...], torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]
         ] = {}
+        self._rope_workspaces: dict[tuple[int, int, torch.dtype, torch.device], _GrowableRopeWorkspace] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
         self.register_layers(layers)
+
+    def _stable_rope_buffers(
+        self,
+        cache: torch.Tensor,
+        positions_shape: tuple[int, ...],
+        positions_ndim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        width = int(cache.shape[-1])
+        key = (cache.data_ptr(), (*positions_shape, width), dtype, device)
+        buffer = self._rope_buffers.get(key)
+        if buffer is None:
+            buffer = torch.empty((*positions_shape, width), dtype=dtype, device=device)
+            torch._dynamo.maybe_mark_dynamic(buffer, positions_ndim - 1)
+            self._rope_buffers[key] = buffer
+        pair = self._rope_pair_buffers.get(key) if width % 2 == 0 else None
+        if width % 2 == 0 and pair is None:
+            half_width = width // 2
+            cos_buffer = torch.empty((*positions_shape, half_width), dtype=dtype, device=device)
+            sin_buffer = torch.empty_like(cos_buffer)
+            torch._dynamo.maybe_mark_dynamic(cos_buffer, positions_ndim - 1)
+            torch._dynamo.maybe_mark_dynamic(sin_buffer, positions_ndim - 1)
+            pair = (cos_buffer, sin_buffer)
+            self._rope_pair_buffers[key] = pair
+        cos_buffer, sin_buffer = pair if pair is not None else (None, None)
+        return buffer, cos_buffer, sin_buffer
 
     def register_layers(self, layers: Iterable[torch.nn.Module], *, is_draft: bool = False) -> None:
         """Include QSA attention layers from the target or MTP draft model."""
@@ -205,17 +285,27 @@ class Qwen4ExpPreparedInputAdapter:
             input_batch.num_tokens_after_padding,
         )
 
-    def prepare_positions(self, positions: torch.Tensor, num_tokens: int) -> None:
-        """Prepare one- or three-axis MRoPE positions for capture/replay."""
+    def prepare_positions(
+        self,
+        positions: torch.Tensor,
+        num_tokens: int,
+        *,
+        for_capture: bool = False,
+    ) -> None:
+        """Prepare one- or three-axis MRoPE positions for capture/replay.
+
+        Shapes registered during graph capture keep fixed-address buffers for
+        replay. Eager shapes share one growable workspace per cache instead of
+        retaining an allocation per distinct prefill length.
+        """
         if positions.ndim == 1:
             positions = positions[:num_tokens]
         elif positions.ndim == 2:
             positions = positions[:, :num_tokens]
         else:
             raise ValueError("QSA positions must be one- or two-dimensional")
-        prepared_by_cache: dict[
-            tuple[object, ...], tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
-        ] = {}
+        positions_shape = tuple(positions.shape)
+        prepared_by_cache: dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = {}
         for layer in self._layers:
             if getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp."):
                 continue
@@ -224,7 +314,7 @@ class Qwen4ExpPreparedInputAdapter:
             target_device = layer.q_norm.weight.device
             cache_key = (
                 cache.data_ptr(),
-                tuple(positions.shape),
+                positions_shape,
                 target_dtype,
                 target_device,
             )
@@ -232,23 +322,24 @@ class Qwen4ExpPreparedInputAdapter:
             if prepared is None:
                 width = int(cache.shape[-1])
                 half_width = width // 2
-                key = (cache.data_ptr(), (*positions.shape, width), target_dtype, target_device)
-                buffer = self._rope_buffers.get(key)
-                if buffer is None:
-                    buffer = torch.empty((*positions.shape, width), dtype=target_dtype, device=target_device)
-                    torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
-                    self._rope_buffers[key] = buffer
-                pair = self._rope_pair_buffers.get(key) if width % 2 == 0 else None
-                if width % 2 == 0 and pair is None:
-                    cos_buffer = torch.empty(
-                        (*positions.shape, half_width), dtype=target_dtype, device=target_device
+                key = (cache.data_ptr(), (*positions_shape, width), target_dtype, target_device)
+                if for_capture or key in self._rope_buffers:
+                    buffer, cos_buffer, sin_buffer = self._stable_rope_buffers(
+                        cache, positions_shape, positions.ndim, target_dtype, target_device
                     )
-                    sin_buffer = torch.empty_like(cos_buffer)
-                    torch._dynamo.maybe_mark_dynamic(cos_buffer, positions.ndim - 1)
-                    torch._dynamo.maybe_mark_dynamic(sin_buffer, positions.ndim - 1)
-                    pair = (cos_buffer, sin_buffer)
-                    self._rope_pair_buffers[key] = pair
-                cos_buffer, sin_buffer = pair if pair is not None else (None, None)
+                else:
+                    workspace_key = (cache.data_ptr(), width, target_dtype, target_device)
+                    workspace = self._rope_workspaces.get(workspace_key)
+                    if workspace is None:
+                        workspace = _GrowableRopeWorkspace()
+                        self._rope_workspaces[workspace_key] = workspace
+                    buffer, cos_buffer, sin_buffer = workspace.buffers(
+                        positions_shape, width, target_dtype, target_device
+                    )
+                    torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
+                    if cos_buffer is not None and sin_buffer is not None:
+                        torch._dynamo.maybe_mark_dynamic(cos_buffer, positions.ndim - 1)
+                        torch._dynamo.maybe_mark_dynamic(sin_buffer, positions.ndim - 1)
                 fused = False
                 # Gather packed and split rotary rows in one NPU launch; CPU
                 # tensors and unsupported layouts keep the eager fallback below.

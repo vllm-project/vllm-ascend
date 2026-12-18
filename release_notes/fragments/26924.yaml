@@ -7,4 +7,5 @@ entries:
       for decode, prefill, and MTP target steps: packed rotary rows and their
       cos/sin halves are gathered in one device launch instead of separate eager
       clamp, index, and copy operations, and the halves are consumed directly by
-      RoPE.
+      RoPE. Eager prefill shapes share a growable per-cache workspace while
+      graph-captured shapes keep fixed-address buffers.
