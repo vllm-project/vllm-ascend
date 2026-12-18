@@ -12,7 +12,7 @@ Qwen3.8-Flash-Next is a multimodal Mixture-of-Experts (MoE) model and an experim
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated, PD separation, and MemCache three-tier pooling deployment.
 
-`Qwen3.8-Flash-Next` was first supported in **vLLM Ascend v0.26.0rc**, and this document has been refreshed based on **vLLM Ascend v0.34.0** for PD separation (Section 5.2 W4A8C8 direct transfer on A3 series and 950DT products) and Memcache KV cache pooling (Section 5.5 on A2 series, A3 series W4A8C8, and 950DT products W4A8-MXFP). The examples use W4A8 and W4A8C8 checkpoints (MXFP variants on 950DT products); validate external cache hits and, when third-tier storage is enabled, SSD eviction and readback on your target runtime image. To use the latest features and achieve the best performance, it is recommended to use **vLLM Ascend v0.34.0** or later.
+`Qwen3.8-Flash-Next` was first supported in **vLLM Ascend v0.26.0rc**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for PD separation (Section 5.2 W4A8C8 direct transfer on A3 series and 950DT products) and Memcache KV cache pooling (Section 5.5 on A2 series, A3 series W4A8C8, and 950DT products W4A8-MXFP). The examples use W4A8 and W4A8C8 checkpoints (MXFP variants on 950DT products); validate external cache hits and, when third-tier storage is enabled, SSD eviction and readback on your target runtime image. To use the latest features and achieve the best performance, it is recommended to use **vLLM Ascend v0.35.0rc1** or later.
 
 !!! warning
 
@@ -54,7 +54,7 @@ Select the image for your target hardware.
 
     Run Docker on the host. `IMAGE` selects the image; `NAME` is the container name used by `docker exec`. Image versions follow the documentation release; replace the version template when copying raw Markdown.
 
-    The image tag template follows the documentation build. For the recommended vLLM Ascend v0.34.0 runtime, select the matching v0.34.0 image tag for your hardware if the rendered tag is from another release. This also applies to the pooling images in Section 4.3.
+    The image tag template follows the documentation build. For the recommended vLLM Ascend v0.35.0rc1 runtime, select the matching v0.35.0rc1 image tag for your hardware if the rendered tag is from another release. This also applies to the pooling images in Section 4.3.
 
 === "A2 series"
 
@@ -3027,8 +3027,8 @@ Use the startup `CacheConfig` log and Memcache / MemFabric / UBS IO metrics (`me
 **Key parameters:**
 
 - Keep `PYTHONHASHSEED=0` consistent across workers. `lookup_rpc_port` sets a local IPC identifier suffixed with the DP rank; use distinct Prefill and Decode names (`qwen38_pool_p` and `qwen38_pool_d`), and append an instance suffix when running multiple instances on the same host.
-- **Mamba / hybrid prefix-caching compatibility on vLLM v0.34.0:** Upstream vLLM v0.34.0 deprecates `--mamba-cache-mode` (no longer effective on CLI), while `vllm_ascend` derives `mamba_cache_mode="align"` from `--enable-prefix-caching` (`vllm_ascend.utils.get_mamba_cache_mode`). Because `AscendStore` requires `"align"` mode for Mamba/GDN hybrid cache groups, keep `--enable-prefix-caching` enabled on roles mounting `AscendStoreConnector`, check the resolved `CacheConfig` at startup, and validate startup, first pool write, repeat external hit, and P-to-D generation on your target image.
-- **Decode CUDA graph capture sizes with MTP:** On vLLM v0.34.0+, A3 pooling Decode uses request-count `decode_cudagraph_capture_request_sizes` (`[1,2,3,4,8,10,11,12,16,24,32]`). On older images that only accept token-count `cudagraph_capture_sizes`, every entry must be a multiple of `num_speculative_tokens + 1` (`4` for MTP3).
+- **Mamba / hybrid prefix-caching compatibility on vLLM Ascend v0.35.0rc1+:** Upstream vLLM v0.34.0+ deprecates `--mamba-cache-mode` (no longer effective on CLI), while `vllm_ascend` derives `mamba_cache_mode="align"` from `--enable-prefix-caching` (`vllm_ascend.utils.get_mamba_cache_mode`). Because `AscendStore` requires `"align"` mode for Mamba/GDN hybrid cache groups, keep `--enable-prefix-caching` enabled on roles mounting `AscendStoreConnector`, check the resolved `CacheConfig` at startup, and validate startup, first pool write, repeat external hit, and P-to-D generation on your target image.
+- **Decode CUDA graph capture sizes with MTP:** On vLLM Ascend v0.35.0rc1+ (vLLM v0.34.0+), A3 pooling Decode uses request-count `decode_cudagraph_capture_request_sizes` (`[1,2,3,4,8,10,11,12,16,24,32]`). On older images that only accept token-count `cudagraph_capture_sizes`, every entry must be a multiple of `num_speculative_tokens + 1` (`4` for MTP3).
 - **Connector and layerwise modes by platform and role:** All three platforms mount `MultiConnector` (`MooncakeConnectorV2` + `AscendStoreConnector`). On **A2 series**, `MooncakeConnectorV2` and `AscendStoreConnector` both run non-layerwise (`use_layerwise: false`), routed by the standard PD proxy. On **A3 series and 950DT products** (routed by `load_balance_proxy_layerwise_server_example.py`), configure the two sub-connectors separately:
 
 | Sub-connector | Prefill (`kv_producer`) | Decode (`kv_consumer`) |
