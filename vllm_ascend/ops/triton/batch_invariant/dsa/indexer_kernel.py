@@ -149,20 +149,6 @@ def _validate_indexer_metadata(
     return num_requests
 
 
-def triton_lightning_indexer_external_scores(
-    query: torch.Tensor,
-    key_cache: torch.Tensor,
-    weights: torch.Tensor,
-    block_table: torch.Tensor,
-    cumulative_query_lens: torch.Tensor,
-    sequence_lens: torch.Tensor,
-) -> torch.Tensor:
-    """Compute packed-request scores without materializing dense KV."""
-    requests = _validate_indexer_metadata(query, block_table, cumulative_query_lens, sequence_lens)
-    return _paged_indexer_scores(query, key_cache, weights, block_table,
-                                cumulative_query_lens, sequence_lens, requests)
-
-
 def triton_lightning_indexer_external_adapter(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -172,36 +158,7 @@ def triton_lightning_indexer_external_adapter(
     sequence_lens: torch.Tensor,
     sparse_count: int = 2048,
 ) -> torch.Tensor:
-    """Drop-in packed-request adapter around the unchanged original Indexer."""
-    if sparse_count <= 0:
-        raise ValueError("sparse_count must be positive")
-    scores = triton_lightning_indexer_external_scores(
-        query,
-        key_cache,
-        weights,
-        block_table,
-        cumulative_query_lens,
-        sequence_lens,
-    )
-    selected_count = min(sparse_count, scores.shape[-1])
-    values, indices = torch.topk(scores, selected_count, dim=-1, sorted=True)
-    indices = torch.where(
-        torch.isfinite(values), indices, torch.full_like(indices, -1)
-    )
-    if selected_count < sparse_count:
-        indices = torch.cat(
-            (
-                indices,
-                torch.full(
-                    (indices.shape[0], sparse_count - selected_count),
-                    -1,
-                    dtype=indices.dtype,
-                    device=indices.device,
-                ),
-            ),
-            dim=-1,
-        )
-    return indices.to(torch.int32).unsqueeze(1)
+    return _paged_topk(query, key_cache, weights, block_table, cumulative_query_lens, sequence_lens, sparse_count)
 
 
 @triton.jit
@@ -232,31 +189,55 @@ def _paged_scores(Q, K, W, TABLE, OWNERS, LENGTHS, O, N, PAGES,
         tl.store(O + token.to(tl.int64) * N + ns, scores, mask=valid)
 
 
-def _paged_indexer_scores(query, cache, weights, table, cumulative, seq_lens, requests):
+_QUERY_CHUNK = 256
+
+
+def _score_chunk(query, cache, weights, table, owners, lengths, single_query):
     tokens, heads, dim = query.shape
-    if weights.shape != query.shape[:2]:
-        raise ValueError("weights must have shape [T,H]")
-    if cache.ndim != 4 or cache.shape[2:] != (1, dim) or not cache.shape[0] or not cache.shape[1]:
-        raise ValueError("expected nonempty PA_BSND cache [blocks,page,1,D]")
     capacity = table.shape[1] * cache.shape[1]
-    # Keep top-k's original domain and tie behavior; only scores, never keys,
-    # have a capacity-sized allocation. Invalid scores remain negative infinity.
     scores = torch.full((tokens, capacity), -float("inf"), device=query.device, dtype=torch.float32)
-    if tokens == requests:
-        owners, lengths = cumulative, seq_lens
-    else:
-        owners, lengths, _ = prepare_query_metadata(cumulative, seq_lens, tokens)
     _paged_scores[(tokens,)](
         query.contiguous(), cache, weights.contiguous(), table, owners.contiguous(), lengths.contiguous(),
         scores, capacity, cache.shape[0], cache.shape[1], table.stride(0), table.stride(1),
-        cache.stride(0), cache.stride(1), cache.stride(3), heads, dim, 256, tokens == requests,
+        cache.stride(0), cache.stride(1), cache.stride(3), heads, dim, 256, single_query,
         enable_mixed_cv=True, enable_auto_bind_sub_block=True, disable_tightly_coupled_buffer_reuse=True)
     return scores
 
 
-def packed_indexer_scores(query, key_cache, weights, block_table,
-                          cumulative_query_lens, sequence_lens):
-    requests = _validate_indexer_metadata(query, block_table, cumulative_query_lens, sequence_lens)
+def _paged_topk(query, cache, weights, table, cumulative, seq_lens, sparse_count):
+    requests = _validate_indexer_metadata(query, table, cumulative, seq_lens)
+    if sparse_count <= 0:
+        raise ValueError("sparse_count must be positive")
+    tokens, _, dim = query.shape
+    if weights.shape != query.shape[:2]:
+        raise ValueError("weights must have shape [T,H]")
+    if cache.ndim != 4 or cache.shape[2:] != (1, dim) or not cache.shape[0] or not cache.shape[1]:
+        raise ValueError("expected nonempty PA_BSND cache [blocks,page,1,D]")
+
+    single_query = tokens == requests
+    if single_query:
+        owners, lengths = cumulative, seq_lens
+    else:
+        # Expand once: a packed request can straddle two chunks.
+        owners, lengths, _ = prepare_query_metadata(cumulative, seq_lens, tokens)
+
+    selected = min(sparse_count, table.shape[1] * cache.shape[1])
+    result = torch.full((tokens, 1, sparse_count), -1, device=query.device, dtype=torch.int32)
+    for start in range(0, tokens, _QUERY_CHUNK):
+        rows = slice(start, min(start + _QUERY_CHUNK, tokens))
+        # Decode uses the local program ID; packed owners index the original table.
+        scores = _score_chunk(query[rows], cache, weights[rows], table[rows] if single_query else table,
+                              owners[rows], lengths[rows], single_query)
+        # Keep the full candidate domain, including ties, for every row.
+        values, indices = torch.topk(scores, selected, dim=-1, sorted=True)
+        result[rows, 0, :selected] = torch.where(torch.isfinite(values), indices, -1).to(torch.int32)
+        del scores, values, indices
+    return result
+
+
+def packed_indexer(query, key_cache, weights, block_table, cumulative_query_lens,
+                   sequence_lens, sparse_count=2048):
+    weights = weights.float()
     if (query.shape[1:] != (64, 128) or weights.shape != query.shape[:2]
             or query.dtype != torch.bfloat16 or key_cache.dtype != torch.bfloat16
             or weights.dtype != torch.float32):
@@ -264,20 +245,4 @@ def packed_indexer_scores(query, key_cache, weights, block_table,
     tensors = (query, key_cache, weights, block_table, cumulative_query_lens, sequence_lens)
     if query.device.type != 'npu' or any(x.device != query.device for x in tensors):
         raise ValueError('Packed Indexer inputs must reside on the same NPU')
-    return _paged_indexer_scores(query, key_cache, weights, block_table,
-                                cumulative_query_lens, sequence_lens, requests)
-
-
-def packed_indexer(query, key_cache, weights, block_table, cumulative_query_lens,
-            sequence_lens, sparse_count=2048):
-    if sparse_count <= 0:
-        raise ValueError('sparse_count must be positive')
-    scores = packed_indexer_scores(query, key_cache, weights.float(), block_table,
-                                   cumulative_query_lens, sequence_lens)
-    selected = min(sparse_count, scores.shape[-1])
-    values, indices = torch.topk(scores, selected, dim=-1, sorted=True)
-    indices = torch.where(torch.isfinite(values), indices, torch.full_like(indices, -1))
-    if selected < sparse_count:
-        indices = torch.cat((indices, torch.full((indices.shape[0], sparse_count-selected),
-                             -1, dtype=indices.dtype, device=indices.device)), dim=-1)
-    return indices.to(torch.int32).unsqueeze(1)
+    return _paged_topk(query, key_cache, weights, block_table, cumulative_query_lens, sequence_lens, sparse_count)

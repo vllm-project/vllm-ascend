@@ -16,6 +16,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def load_native_ops():
+    # Standalone runs do not go through the worker's lazy C++ op initialization.
+    import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+
 def test_attention_page_offsets_cross_int32_boundary():
     # Keep wrapped offsets inside the allocation so a regression reads sentinels.
     boundary = 1 << 15
@@ -67,6 +73,28 @@ def test_indexer_to_attention(counts):
              for t, row in enumerate(expected_ids.tolist())]
     expected = torch.tensor(means, dtype=torch.bfloat16)[:, None, None].expand(tokens, 16, 512)
     torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("counts", [(1,) * 257, (3, 254)], ids=["decode", "packed"])
+def test_indexer_chunk_boundary(heads, counts, monkeypatch):
+    from vllm_ascend.ops.triton.batch_invariant.dsa import indexer_kernel as kernel
+
+    # The second chunk starts either at request 256 or within request 1.
+    torch.manual_seed(7)
+    q = torch.randn((sum(counts), heads, 128), dtype=torch.bfloat16, device="npu")
+    w = q.new_ones(q.shape[:2])
+    cache = torch.randn((9, 128, 1, 128), dtype=q.dtype, device=q.device)
+    table = torch.arange(len(counts) * 3, dtype=torch.int32, device=q.device).reshape(-1, 3) % 9
+    cu = table.new_tensor(counts).cumsum(0, dtype=torch.int32)
+    lengths = table.new_full((len(counts),), 321)
+    args = q, cache, w, table, cu, lengths
+    with patch.object(kernel, "_score_chunk", wraps=kernel._score_chunk) as score:
+        actual = indexer(*args)
+    assert [len(call.args[0]) for call in score.call_args_list] == [256, 1]
+    monkeypatch.setattr(kernel, "_QUERY_CHUNK", len(q))
+    expected = indexer(*args)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("counts,heads,replay", [
