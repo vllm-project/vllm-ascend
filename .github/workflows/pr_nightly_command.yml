@@ -82,19 +82,27 @@ jobs:
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
           PUBLISH_ALLOWED_USERS: ${{ vars.PRESMOKE_PUBLISH_ALLOWED_USERS }}
         run: |
-          PERMISSION_JSON=$(gh api "repos/$REPO/collaborators/$ACTOR/permission")
+          PERMISSION_JSON=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" 2>/dev/null || echo '{}')
           ROLE_NAME=$(echo "$PERMISSION_JSON" | jq -r '.role_name // empty')
+          # The legacy `permission` field also accepts a custom repository
+          # role that grants push (its role_name is the custom role's name
+          # and its `permission` reports write); the triage+ check below and
+          # the write+ checks use it.
           LEGACY_PERMISSION=$(echo "$PERMISSION_JSON" | jq -r '.permission // empty')
+          TRIAGE_PLUS="false"
           case "$ROLE_NAME" in
-            triage|write|maintain|admin)
-              echo "User $ACTOR has $ROLE_NAME role, authorized."
-              echo "is_authorized=true" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "::error::User $ACTOR does not have triage+ permission and is not authorized to trigger nightly tests."
-              echo "is_authorized=false" >> "$GITHUB_OUTPUT"
-              ;;
+            triage|write|maintain|admin) TRIAGE_PLUS="true" ;;
           esac
+          case "$LEGACY_PERMISSION" in
+            write|admin) TRIAGE_PLUS="true" ;;
+          esac
+          if [ "$TRIAGE_PLUS" = "true" ]; then
+            echo "User $ACTOR has $ROLE_NAME role, authorized."
+            echo "is_authorized=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::User $ACTOR does not have triage+ permission and is not authorized to trigger nightly tests."
+            echo "is_authorized=false" >> "$GITHUB_OUTPUT"
+          fi
 
           # --publish writes the presmoke build into the standard nightly
           # repositories, so it requires more than the triage+ needed to

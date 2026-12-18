@@ -183,8 +183,11 @@ jobs:
 
           PR_AUTHOR=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .user.login)
           ROLE=""
+          LEGACY_PERM=""
           if [ "$ACTOR" != "$PR_AUTHOR" ]; then
-            ROLE=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq '.role_name // empty' || true)
+            PERMISSION_JSON=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" 2>/dev/null || echo '{}')
+            ROLE=$(echo "$PERMISSION_JSON" | jq -r '.role_name // empty')
+            LEGACY_PERM=$(echo "$PERMISSION_JSON" | jq -r '.permission // empty')
           fi
 
           # Operator allowlist. Logins are case-insensitive, like GitHub
@@ -203,6 +206,12 @@ jobs:
           case "$ACTOR:$ROLE" in
             "$PR_AUTHOR":*) ALLOWED=true ;;
             *:triage|*:write|*:maintain|*:admin) ALLOWED=true ;;
+          esac
+          # The legacy `permission` field also accepts a custom repository
+          # role that grants push (its role_name is the custom role's name
+          # and its `permission` reports write).
+          case "$ACTOR:$LEGACY_PERM" in
+            *:write|*:admin) ALLOWED=true ;;
           esac
           if [ "$IS_OPERATOR" = true ]; then
             ALLOWED=true
