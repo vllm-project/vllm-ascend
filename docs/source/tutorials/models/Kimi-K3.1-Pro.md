@@ -2355,7 +2355,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
     SPECULATIVE_CONFIG="$(
       printf \
-      '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
+      '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
       "$DRAFT_MODEL_PATH"
     )"
 
@@ -2479,7 +2479,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
     SPECULATIVE_CONFIG="$(
         printf \
-        '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
+        '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
         "$DRAFT_MODEL_PATH"
     )"
 
