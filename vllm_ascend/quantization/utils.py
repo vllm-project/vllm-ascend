@@ -88,12 +88,17 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type=None) -> int:
             or model_type == "minimax_m3"
         ):
             scale_alg = DynamicMXQuantScaleAlg.CEIL
-        else:
-            scale_alg = DynamicMXQuantScaleAlg.MAX_EXPONENT
-            if getattr(model_config, "hf_config", None) is not None:
+        elif getattr(model_config, "hf_config", None) is not None:
+            scale_alg = vars(model_config).get("_ascend_dynamic_mx_quant_scale_alg")
+            if scale_alg is None:
                 from vllm.model_executor.model_loader.utils import get_model_cls
 
-                scale_alg = getattr(get_model_cls(model_config), "dynamic_mx_quant_scale_alg", scale_alg)
+                scale_alg = getattr(
+                    get_model_cls(model_config), "dynamic_mx_quant_scale_alg", DynamicMXQuantScaleAlg.MAX_EXPONENT
+                )
+                model_config._ascend_dynamic_mx_quant_scale_alg = scale_alg
+        else:
+            scale_alg = DynamicMXQuantScaleAlg.MAX_EXPONENT
 
     if (
         dst_type is not None

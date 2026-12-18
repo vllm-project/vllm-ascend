@@ -848,11 +848,9 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
-        hidden_states = mlp_compute_input.hidden_states
-        if mlp_compute_input.dynamic_scale is None and self._dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.CEIL:
-            hidden_states, pertoken_scale = self.apply_act_quant(mlp_compute_input, hidden_states)
-        else:
-            hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
+        hidden_states, pertoken_scale = self._quant_hidden_states(
+            mlp_compute_input.hidden_states, mlp_compute_input.dynamic_scale
+        )
         layer = mlp_compute_input.layer
         assert layer is not None
         hidden_states = torch_npu.npu_grouped_matmul(
@@ -888,7 +886,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             if input_dtype in [torch.bfloat16, torch.float16]
             else (torch.bfloat16 if use_bf16 else torch.float16)
         )
-        output = torch_npu.npu_grouped_matmul(
+        return torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=self._get_weights(layer, "w2_weight"),
             scale=self._get_weights(layer, "w2_weight_scale"),
@@ -904,7 +902,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             x_dtype=None,
             weight_dtype=None,
         )[0]
-        return output
 
 
 @register_scheme("W8A8_MXFP8", "ds_linear")

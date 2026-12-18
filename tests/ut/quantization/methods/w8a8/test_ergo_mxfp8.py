@@ -54,7 +54,8 @@ def test_modelopt_mxfp8_w13_layout(activation, expected_rows):
     assert layer.w2_weight_scale.shape == (3, 128, 2)
 
 
-def test_ergo_checkpoint_and_staged_expert_forward():
+@pytest.mark.parametrize("prequantized", [True, False])
+def test_ergo_checkpoint_and_staged_expert_forward(prequantized):
     """Run the native weight loader and dispatch-local MLP with CPU GEMM substitutes."""
     pytest.importorskip("vllm.models.ergo", reason="requires the vLLM Ergo model and stacked non-gated loader")
     config = SimpleNamespace(
@@ -137,9 +138,11 @@ def test_ergo_checkpoint_and_staged_expert_forward():
 
     layer.expert_output_norm_scale = torch.arange(1, 4).float().unsqueeze(1).expand(3, 128).contiguous()
     layer.expert_output_norm_eps = 1e-12
+    quantized_input = torch.ones(4, 128).to(torch.float8_e4m3fn)
+    input_scale = torch.full((4, 2, 2), 127, dtype=torch.uint8)
     inputs = MoEMlpComputeInput(
-        hidden_states=torch.ones(4, 128).to(torch.float8_e4m3fn),
-        dynamic_scale=torch.full((4, 2, 2), 127, dtype=torch.uint8),
+        hidden_states=quantized_input if prequantized else quantized_input.to(torch.bfloat16),
+        dynamic_scale=input_scale if prequantized else None,
         group_list=torch.tensor([1, 0, 2]),
         group_list_type=1,
         topk_scales=None,
@@ -152,17 +155,22 @@ def test_ergo_checkpoint_and_staged_expert_forward():
     gmm1_output = torch.tensor([1, 2, -1, 0], dtype=torch.bfloat16)[:, None].expand(4, 64).contiguous()
     gmm2_output = torch.tensor([2, 4, 0, 6], dtype=torch.bfloat16)[:, None].expand(4, 128).contiguous()
     act_scale = torch.full((4, 1, 2), 127, dtype=torch.uint8)
+    quant_outputs = [(gmm1_output, act_scale)]
+    if not prequantized:
+        quant_outputs.insert(0, (quantized_input, input_scale.reshape(4, 4)))
     with (
         patch("vllm_ascend.ops.fused_moe.moe_mlp.maybe_record_event", return_value=None),
         patch.object(torch_npu, "npu_grouped_matmul", side_effect=[[gmm1_output], [gmm2_output]], create=True) as gmm,
-        patch.object(
-            torch_npu, "npu_dynamic_mx_quant", return_value=(gmm1_output, act_scale), create=True
-        ) as act_quant,
+        patch.object(torch_npu, "npu_dynamic_mx_quant", side_effect=quant_outputs, create=True) as act_quant,
     ):
         output, _ = apply_moe_mlp(inputs, scheme)
 
     torch.testing.assert_close(act_quant.call_args.args[0][:, 0], torch.tensor([1, 4, 0, 0], dtype=torch.bfloat16))
-    assert act_quant.call_args.kwargs["scale_alg"] == DynamicMXQuantScaleAlg.CEIL
+    assert act_quant.call_count == len(quant_outputs)
+    for call in act_quant.call_args_list:
+        assert call.kwargs["dst_type"] == torch.float8_e4m3fn
+        assert call.kwargs["scale_alg"] == DynamicMXQuantScaleAlg.CEIL
+    torch.testing.assert_close(gmm.call_args_list[0].kwargs["per_token_scale"][0], input_scale)
     for call, scale in zip(gmm.call_args_list, (layer.w13_weight_scale, layer.w2_weight_scale)):
         assert call.kwargs["scale"][0] is scale
         assert call.kwargs["scale_dtype"] == torch_npu.float8_e8m0fnu
