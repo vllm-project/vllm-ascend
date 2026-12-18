@@ -533,3 +533,48 @@ def test_multi_module_param_source_keeps_fia_parameters():
     assert isinstance(source, SharedSource)
     assert source.params is params
     speculator.build_fia_params.assert_called_once_with(2, metadata, False, num_tokens=4)
+
+
+def test_align_dflash_cudagraph_config_lifts_cap_without_mutating_target():
+    from vllm.config.compilation import CompilationConfig, CUDAGraphMode, decode_cudagraph_capture_max_tokens
+
+    from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import _align_dflash_cudagraph_config
+
+    decode_sizes = [1, 2, 4, 8, 12, 16]
+    cc = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_cudagraph_capture_request_sizes=list(decode_sizes),
+    )
+    cc.cudagraph_capture_sizes = [n * 3 for n in decode_sizes]
+    cc.max_cudagraph_capture_size = 48
+    vllm_config = SimpleNamespace(
+        compilation_config=cc,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+    )
+
+    aligned = _align_dflash_cudagraph_config(vllm_config, CUDAGraphMode.FULL_DECODE_ONLY, {8: 16})
+
+    assert cc.max_cudagraph_capture_size == 48
+    assert vllm_config.compilation_config is cc
+    assert aligned.compilation_config is not cc
+    assert aligned.compilation_config.max_cudagraph_capture_size == 128
+    assert decode_cudagraph_capture_max_tokens(aligned.compilation_config) == 128
+
+    # Respects explicit max_decode_cudagraph_capture_tokens cap.
+    cc_capped = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_cudagraph_capture_request_sizes=list(decode_sizes),
+        max_decode_cudagraph_capture_tokens=64,
+    )
+    cc_capped.cudagraph_capture_sizes = [n * 3 for n in decode_sizes]
+    cc_capped.max_cudagraph_capture_size = 48
+    cfg_capped = SimpleNamespace(
+        compilation_config=cc_capped,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+    )
+    aligned_capped = _align_dflash_cudagraph_config(cfg_capped, CUDAGraphMode.FULL_DECODE_ONLY, {8: 16})
+    assert aligned_capped.compilation_config.max_cudagraph_capture_size == 64
+
+    # No-op when non-FULL mode.
+    same = _align_dflash_cudagraph_config(vllm_config, CUDAGraphMode.NONE, {8: 16})
+    assert same is vllm_config
