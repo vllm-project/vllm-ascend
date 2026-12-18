@@ -46,12 +46,13 @@ class VerifyLayout:
 
 @dataclass(frozen=True)
 class VerifyCompileKey:
-    """Only modes and strides that change the generated program belong here."""
+    """Only modes, strides and dtypes that change the generated program belong here."""
 
     packed: bool
     index_stride: int
     gate_stride: int
     bounded: bool
+    record_dtype: torch.dtype
 
 
 class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
@@ -85,6 +86,7 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
                 packed_qkv=key.packed,
                 index_stride=key.index_stride,
                 gate_token_stride=key.gate_stride,
+                fp32_records=key.record_dtype == torch.float32,
             )
             self._compiled_cache[key] = tilelang.compile(
                 primitive,
@@ -186,13 +188,16 @@ class KDAParallelVerify:
             kernels[layout] = VerifyKernel(layout)
         self.kernel = kernels[layout]
 
-    def register_warmup(self, bounded: bool) -> None:
+    def register_warmup(self, bounded: bool, record_dtype: torch.dtype) -> None:
         if self.kernel is None:
             return
         # Kimi conv1d produces packed QKV; staged state rows have one column.
         # The window-strided view also covers eager/spec metadata variants.
         self.kernel.register_warmup(
-            tuple(VerifyCompileKey(True, stride, self.heads * HEAD_DIM, bounded) for stride in (1, self.window))
+            tuple(
+                VerifyCompileKey(True, stride, self.heads * HEAD_DIM, bounded, record_dtype)
+                for stride in (1, self.window)
+            )
         )
 
     def __call__(
@@ -226,7 +231,7 @@ class KDAParallelVerify:
             self.kernel = kernel = VerifyKernel(layout)
         batch, tokens = indices.shape[0], q.shape[1]
         packed = q.stride(1) == VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM
-        key = VerifyCompileKey(packed, indices.stride(0), raw_g.stride(1), lower_bound is not None)
+        key = VerifyCompileKey(packed, indices.stride(0), raw_g.stride(1), lower_bound is not None, decay.dtype)
         executor = kernel.executor(key)
         if executor is None:
             return None
@@ -290,8 +295,10 @@ class KDAParallelVerify:
             or out.shape != v.shape
         ):
             return False
-        tensors = (q, k, v, raw_g, beta, kg, out, decay, normalized_key)
+        tensors = (q, k, v, raw_g, beta, kg, out)
         if any(t is None or t.device != self.device or t.dtype != torch.bfloat16 for t in tensors):
+            return False
+        if not _supported_records(decay, normalized_key, self.device):
             return False
         if any(t.device != self.device or t.dtype != torch.float32 for t in (a_log, bias, correction)):
             return False
@@ -320,6 +327,16 @@ class KDAParallelVerify:
             and k.data_ptr() - q.data_ptr() == token_stride * q.element_size()
             and v.data_ptr() - q.data_ptr() == 2 * token_stride * q.element_size()
         )
+
+
+def _supported_records(decay: torch.Tensor | None, normalized_key: torch.Tensor | None, device: torch.device) -> bool:
+    return (
+        decay is not None
+        and normalized_key is not None
+        and decay.device == normalized_key.device == device
+        and decay.dtype == normalized_key.dtype
+        and decay.dtype in (torch.bfloat16, torch.float32)
+    )
 
 
 def _launch_kda_recoverssm_verify(
@@ -387,6 +404,7 @@ def prepare_kda_verify(layers: Sequence[object]) -> None:
         if (
             correction.dtype != torch.float32
             or records.key_gate.dtype != torch.bfloat16
+            or not _supported_records(records.decay_cache, records.normalized_key_cache, correction.device)
             or dim != HEAD_DIM
             or not 0 < heads <= MAX_VERIFY_HEADS
             or window not in (4, 8)
@@ -411,7 +429,7 @@ def register_kda_verify(layers: Mapping[str, Any], *, warmup: bool = True) -> No
         if owner.kernel is None:
             logger.warning_once("TileLang KDA Verify checkpoint layout is unsupported; using the existing verifier.")
         elif warmup:
-            owner.register_warmup(layer.gate_lower_bound is not None)
+            owner.register_warmup(layer.gate_lower_bound is not None, layer.recoverssm_records.decay_cache.dtype)
 
 
 def kda_recoverssm_verify(
@@ -498,8 +516,8 @@ def _make_record_pack_source(window_size: int) -> str:
 
 def _make_preprocess_source(window_size: int, use_lower_bound: bool) -> str:
     """Zero-V2S fused Q/K L2-norm + dt_bias + Gate + step decay d_t + cumprod expG + P_ub.
-    Stores ALL d_0..d_{T-1} = exp(gate[0..T-1]) into G_ub[0..T-1] (ready for both Gram
-    and optional PR #1 `decay_cache`), and normalized_k into k_hat (ready for `normalized_key_cache`).
+    Store per-token decay in G_ub and normalized keys in k_hat. Gram and
+    FP32 record writes both use these values directly.
     """
     # Normalize all tokens before Cube consumes their decayed Q/K probes.
     lines = [
@@ -749,11 +767,23 @@ def _make_kda_verify_kernel(
     state_row_stride: int,
     use_lower_bound: bool,
     num_cube_cores: int,
+    fp32_records: bool,
     packed_qkv: bool = False,
     index_stride: int = 1,
     gate_token_stride: int = 0,
 ):
     import tilelang.ascend.language as T
+
+    record_dtype = "float32" if fp32_records else "bfloat16"
+
+    @T.macro
+    def _store_record(src, dst, request, head, length):
+        if length == window_size:
+            T.copy(src, dst[request, head, 0:window_size, 0:HEAD_DIM])
+        else:
+            for t in T.serial(window_size):
+                if t < length:
+                    T.copy(src[t, 0:HEAD_DIM], dst[request, head, t, 0:HEAD_DIM])
 
     @T.macro
     def _cast(dst, src, count):
@@ -876,8 +906,8 @@ def _make_kda_verify_kernel(
         correction_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "float32"),  # type: ignore[valid-type]
         key_gate_ptr: T.Tensor((batch_size, num_heads, window_size, 2 * HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
         out_ptr: T.Tensor((1, total_tokens, num_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
-        decay_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
-        normalized_key_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
+        decay_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), record_dtype),  # type: ignore[valid-type]
+        normalized_key_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), record_dtype),  # type: ignore[valid-type]
         query_start_ptr: T.Tensor((batch_size + 1,), "int32"),  # type: ignore[valid-type]
         state_indices_ptr: T.StridedTensor((batch_size,), (index_stride,), "int32"),  # type: ignore[valid-type]
         probe_workspace_ptr: T.Tensor((actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM), "float32"),  # type: ignore[valid-type]
@@ -1371,37 +1401,24 @@ def _make_kda_verify_kernel(
                                     T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 0)
                                 else:
                                     T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 1)
-                                # Publish converted BF16 records only after the VF has retired.
-                                _cast(decay_bf, G_ub, window_size * HEAD_DIM)
-                                T.ascend_set_flag("V_MTE3", 6)
-                                T.ascend_wait_flag("V_MTE3", 6)
-                                if current_length == window_size:
-                                    T.copy(
-                                        decay_bf,
-                                        decay_ptr[current_request, current_head, 0:window_size, 0:HEAD_DIM],
+                                # V_MTE3 1 covers all preprocessing outputs. MTE3_V 3 protects
+                                # the source buffers until the next request can overwrite them.
+                                if fp32_records:
+                                    _store_record(G_ub, decay_ptr, current_request, current_head, current_length)
+                                    _store_record(
+                                        k_hat, normalized_key_ptr, current_request, current_head, current_length
                                     )
                                 else:
-                                    for t in T.serial(window_size):
-                                        if t < current_length:
-                                            T.copy(
-                                                decay_bf[t, 0:HEAD_DIM],
-                                                decay_ptr[current_request, current_head, t, 0:HEAD_DIM],
-                                            )
-                                _cast(key_bf, k_hat, window_size * HEAD_DIM)
-                                T.ascend_set_flag("V_MTE3", 6)
-                                T.ascend_wait_flag("V_MTE3", 6)
-                                if current_length == window_size:
-                                    T.copy(
-                                        key_bf,
-                                        normalized_key_ptr[current_request, current_head, 0:window_size, 0:HEAD_DIM],
+                                    _cast(decay_bf, G_ub, window_size * HEAD_DIM)
+                                    T.ascend_set_flag("V_MTE3", 6)
+                                    T.ascend_wait_flag("V_MTE3", 6)
+                                    _store_record(decay_bf, decay_ptr, current_request, current_head, current_length)
+                                    _cast(key_bf, k_hat, window_size * HEAD_DIM)
+                                    T.ascend_set_flag("V_MTE3", 6)
+                                    T.ascend_wait_flag("V_MTE3", 6)
+                                    _store_record(
+                                        key_bf, normalized_key_ptr, current_request, current_head, current_length
                                     )
-                                else:
-                                    for t in T.serial(window_size):
-                                        if t < current_length:
-                                            T.copy(
-                                                key_bf[t, 0:HEAD_DIM],
-                                                normalized_key_ptr[current_request, current_head, t, 0:HEAD_DIM],
-                                            )
                                 T.ascend_set_flag("MTE3_V", 3)
                             else:
                                 if cur_slot == 0:

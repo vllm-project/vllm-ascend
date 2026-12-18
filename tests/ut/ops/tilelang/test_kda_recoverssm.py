@@ -57,14 +57,26 @@ def test_mixed_projection_strided_beta_uses_fallback(case, monkeypatch):
     fallback.assert_called_once()
 
 
-def test_verify_reuses_warmup_key_across_batches(case):
+@pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])
+def test_verify_reuses_warmup_key_across_batches(case, record_dtype, monkeypatch):
     owner, values = case
-    owner.kernel = Mock(layout=owner.layout(values["checkpoint_state"]))
-    owner.register_warmup(bounded=False)
-    keys = tuple(
-        verify.VerifyCompileKey(True, stride, owner.heads * verify.HEAD_DIM, False) for stride in (1, owner.window)
+    for name in ("decay_cache", "normalized_key_cache"):
+        values[name] = torch.empty_like(values[name], dtype=record_dtype)
+    records = SimpleNamespace(
+        correction=values["correction_cache"],
+        decay_cache=values["decay_cache"],
+        normalized_key_cache=values["normalized_key_cache"],
     )
-    owner.kernel.register_warmup.assert_called_once_with(keys)
+    state = values["checkpoint_state"]
+    layer = SimpleNamespace(recoverssm_records=records, kv_cache=(None, state), gate_lower_bound=None)
+    kernel = Mock(layout=owner.layout(state))
+    monkeypatch.setattr(verify, "VerifyKernel", lambda layout: kernel)
+    verify.register_kda_verify({"kda": layer})
+    keys = tuple(
+        verify.VerifyCompileKey(True, stride, owner.heads * verify.HEAD_DIM, False, record_dtype)
+        for stride in (1, owner.window)
+    )
+    kernel.register_warmup.assert_called_once_with(keys)
 
     # Split the same seven tokens into two and three requests.
     values["lower_bound"] = None
@@ -72,7 +84,15 @@ def test_verify_reuses_warmup_key_across_batches(case):
     values["query_start_loc"] = torch.tensor([0, 4, 6, 7], dtype=torch.int32)
     values["state_indices"] = torch.ones(3, owner.window, dtype=torch.int32)[:, 0]
     assert verify.kda_recoverssm_verify(**values) is values["out"]
-    assert owner.kernel.executor.call_args_list == [call(keys[1])] * 2
+    assert kernel.executor.call_args_list == [call(keys[1])] * 2
+
+
+@pytest.mark.parametrize("decay_dtype,key_dtype", [(torch.float32, torch.bfloat16), (torch.float16, torch.float16)])
+def test_invalid_record_dtypes_skip_tilelang(case, decay_dtype, key_dtype):
+    owner, values = case
+    values["decay_cache"] = torch.empty_like(values["decay_cache"], dtype=decay_dtype)
+    values["normalized_key_cache"] = torch.empty_like(values["normalized_key_cache"], dtype=key_dtype)
+    assert verify._launch_kda_recoverssm_verify(**values, owner=owner) is None
 
 
 @pytest.mark.parametrize("batch", [0, 4])

@@ -23,7 +23,7 @@
 | `query_start_loc`, `state_indices` | Input | Token offsets and checkpoint pages | int32 | `[B+1]` contiguous, `[B]` strided |
 | `spec_query_len` | Attribute | Verify window | int | `W=4` or `8` |
 | `out` | Output | Optional output buffer; otherwise borrowed until the next Verify in this execution slot | BF16 | `[1,T,H,D]`, contiguous |
-| `decay_cache`, `normalized_key_cache` | Output | Required for the optimized path; optional in the public ABI | BF16 | `[C,H,W,D]`, contiguous |
+| `decay_cache`, `normalized_key_cache` | Output | Per-token decay and normalized keys. Both buffers must use the same dtype. | BF16 or FP32 | `[C,H,W,D]`, contiguous |
 
 ## Constraints
 
@@ -31,7 +31,8 @@
 - Q/K/V are contiguous or views of packed QKV; head/dimension strides are `(D,1)`, also for `raw_g`. Checkpoint inner dimensions are contiguous; page stride is a multiple of `D`, with signed int32 row addressing.
 - `W <= 8` bounds the 16-row projection tiles. Two persistent FP32 workspaces of shape `[2*cube_cores,2,16,D]` and the output buffer are reserved before profiling and reused across layers through the worker workspace manager.
 - ACL Graph uses warmed executors; capture misses and unsupported layouts use the existing verifier. Standalone `torch.compile`/FakeTensor registration: N/A (internal Kimi helper).
-- JIT keys cover packed layout, index/gate strides and gate mode. Batch size, checkpoint capacity and token count are dynamic. With `enable_jit_warmup`, each layout and production gate mode registers two packed QKV variants (index strides `1` and `W`) shared by all batches from `1` to `C`.
+- Verify computes decay and normalized keys in FP32. It writes FP32 records directly and rounds only for BF16 buffers. Partial windows write only valid tokens.
+- JIT keys cover packed layout, index/gate strides, gate mode and record dtype. Batch size, checkpoint capacity and token count are dynamic. With `enable_jit_warmup`, each layer registers two packed QKV variants (index strides `1` and `W`) for its allocated record dtype. Layers with matching layouts and keys share executors across batches from `1` to `C`.
 
 ## Origin and Differences
 
@@ -40,7 +41,7 @@
 
 ## Test Cases
 
-Independent FP64 recurrence, exact copied-data/write-boundary checks, and the [TileLang accuracy criteria](../../../../docs/source/developer_guide/contribution/contributing_tilelang_operators.md#reference-accuracy-criteria). Validated on 950DT: W4/H96 and W8/H3 multilayer replay plus capture-miss fallback; 950PR hardware validation is pending.
+The tests compare BF16 and FP32 records against an independent FP64 recurrence, check copied data and write boundaries, and apply the [operator accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria). They cover W4/H96 and W8/H3 multilayer replay, a near-unit decay that rounds to one in BF16, and capture-miss fallback.
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/tilelang/test_kda_recoverssm.py

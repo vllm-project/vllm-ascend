@@ -87,7 +87,7 @@ def worker_workspace():
     reset_workspace_manager()
 
 
-def make_case(heads, window, batch=3):
+def make_case(heads, window, batch=3, *, record_dtype=torch.bfloat16):
     """Build the packed, bounded-gate Kimi serving layout."""
     device, dim = torch.device("npu", 0), HEAD_DIM
     capacity = batch + 2
@@ -118,11 +118,20 @@ def make_case(heads, window, batch=3):
         state_indices=indices,
         spec_query_len=window,
         out=torch.full(v.shape, SENTINEL, dtype=q.dtype, device=device),
-        decay_cache=torch.full(shape, SENTINEL, dtype=q.dtype, device=device),
-        normalized_key_cache=torch.full(shape, SENTINEL, dtype=q.dtype, device=device),
+        decay_cache=torch.full(shape, SENTINEL, dtype=record_dtype, device=device),
+        normalized_key_cache=torch.full(shape, SENTINEL, dtype=record_dtype, device=device),
     )
+    # exp(-5 * sigmoid(-8.5)) is about 0.999 and rounds to one in BF16.
+    call["A_log"][0] = 0
+    call["dt_bias"][0] = 0
+    gate[0, 0, 0, 0] = -8.5
     layer = SimpleNamespace(
-        recoverssm_records=SimpleNamespace(correction=call["correction_cache"], key_gate=call["kg_cache"]),
+        recoverssm_records=SimpleNamespace(
+            correction=call["correction_cache"],
+            key_gate=call["kg_cache"],
+            decay_cache=call["decay_cache"],
+            normalized_key_cache=call["normalized_key_cache"],
+        ),
         gate_lower_bound=-5.0,
         kv_cache=(None, state),
     )
@@ -139,6 +148,10 @@ def assert_result(case):
     torch.testing.assert_close(case.storage, case.original, rtol=0, atol=0)
     expected, records = reference(call, starts, blocks)
     assert_accuracy(call["out"], expected, "output")
+    if blocks[0] > 0 and call["decay_cache"].dtype == torch.float32:
+        torch.testing.assert_close(
+            call["decay_cache"][0, 0, 0, 0].cpu().double(), records[blocks[0]][1][0, 0, 0], rtol=1e-5, atol=1e-6
+        )
     for row, block in enumerate(blocks):
         length = starts[row + 1] - starts[row]
         if block > 0:
@@ -178,10 +191,11 @@ def check_replay(graph, cases):
 
 
 @pytest.mark.parametrize("window,heads,second_batch", [(4, 96, 1), (8, 3, 2)])
+@pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
-def test_warmed_multilayer_graph_replay(window, heads, second_batch, worker_workspace, monkeypatch):
+def test_warmed_multilayer_graph_replay(window, heads, second_batch, record_dtype, worker_workspace, monkeypatch):
     """First capture reuses warmed kernels and scratch without mixing layers."""
-    cases = [make_case(heads, window), make_case(heads, window, second_batch)]
+    cases = [make_case(heads, window, batch, record_dtype=record_dtype) for batch in (3, second_batch)]
     assert cases[0].owner.kernel is None
     cases[0].call["out"] = None
     registry = JitWarmupRegistry(None)
@@ -190,7 +204,7 @@ def test_warmed_multilayer_graph_replay(window, heads, second_batch, worker_work
     registry.warmup()
     owner = cases[0].owner
     assert owner.kernel is cases[1].owner.kernel
-    key = kda_verify.VerifyCompileKey(True, window, heads * HEAD_DIM, True)
+    key = kda_verify.VerifyCompileKey(True, window, heads * HEAD_DIM, True, record_dtype)
     assert len(owner.kernel._compiled_cache) == 2
     executor = Mock(wraps=owner.kernel.executor)
     unexpected = Mock(side_effect=AssertionError("Capture must reuse startup executors"))
@@ -217,9 +231,10 @@ def test_warmed_multilayer_graph_replay(window, heads, second_batch, worker_work
     graph.reset()
 
 
+@pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
-def test_capture_miss_uses_real_fallback(worker_workspace, monkeypatch):
-    case = make_case(3, 4)
+def test_capture_miss_uses_real_fallback(record_dtype, worker_workspace, monkeypatch):
+    case = make_case(3, 4, record_dtype=record_dtype)
     case.owner.bind(case.call["checkpoint_state"], {})
     # Compile the existing fallback before capture without an unprepared Verify call.
     kda_verify._fallback_verify(**case.call)
