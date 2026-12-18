@@ -70,3 +70,45 @@ def test_fp32_stays_native(compact, export):
         else:
             writer.assert_not_called()
         assert scatter.call_args.args[2] is last
+
+
+def test_fp32_joint_write_uses_current_pages_and_rechecks_boundaries():
+    layer = SimpleNamespace(conv_kernel_size=4, kv_cache=(torch.empty(8, 3, 16), torch.empty(8, 2, 4, 4)))
+    cp = SimpleNamespace(
+        offsets=[32, 0],
+        query_lens=[64, 32],
+        checkpoint_offsets=torch.tensor([32, 0]),
+        state_indices=torch.tensor([5, 0]),
+    )
+    m = SimpleNamespace(
+        checkpoint=cp, prefill_state_indices=torch.tensor([1, 2]), prefill_query_start_loc=torch.tensor([0, 64, 96])
+    )
+    raw = torch.empty(96, 16)
+    snapshot = torch.empty(2, 2, 4, 4)
+    last = torch.empty_like(snapshot)
+    with patch.object(gp, "_launch") as launch:
+        assert gp._store_fp32_states(layer, m, raw, snapshot, last)
+        args = launch.call_args.args
+        assert args[5] is snapshot and args[7] is last
+        assert args[10] is cp.state_indices and args[12] is m.prefill_state_indices
+        assert args[11].tolist() == [0, 1]
+        cp.state_indices = torch.tensor([6, 0])
+        assert gp._store_fp32_states(layer, m, raw, snapshot, last)
+        assert launch.call_args.args[10] is cp.state_indices
+        assert launch.call_args.args[11] is args[11]
+        assert not gp._store_fp32_states(layer, m, raw, snapshot.transpose(2, 3), last)
+        for offset in (64, 2):
+            cp.offsets[0] = offset
+            cp.checkpoint_offsets[0] = offset
+            assert not gp._store_fp32_states(layer, m, raw, snapshot, last)
+        assert launch.call_count == 2
+
+
+def test_checkpoint_view_tracks_workspace_and_batch_size():
+    m = SimpleNamespace()
+    workspace = torch.zeros(3, 2, 4, 4)
+    view = gp._checkpoint_view(m, workspace, 2)
+    assert gp._checkpoint_view(m, workspace, 2) is view
+    assert gp._checkpoint_view(m, workspace, 1).shape[0] == 1
+    other = torch.ones_like(workspace)
+    assert gp._checkpoint_view(m, other, 1).data_ptr() == other.data_ptr()

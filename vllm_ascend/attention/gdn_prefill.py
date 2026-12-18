@@ -4,7 +4,7 @@
 import math
 
 import torch
-from vllm.logger import init_logger
+from vllm.logger import logger
 from vllm.triton_utils import triton
 
 from vllm_ascend.attention import gdn as g
@@ -36,7 +36,6 @@ def _launch(fn, grid, count, *args, **opts):
 
 
 fla_prefill = g._get_fla_gdn_prefill_op()
-logger = init_logger(__name__)
 logger.info_once("Dispatching A5 GDN prefill with shared batch workspace")
 
 
@@ -137,7 +136,7 @@ def run_prefill(layer, metadata, mixed_qkv, b, a, out):
     snapshot = None
     snapshot_args = {}
     if checkpoint and state.dtype == torch.float32:
-        snapshot = layer._ascend_checkpoint_workspace[: initial_state.shape[0]]
+        snapshot = _checkpoint_view(metadata, layer._ascend_checkpoint_workspace, initial_state.shape[0])
         snapshot_args = dict(checkpoint_offsets=metadata.checkpoint.checkpoint_offsets, checkpoint_state=snapshot)
     return_chunks = checkpoint and snapshot is None
     if chunk.keep_meta is None and q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
@@ -183,7 +182,9 @@ def run_prefill(layer, metadata, mixed_qkv, b, a, out):
             snapshot = states[0]
     stored = False
     if snapshot_args:
-        export_fla_fp32_checkpoint(layer, metadata, raw, snapshot, last)
+        stored = _store_fp32_states(layer, metadata, raw, snapshot, last)
+        if not stored:
+            export_fla_fp32_checkpoint(layer, metadata, raw, snapshot, last)
         logger.info_once(
             "GDN prefill reuse with FLA snapshot, cache=%s initial=%s snapshot=%s final=%s",
             state.dtype,
@@ -269,7 +270,6 @@ def _prepare_inputs(metadata, state, prefill_a, prefill_b, a_log, bias):
 
 def _store_states(layer, metadata, raw, snapshot, last):
     conv, state = layer.kv_cache[:2]
-    checkpoint = metadata.checkpoint
     active = metadata.prefill_state_indices
     sel = metadata.non_spec_prefill_metadata.fla_checkpoint_selection
     history = layer.conv_kernel_size - 1
@@ -301,6 +301,93 @@ def _store_states(layer, metadata, raw, snapshot, last):
         return ok
     if metadata._gdn_store_layout != layout:
         return export_fla_checkpoint_states(layer, metadata, raw, snapshot, last)
+    _launch_store(layer, metadata, raw, snapshot[0], last, sel.indices)
+    return True
+
+
+def _checkpoint_view(metadata, workspace, rows):
+    view = getattr(metadata, "_gdn_checkpoint_view", None)
+    if view is None or view[0] is not workspace or view[1].shape[0] != rows:
+        view = metadata._gdn_checkpoint_view = (workspace, workspace[:rows])
+    return view[1]
+
+
+def _store_fp32_states(layer, metadata, raw, snapshot, last):
+    """Write interior FP32 snapshots and running states in one launch."""
+    checkpoint = metadata.checkpoint
+    offsets = getattr(checkpoint, "offsets", None)
+    lengths = getattr(checkpoint, "query_lens", None)
+    if offsets is None or lengths is None:
+        return False
+    active = metadata.prefill_state_indices
+    n = active.numel()
+    history = layer.conv_kernel_size - 1
+    conv, state = layer.kv_cache[:2]
+    cu = metadata.prefill_query_start_loc
+    # The scheduler reserves disjoint pages. Always use this layer's page IDs.
+    if not (
+        n
+        and active.ndim == 1
+        and len(offsets) == len(lengths) == n
+        and checkpoint.state_indices.is_contiguous()
+        and checkpoint.state_indices.numel() == n
+        and checkpoint.checkpoint_offsets.ndim == 1
+        and checkpoint.checkpoint_offsets.numel() == n
+        and cu.numel() == n + 1
+        and cu.is_contiguous()
+        and state.dtype == snapshot.dtype == last.dtype == torch.float32
+    ):
+        return False
+    layout = (
+        history,
+        raw.shape,
+        raw.stride(),
+        conv.shape,
+        conv.stride(),
+        state.shape,
+        state.stride(),
+        snapshot.shape,
+        snapshot.stride(),
+        last.shape,
+        last.stride(),
+        state.device,
+        n,
+    )
+    offsets, lengths = tuple(offsets), tuple(lengths)
+    plan = getattr(metadata, "_gdn_fp32_store", None)
+    if plan is None or plan[0] != layout or plan[1] != offsets or plan[2] != lengths:
+        # Sequence-end checkpoints need final_state. Short histories need the
+        # original convolution state, which this kernel cannot reconstruct.
+        if not (
+            0 < history <= 32
+            and raw.ndim == 2
+            and raw.stride(1) == 1
+            and conv.ndim == 3
+            and conv.stride(2) == 1
+            and conv.shape[1] >= history
+            and conv.shape[2] == raw.shape[1]
+            and state.ndim == 4
+            and state.shape[1:] == last.shape[1:]
+            and snapshot.shape == last.shape
+            and last.shape[0] == n
+            and snapshot.is_contiguous()
+            and last.is_contiguous()
+            and state.stride()[1:] == last.stride()[1:]
+            and all(o == 0 or history <= o < length for o, length in zip(offsets, lengths, strict=True))
+        ):
+            return False
+        # FLA emits one snapshot row per prefill request, including masked rows.
+        rows = torch.arange(n, dtype=torch.int32, device=state.device)
+        plan = metadata._gdn_fp32_store = (layout, offsets, lengths, rows)
+    _launch_store(layer, metadata, raw, snapshot, last, plan[3])
+    return True
+
+
+def _launch_store(layer, metadata, raw, snapshot, last, indices):
+    conv, state = layer.kv_cache[:2]
+    checkpoint = metadata.checkpoint
+    active = metadata.prefill_state_indices
+    history = layer.conv_kernel_size - 1
     size = last.numel() // active.numel()
     width = raw.shape[1]
     a = checkpoint.checkpoint_offsets
@@ -310,18 +397,18 @@ def _store_states(layer, metadata, raw, snapshot, last):
         10,
         raw,
         conv,
-        snapshot[0],
+        snapshot,
         state,
         last,
         metadata.prefill_query_start_loc,
         a,
         checkpoint.state_indices,
-        sel.indices,
+        indices,
         active,
         raw.stride(0),
         conv.stride(0),
         conv.stride(1),
-        snapshot.stride(1),
+        snapshot.stride(0),
         state.stride(0),
         last.stride(0),
         active.stride(0),
@@ -332,4 +419,3 @@ def _store_states(layer, metadata, raw, snapshot, last):
         NULL_BLOCK_ID,
         4096,
     )
-    return True
