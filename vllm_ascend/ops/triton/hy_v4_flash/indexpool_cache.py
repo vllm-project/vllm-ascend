@@ -426,6 +426,40 @@ def assemble_index_pool_groups(cache, block_table, block_size, key_offset, keys,
 
 
 @triton.jit
+def _seed_rows(
+    req,
+    worker,
+    WORKERS: tl.constexpr,
+    cache,
+    pages,
+    tables,
+    lengths,
+    flags,
+    scales,
+    STRIDE: tl.constexpr,
+    ROW: tl.constexpr,
+    BLOCK: tl.constexpr,
+    Q: tl.constexpr,
+    R: tl.constexpr,
+):
+    length = tl.load(lengths + req)
+    end = tl.where(tl.load(flags + req) != 0, tl.maximum(length - Q, 0) // R, 0)
+    table = tables + req * STRIDE
+    lane = tl.arange(0, 128)
+    for i in range(worker, tl.cdiv(end, 16), WORKERS):
+        group = i * 16 + tl.arange(0, 16)
+        live = group < end
+        addr = pool_key_addresses(table, group, lane, live, ROW, BLOCK, R, 128 // R)
+        block = tl.load(table + group // (BLOCK // R), live, 0).to(tl.int64)
+        row = block * (BLOCK // R) + group % (BLOCK // R)
+        values = tl.load(cache + addr, live[:, None], 0)
+        if scales is None:
+            tl.store(pages + row[:, None] * 128 + lane[None, :], values, live[:, None])
+        else:
+            _store_c8_rows(values, pages, scales, row, lane, live, 128)
+
+
+@triton.jit
 def _read_c8_tail(
     cache,
     tables,
@@ -433,6 +467,11 @@ def _read_c8_tail(
     end,
     keys,
     positions,
+    lengths,
+    flags,
+    history,
+    pages,
+    scales,
     STRIDE: tl.constexpr,
     PAGE: tl.constexpr,
     ROW: tl.constexpr,
@@ -442,8 +481,19 @@ def _read_c8_tail(
     # historical prefix before this Q6 verification window.
     group_row = tl.program_id(0)
     request = group_row // 2
-    group = tl.load(first + request) + group_row % 2
-    live = group < tl.load(end + request)
+    worker = group_row % 2
+    if lengths is None:
+        start = tl.load(first + request)
+        stop = tl.load(end + request)
+    else:
+        length = tl.load(lengths + request)
+        start = tl.maximum(length - 6, 0) // 4
+        stop = length // 4
+        if worker == 0:
+            tl.store(first + request, start)
+            tl.store(end + request, stop)
+    group = start + worker
+    live = group < stop
     block = tl.load(tables + request * STRIDE + group // PAGE, live, 0).to(tl.int64)
     token = tl.arange(0, 4)
     slot = (block * PAGE + group % PAGE) * 4 + token
@@ -456,8 +506,26 @@ def _read_c8_tail(
     words = tl.load(source + 64 + coord[None, :], live & (coord[None, :] < 6), 0)
     tl.store(positions + row[:, None] * 6 + coord[None, :], words, coord[None, :] < 6)
 
+    # History reads the transferable cache and writes only the scoring pages.
+    # Tail stores remain in the next kernel, after all shared-page readers finish.
+    if flags is not None:
+        _seed_rows(request, worker, 2, history, pages, tables, lengths, flags, scales, STRIDE, ROW * 2, PAGE * 4, 6, 4)
 
-def read_c8_tail(cache, tables, first, end, block_size, key_offset, position_ndim):
+
+def read_c8_tail(
+    cache,
+    tables,
+    first,
+    end,
+    block_size,
+    key_offset,
+    position_ndim,
+    *,
+    lengths=None,
+    flags=None,
+    pages=None,
+    scales=None,
+):
     rows = tables.shape[0] * 8
     keys = torch.empty((rows, 128), device=cache.device, dtype=torch.bfloat16)
     positions = torch.empty((rows, 3), device=cache.device, dtype=torch.int64)
@@ -468,6 +536,11 @@ def read_c8_tail(cache, tables, first, end, block_size, key_offset, position_ndi
         end,
         keys.view(torch.int32),
         positions.view(torch.int32),
+        lengths,
+        flags,
+        cache.view(torch.bfloat16) if flags is not None else None,
+        pages,
+        scales,
         tables.stride(0),
         block_size // 4,
         cache.shape[-1] // 4,
@@ -520,7 +593,7 @@ def _write_c8_tail(
 def write_c8_tail(cache, pages, scales, tables, keys, first, end, block_size):
     """Update authoritative BF16 keys and the FP8 scoring pages in a single launch."""
     batch = tables.shape[0]
-    assert 8 < batch <= 32 and keys.shape == (batch, 2, INDEX_DIM)
+    assert 1 <= batch <= 32 and keys.shape == (batch, 2, INDEX_DIM)
     assert tables.stride(-1) == 1 and block_size % 4 == 0
     cache = cache.view(torch.bfloat16)
     _write_c8_tail[(triton.cdiv(batch * 2, 4),)](
@@ -553,22 +626,7 @@ def _seed_history(
     Q: tl.constexpr,
     R: tl.constexpr,
 ):
-    req = tl.program_id(0)
-    length = tl.load(lengths + req)
-    end = tl.where(tl.load(flags + req) != 0, tl.maximum(length - Q, 0) // R, 0)
-    table = tables + req * STRIDE
-    lane = tl.arange(0, 128)
-    for i in range(0, tl.cdiv(end, 16)):
-        group = i * 16 + tl.arange(0, 16)
-        live = group < end
-        addr = pool_key_addresses(table, group, lane, live, ROW, BLOCK, R, 128 // R)
-        block = tl.load(table + group // (BLOCK // R), live, 0).to(tl.int64)
-        row = block * (BLOCK // R) + group % (BLOCK // R)
-        values = tl.load(cache + addr, live[:, None], 0)
-        if scales is None:
-            tl.store(pages + row[:, None] * 128 + lane[None, :], values, live[:, None])
-        else:
-            _store_c8_rows(values, pages, scales, row, lane, live, 128)
+    _seed_rows(tl.program_id(0), 0, 1, cache, pages, tables, lengths, flags, scales, STRIDE, ROW, BLOCK, Q, R)
 
 
 def seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, ratio, *, scales=None):
