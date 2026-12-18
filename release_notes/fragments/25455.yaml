@@ -2,7 +2,6 @@ pr: 25455
 entries:
   - category: bugfix
     text: >-
-      Fixed missing redundant expert weights that could cause incorrect
-      predictions with EPLB for DeepSeek V4.1 DSpark drafts or GLM-5.2 and
-      GLM-5.3 MoE DSA MTP drafts. Also fixed startup and rebalancing failures
-      when using DeepSeek V4.1 Flash with DSpark and dynamic EPLB.
+      Fixed startup and rebalancing failures with dynamic EPLB on DeepSeek
+      V4.1 Flash when the DSpark draft has fewer experts than the target.
+      DSpark now loads the configured redundant expert weights at startup.

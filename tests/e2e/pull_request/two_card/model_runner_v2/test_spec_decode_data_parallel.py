@@ -38,15 +38,13 @@ PROMPTS = [
 @pytest.mark.parametrize("max_tokens", [32])
 @pytest.mark.parametrize("enforce_eager", [False])
 @pytest.mark.parametrize(
-    ("compilation_config", "num_redundant_experts"),
+    "compilation_config",
     [
         pytest.param(
             {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [4, 8]},
-            0,
             id="full_decode_only",
         ),
-        pytest.param({}, 0, id="default_full_and_piecewise"),
-        pytest.param({}, 2, id="mtp_with_redundant_experts"),
+        pytest.param({}, id="default_full_and_piecewise"),
     ],
 )
 @patch.dict(
@@ -61,7 +59,6 @@ def test_mtp_spec_decoding_dp(
     max_tokens: int,
     enforce_eager: bool,
     compilation_config: dict,
-    num_redundant_experts: int,
 ) -> None:
     num_speculative_tokens = 3
     sampling_params = SamplingParams(max_tokens=max_tokens, temperature=0.0)
@@ -73,8 +70,6 @@ def test_mtp_spec_decoding_dp(
         enforce_eager=enforce_eager,
         async_scheduling=True,
         enable_expert_parallel=True,
-        enable_eplb=num_redundant_experts > 0,
-        eplb_config={"num_redundant_experts": num_redundant_experts},
         distributed_executor_backend="mp",
         speculative_config={
             "method": "mtp",
