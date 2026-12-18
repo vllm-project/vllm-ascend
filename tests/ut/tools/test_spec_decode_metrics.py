@@ -36,6 +36,7 @@ class TestSpecDecodeMetrics(unittest.TestCase):
         self.assertEqual(rates[1], 4 / 10)
         self.assertTrue(math.isnan(rates[2]))
         metrics.validate_acceptance_rates(rates, 0.75)
+        metrics.validate_acceptance_rates(rates, "0.75")
         with self.assertRaisesRegex(AssertionError, "insufficient coverage.*pos2"):
             metrics.validate_acceptance_rates(rates, [0.75, 0.4, 0.0])
 

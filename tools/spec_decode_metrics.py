@@ -232,18 +232,21 @@ def validate_acceptance_rate(actual: float, baseline: float, tolerance: float = 
     )
 
 
+def normalize_acceptance_baseline(baseline_rates: float | str | list[float]) -> list[float]:
+    """A scalar, including a quoted number in YAML, configures only position zero."""
+    if isinstance(baseline_rates, (int, float, str)):
+        return [float(baseline_rates)]
+    assert baseline_rates, "acceptance rate baseline must contain at least one position"
+    return [float(rate) for rate in baseline_rates]
+
+
 def validate_acceptance_rates(
     actual_rates: list[float],
-    baseline_rates: float | list[float],
+    baseline_rates: float | str | list[float],
     tolerance: float = 0.05,
 ) -> None:
     """Check the minimum acceptance rate for each configured position."""
-    if isinstance(baseline_rates, (int, float)):
-        expected_rates = [float(baseline_rates)]
-    else:
-        expected_rates = [float(rate) for rate in baseline_rates]
-
-    assert expected_rates, "acceptance rate baseline must contain at least one position"
+    expected_rates = normalize_acceptance_baseline(baseline_rates)
     assert len(actual_rates) >= len(expected_rates), (
         f"acceptance rate position count is insufficient: actual={len(actual_rates)}, baseline={len(expected_rates)}"
     )
