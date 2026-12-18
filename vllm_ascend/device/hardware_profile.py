@@ -372,6 +372,9 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # Temporary normal-page allocation after checkpoint unmapping. Zero
+    # disables the workaround on stacks where it has not been validated.
+    checkpoint_reclaim_bytes: int = 0
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -487,6 +490,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
+            checkpoint_reclaim_bytes=512 * 1024**2,
             flash_attn_npu_3_models=frozenset(
                 {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
             ),

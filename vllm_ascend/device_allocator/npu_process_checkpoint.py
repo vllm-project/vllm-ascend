@@ -7,7 +7,7 @@ import hashlib
 import os
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, deque
 from copy import copy
 from datetime import timedelta
 from pathlib import Path
@@ -19,6 +19,7 @@ from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
+from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.model_loader.weight_state import collect_transferable_tensors
 
 
@@ -31,6 +32,11 @@ class _HBMInfo(ctypes.Structure):
         ("temp", ctypes.c_int),
         ("bandwidth", ctypes.c_uint),
     ]
+
+
+class _ProcessInfo(ctypes.Structure):
+    # dcmi_interface_api.h: struct dcmi_proc_mem_info
+    _fields_ = [("proc_id", ctypes.c_int), ("proc_mem_usage", ctypes.c_ulong)]
 
 
 def _local_device_ids(parallel_config) -> list[int]:
@@ -69,12 +75,28 @@ class _HBMMonitor:
             result.append(info.memory_usage)
         return result
 
+    def _devices_empty(self) -> bool:
+        # dcmi_get_device_resource_info writes up to MAX_PROC_NUM_IN_DEVICE
+        # entries. proc_num is an output parameter, not the buffer length.
+        query = getattr(self.lib, "dcmi_get_device_resource_info", None)
+        if query is None:
+            return False
+        processes = (_ProcessInfo * 64)()
+        for card, chip in self.devices:
+            count = ctypes.c_int(-1)
+            if query(card, chip, processes, ctypes.byref(count)) or count.value != 0:
+                return False
+        return True
+
     def wait_for_release(self):
         # Budget 5 MiB per chip on dual-chip A3 cards. Require consecutive low readings:
         # the driver may briefly allocate several GiB during asynchronous teardown.
         deadline = time.monotonic() + 30
         limits = {card: 5 * count for card, count in Counter(card for card, _ in self.devices).items()}
         stable = 0
+        # Keep the strict target separate from the fallback for a small,
+        # stationary device-wide offset after the last process has gone.
+        recent: deque[list[int]] = deque(maxlen=5)
         while True:
             delta = [used - idle for used, idle in zip(self.read(), self.idle)]
             cards: Counter[int] = Counter()
@@ -83,6 +105,21 @@ class _HBMMonitor:
             stable = stable + 1 if all(cards[card] <= limit for card, limit in limits.items()) else 0
             if stable >= 2:
                 logger.info("HBM change after worker exit (MiB): %s", delta)
+                return
+            # PID disappearance alone is too early: asynchronous teardown
+            # can still temporarily consume GiBs. Require two seconds near
+            # idle on every chip and an empty DCMI process table. Never
+            # change the baseline or report this path as meeting the target.
+            if all(abs(change) <= 16 for change in delta):
+                recent.append(delta)
+            else:
+                recent.clear()
+            if (
+                len(recent) == recent.maxlen
+                and all(max(values) - min(values) <= 2 for values in zip(*recent))
+                and self._devices_empty()
+            ):
+                logger.warning("No NPU processes, but HBM stabilized above target (MiB): %s", delta)
                 return
             if time.monotonic() >= deadline:
                 # Another process (e.g. the trainer) can already own this memory.
@@ -167,6 +204,33 @@ def _checkpoint_weights(worker, directory: str, restore: bool):
     logger.info("Rank %d %s %d bytes of model state", worker.rank, "restored" if restore else "saved", size)
 
 
+def _trim_normal_pages() -> None:
+    # A3 can retain several MiB per chip after worker exit, even when
+    # all model mappings are gone. A short-lived normal-page allocation
+    # triggers reclamation that a huge-page allocation does not. This is
+    # best effort: the worker must still exit if memory is unavailable.
+    size = get_current_hardware_profile().checkpoint_reclaim_bytes
+    if not size:
+        return
+
+    from acl import rt
+
+    try:
+        free, _, rc = rt.get_mem_info(5)  # ACL_HBM_MEM_NORMAL
+        if rc or free < size + 1024**3:
+            logger.warning("Skipping checkpoint page reclaim (free bytes: %s, ACL status: %d)", free, rc)
+            return
+        ptr, rc = rt.malloc(size, 2)  # ACL_MEM_MALLOC_NORMAL_ONLY
+        if rc:
+            logger.warning("Skipping checkpoint page reclaim after ACL allocation error %d", rc)
+            return
+        rc = rt.free(ptr)
+        if rc:
+            logger.warning("ACL free failed during checkpoint page reclaim: %d", rc)
+    except (RuntimeError, MemoryError) as exc:
+        logger.warning("Cannot reclaim checkpoint pages before worker exit: %s", exc)
+
+
 def _release_resources(worker):
     from vllm_ascend.device_allocator.camem import CaMemAllocator
 
@@ -176,6 +240,7 @@ def _release_resources(worker):
     worker.sleep_wakeup_manager.sleep()
     worker.synchronize_device()
     CaMemAllocator.get_instance().sleep(offload_tags=())
+    _trim_normal_pages()
 
 
 class CheckpointRejected(OSError):

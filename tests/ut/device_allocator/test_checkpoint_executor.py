@@ -28,6 +28,103 @@ class TestCheckpointExecutor(TestCase):
             monitor.wait_for_release()
         self.assertEqual(sleep.call_count, 3)
 
+    @patch.object(storage.time, "sleep")
+    def test_process_free_plateau_is_not_a_successful_hbm_check(self, sleep):
+        monitor = object.__new__(storage._HBMMonitor)
+        monitor.devices = [(4, 0), (4, 1)]
+        monitor.idle = [3100, 2800]
+        monitor.lib = MagicMock()
+
+        def empty(card, chip, processes, count):
+            self.assertEqual(len(processes), 64)
+            ctypes.cast(count, ctypes.POINTER(ctypes.c_int))[0] = 0
+            return 0
+
+        query = monitor.lib.dcmi_get_device_resource_info
+        query.side_effect = empty
+        # Negative changes on one die cannot offset usage on its peer.
+        samples = [[3113, 2795]] * 4 + [[7000, 2800]] + [[3112, 2796]] * 5
+        with patch.object(monitor, "read", side_effect=samples), patch.object(storage.logger, "warning") as warning:
+            monitor.wait_for_release()
+        self.assertEqual(sleep.call_count, 9)
+        self.assertEqual(query.call_count, 2)
+        warning.assert_called_once()
+        self.assertEqual(monitor.idle, [3100, 2800])
+
+    @patch.object(storage.time, "sleep")
+    def test_no_plateau_shortcut_on_busy_devices_or_missing_telemetry(self, sleep):
+        monitor = object.__new__(storage._HBMMonitor)
+        monitor.devices = [(4, 0), (4, 1)]
+        monitor.idle = [3100, 2800]
+        for result, count in [(0, 1), (1, 0), (0, -1), (None, 0)]:
+            monitor.lib = MagicMock()
+
+            def query(card, chip, processes, num, count=count, result=result):
+                ctypes.cast(num, ctypes.POINTER(ctypes.c_int))[0] = count
+                return result
+
+            monitor.lib.dcmi_get_device_resource_info = query if result is not None else None
+            samples = [[3107, 2806]] * 6 + [monitor.idle] * 2
+            with patch.object(monitor, "read", side_effect=samples) as read:
+                monitor.wait_for_release()
+            self.assertEqual(read.call_count, len(samples))
+
+    @patch.object(storage.time, "sleep")
+    def test_large_residual_keeps_deadline(self, sleep):
+        monitor = object.__new__(storage._HBMMonitor)
+        monitor.devices = [(4, 0)]
+        monitor.idle = [3100]
+        with (
+            patch.object(monitor, "read", return_value=[3750]),
+            patch.object(monitor, "_devices_empty", return_value=True) as empty,
+            patch.object(storage.time, "monotonic", side_effect=[0, 1, 2, 3, 4, 5, 30]),
+            patch.object(storage.logger, "warning") as warning,
+        ):
+            monitor.wait_for_release()
+        empty.assert_not_called()
+        self.assertEqual(sleep.call_count, 5)
+        warning.assert_called_once()
+
+    def test_checkpoint_reclaim_policy(self):
+        from vllm_ascend.device import get_hardware_profile
+        from vllm_ascend.device.hardware import AscendDeviceType
+
+        for device in AscendDeviceType:
+            expected = 512 * 1024**2 if device == AscendDeviceType.A3 else 0
+            self.assertEqual(get_hardware_profile(device).checkpoint_reclaim_bytes, expected)
+
+    @patch.object(storage, "get_current_hardware_profile")
+    @patch("acl.rt.get_mem_info", create=True)
+    @patch("acl.rt.free", create=True)
+    @patch("acl.rt.malloc", create=True)
+    def test_normal_page_reclaim_is_bounded_and_best_effort(self, malloc, free, mem_info, profile):
+        size = 512 * 1024**2
+        profile.return_value.checkpoint_reclaim_bytes = 0
+        storage._trim_normal_pages()
+        mem_info.assert_not_called()
+        profile.return_value.checkpoint_reclaim_bytes = size
+        mem_info.return_value = (size, 8 << 30, 0)
+        storage._trim_normal_pages()
+        malloc.assert_not_called()
+        mem_info.return_value = (6 << 30, 8 << 30, 0)
+        malloc.side_effect = [(0, 1), RuntimeError("out of memory"), (1234, 0)]
+        free.return_value = 0
+        storage._trim_normal_pages()
+        storage._trim_normal_pages()
+        free.assert_not_called()
+        storage._trim_normal_pages()
+        malloc.assert_called_with(size, 2)
+        free.assert_called_once_with(1234)
+
+    @patch.object(storage, "_trim_normal_pages")
+    @patch("vllm_ascend.device_allocator.camem.CaMemAllocator.get_instance")
+    def test_reclaim_runs_after_unmap(self, get_allocator, trim):
+        worker = MagicMock()
+        allocator = get_allocator.return_value
+        trim.side_effect = lambda: allocator.sleep.assert_called_once_with(offload_tags=())
+        storage._release_resources(worker)
+        trim.assert_called_once_with()
+
     @patch("torch_npu.get_npu_format", return_value=2)
     @patch("acl.rt.memcpy", create=True)
     def test_checkpoint_restores_updated_weights_and_checks_layout(self, memcpy, _format):

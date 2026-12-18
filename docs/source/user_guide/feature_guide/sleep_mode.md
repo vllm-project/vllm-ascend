@@ -151,14 +151,26 @@ hybrid load balancing, elastic EP, expert load balancing, fault tolerance,
 speculative decoding, LoRA, external transfer engines and extensible KV
 cache are unsupported.
 
-Start on idle devices. When DCMI is available, each engine waits up to
-30 seconds after worker exit for two consecutive low HBM readings. It sums
-positive changes from its pre-worker baseline per card and budgets 5 MiB per
-monitored chip (10 MiB for both chips of an A3 card). A missing library,
-read error or timeout logs a warning and leaves the workers asleep. This
-check cannot guarantee a fixed HBM delta. Driver allocations and other
-processes affect total usage. Verify worker exit and compare against idle
-HBM with `npu-smi info`.
+Start on idle devices. On A3, after unmapping the model and KV cache,
+each exiting worker briefly requests and frees 512 MiB of normal HBM pages
+to encourage device-side reclamation. This step is skipped if it would
+leave less than 1 GiB of free normal pages. It is best effort and does
+not affect native sleep.
+
+When DCMI is available, each engine sums positive changes from the fixed
+pre-worker baseline per card. The target is 5 MiB per monitored chip
+(10 MiB for both chips of an A3 card). The engine checks for two consecutive
+readings within target. An empty process list alone is insufficient because
+driver teardown can still cause large HBM spikes.
+
+If all monitored chips are within 16 MiB of baseline and vary by at most
+2 MiB over five samples spaced 500 ms apart, the engine can end the wait
+early when DCMI also confirms there are no device processes. It logs a
+warning if the target was missed. Otherwise it keeps the 30-second timeout
+for ongoing reclamation. Missing telemetry or timeout also produces a
+warning and leaves workers asleep. Driver allocations and other processes
+can affect device totals. Verify worker exit and compare against idle HBM
+with `npu-smi info` before relying on a fixed memory budget.
 
 ## Prepare model weights
 
