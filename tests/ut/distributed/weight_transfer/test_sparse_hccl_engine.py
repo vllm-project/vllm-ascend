@@ -75,6 +75,7 @@ def test_upstream_broadcast_filters_empty_patches_and_syncs_npu(empty_only):
     with (
         patch("vllm_ascend.worker.v2.utils.torch_cuda_wrapper", return_value=nullcontext()) as wrapper,
         patch("torch.cuda.current_stream", return_value=stream),
+        patch.object(torch.accelerator, "current_stream", return_value=stream),
         patch("torch.cuda.is_available", return_value=False),
         patch.object(torch.npu, "is_available", return_value=True),
         patch.object(torch.npu, "current_stream", return_value=stream),

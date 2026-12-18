@@ -393,7 +393,7 @@ Before starting the service:
     Key Parameter Descriptions:
 
     - `--tensor-parallel-size` sets the tensor parallel size. Choose **TP=2** or **TP=4** according to the available devices.
-    - `--max-model-len` represents the context length, which is the maximum value of the input plus output for a single request. Configure it based on the actual workload and available memory; `Qwen3.8-27B` supports up to 262144.
+    - `--max-model-len` represents the context length, which is the maximum value of the input plus output for a single request. Configure it based on the actual workload and available memory; `Qwen3.8-27B` supports up to 262144 tokens.
     - `--max-num-seqs` indicates the maximum number of concurrent requests.
     - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Configure this value according to the actual device memory; setting it too high may cause OOM. The default value is `0.9`.
     - `--mamba-ssm-cache-dtype` sets the data type of the Mamba SSM cache. On Atlas 300I Duo, only `float16` is supported.
@@ -619,6 +619,14 @@ This example deploys **4P1D on one 950-series host** with the `Qwen3.8-27B-w8a8c
 | ------------- | ---- | -- | -- | --------- | ---------------- | ----------- |
 | Prefill P1-P4 | 0-3 | 1 | 1 | 9090/9092/9094/9096 | 58010/58020/58030/58040 | 3/4/5/6 |
 | Decode D | 4 | 1 | 1 | 10000 | 58080 | 2 |
+
+**Key Parameter Descriptions:**
+
+- `--async-scheduling` enables asynchronous scheduling to overlap CPU scheduling work with model execution.
+- `--distributed-executor-backend mp` uses multiprocessing on each node for the local workers.
+- `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled, which manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
+- `ASCEND_LOCAL_COMM_RES` selects the local communication resource layout of the 950-series fabric; both roles pin version `1.3` in the validated image — keep the version exactly as shown when changing images.
+- `HCCL_OP_EXPANSION_MODE="AI_CPU"` routes small HCCL collectives to the AI CPU cores; the A2/A3 examples in section 5.1 use AIV for the same purpose instead.
 
 #### 5.3.1 Prefill Node
 
@@ -893,7 +901,7 @@ Refer to [vLLM Benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 >
 > **Atlas 300I Duo**: Currently only the TP scenario is supported. Choose **TP=2** or **TP=4** according to the available devices. With **TP=4**, `--max-model-len` can support **128k** and **256k** long-sequence scenarios.
 >
-> **950PR&950DT Products**: The `Qwen3.8-27B-w8a8c8-mxfp8` model weight easily fits in a single NPU (96 GB HBM per NPU on 950DT Products, 128 GB on 950PR Products). Following the **DP-first** principle, **TP=1 is the recommended default** for most scenarios, and the remaining NPUs should be allocated to DP for parallel request batches. The C8 weights are recommended for long-sequence scenarios and are served with `--kv-cache-dtype mxfp8`; for short-sequence scenarios (e.g., 16k input), use `Qwen3.8-27B-w8a8-mxfp8` without `--kv-cache-dtype mxfp8`. `--max-model-len` can support up to **262144** in the same TP=1 + DP=8 layout.
+> **950PR&950DT Products**: The `Qwen3.8-27B-w8a8c8-mxfp8` model weight easily fits in a single NPU (96GB HBM per NPU on 950DT Products, 128GB on 950PR Products). Following the **DP-first** principle, **TP=1 is the recommended default** for most scenarios, and the remaining NPUs should be allocated to DP for parallel request batches. The C8 weights are recommended for long-sequence scenarios and are served with `--kv-cache-dtype mxfp8`; for short-sequence scenarios (e.g., 16k input), use `Qwen3.8-27B-w8a8-mxfp8` without `--kv-cache-dtype mxfp8`. `--max-model-len` can support up to **262144 tokens** in the same TP=1 + DP=8 layout.
 
 ### 9.2 Tuning Guidelines {: #92-tuning-guidelines }
 
@@ -921,8 +929,8 @@ The following optimizations are enabled by default and require no additional con
 | Optimization Technique | Technical Principle | Performance Benefit |
 | --- | --- | --- |
 | Chunked Prefill | The vLLM V1 scheduler splits long prefill inputs into chunks, with each step processing at most `--max-num-batched-tokens` tokens. | Reduces per-step memory peaks, enabling larger batch sizes and higher throughput. |
-| Full Decode ACL Graph | Captures and replays the entire decode graph at once using `--compilation-config '"cudagraph_mode":"FULL_DECODE_ONLY"'`. | Reduces per-step operator dispatch overhead, stabilizing decode latency. |
-| CPU Binding | Binds worker threads to dedicated CPU cores via `--additional-config '"enable_cpu_binding":true'`. | Reduces CPU scheduling jitter and stabilizes decode latency. |
+| Full Decode ACL Graph | Captures and replays the entire decode graph at once using `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`. | Reduces per-step operator dispatch overhead, stabilizing decode latency. |
+| CPU Binding | Binds worker threads to dedicated CPU cores via `--additional-config '{"enable_cpu_binding":true}'`. | Reduces CPU scheduling jitter and stabilizes decode latency. |
 | Prefix Cache | Reuses cached KV state for repeated prefixes (e.g., shared system prompts, few-shot examples), avoiding redundant prefill computation. | Avoids redundant prefill for repeated prefixes; the benefit depends on the prefix cache hit rate. |
 
 ##### Optimizations That Require Explicit Enabling

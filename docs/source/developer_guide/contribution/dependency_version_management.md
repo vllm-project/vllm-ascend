@@ -36,7 +36,7 @@ Two files in `.github/` decide which vLLM a branch is tested against:
 - `vllm-main-verified.commit` holds the vLLM main commit that the branch is verified against.
 - `vllm-release-tag.commit` holds the vLLM release tag that the branch is matched to.
 
-The PR workflow, the PR bot, the `/e2e` command, the main2main schedule, the daily test, and the coverage schedule read them. The Dockerfiles carry the same two values in `VLLM_TAG` and `VLLM_COMMIT`.
+The PR workflow, the PR bot, the `/ci e2e` command, the main2main schedule, the daily test, and the coverage schedule read them. The Dockerfiles carry the same two values in `VLLM_TAG` and `VLLM_COMMIT`.
 
 Change a pin only together with the changes that make the branch work with the new vLLM. The [Versioning Policy](../../community/versioning_policy.md) explains how a branch, a release, and a vLLM version relate.
 
