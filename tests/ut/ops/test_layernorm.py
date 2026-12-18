@@ -1,3 +1,4 @@
+from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,6 +14,7 @@ from vllm_ascend.ops.layernorm import (
     AscendRMSNormGated,
     LayerNormFn,
 )
+from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
 from vllm_ascend.utils import enable_custom_op
 
 enable_custom_op()
@@ -141,7 +143,99 @@ def test_FusedRMSNormGated_dispatches_to_ascend_kernel(default_vllm_config):
         prenorm=True,
         residual_in_fp32=True,
         out=None,
+        token_indices=None,
     )
+
+
+@pytest.mark.parametrize(
+    "custom_ops,enforce_enable,indexed",
+    [
+        (["all"], False, True),
+        (["none"], False, False),
+        (["all", "-FusedRMSNormGated"], False, False),
+        (["none", "+FusedRMSNormGated"], False, True),
+        (["none"], True, True),
+    ],
+)
+def test_FusedRMSNormGated_indexed_contract_follows_dispatch(default_vllm_config, custom_ops, enforce_enable, indexed):
+    default_vllm_config.compilation_config.custom_ops = custom_ops
+    layer = FusedRMSNormGated(
+        hidden_size=8, elementwise_affine=False, activation="sigmoid", enforce_enable=enforce_enable
+    )
+    x = torch.randn(1, 4, 2, 8)
+    gate = torch.zeros_like(x)
+
+    assert layer.supports_token_indices is indexed
+    if indexed:
+        indices = torch.tensor([2, 0, 2])
+        expected = torch.empty(1, 3, 2, 8)
+        with patch("vllm_ascend.ops.fused_rms_norm_gated.rms_norm_gated", return_value=expected) as kernel:
+            assert layer(x, gate, token_indices=indices) is expected
+        assert kernel.call_args.kwargs["token_indices"] is indices
+    else:
+        expected = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + layer.eps) * 0.5
+        with patch("vllm_ascend.ops.fused_rms_norm_gated.rms_norm_gated") as kernel:
+            torch.testing.assert_close(layer(x, gate), expected)
+        kernel.assert_not_called()
+
+
+def test_FusedRMSNormGated_rejects_unknown_keywords_at_boundary(default_vllm_config):
+    layer = FusedRMSNormGated(hidden_size=8)
+    x = torch.randn(1, 4, 2, 8)
+    with (
+        patch("vllm_ascend.ops.fused_rms_norm_gated.rms_norm_gated") as kernel,
+        pytest.raises(TypeError, match="unexpected keyword argument 'token_indicies'"),
+    ):
+        layer(x, x, token_indicies=torch.tensor([0]))
+    kernel.assert_not_called()
+
+
+def test_indexed_norm_fallback_preserves_batch_and_head_order():
+    # Multiple batches take the generic normalization path. Only mock the device kernel.
+    x = torch.zeros(2, 3, 2, 8)
+    normalized = torch.arange(x.numel(), dtype=x.dtype).view_as(x)
+    result = (normalized.flatten(0, 2), None, None, None)
+    with patch("vllm_ascend.ops.triton.kda.kda.layer_norm_gated_fwd", return_value=result):
+        actual = rms_norm_gated(x, x, None, None, token_indices=torch.tensor([-1, 0, 0, 1]))
+    torch.testing.assert_close(actual, normalized[:, [2, 0, 0, 1]])
+
+
+class TestIndexedNorm(TestCase):
+    def test_index_width_covers_input_gate_and_output_spans(self):
+        # Two 128-wide heads occupy 256 elements, or a 514-element stride in a packed BFG gate.
+        for tokens, output_tokens, packed_gate, use_int64_index in (
+            (7, 4, False, False),
+            (2**31 // 256 - 1, 4, False, False),
+            (2**31 // 256, 4, False, True),
+            (2**31 // 514, 4, True, False),
+            (2**31 // 514 + 1, 4, True, True),
+            (7, 2**31 // 256, False, True),
+        ):
+            with self.subTest(tokens=tokens, output_tokens=output_tokens, packed_gate=packed_gate):
+                # Meta tensors exercise large address spans without allocating device memory.
+                x = torch.empty(1, tokens, 2, 128, device="meta")
+                gate = torch.empty(tokens, 514, device="meta")[:, 258:].view(tokens, 2, 128) if packed_gate else x[0]
+                indices = torch.empty(output_tokens, dtype=torch.int64, device="meta")
+                with patch("vllm_ascend.ops.triton.kda.kda.layer_norm_gated_fwd_kernel") as kernel:
+                    actual = rms_norm_gated(x, gate, None, None, token_indices=indices)
+                self.assertEqual(actual.shape, (1, output_tokens, 2, 128))
+                launch = kernel.__getitem__.return_value.call_args.kwargs
+                self.assertIs(launch["USE_INT64_INDEX"], use_int64_index)
+                self.assertIs(launch["token_indices"], indices)
+
+
+def test_indexed_norm_empty_selection_and_invalid_inputs(default_vllm_config):
+    layer = FusedRMSNormGated(hidden_size=8, eps=1e-6, activation="sigmoid")
+    x = torch.randn(1, 4, 2, 8)
+    gate = torch.randn(4, 2, 8)
+    assert layer.supports_token_indices
+    assert layer(x, gate, token_indices=torch.empty(0, dtype=torch.int64)).shape == (1, 0, 2, 8)
+    for invalid in (torch.tensor([0.0]), torch.tensor([[0]])):
+        with pytest.raises(ValueError, match="token vector"):
+            rms_norm_gated(x, gate, None, None, token_indices=invalid)
+    for options in ({"out": x}, {"residual": x}, {"prenorm": True}):
+        with pytest.raises(ValueError, match="separate output"):
+            rms_norm_gated(x, gate, None, None, token_indices=torch.tensor([0]), **options)
 
 
 @pytest.mark.parametrize("activation", ["sigmoid", "swish"])

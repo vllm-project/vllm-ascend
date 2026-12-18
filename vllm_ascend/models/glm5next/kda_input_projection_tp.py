@@ -60,8 +60,10 @@ class KDAInputProjectionTP(KDAInputProjectionTPLayout):
         if capacity == 0:
             return None
         assert self.group is not None
-        gathered = self.group.all_gather(hidden, dim=0)
-        projected = layer.in_proj_qkvbfg_a(gathered)[0]
+        # Import after device selection. Kimi also uses the layout without the GLM projection.
+        from vllm_ascend.ops.collective_matmul import gather_and_project
+
+        projected = gather_and_project(layer.in_proj_qkvbfg_a, hidden, self.group)
         qkv_beta, forget_a, gate_a = projected.split(
             (3 * self.width + self.heads, self.head_dim, self.head_dim), dim=-1
         )

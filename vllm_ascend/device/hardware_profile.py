@@ -166,6 +166,12 @@ class HardwareCapability(Enum):
     KIMI_DECODE_FUSED_OPS = auto()
     # GLM RecoverSSM can use the Triton chunked verification path.
     KDA_CHUNKED_VERIFY = auto()
+    # GLM KDA RMSNorm emits PCP rank-packed rows, consumed directly by o_proj
+    # without a second token reorder (including its unfused collective fallback).
+    KDA_PCP_PACKED_OUTPUT = auto()
+    # FP16/BF16 AIV all-gather/matmul and matmul/reduce-scatter projections.
+    # Operator shape, layout and group-size constraints are checked by callers.
+    AIV_PROJECTION_COLLECTIVES = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
@@ -439,6 +445,8 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
+    HardwareCapability.KDA_PCP_PACKED_OUTPUT,
+    HardwareCapability.AIV_PROJECTION_COLLECTIVES,
     HardwareCapability.NATIVE_INT8_SPARSE,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,

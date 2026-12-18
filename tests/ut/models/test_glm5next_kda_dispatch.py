@@ -8,6 +8,8 @@ import pytest
 import torch
 
 import vllm_ascend.models.glm5next.kda as model_kda
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
@@ -127,7 +129,12 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     layer.in_proj_qkvbfg_a = project
     layer.f_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
     layer.g_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
-    layer.o_norm = lambda output, gate: output
+    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
+
+    def norm(output, gate, *, token_indices=None):
+        return output if token_indices is None else output[:, token_indices]
+
+    layer.o_norm = Mock(side_effect=norm, supports_token_indices=True)
     layer.o_proj = lambda x: (x, None)
     if pcp_projection:
         projection = model_kda.PCPRowParallelLinear.__new__(model_kda.PCPRowParallelLinear)
@@ -138,7 +145,8 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         projection.bias = None
         projection.reduce_results = True
         projection.return_bias = True
-        projection.quant_method = SimpleNamespace(apply=lambda _, inputs, bias: inputs)
+        projection.quant_method = Mock(spec=model_kda.UnquantizedLinearMethod)
+        projection.quant_method.apply.side_effect = lambda _, inputs, bias: inputs
         projection.pcp_group = SimpleNamespace(
             world_size=pcp_size,
             all_reduce=Mock(side_effect=lambda values: values),
@@ -207,8 +215,10 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     expected = mapping[pcp_rank * 4 : (pcp_rank + 1) * 4] if gathers_pcp else local_input[:, 0].tolist()
     assert output[:, 0].tolist() == expected
     assert torch.count_nonzero(output[:, 1]) == 0
+    use_reduce_scatter = pcp_projection and gathers_pcp and (decode_sharded or not mixed)
+    indices = layer.o_norm.call_args.kwargs.get("token_indices")
+    assert indices is (pcp_context.padded_gather_idx if use_reduce_scatter else None)
     if pcp_projection:
-        use_reduce_scatter = gathers_pcp and (decode_sharded or not mixed)
         assert projection.pcp_group.reduce_scatter.call_count == int(use_reduce_scatter)
         assert projection.pcp_group.all_reduce.call_count == int(pcp_size > 1 and not use_reduce_scatter)
         if mixed and pcp_size > 1 and not decode_sharded:
