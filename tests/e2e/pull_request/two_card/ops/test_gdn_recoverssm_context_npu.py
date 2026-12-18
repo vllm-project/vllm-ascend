@@ -9,7 +9,7 @@ import torch
 
 pytest.importorskip("torch_npu")
 
-from tests.e2e.pull_request.two_card.ops.triton.gdn_recoverssm_test_utils import (  # noqa: E402
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (  # noqa: E402
     HISTORY,
     QWEN_27B,
     QWEN_35B,
