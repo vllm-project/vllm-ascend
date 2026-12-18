@@ -45,6 +45,7 @@ config:
 
 env_common: &env_common
   VLLM_USE_MODELSCOPE: "true"
+  TORCH_EXTENSIONS_DIR: "/tmp/torch_extensions/deepseek-v41-flash"
   VLLM_USE_V2_MODEL_RUNNER: "1"
   VLLM_USE_FASTOKENS: "1"
   VLLM_SERVER_DEV_MODE: "1"
