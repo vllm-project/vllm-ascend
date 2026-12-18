@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """HY4 DFly query projection, paged attention and C8 dispatch."""
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 from weakref import ref
 
@@ -15,26 +14,13 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear, RowParallelLinear
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
-from vllm.triton_utils import HAS_TRITON, triton
+from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
-from vllm_ascend.models.hy_v4_flash.dfly_cache import ATTENTION_BATCH_CHUNK
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
-from vllm_ascend.ops.triton.hy_v4_flash.compact_draft_c8_rows import compact_draft_c8_rows
-from vllm_ascend.ops.triton.hy_v4_flash.merge_paged_c8_partitions import merge_paged_c8_partitions
-from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import (
-    c8_sparse_attention as c8_sparse_attention,
-)
-from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import (
-    dequantize_c8_rows as dequantize_c8_rows,
-)
-from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import (
-    head_bmm as head_bmm,
-)
-from vllm_ascend.ops.triton.hy_v4_flash.prepare_paged_c8_metadata import prepare_paged_c8_metadata
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import cache_slots, dequantize_c8_rows, head_bmm
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
@@ -44,100 +30,36 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.dfly.target_reuse import DFlyTargetAttention
 
 FP8 = torch.float8_e4m3fn
-_QUANT_PER_TILE, _SPARSE_INDICES_ONLY, _MLA_ABSORB, _COMBINED_SCALE = 2, 0, 2, 1
+# HY4 QSFA handles at most 768 decode rows. Bound the eager path's expanded KV separately.
+_MAX_QSFA_ROWS = 768
+ATTENTION_BATCH_CHUNK = 8
+_HISTORY_TOPK = 2048
+_LOCAL_TILE = 128
 
 
-def draft_c8_attention(
-    query: torch.Tensor,
-    rows: torch.Tensor,
-    selected: torch.Tensor,
-    sink: torch.Tensor,
-    scale: float,
-    *,
-    block_size: int,
-) -> torch.Tensor:
-    """Attend to gathered byte C8 rows, retaining causal draft selections.
+def dfly_physical_slots(selected: torch.Tensor, block_table: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Tile zero indexes the local causal block. Later tiles index the original target pages."""
+    batch, width, _ = selected.shape
+    history = selected[:, 0, :-width]
+    slots = cache_slots(block_table, block_size, history.clamp_min(0))
+    slots = slots.masked_fill(history < 0, -1).int()
+    local = torch.arange(width, device=selected.device, dtype=torch.int32).masked_fill(selected[..., -width:] < 0, -1)
+    local = F.pad(local, (0, _LOCAL_TILE - width), value=-1)
+    return torch.cat((local, slots[:, None].expand(batch, width, -1)), dim=-1).unsqueeze(2)
 
-    Query is [B*Q, H, 576], selections are [B, Q, K], and rows hold one
-    shared history per request [B, K, 656]. Return [B*Q, H, 512], keeping
-    empty queries zero. Inputs remain read-only, including packed target KV.
-    """
-    rows, indices, lengths, active = compact_draft_c8_rows(rows, selected)
-    batch, width = rows.shape[:2]
-    # Page the compacted staging buffer so each query shares physical rows.
-    pages_per_req = triton.cdiv(width, block_size)
-    rows = F.pad(rows, (0, 0, 0, pages_per_req * block_size - width))
-    packed = rows.view(-1, block_size, 1, C8_ROW_BYTES)
-    block_table = torch.arange(batch * pages_per_req, dtype=torch.int32, device=rows.device)
-    block_table = block_table.view(batch, pages_per_req).repeat_interleave(selected.shape[1], dim=0)
-    result = c8_sparse_attention(
-        query[:, None].contiguous(),
-        packed.view(FP8),
-        indices,
-        sink.contiguous(),
+
+def draft_c8_attention(query, cache, query_kv, selected, block_table, block_size, sink, scale):
+    """Attend to the target's strided C8 payload and the draft's own KV in one softmax."""
+    batch, width, _ = query_kv.shape
+    slots = dfly_physical_slots(selected, block_table, block_size)
+    return torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
+        query.unflatten(0, (batch, width)),
+        cache.view(FP8).view(1, cache.shape[0], 1, -1),
+        slots,
+        sink,
         scale,
-        actual_seq_lengths_kv=lengths,
-        sparse_block_size=1,
-        layout_query="BSND",
-        layout_kv="PA_BSND",
-        block_table=block_table,
-    )
-    return result[:, 0].masked_fill(~active[:, None, None], 0)
-
-
-def draft_paged_c8_attention(
-    query: torch.Tensor,
-    cache: torch.Tensor,
-    block_table: torch.Tensor,
-    block_size: int,
-    scratch_first_page: int,
-    payload: torch.Tensor,
-    rope: torch.Tensor,
-    scales: torch.Tensor,
-    positions: torch.Tensor,
-    selected: torch.Tensor,
-    sink: torch.Tensor,
-    scale: float,
-    *,
-    write_cache: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None],
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Read target pages and temporary draft rows with one partitioned QSFA.
-
-    The target supplies its existing C8 writer; only the reserved scratch pages
-    are writable through write_cache(slots, payload, rope, scales). Historical
-    pages and every other input stay read-only. Query is [B*Q, H, 576], the
-    cache has byte rows [capacity, 656], and the return is [B*Q, H, 512].
-    """
-    # Geometry/dtypes come from the DFly constructor, quantizer and compact
-    # mirror allocator. Retain the dynamic scratch bound before any writes.
-    batch = selected.shape[0]
-    end_row = (scratch_first_page + batch) * block_size
-    if scratch_first_page < 0 or end_row > cache.shape[0]:
-        raise ValueError("HY4 DFly C8 scratch pages exceed the cache allocation")
-    indices, tables, lengths, partition_live, slots = prepare_paged_c8_metadata(
-        selected, positions, block_table, block_size, scratch_first_page, index_alignment=SFA_QSFA_TILE_SIZE
-    )
-    write_cache(slots, payload, rope, scales)
-    packed = cache[:end_row].view(-1, block_size, 1, cache.shape[-1]).view(payload.dtype)
-    context, maximum, sums = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-        query=torch.cat((query, query))[:, None],
-        key=packed,
-        value=packed,
-        sparse_indices=indices,
-        scale_value=scale,
-        key_quant_mode=_QUANT_PER_TILE,
-        value_quant_mode=_QUANT_PER_TILE,
-        sparse_mode=_SPARSE_INDICES_ONLY,
-        attention_mode=_MLA_ABSORB,
-        quant_scale_repo_mode=_COMBINED_SCALE,
-        return_softmax_lse=True,
-        layout_query="BSND",
-        layout_kv="PA_BSND",
-        block_table=tables,
-        actual_seq_lengths_kv=lengths,
-    )
-    return merge_paged_c8_partitions(context, maximum, sums, partition_live, sink, out=out)
+        dfly_kv=query_kv.view(FP8),
+    ).flatten(0, 1)
 
 
 def mla_attention_probs(
@@ -299,56 +221,39 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
         block_size, block_table, indices, query_positions = self.context
         source = self.target_attention() if self.target_attention is not None else None
         assert source is not None
+        cache = source.kv_cache.view(-1, source.cache_width)
         batch, width = query_positions.shape
         query, wv = self._absorb_query(q_nope, q_pe)
-        mirror = getattr(source, "dfly_c8_mirror", None)
-        if mirror is not None:
-            if not mirror.first_page:
-                raise RuntimeError("HY4 DFly paged C8 mirror must be bound before attention")
-            payload, scales = self._quantize_c8(kv_c)
-            context = query.new_empty((batch * width, wv.shape[0], wv.shape[1]))
-            for first in range(0, batch, ATTENTION_BATCH_CHUNK):
-                last = min(first + ATTENTION_BATCH_CHUNK, batch)
-                requests = slice(first, last)
-                tokens = slice(first * width, last * width)
-                draft_paged_c8_attention(
-                    query[tokens],
-                    mirror.cache,
-                    block_table[requests],
-                    block_size,
-                    mirror.first_page,
-                    payload[tokens],
-                    k_pe[tokens],
-                    scales[tokens],
-                    query_positions[requests],
-                    indices[requests],
-                    self.learnable_sink_param,
-                    self.scale,
-                    write_cache=mirror.write,
-                    out=context[tokens],
-                )
-            out.copy_(head_bmm(context, wv).reshape_as(out))
-            return out
-
-        cache = source.kv_cache.view(-1, source.cache_width)
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
-        share_history = (
+        use_qsfa = (
             is_950()
             and query.device.type == "npu"
             and self.use_fp8_cache
             and cache.dtype == torch.uint8
             and source.kv_storage_width == query_kv.shape[-1] == C8_ROW_BYTES
-            and 1 < width < indices.shape[-1]
+            and query.dtype == torch.bfloat16
+            and query.shape[1:] == (32, 576)
+            and width <= _LOCAL_TILE
+            and indices.shape[-1] == _HISTORY_TOPK + width
+            and hasattr(torch.ops._C_ascend, "npu_hy4_kv_quant_sparse_flash_attention")
         )
-        for first in range(0, batch, ATTENTION_BATCH_CHUNK):
-            last = min(first + ATTENTION_BATCH_CHUNK, batch)
+        chunk = _MAX_QSFA_ROWS // width if use_qsfa else ATTENTION_BATCH_CHUNK
+        for first in range(0, batch, chunk):
+            last = min(first + chunk, batch)
             requests = slice(first, last)
             tokens = slice(first * width, last * width)
             selected = indices[requests]
             table = block_table[requests]
-            if share_history:
-                context = self._forward_c8_shared_history(
-                    query[tokens], query_kv[requests], selected, cache, table, block_size
+            if use_qsfa:
+                context = draft_c8_attention(
+                    query[tokens],
+                    cache,
+                    query_kv[requests],
+                    selected,
+                    table,
+                    block_size,
+                    self.learnable_sink_param,
+                    self.scale,
                 )
             else:
                 context = self._forward_reference(
@@ -362,27 +267,6 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
                 )
             out[tokens].copy_(head_bmm(context, wv).reshape_as(out[tokens]))
         return out
-
-    def _forward_c8_shared_history(
-        self,
-        query: torch.Tensor,
-        query_kv: torch.Tensor,
-        selected: torch.Tensor,
-        cache: torch.Tensor,
-        table: torch.Tensor,
-        block_size: int,
-    ) -> torch.Tensor:
-        # Top-K history is identical for all queries. Only the causal tail varies.
-        history = selected[:, 0, : -query_kv.shape[1]].clamp_min(0)
-        rows = self._gather(cache, table, block_size, history, slice(C8_ROW_BYTES))
-        return draft_c8_attention(
-            query,
-            torch.cat((rows, query_kv), dim=1),
-            selected,
-            self.learnable_sink_param,
-            self.scale,
-            block_size=block_size,
-        )
 
     def _forward_reference(
         self,

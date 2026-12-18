@@ -14,8 +14,6 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.models.hy_v4_flash.dfly_cache import mirror_layer_suffixes, supports_mirror_layout
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
 if TYPE_CHECKING:
@@ -119,18 +117,7 @@ def get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups) -> int | None
     # HY4 overlays equally sized groups on one shared backing; the largest
     # group determines the physical page bytes per block.
     pool_bytes = max(sum(spec.page_size_bytes for spec in layouts.values()) for _, layouts in groups)
-    # Each reused target layer owns its own compact mirror, even when the
-    # wider target cache shares a physical backing across groups.
-    suffixes = mirror_layer_suffixes(vllm_config)
-    if suffixes and not supports_mirror_layout(vllm_config.cache_config):
-        suffixes = ()
-    mirror_bytes = sum(
-        spec.block_size * C8_ROW_BYTES
-        for _, layouts in groups
-        for name, spec in layouts.items()
-        if f".{name}".endswith(suffixes)
-    )
-    return pool_bytes + mirror_bytes + _get_hy4_decode_index_bytes_per_block(vllm_config, groups)
+    return pool_bytes + _get_hy4_decode_index_bytes_per_block(vllm_config, groups)
 
 
 def _get_hy4_decode_index_bytes_per_block(vllm_config, groups) -> int:

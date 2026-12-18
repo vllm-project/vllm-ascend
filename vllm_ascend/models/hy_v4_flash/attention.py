@@ -44,7 +44,6 @@ from vllm_ascend.models.hy_v4_flash.config import (
     uses_eager_prefill_fusions,
     uses_prefill_ops,
 )
-from vllm_ascend.models.hy_v4_flash.dfly_cache import DFlyC8Mirror, mirror_layer_suffixes, supports_mirror_layout
 from vllm_ascend.ops.triton.hy_v4_flash import attention_geometry as indexpool_geometry_ops
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
 from vllm_ascend.ops.triton.hy_v4_flash import build_indexpool_candidates as build_indexpool_candidates_ops
@@ -744,7 +743,6 @@ def _prefill_output_gate_stream(device):
 
 class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
     supports_dcp = False
-    dfly_c8_mirror: DFlyC8Mirror | None = None
     ops: Any
     _decode_key_projection: torch.Tensor | None
 
@@ -885,9 +883,6 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             if self.layer_name in cache_layers:
                 raise ValueError(f"Duplicate HYV4 Flash cache layer {self.layer_name}")
             cache_layers[self.layer_name] = self
-            if f".{self.layer_name}".endswith(mirror_layer_suffixes(vllm_config)):
-                self._dfly_cache_config = vllm_config.cache_config
-                self.dfly_c8_mirror = DFlyC8Mirror(vllm_config.cache_config.block_size, self.kv_cache.device)
 
         quant = vllm_config.quant_config
         hidden = config.hidden_size
@@ -1001,11 +996,6 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         if isinstance(kv_cache, tuple) and len(kv_cache) == 1:
             kv_cache = kv_cache[0]
         self.kv_cache = kv_cache
-        if self.dfly_c8_mirror is not None:
-            if supports_mirror_layout(self._dfly_cache_config):
-                self.dfly_c8_mirror.bind(kv_cache)
-            else:
-                self.dfly_c8_mirror = None
 
     def decode_index_cache_geometry(self, block_size: int) -> tuple[torch.dtype, int, torch.dtype | None] | None:
         """Return the decode index page dtype, compression ratio, and scale dtype."""
@@ -1363,7 +1353,6 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 index_norm = (norm.weight, token_key_norm_inverse(keys, norm.eps))
             else:
                 keys = (native_rms_norm(keys, norm) if is_decode_batch(meta) else norm(keys)).bfloat16()
-        mirror_cache = self.dfly_c8_mirror.cache if self.dfly_c8_mirror is not None else None
         if use_fused_write:
             payload, scales = self._quantize_c8(kv_c[:num_tokens])
             if (
@@ -1384,7 +1373,6 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                     keys,
                     positions[..., :num_tokens],
                     index_norm=index_norm,
-                    mirror_cache=mirror_cache,
                 )
             # Slot writes are independent. Keep the kernel's tile bound when
             # the scheduler gives this rank a larger prefill batch.
@@ -1398,11 +1386,10 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                     scales[start:stop],
                     None if keys is None else keys[start:stop],
                     positions[..., start:stop],
-                    mirror_cache=mirror_cache,
                 )
         else:
             kv = self._pack_kv(kv_c[:num_tokens], k_pe[:num_tokens])
-            write_packed_cache_rows(cache, slots, kv, keys, positions, mirror_cache=mirror_cache)
+            write_packed_cache_rows(cache, slots, kv, keys, positions)
             if (
                 full_graph
                 and getattr(self, "flashmla_cache", None) is not None

@@ -12,11 +12,11 @@ __aicore__ inline int RawLock(int bank, int half) {
     return 8 + bank + (half != 0 ? 6 : 0);
 }
 
-template <typename Unit>
-__aicore__ inline void GatherChunk(GlobalTensor<Unit> gm, int tile, int sub, int half) {
+template <int Width, typename Unit>
+__aicore__ inline void GatherChunk(GlobalTensor<Unit> gm, int tile, int sub, int half, uint32_t stride) {
     constexpr int rows = 32;
     constexpr int pitch = RawPitch / sizeof(Unit);
-    auto ids = Local<uint32_t>(Ub::Id, TopK)[tile * KTile + sub * 64 + half * rows];
+    auto ids = Local<uint32_t>(Ub::Id, Width)[tile * KTile + sub * 64 + half * rows];
     auto raw = Local<Unit>(Ub::Raw + ((tile & 1) * 64 + half * rows) * RawPitch, rows * pitch);
     DataCopyExtParams single{1, RecordBytes, 0, 0, 0}, pair{2, RecordBytes, 0, 0, 0};
     // The 16 trailing UB bytes are alignment slack. Decode only consumes bytes [0, 656).
@@ -25,24 +25,29 @@ __aicore__ inline void GatherChunk(GlobalTensor<Unit> gm, int tile, int sub, int
     Acquire<PIPE_MTE2>(lock);
     for (int r = 0; r < rows; r += 2) {
         uint32_t a = ids.GetValue(r), b = ids.GetValue(r + 1);
-        uint64_t offset = static_cast<uint64_t>(a) * RecordBytes;
-        if (b != ~0U && b > a && b - a <= INT32_MAX / RecordBytes) {
-            pair.srcStride = (b - a - 1) * RecordBytes;
+        uint64_t offset = static_cast<uint64_t>(a) * stride;
+        if (b != ~0U && b > a && static_cast<uint64_t>(b - a) * stride <= INT32_MAX) {
+            pair.srcStride = (b - a) * stride - RecordBytes;
             DataCopyPad(raw[r * pitch], gm[offset / sizeof(Unit)], pair, pad);
         } else {
             if (a != ~0U)
                 DataCopyPad(raw[r * pitch], gm[offset / sizeof(Unit)], single, pad);
             if (b != ~0U)
-                DataCopyPad(raw[(r + 1) * pitch], gm[static_cast<uint64_t>(b) * (RecordBytes / sizeof(Unit))], single, pad);
+                DataCopyPad(raw[(r + 1) * pitch], gm[static_cast<uint64_t>(b) * stride / sizeof(Unit)], single, pad);
         }
     }
     Release<PIPE_MTE2>(lock);
 }
-template <typename Unit>
-__aicore__ inline void Gather(GlobalTensor<Unit> gm, int tile, int sub) {
-    GatherChunk(gm, tile, sub, 0);
-    GatherChunk(gm, tile, sub, 1);
+template <int Width, typename Unit>
+__aicore__ inline void Gather(GlobalTensor<Unit> gm, int tile, int sub, uint32_t stride, GM_ADDR local) {
+    if (Width > TopK && tile == 0) {
+        gm = Global<Unit>(local);
+        stride = RecordBytes;
+    }
+    GatherChunk<Width>(gm, tile, sub, 0, stride);
+    GatherChunk<Width>(gm, tile, sub, 1, stride);
 }
+template <int Bias = Ub::Bias>
 __aicore__ inline void PackToL1(int tile, int sub) {
     const int bank = tile & 1, half = sub * 64;
     auto kv = Local<BF, TPosition::A1>((tile % 3) * KvBytes, KTile * KeyDim);
@@ -56,7 +61,7 @@ __aicore__ inline void PackToL1(int tile, int sub) {
         }
         Acquire<PIPE_V>(10 + (i & 1));
         PackRecords(UbPtr<uint8_t>(Ub::Raw + (bank * 64 + i * 16) * RawPitch), UbPtr<BF>(packed),
-                    UbPtr<float>(Ub::Bias) + (tile * KTile + half + i * 16));
+                    UbPtr<float>(Bias) + (tile * KTile + half + i * 16));
         if (i % chunksPerLock == chunksPerLock - 1) {
             Release<PIPE_V>(lock);
         }
@@ -70,13 +75,14 @@ __aicore__ inline void PackToL1(int tile, int sub) {
     }
     Send<PIPE_MTE3>(KvSlot + tile % 3);
 }
+template <int Bias = Ub::Bias>
 __aicore__ inline void MakeProb(int tile, int sub, float scale) {
     const int bank = tile & 1;
     const int prob = Ub::Prob + bank * HalfHeads * KTile * 2;
     Receive<PIPE_V>(ScoreSlot + bank);
     Acquire<PIPE_V>(12 + bank);
     auto *scores = UbPtr<float>(Ub::Score + bank * HalfHeads * KTile * sizeof(float));
-    auto *bias = UbPtr<float>(Ub::Bias) + tile * KTile;
+    auto *bias = UbPtr<float>(Bias) + tile * KTile;
     auto *probability = UbPtr<BF>(prob);
     auto *oldStats = UbPtr<float>(Ub::Stats) + (1 - bank) * 64;
     auto *newStats = UbPtr<float>(Ub::Stats) + bank * 64;
@@ -153,9 +159,13 @@ __aicore__ inline void Credits(bool start) {
     }
 }
 
-template <bool Decode>
+template <bool Decode, bool Dfly = false>
 __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_ADDR out, GM_ADDR scratch, int batch,
-                           int sq, int sk, float scale, GM_ADDR sinks) {
+                           int sq, int sk, float scale, GM_ADDR sinks, GM_ADDR local = nullptr, uint32_t stride = RecordBytes) {
+    // DFly's extra tile extends the IDs into the dense bias area. Move only its bias to unused UB.
+    constexpr int Width = Dfly ? TopK + KTile : TopK;
+    constexpr int Bias = Dfly ? Ub::End : Ub::Bias;
+    static_assert(Ub::Id + Width * sizeof(uint32_t) <= Ub::Raw && Bias + Width * sizeof(float) <= 256 * 1024);
     int core = GetBlockIdx();
     if ASCEND_IS_AIV {
         core /= 2;
@@ -172,19 +182,19 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
     }
     Credits(true);
     for (int row = core; row < batch * sq; row += GetBlockNum()) {
-        const int b = Decode ? row : 0;
-        const int used = Decode ? Global<int32_t>(lens).GetValue(b) : sk;
+        const int b = Decode && !Dfly ? row : 0;
+        const int used = Decode && !Dfly ? Global<int32_t>(lens).GetValue(b) : sk;
         // HY4 supplies causal visibility in the explicit sparse indices (mode 0).
         const int visible = used < 0 ? 0 : (used > sk ? sk : used);
-        int tiles = visible > 0 ? TopK / KTile : 0;
+        int tiles = visible > 0 ? Width / KTile : 0;
         if (visible > 0) {
             if ASCEND_IS_AIV {
-                auto idx = Local<int32_t>(Ub::Id, TopK);
-                DataCopy(idx, Global<int32_t>(ids)[static_cast<int64_t>(row) * TopK], TopK);
+                auto idx = Local<int32_t>(Ub::Id, Width);
+                DataCopy(idx, Global<int32_t>(ids)[static_cast<int64_t>(row) * Width], Width);
                 Fence<HardEvent::MTE2_V>(0);
                 auto cnt = Local<int32_t>(Ub::Stats + 512, 8);
-                ResolveIds<Decode>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
-                                   UbPtr<int32_t>(Ub::Stats + 512), visible);
+                ResolveIds<Decode, Width>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Bias),
+                                   UbPtr<int32_t>(Ub::Stats + 512), visible, sq);
                 Fence<HardEvent::V_S>(0);
                 if constexpr (Decode) {
                     tiles = cnt.GetValue(0);
@@ -235,14 +245,16 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 for (int t = 0; t < tiles; ++t) {
                     if (t + 1 < tiles)
                         StageCachedTile(cache, t + 1, tiles, sub, sk);
-                    MakeProb(t, sub, scale);
+                    MakeProb<Bias>(t, sub, scale);
                     if (t > 0)
                         Consume(t - 1, tiles, sub, row, output);
                 }
                 Consume(tiles - 1, tiles, sub, row, output);
             } else {
-                using Unit = uint32_t;
-                auto kv = Global<Unit>(k)[static_cast<int64_t>(b) * sk * (RecordBytes / sizeof(Unit))];
+                auto kv = Global<uint32_t>(k)[static_cast<int64_t>(b) * sk * (RecordBytes / sizeof(uint32_t))];
+                GM_ADDR prefix = nullptr;
+                if constexpr (Dfly)
+                    prefix = local + static_cast<int64_t>(row / sq) * sq * RecordBytes;
                 if (!Decode && sk >= 524288) kv.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
                 if constexpr (Decode) {
                     // Three or more waves read different batches with little cross-query reuse.
@@ -252,27 +264,27 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 }
                 if (Decode && tiles <= 3) {
                     for (int t = 0; t < tiles; ++t) {
-                        Gather(kv, t, sub);
-                        PackToL1(t, sub);
-                        MakeProb(t, sub, scale);
+                        Gather<Width>(kv, t, sub, stride, prefix);
+                        PackToL1<Bias>(t, sub);
+                        MakeProb<Bias>(t, sub, scale);
                         Consume(t, tiles, sub, row, output);
                     }
                 } else {
-                    Gather(kv, 0, sub);
+                    Gather<Width>(kv, 0, sub, stride, prefix);
                     if (tiles > 1)
-                        Gather(kv, 1, sub);
-                    PackToL1(0, sub);
+                        Gather<Width>(kv, 1, sub, stride, prefix);
+                    PackToL1<Bias>(0, sub);
                     if (tiles > 2) {
-                        Gather(kv, 2, sub);
+                        Gather<Width>(kv, 2, sub, stride, prefix);
                     }
                     for (int t = 0; t < tiles; ++t) {
                         if (t + 1 < tiles) {
-                            PackToL1(t + 1, sub);
+                            PackToL1<Bias>(t + 1, sub);
                             if (t + 3 < tiles) {
-                                Gather(kv, t + 3, sub);
+                                Gather<Width>(kv, t + 3, sub, stride, prefix);
                             }
                         }
-                        MakeProb(t, sub, scale);
+                        MakeProb<Bias>(t, sub, scale);
                         if (t > 0)
                             Consume(t - 1, tiles, sub, row, output);
                     }

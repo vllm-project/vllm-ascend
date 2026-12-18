@@ -16,9 +16,9 @@ constexpr R::CastTrait BfRoundOdd{R::RegLayout::ONE, R::SatMode::NO_SAT, R::Mask
 
 // Convert logical IDs to bounded record numbers. Keep their original lane order,
 // including duplicates. The last occupied tile may follow arbitrary empty tiles.
-template <bool Trim>
+template <bool Trim, int Width = TopK>
 __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias, __ubuf__ int32_t *count,
-                                   uint32_t visible) {
+                                   uint32_t visible, uint32_t localRows) {
     auto all = R::CreateMask<uint32_t, R::MaskPattern::ALL>();
     R::RegTensor<uint32_t> id, safe, invalid, zero, latest, block, selected;
     R::RegTensor<float> minusInf, noBias, w;
@@ -28,9 +28,10 @@ __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias,
     R::Duplicate(latest, 0U);
     R::Duplicate(noBias, 0.F);
     R::Duplicate(minusInf, Excluded);
-    for (uint16_t c = 0; c < TopK / 64; ++c) {
+    for (uint16_t c = 0; c < Width / 64; ++c) {
         R::LoadAlign(id, ids + c * 64);
-        R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, visible, all);
+        const uint32_t limit = Width > TopK && c < KTile / 64 ? localRows : visible;
+        R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, limit, all);
         R::Select(safe, id, invalid, live);
         R::Select(w, noBias, minusInf, live);
         R::StoreAlign(ids + c * 64, safe, all);

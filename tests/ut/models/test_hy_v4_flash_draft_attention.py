@@ -5,9 +5,7 @@
 import pytest
 import torch
 
-from vllm_ascend.models.hy_v4_flash import dfly_attention
 from vllm_ascend.models.hy_v4_flash.dfly_attention import dequantize_c8_rows
-from vllm_ascend.models.hy_v4_flash.dfly_cache import DFlyC8Mirror
 from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly model APIs require paired vLLM main")
@@ -106,67 +104,3 @@ def test_residual_fallback_preserves_inputs_and_rounding():
     assert updated.data_ptr() != hidden.data_ptr()
     for actual, original in zip((hidden, residual), before):
         torch.testing.assert_close(actual, original, rtol=0, atol=0)
-
-
-def test_paged_c8_preserves_absorbed_query_across_tiles(monkeypatch):
-    batch, width, block_size = 11, 6, 64
-    layer = DFlyAttention.__new__(DFlyAttention)
-    torch.nn.Module.__init__(layer)
-    positions = torch.arange(batch * width).view(batch, width)
-    selected = torch.zeros(batch, width, 128 + width, dtype=torch.int32)
-    layer.context = (block_size, torch.zeros(batch, 4, dtype=torch.int32), selected, positions)
-    target = torch.nn.Module()
-    target.kv_cache = torch.zeros(4, 1, block_size, 688, dtype=torch.uint8)
-    target.cache_width = 688
-    mirror = DFlyC8Mirror(block_size, torch.device("cpu"))
-    mirror.bind(target.kv_cache)
-    target.dfly_c8_mirror = mirror
-    layer.bind_target(target)
-    query = torch.arange(batch * width).float().view(-1, 1, 1)
-    rope = query + 2
-    layer._decode_key_projection = torch.full((1, 1, 1), 3.0)
-    layer._decode_value_projection = torch.full((1, 1, 1), 5.0)
-    layer.learnable_sink_param = torch.zeros(1)
-    layer.scale = 1.0
-    monkeypatch.setattr(layer, "_quantize_c8", lambda x: (x, x))
-    seen = []
-
-    def attend(q, cache, table, block, first_page, payload, *args, **kwargs):
-        assert cache is mirror.cache
-        assert block == block_size and first_page == 4
-        assert kwargs["write_cache"] == mirror.write
-        assert table.shape[0] <= 8
-        torch.testing.assert_close(q[..., :1], payload * 3)
-        torch.testing.assert_close(q[..., 1:], payload + 2)
-        seen.append(q.shape[0] // width)
-        return kwargs["out"].copy_(q[..., :1])
-
-    monkeypatch.setattr(dfly_attention, "draft_paged_c8_attention", attend)
-    out = layer._forward_paged(query, rope, query, rope, torch.empty_like(query.flatten(1)))
-    torch.testing.assert_close(out, query.flatten(1) * 15)
-    assert seen == [8, 3]
-
-
-def test_target_updates_mirror_without_touching_scratch(monkeypatch):
-    from types import SimpleNamespace
-
-    from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
-
-    target = AscendHYV4FlashAttention.__new__(AscendHYV4FlashAttention)
-    torch.nn.Module.__init__(target)
-    target.indexer = None
-    target.fuse_c8_write = False
-    mirror = DFlyC8Mirror(64, torch.device("cpu"))
-    target.dfly_c8_mirror = mirror
-    layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True)
-    target._dfly_cache_config = SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout)
-    cache = torch.zeros(2, 1, 64, 688, dtype=torch.uint8)
-    target.bind_kv_cache((cache,))
-    mirror.cache.zero_()
-    meta = SimpleNamespace(slot_mapping=torch.tensor([2, 81, -1]))
-    rows = torch.arange(3 * 656).view(3, 656).to(torch.uint8)
-    monkeypatch.setattr(target, "_pack_kv", lambda *_: rows)
-    target._write_cache_rows(cache.view(-1, 688), meta, None, rows, rows, None, 3, full_graph=False)
-    torch.testing.assert_close(mirror.cache[:128], cache.view(-1, 688)[:, :656])
-    torch.testing.assert_close(mirror.cache[[2, 81]], rows[:2])
-    assert torch.count_nonzero(mirror.cache[128:]) == 0
