@@ -1,61 +1,29 @@
 # L2 Reinforcement Learning (RL) Checklist
 
-Apply each rule only when the change reaches the corresponding rollout path.
-For shared workers, attention or MoE code, identify the active configuration
-and caller first. Use `docs/source/user_guide/feature_guide/rl.md` for the
-supported workflows and the pinned vLLM source for inherited behavior.
+Apply these rules only to changes that affect an RL rollout. For shared
+configuration, worker and kernel dispatch files, first identify the active
+RL option and a caller that reaches the change.
 
-## Common engineering quality
+Use [L0](../../L0/general.md) for general defects, test validity and
+misleading comments, and [L1](../../L1/checklist.md) for project-wide
+configuration, test and hot-path rules. Report each root cause once.
+See the [RL validation guide](validation.md) for human review and NPU runs.
 
-Check the applicable `AGENTS.md` and contribution guidelines. Use
-`L1#release-note` and the release-note checklist for fragment decisions.
-Ground each finding in a changed line, a reachable trigger and its impact.
-Keep optional simplifications separate from confirmed defects.
+## Configuration and dispatch
 
-- `L2-rl#pr-scope` [Default: SHOULD-FIX]: Map each change to the stated
-  rollout goal. Identify independent fixes, features, optimizations or
-  refactors that can ship separately. Split independent prerequisites
-  and document the dependency. Keep a trainer, worker and test change
-  together when all three implement the same transfer contract.
-- `L2-rl#upstream-reuse` [Default: SHOULD-FIX]: Compare new overrides with
-  the target branch's pinned vLLM transfer, sleep or replay hooks. Flag
-  duplicated lifecycle logic when an existing hook preserves call order,
-  ownership and error handling. Identify the exact hook. Keep adaptations
-  needed for NPU semantics or a supported version missing that hook.
-  When upstream main already provides a missing hook, look for an inline
-  `TODO` identifying the limitation, verified upstream PR and commit or
-  version, and removal condition. Check the pins for all supported target
-  branches before recommending removal.
-- `L2-rl#workaround` [Default: SHOULD-FIX]: Revisit the original failure
-  path. Flag a claimed fix that only forces a fallback, skips an update
-  or swallows an error. For a necessary temporary workaround, look for a
-  separate PR tracking the underlying issue, rationale, affected modes,
-  behavior and performance costs, and a removal condition. Allow explicit
-  rejection of an unsupported configuration.
-- `L2-rl#shared-responsibility` [Default: SHOULD-FIX]: Before adding a
-  module, trace its callers and check existing loaders and adapters.
-  Flag shared transfer logic copied into model files or a second model
-  forced to import the first model's adapter. Use a role-based module name
-  for shared code and keep model-specific behavior local. Require concrete
-  callers before proposing a new abstraction.
-- `L2-rl#targeted-change` [Default: SHOULD-FIX]: For a fix targeting one
-  weight or layer, compare exact lookup with any new scan, regex or fuzzy
-  match. Show which other names match or how often redundant work repeats.
-  Check whether wrappers or defensive branches duplicate an existing
-  guarantee. Preserve necessary small loops and compatibility guards.
-- `L2-rl#lifecycle-comments` [Default: NIT]: Check changed comments and
-  PR claims against actual ownership, stream ordering and reload behavior.
-  Flag stale guidance that would lead a caller to reuse a buffer too soon
-  or skip a required step. Keep explanations of non-obvious constraints
-  and avoid findings based on wording alone.
-- `L2-rl#feature-scope` [Default: MUST-FIX]: Follow `rl_config.enabled` and
-  each changed option from its default to worker initialization and dispatch.
-  Check independent switches such as routed-expert capture separately.
-  Report a fallback that silently disables a supported feature or a workaround
-  for one model or parameter that changes another caller's results.
+- `L2-rl#feature-scope` [Default: MUST-FIX]: Trace `rl_config.enabled` and
+  each changed option from `RlConfig` to the worker or platform selector.
+  Check omitted and disabled settings as well as explicit opt-ins.
+  Flag an RL setting that leaks into ordinary inference or a supported
+  rollout that silently loses its requested mode. Check independent options
+  such as routed-expert capture against their own switches.
 
 ## Weight updates
 
+- `L2-rl#targeted-change` [Default: SHOULD-FIX]: Trace checkpoint names
+  through aliases, fused parameter mappings and shard selection. For a
+  targeted update, identify any missing or unintended write, including a
+  prefix match that also selects a sibling expert or quantization scale.
 - `L2-rl#transfer-contract` [Default: MUST-FIX]: Match trainer metadata to
   worker loads by name, shape, dtype and shard. For IPC, check that each
   worker imports the handle for its physical device. For HCCL, compare
@@ -66,11 +34,36 @@ Keep optional simplifications separate from confirmed defects.
   Check the final partial chunk and buffer reuse across streams and rounds.
   Flag a view retained after its slot is overwritten or an IPC handle
   released before the consumer finishes, including on failure.
-- `L2-rl#update-visibility` [Default: MUST-FIX]: Trace start, load and finish
-  through the next forward pass. Check which target or draft parameters
-  and derived scales are refreshed. For direct reload, verify that captured
-  graphs still read the updated storage. Flag success after a partial load
-  or a retry that consumes stale state from a failed round.
+- `L2-rl#reload-equivalence` [Default: MUST-FIX]: Compare the code paths
+  for a fresh load of checkpoint B and a reload from A to B on the same rank.
+  Follow the supported layerwise or direct path through sharding, fusion
+  and post-processing. Flag a skipped or repeated transform that changes
+  the values consumed by the next forward pass. Allow different storage
+  layouts when they produce the same effective weights.
+- `L2-rl#quantized-update` [Default: MUST-FIX]: For a supported quantization
+  scheme, trace packed weights and their scales, zero points or other
+  metadata through the same logical shard and expert mapping. Check which
+  inputs are already quantized. Flag double packing, a stale scale paired
+  with new values or a layout incompatible with the active NPU kernel.
+- `L2-rl#derived-refresh` [Default: MUST-FIX]: Follow updated parameters
+  to derived state such as recurrent gate biases and cached V scales.
+  Check online update completion and disk reload where supported. If the KV
+  pool is asleep, follow the saved CPU copy through wake-up. Flag any path
+  that restores an old value or leaves graph replay reading stale storage.
+- `L2-rl#target-draft-isolation` [Default: MUST-FIX]: Trace the selected
+  role from the start of each update session through the loader and finish
+  hooks. Check successive target-only and draft-only updates against the
+  intended checkpoint pair. Preserve private weights of the other model
+  and account for intentionally shared embeddings and output heads.
+- `L2-rl#update-visibility` [Default: MUST-FIX]: Trace a partial load or
+  failed finish through retry and resume. Flag a path that reports success
+  or allows inference with an incomplete update. For direct reload, check
+  that writes reach the storage referenced by captured decode graphs.
+- `L2-rl#weight-checker` [Default: SHOULD-FIX]: Check that checksum, reset
+  and comparison cover the same parameters on each rank and that a missing
+  shard cannot pass comparison. A reset followed by restoring the original
+  checkpoint tests recovery. Flag claims that this alone verifies a new
+  training step or covers repacked weights stored only in buffers.
 
 ## Pause, sleep and wake-up
 
@@ -92,6 +85,9 @@ Keep optional simplifications separate from confirmed defects.
   for stale registrations or lost pending work.
 
 ## Rollout consistency and replay
+
+For changes to `triton_kernel_overrides.py`, trace each affected upstream
+sampling or replay call to its registered NPU implementation.
 
 - `L2-rl#batch-invariance` [Default: MUST-FIX]: With batch invariance
   enabled, trace the same request alone and in a reordered or padded batch.
@@ -118,49 +114,11 @@ Keep optional simplifications separate from confirmed defects.
   token must carry its own logprob from the model distribution. Check that
   neighboring requests without a trace keep normal sampling behavior.
 
-## Regression coverage and performance
+## Rollout regression tests
 
-- `L2-rl#test-scope` [Default: SHOULD-FIX]: Identify the production trigger
-  and distinct regression each case catches. Cite the pinned upstream test
-  and matching execution path before suggesting removal. Retain Ascend
-  wiring, compatibility and NPU checks. Flag shared tests hidden by a
-  model-specific dependency, `importorskip` or autouse fixture. Consolidate
-  redundant model loads and device configurations only when coverage is
-  equivalent. Keep consecutive lifecycle steps in one scenario.
-- `L2-rl#regression-signal` [Default: SHOULD-FIX]: Flag an update test that
-  would pass if loading were a no-op, such as replaying identical weights
-  and checking only RPC success. Look for distinct updates and subsequent
-  inference against a reference. For batch invariance, align tokens and
-  per-step logprobs by request. For routing, use known expert IDs to detect
-  row permutations that shape checks miss.
-- `L2-rl#shared-path-cost` [Default: SHOULD-FIX]: Trace new synchronization,
-  copies, collectives or allocations to their frequency on existing paths.
-  Flag demonstrably redundant work, such as a per-parameter barrier already
-  covered by the same stream dependency. Exclude work confined to a new
-  opt-in path from claims about existing workloads.
-
-## Author self-check and runtime evidence
-
-These checks guide human review. Distinguish source inspection, author
-reports and CI results. Record missing runtime evidence in `runtime_gaps`.
-Missing measurements alone do not establish a defect or a slowdown.
-
-- **Author review.** For AI-assisted changes, review each diff and explain
-  its purpose, affected callers, shared state and defaults. Remove unrelated
-  edits and unnecessary abstractions. Keep useful design rationale and
-  update stale comments and PR descriptions. A passing test cannot establish
-  that the author understands the change.
-- **WeightTransfer behavior changes.** Before merge, check the PR description
-  or comments for local model runs covering supported IPC and HCCL paths
-  with and without packing. Explain unsupported combinations and identify
-  untested ones. Record the commit, software versions, NPU, model, parallelism,
-  commands and results or logs. Use distinguishable weights across rounds
-  and verify subsequent inference consumes them. Rerun affected cases on
-  the latest commit after relevant production changes. Unit tests, mocks
-  and CI status alone leave this local validation outstanding.
-- **Existing workloads.** For added synchronization, copies, collectives or
-  hot-path allocations, compare end-to-end model runs at the base and head
-  commits with matching hardware, model, software, parallelism and load.
-  Report the affected phase, metric, repetitions and variation. Quantify
-  any regression and explain why the operation is needed and how to address
-  the cost. Kernel timing alone cannot establish end-to-end impact.
+- `L2-rl#regression-signal` [Default: SHOULD-FIX]: Check the result that
+  distinguishes a correct rollout from a silent failure. For a new weight
+  version, look for subsequent inference against a fresh-load reference.
+  For batch invariance, align tokens and per-step logprobs by request.
+  For routing replay, use known expert IDs to catch row permutations
+  that shape checks miss.
