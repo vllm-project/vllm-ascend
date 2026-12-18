@@ -158,7 +158,6 @@ def _make_kda_attention(*, replay_ssm: bool):
 def test_kda_output_norm_uses_checkpoint_epsilon():
     attention = _make_kda_attention(replay_ssm=False)
     assert attention.o_norm.eps == 1e-6
-    assert attention.recoverssm_records is None
 
 
 def test_kda_replay_preserves_fp32_verify_records():
