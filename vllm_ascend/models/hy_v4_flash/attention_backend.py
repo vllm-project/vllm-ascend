@@ -1240,8 +1240,19 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     )
     if batch_sparse:
         logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
+    batched_selected = None
+    # Above eight requests, preserve BF16 operands and FP32 ranking even for C8 KV.
+    large_c8 = (
+        batch_sparse
+        and use_c8_pages
+        and layer.decode_index_pages is not None
+        and 8 < batch_size <= 32
+        and (num_queries, layer.indexer.num_heads, layer.indexer.ratio, layer.indexer.budget) == PAGED_POOL_DECODE_SHAPE
+    )
+    small_paged = use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8)
+    fused_tail = large_c8 or (small_paged and use_c8_pages and num_queries == 6 and layer.indexer.ratio == 4)
     refresh = getattr(layer, "pool_refresh", None)
-    if refresh is not None and layer.decode_index_pages is not None:
+    if not fused_tail and refresh is not None and layer.decode_index_pages is not None:
         from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import seed_history
 
         seed_history(
@@ -1255,15 +1266,6 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             layer.indexer.ratio,
             scales=page_scales,
         )
-    batched_selected = None
-    # Above eight requests, preserve BF16 operands and FP32 ranking even for C8 KV.
-    large_c8 = (
-        batch_sparse
-        and use_c8_pages
-        and layer.decode_index_pages is not None
-        and 8 < batch_size <= 32
-        and (num_queries, layer.indexer.num_heads, layer.indexer.ratio, layer.indexer.budget) == PAGED_POOL_DECODE_SHAPE
-    )
     if large_c8:
         from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_batched_pool
 
@@ -1273,7 +1275,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             index_query, index_weight, cache, tables, logical, block_size, layer.max_model_len // 4
         )
         logger.info_once("HYV4 Flash uses full-batch Triton IndexPool with FP32 ranking.")
-    elif use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
+    elif small_paged:
         from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection, select_pages
 
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
@@ -1543,22 +1545,36 @@ def _update_decode_pool(layer, cache, table, block_size, seq_len, num_queries, p
 
 def _update_decode_pool_batched(layer, cache, tables, block_size, seq_lens, num_queries, position_ndim):
     ratio = layer.indexer.ratio
-    first = (seq_lens - num_queries).clamp_min(0) // ratio
-    end = seq_lens // ratio
     groups_per_request = (num_queries + ratio - 1) // ratio
-    large_c8 = 8 < tables.shape[0] <= 32 and layer.decode_index_scales is not None and ratio == 4 and num_queries == 6
-    if large_c8:
+    fused_tail = getattr(layer, "decode_index_scales", None) is not None and ratio == 4 and num_queries == 6
+    if fused_tail:
         from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import read_c8_tail, write_c8_tail
 
-        raw, key_pos = read_c8_tail(cache, tables, first, end, block_size, layer.kv_storage_width, position_ndim)
+        first = torch.empty_like(seq_lens)
+        end = torch.empty_like(seq_lens)
+        raw, key_pos = read_c8_tail(
+            cache,
+            tables,
+            first,
+            end,
+            block_size,
+            layer.kv_storage_width,
+            position_ndim,
+            lengths=seq_lens.contiguous(),
+            flags=getattr(layer, "pool_refresh", None),
+            pages=layer.decode_index_pages,
+            scales=layer.decode_index_scales,
+        )
     else:
+        first = (seq_lens - num_queries).clamp_min(0) // ratio
+        end = seq_lens // ratio
         width = groups_per_request * ratio
         history = first[:, None] * ratio + torch.arange(width, device=seq_lens.device)
         history = history.masked_fill(history >= end[:, None] * ratio, 0)
         raw, key_pos = layer._read_index_rows(cache, tables, block_size, history, position_ndim)
     keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
     keys = keys.reshape(tables.shape[0], groups_per_request, -1)
-    if large_c8:
+    if fused_tail:
         write_c8_tail(cache, layer.decode_index_pages, layer.decode_index_scales, tables, keys, first, end, block_size)
         return
     # Requests can share physical pages. Keep the original order of page writes.
