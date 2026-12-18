@@ -35,7 +35,6 @@ from vllm_ascend.lora.fused_moe import (
     sync_lora_context,
 )
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
-from vllm_ascend.utils import vllm_version_is
 
 
 def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_experts=None, use_ep=False):
@@ -66,13 +65,21 @@ def test_ascend_fused_moe_lora_initializes_skipped_upstream_fields() -> None:
     ):
         wrapper = AscendFusedMoEWithLoRA(base_layer)
 
-    if not vllm_version_is("0.35.0"):
-        assert wrapper._enable_aux_cuda_stream is False
     assert wrapper._lora_stream is None
     assert wrapper._events is None
     assert wrapper.enable_moe_shared_loras is False
     assert wrapper._shared_experts is shared_experts
     assert wrapper.n_slices == 256 * 3
+
+    wrapper.fully_sharded = False
+    wrapper.max_loras = 1
+    wrapper.w13_lora_a_stacked = wrapper.w13_lora_b_stacked = ()
+    wrapper.w2_lora_a_stacked = wrapper.w2_lora_b_stacked = ()
+    wrapper.adapter_enabled = torch.zeros(2, dtype=torch.int)
+    wrapper.punica_wrapper = Mock(spec=PunicaWrapperBase)
+    context = wrapper._build_lora_context()
+    assert context.aux_stream is None
+    assert context.events is None
 
 
 def test_ascend_fused_moe_lora_omits_shared_experts_attr_when_absent() -> None:
