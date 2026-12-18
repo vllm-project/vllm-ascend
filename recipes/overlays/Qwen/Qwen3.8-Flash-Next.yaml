@@ -188,6 +188,7 @@ variants:
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
+        docker_ub: true
         docker_shm_size: 500g
         install:
           pip: false
@@ -391,6 +392,7 @@ variants:
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
+        docker_ub: true
         docker_shm_size: 500g
         install:
           pip: false
@@ -839,6 +841,8 @@ presets:
           - '28088'
           - '--data-parallel-rpc-port'
           - '13388'
+          - '--data-parallel-supervisor-port'
+          - '28090'
           - '--enable-prefix-caching'
         env:
           VLLM_HOST_IP: '$PREFILL_NODE_1'
@@ -874,6 +878,8 @@ presets:
           - '28092'
           - '--data-parallel-rpc-port'
           - '13389'
+          - '--data-parallel-supervisor-port'
+          - '28094'
           - '--no-enable-prefix-caching'
         env:
           VLLM_HOST_IP: '$DECODE_NODE_1'
