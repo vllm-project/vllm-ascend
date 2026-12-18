@@ -39,8 +39,8 @@ across requests.
 | Category | Constraint |
 | --- | --- |
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
-| Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
-| Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PCP=DCP=1 on both endpoints. On verified vLLM main, the Ascend adapter supports pipeline stages on either endpoint; see [Decode pipeline stages](#decode-pipeline-stages). |
+| Cache formats | A2/A3 sparse MLA: INT8 C8. BF16 QSA P/D transfer is also supported on A3. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
+| Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager ordinary Prefill, equal TP sizes and PCP=DCP=1 on both endpoints. Prefill may use pipeline parallelism. On verified vLLM main, Decode may combine HiSparse with pipeline parallelism; see [Decode pipeline stages](#decode-pipeline-stages). |
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
 | Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
@@ -95,6 +95,8 @@ For a `MultiConnector` configuration, put `transfer_backend` in the
 the private Host allocator. Omitting it uses native ACL Host-memory registration.
 
 For SFA serving with separate Prefill and Decode instances, pair `HiSparseConnector` with `MooncakeConnectorV2` on Decode.
+Keep HiSparse disabled on the ordinary Prefill producer. Enable `hisparse_config`
+and `HiSparseConnector` on Decode, alongside its P/D connector.
 On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake connector's
 `kv_connector_extra_config`. By default, Decode pulls KV. Set `use_layerwise` to `true`
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
@@ -374,7 +376,8 @@ The Ascend adapter on verified vLLM main supports stage-local HiSparse Host
 pools. Set `--pipeline-parallel-size` on the Decode instance together with the
 HiSparse and PD connector configuration above. Each participating stage must
 have a nonempty sparse Host cache. `host_pool_gib` budgets each stage separately;
-the scheduler admits Host block IDs against the smallest stage capacity, while
+the physical allocation per rank follows the backend's head sharding or replication.
+The scheduler admits Host block IDs against the smallest stage capacity, while
 workers retain their own layer offsets, strides and allocations. Unequal stage
 capacities do not require transferring or aliasing another stage's Host pool.
 
@@ -383,3 +386,8 @@ world. A request can become ready only after every required worker has reported
 its receive result; local HiSparse restores also retain the all-worker completion
 counts before releasing device pages. Prefill and Decode partitions may differ;
 transfer layers are matched by global layer identity.
+
+Leave HBM headroom for PP and MTP communication buffers after graph capture.
+If HCCL reports a memory allocation failure on the first real request, reduce
+`--gpu-memory-utilization`. The A3 BF16 KV validation used `0.8` with MTP3,
+target `FULL_DECODE_ONLY` graphs and an eager drafter.
