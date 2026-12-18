@@ -77,6 +77,129 @@ def test_dspark_vocab_tp_agrees_on_query_pass(
     assert query_passes == [k != 0 for k in expected_k]
 
 
+@pytest.mark.parametrize("lockstep_without_dp_sync", [False, True])
+@pytest.mark.parametrize("is_profile", [False, True])
+def test_dspark_lockstep_without_dp_sync_normalizes_num_spec_tokens(monkeypatch, lockstep_without_dp_sync, is_profile):
+    spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.pcp_manager = None
+    spec.use_dcp = False
+    spec.draft_logits = None
+    spec.input_buffers = SimpleNamespace(positions=torch.zeros(4, dtype=torch.int64))
+    spec.max_num_tokens = 4
+    spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace())
+    batch = SimpleNamespace(num_reqs=1, is_prefilling_np=np.zeros(1, dtype=np.bool_))
+    monkeypatch.setattr(module, "embedding_tp_enable", lambda: False)
+    monkeypatch.setattr(module, "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(
+        module,
+        "can_force_lockstep_draft_without_dp_sync",
+        lambda cfg: lockstep_without_dp_sync,
+    )
+    monkeypatch.setattr(module, "build_attn_metadata_wrapper", nullcontext)
+    monkeypatch.setattr(module, "build_attn_metadata_factory", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(module.AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    forwarded_k = []
+
+    def parent(self, *args, **kwargs):
+        forwarded_k.append(kwargs["num_speculative_tokens"])
+        return torch.zeros(1, 3, dtype=torch.int64)
+
+    monkeypatch.setattr(DSparkSpeculator, "propose", parent)
+    peers = [(0, False), (1, False), (3, False), (None, True)]
+    for local_k, dummy in peers:
+        spec.propose(
+            batch,
+            {},
+            {},
+            torch.empty(0),
+            None,
+            *[torch.empty(0) for _ in range(6)],
+            dp_sync_state=None,
+            dummy_run=dummy,
+            is_profile=is_profile,
+            num_speculative_tokens=local_k,
+        )
+    expected_k: list[int | None] = (
+        [None, None, None, None] if (lockstep_without_dp_sync and not is_profile) else [0, 1, 3, None]
+    )
+    assert forwarded_k == expected_k
+
+
+@pytest.mark.parametrize("runner_skip_dp_sync", [True, False])
+def test_dspark_dcp_mismatch_uses_runner_skip_dp_sync_over_local_skip_drafts(monkeypatch, runner_skip_dp_sync):
+    """When LMHead TP is enabled with target DCP > 1 and draft DCP == 1, the
+    runner can skip DP voting (requires_lmhead_dp_sync(target) is False) while
+    draft-config evaluation would see requires_lmhead_dp_sync(draft) as True.
+    Propose must follow the runner's actual skip_dp_metadata_sync decision so
+    ranks with disagreeing local skip_drafts flags stay in EP lockstep."""
+    spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.pcp_manager = None
+    spec.use_dcp = False
+    spec.draft_logits = None
+    spec.input_buffers = SimpleNamespace(positions=torch.zeros(4, dtype=torch.int64))
+    spec.max_num_tokens = 4
+    # Draft config has DCP=1 while target runner had DCP>1.
+    spec.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=64,
+            enable_expert_parallel=True,
+            decode_context_parallel_size=1,
+        ),
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            draft_model_config=SimpleNamespace(),
+            uses_dynamic_speculative_decoding=lambda: False,
+        ),
+    )
+    spec._skip_dp_metadata_sync = runner_skip_dp_sync
+    batch = SimpleNamespace(num_reqs=1, is_prefilling_np=np.zeros(1, dtype=np.bool_))
+    monkeypatch.setattr(module, "embedding_tp_enable", lambda: False)
+    monkeypatch.setattr(module, "lmhead_tp_enable", lambda: True)
+    # Re-evaluating on draft DCP=1 would wrongly say False because of LMHead TP.
+    monkeypatch.setattr(module, "can_force_lockstep_draft_without_dp_sync", lambda cfg: False)
+    monkeypatch.setattr(module, "build_attn_metadata_wrapper", nullcontext)
+    monkeypatch.setattr(module, "build_attn_metadata_factory", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(module.AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    forwarded_k: list[int | None] = []
+
+    def parent(self, *args, **kwargs):
+        forwarded_k.append(kwargs["num_speculative_tokens"])
+        return torch.zeros(1, 3, dtype=torch.int64)
+
+    monkeypatch.setattr(DSparkSpeculator, "propose", parent)
+
+    # Ranks disagree on local skip_drafts when DP sync was skipped; when DP sync
+    # was performed, all ranks share the agreed skip_drafts=True decision.
+    rank_inputs = (
+        [
+            (0, False, SimpleNamespace(num_reqs=1, skip_drafts=True)),
+            (3, False, SimpleNamespace(num_reqs=1, skip_drafts=False)),
+            (None, True, SimpleNamespace(num_reqs=1, skip_drafts=True)),
+        ]
+        if runner_skip_dp_sync
+        else [
+            (0, False, SimpleNamespace(num_reqs=1, skip_drafts=True)),
+            (3, False, SimpleNamespace(num_reqs=1, skip_drafts=True)),
+            (None, True, SimpleNamespace(num_reqs=1, skip_drafts=True)),
+        ]
+    )
+    for local_k, dummy, sync in rank_inputs:
+        spec.propose(
+            batch,
+            {},
+            {},
+            torch.empty(0),
+            None,
+            *[torch.empty(0) for _ in range(6)],
+            dp_sync_state=sync,
+            dummy_run=dummy,
+            is_profile=False,
+            num_speculative_tokens=local_k,
+        )
+    expected_k: list[int | None] = [None, None, None] if runner_skip_dp_sync else [0, 0, 0]
+    assert forwarded_k == expected_k
+
+
 @pytest.mark.parametrize("pcp_enabled", [False, True])
 @pytest.mark.parametrize("is_profile", [False, True])
 def test_dspark_global_requests_do_not_reuse_local_pcp_dp_capacity(monkeypatch, pcp_enabled, is_profile):
