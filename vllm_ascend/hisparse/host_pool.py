@@ -37,7 +37,7 @@ _LEGACY_MEMFABRIC_POOL = Lock()
 
 # shortcut: TransferEngine has process-lifetime MRs; retain shared owners until worker exit.
 _shared_owners: list[torch.Tensor] = []
-# The TE keeps process-wide memory registrations even after cache unpin.
+# TransferEngine keeps process-wide memory registrations even after cache unpin.
 _pd_urma_owners: list[tuple[torch.Tensor, ExitStack]] = []
 
 
@@ -452,7 +452,7 @@ class AscendHiSparseOffloadManager:
         registration = None
         fell_back = False
         if singleton_urma:
-            # TE retains its first MR until process exit. Never replace a live owner.
+            # TransferEngine retains its first MR until process exit. Never replace a live owner.
             if _pd_urma_owners:
                 raise RuntimeError("Restart the D worker before replacing a registered SHARED AICPU pool")
             try:
