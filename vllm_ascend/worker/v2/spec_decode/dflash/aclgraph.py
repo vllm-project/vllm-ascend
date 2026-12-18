@@ -30,6 +30,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     collect_sorted_captured_token_sizes,
     model_capture_wrapper,
 )
+from vllm_ascend.worker.v2.spec_decode.dflash.packed_fia import PackedFIAReplay, supports_packed_replay
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -52,6 +53,7 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         # It is set by AscendDFlashSpeculator.init_cudagraph_manager after creation,
         # because upstream's init_cudagraph_manager creates the manager without it.
         self.speculator = speculator
+        self._packed_plans: dict[BatchExecutionDescriptor, PackedFIAReplay | None] = {}
         # The attention backend keys its per-size graph params by the actual
         # captured token counts (rounded up to decode_query_len when using
         # speculative decoding), so derive them from the capture descriptors
@@ -101,10 +103,15 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
         attn_backend = list(self.speculator.attn_backends.values())[0]
-        if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
+        if all(
+            backend is AscendFlashAttentionBackend or getattr(backend, "dflash_device_schedule", False)
+            for backend in self.speculator.attn_backends.values()
+        ):
             # Length preparation and FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
             return super().run_fullgraph(desc)
+        if self.can_bind_packed(desc):
+            return self._run_packed(desc)
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
             self.speculator.input_batch.seq_lens_cpu_upper_bound,
@@ -114,6 +121,32 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         else:
             # This will be removed once the refactoring is fully complete.
             return self._graph_replay(desc, attn_backend, num_tokens, draft_attn_metadatas)
+
+    def can_bind_packed(self, desc):
+        # DSpark also uses this graph manager but owns its own length preparation.
+        config = getattr(self.speculator, "speculative_config", None)
+        if getattr(config, "method", None) != "dflash":
+            return False
+        if desc in self._packed_plans and self._packed_plans[desc] is None:
+            return False
+        return supports_packed_replay(self.speculator, desc, self.graphs.get(desc))
+
+    def _run_packed(self, desc):
+        graph = self.graphs[desc]
+        spec = self.speculator
+        plan = self._packed_plans.get(desc)
+        if plan is None:
+            plan = PackedFIAReplay(spec, desc, graph)
+            plan.prepare(spec)
+            reference = spec.build_draft_attn_metadatas(desc.num_reqs, spec.input_batch.seq_lens_cpu_upper_bound)
+            self._packed_plans[desc] = plan if plan.matches(reference[0]) else None
+            return self._updatable_graph_replay(desc, reference)
+        plan.prepare(spec)
+        self.update_stream.wait_stream(torch.npu.current_stream())
+        result = super().run_fullgraph(desc)
+        plan.finish()
+        graph.update(self.update_stream, graph.resolve_tasks(plan))
+        return result
 
     def _graph_replay(self, desc, attn_backend, num_tokens, draft_attn_metadatas):
         self.update_stream.wait_stream(torch.npu.current_stream())

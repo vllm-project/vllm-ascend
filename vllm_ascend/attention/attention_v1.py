@@ -24,6 +24,7 @@ import torch_npu
 import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
@@ -381,7 +382,10 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             and common_attn_metadata.num_input_tokens > actual_seq_lengths_q[-1]
         ):
             actual_seq_lengths_q = actual_seq_lengths_q + [common_attn_metadata.num_input_tokens]
-        seq_lens_list = seq_lens.tolist()
+        # The verifier prepares metadata for all its KV groups, including
+        # the draft's context writes. They share the same input batch. The
+        # later proposal has independent, rejection-corrected device lengths.
+        seq_lens_list = self._host_lengths(common_attn_metadata, seq_lens)
         # Sequence-parallel (or cudagraph) padding makes the model runner insert a
         # dummy padding request into query_start_loc to satisfy the FIA TND-layout
         # constraint (sum of q lengths == hidden_states.shape[0]), bumping the
@@ -464,6 +468,24 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         if metadata.num_prefills > 0:
             metadata.attn_state = AscendAttentionState.ChunkedPrefill
 
+    def _host_lengths(self, common, lengths: torch.Tensor) -> list[int]:
+        if (
+            not getattr(common, "has_exact_decode_lengths", False)
+            or lengths is not common.seq_lens
+            or common.seq_lens_cpu is None
+            or len(common.seq_lens_cpu) != len(lengths)
+            or getattr(self, "_verified_snapshot", None) is False
+        ):
+            return lengths.tolist()
+
+        values = common.seq_lens_cpu.tolist()
+        if not hasattr(self, "_verified_snapshot"):
+            reference = lengths.tolist()
+            self._verified_snapshot = values == reference
+            logger.info("Verifier length snapshot verified=%s", self._verified_snapshot)
+            return reference
+        return values
+
     def build_for_graph_capture(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
@@ -487,6 +509,30 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         return attn_metadata
 
 
+def _draft_fia_read_views(key, value, block_table):
+    """Map packed or padded K/V storage to two contiguous read views.
+
+    K starts at the original base and V starts one page later. A logical
+    page i is a read from pitch*i in each view. Never change write-slot IDs,
+    the physical cache, or the connector's original K/V addresses.
+    """
+    page = key[0].numel()
+    pitch = key.stride(0) // page
+    if (
+        key.shape != value.shape
+        or key.stride() != value.stride()
+        or pitch not in (2, 3)
+        or key.stride(0) != pitch * page
+        or not key[0].is_contiguous()
+        or value.storage_offset() - key.storage_offset() != page
+        or key.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+    ):
+        raise RuntimeError(f"Unexpected DFlash K/V layout {key.shape} {key.stride()} {value.stride()}")
+    shape = (pitch * (key.size(0) - 1) + 1, *key.shape[1:])
+    strides = (page, *key.stride()[1:])
+    return key.as_strided(shape, strides), value.as_strided(shape, strides), block_table * pitch
+
+
 @dataclass(frozen=True, slots=True)
 class FIAParamProvider:
     layer_name: str | None
@@ -494,6 +540,7 @@ class FIAParamProvider:
     is_draft_model: bool = False
     is_non_pa: bool = False
     diffusion_causal: bool | None = None
+    packed_draft: int = 0
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
@@ -504,6 +551,8 @@ class FIAParamProvider:
             "actual_seq_lengths_kv": metadata.seq_lens_list,
             "block_table": None if self.is_non_pa else metadata.block_tables,
         }
+        if self.packed_draft:
+            params["block_table"] = metadata.block_tables * self.packed_draft
         # Replay-time mask choice (cf. PR #17682 review, issue #16889):
         # FULL graphs are captured with the right-aligned causal mask +
         # sparse_mode=3, which must stay valid for every replay shape.
@@ -789,6 +838,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 _EXTRA_CTX.is_draft_model,
                 is_non_pa=block_table is None,
                 diffusion_causal=attn_metadata.causal if is_diffusion else None,
+                packed_draft=getattr(self, "_packed_draft", 0) if block_table is not None else 0,
             ),
         )
         return output, num_tokens
@@ -956,6 +1006,19 @@ class AscendAttentionBackendImpl(AttentionImpl):
             key, value, block_size = self._get_kv_cache_view(self.key_cache, self.value_cache)
             block_table = attn_metadata.block_tables
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
+        if (
+            block_table is not None
+            and self.use_bnsd_kv_cache
+            and not key.is_contiguous()
+            and key.dtype is torch.bfloat16
+            and key.ndim == 4
+            and key.shape[1] in (1, 2, 4)
+            and key.shape[-1] == 128
+            and getattr(self.vllm_config.speculative_config, "method", None) == "dflash"
+        ):
+            pitch = key.stride(0) // key[0].numel()
+            key, value, block_table = _draft_fia_read_views(key, value, block_table)
+            self._packed_draft = pitch
         return key, value, block_size, block_table, actual_seq_lengths_kv
 
     def forward_fused_infer_attention(

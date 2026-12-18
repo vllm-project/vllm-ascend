@@ -7,6 +7,7 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
 
+DRAFT_VERIFY_WINDOW = 6
 RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
@@ -53,6 +54,7 @@ def _gdn_recoverssm_verify_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     USE_QK_L2NORM: tl.constexpr,
+    FAST_WINDOW: tl.constexpr,
 ):
     # Preserve physical page layouts, including padding between blocks or heads.
     # State: [block, head, value, key]; records: [block, head, pos, dim].
@@ -118,6 +120,60 @@ def _gdn_recoverssm_verify_kernel(
     q_start = q_ptr + bos * stride_q_token + key_head * stride_q_head + offs_k
     k_start = k_ptr + bos * stride_k_token + key_head * stride_k_head + offs_k
     qk_other = 0.0 if mask_k is not None else None
+    # Six-token DFlash verification on A3. Prepare independent operands
+    # before the loop-carried state update. Ragged rows use the generic path.
+    if FAST_WINDOW:
+        if query_len == FAST_WINDOW:
+            operands = ()
+            for token_offset in tl.static_range(FAST_WINDOW):
+                token = bos + token_offset
+                q = tl.load(q_start + token_offset * stride_q_token).to(tl.float32)
+                k = tl.load(k_start + token_offset * stride_k_token).to(tl.float32)
+                v = tl.load(
+                    v_ptr + token * stride_v_token + pid_h * stride_v_head + offs_v,
+                    mask_v,
+                    0.0 if mask_v is not None else None,
+                ).to(tl.float32)
+                x = tl.load(a_ptr + token * stride_a_token + pid_h * stride_a_head).to(tl.float32) + dt_bias
+                softplus_x = tl.where(
+                    softplus_beta * x <= softplus_threshold,
+                    tl.log(1.0 + tl.exp(softplus_beta * x)) / softplus_beta,
+                    x,
+                )
+                gdn_gate = neg_A * softplus_x
+                beta = tl.sigmoid(tl.load(b_ptr + token * stride_b_token + pid_h * stride_b_head).to(tl.float32))
+                if USE_QK_L2NORM:
+                    q = q * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6)
+                    k = k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)
+                q = q * scale
+
+                # Store the same FP32 decay that is multiplied into the state.
+                decay = tl.exp(gdn_gate)
+                normalized_k = k
+
+                operands += ((q, normalized_k, v, decay, beta),)
+            for token_offset in tl.static_range(FAST_WINDOW):
+                token = bos + token_offset
+                q, normalized_k, v, decay, beta = operands[token_offset]
+                decayed_state = state * decay
+                correction = (v - tl.sum(decayed_state * normalized_k[None, :], axis=1)) * beta
+                # GDN output consumes the updated state, including for the last token.
+                state = decayed_state + correction[:, None] * normalized_k[None, :]
+                out = tl.sum(state * q[None, :], axis=1)
+                tl.store(out_ptr + token * stride_out_token + pid_h * stride_out_head + offs_v, out, mask_v)
+
+                record_ptr = (
+                    replay_ptr
+                    + state_idx * stride_replay_block
+                    + pid_h * stride_replay_head
+                    + token_offset * stride_replay_position
+                )
+                tl.store(record_ptr + offs_v * stride_replay_dim, correction, mask_v)
+                if pid_v == 0:
+                    tl.store(record_ptr + (V + offs_k) * stride_replay_dim, normalized_k, mask_k)
+                    tl.store(record_ptr + (V + K) * stride_replay_dim, decay)
+            return
+
     next_q = tl.load(q_start, mask_k, qk_other)
     next_k = tl.load(k_start, mask_k, qk_other)
     for token_offset in range(query_len):
@@ -312,6 +368,16 @@ def gdn_recoverssm_verify(
             V=dv,
             BK=triton.next_power_of_2(dk),
             BV=block_v,
+            FAST_WINDOW=(
+                DRAFT_VERIFY_WINDOW
+                if not is_a5
+                and spec_query_len == DRAFT_VERIFY_WINDOW
+                and dk == dv == 128
+                and hk == 2
+                and hv == 8
+                and checkpoint_state.dtype == torch.float32
+                else 0
+            ),
             USE_QK_L2NORM=use_qk_l2norm_in_kernel,
             num_warps=4,
             enable_fp_fusion=False,

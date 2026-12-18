@@ -430,6 +430,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # E.g., tensor([128, 256, 64]) for 3 requests with different seq lengths.
     seq_lens_cpu: torch.Tensor = None
 
+    # Only the target's synchronized, rejection-corrected CPU snapshot is exact.
+    has_exact_decode_lengths: bool = False
+
     # Host mirror of this cache group's block table, including padded rows.
 
     # CPU tensor of already computed tokens count per request.
