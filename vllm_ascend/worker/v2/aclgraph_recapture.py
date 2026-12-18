@@ -46,6 +46,7 @@ _GraphRefMap = dict[BatchExecutionDescriptor, weakref.ReferenceType[torch.npu.NP
 @dataclass(frozen=True)
 class _SpeculatorManagerPlan:
     name: str
+    owner: BaseSpeculator
     manager: AutoRegressiveAclGraphManager | DFlashAclGraphManager
     descriptors: list[BatchExecutionDescriptor]
 
@@ -99,21 +100,49 @@ def parse_rpc_bool(value: bool | str, *, name: str) -> bool:
     raise ValueError(f"Expected a boolean for '{name}', got {value!r}.")
 
 
+def _discover_speculator_graph_managers_with_owners(
+    speculator: BaseSpeculator | None,
+) -> list[tuple[str, BaseSpeculator, CudaGraphManager]]:
+    """Return ``(dotted_name, owner, manager)`` for direct and nested speculators."""
+    if speculator is None:
+        return []
+    discovered: list[tuple[str, BaseSpeculator, CudaGraphManager]] = []
+    seen_mgr_ids: set[int] = set()
+    seen_spec_ids: set[int] = set()
+
+    def _walk(node: BaseSpeculator, prefix: str) -> None:
+        if id(node) in seen_spec_ids:
+            return
+        seen_spec_ids.add(id(node))
+        node_vars = vars(node) if hasattr(node, "__dict__") else {}
+        attr_names = (*_SPECULATOR_MANAGER_ATTRS, *(k for k in sorted(node_vars) if not k.startswith("_")))
+        seen_attrs: set[str] = set()
+        for attr in attr_names:
+            if attr in seen_attrs:
+                continue
+            seen_attrs.add(attr)
+            value = getattr(node, attr, None)
+            if isinstance(value, CudaGraphManager):
+                if id(value) not in seen_mgr_ids:
+                    seen_mgr_ids.add(id(value))
+                    discovered.append((f"{prefix}{attr}", node, value))
+            elif isinstance(value, BaseSpeculator):
+                _walk(value, f"{prefix}{attr}.")
+
+    _walk(speculator, "")
+    return discovered
+
+
 def discover_speculator_graph_managers(
     speculator: BaseSpeculator | None,
 ) -> list[tuple[str, CudaGraphManager]]:
-    """Return ``(attr_name, manager)`` pairs for all graph managers on ``speculator``."""
-    if speculator is None:
-        return []
-    discovered: list[tuple[str, CudaGraphManager]] = []
-    seen_ids: set[int] = set()
-    attr_names = (*_SPECULATOR_MANAGER_ATTRS, *(k for k in sorted(vars(speculator)) if not k.startswith("_")))
-    for attr in attr_names:
-        manager = getattr(speculator, attr, None)
-        if isinstance(manager, CudaGraphManager) and id(manager) not in seen_ids:
-            seen_ids.add(id(manager))
-            discovered.append((attr, manager))
-    return discovered
+    """Return ``(name, manager)`` pairs for all graph managers on ``speculator``.
+
+    Traverses nested ``BaseSpeculator`` children (e.g., composite DMTP
+    speculators combining an autoregressive first-token drafter and a DFlash
+    tail drafter) using dotted attribute paths.
+    """
+    return [(name, manager) for name, _, manager in _discover_speculator_graph_managers_with_owners(speculator)]
 
 
 def _is_active_speculator_manager(manager: CudaGraphManager) -> bool:
@@ -156,12 +185,11 @@ def _speculator_expects_capture(
     """
     if not manager.needs_capture():
         return False
-    if name == "decode_cudagraph_manager":
-        width = (
-            getattr(speculator, "num_speculative_steps", None)
-            if vllm_version_is("0.34.0")
-            else vllm_config.num_spec_tokens_for_verification
-        )
+    if name.rsplit(".", 1)[-1] == "decode_cudagraph_manager":
+        owner_steps = getattr(speculator, "num_speculative_steps", None)
+        if owner_steps is not None and owner_steps <= 1:
+            return False
+        width = owner_steps if vllm_version_is("0.34.0") else vllm_config.num_spec_tokens_for_verification
         if width is not None and width <= 1:
             return False
     return True
@@ -218,10 +246,11 @@ def validate_recapture_scope(
             raise NotImplementedError("Main-model ACLGraph recapture does not yet support multimodal encoder graphs.")
         target_descs = validate_full_decode_manager(target_manager, label="Main-model ACLGraph recapture")
 
-    all_speculators = discover_speculator_graph_managers(runner.speculator)
+    all_speculators_with_owners = _discover_speculator_graph_managers_with_owners(runner.speculator)
+    all_speculators = [(name, manager) for name, _, manager in all_speculators_with_owners]
     active_speculators: list[_SpeculatorManagerPlan] = []
     if include_speculator:
-        for name, manager in all_speculators:
+        for name, owner, manager in all_speculators_with_owners:
             if not _is_active_speculator_manager(manager):
                 continue
             if not isinstance(manager, (AutoRegressiveAclGraphManager, DFlashAclGraphManager)):
@@ -231,7 +260,9 @@ def validate_recapture_scope(
                     "are currently supported."
                 )
             descs = validate_full_decode_manager(manager, label=f"Speculator ACLGraph manager '{name}'")
-            active_speculators.append(_SpeculatorManagerPlan(name=name, manager=manager, descriptors=descs))
+            active_speculators.append(
+                _SpeculatorManagerPlan(name=name, owner=owner, manager=manager, descriptors=descs)
+            )
         if not include_target and not active_speculators:
             raise RuntimeError("No active speculator ACLGraph managers are configured.")
 
@@ -480,7 +511,7 @@ def recapture_runner_aclgraphs(
         for plan in scope.active_speculators:
             assert runner.speculator is not None
             if (
-                _speculator_expects_capture(runner.speculator, plan.name, plan.manager, runner.vllm_config)
+                _speculator_expects_capture(plan.owner, plan.name, plan.manager, runner.vllm_config)
                 or old_spec_refs[plan.name]
             ):
                 _verify_recaptured_manager(
