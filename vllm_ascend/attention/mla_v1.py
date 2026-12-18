@@ -28,7 +28,8 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec, compute_layer_kv_cache_shape_bytes
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -57,6 +58,7 @@ from vllm_ascend.attention.utils import (
     MLA_FLASH_SUPPORTED_Q_HEADS,
     MLAPO_MAX_SUPPORTED_TOKENS,
     AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
     PreprocessType,
     apply_prefill_as_decode_mask,
     ascend_chunked_prefill_workspace_size,
@@ -158,6 +160,40 @@ class AscendMLABackend(AttentionBackend):
         return num_blocks, block_size, num_kv_heads, head_size
 
     @staticmethod
+    def uses_contiguous_cache_components(spec: AscendMLAAttentionSpec) -> bool:
+        return spec.contiguous_cache_components
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AscendMLAAttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """MLA kernels consume physical [B, N, H, C] views in storage dtype elements."""
+        del layout
+        if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
+            raise ValueError("MLA runtime views require component dimensions in the cache spec.")
+        # Keep the legacy 640-byte budget per token for 8-bit NoPE and 16-bit RoPE.
+        # QuantFlashMLA stores both in FP8, so the block stride skips the unused bytes.
+        # TODO(#23913): Once FIA and FlashMLA have separate backends, size each cache
+        # for its storage format (576 bytes per token for QuantFlashMLA).
+        width = spec.kv_lora_rank + spec.qk_rope_head_dim
+        if width > spec.head_size:
+            raise ValueError("MLA component widths exceed the cache head size.")
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("MLA kernel block size must divide the manager block size.")
+        # Dense MLA leaves num_head_slots unset, so spec.num_heads matches the
+        # num_kv_heads used to size each page in AscendMLAAttentionSpec.
+        blocks, heads, states, _ = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
+        prefix = (blocks, states, heads)
+        if spec.mla_cache_layout == "token_interleaved":
+            return ((*prefix, width),), (spec.dtype,)
+        shapes = ((*prefix, spec.kv_lora_rank), (*prefix, spec.qk_rope_head_dim))
+        return shapes, (spec.dtype, spec.dtype)
+
+    @staticmethod
     def get_impl_cls() -> type["MLAAttentionImpl"]:
         use_dcp = is_dcp_enabled()
         if use_dcp:
@@ -183,6 +219,14 @@ class AscendMLAAttention(MLAAttention):
     """
 
     supports_pcp_dcp: ClassVar[bool] = True
+    binds_materialized_kv_cache: ClassVar[bool] = True
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
+        # TODO(#23913): Move tuple unpacking to the dedicated FlashMLA backend.
+        # FlashMLA consumes the fused tensor directly. Packed SFA keeps its one-element tuple.
+        if isinstance(kv_cache, tuple) and len(kv_cache) == 1 and getattr(self.impl, "use_flashmla", False):
+            kv_cache = kv_cache[0]
+        self.kv_cache = kv_cache
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         config = super().get_kv_cache_config(vllm_config)
@@ -221,10 +265,15 @@ class AscendMLAAttention(MLAAttention):
             allowed = {field.name for field in fields(AscendMLAAttentionSpec) if field.init}
             values = {name: value for name, value in values.items() if name in allowed}
         model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", None)
-        query_heads = self.num_heads
-        if model_type == "kimi_linear":
-            # Preserve the existing Kimi Linear cache head-count contract.
-            query_heads = spec.num_heads
+        is_kimi = model_type == "kimi_linear"
+        is_glm_draft = is_draft and model_type in ("glm5_next", "glm5_next_mtp", "glm5_next_text", "glm_moe_dsa")
+        query_heads = spec.num_heads if is_kimi else self.num_heads
+        # Only dense MLA declares a FlashMLA/FIA choice. Paired SFA sets its own page layout.
+        use_flashmla = getattr(self.impl, "use_flashmla", None)
+        if (is_kimi or is_glm_draft) and use_flashmla is not None and not getattr(self.impl, "enable_kv_nz", False):
+            values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
+            # GLM FIA drafts need global NoPE/RoPE planes. Kimi FIA splits each page instead.
+            values["contiguous_cache_components"] = is_glm_draft and not use_flashmla
         head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
             spec
         )
@@ -1243,6 +1292,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.mlapo_weight_quant_mode = 3
         self._mlapo_uses_native_weights = False
         self.use_quant_flashmla: bool = self._can_use_quant_flashmla()
+        if self.fa_quant_layer and not self.use_quant_flashmla:
+            raise ValueError("Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported.")
         dflash_draft_window = kwargs.get("dflash_draft_window", False)
         self.use_flashmla: bool = self.use_quant_flashmla or self._can_use_flashmla(
             dflash_draft_window=dflash_draft_window
