@@ -1,13 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Pipeline-parallel contract of the GLM-5.3-Flash text model.
-
-An mHC decoder layer defers its ``hc_post`` state (``post`` / ``comb``) to the
-next layer. Across a PP boundary that state must travel with the intermediate
-tensors: dropping it would make multi-stage execution differ from the
-single-stage math. These tests pin the payload key set (which must match
-``make_empty_intermediate_tensors``) and the hand-off between two stages.
-"""
+"""GLM-5.3-Flash pipeline payloads and auxiliary hidden states."""
 
 from types import SimpleNamespace
 
@@ -40,6 +33,7 @@ def _stub_model(*, mhc: bool) -> Glm5NextModel:
         hidden_size=HIDDEN_SIZE,
         mhc=mhc,
         hc_mult=N_STREAMS,
+        num_hidden_layers=3,
     )
     model.is_sequence_parallel = False
     model.start_layer = 0
@@ -66,25 +60,29 @@ def test_pp_skips_nonlocal_fp8_indexer_weights():
 
 
 class _DeferredStateLayer(nn.Module):
-    """Emulates an mHC decoder layer.
-
-    Records the deferred state it received and hands a fresh one to the next
-    layer, mirroring ``Glm5NextDecoderLayer``'s 4-tuple contract.
-    """
-
-    def __init__(self) -> None:
+    def __init__(self, index: int, *, mhc: bool = True):
         super().__init__()
-        self.incoming: tuple[torch.Tensor | None, torch.Tensor | None] | None = None
+        self.index = index
+        self.mhc = mhc
+
+    def hc_post(self, x, residual, post, comb):
+        return residual + post * x.unsqueeze(1) + comb.sum(dim=-1, keepdim=True)
 
     def forward(self, positions, hidden_states, residual, post, comb):
-        del positions
-        self.incoming = (post, comb)
-        return (
-            hidden_states + 1,
-            residual,
-            torch.full((hidden_states.shape[0], N_STREAMS, 1), 2.0),
-            torch.full((hidden_states.shape[0], N_STREAMS, N_STREAMS), 3.0),
-        )
+        if not self.mhc:
+            return hidden_states + 1, hidden_states, None, None
+        if post is not None:
+            hidden_states = self.hc_post(hidden_states, residual, post, comb)
+        if self.index == 0:
+            hidden_states = glm5next_model.hc_expand(hidden_states, N_STREAMS)
+        assert hidden_states.ndim == 3
+        x = hidden_states[:, 0] + 1
+        post = torch.arange(1, N_STREAMS + 1, dtype=x.dtype).expand(len(x), -1).unsqueeze(-1)
+        comb = torch.eye(N_STREAMS, dtype=x.dtype).expand(len(x), -1, -1)
+        if self.index == 2:
+            x = self.hc_post(x, hidden_states, post, comb)
+            return glm5next_model.hc_contract(x, N_STREAMS), None, None, None
+        return x, hidden_states, post, comb
 
 
 @pytest.mark.parametrize(
@@ -155,70 +153,32 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
 
 
 @pytest.mark.parametrize("mhc", [True, False])
-def test_make_empty_intermediate_tensors_matches_pp_payload(mhc):
-    model = _stub_model(mhc=mhc)
-
-    tensors = model.make_empty_intermediate_tensors(batch_size=5, dtype=torch.bfloat16, device=torch.device("cpu"))
-
-    assert tensors["hidden_states"].shape == (5, HIDDEN_SIZE)
-    assert tensors["hidden_states"].dtype == torch.bfloat16
-    if mhc:
-        # The per-token stream stays 2D; the hyper-connection streams live in
-        # ``residual`` and the deferred state is FP32 (hc_pre kernel output).
-        assert tensors["residual"].shape == (5, N_STREAMS, HIDDEN_SIZE)
-        assert tensors["post"].shape == (5, N_STREAMS, 1)
-        assert tensors["comb"].shape == (5, N_STREAMS, N_STREAMS)
-        assert tensors["post"].dtype == torch.float32
-        assert tensors["comb"].dtype == torch.float32
-    else:
-        assert set(tensors.tensors) == {"hidden_states", "residual"}
-        assert tensors["residual"].shape == (5, HIDDEN_SIZE)
-
-
-@pytest.mark.parametrize("mhc", [True, False])
-def test_non_last_rank_ships_state_the_next_rank_loads(monkeypatch, mhc):
-    model = _stub_model(mhc=mhc)
-    model._active_layers = [_DeferredStateLayer()]
+@pytest.mark.parametrize("tokens", [1, 5])
+def test_pp_boundary_matches_receiver_buffer(monkeypatch, mhc, tokens):
+    sender = _stub_model(mhc=mhc)
+    sender._active_layers = [_DeferredStateLayer(0, mhc=mhc)]
+    receiver = _stub_model(mhc=mhc)
+    receiver.start_layer = 1
+    inputs = torch.arange(tokens * HIDDEN_SIZE, dtype=torch.bfloat16).reshape(tokens, HIDDEN_SIZE)
     monkeypatch.setattr(glm5next_model, "get_pp_group", _pp_group(is_first_rank=True, is_last_rank=False))
-    inputs_embeds = torch.zeros(3, HIDDEN_SIZE, dtype=torch.bfloat16)
-
-    out = model(input_ids=None, positions=torch.arange(3), intermediate_tensors=None, inputs_embeds=inputs_embeds)
-
-    # Next rank indexes these keys directly, so the shipped set must match the
-    # placeholder factory key-for-key.
-    expected_keys = {"hidden_states", "residual"} | ({"post", "comb"} if mhc else set())
-    assert set(out.tensors) == expected_keys
-    torch.testing.assert_close(out["hidden_states"], inputs_embeds + 1)
+    payload = sender(None, torch.arange(tokens), None, inputs_embeds=inputs)
+    buffers = receiver.make_empty_intermediate_tensors(tokens, inputs.dtype, inputs.device)
+    expected_keys = {"hidden_states"} if mhc else {"hidden_states", "residual"}
+    assert payload.tensors.keys() == buffers.tensors.keys() == expected_keys
+    for name in expected_keys:
+        assert payload[name].shape == buffers[name].shape
+        assert payload[name].dtype == buffers[name].dtype == inputs.dtype
     if mhc:
-        assert out["post"].dtype == torch.float32
-        assert out["comb"].dtype == torch.float32
-
-
-def test_non_first_rank_continues_deferred_mhc_state(monkeypatch):
-    model = _stub_model(mhc=True)
-    layer = _DeferredStateLayer()
-    model._active_layers = [layer]
-    model.norm = nn.Identity()
-    monkeypatch.setattr(glm5next_model, "get_pp_group", _pp_group(is_first_rank=False, is_last_rank=True))
-    hidden_states = torch.zeros(3, HIDDEN_SIZE, dtype=torch.bfloat16)
-    residual = torch.zeros(3, N_STREAMS, HIDDEN_SIZE, dtype=torch.bfloat16)
-    post = torch.ones(3, N_STREAMS, 1)
-    comb = torch.ones(3, N_STREAMS, N_STREAMS)
-    payload = IntermediateTensors({"hidden_states": hidden_states, "residual": residual, "post": post, "comb": comb})
-
-    out = model(input_ids=None, positions=torch.arange(3), intermediate_tensors=payload)
-
-    # The receiving first layer must run hc_post_pre on the previous rank's
-    # state instead of falling back to a standalone pre.
-    assert layer.incoming is not None
-    assert layer.incoming[0] is post
-    assert layer.incoming[1] is comb
-    torch.testing.assert_close(out, hidden_states + 1)
+        expected = torch.stack([inputs + i * (inputs + 1) + 1 for i in range(1, N_STREAMS + 1)], dim=1)
+        torch.testing.assert_close(payload["hidden_states"], expected)
+    else:
+        torch.testing.assert_close(payload["hidden_states"], inputs + 1)
+        torch.testing.assert_close(payload["residual"], inputs)
 
 
 def test_non_first_rank_without_mhc_reads_plain_payload(monkeypatch):
     model = _stub_model(mhc=False)
-    layer = _DeferredStateLayer()
+    layer = _DeferredStateLayer(1, mhc=False)
     model._active_layers = [layer]
     model.norm = nn.Identity()
     monkeypatch.setattr(glm5next_model, "get_pp_group", _pp_group(is_first_rank=False, is_last_rank=True))
@@ -229,19 +189,12 @@ def test_non_first_rank_without_mhc_reads_plain_payload(monkeypatch):
 
     out = model(input_ids=None, positions=torch.arange(3), intermediate_tensors=payload)
 
-    assert layer.incoming == (None, None)
     torch.testing.assert_close(out, hidden_states + 1)
 
 
-@pytest.mark.parametrize("stage_sizes", [(3,), (1, 2), (1, 1, 1)])
+@pytest.mark.parametrize("stage_sizes", [(3,), (1, 2), (1, 1, 1), (1, 0, 2), (0, 3), (3, 0)])
 def test_aux_hidden_states_follow_global_layer_order(monkeypatch, stage_sizes):
     monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
-    # A snapshot requested at a PP boundary includes the preceding layer's deferred mHC state.
-    monkeypatch.setattr(
-        Glm5NextModel,
-        "_aux_hidden_state",
-        lambda self, hidden, residual, post, comb: hidden if post is None else hidden + post[:, 0] + comb[:, 0, :1],
-    )
     positions = torch.arange(3)
     inputs = torch.zeros(3, HIDDEN_SIZE)
     payload = None
@@ -257,10 +210,13 @@ def test_aux_hidden_states_follow_global_layer_order(monkeypatch, stage_sizes):
         model = _stub_model(mhc=True)
         model.start_layer = start
         model.end_layer = start + size
-        model._active_layers = [_DeferredStateLayer() for _ in range(size)]
+        model._active_layers = [_DeferredStateLayer(i) for i in range(start, start + size)]
         model.norm = nn.Identity()
         model._set_aux_hidden_state_layers((0, 1, 2, 3))
         target = SimpleNamespace(model=model)
+        if payload is not None:
+            buffers = model.make_empty_intermediate_tensors(len(inputs), inputs.dtype, inputs.device)
+            assert payload["hidden_states"].shape == buffers["hidden_states"].shape
         output = model(None, positions, payload, inputs_embeds=inputs)
         handler = PPHandler.__new__(PPHandler)
         handler.configure_aux_hidden_state_relay(target)
@@ -273,7 +229,11 @@ def test_aux_hidden_states_follow_global_layer_order(monkeypatch, stage_sizes):
         start += size
 
     hidden, aux = output
-    torch.testing.assert_close(hidden, inputs + 3)
     assert len(aux) == 4
-    for snapshot, value in zip(aux, (0, 6, 7, 8)):
-        torch.testing.assert_close(snapshot, inputs + value)
+    torch.testing.assert_close(aux[0], inputs)
+    streams = inputs.unsqueeze(1)
+    weights = torch.arange(1, N_STREAMS + 1).view(1, N_STREAMS, 1)
+    for snapshot in aux[1:]:
+        streams = streams + weights * (streams[:, :1] + 1) + 1
+        torch.testing.assert_close(snapshot, streams.mean(dim=1))
+    torch.testing.assert_close(hidden, aux[-1])

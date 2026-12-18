@@ -464,8 +464,7 @@ class Glm5NextDecoderLayer(nn.Module):
             return hidden_states, residual, None, None
 
         # mHC start. `post`/`comb` carry the previous layer's deferred
-        # hc_post inputs (its ffn-pre outputs); apply the existing HcPost and
-        # HcPre kernels before attention. Layer 0 has no incoming state.
+        # hc_post inputs within a stage. A new stage receives completed streams.
         x = hidden_states
         if post is None:
             if self.layer_idx == 0:
@@ -687,62 +686,21 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
-    def _aux_hidden_state(
-        self,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
-        post: torch.Tensor | None,
-        comb: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """Completed residual stream entering a layer, as one hidden vector.
-
-        mHC layers defer their final ``hc_post`` into the next layer's fused
-        pre-op, so ``hidden_states`` holds the raw layer output while the
-        widened stream is completed here and contracted back to
-        ``hidden_size``. Non-mHC layers already return the summed stream.
-        """
-        if post is None:
-            return hidden_states
-        assert residual is not None and comb is not None
-        completed = torch.ops._C_ascend.npu_hc_post(
-            hidden_states.unsqueeze(0),
-            residual.unsqueeze(0),
-            post.squeeze(-1).unsqueeze(0),
-            comb.unsqueeze(0),
-        ).squeeze(0)
-        return hc_contract(completed, self.config.hc_mult)
-
     def make_empty_intermediate_tensors(
         self,
         batch_size: int,
         dtype: torch.dtype,
         device: torch.device,
     ) -> IntermediateTensors:
-        """Placeholder inputs for PP ranks > 0 (profiling / dummy runs).
-
-        The tensors must mirror exactly what the previous rank sends. With mHC
-        the per-token stream stays 2D while ``residual`` carries the ``n``
-        hyper-connection streams, and the deferred hc_post state travels as
-        ``post`` / ``comb`` (FP32, matching the hc_pre kernel outputs).
-        Non-mHC configs only ship ``hidden_states`` / ``residual``.
-        """
+        """Match the incoming PP payload, including stages outside the decoder stack."""
         config = self.config
+        shape: tuple[int, ...] = (batch_size, config.hidden_size)
+        if config.mhc and 0 < self.start_layer < config.num_hidden_layers:
+            shape = (batch_size, config.hc_mult, config.hidden_size)
+        tensors = {"hidden_states": torch.zeros(shape, dtype=dtype, device=device)}
         if not config.mhc:
-            return IntermediateTensors(
-                {
-                    "hidden_states": torch.zeros((batch_size, config.hidden_size), dtype=dtype, device=device),
-                    "residual": torch.zeros((batch_size, config.hidden_size), dtype=dtype, device=device),
-                }
-            )
-        n = config.hc_mult
-        return IntermediateTensors(
-            {
-                "hidden_states": torch.zeros((batch_size, config.hidden_size), dtype=dtype, device=device),
-                "residual": torch.zeros((batch_size, n, config.hidden_size), dtype=dtype, device=device),
-                "post": torch.zeros((batch_size, n, 1), dtype=torch.float32, device=device),
-                "comb": torch.zeros((batch_size, n, n), dtype=torch.float32, device=device),
-            }
-        )
+            tensors["residual"] = torch.zeros_like(tensors["hidden_states"])
+        return IntermediateTensors(tensors)
 
     def forward(
         self,
@@ -759,16 +717,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
-            post = None
-            comb = None
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
-            residual = intermediate_tensors["residual"]
-            # Continue the previous rank's deferred mHC state so this rank's
-            # first layer runs hc_post_pre, identical to the single-stage math.
-            post = intermediate_tensors["post"] if self.config.mhc else None
-            comb = intermediate_tensors["comb"] if self.config.mhc else None
+            residual = None if self.config.mhc else intermediate_tensors["residual"]
+        post = comb = None
 
         full_num_tokens = positions.shape[0]
         if self.is_sequence_parallel:
@@ -781,23 +734,26 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
             aux_hidden_states.append(aux_hidden_state)
 
-        # EagleModelMixin assigns a boundary snapshot to the preceding stage.
-        # Complete the deferred mHC state before gathering token shards.
         for layer_idx, layer in enumerate(self._active_layers, start=self.start_layer):
             hidden_states, residual, post, comb = layer(positions, hidden_states, residual, post, comb)
-            if layer_idx + 1 in self.aux_hidden_state_layers:
-                aux_hidden_state = self._aux_hidden_state(hidden_states, residual, post, comb)
+            save_aux = layer_idx + 1 in self.aux_hidden_state_layers
+            end_of_stage = layer_idx + 1 == self.end_layer
+            # Complete the streams once when a PP boundary is also an Eagle snapshot.
+            completed = hidden_states
+            if post is not None and (end_of_stage or save_aux):
+                completed = layer.hc_post(hidden_states, residual, post, comb)
+                if end_of_stage:
+                    hidden_states = completed
+            if save_aux:
+                aux_hidden_state = completed if post is None else hc_contract(completed, self.config.hc_mult)
                 if self.is_sequence_parallel:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
                 aux_hidden_states.append(aux_hidden_state)
 
         if not pp_group.is_last_rank:
-            # Ship the deferred mHC state produced by this rank's last layer so
-            # the next stage can continue exactly where this one stopped.
-            tensors = {"hidden_states": hidden_states, "residual": residual}
-            if self.config.mhc:
-                tensors["post"] = post
-                tensors["comb"] = comb
+            tensors = {"hidden_states": hidden_states}
+            if not self.config.mhc:
+                tensors["residual"] = residual
             tensors.update(self.pack_local_aux_hidden_states(aux_hidden_states))
             return IntermediateTensors(tensors)
 
