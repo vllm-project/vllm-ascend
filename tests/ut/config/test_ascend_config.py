@@ -277,15 +277,15 @@ class TestAscendConfig(TestBase):
         config._sparse_li_layer_filter_enabled = AscendConfig._has_sparse_li_layer_config(quant_config)
         return config
 
-    def test_memcache_key_format_schema(self):
-        self.assertEqual(AscendConfig(sparse_kv_offload_config=None).memcache_key_format, "legacy")
+    def test_kv_pool_key_format_schema(self):
+        self.assertEqual(AscendConfig(sparse_kv_offload_config=None).kv_pool_key_format, "legacy")
         compact = AscendConfig(
-            memcache_key_format="compact-template-sha256-128",
+            kv_pool_key_format="compact-template-sha256-128",
             sparse_kv_offload_config=None,
         )
-        self.assertEqual(compact.memcache_key_format, "compact-template-sha256-128")
+        self.assertEqual(compact.kv_pool_key_format, "compact-template-sha256-128")
         with self.assertRaises(ValueError):
-            AscendConfig(memcache_key_format="compact", sparse_kv_offload_config=None)
+            AscendConfig(kv_pool_key_format="compact", sparse_kv_offload_config=None)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

@@ -716,7 +716,7 @@ class AscendConfig:
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
             "kv_pool_get_merge_layers": 1,
-            "memcache_key_format": "legacy",
+            "kv_pool_key_format": "legacy",
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
             "force_eplb_peak_to_mean": 1.0,
@@ -855,7 +855,7 @@ class AscendConfig:
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
-    memcache_key_format: Literal["legacy", "compact-template-sha256-128"] = "legacy"
+    kv_pool_key_format: Literal["legacy", "compact-template-sha256-128"] = "legacy"
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)

@@ -11,7 +11,7 @@ from typing import Any
 
 import regex as re
 
-# Whitelist the two full-key grammars that reach the MemCache SDK boundary.
+# Whitelist the two full-key grammars that reach supported KV pool SDKs.
 # Besides preventing unsupported key families from being rewritten, anchoring
 # the complete string ensures that DSpark's identity digest cannot be mistaken
 # for the block digest. Keep these patterns aligned with PoolKey.to_string(),
@@ -27,9 +27,11 @@ _LAYERWISE_FULL_KEY = re.compile(
     r"(?:@dcp_size:\d+@dcp_rank:\d+)?$"
 )
 _SUPPORTED_KEY_PATTERNS = (_ORDINARY_FULL_KEY, _LAYERWISE_FULL_KEY)
-_KEY_FORMAT_CONFIG = "memcache_key_format"
+_KEY_FORMAT_CONFIG = "kv_pool_key_format"
 _COMPACT_FORMAT = "compact-template-sha256-128"
 _SHARD_ID_BYTES = 16
+# Protocol data, not a backend name: changing this historical domain would
+# change every fingerprint and split existing compact-pool key namespaces.
 _SHARD_ID_DOMAIN = b"vllm-ascend:memcache-key-compaction:v1\0"
 _LENGTH_BYTES = 8
 
@@ -44,7 +46,7 @@ def _derive_shard_id(prefix: str, suffix: str) -> bytes:
     return digest.digest()[:_SHARD_ID_BYTES]
 
 
-class MemcacheKeyCodec:
+class KVPoolKeyCodec:
     """Compact supported keys using automatically recorded shard fingerprints.
 
     The cache contains one entry per physical key template, not per block. Its
@@ -57,7 +59,7 @@ class MemcacheKeyCodec:
         self._recording_lock = threading.Lock()
 
     @classmethod
-    def from_vllm_config(cls, vllm_config: Any) -> MemcacheKeyCodec | None:
+    def from_vllm_config(cls, vllm_config: Any) -> KVPoolKeyCodec | None:
         additional_config: Mapping[str, Any] = getattr(vllm_config, "additional_config", None) or {}
         return cls() if additional_config.get(_KEY_FORMAT_CONFIG) == _COMPACT_FORMAT else None
 
@@ -77,7 +79,7 @@ class MemcacheKeyCodec:
             shard_id = _derive_shard_id(*shard)
             previous = self._shards.get(shard_id)
             if previous is not None and previous != shard:
-                raise ValueError("MemCache key compaction shard fingerprint collision")
+                raise ValueError("KV pool key compaction shard fingerprint collision")
             self._shards[shard_id] = shard
             self._ids[shard] = shard_id
             return shard_id

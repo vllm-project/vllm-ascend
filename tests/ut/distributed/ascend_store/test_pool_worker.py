@@ -5713,6 +5713,7 @@ class TestLazyInitGate(unittest.TestCase):
             cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         )
         backend_cls = MagicMock()
+        backend_cls.bind_key_codec.return_value = None
         fake_module = SimpleNamespace(Backend=backend_cls)
         driver = mock_open(read_data=f"Innerversion=99.0.0\nVersion={version}\n")
         if isinstance(version, Exception):
@@ -5736,7 +5737,7 @@ class TestLazyInitGate(unittest.TestCase):
                 self._run_init_backend(False, False, "auto", role="kv_consumer", version=version)
 
     def test_memcache_key_codec_is_injected_during_backend_construction(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_keys import MemcacheKeyCodec
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
         worker = KVPoolWorker.__new__(KVPoolWorker)
@@ -5745,11 +5746,11 @@ class TestLazyInitGate(unittest.TestCase):
         worker.use_sparse = False
         worker.hf_config = SimpleNamespace(architectures=[])
         worker.vllm_config = SimpleNamespace(
-            additional_config={"memcache_key_format": "compact-template-sha256-128"},
+            additional_config={"kv_pool_key_format": "compact-template-sha256-128"},
             cache_config=SimpleNamespace(cache_dtype="auto"),
         )
         backend_cls = MagicMock()
-        codec = MemcacheKeyCodec()
+        codec = KVPoolKeyCodec()
         backend_cls.bind_key_codec.return_value = codec
         parallel_config = object()
         fake_module = SimpleNamespace(MemcacheBackend=backend_cls)

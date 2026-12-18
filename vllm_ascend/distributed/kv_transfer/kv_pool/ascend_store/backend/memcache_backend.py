@@ -26,7 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_
     LayerwiseKeyBuilder,
     layerwise_cp_layout_digest,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_keys import MemcacheKeyCodec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -304,17 +304,11 @@ def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any
 
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
-    _key_codec: MemcacheKeyCodec | None = None
 
     @classmethod
-    def bind_key_codec(cls, vllm_config: Any) -> MemcacheKeyCodec | None:
+    def bind_key_codec(cls, vllm_config: Any) -> KVPoolKeyCodec | None:
         """Build the optional codec before initializing the MemCache store."""
-        return MemcacheKeyCodec.from_vllm_config(vllm_config)
-
-    def _wire_keys(self, keys: list[str]) -> list[str]:
-        if self._key_codec is None:
-            return keys
-        return [self._key_codec.encode(key) for key in keys]
+        return KVPoolKeyCodec.from_vllm_config(vllm_config)
 
     @classmethod
     def bind_layerwise_keys(
@@ -370,7 +364,7 @@ class MemcacheBackend(Backend):
         init_bm: bool = True,
         lazy_init: bool = False,
         extra_config: dict[str, Any] | None = None,
-        key_codec: MemcacheKeyCodec | None = None,
+        key_codec: KVPoolKeyCodec | None = None,
     ):
         self._key_codec = key_codec
         _inject_device_ub_qos(extra_config)
@@ -456,7 +450,7 @@ class MemcacheBackend(Backend):
         return store
 
     @classmethod
-    def create_scheduler_client(cls, parallel_config: ParallelConfig, key_codec: MemcacheKeyCodec | None = None):
+    def create_scheduler_client(cls, parallel_config: ParallelConfig, key_codec: KVPoolKeyCodec | None = None):
         return cls(
             parallel_config,
             device_id=get_scheduler_device_id(parallel_config),
