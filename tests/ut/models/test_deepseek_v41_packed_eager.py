@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Ordinary entrypoint contracts; synthetic block is not a FIA accuracy test."""
+"""Ordinary entrypoint contracts; synthetic attention is not a FIA accuracy test."""
 
 from types import SimpleNamespace
 
@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE, image_token_types
 
-from vllm_ascend.models.deepseek_v41.vision import DeepseekV41Aligner, DeepseekV41ViT
+from vllm_ascend.models.deepseek_v41.vision import DeepseekV41Aligner, DeepseekV41VisionBlock, DeepseekV41ViT
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
 
 
@@ -23,12 +23,22 @@ class PatchEmbed(nn.Module):
         return self.proj(x.flatten(1))
 
 
-class IsolatedBlock(nn.Module):
+class ResidualNorm(nn.RMSNorm):
+    def forward(self, x, residual=None):
+        if residual is None:
+            return super().forward(x)
+        residual = x + residual
+        return super().forward(residual), residual
+
+
+class IsolatedAttention(nn.Module):
     """A position-sensitive reduction with explicit per-image boundaries."""
 
     def __init__(self):
         super().__init__()
-        self.attn = SimpleNamespace(hidden_size=8, tp_size=1, attn=SimpleNamespace(attn_backend=None))
+        self.hidden_size = 8
+        self.tp_size = 1
+        self.attn = SimpleNamespace(attn_backend=None)
         self.calls = 0
         self.cu_seqlens: torch.Tensor | None = None
 
@@ -51,8 +61,16 @@ def make_model(dtype=torch.float32):
     model.vision.rope_dim = 4
     model.vision.rope_theta = 10000.0
     model.vision.patch_embed = PatchEmbed(dtype)
-    model.vision.blocks = nn.ModuleList([IsolatedBlock()])
-    model.vision.norm = nn.Identity()
+    model.vision.blocks = nn.ModuleList()
+    for _ in range(2):
+        block = DeepseekV41VisionBlock.__new__(DeepseekV41VisionBlock)
+        nn.Module.__init__(block)
+        block.attn = IsolatedAttention()
+        block.norm1 = ResidualNorm(8, elementwise_affine=False)
+        block.norm2 = ResidualNorm(8, elementwise_affine=False)
+        block.mlp = nn.SiLU()
+        model.vision.blocks.append(block)
+    model.vision.norm = ResidualNorm(8, elementwise_affine=False)
     model.aligner = DeepseekV41Aligner(model.config).to(dtype)
     for name, value in [("image_start", 11), ("image_newline", 22), ("image_end", 33)]:
         setattr(model, name, nn.Parameter(torch.full((6,), float(value))))
@@ -67,6 +85,22 @@ def inputs(grids):
         llm_grid=torch.tensor(llm, dtype=torch.int64).reshape(-1, 2),
         types=torch.cat([image_token_types(h, w) for h, w in llm]) if llm else torch.empty(0, dtype=torch.int64),
     )
+
+
+@torch.inference_mode()
+def test_vit_matches_explicit_residual_adds():
+    vision = make_model().vision
+    patches = inputs([[1, 2], [2, 2]])["patches"]
+    cos, sin = torch.randn(2, 6, 1, 4)
+    cu_seqlens = torch.tensor([0, 2, 6], dtype=torch.int32)
+    max_seqlen = torch.tensor(4, dtype=torch.int32)
+
+    x = vision.patch_embed(patches)
+    for block in vision.blocks:
+        x = x + block.attn(block.norm1(x), cos, sin, cu_seqlens, max_seqlen)
+        x = x + block.mlp(block.norm2(x))
+    actual = vision.forward_packed(patches, cos, sin, cu_seqlens, max_seqlen)
+    torch.testing.assert_close(actual, vision.norm(x))
 
 
 def serial(model, data):
@@ -94,15 +128,15 @@ def test_entrypoint_matches_serial_and_owns_storage(grids, dtype):
     data = inputs(grids)
     patches_before = data["patches"].clone()
     expected = serial(model, data)
-    model.vision.blocks[0].calls = 0
+    attn = model.vision.blocks[0].attn
+    attn.calls = 0
     actual = model.embed_multimodal(**data)
-    block = model.vision.blocks[0]
-    assert block.calls == 1
+    assert attn.calls == 1
     if len(grids) == 1:
-        assert block.cu_seqlens is None
+        assert attn.cu_seqlens is None
     else:
         expected_cu_seqlens = [sum(h * w for h, w in grids[:i]) for i in range(len(grids) + 1)]
-        torch.testing.assert_close(block.cu_seqlens, torch.tensor(expected_cu_seqlens, dtype=torch.int32))
+        torch.testing.assert_close(attn.cu_seqlens, torch.tensor(expected_cu_seqlens, dtype=torch.int32))
     assert len(actual) == len(grids)
     token_types = data["types"].split([len(item) for item in expected])
     for a, b, kinds in zip(actual, expected, token_types, strict=True):
@@ -139,7 +173,7 @@ def test_empty_disabled_and_bad_pairing():
     model = make_model()
     assert model.embed_multimodal(**inputs([])) == ()
     assert model.embed_multimodal() == []
-    assert model.vision.blocks[0].calls == 0
+    assert model.vision.blocks[0].attn.calls == 0
     data = inputs([[1, 1]])
     data["llm_grid"] = torch.empty(0, 2, dtype=torch.int64)
     with pytest.raises(ValueError):
