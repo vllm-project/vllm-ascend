@@ -50,6 +50,8 @@ The default graph path on Ascend involves two stages: **compile-time optimizatio
 
 Ascend sets `use_inductor=False` and selects its own compilation backend. That backend applies npugraph_ex optimizations or FX fusion passes according to the configuration.
 
+**Inductor compile-backend track** (`-cc.backend inductor`, i.e. `compilation_config.backend="inductor"`): the compile-time stage uses upstream vLLM's Inductor compilation (`compile_fx`) with torch_npu's `triton_experimental` backend, while the runtime stage keeps ACLGraph capture/replay. When `cudagraph_mode` is not set, the track follows the `-O` presets (`-O1` -> PIECEWISE, `-O2`/`-O3` -> FULL_AND_PIECEWISE); an explicit `NONE` keeps compile-only mode. The full-graph family is supported: `FULL_AND_PIECEWISE` compiles piecewise graphs and captures a full graph for uniform decode batches; `FULL` / `FULL_DECODE_ONLY` compile the whole model as one graph and capture one full graph per batch size (`FULL_DECODE_ONLY` captures the decode leg only; mixed batches run the compiled graph without capture). The backend variant is selected with `TORCHINDUCTOR_NPU_BACKEND` (the track defaults to `triton_experimental`); see [additional_config](../configuration/additional_config.md).
+
 Additionally, **XliteGraph** is available as an optional alternative graph path for selected model families (see [Using XliteGraph](#using-xlitegraph)).
 
 ## Using ACLGraph
