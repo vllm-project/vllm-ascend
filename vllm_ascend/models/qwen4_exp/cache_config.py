@@ -312,6 +312,16 @@ class Qwen4KVCacheLayout:
             GDN: "r1",
         }[self.owner(layer_name).role]
 
+    @property
+    def supports_per_block_r5(self) -> bool:
+        """Return True when r5 uses per-block pages rather than planar FP8 storage."""
+        return not any(owner.role == QSA_COMPRESSED and owner.spec.dtype == torch.uint8 for owner in self.owners)
+
+    @property
+    def supports_r5_ple_checkpoint(self) -> bool:
+        """Return True when the resolved layout can host per-block PLE checkpoints in r5."""
+        return self.supports_per_block_r5 or not any(owner.role == PLE for owner in self.owners)
+
 
 def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | None:
     if isinstance(spec, HiddenStateCacheSpec):
@@ -1208,11 +1218,49 @@ def get_qwen4_exp_kv_cache_config(
         for owner in private_owners
     )
 
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(vllm_config.cache_config.prefix_cache_retention_interval),
+    )
+    from vllm_ascend.ascend_config import resolve_statetier_active
+
+    resolve_statetier_active(vllm_config, kv_cache_config)
+    return kv_cache_config
+
+
+def resolve_qwen4_statetier_backing(kv_cache_config: KVCacheConfig):
+    """Resolve Qwen4 shared-slab backing geometry for StateTier, or None if ineligible."""
+    from vllm_ascend.ops.triton.mamba.statetier import StateTierBackingLayout
+
+    num_blocks = max(int(getattr(kv_cache_config, "num_blocks", 1) or 1), 1)
+    layout = build_qwen4_kv_cache_layout(kv_cache_config.kv_cache_groups, num_blocks)
+    if layout is None or not layout.supports_r5_ple_checkpoint:
+        return None
+    gdn_owners = tuple((o.layer_name, o.group_id, o.slot) for o in layout.owners if o.role == GDN)
+    if not gdn_owners:
+        return None
+    ple_owners = [o for o in layout.owners if o.role == PLE]
+    if len(ple_owners) > 1:
+        return None
+    r0, r1, r2, r5 = (layout.region(name) for name in ("r0", "r1", "r2", "r5"))
+    if r0.page_size_bytes <= 0 or r0.block_stride <= 0:
+        return None
+    return StateTierBackingLayout(
+        slot_backing_size=int(layout.slot_backing_size),
+        slot_count=int(layout.slot_count),
+        state_stride=int(r0.block_stride),
+        r0_offset=int(r0.offset),
+        r0_page_bytes=int(r0.page_size_bytes),
+        r1_offset=int(r1.offset),
+        r2_offset=int(r2.offset),
+        r5_offset=int(r5.offset),
+        r5_stride=int(r5.block_stride),
+        r5_page_bytes=int(r5.page_size_bytes),
+        gdn_owners=gdn_owners,
+        ple_layer_name=ple_owners[0].layer_name if ple_owners else None,
+        supports_r5_ple_checkpoint=layout.supports_r5_ple_checkpoint,
     )
 
 
@@ -1236,4 +1284,5 @@ __all__ = [
     "make_qsa_kernel_page_cache",
     "make_qsa_mxfp_scale_views",
     "make_slab_view",
+    "resolve_qwen4_statetier_backing",
 ]

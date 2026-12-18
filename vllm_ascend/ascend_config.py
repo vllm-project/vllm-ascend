@@ -67,6 +67,90 @@ class EngramOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class StateTierConfig:
+    """Configuration for StateTier ("Run Exact, Rest Compressed") recurrent state caching."""
+
+    enabled: bool = False
+
+
+def is_statetier_enabled(vllm_config: VllmConfig | None = None) -> bool:
+    """Return whether StateTier is enabled (safe before and after ``init_ascend_config()``)."""
+    if vllm_config is None:
+        if _ASCEND_CONFIG is not None and _is_ascend_config_initialized(_ASCEND_CONFIG):
+            statetier_cfg = getattr(_ASCEND_CONFIG, "statetier_config", None)
+            if statetier_cfg is not None:
+                return bool(statetier_cfg.enabled)
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
+    additional = getattr(vllm_config, "additional_config", None)
+    raw = additional.get("statetier_config") if isinstance(additional, dict) else None
+    if raw is None:
+        return False
+    if isinstance(raw, StateTierConfig):
+        return bool(raw.enabled)
+    if isinstance(raw, dict):
+        return validate_additional_config_bool(raw.get("enabled", False), "additional_config.statetier_config.enabled")
+    raise ValueError(f"additional_config.statetier_config must be a mapping, got {type(raw).__name__}.")
+
+
+def set_statetier_active(cache_config: Any, active: bool) -> None:
+    """Record the authoritative layout-validated StateTier activation on ``cache_config``."""
+    if cache_config is not None:
+        cache_config._statetier_active = bool(active)
+
+
+def is_statetier_active(vllm_config: VllmConfig | None = None) -> bool:
+    """Return True only once StateTier is layout- and capacity-verified as active.
+
+    Before KV-cache layout validation completes (``_statetier_active`` unset),
+    returns False so planning, coordinator, and independent workers conservatively
+    retain native Mamba budgets, block-table widths, and ``"align"`` mode.
+    """
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
+    if vllm_config is None or not is_statetier_enabled(vllm_config):
+        return False
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    if cache_cfg is None or not getattr(cache_cfg, "enable_prefix_caching", False):
+        return False
+    return getattr(cache_cfg, "_statetier_active", None) is True
+
+
+def resolve_statetier_active(
+    vllm_config: Any,
+    kv_cache_config: Any,
+    cache_config: Any = None,
+) -> bool:
+    """Resolve and record authoritative StateTier activation from the final ``KVCacheConfig``."""
+    cfg_cache = getattr(vllm_config, "cache_config", None)
+    target_cache = cache_config if cache_config is not None else cfg_cache
+    if not is_statetier_enabled(vllm_config) or target_cache is None:
+        return False
+    parallel_cfg = getattr(vllm_config, "parallel_config", None)
+    cp_supported = parallel_cfg is None or (
+        getattr(parallel_cfg, "decode_context_parallel_size", 1) == 1
+        and getattr(parallel_cfg, "prefill_context_parallel_size", 1) == 1
+    )
+    active = False
+    if (
+        bool(getattr(target_cache, "enable_prefix_caching", False))
+        and not getattr(target_cache, "use_replayssm", False)
+        and cp_supported
+    ):
+        from vllm_ascend.ops.triton.mamba.statetier import compute_statetier_slab_capacity
+
+        slab_cap = compute_statetier_slab_capacity(kv_cache_config)
+        active = slab_cap is not None and slab_cap >= 1
+    set_statetier_active(target_cache, active)
+    if cfg_cache is not None and cfg_cache is not target_cache:
+        set_statetier_active(cfg_cache, active)
+    return active
+
+
 def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
@@ -901,6 +985,7 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    statetier_config: StateTierConfig = dataclasses.field(default_factory=StateTierConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
