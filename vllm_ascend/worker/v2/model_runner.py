@@ -128,6 +128,7 @@ from vllm_ascend.utils import (
     lmhead_tp_enable,
     lmhead_tp_max_num_logits,
     lmhead_tp_pad_rows,
+    requires_collective_draft_step,
     requires_lmhead_dp_sync,
     should_skip_allreduce_across_dp_group,
     vllm_version_is,
@@ -852,6 +853,11 @@ class NPUModelRunner(GPUModelRunner):
         skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
             self.vllm_config, includes_draft_vote=True
         ) and not requires_lmhead_dp_sync(self.vllm_config)
+        speculator = getattr(self, "speculator", None)
+        if speculator is not None:
+            speculator._skip_dp_metadata_sync = skip_dp_metadata_sync and requires_collective_draft_step(
+                self.vllm_config
+            )
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True

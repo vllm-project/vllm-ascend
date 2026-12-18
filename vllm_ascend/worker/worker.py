@@ -125,6 +125,7 @@ from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
+    can_force_lockstep_draft_without_dp_sync,
     check_ascend_device_type,
     enable_custom_op,
     enable_sp,
@@ -1648,7 +1649,11 @@ class NPUWorker(GPUWorker):
                 uniform_decode=True,
                 is_idle_dp=True,
                 num_active_loras=0,
-                **({} if vllm_version_is("0.35.0") else {"allow_skip_drafts": True}),
+                **(
+                    {}
+                    if vllm_version_is("0.35.0")
+                    else {"allow_skip_drafts": not can_force_lockstep_draft_without_dp_sync(self.vllm_config)}
+                ),
             )
 
     def probe_forward(self) -> str | None:

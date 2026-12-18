@@ -44,3 +44,28 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
         else:
             NPUWorker.execute_dummy_batch(worker)
         assert get_current_vllm_config() is outer_config
+
+
+@pytest.mark.parametrize("lockstep_without_dp_sync", [False, True])
+def test_idle_dummy_batch_disables_skip_drafts_for_lockstep_dp(monkeypatch, lockstep_without_dp_sync):
+    import vllm_ascend.worker.worker as worker_module
+
+    config = VllmConfig()
+    seen_kwargs = {}
+
+    def dummy(num_tokens, **kwargs):
+        seen_kwargs.update(kwargs)
+
+    worker = SimpleNamespace(
+        vllm_config=config,
+        log_memory_stats=Mock(),
+        model_runner=SimpleNamespace(uniform_decode_query_len=2, decode_query_len=2, _dummy_run=dummy),
+    )
+    monkeypatch.setattr(worker_module, "vllm_version_is", lambda _: False)
+    monkeypatch.setattr(
+        worker_module,
+        "can_force_lockstep_draft_without_dp_sync",
+        lambda cfg: lockstep_without_dp_sync,
+    )
+    NPUWorker.execute_dummy_batch(worker)
+    assert seen_kwargs["allow_skip_drafts"] is (not lockstep_without_dp_sync)

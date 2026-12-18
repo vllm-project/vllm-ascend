@@ -1633,6 +1633,68 @@ def is_decoder_append_prefill_scheduler(scheduler_cls: str | type | None) -> boo
     }
 
 
+def requires_collective_draft_step(vllm_config: VllmConfig) -> bool:
+    """Whether skipping draft execution on one DP rank can deadlock peers."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if (
+        spec is None
+        or spec.draft_model_config is None
+        or parallel is None
+        or getattr(parallel, "data_parallel_size", 1) <= 1
+    ):
+        return False
+    if getattr(parallel, "enable_expert_parallel", False) and is_drafter_moe_model(vllm_config):
+        return True
+    return spec.method == "dfly" and embedding_tp_enable()
+
+
+def can_force_lockstep_draft_without_dp_sync(vllm_config: VllmConfig) -> bool:
+    """Whether MRV2 can skip per-step DP draft voting by keeping drafts lockstep.
+
+    When every DP rank runs fixed-width DSpark drafting over ``FUSED_MC2``
+    (e.g. a KV consumer with recompute scheduling and a MegaMoE DSpark
+    drafter), keeping active (``AscendDSparkSpeculator.propose``) and idle
+    (``_dummy_run``) EP peers on the full draft pass avoids paying for a
+    per-step CPU Gloo all-reduce across all DP ranks while the runner still
+    masks unused local drafts via its original ``num_spec_tokens``.
+
+    Standard ``MC2`` is excluded because without DP synchronization a rank
+    exceeding the per-TP-rank 512-token MC2 limit can fall back to ``ALLTOALL``
+    while peers remain on ``MC2``, hanging the EP group.
+    """
+    if not requires_collective_draft_step(vllm_config):
+        return False
+    if requires_lmhead_dp_sync(vllm_config):
+        return False
+    spec = vllm_config.speculative_config
+    # TODO: Remove the dspark-only restriction once other collective draft
+    # models (e.g. deepseek_mtp, eagle3) support zero-pollution lockstep
+    # drafting in their speculator propose() path and are verified under EP+DP.
+    if spec is None or spec.method != "dspark":
+        return False
+    uses_dynamic = getattr(spec, "uses_dynamic_speculative_decoding", None)
+    if callable(uses_dynamic) and uses_dynamic():
+        return False
+    if not should_skip_allreduce_across_dp_group(vllm_config, is_draft_model=False):
+        return False
+    if not should_skip_allreduce_across_dp_group(vllm_config, is_draft_model=True):
+        return False
+
+    from vllm_ascend.ascend_forward_context import select_draft_moe_comm_routes, select_moe_comm_method
+    from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
+
+    potential_max_tokens = get_potential_max_tokens()
+    if (
+        is_moe_model(vllm_config)
+        and select_moe_comm_method(potential_max_tokens, vllm_config) is not MoECommType.FUSED_MC2
+    ):
+        return False
+    default_route, layer_routes = select_draft_moe_comm_routes(potential_max_tokens, vllm_config)
+    routes = layer_routes.values() if layer_routes else (default_route,)
+    return all(route is MoECommType.FUSED_MC2 for route in routes)
+
+
 def should_skip_allreduce_across_dp_group(
     vllm_config: VllmConfig, is_draft_model: bool = False, *, includes_draft_vote: bool = False
 ) -> bool:
@@ -1643,8 +1705,9 @@ def should_skip_allreduce_across_dp_group(
     indicates whether the DP metadata being reduced carries the upstream
     ``allow_skip_drafts`` vote. MRV2 target dispatch uses False and True,
     respectively: the target step decides whether all ranks can skip the
-    subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
-    MC2 capacity selection and decoder replay do not carry it.
+    subsequent draft. A collective drafter across DP ranks either retains this
+    vote or runs lockstep drafts on every step when ``can_force_lockstep_draft_without_dp_sync``
+    is True. MC2 capacity selection and decoder replay do not carry it.
 
     Apart from this vote, skipping is applicable for dense models and for MoE models only on ranks
     that act as KV consumers. We skip the DP all-reduce when either:
@@ -1663,17 +1726,10 @@ def should_skip_allreduce_across_dp_group(
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
     # MRV2 target dispatch carries upstream's skip_drafts vote in the DP
-    # metadata reduction. Idle and busy EP peers must agree before MoE drafting.
-    if (
-        includes_draft_vote
-        and vllm_config.speculative_config is not None
-        and vllm_config.speculative_config.draft_model_config is not None
-        and vllm_config.parallel_config.data_parallel_size > 1
-    ):
-        if vllm_config.parallel_config.enable_expert_parallel and is_drafter_moe_model(vllm_config):
-            return False
-        # DFly also needs the group vote when only the embedding is sharded.
-        if vllm_config.speculative_config.method == "dfly" and embedding_tp_enable():
+    # metadata reduction. Idle and busy collective drafter peers must agree
+    # before drafting unless MRV2 keeps drafts lockstep without DP sync.
+    if includes_draft_vote and requires_collective_draft_step(vllm_config):
+        if not can_force_lockstep_draft_without_dp_sync(vllm_config):
             return False
 
     ascend_config = get_ascend_config()
