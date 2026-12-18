@@ -1,0 +1,9 @@
+pr: 23932
+entries:
+  - category: performance
+    text: >-
+      Reduced prefill sampling communication for DeepSeek V4.1 generation on
+      Ascend 910B with Model Runner V2 and PCP4/TP2, including replicated DSpark
+      speculative decoding. Eligible prefill batches gather only the hidden-state
+      candidates needed for logits instead of all target token rows. No additional
+      configuration is required.
