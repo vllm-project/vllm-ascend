@@ -456,20 +456,12 @@ class AscendPCPManager(PCPManager):
         elif padded_num_reqs is not None:
             self._pad_uniform_query_start_loc(global_batch, local_batch)
 
-        actual_seq_lens_np = local_batch.num_computed_tokens_np + local_batch.num_scheduled_tokens
         if local_batch.num_tokens == 0:
             # An empty rank keeps one zero-token placeholder request whose
             # device sequence length upstream already sets to zero.
-            actual_seq_lens_np[:] = 0
             local_batch.seq_lens_cpu_upper_bound.zero_()
-        if local_batch.num_reqs_after_padding > local_batch.num_reqs:
-            assert self._input_buffers is not None
-            seq_lens_np = self._input_buffers.seq_lens_np
-            seq_lens_np[: local_batch.num_reqs] = actual_seq_lens_np
-            seq_lens_np[local_batch.num_reqs : local_batch.num_reqs_after_padding] = 0
-            local_batch.seq_lens_np = seq_lens_np[: local_batch.num_reqs_after_padding]
-        else:
-            local_batch.seq_lens_np = actual_seq_lens_np
+        # PCP partitioning already materializes the local segment end positions on CPU.
+        local_batch.seq_lens_np = local_batch.seq_lens_cpu_upper_bound.numpy()
         # Preserve the global attention state for decode-only batches, including
         # empty ranks, before upstream clears local draft metadata.
         if not has_requests_to_run_as_prefill(global_batch):
@@ -477,7 +469,7 @@ class AscendPCPManager(PCPManager):
 
         local_batch.attn_state = build_attn_state(
             self.vllm_config,
-            actual_seq_lens_np,
+            local_batch.seq_lens_np[: local_batch.num_reqs],
             local_batch.num_reqs,
             local_batch.num_scheduled_tokens,
             local_batch.num_scheduled_tokens,
