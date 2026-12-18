@@ -274,9 +274,6 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/test_swiglu_group_quant_mxfp_tail.py: 45
   tests/e2e/pull_request/two_card/ops/test_transpose_kv_cache_by_block.py: 45
   tests/e2e/pull_request/two_card/ops/test_uva_view.py: 45
-  tests/e2e/pull_request/two_card/ops/tilelang/test_candidate_block_max.py: 45
-  tests/e2e/pull_request/two_card/ops/tilelang/test_candidate_compact_lengths.py: 45
-  tests/e2e/pull_request/two_card/ops/tilelang/test_restore_candidate_indices.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_apply_grammar_bitmask_triton.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_bad_words.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_batch_invariant_ops.py: 45

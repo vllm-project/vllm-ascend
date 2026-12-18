@@ -82,9 +82,6 @@ curated_tests:
     - tests/e2e/pull_request/two_card/ops/test_indexer_region_score.py
     - tests/e2e/pull_request/two_card/ops/test_sparse_flash_attention.py
     - tests/e2e/pull_request/two_card/ops/test_swiglu_group_quant_mxfp_tail.py
-    - tests/e2e/pull_request/two_card/ops/tilelang/test_candidate_block_max.py
-    - tests/e2e/pull_request/two_card/ops/tilelang/test_candidate_compact_lengths.py
-    - tests/e2e/pull_request/two_card/ops/tilelang/test_restore_candidate_indices.py
     - tests/e2e/pull_request/two_card/ops/triton/test_build_window_indices.py
     - tests/e2e/pull_request/two_card/ops/triton/test_dsv41_flashmla_prefill.py
     - tests/e2e/pull_request/two_card/ops/triton/test_hy4_c8_sparse_attention.py
@@ -212,12 +209,6 @@ runner_mapping:
   tests/e2e/pull_request/two_card/ops/test_sparse_flash_attention\.py$:
     default: a5-4
   tests/e2e/pull_request/two_card/ops/test_swiglu_group_quant_mxfp_tail\.py$:
-    default: a5-4
-  tests/e2e/pull_request/two_card/ops/tilelang/test_candidate_block_max\.py$:
-    default: a5-4
-  tests/e2e/pull_request/two_card/ops/tilelang/test_candidate_compact_lengths\.py$:
-    default: a5-4
-  tests/e2e/pull_request/two_card/ops/tilelang/test_restore_candidate_indices\.py$:
     default: a5-4
   tests/e2e/pull_request/two_card/ops/triton/test_build_window_indices\.py$:
     default: a5-4

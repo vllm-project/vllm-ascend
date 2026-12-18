@@ -112,6 +112,7 @@ domains:
     paths:
       - "vllm_ascend/ops/triton/**"
       - "tests/ut/ops/**"
+      - "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/**"
       - "tests/e2e/pull_request/two_card/ops/triton/**"
   - name: tilelang
     description: TileLang operator contracts, 950PR&950DT Products kernel design, numerics and specialization
@@ -122,7 +123,6 @@ domains:
       - "tests/ut/model_executor/warmup/*tilelang*.py"
       - "tests/e2e/pull_request/one_card/test_tilelang_integration.py"
       - "tests/e2e/nightly/single_node/ops/tilelang/**"
-      - "tests/e2e/pull_request/two_card/ops/tilelang/**"
   # Keep these paths in sync with the speculative-decoding and replay-ssm domains.
   - name: speculative-decoding-common
     description: shared implementation and test checks for speculative decoding and ReplaySSM
