@@ -132,7 +132,10 @@ def _qwen_leg(backend: str, use_pool: bool, case_name: str):
                 "kv_connector_extra_config": {
                     "backend": backend,
                     "lookup_rpc_port": "1",
-                    "use_layerwise": backend == "memcache",
+                    # The memcache GVA (layerwise) data plane hangs during
+                    # local-service init on this driver (right after the HYBM
+                    # GVA precheck); use the non-layerwise BM path instead.
+                    "use_layerwise": False,
                 },
             }
         yield stack.enter_context(VllmRunner(MODEL, **kwargs))
