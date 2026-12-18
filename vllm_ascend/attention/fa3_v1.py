@@ -110,7 +110,8 @@ class AscendFAImpl(AscendAttentionBackendImpl):
         attn_metadata,
         output: torch.Tensor,
     ):
-        num_tokens = attn_metadata.actual_seq_lengths_q[-1]
+        query_num_tokens = query.shape[0]
+        num_tokens = int(attn_metadata.actual_seq_lengths_q[-1])
         query = query[:num_tokens]
 
         num_decodes = attn_metadata.num_decodes
@@ -150,4 +151,6 @@ class AscendFAImpl(AscendAttentionBackendImpl):
 
         attn_output_fa = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
         output[:num_tokens] = attn_output_fa[:num_tokens]
+        if num_tokens < query_num_tokens:
+            output[num_tokens:query_num_tokens].zero_()
         return output
