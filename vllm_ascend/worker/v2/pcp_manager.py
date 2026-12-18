@@ -138,6 +138,7 @@ class AscendPCPManager(PCPManager):
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
     _dispatch_prefill_runs_as_decode_np: np.ndarray | None = None
+    _sfa_split_at: int = 0
 
     def __init__(
         self,
@@ -287,9 +288,42 @@ class AscendPCPManager(PCPManager):
         lacks_tail = (query_lens <= get_max_replicated_pcp_prefill(pcp_size)) & (query_lens != 2 * pcp_size)
         return ~np.asarray(is_prefilling, dtype=np.bool_) | lacks_tail
 
+    def _sfa_split_point(self, batch: AscendInputBatch) -> int:
+        # Keep mixed batches, cached prefixes and partial prompts on the
+        # original layout. One complete prompt needs four local rows.
+        if (
+            self.dcp_world_size != 1
+            or batch.num_reqs != 1
+            or batch.num_draft_tokens != 0
+            or not batch.is_prefilling_np[0]
+            or batch.num_computed_tokens_np[0] != 0
+            or batch.num_tokens != batch.prefill_len_np[0]
+            or self.input_buffers.max_num_reqs < 4
+        ):
+            return 0
+        config = self.vllm_config.model_config.hf_text_config
+        if getattr(config, "model_type", None) != "glm_moe_dsa" or self.vllm_config.cache_config.cache_dtype != "int8":
+            return 0
+        topk = getattr(config, "index_topk", None)
+        num_chunks = 2 * self.pcp_world_size
+        # Avoid short tails. Both regions must divide evenly so dispatch
+        # still sees the same rank-local token count as DualChunkSwap.
+        if not isinstance(topk, int) or topk <= 0 or batch.num_tokens < 2 * topk:
+            return 0
+        return topk if topk % num_chunks == 0 and batch.num_tokens % num_chunks == 0 else 0
+
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
+        if self._sfa_split_at:
+            # Sparse attention work grows up to top-k, then stays constant.
+            # Mirror each region separately, keeping absolute query offsets.
+            num_chunks = 2 * self.pcp_world_size
+            for start, end in ((0, self._sfa_split_at), (self._sfa_split_at, int(num_scheduled_tokens[0]))):
+                width = (end - start) // num_chunks
+                yield 0, start + rank * width, width
+                yield 0, start + (num_chunks - 1 - rank) * width, width
+            return
         if self.dcp_world_size <= 1:
             yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
             return
@@ -409,7 +443,11 @@ class AscendPCPManager(PCPManager):
                 is_prefilling_np=effective_is_prefilling,
                 has_prefill=bool(effective_is_prefilling.any()),
             )
-        local_batch = super().partition_batch(partition_input, batch_desc)
+        self._sfa_split_at = self._sfa_split_point(partition_input)
+        try:
+            local_batch = super().partition_batch(partition_input, batch_desc)
+        finally:
+            self._sfa_split_at = 0
         assert isinstance(local_batch, AscendInputBatch)
         self._global_batch = input_batch
 

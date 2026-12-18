@@ -206,6 +206,34 @@ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
                 assert not local.seq_lens_cpu_upper_bound.any()
 
 
+@pytest.mark.parametrize("length,prompt_len,rows", [(16384, 16384, 4), (16384, 131072, 2), (16385, 16385, 2)])
+def test_glm_pcp_balances_capped_attention_for_complete_aligned_prefill(length, prompt_len, rows):
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.model_config.hf_text_config.model_type = "glm_moe_dsa"
+    config.cache_config = SimpleNamespace(cache_dtype="int8")
+    config.parallel_config = ParallelConfig(prefill_context_parallel_size=16)
+    batch = _make_policy_batch([length], [True])
+    batch.num_computed_tokens_np[:] = 0
+    batch.prefill_len_np[:] = prompt_len
+    batch.positions.copy_(torch.arange(length))
+    batch.seq_lens.fill_(length)
+    batch.seq_lens_cpu_upper_bound.fill_(length)
+    batch.seq_lens_np[:] = length
+    positions = []
+    for rank in range(16):
+        manager = _make_factory_pcp_manager(config, rank, batch_capacity=length)
+        with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+            local = _partition_batch(manager, batch)
+        assert local.num_reqs == rows
+        positions.append(local.positions[: local.num_tokens].clone())
+
+    torch.testing.assert_close(torch.cat(positions).sort().values, batch.positions)
+    if rows == 4:
+        visible = torch.stack(positions) + 1
+        assert visible.clamp_max(2048).sum(1).unique().numel() == 1
+        assert visible.sum(1).unique().numel() == 1
+
+
 @pytest.mark.parametrize(
     "length,expected_chunks,expected_charge,expected_peak",
     [(16, 2, 2, 2), (17, 1, 17, 17), (23, 1, 23, 23), (24, 2, 4, 3), (225, 2, 30, 29), (226, 2, 30, 30)],
