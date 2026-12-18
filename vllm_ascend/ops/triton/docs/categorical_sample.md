@@ -63,9 +63,17 @@
     - Random sampling is distribution-equivalent to Gumbel-Max but does not consume random numbers in the same way. Therefore the same `seed`/`pos` is deterministic within `categorical_sample`, but is not required to return the exact same token sequence as the previous Gumbel implementation.
     - FP64/fixed-point sampling is not added by this operator; `use_fp64=True` remains unsupported on NPU.
 
+## Cache source and JIT specialization
+
+Passing a source adds one masked load per valid vocabulary element to the prepare kernel. A unit last stride allows direct reads even when rows have padding. Otherwise the wrapper temporarily allocates a contiguous copy of `num_tokens * vocab_size` source elements.
+
+The prepare kernel specializes on source presence and pointer dtype. The source row stride is in `do_not_specialize`. The sampling kernel never receives the source. Its existing `PADDED_NUM_BLOCKS` specialization still depends on the vocabulary size.
+
 ## Test Cases
 
 The single-operator tests use the long-vocabulary inference shape `vocab_size=151936`, which is not divisible by either the 8192 coarse block or the 1024 fine block and therefore covers hierarchy-tail masking. Batch/token counts include `1`, `16`, and `64`, matching the operator's long-vocabulary performance validation range. Greedy and cache results are checked bit-exact. Random sampling cannot be validated by exact token equality against Gumbel-Max because the RNG consumption pattern is intentionally different; the tests instead cover deterministic replay, mixed greedy/random rows, exact single-support sampling across hierarchy boundaries, temperature-scaling equivalence, cache semantics, and an equal-mass finite-support distribution sanity check.
+
+The separate-source cases write two different sources into successive columns of the same cache. They cover scalar columns at vocabulary size 151936 and per-token columns at 8195 with FP16, BF16 and FP32 sources. Each step compares sampled IDs against a call with identical scores and columns and checks the entire cache, including previous writes, unmapped rows and padding.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_categorical_sample.py
