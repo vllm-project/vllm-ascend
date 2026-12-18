@@ -135,7 +135,7 @@ def test_patch_restored_after_compile_failure(monkeypatch, cache_dir):
     original = Compiler._get_compiled_gm
 
     def fail_compile(graph, example_inputs):
-        assert (Compiler._get_compiled_gm is not original) == (cache_dir is not None)
+        assert Compiler._get_compiled_gm is not original
         raise RuntimeError("compile failed")
 
     nge = MagicMock()
