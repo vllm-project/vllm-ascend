@@ -1,0 +1,6 @@
+pr: 26634
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp runs the first MTP draft MLP on selected request rows after
+      attention and uses TLA for supported BF16 row selection on Atlas A3.
