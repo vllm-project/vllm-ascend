@@ -70,13 +70,12 @@ def initialize_gdn_checkpoints(layer) -> None:
         and config.speculative_config is None
         and config.parallel_config.tensor_parallel_size == 1
         and config.parallel_config.prefill_context_parallel_size == 1
-        and layer.get_state_dtype()[1] == torch.bfloat16
         and layer.head_k_dim == layer.head_v_dim == 128
         and layer.num_v_heads == 32
         and layer.num_k_heads == 16
     ):
         layer._reuse_gdn_prefill = True
-        logger.info_once("Enabled A5 GDN prefill workspace reuse for BF16 checkpoint layers")
+        logger.info_once("Enabled A5 GDN prefill workspace reuse for checkpoint layers")
     layer._max_num_batched_tokens = config.scheduler_config.max_num_batched_tokens
     layer._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=layer.conv_kernel_size - 1)
 

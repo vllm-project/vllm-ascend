@@ -873,7 +873,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_decodes == attn_metadata.num_decode_tokens
             and fuse_recurrent
             and self._exports_checkpoints
-            and ssm_state.dtype == torch.bfloat16
+            and _fla_prefill_exports_checkpoints(_get_fla_gdn_prefill_op(), ssm_state.dtype)
             and a.dtype == b.dtype == torch.bfloat16
             and get_pcp_group().world_size == 1
             and attn_metadata.prefill_state_indices is not None

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A5 TP1 BF16 non-speculative GDN. No tensor retained across scheduler steps."""
+"""A5 TP1 non-speculative GDN. No tensor retained across scheduler steps."""
 
 import math
 
@@ -8,7 +8,7 @@ from vllm.logger import init_logger
 from vllm.triton_utils import triton
 
 from vllm_ascend.attention import gdn as g
-from vllm_ascend.ops.gdn_checkpoint import export_fla_checkpoint_states
+from vllm_ascend.ops.gdn_checkpoint import export_fla_checkpoint_states, export_fla_fp32_checkpoint
 from vllm_ascend.ops.triton.fused_gdn_gating import (
     fused_gdn_gating_kernel,
     get_vectorcore_num,
@@ -36,7 +36,8 @@ def _launch(fn, grid, count, *args, **opts):
 
 
 fla_prefill = g._get_fla_gdn_prefill_op()
-init_logger(__name__).info_once("Dispatching A5 GDN prefill with shared batch workspace")
+logger = init_logger(__name__)
+logger.info_once("Dispatching A5 GDN prefill with shared batch workspace")
 
 
 def _prepare_plan(metadata, decode_tokens):
@@ -133,6 +134,12 @@ def run_prefill(layer, metadata, mixed_qkv, b, a, out):
     gate, beta, initial_state = _prepare_inputs(metadata, state, prefill_a, prefill_b, layer.A_log, layer.dt_bias)
     chunk = metadata.non_spec_prefill_metadata.chunk
     checkpoint = metadata.checkpoint is not None
+    snapshot = None
+    snapshot_args = {}
+    if checkpoint and state.dtype == torch.float32:
+        snapshot = layer._ascend_checkpoint_workspace[: initial_state.shape[0]]
+        snapshot_args = dict(checkpoint_offsets=metadata.checkpoint.checkpoint_offsets, checkpoint_state=snapshot)
+    return_chunks = checkpoint and snapshot is None
     if chunk.keep_meta is None and q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
         res = fla_prefill(
             q,
@@ -153,10 +160,11 @@ def run_prefill(layer, metadata, mixed_qkv, b, a, out):
             allow_neg_eigval=False,
             disable_recompute=False,
             state_v_first=True,
-            **({"return_intermediate_states": True} if checkpoint else {}),
+            **({"return_intermediate_states": True} if return_chunks else snapshot_args),
         )
         prefill_output, last = res[:2]
-        snapshot = res[5] if checkpoint else None
+        if return_chunks:
+            snapshot = res[5]
     else:
         prefill_output, last, *states = g.DeviceOperator.fla_gdn_prefill(
             q=q.transpose(1, 2),
@@ -168,10 +176,24 @@ def run_prefill(layer, metadata, mixed_qkv, b, a, out):
             scale=128**-0.5,
             prebuilt_meta=chunk,
             fused_fwd=fla_prefill,
-            return_intermediate_states=checkpoint,
+            return_intermediate_states=return_chunks,
+            **snapshot_args,
         )
-        snapshot = states[0] if checkpoint else None
-    if not checkpoint or not _store_states(layer, metadata, raw, snapshot, last):
+        if return_chunks:
+            snapshot = states[0]
+    stored = False
+    if snapshot_args:
+        export_fla_fp32_checkpoint(layer, metadata, raw, snapshot, last)
+        logger.info_once(
+            "GDN prefill reuse with FLA snapshot, cache=%s initial=%s snapshot=%s final=%s",
+            state.dtype,
+            initial_state.dtype,
+            snapshot.dtype,
+            last.dtype,
+        )
+    elif return_chunks:
+        stored = _store_states(layer, metadata, raw, snapshot, last)
+    if not stored:
         g.scatter_ssm_states_(state, metadata.prefill_state_indices, last.to(state.dtype).contiguous())
     merged = (
         torch.cat((decode_output, prefill_output.squeeze(0)), dim=0) if decode_tokens else prefill_output.squeeze(0)
