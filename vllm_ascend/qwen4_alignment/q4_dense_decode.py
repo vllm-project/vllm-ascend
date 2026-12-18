@@ -1,11 +1,13 @@
 """Reuse the layer-independent dense GBSA inputs within a single captured decode forward."""
 
-from .state import decode_scope, _reported_capture
+from contextvars import ContextVar
 
 import torch
 from vllm.triton_utils import tl, triton
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
 
+decode_scope = ContextVar("qwen4_dense_decode_scope", default=None)
+_reported_capture = set()
 
 
 @triton.jit
