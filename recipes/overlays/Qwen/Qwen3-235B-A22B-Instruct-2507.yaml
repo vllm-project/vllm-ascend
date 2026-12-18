@@ -37,10 +37,6 @@ strategy_min_gpus:
     # strategy_min_gpus is the cluster total for this PD topology, not per host.
     pd_cluster: 48
 
-strategy_overrides:
-  single_node_tp:
-    tp: 16
-
 variants:
   ascend_w8a8_single:
     # Schema requires owner/name. This id is a Modelers.cn / internal mirror
@@ -51,8 +47,6 @@ variants:
     precision: int8
     label: W8A8 single-node TP16+EP (Ascend A3, Modelers mirror)
     vram_minimum_gb: 282
-    # Page baseline: prefer this variant over the PD-only variant / preset.
-    default: true
     description: >-
       One Atlas 800 A3 node (16 die) W8A8 with TP16 and expert parallelism.
       model_id is a Modelers.cn / internal mirror (not Hugging Face–public);
@@ -142,6 +136,7 @@ presets:
     label: A3 W8A8 single-node TP16+EP
     hardware: ascend_910c
     strategy: single_node_tp
+    tp: 16
     variants:
       - ascend_w8a8_single
     workload: Single-node W8A8 TP16+EP, 32768 context
