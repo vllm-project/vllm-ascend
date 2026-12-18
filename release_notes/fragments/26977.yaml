@@ -1,0 +1,9 @@
+pr: 26977
+entries:
+  - category: documentation
+    text: >-
+      The MiniMax-M3.1-Flash guide now shows how to deploy W4A4 weights
+      on three 950DT hosts and route requests to four Decode endpoints
+      with MindIE Motor Coordinator or the example proxy. It includes
+      Decode settings for 128K and 16K inputs and explains how to add a
+      Memcache pool with SSD caching.
