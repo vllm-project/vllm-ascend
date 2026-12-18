@@ -173,6 +173,20 @@ def test_a_restricted_row_keeps_its_routes_and_blocks_them_everywhere():
     assert routes.tolist() == routes_in
 
 
+# Eight experts whose fourth score is the boundary, with one route on the confident cutoff and one
+# resident on the weakest score the band still admits.
+EDGE_ROW = [0.90, 0.625, 0.60, 0.50, 0.375, 0.10, 0.10, 0.10]
+
+
+def test_the_band_edges_are_inclusive_at_the_exact_cutoffs():
+    """A route exactly at the confident cutoff stays, and a resident exactly at the band's floor stands in."""
+    # Expert 0 is resident and routed, 1 sits on the cutoff, 2 is replaceable, and resident 4 is
+    # the only stand-in the band admits.
+    scores, routes, expert_to_slot = hand_step([EDGE_ROW], [[0, 1, 2]], [0, 4])
+    assert substitute_with_resident_experts(scores, routes, expert_to_slot, 0.25) == 1
+    assert routes.tolist() == [[0, 1, 4]]
+
+
 def learned_router(**overrides):
     router = {"scoring_func": "sqrtsoftplus", "e_score_correction_bias": None, "tid2eid": None}
     return SimpleNamespace(**(router | overrides))
