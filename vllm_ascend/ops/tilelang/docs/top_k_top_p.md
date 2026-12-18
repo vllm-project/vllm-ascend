@@ -4,10 +4,9 @@
 
 - **Function**: Applies the sampling top-k and top-p mask to every row of the
   logits matrix in place of the sorted reference implementation. Filtered tokens
-  become `-inf` so the following softmax assigns them zero probability. Devices
-  that expose the `SUPPORT_TILELANG` capability and have TileLang installed
-  run this operator by default; every unsupported input keeps the existing
-  aclnn / PyTorch path.
+  become `-inf` so the following softmax assigns them zero probability.
+  Model Runner V2 samples outside the forward graph. Unsupported inputs
+  retain the aclnn or PyTorch fallback.
 - **Formula**: With `m = max_j x_j` and `w_i = exp(x_i - m)`:
     - top-k keeps `A_k = {i : x_i >= theta_k}`, where `theta_k` is the largest
       threshold with `|A_k| >= k`; boundary ties are all kept.
@@ -76,7 +75,7 @@
 ## Constraints
 
 - `vocab_size >= 64` and `vocab_size % 64 == 0`; `logits` must be contiguous on
-  the token axis (`stride(1) == 1`), while the row stride is free.
+  the token axis (`stride(1) == 1`) with a row stride of at least `vocab_size`.
 - `logits` must be FP32. The v2 sampler copies logits into a contiguous FP32
   buffer before applying top-k/top-p, so any other dtype would never be warmed;
   it returns `None` instead. `top_k` must be INT32 and `top_p` FP32. Any other
@@ -88,7 +87,7 @@
   `BD = min(8192, max(64, next_power_of_2(vocab_size)))`, the mask costs
   `vocab_size / 4` bytes of UB (`vocab_size / 64 * 4` UINT32 words), and the
   pipeline depth is capped at two stages. Vocabulary sizes that do not fit one
-  stage in UB are rejected before warmup, so the caller falls back instead of
+  stage in UB are rejected before compilation, so the caller falls back instead of
   compiling. Tie counts are packed into UINT16, so a chunk must not exceed
   65535 elements. Caching uses 768 bytes per chunk. Combined filtering
   also needs one FP32 bound per chunk, with the bound array rounded up
@@ -97,13 +96,19 @@
 - The runner calls `configure_top_k_top_p` once per worker device and vocabulary.
   The worker registers one wrapper with the shared JIT registry. Memory profiling
   may compile the combined mode first. Warmup compiles only the missing modes
-  before ACL Graph capture. An uncached mode during capture raises an error.
+  before ACL Graph capture. The lazy factory accepts only static arguments.
+  Warmup allocates no sampling tensors and launches no NPU kernels. The wrapper
+  requests host linking via TVM `Executable.jit()` when available. A module
+  loaded from disk needs no extra link. First use can still initialize device
+  state and allocate output storage. A cache miss during capture raises an error.
 - The wrapper binds the device and vocabulary. Its cache uses
   `(has_top_p, has_top_k)` for P-only, K-only and combined filtering. Batch size,
   row stride and per-row sampling values remain dynamic. A different vocabulary
   takes the existing fallback path.
-- `torch.compile`: the wrapper allocates the FP32 output itself, so the operator
-  works under FakeTensor tracing; the kernel body is opaque to Dynamo.
+- The `vllm_ascend::tilelang_top_k_top_p` custom op supplies a FakeTensor
+  implementation. Tracing leaves the real executor and tensor caches untouched.
+- Empty batches skip dispatch. Incompatible CANN dtypes use a private copy
+  with the PyTorch reference. A custom fill value preserves fully masked rows.
 
 ## Origin and Differences
 
@@ -124,11 +129,12 @@
 ## Test Cases
 
 ```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/model_executor/warmup/test_top_k_top_p_tilelang.py \
+    tests/ut/worker/v2/test_apply_top_k_top_p.py
 pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_top_k_top_p.py
 ```
 
-The module is guarded by
-`pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), ...)` and
+The single-card module requires Ascend 950, TileLang and `tile_kernels`. It
 compares against the aclnn operator this kernel replaces,
 `torch_npu.npu_top_k_top_p`, for FP32, vocabularies of 64, 320, 1024 and 32768 tokens, k-only,
 p-only and combined masks, extreme magnitudes, `-inf` rows and boundary ties.
@@ -152,7 +158,7 @@ if masked is None:
     masked = apply_top_k_top_p_pytorch(logits, top_k, top_p)
 ```
 
-The wrapper selects this path whenever the device exposes
-`SUPPORT_TILELANG` and TileLang is installed; a `None` return means the input
+The last non-pooling V2 pipeline stage needs registered sampling overrides,
+`SUPPORT_TILELANG`, TileLang and `tile_kernels`. A `None` return means the input
 does not fit the specialization, so the aclnn path (or the PyTorch reference)
 runs instead.
