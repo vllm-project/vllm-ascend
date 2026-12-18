@@ -1,0 +1,4 @@
+pr: 26995
+entries:
+  - category: bugfix
+    text: Decode KV pooling is no longer wrongly rejected when the HDK driver reports a build-suffixed version such as 26.1.0.b083; the .bNNN build number is no longer parsed as a PEP 440 beta pre-release that sorts before 26.1.0.
