@@ -184,9 +184,8 @@ def _table_identity(table):
                 table_ctime_ns=st.st_ctime_ns, table_sample_hash=_sample_hash(table))
 
 
-def _reusable(manifest, table, expected):
+def _reusable(saved, table, expected):
     try:
-        saved = json.loads(manifest.read_text())
         actual = _table_identity(table)
         return actual["file_bytes"] == expected["file_bytes"] and all(
             saved.get(k) == v for k, v in (expected | actual).items()
@@ -235,16 +234,18 @@ def prepare_artifact(model: str | Path, directory: str | Path, layers: dict[int,
         target = root / version
         manifest, table = target / "manifest.json", target / "table.bin"
         result = dict(manifest=str(manifest), artifact_version=version, table_paths=[str(table)])
-        if _reusable(manifest, table, meta):
-            logger.info("Reusing complete Engram SSD table: %s", table)
-            return result
+        try:
+            saved = json.loads(manifest.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+            # No readable commit record for this generation. Reclaim its table before the space check.
+            table.unlink(missing_ok=True)
+        else:
+            if _reusable(saved, table, meta):
+                logger.info("Reusing complete Engram SSD table: %s", table)
+                return result
         target.mkdir(exist_ok=True)
         tmp = target / "table.bin.incomplete"
         tmp.unlink(missing_ok=True)
-        # The manifest commits this generation. A crash between the two
-        # renames can leave a full-sized orphan on a single-table SSD.
-        if not manifest.exists():
-            table.unlink(missing_ok=True)
         if shutil.disk_usage(root).free < size + SPACE_MARGIN_BYTES:
             raise OSError(f"Insufficient SSD space in {root}: need {size + SPACE_MARGIN_BYTES} free bytes")
         logger.info("Preparing Engram SSD table from %s: %d bytes -> %s", model, size, table)

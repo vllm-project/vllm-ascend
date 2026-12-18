@@ -157,7 +157,8 @@ def test_explicit_same_size_wrong_pack_is_rejected(tmp_path):
         SSDManifest.load(result["manifest"], layout, [str(other)])
 
 
-def test_incomplete_manifest_recovers_with_one_table_budget(tmp_path, monkeypatch):
+@pytest.mark.parametrize("truncated_manifest", [False, True], ids=["missing", "truncated"])
+def test_incomplete_manifest_recovers_with_one_table_budget(tmp_path, monkeypatch, truncated_manifest):
     model = tmp_path / "model"
     codes, scales = make_checkpoint(model, "F8_E4M3")
     target = tmp_path / "ssd"
@@ -178,8 +179,11 @@ def test_incomplete_manifest_recovers_with_one_table_budget(tmp_path, monkeypatc
         fault.setattr(artifact.os, "replace", fail_manifest)
         with pytest.raises(OSError, match="interrupted manifest"):
             prepare_artifact(model, target, {1: len(codes)})
-    assert len(list(target.glob("*/table.bin"))) == 1
-    assert not list(target.glob("*/manifest.json"))
+    (table,) = target.glob("*/table.bin")
+    manifest = table.with_name("manifest.json")
+    assert not manifest.exists()
+    if truncated_manifest:
+        manifest.write_bytes(b'{"complete":')
 
     result = prepare_artifact(model, target, {1: len(codes)})
     table = Path(result["table_paths"][0])
@@ -188,3 +192,20 @@ def test_incomplete_manifest_recovers_with_one_table_budget(tmp_path, monkeypatc
     assert not rows[len(codes):].any()
     monkeypatch.setattr(artifact, "_write_table", lambda *args: pytest.fail("committed table was rebuilt"))
     assert prepare_artifact(model, target, {1: len(codes)}) == result
+
+
+def test_manifest_read_error_preserves_table(tmp_path, monkeypatch):
+    model, target = tmp_path / "model", tmp_path / "ssd"
+    make_checkpoint(model, "I8")
+    result = prepare_artifact(model, target, {1: 3})
+    table = Path(result["table_paths"][0])
+    inode = table.stat().st_ino
+
+    def deny_read(path, *args, **kwargs):
+        assert path == Path(result["manifest"])
+        raise PermissionError("manifest unreadable")
+
+    monkeypatch.setattr(Path, "read_text", deny_read)
+    with pytest.raises(PermissionError, match="manifest unreadable"):
+        prepare_artifact(model, target, {1: 3})
+    assert table.stat().st_ino == inode
