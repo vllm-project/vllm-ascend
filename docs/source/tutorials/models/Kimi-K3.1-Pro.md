@@ -2391,7 +2391,6 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --trust-remote-code \
         --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
         --enable-expert-parallel \
-        --enable-ep-weight-filter \
         --max-num-seqs 64 \
         --max-model-len 1048576 \
         --max-num-batched-tokens 12288 \
@@ -2406,8 +2405,6 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --tool-call-parser kimi_k3 \
         --mm-processor-cache-gb 0 \
         --mm-encoder-tp-mode data \
-        --skip-mm-profiling \
-        --no-mm-device-do-normalize \
         --enforce-eager \
         --additional-config '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
         --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
@@ -2504,7 +2501,6 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --prefill-context-parallel-size 1 \
         --pipeline-parallel-size 1 \
         --enable-expert-parallel \
-        --enable-ep-weight-filter \
         --safetensors-load-strategy lazy \
         --served-model-name kimi-k3.1-pro \
         --allowed-local-media-path / \
@@ -2522,8 +2518,6 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
         --tokenizer-mode kimi_k3 \
         --mm-processor-cache-gb 0 \
         --mm-encoder-tp-mode data \
-        --skip-mm-profiling \
-        --no-mm-device-do-normalize \
         --enable-auto-tool-choice \
         --reasoning-parser kimi_k3 \
         --tool-call-parser kimi_k3 \
