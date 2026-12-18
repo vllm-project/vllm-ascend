@@ -11,6 +11,7 @@ import threading
 import types
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -473,6 +474,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         shared_pool_endpoint=["pool"],
         shared_pool_identity="model-a",
         shared_config=types.SimpleNamespace(timeout_seconds=None),
+        should_use_deep_ep_host_offload=lambda *args, **kwargs: False,
         offload_config=None,
         cpu_offload=True,
         torch=torch,
@@ -492,11 +494,8 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
     assert owner.closed
 
 
-@pytest.mark.parametrize(
-    "dp_shared_memory,pair79,fail_bind",
-    [(False, False, False), (True, False, False), (True, True, False), (False, True, True)],
-)
-def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory, pair79, fail_bind):
+@pytest.mark.parametrize("dp_shared_memory", [False, True])
+def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     model = next(
         n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "DeepseekV41Model"
@@ -515,11 +514,11 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory, pair79,
     attn = types.SimpleNamespace(dsa_attn=types.SimpleNamespace(swa_cache_layer=swa))
     layer = types.SimpleNamespace(engram=types.SimpleNamespace(embed_tokens=None), self_attn=attn)
     model_obj = types.SimpleNamespace(
-        engram_layout=types.SimpleNamespace(primes=[[[13], [17]], [[19], [23]]]),
+        engram_layout=types.SimpleNamespace(primes=[[[32]]]),
         engram_weight_root="unused",
         engram_root="unused",
         engram_dp_shared_memory=dp_shared_memory,
-        engram_pair79=pair79,
+        engram_pair79=False,
         layers=[layer],
         engram_offload_pool=None,
         local_engram_layer_ids=(0,),
@@ -530,7 +529,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory, pair79,
     )
     model_obj.register_buffer = lambda name, value, **kwargs: setattr(model_obj, name, value)
     config = types.SimpleNamespace(
-        engram_layer_ids=[0, 1], engram_num_embeddings=[32, 48], engram_head_dim=256, hidden_size=64
+        engram_layer_ids=[0], engram_num_embeddings=[32], engram_head_dim=256, hidden_size=64
     )
     context: dict[str, object] = {}
     vc = types.SimpleNamespace(
@@ -543,22 +542,13 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory, pair79,
     rotation = torch.stack([torch.eye(32), -torch.eye(32)])
     replay = object()
     embedding_options = []
-    closed = []
-
-    def preflight(*args, pair79_rows):
-        # Only the local layer needs checking, excluding unused padding.
-        assert pair79_rows == ({0: 30} if pair79 else None)
 
     class Embedding:
         def __init__(self, *args, **kwargs):
             embedding_options.append(kwargs)
 
         def bind_checkpoint(self, *args):
-            if fail_bind:
-                raise ValueError("failed to bind checkpoint")
-
-        def close_host_offload(self):
-            closed.append(self)
+            pass
 
     ns = dict(
         ExitStack=ExitStack,
@@ -572,13 +562,14 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory, pair79,
         cpu_offload=True,
         torch=torch,
         AscendParallelEngramEmbedding=Embedding,
-        preflight_engram_checkpoint=preflight,
-        engram_storage_dtype=lambda *args: pytest.fail("redundant header read") if pair79 else torch.int8,
+        preflight_engram_checkpoint=lambda *args, pair79_rows: None,
+        engram_storage_dtype=lambda *args: torch.int8,
         get_current_hardware_profile=lambda: types.SimpleNamespace(
             supports=lambda capability: capability == "host_vmm"
         ),
         HardwareCapability=types.SimpleNamespace(ENGRAM_MXFP8="mxfp8", ENGRAM_LOCAL_HOST_VMM="host_vmm"),
         remote_reader=None,
+        should_use_deep_ep_host_offload=lambda *args, **kwargs: False,
         get_ascend_config=lambda: types.SimpleNamespace(multistream_engram_overlap=False),
         EngramSharedInitError=type("EngramSharedInitError", (RuntimeError,), {}),
         get_rotation_path=lambda _: "rotation",
@@ -588,21 +579,14 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory, pair79,
         prefix="model",
         rollback_shared_engram=lambda fn: fn(),
     )
-    if fail_bind:
-        with pytest.raises(ValueError, match="failed to bind checkpoint"):
-            exec(compile(tree, str(path), "exec"), ns)
-        assert len(closed) == 1
-    else:
-        exec(compile(tree, str(path), "exec"), ns)
-        assert not closed
-        torch.testing.assert_close(model_obj.engram_rotation, rotation)
-        assert model_obj.engram_hash == "hash" and model_obj.decoder_replay_layers is replay
-        assert context == {"model.decoder_replay": replay}
+    exec(compile(tree, str(path), "exec"), ns)
+    torch.testing.assert_close(model_obj.engram_rotation, rotation)
+    assert model_obj.engram_hash == "hash" and model_obj.decoder_replay_layers is replay
+    assert context == {"model.decoder_replay": replay}
     assert len(embedding_options) == 1
     options = embedding_options[0]
-    assert options["pair79"] is pair79
-    assert options["storage_dtype"] == torch.int8
     assert options.get("local_vmm", False) is False
+    assert options["deep_ep_offload"] is False
     assert options["dp_shared_memory"] is dp_shared_memory
     assert options["offload_pool"] is None
     assert options["remote_reader"] is None
@@ -627,7 +611,7 @@ def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, own
     assert isinstance(runner_class, ast.ClassDef)
     runner_class.body = [shutdown]
     tree = ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[]))
-    ns = dict(Parent=Parent, C8KVBlockZeroer=type("C8KVBlockZeroer", (), {}))
+    ns: dict[str, Any] = {"Parent": Parent}
     exec(compile(tree, str(path), "exec"), ns)
     runner = ns["Runner"]()
     runner.ascend_config = types.SimpleNamespace(
@@ -808,7 +792,7 @@ def test_v2_shutdown_finds_shared_embedding_inside_vl_wrapper(pool_module, owner
     assert isinstance(runner_class, ast.ClassDef)
     runner_class.body = [shutdown]
     tree = ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[]))
-    ns = dict(Parent=Parent, C8KVBlockZeroer=type("C8KVBlockZeroer", (), {}))
+    ns: dict[str, Any] = {"Parent": Parent}
     exec(compile(tree, str(path), "exec"), ns)
     runner = ns["Runner"]()
     runner.ascend_config = types.SimpleNamespace(

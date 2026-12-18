@@ -112,7 +112,9 @@ if TYPE_CHECKING:
 
 
 class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
-    """TP(+EDP) head shard with BF16, INT8/FP32 or native MXFP8/E8M0."""
+    """TP(+EDP) head shard with BF16, INT8/FP32, pair79 or native MXFP8/E8M0."""
+
+    _pair79 = False
 
     def __init__(
         self,
@@ -133,9 +135,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         dummy: bool = False,
         offload_pool: "EngramOffloadPool | None" = None,
         shared_pool_timeout: int | None = None,
+        deep_ep_offload: bool = False,
         pair79: bool = False,
     ) -> None:
-        self._pair79 = pair79
         if pair79:
             if (
                 not cpu_offload
@@ -148,6 +150,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 raise ValueError("pair79 requires a local registered host table and a real checkpoint")
             if dim != 256 or block_size != 32 or storage_dtype != torch.int8:
                 raise ValueError("pair79 requires INT8 rows of width 256 with group size 32")
+            self._pair79 = True
+        if deep_ep_offload and (
+            offload_pool is not None or local_vmm or remote_reader is not None or shared_pool_endpoint
+        ):
+            raise ValueError("DeepEP Engram offload cannot be combined with another host storage backend")
         if offload_pool is not None and (local_vmm or remote_reader is not None or shared_pool_endpoint):
             raise ValueError("MemFabric Engram cannot be combined with another host storage backend")
         if local_vmm and (remote_reader is not None or shared_pool_endpoint):
@@ -198,7 +205,15 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             raise ValueError(
                 "Ascend Engram requires all DP replicas to share the same node and shared-memory namespace"
             )
-        if offload_pool is not None:
+        if deep_ep_offload:
+            if not (cpu_offload and dp_shared_memory and group is not None and group.world_size > 1):
+                raise ValueError("DeepEP Engram offload needs a node-local CPU sharing group")
+            if storage_dtype != torch.float8_e4m3fn or block_size != 32:
+                raise ValueError("DeepEP Engram offload requires native MXFP8 with group-32 scales")
+            # Each rank loads its own checkpoint rows. DeepEP, not rank zero,
+            # publishes the shared host table after all shards have loaded.
+            self.dp_size = group.world_size
+        elif offload_pool is not None:
             self.dp_size = 1
         elif dp_shared_memory:
             if group is None or group.world_size <= 1:
@@ -228,7 +243,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         # A large EP group can outnumber the hash heads.  In that topology
         # head sharding would leave ranks idle, so the full flattened table is
         # split by rows and DeepEP supplies remote rows at lookup time.
-        self.edp_row_sharded = (
+        self.edp_row_sharded = deep_ep_offload or (
             self.dp_size > 1
             and self._edp_group is not None
             and not cpu_offload
@@ -263,12 +278,17 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             if offload_pool is not None
             else (self.vocab_start_idx, self.vocab_end_idx)
         )
+        tracked = False
+        if pair79:
+            from vllm_ascend.models.host_offload import register_host_offload_owner
+
+            # An allocation or a later pack can fail before the runner publishes the model.
+            tracked = register_host_offload_owner(self)
         weight, scales = self._allocate_weights()
         try:
             self.weight = nn.Parameter(weight, requires_grad=False)
             if pair79 and self._shared_group is None:
-                # A profiling forward may precede the loader. Dirty private
-                # pages could otherwise produce out-of-range dictionary indices.
+                # Private pages can contain stale data before the first checkpoint load.
                 weight.zero_()
             self.weight_scale_inv = nn.Parameter(scales, requires_grad=False) if scales is not None else None
             for param in (self.weight, self.weight_scale_inv):
@@ -287,7 +307,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             if cpu_offload and remote_reader is None:
                 logger.info(
                     "Engram table offloaded to %s host memory: %d rows x %d, %.2f GiB per rank",
-                    "VMM-mapped" if self.local_vmm else "registered",
+                    "DeepEP staging" if deep_ep_offload else ("VMM-mapped" if self.local_vmm else "registered"),
                     self.part_num_embeddings,
                     self.dim,
                     (
@@ -299,7 +319,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
             register_host_offload_storage(self)
         except BaseException:
-            if pair79 and self._codes_uva is not None:
+            if pair79 and not tracked:
                 rollback_shared_engram(self.close_host_offload)
             if self._shared_pool_client is not None:
                 if rollback_shared_engram(self._shared_pool_client.close):
@@ -310,7 +330,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         """Ascend storage setup is complete at load time and has no GPU peer table to finalize."""
 
     def _release_edp_source_storage(self) -> None:
-        """Drop the checkpoint staging tensor after DeepEP owns the HBM copy."""
+        """Drop the checkpoint staging tensor after DeepEP owns the data."""
         if not self.edp_row_sharded:
             raise RuntimeError("only row-sharded Engram tables can release source storage")
         close = getattr(self, "close_host_offload", None)
@@ -334,7 +354,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         codes_shape = (self.part_num_embeddings, self.dim)
         scales_shape = (self.part_num_embeddings, self.dim // self.block_size)
         device = torch.device("npu", torch.npu.current_device())
-        if getattr(self, "_pair79", False):
+        if self._pair79:
             from vllm_ascend.utils import enable_custom_op
 
             if not enable_custom_op() or not all(
@@ -343,9 +363,14 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 raise RuntimeError("pair79 requires the vllm-ascend custom operators built for Atlas A3")
             self._pair79_cores = int(torch.npu.get_device_properties(device).vector_core_num)
             self.register_buffer("_pair79_lut", pair79_dictionary(device), persistent=False)
-            self._codes_uva = self._allocate_host_table(
-                (self.part_num_embeddings, ROW_BYTES), torch.uint8, device, "_codes_uva"
-            )
+            try:
+                self._codes_uva = self._allocate_host_table(
+                    (self.part_num_embeddings, ROW_BYTES), torch.uint8, device, "_codes_uva"
+                )
+            except HostUvaBufferCleanupError as exc:
+                # Registration failed to unwind before the constructor returned a buffer.
+                self._codes_uva = exc.host_buffer
+                raise
             assert self._codes_uva.tensor is not None
             return self._codes_uva.tensor, None
         quantized = self.storage_dtype != torch.bfloat16
@@ -397,7 +422,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 raise
         dummy = getattr(self, "_dummy", False)
         scale_one = 127 if self.scale_dtype == torch.uint8 else 1.0
-        if not self.cpu_offload:
+        host_shard = self.cpu_offload and getattr(self, "edp_row_sharded", False)
+        if host_shard:
+            # Keep checkpoint shards pageable until EngramBuffer.write owns
+            # their contents. Never materialize a full code shard on the NPU.
+            device = torch.device("cpu")
+        if not self.cpu_offload or host_shard:
             # Use a byte view because NPU zero_ does not support FP8.
             codes_dtype = torch.uint8 if self.storage_dtype == torch.float8_e4m3fn else self.storage_dtype
             codes = torch.zeros(codes_shape, dtype=codes_dtype, device=device).view(self.storage_dtype)
@@ -510,7 +540,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 continue
             buffer.close()
             setattr(self, name, None)
-            if getattr(self, "_pair79", False):
+            if self._pair79:
                 self._buffers.pop("_pair79_lut", None)
                 self._buffers.pop("_codes_uva_ptrs", None)
             param = getattr(self, alias, None)
@@ -634,7 +664,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             source_start = max(start, 0)
             source_end = min(end, tensor.get_shape()[0])
             source_dtype = tensor.get_dtype()
-            if getattr(self, "_pair79", False):
+            if self._pair79:
                 with safe_open(root / index[scale_key], framework="pt", device="cpu") as sf:
                     scale = sf.get_slice(scale_key)
                     validate_pair79_source(tensor, scale, end)
@@ -778,7 +808,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 self.vocab_end_idx,
             )
             return
-        if getattr(self, "_pair79", False):
+        if self._pair79:
             if self._codes_uva is None or self._codes_uva.ptrs is None:
                 raise RuntimeError("pair79 host table has been released")
             torch.ops._C_ascend.engram_pair79_lookup(

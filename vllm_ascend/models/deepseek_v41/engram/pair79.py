@@ -18,7 +18,7 @@ def pair79_dictionary(device: torch.device) -> torch.Tensor:
 
 
 def validate_pair79_source(codes, scales, end: int) -> None:
-    """Check headers before registration and again on indexed checkpoint reload."""
+    """Check headers before registration and again when streaming the indexed shard."""
     shape = codes.get_shape()
     if codes.get_dtype() not in ("I8", "INT8") or len(shape) != 2 or shape[1] != 256 or shape[0] < end:
         raise ValueError(

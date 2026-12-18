@@ -276,14 +276,14 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
     else:
         assert layer.recoverssm_records is None
     assert layer.local_projection_size == 1024 // size
-    assert layer.use_pcp_head_sharding == (pcp_size > 1)
+    use_pcp_head_sharding = pcp_size > 1
     assert isinstance(layer.in_proj_qkvbfg_a, model_kda.PCPGlm5NextMergedColumnParallelLinear) == (
-        layer.use_pcp_head_sharding or input_proj_tp_size > 1
+        use_pcp_head_sharding or input_proj_tp_size > 1
     )
-    assert isinstance(layer.o_proj, model_kda.PCPRowParallelLinear) == layer.use_pcp_head_sharding
+    assert isinstance(layer.o_proj, model_kda.PCPRowParallelLinear) == use_pcp_head_sharding
     for name in ("f_b_proj", "g_b_proj", "conv1d"):
         projection = getattr(layer, name)
-        assert isinstance(projection, model_kda.PCPColumnParallelLinear) == layer.use_pcp_head_sharding
+        assert isinstance(projection, model_kda.PCPColumnParallelLinear) == use_pcp_head_sharding
         assert projection.weight.shape[0] == (3 if name == "conv1d" else 1) * 1024 // size
     projection_size = input_proj_tp_size if input_proj_tp_size > 1 else size
     assert layer.in_proj_qkvbfg_a.weight.shape[0] == 3 * 1024 // projection_size + 8 // projection_size + 2 * 128

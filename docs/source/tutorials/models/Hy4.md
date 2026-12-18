@@ -83,7 +83,6 @@ docker run \
     -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
     -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
     -v /etc/hixlep:/etc/hixlep:ro \
-    -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
     -v "$MODEL_DIR":/path/to/Hy4-FP8:ro \
     -v "$WORK_DIR":/workspace \
     -v /path/to/vllm-ascend:/path/to/vllm-ascend \
@@ -215,7 +214,6 @@ Run the following commands inside the prepared containers. Replace paths beginni
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
         --enable-chunked-prefill \
-        --no-async-scheduling \
         --seed 0 \
         --compilation-config '{
           "cudagraph_mode": "FULL_DECODE_ONLY"

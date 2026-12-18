@@ -68,13 +68,29 @@ class EngramOffloadConfig:
         return self
 
 
-def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
 
         vllm_config = get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
     kernel_config = getattr(vllm_config, "kernel_config", None)
-    return getattr(kernel_config, "moe_backend", None) == "deep_gemm_mega_moe"
+    return getattr(kernel_config, "moe_backend", None)
+
+
+def is_optimized_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    if moe_backend != "deep_gemm_mega_moe_opt":
+        return False
+    from vllm.platforms import current_platform
+
+    get_moe_backends = getattr(current_platform, "get_moe_backends", None)
+    return callable(get_moe_backends) and moe_backend in get_moe_backends()
+
+
+def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    return _get_requested_moe_backend(vllm_config) == "deep_gemm_mega_moe" or is_optimized_deepgemm_mega_moe_requested(
+        vllm_config
+    )
 
 
 def is_mega_moe_supported() -> bool:
@@ -595,6 +611,9 @@ def has_deepseek_v41_engram(vllm_config: VllmConfig) -> bool:
     )
 
 
+EngramHostEncoding = Literal["plain", "pair79"]
+
+
 def normalize_engram_config(vllm_config: VllmConfig) -> None:
     """Resolve the unified input before upstream Engram validation and hashing."""
     additional = getattr(vllm_config, "additional_config", None)
@@ -604,7 +623,11 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
     from vllm.config.engram import EngramConfig
 
     options = TypeAdapter(dict[str, Any]).validate_python(additional["engram_config"])
-    encoding = options.pop("host_encoding", "plain")
+    resolved = {name: value for name, value in additional.items() if name != "engram_config"}
+    if "host_encoding" in options:
+        encoding = TypeAdapter(EngramHostEncoding).validate_python(options.pop("host_encoding"))
+        if resolved.setdefault("engram_host_encoding", encoding) != encoding:
+            raise ValueError("Conflicting engram_host_encoding and engram_config.host_encoding")
     embedded = options.pop("embedded_pool", None)
     standalone = options.pop("standalone_pool", None)
     if sum(pool is not None for pool in (embedded, standalone, additional.get("shared_engram"))) > 1:
@@ -624,9 +647,6 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
             raise ValueError("standalone_pool backend must match the detected device")
         pool = TypeAdapter(SharedEngramConfig).validate_python(owner)
 
-    resolved = {name: value for name, value in additional.items() if name != "engram_config"}
-    if encoding != "plain":
-        resolved["engram_host_encoding"] = TypeAdapter(Literal["plain", "pair79"]).validate_python(encoding)
     if pool is not None:
         resolved["shared_engram"] = dataclasses.asdict(pool)
     vllm_config.engram_config = engram
@@ -777,7 +797,8 @@ class AscendConfig:
                     "bubble_threshold": 5.0,
                     "long_req_block_threshold": 700,
                     "dynamic_max_step": 256
-                }
+                },
+                "decoder_append_prefill_enable": false
             },
             "sparse_kv_offload_config": {
                 "enabled": false,
@@ -811,7 +832,7 @@ class AscendConfig:
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
-    engram_host_encoding: Literal["plain", "pair79"] = "plain"
+    engram_host_encoding: EngramHostEncoding = "plain"
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -878,10 +899,8 @@ class AscendConfig:
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
-    # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
-    operator_timeout_ms: int = 0
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
-    npu_op_timeout_seconds: int = 60
+    npu_op_timeout_seconds: int = Field(default=60, ge=1)
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -967,10 +986,13 @@ class AscendConfig:
         if self.engram_host_encoding == "pair79":
             if get_ascend_device_type() != AscendDeviceType.A3 or not has_deepseek_v41_engram(vc):
                 raise ValueError("pair79 requires DeepSeek V4.1 Engram on Atlas A3")
-            if shared_config is not None or not engram_config or not engram_config.cpu_offload:
+            if shared_config is not None or engram_config is None or not engram_config.cpu_offload:
                 raise ValueError("pair79 requires local Engram cpu_offload without a pool")
             if vc.model_config.enable_sleep_mode or vc.load_config.load_format not in ("auto", "safetensors"):
                 raise ValueError("pair79 requires indexed safetensors and does not support sleep mode")
+            # Transfer engines can write weights without going through validate_weight_reload().
+            if vc.weight_transfer_config is not None:
+                raise ValueError("pair79 does not support online weight transfer")
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")
@@ -1280,11 +1302,6 @@ class AscendConfig:
             # during graph warmup when enable_npugraph_ex is False.
             self.ascend_compilation_config.enable_npugraph_ex = False
 
-        # Reject 0 because HCCL treats it as no timeout.
-        if vc.parallel_config.enable_fault_tolerance and self.npu_op_timeout_seconds < 1:
-            raise ValueError(
-                f"npu_op_timeout_seconds must be an integer of at least 1 second, got {self.npu_op_timeout_seconds}"
-            )
         if vc.parallel_config.enable_fault_tolerance and is_950():
             logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
         return self
@@ -2053,6 +2070,7 @@ class SchedulerConfig:
 
     enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
+    decoder_append_prefill_enable: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)
@@ -2245,6 +2263,10 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
 
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
+    from vllm_ascend.platform import apply_ascend_breakable_cudagraph_allowlist
+
+    apply_ascend_breakable_cudagraph_allowlist()
+
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
     offload_options = additional_config.get("expert_offload_config")
     if "dspark_expert_pool" in additional_config or (

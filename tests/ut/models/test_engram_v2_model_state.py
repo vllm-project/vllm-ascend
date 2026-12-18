@@ -17,7 +17,6 @@ from vllm_ascend.device import device_config
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.ops.triton import engram_lookback
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture
@@ -88,6 +87,73 @@ def make_model():
     return model
 
 
+@pytest.mark.parametrize("mode", ["supported", "not_implemented", "legacy_host", "legacy_hbm"])
+def test_engram_deep_ep_host_storage(monkeypatch, mode):
+    from vllm_ascend.models.deepseek_v41.engram.edp_buffer import EngramEpdBuffer
+
+    host = mode != "legacy_hbm"
+    group = SimpleNamespace(world_size=8, device_group=object())
+    tables = [
+        SimpleNamespace(
+            _engram_dp_group=group,
+            n_hash_cols=24,
+            dim=256,
+            storage_dtype=torch.float8_e4m3fn,
+            cpu_offload=host,
+            part_num_embeddings=32,
+            weight=torch.zeros(32, 256, dtype=torch.float8_e4m3fn),
+            _release_edp_source_storage=Mock(),
+        )
+        for _ in range(2)
+    ]
+    allocator = Mock()
+    allocator.get_storage_size_hint.return_value = (4096, 16384)
+    allocator.get_theoretical_config.return_value = (1, 2, False)
+    monkeypatch.setitem(
+        sys.modules, "deep_ep", SimpleNamespace(EngramBuffer=allocator, get_physical_domain_size=lambda _: (1, 8))
+    )
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0, synchronize=Mock()), raising=False)
+    device = torch.device
+    monkeypatch.setattr(torch, "device", lambda kind, *_: device("meta" if kind == "npu" else kind))
+    gather = Mock(return_value=[object(), object()])
+    monkeypatch.setattr(EngramEpdBuffer, "_gather_scales", gather)
+    if mode in ("not_implemented", "legacy_host"):
+        allocator.side_effect = (
+            NotImplementedError
+            if mode == "not_implemented"
+            else TypeError("__init__() got an unexpected keyword argument 'use_cpu_rdma_storage'")
+        )
+        with pytest.raises(RuntimeError, match="use_cpu_rdma_storage=True"):
+            EngramEpdBuffer(tables, max_tokens=16)
+        gather.assert_not_called()
+        for table in tables:
+            table._release_edp_source_storage.assert_not_called()
+        return
+    if mode == "legacy_hbm":
+        runtime = Mock()
+        allocator.side_effect = [
+            TypeError("__init__() got an unexpected keyword argument 'use_cpu_rdma_storage'"),
+            runtime,
+        ]
+        buf = EngramEpdBuffer(tables, max_tokens=16)
+        assert allocator.call_count == 2
+        assert "use_cpu_rdma_storage" not in allocator.call_args.kwargs
+        buf.close()
+        runtime.destroy.assert_called_once_with()
+        return
+
+    buf = EngramEpdBuffer(tables, max_tokens=16)
+    assert allocator.call_args.kwargs["use_cpu_rdma_storage"] is True
+    gather.assert_called_once_with(device("meta"))
+    write = allocator.return_value.write.call_args
+    assert write.kwargs["sfs"] is gather.return_value
+    for shard, table in zip(write.args[0], tables, strict=True):
+        assert shard.data_ptr() == table.weight.data_ptr()
+        table._release_edp_source_storage.assert_called_once_with()
+    buf.close()
+    allocator.return_value.destroy.assert_called_once_with()
+
+
 def test_engram_rejects_multiple_scaleup_domains_before_buffer_allocation(monkeypatch):
     from vllm_ascend.models.deepseek_v41.engram.edp_buffer import EngramEpdBuffer
 
@@ -108,28 +174,60 @@ def test_engram_rejects_multiple_scaleup_domains_before_buffer_allocation(monkey
     allocator.assert_not_called()
 
 
-@pytest.mark.parametrize("is_checkpoint_format", [True, False])
-def test_hbm_engram_rejects_weight_reload_before_consuming_weights(is_checkpoint_format):
+@pytest.mark.parametrize("encoding,is_checkpoint_format", [("plain", True), ("plain", False), ("pair79", True)])
+def test_engram_rejects_unsafe_weight_reload_before_consuming_weights(monkeypatch, encoding, is_checkpoint_format):
+    from vllm.config import CompilationMode
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
-    model = make_model()
-    model.validate_weight_reload()
-    model._engram_edp_buffer = object()
-    checkpoint = Mock()
-    reload_args = dict(weights_iterator=checkpoint, weights_path=None, is_checkpoint_format=is_checkpoint_format)
-    if vllm_version_is("0.34.0"):
-        from vllm_ascend.worker.worker import NPUWorker
-
-        worker = NPUWorker.__new__(NPUWorker)
-        worker.model_runner = Mock()
-        worker.model_runner.get_model.return_value = model
-        with pytest.raises(RuntimeError, match="Cross-DP HBM Engram does not support weight reload"):
-            worker.reload_weights(**reload_args)
-        worker.model_runner.reload_weights.assert_not_called()
-    else:
-        with pytest.raises(RuntimeError, match="Cross-DP HBM Engram does not support weight reload"):
-            reload_weights(SimpleNamespace(), model, **reload_args)
-    assert not checkpoint.mock_calls
+    # A PP stage with no local Engram rows must still reject a pair79 reload
+    # before it replaces dense weights while other stages keep the old table.
+    hf = SimpleNamespace(
+        num_hidden_layers=3,
+        vocab_size=8,
+        hc_mult=1,
+        engram_layer_ids=[0],
+        index_topk=1,
+        compress_ratios=[0, 0, 0],
+        kv_source_layer_ids=[],
+        index_source_layer_ids=[],
+        candidate_source_layer_id=0,
+        candidate_topk_blocks=1,
+        candidate_block_size=1,
+    )
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf, model="original"),
+        engram_config=SimpleNamespace(cpu_offload=True, dp_shared_memory=False),
+        parallel_config=SimpleNamespace(
+            use_sequence_parallel_moe=False, use_ubatching=False, tensor_parallel_size=1, pipeline_parallel_size=3
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=1),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=0, mode=CompilationMode.NONE),
+        quant_config=None,
+        speculative_config=None,
+        additional_config={},
+        cache_config=None,
+    )
+    config = ascend_config.AscendConfig(
+        engram_host_encoding=encoding, sparse_kv_offload_config=SimpleNamespace(enabled=False)
+    )
+    monkeypatch.setattr(model_mod, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(model_mod, "current_platform", SimpleNamespace(device_type="cpu"))
+    monkeypatch.setattr(model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False))
+    layers = torch.nn.ModuleList([model_mod.PPMissingLayer(), torch.nn.Identity(), model_mod.PPMissingLayer()])
+    monkeypatch.setattr(model_mod, "make_layers", lambda *args, **kwargs: (1, 2, layers))
+    monkeypatch.setattr(model_mod, "make_pp_cache_transport", lambda *args: None)
+    monkeypatch.setattr(model_mod, "select_moe_comm_method", lambda *args: model_mod.MoECommType.MC2)
+    model = model_mod.DeepseekV41Model(vllm_config=vc)
+    if encoding == "plain":
+        model.validate_weight_reload()
+        model._engram_edp_buffer = object()
+    checkpoint = iter([("unused", torch.empty(0))])
+    reason = "pair79" if encoding == "pair79" else "Cross-DP Engram"
+    with pytest.raises(RuntimeError, match=f"{reason} does not support weight reload"):
+        reload_weights(
+            vc, model, weights_iterator=checkpoint, weights_path=None, is_checkpoint_format=is_checkpoint_format
+        )
+    assert next(checkpoint)[0] == "unused"
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
