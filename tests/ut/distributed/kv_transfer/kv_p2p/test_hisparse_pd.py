@@ -53,13 +53,20 @@ QSA_CONFIG = NS(
 )
 
 
+@pytest.mark.parametrize("decode_pp", [1, 2])
 @pytest.mark.parametrize("stage_layers", [("layer0",), ("layer1",)])
-def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
+def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers, decode_pp):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size, worker.pcp_size, worker.pp_size, worker.dcp_size = 1, 8, 2, 1
     worker._layer_indices = dict.fromkeys(stage_layers, 0)
     pp = NS(hisparse_host_layers=("layer0", "layer1"), layer_names=("layer0", "layer1"))
     remote = NS(tp_size=8, pcp_size=1, pp_size=1, dcp_size=1, metadata_by_pp_rank={0: pp})
+    if decode_pp == 2:
+        remote.pp_size = 2
+        remote.metadata_by_pp_rank = {
+            i: NS(hisparse_host_layers=(name,), layer_names=(name,))
+            for i, name in enumerate(("layer0", "layer1"))
+        }
     monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
     assert worker._get_remote_metadata({}) is remote
     worker._layer_indices = {"unknown": 0}

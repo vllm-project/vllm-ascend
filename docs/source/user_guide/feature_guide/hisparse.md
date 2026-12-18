@@ -365,3 +365,19 @@ For whole-block caching in a single Prefill/Decode instance, use the following s
 
 To fall back to local computation after an external load fails, set
 `kv_load_failure_policy=recompute` in `--kv-transfer-config`.
+
+### Decode pipeline stages
+
+The Ascend adapter on verified vLLM main supports stage-local HiSparse Host
+pools. Set `--pipeline-parallel-size` on the Decode instance together with the
+HiSparse and PD connector configuration above. Each participating stage must
+have a nonempty sparse Host cache. `host_pool_gib` budgets each stage separately;
+the scheduler admits Host block IDs against the smallest stage capacity, while
+workers retain their own layer offsets, strides and allocations. Unequal stage
+capacities do not require transferring or aliasing another stage's Host pool.
+
+The existing worker aggregation tracks PD completion across the whole Decode
+world. A request can become ready only after every required worker has reported
+its receive result; local HiSparse restores also retain the all-worker completion
+counts before releasing device pages. Prefill and Decode partitions may differ;
+transfer layers are matched by global layer identity.
