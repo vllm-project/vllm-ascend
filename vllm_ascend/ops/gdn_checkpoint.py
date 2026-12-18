@@ -26,20 +26,26 @@ def _supports_checkpoint_boundary_policy(config) -> bool:
     return spec is None or bool(getattr(config, "num_hash_lookahead_tokens", 0)) or not spec.use_eagle_block_drop()
 
 
-def _checkpoint_alignment(layer) -> int:
-    # Only advertise sub-64 boundaries when every prefill can export a
-    # CHUNK32 snapshot. The Triton fallback must retain its 64-token grid.
-    config = layer.vllm_config
-    if (
-        getattr(config.cache_config, "prefix_match_unit", None) != 32
-        or config.speculative_config is not None
-        or not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-        or not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
+def _supports_chunk32_export(layer) -> bool:
+    profile = get_current_hardware_profile()
+    if not (
+        profile.supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+        and profile.supports(HardwareCapability.FLA_GDN_PREFILL)
     ):
-        return GDN_CHECKPOINT_ALIGNMENT
+        return False
     from vllm_ascend.attention.gdn import _fla_prefill_exports_checkpoints, _get_fla_gdn_prefill_op
 
-    if _fla_prefill_exports_checkpoints(_get_fla_gdn_prefill_op(), layer.get_state_dtype()[1]):
+    return _fla_prefill_exports_checkpoints(_get_fla_gdn_prefill_op(), layer.get_state_dtype()[1])
+
+
+def _checkpoint_alignment(layer) -> int:
+    # Only PMU32 needs sub-64 boundaries. Workspace reuse does not change this grid.
+    config = layer.vllm_config
+    if (
+        getattr(config.cache_config, "prefix_match_unit", None) == 32
+        and config.speculative_config is None
+        and _supports_chunk32_export(layer)
+    ):
         return 32
     return GDN_CHECKPOINT_ALIGNMENT
 
@@ -76,13 +82,14 @@ def initialize_gdn_checkpoints(layer) -> None:
 
     if (
         envs.VLLM_ASCEND_GDN_PREFILL_REUSE
-        and layer._checkpoint_alignment == 32
+        and config.cache_config.enable_prefix_caching
         and config.speculative_config is None
         and config.parallel_config.tensor_parallel_size == 1
         and config.parallel_config.prefill_context_parallel_size == 1
         and layer.head_k_dim == layer.head_v_dim == 128
         and layer.num_v_heads == 32
         and layer.num_k_heads == 16
+        and _supports_chunk32_export(layer)
     ):
         layer._reuse_gdn_prefill = True
         logger.info_once("Enabled A5 GDN prefill workspace reuse for checkpoint layers")
