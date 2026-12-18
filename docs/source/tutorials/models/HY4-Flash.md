@@ -369,7 +369,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 
     **Coordinator**
 
-    PD disaggregation uses the MindIE Motor coordinator to route requests and to connect the Prefill and Decode DP groups. Install the coordinator as described in [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md). Save the following as `run_coordinator.sh`:
+    PD disaggregation uses the MindIE Motor coordinator to route requests across the Prefill and Decode DP groups. Install the coordinator as described in [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md). Save the following as `run_coordinator.sh`:
 
     ```bash
     #!/usr/bin/env bash
