@@ -97,18 +97,19 @@ class PreemptOffloadWorker:
         self.num_gpu_blocks = self.kv_cache_config.num_blocks
         self.block_size_scale = {}
 
-        scheduler_gpu_kv_cache_tensors = []
-        for t in self.kv_cache_config.kv_cache_tensors:
-            if get_kv_cache_tensor_layers(t):
-                scheduler_gpu_kv_cache_tensors.append(t)
-        scheduler_gpu_total_bytes = sum(t.size for t in scheduler_gpu_kv_cache_tensors)
         if self.cpu_capacity_bytes is None:
             scheduler_num_cpu_blocks = max(1, int(self.offload_host_memory_ratio * self.num_gpu_blocks))
-        else:
-            scheduler_num_cpu_blocks = max(
-                1,
-                self.num_gpu_blocks * self.cpu_capacity_bytes // scheduler_gpu_total_bytes,
+        elif vllm_version_is("0.35.0"):
+            scheduler_gpu_total_bytes = sum(
+                t.size for t in self.kv_cache_config.kv_cache_tensors if get_kv_cache_tensor_layers(t)
             )
+            scheduler_num_cpu_blocks = max(
+                1, self.num_gpu_blocks * self.cpu_capacity_bytes // scheduler_gpu_total_bytes
+            )
+        else:
+            from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+
+            scheduler_num_cpu_blocks = num_offload_blocks(self.kv_cache_config, self.cpu_capacity_bytes)
 
         mamba_layers: dict[str, MambaSpec] = {}
         for group in self.kv_cache_config.kv_cache_groups:
@@ -197,13 +198,12 @@ class PreemptOffloadWorker:
         else:
             self.num_cpu_blocks = max(1, self.cpu_capacity_bytes // total_bytes_per_block)
         if self.num_cpu_blocks != scheduler_num_cpu_blocks:
-            self.num_cpu_blocks = scheduler_num_cpu_blocks
             logger.warning(
-                "PreemptOffloadScheduler has different num_blocks: %d,"
-                "worker-side num_block is set to %d to align with scheduler.",
-                scheduler_num_cpu_blocks,
+                "PreemptOffloadWorker computed %d CPU blocks, adjusting to %d to align with the scheduler.",
+                self.num_cpu_blocks,
                 scheduler_num_cpu_blocks,
             )
+            self.num_cpu_blocks = scheduler_num_cpu_blocks
 
         self.gpu_kv_caches = unique_gpu_caches
         self.cpu_kv_caches = {}
@@ -235,7 +235,7 @@ class PreemptOffloadWorker:
             return False
         if spec.mamba_type == MambaAttentionBackendEnum.SHORT_CONV:
             return True
-        if (vllm_version_is("0.34.0") and spec.mamba_type == MambaAttentionBackendEnum.MAMBA1) or spec.mamba_type in (
+        if spec.mamba_type in (
             MambaAttentionBackendEnum.MAMBA2,
             MambaAttentionBackendEnum.GDN_ATTN,
         ):
