@@ -1,12 +1,20 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 import vllm.model_executor.utils as vllm_model_executor_utils
 from torch.utils._python_dispatch import TorchDispatchMode
+from vllm.distributed.weight_transfer.base import ParamMeta
+from vllm.model_executor.model_loader.reload import load_planned, plan_loads
+from vllm.model_executor.model_loader.reload.direct import (
+    begin_direct_reload,
+    finish_direct_reload,
+    record_checkpoint_layout,
+)
 
 import vllm_ascend.attention.attention_c8_mxfp as mxfp_kv_cache
-from tests.ut.base import TestBase, requires_vllm_byte_container_copy
+from tests.ut.base import TestBase
 from vllm_ascend.attention.attention_c8_mxfp import (
     MXFP8_GROUP_SIZE,
     fill_mxfp_v_scale_cache,
@@ -435,7 +443,6 @@ class TestQuantWeightLoader(TestBase):
         self.assertEqual(mock_copy.call_args.args[0].data_ptr(), param_vec.data.data_ptr())
         self.assertTrue(torch.equal(param_vec, torch.arange(8, dtype=torch.uint8)))
 
-    @requires_vllm_byte_container_copy("float8_e8m0fnu")
     def test_quant_weight_loader_preserves_e8m0_bytes(self):
         # Multi-element column vector covering all 256 E8M0 encodings.
         raw = torch.arange(256, dtype=torch.uint8)
@@ -475,3 +482,37 @@ class TestQuantWeightLoader(TestBase):
         ):
             method.process_weights_after_loading(layer)
         self.assertTrue(torch.equal(layer.v_cache_scale_float_reciprocal, torch.full((8,), 0.5, dtype=torch.bfloat16)))
+
+
+@pytest.mark.parametrize("shape, local_width", [((), 1), ((256,), 256), ((512, 1), 256)])
+def test_c8_e8m0_load_plan_reuses_direct_copies(monkeypatch, shape, local_width):
+    class ScaleLayer(torch.nn.Module):
+        def load_weights(self, weights):
+            for name, weight in weights:
+                assert name == "v_cache_scale"
+                self.v_cache_scale.weight_loader(self.v_cache_scale, weight)
+            return {"v_cache_scale"}
+
+    module = "vllm_ascend.quantization.methods.kv_cache.mxfp_c8"
+    monkeypatch.setattr(f"{module}.get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(f"{module}.get_tensor_model_parallel_world_size", lambda: 2)
+    layer = ScaleLayer()
+    layer.num_kv_heads = 1
+    layer.head_size_v = local_width
+    AscendC8MXFPKVCacheAttentionMethod({}, prefix="attn").create_weights(layer)
+    record_checkpoint_layout(layer)
+    config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16)
+    meta = ParamMeta("v_cache_scale", torch.float8_e8m0fnu, shape)
+    plan = None
+    for offset in (128, 129):
+        begin_direct_reload(layer)
+        if plan is None:
+            plan = plan_loads(layer, [meta])
+            # A fallback also copies correct bytes but would fetch the full scale on every rank.
+            assert plan.get_dest(meta.name)
+        raw = torch.zeros(shape, dtype=torch.uint8)
+        expected = (torch.arange(local_width) + offset).to(torch.uint8)
+        raw.reshape(-1)[-local_width:] = expected
+        load_planned(layer, plan, [(meta.name, raw.view(meta.dtype))])
+        finish_direct_reload(layer, config, torch.device("cpu"))
+        assert torch.equal(layer.v_cache_scale, expected)

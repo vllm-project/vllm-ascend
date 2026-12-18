@@ -6,7 +6,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.parameter import BlockQuantScaleParameter
 
-from tests.ut.base import TestBase, requires_vllm_byte_container_copy
+from tests.ut.base import TestBase
 from vllm_ascend.quantization.method_adapters import (
     AscendFusedMoEMethod,
     AscendKVCacheMethod,
@@ -93,7 +93,6 @@ def test_mx_scale_weight_loader_delegates_to_copy_weight():
     weight_loader.assert_not_called()
 
 
-@requires_vllm_byte_container_copy("float8_e8m0fnu")
 def test_mx_scale_weight_loader_preserves_e8m0_bytes():
     weight_loader = MagicMock()
     loader = _make_mx_scale_weight_loader(

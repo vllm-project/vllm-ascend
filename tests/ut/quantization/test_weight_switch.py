@@ -8,7 +8,6 @@ import pytest
 import torch
 import vllm.model_executor.utils as vllm_model_executor_utils
 
-from tests.ut.base import requires_vllm_byte_container_copy
 from vllm_ascend.weight_switch import (
     OProjectionMode,
     ParallelOProjection,
@@ -174,16 +173,8 @@ def test_prepare_layer_for_parallel_weight_load_delegates_to_copy_weight() -> No
     assert torch.equal(layer.weight_scale, full_scales[:, 2:4])
 
 
-@pytest.mark.parametrize(
-    "dtype_name",
-    [
-        pytest.param("float8_e8m0fnu", marks=requires_vllm_byte_container_copy("float8_e8m0fnu")),
-        pytest.param("float4_e2m1fn_x2", marks=requires_vllm_byte_container_copy("float4_e2m1fn_x2")),
-    ],
-)
-def test_prepare_layer_for_parallel_weight_load_preserves_byte_container_bytes(dtype_name: str) -> None:
-    src_dtype = getattr(torch, dtype_name)
-
+@pytest.mark.parametrize("src_dtype", [torch.float8_e8m0fnu, torch.float4_e2m1fn_x2])
+def test_prepare_layer_for_parallel_weight_load_preserves_byte_container_bytes(src_dtype: torch.dtype) -> None:
     class _LoadLayer(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()

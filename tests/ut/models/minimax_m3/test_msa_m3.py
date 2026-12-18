@@ -21,7 +21,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import local_visible_lengths
-from tests.ut.base import requires_vllm_byte_container_copy
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
@@ -2170,10 +2169,10 @@ def test_minimax_m3_weight_loaders_delegate_to_copy_weight(monkeypatch, packed: 
     assert torch.equal(param, expected)
 
 
-@requires_vllm_byte_container_copy("float8_e8m0fnu")
 @pytest.mark.parametrize("packed", [False, True])
-def test_minimax_m3_weight_loaders_preserve_e8m0_bytes(monkeypatch, packed: bool) -> None:
-    tp, rank = 2, 1
+@pytest.mark.parametrize("rank", [0, 1])
+def test_minimax_m3_weight_loaders_preserve_e8m0_bytes(monkeypatch, packed: bool, rank: int) -> None:
+    tp = 2
     monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setattr(msa_m3_module, "get_parallel_op", lambda *args: (None, None, None))
     monkeypatch.setattr(
@@ -2182,19 +2181,20 @@ def test_minimax_m3_weight_loaders_preserve_e8m0_bytes(monkeypatch, packed: bool
     if packed:
         layer = msa_m3_module.AscendMiniMaxM3QKVParallelLinearWithIndexer(8, 4, 8, 4, 4, 4, replicate_index_query=True)
         shard_ids = layer.shard_ids
-        parts = [
-            (torch.arange(n * 16, dtype=torch.int64) + idx * 37).remainder(256).to(torch.uint8).reshape(n, 16)
-            for idx, n in enumerate((32, 16, 16, 16, 4))
-        ]
-        local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:]
+        rows = (32, 16, 16, 16, 4)
     else:
         layer = AscendMiniMaxM3IndexerLinear(8, 4, 4, replicate_index_query=True)
         shard_ids = ("index_q", "index_k")
-        parts = [
-            (torch.arange(n * 16, dtype=torch.int64) + idx * 37).remainder(256).to(torch.uint8).reshape(n, 16)
-            for idx, n in enumerate((16, 4))
-        ]
-        local = parts
+        rows = (16, 4)
+    # Each Q shard covers all 256 bytes without repeating at the TP boundary.
+    width = 17
+    parts = [(torch.arange(n * width) + i).to(torch.uint8).reshape(n, width) for i, n in enumerate(rows)]
+    local = parts
+    if packed:
+        for part in parts[:3]:
+            first, second = part.chunk(tp)
+            assert not torch.equal(first, second)
+        local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:]
     layer.tp_size, layer.tp_rank = tp, rank
     expected = torch.cat(local)
     param = torch.nn.Parameter(torch.empty_like(expected), requires_grad=False)

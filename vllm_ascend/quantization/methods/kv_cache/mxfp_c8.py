@@ -7,8 +7,9 @@ from ..base import AscendAttentionScheme
 
 
 def _quant_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor):
+    # LoadPlan traces reshape/view with explicit shapes, but falls back on reshape_as/view_as.
     if param.numel() == 1 and loaded_weight.numel() == 1:
-        copy_weight_(param.data, loaded_weight.reshape_as(param))
+        copy_weight_(param.data, loaded_weight.reshape(param.shape))
     else:
         # ModelSlim exports the per-channel V cache scale as a column vector
         # ([hidden, 1]); flatten it first. The loader delivers the FULL-width
@@ -46,7 +47,7 @@ def _quant_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor):
             f"{get_tensor_model_parallel_world_size()}, TP rank "
             f"{get_tensor_model_parallel_rank()})."
         )
-        copy_weight_(param.data, loaded_weight.view_as(param))
+        copy_weight_(param.data, loaded_weight.view(param.shape))
 
 
 def normalize_mxfp_v_scale(raw: torch.Tensor) -> None:
