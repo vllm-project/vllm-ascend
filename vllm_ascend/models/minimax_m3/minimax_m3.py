@@ -1455,6 +1455,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         input_is_sequence_parallel: bool = False,
+        prev_layer_aux: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Track layout explicitly: for a one-token batch the padded SP shard
         # and full input can have the same shape.
@@ -1475,6 +1476,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             residual = sp_all_gather(residual)[:full_num_tokens]
             input_is_sequence_parallel = False
         # Self Attention
+        qkv = None
         if hasattr(self.self_attn, "agmm_modules") and input_is_sequence_parallel and residual is not None:
             qkv, residual = torch.ops.vllm.agmm_with_residual(
                 hidden_states,
@@ -1483,13 +1485,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self.self_attn.layer_name,
                 self.self_attn.qkv_proj.output_size_per_partition,
             )
+        elif residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+
+        # Both input norm paths return the previous layer's residual sum before normalization.
+        if prev_layer_aux is not None:
+            prev_layer_aux.append(sp_all_gather(residual)[:full_num_tokens])
+
+        if qkv is not None:
             hidden_states = self.self_attn(positions, hidden_states, precomputed_qkv=qkv)
         else:
-            if residual is None:
-                residual = hidden_states
-                hidden_states = self.input_layernorm(hidden_states)
-            else:
-                hidden_states, residual = self.input_layernorm(hidden_states, residual)
             if input_is_sequence_parallel:
                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
             hidden_states = self.self_attn(
@@ -1603,6 +1611,13 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _can_reuse_aux_residual(self, next_layer: int) -> bool:
+        if next_layer == self.end_layer:
+            # Only the last PP stage owns the final norm. Other stages must capture before sending.
+            return isinstance(self.norm, AscendGemmaRMSNorm)
+        layer = self.layers[next_layer]
+        return layer.use_sequence_parallel and isinstance(layer.input_layernorm, AscendGemmaRMSNorm)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -1627,6 +1642,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             aux_hidden_states = []
 
         hidden_states_are_sp = False
+        pending_aux: list[torch.Tensor] | None = None
         sp_forward_context = None
         original_is_padding = None
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
@@ -1646,16 +1662,19 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 hidden_states,
                 residual,
                 input_is_sequence_parallel=hidden_states_are_sp,
+                prev_layer_aux=pending_aux,
             )
+            pending_aux = None
             hidden_states_are_sp = layer.use_sequence_parallel
             if hidden_states_are_sp:
                 if idx + 1 in self.aux_hidden_state_layers:
-                    # EAGLE3 consumes the residual-added full token layout.
-                    # Gather only requested snapshots, not both outputs per layer.
-                    auxiliary = hidden_states + residual
-                    auxiliary = sp_all_gather(auxiliary)[: positions.shape[0]]
+                    reuse_gather = self._reuse_gathered_aux and not torch.compiler.is_compiling()
+                    if reuse_gather and self._can_reuse_aux_residual(idx + 1):
+                        pending_aux = aux_hidden_states
+                        continue
+                    auxiliary = sp_all_gather(hidden_states + residual)[: positions.shape[0]]
                     # The standard all-gather owns fresh storage for each snapshot.
-                    if self._reuse_gathered_aux and not torch.compiler.is_compiling():
+                    if reuse_gather:
                         aux_hidden_states.append(auxiliary)
                     else:
                         self._maybe_add_hidden_state(aux_hidden_states, idx + 1, auxiliary, None)
@@ -1678,7 +1697,9 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             return IntermediateTensors(
                 {**intermediate_tensors.tensors, **self.pack_local_aux_hidden_states(aux_hidden_states)}
             )
-        hidden_states, _ = self.norm(hidden_states, residual)
+        hidden_states, residual = self.norm(hidden_states, residual)
+        if pending_aux is not None:
+            pending_aux.append(sp_all_gather(residual)[: positions.shape[0]])
         if hidden_states_are_sp:
             hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
 

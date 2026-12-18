@@ -209,7 +209,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         class TargetLayer(nn.Module):
             use_sequence_parallel = False
 
-            def forward(self, positions, hidden, residual, input_is_sequence_parallel=False):
+            def forward(self, positions, hidden, residual, **kwargs):
                 return hidden + 1, hidden * 10
 
         module = "vllm_ascend.models.minimax_m3.minimax_m3"
@@ -255,7 +255,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         class _TargetLayer(nn.Module):
             use_sequence_parallel = False
 
-            def forward(self, positions, hidden_states, residual, input_is_sequence_parallel=False):
+            def forward(self, positions, hidden_states, residual, **kwargs):
                 return hidden_states + 1, hidden_states * 10
 
         module = "vllm_ascend.models.minimax_m3.minimax_m3"
@@ -409,14 +409,16 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
     def test_sp_auxiliary_snapshots_reuse_independent_gathers(self):
         class Layer(nn.Module):
             use_sequence_parallel = True
+            input_layernorm = _PairNorm()
 
-            def forward(self, positions, hidden_states, residual, input_is_sequence_parallel=False):
+            def forward(self, positions, hidden_states, residual, **kwargs):
                 return hidden_states[:2] + 1, hidden_states[:2] * 10
 
         model = MiniMaxM3Model.__new__(MiniMaxM3Model)
         nn.Module.__init__(model)
         model.start_layer, model.end_layer = 0, 2
         model.layers = nn.ModuleList([Layer(), Layer()])
+        model.norm = m3.PPMissingLayer()
         model.aux_hidden_state_layers = (1, 2)
         pp = SimpleNamespace(is_first_rank=True, is_last_rank=False)
         gathered = []
@@ -440,6 +442,47 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                 torch.testing.assert_close(state, expected[:, None].expand(3, 2))
                 self.assertEqual(state.data_ptr() == gathered[i].data_ptr(), reuse)
 
+    def test_sp_auxiliary_uses_input_and_final_norm_residuals(self):
+        class AddNorm(nn.Module):
+            def forward(self, x, residual):
+                self.residual = torch.add(x, residual)
+                return self.residual * 2, self.residual
+
+        model = MiniMaxM3Model.__new__(MiniMaxM3Model)
+        nn.Module.__init__(model)
+        model.start_layer, model.end_layer = 0, 3
+        model.layers = nn.ModuleList([_make_decoder_layer(use_sequence_parallel=True) for _ in range(3)])
+        model.norm = AddNorm()
+        model.aux_hidden_state_layers = (1, 2, 3)
+        model._reuse_gathered_aux = True
+        x = torch.ones(3, 2, dtype=torch.bfloat16)
+        for i, layer in enumerate(model.layers):
+            layer.self_attn.forward = Mock(return_value=x[:2] * (i + 1))
+        packed, plain = model.layers[1:]
+        packed.input_layernorm = AddNorm()
+        packed.self_attn.agmm_modules = (packed.input_layernorm, None)
+        packed.self_attn.layer_name = "attn"
+        packed.self_attn.qkv_proj = Mock(output_size_per_partition=6)
+        plain.input_layernorm = AddNorm()
+        fused_residual = x[:2] * 2
+        with (
+            patch.object(m3, "AscendGemmaRMSNorm", AddNorm),
+            patch.object(m3, "get_pp_group", return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True)),
+            patch.object(m3, "get_tensor_model_parallel_world_size", return_value=2),
+            patch.object(m3, "sp_shard", side_effect=lambda r: r[:2]),
+            patch.object(m3, "sp_all_gather", side_effect=lambda t: t.repeat(2, 1)) as gather,
+            patch.object(torch.ops.vllm, "agmm_with_residual", return_value=(x, fused_residual)),
+            patch.object(torch.Tensor, "__add__", side_effect=AssertionError("unexpected auxiliary add")),
+        ):
+            hidden, aux = model.forward(None, torch.arange(3), None, inputs_embeds=x)
+        # The plain layer also gathers its normalized input, and the model gathers the final output.
+        self.assertEqual(gather.call_count, 5)
+        self.assertIs(gather.call_args_list[0].args[0], fused_residual)
+        self.assertIs(gather.call_args_list[1].args[0], plain.input_layernorm.residual)
+        self.assertIs(gather.call_args_list[3].args[0], model.norm.residual)
+        torch.testing.assert_close(aux, [x * 2, x * 4, x * 7])
+        torch.testing.assert_close(hidden, x * 14)
+
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_all_gather")
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.get_pp_group")
     def test_pipeline_boundary_restores_full_token_layout(
@@ -450,8 +493,8 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         class _SequenceParallelLayer(nn.Module):
             use_sequence_parallel = True
 
-            def forward(self, positions, hidden_states, residual, input_is_sequence_parallel=False):
-                del positions, input_is_sequence_parallel
+            def forward(self, positions, hidden_states, residual, **kwargs):
+                del positions
                 return hidden_states[:2], hidden_states[:2] if residual is None else residual[:2]
 
         model = MiniMaxM3Model.__new__(MiniMaxM3Model)
