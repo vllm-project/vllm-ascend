@@ -153,14 +153,13 @@ _batch_invariant_LIB = None
 def _register_dsa_backend():
     from vllm_ascend.device.device_config import get_ascend_device_type
     from vllm_ascend.device.hardware import AscendDeviceType
-    from vllm_ascend.device.device_op import DeviceOperator
 
     if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
-        DeviceOperator.dsa_backend = None
         return
     from vllm_ascend.ops.triton.batch_invariant import dsa
 
-    DeviceOperator.dsa_backend = dsa
+    dsa.register(torch_npu, "npu_lightning_indexer", dsa.npu_lightning_indexer)
+    dsa.register(torch.ops._C_ascend, "npu_sparse_flash_attention", dsa.npu_sparse_flash_attention)
 
 
 def enable_batch_invariant_mode():

@@ -92,7 +92,7 @@ def test_device_entry_native_vs_bi(counts, heads, replay, monkeypatch):
     kv[0, 30:] = -1
     rope = q.new_zeros((2, 128, 1, 64))
     qq, qr = q.new_zeros((tokens, 16, 512)), q.new_zeros((tokens, 16, 64))
-    impl = SimpleNamespace(qk_rope_head_dim=64, enable_mlapo=False, enable_sparse_sfa_c8=False, scale=1.0)
+    impl = SimpleNamespace(qk_rope_head_dim=64, enable_sparse_sfa_c8=False, scale=1.0)
 
     def run(stats=False):
         ids = DeviceOperator.indexer_select_post_process(
@@ -102,10 +102,14 @@ def test_device_entry_native_vs_bi(counts, heads, replay, monkeypatch):
             impl, qq, qr, (kv, rope), ids, meta, cum, seq, return_lse=stats)
         return (ids, *result) if stats else (ids, result)
 
-    monkeypatch.setattr(DeviceOperator, "dsa_backend", None)
+    native_sfa = torch.ops._C_ascend.npu_sparse_flash_attention
+    native_li = bi.torch_npu.npu_lightning_indexer
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_attention", native_sfa)
+    monkeypatch.setattr(bi.torch_npu, "npu_lightning_indexer", native_li)
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
     bi.init_batch_invariance()
-    assert DeviceOperator.dsa_backend is None
+    assert torch.ops._C_ascend.npu_sparse_flash_attention is native_sfa
+    assert bi.torch_npu.npu_lightning_indexer is native_li
     native_ids, native_out = run()
 
     # Exercise the BI switch, isolating unrelated global environment / ATen registrations.
@@ -115,7 +119,9 @@ def test_device_entry_native_vs_bi(counts, heads, replay, monkeypatch):
     monkeypatch.setattr(torch.library, "Library", Mock())
     monkeypatch.setattr(bi.torch_npu, "npu_add_rms_norm", bi.torch_npu.npu_add_rms_norm)
     bi.init_batch_invariance()
-    assert DeviceOperator.dsa_backend is dsa
+    bi._register_dsa_backend()
+    assert torch.ops._C_ascend.npu_sparse_flash_attention.default is native_sfa.default
+    assert bi.torch_npu.npu_lightning_indexer.native is native_li
     with patch.object(dsa, "indexer", wraps=dsa.indexer) as li, \
          patch.object(dsa, "attention", wraps=dsa.attention) as sfa:
         ids, out = run()
@@ -147,30 +153,28 @@ def test_device_entry_native_vs_bi(counts, heads, replay, monkeypatch):
             torch.testing.assert_close(actual.cpu(), eager.cpu(), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("flags", [
-    {},
-    {"enable_mlapo": False},
-    {"enable_sparse_sfa_c8": False},
-    {"enable_mlapo": True, "enable_sparse_sfa_c8": False},
-    {"enable_mlapo": False, "enable_sparse_sfa_c8": True},
-], ids=["both-missing", "c8-missing", "mlapo-missing", "mlapo-enabled", "c8-enabled"])
-def test_attention_unknown_or_enabled_flags_keep_native(flags, monkeypatch):
+@pytest.mark.parametrize("heads,nope", [(96, False), (16, True)])
+def test_specialized_calls_keep_native(heads, nope, monkeypatch):
+    from vllm_ascend import batch_invariant as bi
     from vllm_ascend.device.device_op import DeviceOperator
     from vllm_ascend.ops.triton.batch_invariant import dsa
 
-    impl = SimpleNamespace(qk_rope_head_dim=64, scale=576**-0.5, **flags)
-    q = torch.ones((1, 16, 512), device="npu", dtype=torch.bfloat16)
+    impl = SimpleNamespace(qk_rope_head_dim=0 if nope else 64, scale=576**-0.5)
+    q = torch.ones((1, heads, 512), device="npu", dtype=torch.bfloat16)
     k = q.new_ones((1, 128, 1, 512))
     ids = torch.full((1, 1, 2048), -1, dtype=torch.int32, device="npu")
     ids[..., 0] = 0
     length = ids.new_tensor([1])
     meta = SimpleNamespace(block_table=ids.new_tensor([[0]]))
-    monkeypatch.setattr(DeviceOperator, "dsa_backend", dsa)
     native = torch.ops._C_ascend.npu_sparse_flash_attention
-    with patch.object(torch.ops._C_ascend, "npu_sparse_flash_attention", wraps=native) as fallback, \
-         patch.object(dsa, "npu_sparse_flash_attention", side_effect=AssertionError("unexpected BI dispatch")):
+    fallback = Mock(wraps=native)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_attention", fallback)
+    monkeypatch.setattr(bi.torch_npu, "npu_lightning_indexer", bi.torch_npu.npu_lightning_indexer)
+    bi._register_dsa_backend()
+    with patch.object(dsa, "attention", side_effect=AssertionError("unexpected BI dispatch")):
         out = DeviceOperator.execute_sparse_flash_attention_process(
-            impl, q, q[..., :64].contiguous(), (k, k[..., :64].contiguous()), ids, meta, length, length)
+            impl, q, None if nope else q[..., :64].contiguous(), (k, k[..., :64].contiguous()),
+            ids, meta, length, length)
     fallback.assert_called_once()
     torch.testing.assert_close(out.cpu(), torch.ones_like(out, device="cpu"), rtol=0, atol=0)
 

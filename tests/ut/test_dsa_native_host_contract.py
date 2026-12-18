@@ -49,28 +49,39 @@ class Contract(unittest.TestCase):
     def test_registration_needs_no_worker_config(self):
         family = SimpleNamespace(A2=object(), A3=object())
         chip = Mock(return_value=family.A3)
-        device_op = SimpleNamespace(dsa_backend=None)
+        npu = Mock()
         vllm = Mock()
         modules = {
             "vllm": vllm, "vllm.envs": vllm.envs, "vllm.logger": Mock(),
             "vllm.triton_utils": SimpleNamespace(HAS_TRITON=False),
-            "torch_npu": Mock(), "batch_invariant_ops": None,
+            "torch_npu": npu, "batch_invariant_ops": None,
             "vllm_ascend.device.hardware": SimpleNamespace(AscendDeviceType=family),
             "vllm_ascend.device.device_config": SimpleNamespace(get_ascend_device_type=chip),
-            "vllm_ascend.device.device_op": SimpleNamespace(DeviceOperator=device_op),
             "vllm_ascend.ops.triton.batch_invariant": SimpleNamespace(dsa=self.api),
         }
-        with patch.dict(sys.modules, modules):
+        with patch.dict(sys.modules, modules), patch.object(torch.ops, "_C_ascend") as ops:
             path = Path(__file__).resolve().parents[2] / "vllm_ascend/batch_invariant.py"
             register = runpy.run_path(str(path))["_register_dsa_backend"]
-            for supported in (family.A2, family.A3):
-                chip.return_value = supported
-                device_op.dsa_backend = None
+            for family_id in (object(), family.A2, family.A3):
+                chip.return_value = family_id
+                li = npu.npu_lightning_indexer = Mock()
+                sfa = ops.npu_sparse_flash_attention = Mock()
                 register()
-                self.assertIs(device_op.dsa_backend, self.api)
-            chip.return_value = object()
-            register()
-            self.assertIsNone(device_op.dsa_backend)
+                first = ops.npu_sparse_flash_attention
+                register()
+                self.assertIs(first, ops.npu_sparse_flash_attention)
+                if family_id not in (family.A2, family.A3):
+                    self.assertIs(first, sfa)
+                    self.assertIs(npu.npu_lightning_indexer, li)
+                    continue
+                self.assertIs(first.native, sfa)
+                self.assertIs(npu.npu_lightning_indexer.native, li)
+                self.assertIs(first.default, sfa.default)
+                self.assertIs(first.out, sfa.out)
+                self.assertIs(first(special=True), sfa.return_value)
+                sfa.assert_called_once_with(special=True)
+                self.assertIs(npu.npu_lightning_indexer(None, None, None, return_value=True), li.return_value)
+                li.assert_called_once()
 
     def test_unsupported_metadata_uses_native_ops(self):
         q, k, w = Tensor((1, 64, 128)), Tensor((1, 128, 1, 128)), Tensor((1, 64))
