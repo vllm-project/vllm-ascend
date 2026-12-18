@@ -63,20 +63,20 @@ Graph on Decode. The two-node colocated configuration uses DP2/TP8/EP16.
 
 ### 3.1 Model Weight
 
-The official DeepSeek-V4.1-Flash-1017 checkpoint is available from
-[Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) and
-[ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017).
+The official DeepSeek-V4.1-Flash-1214 checkpoint is available from
+[Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) and
+[ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214).
 
 Select a checkpoint for the target hardware below. The A2/A3 examples use
 W4A8; W8A8 alternatives and their PD layouts are listed in the table.
 
 | Checkpoint | Hardware | Deployment | Download | Notes |
 | --- | --- | --- | --- | --- |
-| `DeepSeek-V4.1-Flash-1017-w4a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8) | Recommended for performance. Includes DSpark draft parameters and INT8 Engram tables. |
+| `DeepSeek-V4.1-Flash-1214-w4a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8) | Recommended for performance. Includes DSpark draft parameters and INT8 Engram tables. |
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 and Decode DP8/TP2. |
-| `DeepSeek-V4.1-Flash-1017-w4a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 2 nodes for PD (1 Prefill + 1 Decode) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8) | Recommended for A2. For PD, use Prefill DP2/TP1/PCP4 and Decode DP8/TP1. |
+| `DeepSeek-V4.1-Flash-1214-w4a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 2 nodes for PD (1 Prefill + 1 Decode) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8) | Recommended for A2. For PD, use Prefill DP2/TP1/PCP4 and Decode DP8/TP1. |
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 (two nodes) and Decode DP8/TP2 (two nodes). |
-| `DeepSeek-V4.1-Flash-1017` (official MXFP) | 950DT products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
+| `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
 
 For A2/A3, you can also use [msModelSlim](https://github.com/Ascend/msmodelslim)
 to prepare a compatible W8A8 checkpoint from the official weights.
@@ -266,7 +266,7 @@ vLLM Ascend revision.
     uses DP4/TP4 across all 16 logical devices, expert parallelism, Engram host
     offload, asynchronous scheduling, and `FULL_DECODE_ONLY` ACL Graph.
 
-    Set `MODEL_PATH` to the local `DeepSeek-V4.1-Flash-1017-w4a8` checkpoint
+    Set `MODEL_PATH` to the local `DeepSeek-V4.1-Flash-1214-w4a8` checkpoint
     directory described in Section 3.1. The `--quantization ascend` option
     loads the W4A8 quantization configuration from this checkpoint.
 
@@ -636,7 +636,6 @@ that includes that change to get the optimization with the same serving flags.
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-    export HCCL_BUFFSIZE=1600
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_EXEC_TIMEOUT=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -660,8 +659,8 @@ that includes that change to get the optimization with the same serving flags.
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
         --max-model-len 1048576 \
-        --max-num-batched-tokens 384 \
-        --max-num-seqs 64 \
+        --max-num-batched-tokens 1024 \
+        --max-num-seqs 86 \
         --gpu-memory-utilization 0.92 \
         --block-size 128 \
         --quantization deepseek_v4_fp8 \
@@ -674,7 +673,7 @@ that includes that change to get the optimization with the same serving flags.
         --renderer-num-workers 4 \
         --enable-prefix-caching \
         --no-swa-bounded-replay \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
         --additional-config '{
             "multistream_overlap_shared_expert": false,
@@ -856,7 +855,9 @@ that includes that change to get the optimization with the same serving flags.
     - On Decode, enable local prefix caching and set
       `scheduler_config.recompute_scheduler_enable` to `true`. The recompute
       scheduler cannot perform bounded replay, so use `--no-swa-bounded-replay`.
-    - Set `--max-num-batched-tokens` to `8192` on Prefill and `384` on Decode.
+    - Set `--max-num-batched-tokens` to `8192` on Prefill and `1024` on Decode.
+    - On Decode, set both `--max-num-seqs` and `max_decode_cudagraph_capture_requests`
+      to `86` so that graph capture covers the maximum number of concurrent requests.
     - Each launcher child starts one local DP engine. The templates therefore
       pass `--data-parallel-size-local 1`, while the launcher starts eight
       children with `--dp-size-local 8`.
@@ -1823,15 +1824,16 @@ Select the tab for the target hardware.
     `MultiConnector` combines `MooncakeConnectorV2` for P-to-D transfer with
     `AscendStoreConnector` for Memcache access. Prefill looks up, loads, and
     stores reusable prefixes; Decode receives KV from Prefill. Set
-    `use_layerwise: false` in the `AscendStoreConnector` child on both
-    Prefill and Decode.
+    `use_layerwise` in the `AscendStoreConnector` child to `true` on Prefill
+    and `false` on Decode.
 
     Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
     PD deployment. Prefill uses the same EPLB settings. Keep
     `--max-num-batched-tokens` at `8192`, enable local prefix caching and
     `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
-    On Decode, set `--max-num-batched-tokens` to `384`, enable local prefix
-    caching, and disable SWA bounded replay for the recompute scheduler.
+    On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
+    `86`. Keep local prefix caching and the recompute scheduler enabled,
+    and disable SWA bounded replay.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
@@ -1871,7 +1873,7 @@ Select the tab for the target hardware.
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
     ock.mmc.local_service.dram.size = 25GB
-    ock.mmc.local_service.max.dram.size = 25GB
+    ock.mmc.local_service.max.dram.size = 128GB
     ock.mmc.local_service.hbm.size = 0GB
     ock.mmc.local_service.max.hbm.size = 0GB
     ock.mmc.local_service.storage.enabled = false
@@ -1903,8 +1905,8 @@ Select the tab for the target hardware.
     40 GiB per node for UBS IO in addition to the 200 GiB DRAM pool. Check node
     memory and disk capacity before enabling this tier. See the
     [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
-    for supported limits; `max.dram.size: 25GB` is an upper bound, not a pool
-    allocation.
+    for supported limits. Each LocalService contributes `25GB` of DRAM even
+    though `max.dram.size` allows up to `128GB`.
 
     On each host, run `lsblk -o NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS` to find an
     unassigned NVMe disk with no partitions or mount points. Run
@@ -1945,7 +1947,6 @@ Select the tab for the target hardware.
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-    export HCCL_BUFFSIZE=1600
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_EXEC_TIMEOUT=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -1972,8 +1973,8 @@ Select the tab for the target hardware.
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
         --max-model-len 1048576 \
-        --max-num-batched-tokens 384 \
-        --max-num-seqs 64 \
+        --max-num-batched-tokens 1024 \
+        --max-num-seqs 86 \
         --gpu-memory-utilization 0.92 \
         --block-size 128 \
         --quantization deepseek_v4_fp8 \
@@ -1986,7 +1987,7 @@ Select the tab for the target hardware.
         --renderer-num-workers 4 \
         --enable-prefix-caching \
         --no-swa-bounded-replay \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
         --additional-config '{
             "multistream_overlap_shared_expert": false,
@@ -2121,7 +2122,7 @@ Select the tab for the target hardware.
                         "kv_connector_extra_config": {
                             "backend": "memcache",
                             "lookup_rpc_port": "0",
-                            "use_layerwise": false
+                            "use_layerwise": true
                         }
                     }
                 ]
@@ -3440,13 +3441,17 @@ and endpoints.
 --prefiller-ports {7100..7115} \
 ```
 
-### 9.3 DeepSelect for C1/C2 decode indexing
+### 9.3 DeepSelect for C1/C2 indexing
 
 On Ascend 950, use `--sparse-indexer-topk-backend deep_select`
 to select the optional C1/C2 MQA path. Install the `deep-select-ascend` wheel
 from [deep-build](https://github.com/vllm-ascend/deep-build) in the A5 image. The
 MQA path also requires the matching Ascend DeepGEMM runtime and PP=PCP=DCP=1.
 With multiple pipeline stages or context parallelism enabled, the indexer uses QLI/QSLI.
+
+For disaggregated serving, set this option on the Prefill worker to enable
+MQA and DeepSelect for eager, causal Prefill-only batches. C2 can use
+non-paged MQA for long batches. Mixed Prefill/Decode batches use QLI/QSLI.
 
 vLLM Ascend includes the C1 candidate-block kernels from
 [DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).

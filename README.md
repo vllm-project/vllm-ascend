@@ -77,7 +77,7 @@ The [**vLLM Ascend Blog**](https://vllm-ascend.github.io/blog/) features enginee
 - Software:
     - Python == 3.12
     - CANN == 9.2.1 (For Ascend HDK version, please refer to the [Release Notes](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/softwareinst/releasenote/9.2.1/release-notes.md))
-    - PyTorch == 2.13.0, TorchNPU == 2.13.0.post1
+    - PyTorch == 2.13.0+cpu, TorchNPU == 2.13.0.post1+dev20261216
     - vLLM (the same version as vllm-ascend)
 
 ## Accessing Ascend NPU

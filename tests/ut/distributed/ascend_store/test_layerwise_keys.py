@@ -442,13 +442,14 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
     @staticmethod
     def make_cache_config(num_groups):
         return SimpleNamespace(
+            pipeline_stages=(),
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     [f"model.layers.{group}.kv"],
                     FullAttentionSpec(block_size=16 * (group + 1), num_kv_heads=1, head_size=1, dtype="uint8"),
                 )
                 for group in range(num_groups)
-            ]
+            ],
         )
 
     def test_pp_pcp_namespace_uses_upstream_stage_ranks(self):

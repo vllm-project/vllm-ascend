@@ -18,7 +18,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
 from vllm_ascend.utils import npu_stream_switch, shared_experts_calculation_stream
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class SubmittedSharedExpertWork310(SubmittedSharedExpertGateUp):
     """Per-forward work queued before routed TopK/dispatch, never cached."""
 
