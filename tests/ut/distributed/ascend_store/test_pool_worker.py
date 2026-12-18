@@ -5296,6 +5296,7 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
             target_token_len=64,
             block_hashes=["h0", "h1", "h2", "h3"],
             can_save=True,
+            block_ids=block_ids,
             block_ids_np=np.asarray(block_ids, dtype=np.int64),
             block_ids_by_group_np=[np.asarray(block_ids, dtype=np.int64)],
         )
