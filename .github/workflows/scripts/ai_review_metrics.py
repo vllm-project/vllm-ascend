@@ -113,7 +113,7 @@ def validate_metrics(metrics: object) -> dict:
     rate = metrics["false_positive_rate"]
     if isinstance(rate, bool) or not isinstance(rate, (int, float)):
         raise MetricsError(f"false_positive_rate must be a number, got {rate!r}")
-    if abs(float(rate) - expected) > RATE_TOLERANCE:
+    if not 0 <= rate <= 1 or abs(rate - expected) > RATE_TOLERANCE:
         raise MetricsError(
             f"false_positive_rate {rate} does not match false_positives={false_positives} / "
             f"total={hits + false_positives} (expected {expected})"
@@ -139,11 +139,13 @@ def load_metrics(path: Path) -> dict:
 
 
 def record_verdict(metrics: dict, verdict: str, *, calibrated_at: datetime | None = None) -> dict:
-    """Return a new record with one calibration verdict applied. The input is left untouched."""
+    """Return a new record with one verdict applied. Naive timestamps are treated as UTC."""
     validate_metrics(metrics)
     if verdict not in VERDICTS:
         raise MetricsError(f"unknown calibration verdict {verdict!r}; expected one of {', '.join(VERDICTS)}")
     stamp = calibrated_at or datetime.now(timezone.utc)
+    if stamp.utcoffset() is not None:
+        stamp = stamp.astimezone(timezone.utc)
     updated = dict(metrics)
     counter = "false_positives" if verdict == "false_positive" else "hits"
     updated[counter] = metrics[counter] + 1
@@ -174,9 +176,7 @@ def apply_verdict(path: Path, verdict: str, *, calibrated_at: datetime | None = 
     path = Path(path)
     metrics = load_metrics(path)
     if metrics["domain"] != path.parent.name:
-        raise MetricsError(
-            f"{path} belongs to domain {path.parent.name!r} but declares domain {metrics['domain']!r}"
-        )
+        raise MetricsError(f"{path} belongs to domain {path.parent.name!r} but declares domain {metrics['domain']!r}")
     updated = record_verdict(metrics, verdict, calibrated_at=calibrated_at)
     save_metrics(path, updated)
     return updated

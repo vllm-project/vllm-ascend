@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import ai_review_metrics as store
@@ -123,6 +123,18 @@ def test_rate_that_disagrees_with_the_counters_is_rejected(tmp_path):
         store.load_metrics(path)
 
 
+@pytest.mark.parametrize("rate", [".nan", "-0.0000001"])
+def test_invalid_rate_is_rejected_even_with_zero_counters(tmp_path, rate):
+    path = write_metrics(
+        tmp_path,
+        "triton",
+        f"domain: triton\nhits: 0\nfalse_positives: 0\nfalse_positive_rate: {rate}\nlast_calibrated: null\n",
+    )
+
+    with pytest.raises(store.MetricsError, match="false_positive_rate"):
+        store.load_metrics(path)
+
+
 def test_domain_must_match_its_directory(tmp_path):
     path = write_metrics(
         tmp_path,
@@ -135,6 +147,14 @@ def test_domain_must_match_its_directory(tmp_path):
 
 
 # --- Persistence ---
+
+
+def test_offset_timestamp_is_converted_to_utc():
+    stamp = datetime(2026, 12, 18, 8, 30, 15, tzinfo=timezone(timedelta(hours=8)))
+
+    record = store.record_verdict(EMPTY, "valid", calibrated_at=stamp)
+
+    assert record["last_calibrated"] == "2026-12-18T00:30:15Z"
 
 
 def test_save_is_atomic_round_trip_with_a_utc_timestamp(tmp_path):
@@ -159,5 +179,7 @@ def test_every_domain_directory_carries_a_valid_metrics_file():
 
     assert sorted(domains) == directories
     for domain in domains:
-        record = store.load_metrics(KB / "L2" / domain / "metrics.yaml")
+        path = KB / "L2" / domain / "metrics.yaml"
+        assert path.is_file(), f"Missing seed file for {domain}"
+        record = store.load_metrics(path)
         assert record["domain"] == domain
