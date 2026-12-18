@@ -341,6 +341,10 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
     def update_draft_decode_metadata(self, metadata: AscendFlashAttentionMetadata) -> None:
         # The upstream loop owns the lengths and slot mappings. Record one
         # scheduler update per distinct layout before FA3 reads this step's KV.
+        # build() can resize the view between batches. Within one captured
+        # graph, the batch layout and sequence length bounds are fixed. KV
+        # lengths can cross page boundaries, but the scheduler metadata must
+        # keep the captured shape so we can refresh the same buffer in place.
         for spec, buffer in metadata.scheduler_metadata.items():
             buffer.copy_(
                 self._compute_tiling(
