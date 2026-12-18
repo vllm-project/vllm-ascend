@@ -90,6 +90,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Disable the fused pure-spec PLE decode metadata Triton fast path and fall
+    # back to the upstream PyTorch metadata builder. "1": disabled, "0":
+    # enabled; unset or empty keeps it enabled. Not sensitive (boolean switch).
+    "VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST": lambda: _bool_env(
+        "VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", False
+    ),
 }
 
 # end-env-vars-definition

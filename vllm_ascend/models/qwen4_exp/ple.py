@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from copy import copy
 from functools import wraps
@@ -35,8 +34,10 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+import vllm_ascend.envs as envs
 from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_gather_tokens, pcp_scatter_tokens
+from vllm_ascend.ops.triton.qwen4_exp.ple_metadata import prepare_ple_spec_decode_metadata_npu
 from vllm_ascend.ops.triton_ple import (
     ple_conv_decode,
     ple_conv_prefill,
@@ -373,13 +374,6 @@ class AscendPCPPLELayer(AscendPLELayer):
         return AscendPCPPLEBackend
 
 
-def _env_flag_enabled(name: str) -> bool:
-    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes")
-
-
-_PLE_SPEC_METADATA_FAST_DISABLED = _env_flag_enabled("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST")
-
-
 def _is_npu_tensor(tensor: Any) -> bool:
     return isinstance(tensor, torch.Tensor) and tensor.device.type == "npu"
 
@@ -397,7 +391,7 @@ def _try_ple_spec_metadata_fast(
     """
     m = common_attn_metadata
     if (
-        _PLE_SPEC_METADATA_FAST_DISABLED
+        envs.VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST
         or not builder.use_full_cuda_graph
         or not builder.use_spec_decode
         or num_accepted_tokens is None
@@ -441,9 +435,7 @@ def _try_ple_spec_metadata_fast(
     masks_buf = getattr(builder, "spec_sequence_masks", None)
     query_start_loc_buf = getattr(builder, "spec_query_start_loc", None)
     accepted_buf = getattr(builder, "num_accepted_tokens", None)
-    if not all(
-        _is_npu_tensor(buf) for buf in (state_indices_buf, masks_buf, query_start_loc_buf, accepted_buf)
-    ):
+    if not all(_is_npu_tensor(buf) for buf in (state_indices_buf, masks_buf, query_start_loc_buf, accepted_buf)):
         return None
     if (
         state_indices_buf.ndim != 1
@@ -460,8 +452,6 @@ def _try_ple_spec_metadata_fast(
     block_size = getattr(kv_cache_spec, "block_size", 0)
     if not isinstance(block_size, int) or isinstance(block_size, bool) or block_size <= 0:
         return None
-
-    from vllm_ascend.ops.triton.qwen4_exp.ple_metadata import prepare_ple_spec_decode_metadata_npu
 
     if not prepare_ple_spec_decode_metadata_npu(
         m.block_table_tensor,
@@ -480,9 +470,7 @@ def _try_ple_spec_metadata_fast(
         device = state_indices_buf.device
         # The persistent query-start buffer is shared by every captured batch
         # size; uniform single-query rows make its contents batch-invariant.
-        query_start_values = torch.arange(
-            query_start_loc_buf.numel(), dtype=torch.int32, device=device
-        ) * spec_len
+        query_start_values = torch.arange(query_start_loc_buf.numel(), dtype=torch.int32, device=device) * spec_len
         query_start_loc_buf.copy_(query_start_values)
         state = {
             "empty_state": state_indices_buf[:0],
