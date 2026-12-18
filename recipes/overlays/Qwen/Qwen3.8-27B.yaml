@@ -400,7 +400,6 @@ presets:
             scheduler_config: { recompute_scheduler_enable: true }
           --compilation-config:
             cudagraph_mode: FULL_DECODE_ONLY
-            cudagraph_capture_sizes: [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128]
           --kv-transfer-config:
             <<: *mooncake_v1
             kv_port: '58080'
