@@ -332,8 +332,9 @@ def test_fuse_gdn_input_projections_survives_direct_reload(monkeypatch):
     loaded_ba = torch.full((2, 4), 4.0, dtype=torch.bfloat16)
 
     begin_direct_reload(model)
-    attn.in_proj_qkvz.weight.copy_(loaded_qkvz)
-    attn.in_proj_ba.weight.copy_(loaded_ba)
+    with torch.no_grad():
+        attn.in_proj_qkvz.weight.copy_(loaded_qkvz)
+        attn.in_proj_ba.weight.copy_(loaded_ba)
     assert fuse_gdn_input_projections(model) == 1
 
     assert attn._gdn_fused_in_proj_weight is fused
