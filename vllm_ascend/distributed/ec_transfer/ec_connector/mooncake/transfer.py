@@ -25,10 +25,11 @@ class AscendMooncakeTransfer(MooncakeTransfer):
 
     _engine: TransferEngine | None
 
-    def __init__(self, hostname: str, device_index: int) -> None:
+    def __init__(self, hostname: str, device_index: int, *, worker_managed: bool = True) -> None:
         """Record the NPU device and owners retained by the shared engine."""
         super().__init__(hostname, "ascend")
         self._device_index = device_index
+        self._worker_managed = worker_managed
         self._retained_owners: list[object] = []
 
     def _ensure_engine(self) -> TransferEngine:
@@ -36,7 +37,9 @@ class AscendMooncakeTransfer(MooncakeTransfer):
         with self._engine_lock:
             if self._engine is None:
                 torch.npu.set_device(self._device_index)
-                self._engine = global_te.get_transfer_engine(self._hostname, device_name=None)
+                self._engine = global_te.get_transfer_engine(
+                    self._hostname, device_name=None, worker_managed=self._worker_managed
+                )
             return self._engine
 
     def retain_owners(self, owners: list[object]) -> None:
@@ -48,3 +51,17 @@ class AscendMooncakeTransfer(MooncakeTransfer):
         """Register fixed storage and retain it even if registration is uncertain."""
         self.retain_owners([tensor])
         return super().register_memory(tensor)
+
+    def unregister_memory(self, tensor: torch.Tensor) -> bool:
+        if not super().unregister_memory(tensor):
+            return False
+        self._retained_owners = [owner for owner in self._retained_owners if owner is not tensor]
+        return True
+
+    def close(self) -> None:
+        """Release a drained EC worker's engine while Ascend Direct is still live."""
+        if self._retained_owners:
+            raise RuntimeError("Cannot release Mooncake EC engine with unconfirmed memory registrations")
+        if self._engine is not None and self._worker_managed:
+            global_te.release_worker_engine(self._engine)
+            self._engine = None

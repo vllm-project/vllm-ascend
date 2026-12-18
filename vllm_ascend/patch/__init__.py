@@ -28,6 +28,15 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * platform/patch_ec_renderer.py
+#   Target: vllm.renderers.base.BaseRenderer._process_mm_uuids
+#   Why: Local counters can alias unrelated images on separate EC processes.
+#   How: For EC with both local caches disabled, validate client UUIDs and
+#   preserve missing IDs so the existing processor hashes the media.
+#   Related PR: No upstream PR yet. The renderer needs to account for EC
+#   participation when deciding whether it can skip hashing.
+#   Future plan: Remove once the release and verified main both do so.
+# --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each

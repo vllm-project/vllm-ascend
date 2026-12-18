@@ -81,14 +81,18 @@ class GlobalTE:
         # Buffers unregistered since the last full (re)registration, so a
         # failure part-way through either direction can be resumed.
         self._unregistered_ptrs: set[int] = set()
+        self._release_pending = False
+        self._keep_engine_alive = False
+        self._worker_users = 0
         self.transfer_engine_lock = threading.Lock()
         self.register_buffer_lock = threading.Lock()
 
-    def get_transfer_engine(self, hostname: str, device_name: str | None):
-        if self.transfer_engine is None:
-            with self.transfer_engine_lock:
-                # Double-Checked Locking
-                if self.transfer_engine is None:
+    def get_transfer_engine(
+        self, hostname: str, device_name: str | None, *, worker_managed: bool = False, for_recovery: bool = False
+    ):
+        with self.transfer_engine_lock:
+            if self.transfer_engine is None:
+                with self.register_buffer_lock:
                     if self._initialization_attempted:
                         raise RuntimeError(
                             "TransferEngine initialization previously failed. "
@@ -140,7 +144,17 @@ class GlobalTE:
                         )
                     self.initialization_args = initialization_args
                     self.transfer_engine = engine
-        return self.transfer_engine
+            if for_recovery:
+                # Sentinel rebinds existing clients. Their worker count and
+                # process-lifetime ownership survive release_engine_and_registrations().
+                return self.transfer_engine
+            if worker_managed:
+                self._worker_users += 1
+            else:
+                # Store and other process-lifetime clients may retain raw
+                # pointers. The last worker cannot release their engine.
+                self._keep_engine_alive = True
+            return self.transfer_engine
 
     def release_engine_and_registrations(self) -> list[tuple[int, int]]:
         """After clients stop I/O and release engine references, reset state and return regions to re-register."""
@@ -159,22 +173,80 @@ class GlobalTE:
     def register_buffer(self, ptrs: list[int], sizes: list[int]):
         with self.register_buffer_lock:
             assert self.transfer_engine is not None, "Transfer engine must be initialized"
-            # Register once per process. Once recorded, buffers dropped by
+            if self._release_pending:
+                raise RuntimeError(
+                    "Mooncake cleanup incomplete. Retry release_buffers() before registering new buffers."
+                )
+            # Connector views share the first batch. Buffers dropped by
             # unregister_buffer() come back through reregister_buffer(), so a
             # stray call here cannot register a still-registered buffer twice.
             if self.registered_buffers:
                 return
-            for ptr, size in zip(ptrs, sizes):
-                ret_value = self.transfer_engine.register_memory(ptr, size)
-                if ret_value != 0:
-                    raise RuntimeError("Mooncake memory registration failed.")
-            self.registered_buffers = list(zip(ptrs, sizes))
+            registered: list[tuple[int, int]] = []
+            try:
+                for ptr, size in zip(ptrs, sizes, strict=True):
+                    ret_value = self.transfer_engine.register_memory(ptr, size)
+                    if ret_value != 0:
+                        raise RuntimeError(
+                            f"Mooncake memory registration failed for ptr={ptr:#x}, ret_value={ret_value}"
+                        )
+                    registered.append((ptr, size))
+            except Exception:
+                self._release_buffers_locked(registered)
+                raise
+            self.registered_buffers = registered
+
+    def _unregister_memory(self, ptr: int) -> None:
+        assert self.transfer_engine is not None, "Transfer engine must be initialized"
+        ret_value = self.transfer_engine.unregister_memory(ptr)
+        if ret_value != 0:
+            raise RuntimeError(f"Mooncake memory unregistration failed for ptr={ptr:#x}, ret_value={ret_value}")
+
+    def release_buffers(self) -> None:
+        """Permanently release the shared batch after all connector users have stopped."""
+        with self.register_buffer_lock:
+            self._release_buffers_locked(self.registered_buffers)
+
+    def release_worker_engine(self, engine: Any) -> None:
+        """Drop the final worker-owned engine before distributed runtime teardown."""
+        with self.transfer_engine_lock, self.register_buffer_lock:
+            if engine is not self.transfer_engine or not self._worker_users:
+                return
+            last_user = self._worker_users == 1 and not self._keep_engine_alive
+            if last_user and (self.registered_buffers or self._release_pending):
+                raise RuntimeError("Unregister Mooncake buffers before releasing the transfer engine")
+            self._worker_users -= 1
+            if last_user:
+                # Mooncake 0.3.13 destroys Ascend Direct on the last Python
+                # reference. Interpreter shutdown is too late for ADXL cleanup.
+                self.transfer_engine = None
+                self.supports_read_arrays = self.supports_write_arrays = False
+                self._initialization_attempted = False
+
+    def _release_buffers_locked(self, buffers: list[tuple[int, int]]) -> None:
+        # Try every active region, including on rollback. Only regions that
+        # could not be released must remain tracked for a subsequent retry.
+        remaining: list[tuple[int, int]] = []
+        first_error: Exception | None = None
+        for ptr, size in buffers:
+            if ptr in self._unregistered_ptrs:
+                continue
+            try:
+                self._unregister_memory(ptr)
+            except Exception as exc:
+                remaining.append((ptr, size))
+                if first_error is None:
+                    first_error = exc
+        self.registered_buffers = remaining
+        self._unregistered_ptrs.clear()
+        self._release_pending = bool(remaining)
+        if first_error is not None:
+            raise first_error
 
     def unregister_buffer(self):
         with self.register_buffer_lock:
             if len(self._unregistered_ptrs) == len(self.registered_buffers):
                 return
-            assert self.transfer_engine is not None, "Transfer engine must be initialized"
 
             # Record each buffer as it goes, so that after a failure part-way
             # reregister_buffer() restores exactly the ones this call dropped.
@@ -182,9 +254,7 @@ class GlobalTE:
             for ptr, _ in self.registered_buffers:
                 if ptr in self._unregistered_ptrs:
                     continue
-                ret_value = self.transfer_engine.unregister_memory(ptr)
-                if ret_value != 0:
-                    raise RuntimeError(f"Mooncake memory unregistration failed for ptr={ptr:#x}, ret_value={ret_value}")
+                self._unregister_memory(ptr)
                 self._unregistered_ptrs.add(ptr)
 
     def reregister_buffer(self):

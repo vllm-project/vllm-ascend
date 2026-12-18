@@ -24,6 +24,8 @@ import vllm.envs as envs
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
 # in case recursive call in reduce_sum.
 torch_sum = torch.sum
 
@@ -40,7 +42,7 @@ if HAS_TRITON:
 
 
 try:
-    import batch_invariant_ops  # type: ignore[import-not-found] # noqa
+    import batch_invariant_ops  # type: ignore[import-not-found,import-untyped] # noqa
 
     HAS_ASCENDC_BATCH_INVARIANT = True
     # Workspace query of the batch-invariant FIA kernel. Resolved together with the
@@ -150,6 +152,23 @@ def override_envs_for_invariance():
 _batch_invariant_LIB = None
 
 
+def addmm_with_native_bf16_bias(input_, a, b, *, beta=1, alpha=1):
+    # A2's cold Triton bias projection can carry one tile's accumulator into
+    # the next after loading external vision embeddings. Native linear keeps
+    # the bias in the FP32 accumulation at torch-npu deterministic level 3.
+    if (
+        alpha == 1
+        and beta == 1
+        and input_.ndim == 1
+        and a.dtype == b.dtype == input_.dtype == torch.bfloat16
+        and input_.shape[0] == b.shape[1]
+        and a.numel()
+        and b.numel()
+    ):
+        return torch_npu.npu_linear(a, b.T, input_)
+    return addmm_batch_invariant(input_, a, b, beta=beta, alpha=alpha)
+
+
 def enable_batch_invariant_mode():
     global _batch_invariant_LIB
     _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
@@ -164,7 +183,12 @@ def enable_batch_invariant_mode():
 
     # Register operators only implemented in triton.
     if HAS_TRITON:
-        _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, "NPU")
+        addmm = addmm_batch_invariant
+        if HAS_ASCENDC_BATCH_INVARIANT and get_current_hardware_profile().supports(
+            HardwareCapability.NATIVE_BATCH_INVARIANT_BF16_LINEAR
+        ):
+            addmm = addmm_with_native_bf16_bias
+        _batch_invariant_LIB.impl("aten::addmm", addmm, "NPU")
         _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::softmax", softmax_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::_softmax", softmax_batch_invariant, "NPU")

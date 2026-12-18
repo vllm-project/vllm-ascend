@@ -1,0 +1,7 @@
+pr: 22877
+entries:
+  - category: feature
+    text: Run an MRV2 vision encoder independently or connect it to colocated or separate prefill and decode workers with the EPD Pull example. The proxy checks stage responses and rejects overlapping request IDs.
+  - category: bugfix
+    text: Fixed incorrect cold-cache image captions on Atlas A2 with BF16 batch-invariant serving and an external encoder cache.
+    hardware: [A2]

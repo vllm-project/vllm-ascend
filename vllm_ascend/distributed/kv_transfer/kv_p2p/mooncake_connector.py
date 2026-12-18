@@ -12,7 +12,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, fields, is_dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -53,6 +53,8 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 from vllm.v1.request import RequestStatus
+from zmq.constants import RCVTIMEO, SNDTIMEO
+from zmq.sugar.socket import Socket
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_compat import (
@@ -104,6 +106,8 @@ DONE_RECVING_MSG = b"done_recving_msg"
 # other peers already waiting in the global executor queue can make progress.
 MAX_REQUESTS_PER_PEER_HANDLER = 5
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
+PULL_THREAD_SHUTDOWN_TIMEOUT_SECONDS = 5.0
+_STOP_RECEIVER = object()
 
 
 class RemotePortInfo(TypedDict):
@@ -298,17 +302,58 @@ class KVCacheSendingThread(threading.Thread):
         self.kv_caches = kv_caches
         self.pcp_rank = pcp_rank
         self.port_send_num: dict[str, int] = {}
+        self._epd = getattr(vllm_config, "ec_transfer_config", None) is not None
+        self._stop_requested = threading.Event()
 
         self.task_tracker = KVCacheTaskTracker()
         self.recovery_lock = threading.Lock()
 
-    def get_and_clear_finished_requests(self) -> set[str]:
+    def shutdown(self, timeout: float) -> None:
+        self._stop_requested.set()
+        if self.ident is not None:
+            self.join(timeout)
+        if self.is_alive():
+            raise RuntimeError("Timed out stopping Mooncake KV sender")
+
+    def get_and_clear_finished_requests(self, finished_req_ids: set[str] | None = None) -> set[str]:
         """
         Get and clear the requests that have been completed.
         Returns:
             A set of request IDs that have been completed.
         """
-        return self.task_tracker.get_and_clear_finished_requests()
+        # Serialize expiration with completion checks, including partial multi-rank pulls.
+        with self.recovery_lock:
+            # After start_load_kv only delayed requests still own source blocks.
+            # Forget cancelled prefills without reporting a completed send.
+            for request_id in finished_req_ids or ():
+                if request_id not in self.task_tracker.delayed_free_requests:
+                    self.task_tracker.reqs_to_process.discard(request_id)
+                    self.port_send_num.pop(request_id, None)
+            finished = self.task_tracker.get_and_clear_finished_requests()
+            for request_id in finished:
+                self.port_send_num.pop(request_id, None)
+            return finished
+
+    def _confirm_pull(self, request_id: str, ports: dict[int, RemotePortInfo]) -> bytes:
+        with self.recovery_lock:
+            tracker = self.task_tracker
+            # A fast D can finish before P processes the delayed-free metadata.
+            # After timeout or completion the same blocks may belong to a new request.
+            start = tracker.delayed_free_requests.get(request_id)
+            if request_id not in tracker.reqs_to_process or (
+                start is not None and time.time() - start > envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+            ):
+                return b"EXPIRED" if self._epd else b"ACK"
+            if ports:
+                rank = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
+                expected = ports[self.side_channel_port + rank]["num"]
+                received = self.port_send_num.get(request_id, 0) + 1
+                if received < expected:
+                    self.port_send_num[request_id] = received
+                    return b"ACK"
+                self.port_send_num.pop(request_id, None)
+            tracker.update_done_task_count(request_id)
+            return b"ACK"
 
     def add_not_transfer_request(self, request_id: str):
         self.task_tracker.add_not_transfer_request(request_id)
@@ -334,6 +379,7 @@ class KVCacheSendingThread(threading.Thread):
                 self.pcp_rank,
             )
             with zmq_ctx(zmq.ROUTER, path) as sock:  # type: ignore
+                sock.setsockopt(SNDTIMEO, 1000)
                 self.ready_event.set()
                 self.run_busy_loop(sock)
         except Exception as e:
@@ -355,8 +401,10 @@ class KVCacheSendingThread(threading.Thread):
             logger.debug("Size of encoded MooncakeAgentMetadata: %s bytes", str(size_in_bytes))
 
         decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
-        while True:
+        while not self._stop_requested.is_set():
             try:
+                if not sock.poll(100):
+                    continue
                 frames = sock.recv_multipart()
                 if len(frames) < 2:
                     logger.error(
@@ -388,26 +436,10 @@ class KVCacheSendingThread(threading.Thread):
                 if msg[0] == GET_META_MSG:
                     sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
                 elif msg[0] == DONE_RECVING_MSG:
-                    logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
-                    with self.recovery_lock:
-                        request_id = msg[1]
-                        remote_port_send_num = msg[2]
-                        if remote_port_send_num and request_id in self.task_tracker.reqs_to_process:
-                            if request_id not in self.port_send_num:
-                                self.port_send_num[request_id] = 0
-                            self.port_send_num[request_id] += 1
-                            device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
-                            handshake_port = self.side_channel_port + device_index
-                            if self.port_send_num[request_id] >= remote_port_send_num[handshake_port]["num"]:
-                                self.task_tracker.update_done_task_count(request_id)
-                                del self.port_send_num[request_id]
-                        else:
-                            self.task_tracker.update_done_task_count(request_id)
-                    # Acknowledge the request completion.
-                    while True:
+                    reply = self._confirm_pull(msg[1], msg[2])
+                    while not self._stop_requested.is_set():
                         try:
-                            # Send ACK to the sender.
-                            sock.send_multipart((identity, b"", b"ACK"), flags=zmq.NOBLOCK)  # type: ignore
+                            sock.send_multipart((identity, b"", reply), flags=zmq.NOBLOCK)  # type: ignore
                             break
                         except zmq.Again:  # type: ignore
                             # If the socket is not ready, retry sending.
@@ -502,6 +534,8 @@ class KVCacheRecvingThread(threading.Thread):
         self.pending_reformat_lock = threading.Lock()
 
         self.request_queue: queue.Queue[Any] = queue.Queue()
+        self._shutdown_deadline: float | None = None
+        self._drained = False
         first_kv_cache = next(iter(self.kv_caches.values()))
         # NPU device selection is thread-local. Executor workers do not inherit
         # the device selected by the model worker thread and would otherwise
@@ -524,6 +558,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.encoder = msgspec.msgpack.Encoder()
         self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.remote_sockets_lock = threading.Lock()
+        self._disconnected_peers: set[str] = set()
         self.remote_sockets: dict[  # type: ignore
             str, deque[zmq.Socket]
         ] = defaultdict(  # type: ignore
@@ -543,7 +578,6 @@ class KVCacheRecvingThread(threading.Thread):
         self.use_mla = self.model_config.is_deepseek_mla
         self.enable_sfa_dcp_replicated_indexer = enable_sfa_dcp_replicated_indexer(self.vllm_config)
         self.is_hma_required = is_hma_required
-        self.use_request_level_recv_errors = use_request_level_recv_errors
         self.block_size = self.vllm_config.cache_config.block_size
         try:
             hf_text_config = self.model_config.hf_text_config
@@ -561,6 +595,11 @@ class KVCacheRecvingThread(threading.Thread):
         if block_size_scale is None:
             block_size_scale = []
         self.block_size_scale = block_size_scale
+        # Expanded kernel IDs can alias another request's logical block IDs.
+        # Report the owning request once all its pulls have completed.
+        self.use_request_level_recv_errors = use_request_level_recv_errors or any(
+            scale > 1 for layer_scales in block_size_scale for scale in layer_scales
+        )
         self.pp_layer_indices = {
             rank: get_prefill_pp_indices(self.num_layers, rank, self._prefill_pp_size, prefill_pp_layer_partition)
             for rank in range(self._prefill_pp_size)
@@ -626,7 +665,25 @@ class KVCacheRecvingThread(threading.Thread):
             "awaiting_kvs": awaiting_kvs,
         }
         logger.debug("Adding request %s to the queue.Trans info:%s", request_id, trans_info)
-        self.request_queue.put(trans_info)
+        with self.peer_request_queues_lock:
+            if self._shutdown_deadline is not None:
+                raise RuntimeError("Mooncake KV receiver is stopping")
+            self.request_queue.put(trans_info)
+
+    def shutdown(self, timeout: float) -> None:
+        # Serialize the sentinel with admission, including retries after a timeout.
+        with self.peer_request_queues_lock:
+            if self._shutdown_deadline is None:
+                self._shutdown_deadline = time.monotonic() + timeout
+                if self.ident is not None:
+                    self.request_queue.put(_STOP_RECEIVER)
+        if self.ident is None:
+            # Thread.start() failed before the pool could accept any work.
+            self.executor.shutdown(wait=True)
+            return
+        self.join(timeout)
+        if self.is_alive() or not self._drained:
+            raise RuntimeError("Mooncake KV receiver did not drain")
 
     def get_and_clear_finished_requests(self) -> set[str]:
         """
@@ -657,7 +714,7 @@ class KVCacheRecvingThread(threading.Thread):
     def _mark_failed_recv_request(self, request_id: str, local_block_ids: BlockIds) -> None:
         with self.failed_recv_requests_lock:
             self.failed_recv_requests.add(request_id)
-            if not self.use_request_level_recv_errors:
+            if not self.use_request_level_recv_errors and local_block_ids:
                 self.invalid_block_ids.update(local_block_ids[0])
 
     def run(self):
@@ -666,6 +723,9 @@ class KVCacheRecvingThread(threading.Thread):
         while True:
             try:
                 request_data = self.request_queue.get()
+                if request_data is _STOP_RECEIVER:
+                    self.request_queue.task_done()
+                    break
                 if request_data is None:
                     logger.warning("Received a None request. ")
                     self.request_queue.task_done()
@@ -673,6 +733,16 @@ class KVCacheRecvingThread(threading.Thread):
                 self._submit_request(request_data)
             except Exception as e:
                 logger.error("Error in KVCacheTransferThread. error=%s. ", e)
+
+        # Peer handlers may resubmit work until every queued pull has finished.
+        # Join the pool before closing sockets. The caller bounds both waits.
+        self.request_queue.join()
+        self.executor.shutdown(wait=True)
+        for sockets in self.remote_sockets.values():
+            for sock in sockets:
+                self._close_remote_socket(sock)
+        self.remote_sockets.clear()
+        self._drained = True
 
     def _submit_request(self, request_data: dict[str, Any]) -> None:
         peer_key = (request_data["remote_host"], request_data["remote_handshake_port"])
@@ -685,7 +755,39 @@ class KVCacheRecvingThread(threading.Thread):
                 should_start_worker = True
 
         if should_start_worker:
-            self.executor.submit(self._handle_peer_requests, peer_key)
+            self._schedule_peer(peer_key)
+
+    def _schedule_peer(self, peer_key: tuple[str, int]) -> None:
+        # A failed pool initializer rejects already submitted futures. Complete
+        # their queued pulls as failures so neither the scheduler nor join()
+        # waits forever. Running transfers retain their own completion path.
+        def fail_queued(error: BaseException | None) -> None:
+            if error is None:
+                return
+            logger.error("Cannot start Mooncake pull handler for %s: %s", peer_key, error)
+            with self.peer_request_queues_lock:
+                pending = self.peer_request_queues.pop(peer_key, deque())
+                self.active_peer_request_handlers.discard(peer_key)
+            for request in pending:
+                self._mark_failed_recv_request(request["request_id"], request["local_block_ids"])
+                self._handle_peer_request(peer_key, request)
+
+        try:
+            future = self.executor.submit(self._handle_peer_requests, peer_key)
+        except RuntimeError as exc:
+            fail_queued(exc)
+        else:
+            future.add_done_callback(
+                lambda done: fail_queued(
+                    CancelledError("pull handler cancelled") if done.cancelled() else done.exception()
+                )
+            )
+
+    def _handle_peer_request(self, peer_key: tuple[str, int], request: dict[str, Any]) -> None:
+        try:
+            self._handle_request(request)
+        except Exception:
+            logger.exception("Error handling KV cache transfer request for peer %s:%d.", *peer_key)
 
     def _handle_peer_requests(self, peer_key: tuple[str, int]) -> None:
         requests_handled = 0
@@ -699,14 +801,7 @@ class KVCacheRecvingThread(threading.Thread):
                 req_meta = peer_queue.popleft()
 
             requests_handled += 1
-            try:
-                self._handle_request(req_meta)
-            except Exception:
-                logger.exception(
-                    "Error handling KV cache transfer request for peer %s:%d.",
-                    peer_key[0],
-                    peer_key[1],
-                )
+            self._handle_peer_request(peer_key, req_meta)
 
         should_resubmit = False
         with self.peer_request_queues_lock:
@@ -718,7 +813,7 @@ class KVCacheRecvingThread(threading.Thread):
                 self.active_peer_request_handlers.discard(peer_key)
 
         if should_resubmit:
-            self.executor.submit(self._handle_peer_requests, peer_key)
+            self._schedule_peer(peer_key)
 
     def _mark_request_task_submitted(self, req_meta: dict[str, Any]) -> None:
         request_id = req_meta["request_id"]
@@ -766,6 +861,14 @@ class KVCacheRecvingThread(threading.Thread):
                     self._mark_failed_recv_request(request_id, req_meta["local_block_ids"])
                     logger.exception("Failed to transfer KV cache for request %s: %s", remote_request_id, e)
         finally:
+            # A successful device read can race P recycling the source blocks.
+            # Confirm ownership before the last shard publishes D's completion.
+            confirmed = self._send_done_recv_signal(
+                remote_request_id, remote_host, remote_handshake_port, remote_port_send_num
+            )
+            if not confirmed and req_meta.get("awaiting_kvs", True) and not transfer_failed:
+                self._mark_failed_recv_request(request_id, req_meta["local_block_ids"])
+            self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
             all_tasks_done = self._mark_request_task_done(request_id, all_task_done)
             if all_tasks_done:
                 transfer_failed = transfer_failed or self._is_failed_recv_request(request_id)
@@ -789,15 +892,14 @@ class KVCacheRecvingThread(threading.Thread):
                 if req_meta.get("awaiting_kvs", True):
                     self.task_tracker.update_done_task_count(request_id)
                 else:
+                    # No finished ID will reach get_and_clear_failed_recv_requests
+                    # for a notification-only request, even after pool rejection.
+                    with self.failed_recv_requests_lock:
+                        self.failed_recv_requests.discard(request_id)
                     self.task_tracker.update_done_task_count(request_id, report_completion=False)
                 with self.proc_not_transfer_request_lock:
                     self.proc_not_transfer_request.pop(remote_request_id, None)
             self.request_queue.task_done()
-            self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
-            # Always send the done signal to the remote host to ensure proper
-            # resource cleanup. Failing to do so may cause a memory leak on the
-            # remote host.
-            self._send_done_recv_signal(remote_request_id, remote_host, remote_handshake_port, remote_port_send_num)
 
     def _send_done_signal_to_free_remote_port(
         self, request_id: str, remote_host: str, remote_port_send_num: dict[int, RemotePortInfo]
@@ -1069,28 +1171,30 @@ class KVCacheRecvingThread(threading.Thread):
             dst_list,
             length_list,
         )
-        ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
-        if ret < 0:
-            if self.vllm_config.parallel_config.enable_fault_tolerance:
-                invalidate_cached_metadata(
-                    self.kv_caches_base_addr[remote_engine_id],
-                    remote_handshake_port,
-                    remote_kv_caches_base_addrs,
-                    self.remote_metadata_lock,
-                )
-            logger.error(
-                "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
-                req_meta["remote_request_id"],
-                ret,
+        try:
+            ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
+            if ret < 0:
+                raise RuntimeError(f"Mooncake transfer failed, ret: {ret}")
+        except Exception:
+            # P may restart on the same control port with new addresses.
+            # Refresh on the next request, never retry the failed allocation.
+            invalidate_cached_metadata(
+                self.kv_caches_base_addr[remote_engine_id],
+                remote_handshake_port,
+                remote_kv_caches_base_addrs,
+                self.remote_metadata_lock,
             )
-            raise RuntimeError(f"Mooncake transfer failed, ret: {ret}")
+            raise
 
         req_end_time = time.perf_counter()
         req_transfer_elapsed = (req_end_time - req_start_time) * 1000
         logger.info(
-            "KV cache transfer for request %s took %.2f ms. local_ip %s local_device_id %s remote_session_id %s",
+            "KV cache transfer for request %s took %.2f ms. bytes %d "
+            "local_request_id %s local_ip %s local_device_id %s remote_session_id %s",
             remote_request_id,
             req_transfer_elapsed,
+            sum(length_list),
+            req_meta.get("request_id"),
             get_ip(),
             self.tp_rank,
             session_id,
@@ -1497,13 +1601,30 @@ class KVCacheRecvingThread(threading.Thread):
         )
         torch_npu.npu_scatter_pa_kv_cache(k_buffer, v_buffer, k_cache_layer, v_cache_layer, slot_mapping)
 
+    def _exchange(self, sock: Socket, data: bytes, path: str) -> bytes:
+        deadline = self._shutdown_deadline
+        if deadline is None:
+            ensure_zmq_send(sock, data, path)
+            return ensure_zmq_recv(sock, path)
+        # During drain, share the remaining timeout across peers. Leave time
+        # for pool and socket teardown even if several endpoints disappear.
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        timeout_ms = min(int(self.timeout * 1000), remaining_ms // 4)
+        if timeout_ms <= 0:
+            raise RuntimeError(f"Mooncake shutdown timed out contacting {path}")
+        sock.setsockopt(SNDTIMEO, timeout_ms)
+        sock.setsockopt(RCVTIMEO, timeout_ms)
+        ensure_zmq_send(sock, data, path, max_retries=1)
+        return ensure_zmq_recv(sock, path, max_retries=1)
+
     def _get_remote_metadata(self, remote_host: str, remote_handshake_port: int) -> None:
         """Get the metadata from the remote host."""
         sock: zmq.Socket | None = None  # type: ignore
         try:
             sock = self._get_remote_socket(remote_host, remote_handshake_port)
-            ensure_zmq_send(sock, self.encoder.encode((GET_META_MSG, "")), f"{remote_host}:{remote_handshake_port}")
-            metadata_bytes = ensure_zmq_recv(sock, f"{remote_host}:{remote_handshake_port}")
+            metadata_bytes = self._exchange(
+                sock, self.encoder.encode((GET_META_MSG, "")), f"{remote_host}:{remote_handshake_port}"
+            )
             agent_meta = self.decoder.decode(metadata_bytes)
             engine_id = agent_meta.engine_id
             assert engine_id != self.local_engine_id, (
@@ -1525,8 +1646,8 @@ class KVCacheRecvingThread(threading.Thread):
                 self.remote_block_stride_per_addr[engine_id][remote_handshake_port] = agent_meta.block_strides
         except Exception:
             if isinstance(sock, zmq.Socket):  # type: ignore
-                sock.close()
-                sock = None
+                failed, sock = sock, None
+                self._discard_remote_socket(failed, remote_host, remote_handshake_port)
             raise
         finally:
             if sock is not None:
@@ -1539,7 +1660,7 @@ class KVCacheRecvingThread(threading.Thread):
         remote_host: str,
         remote_handshake_port: int,
         remote_port_send_num: dict[int, RemotePortInfo],
-    ):
+    ) -> bool:
         logger.debug(
             "Sending done recving signal for request %s to %s:%d", request_id, remote_host, remote_handshake_port
         )
@@ -1547,32 +1668,50 @@ class KVCacheRecvingThread(threading.Thread):
         try:
             sock = self._get_remote_socket(remote_host, remote_handshake_port)
             data_bytes = self.encoder.encode((DONE_RECVING_MSG, request_id, remote_port_send_num))
-            ensure_zmq_send(sock, data_bytes, f"{remote_host}:{remote_handshake_port}")
-            resp = ensure_zmq_recv(sock, f"{remote_host}:{remote_handshake_port}")
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug("Received response for request %s: %s", request_id, resp.decode("utf-8"))
-            if resp != b"ACK":
-                logger.error(
-                    "Failed to receive ACK for request. request_id=%s, source=%s:%d. ",
-                    request_id,
-                    remote_host,
-                    remote_handshake_port,
+            resp = self._exchange(sock, data_bytes, f"{remote_host}:{remote_handshake_port}")
+            if resp == b"EXPIRED":
+                # A rejected reservation is a valid reply. Other queued pulls
+                # can still use this connection, including during shutdown.
+                logger.warning(
+                    "Cannot confirm pull for %s from %s:%d: EXPIRED", request_id, remote_host, remote_handshake_port
                 )
-                raise RuntimeError(f"Failed to receive ACK, resp: {resp.decode('utf-8')}")
-        except RuntimeError as e:
+                return False
+            if resp != b"ACK":
+                raise RuntimeError(f"Unexpected pull confirmation {resp!r}")
+            return True
+        except Exception as e:
             if isinstance(sock, zmq.Socket):  # type: ignore
-                sock.close()
-                sock = None
-                logger.warning("Unexpected error occurred in socket. error=%s. ", e)
+                failed, sock = sock, None
+                self._discard_remote_socket(failed, remote_host, remote_handshake_port)
+            logger.warning(
+                "Cannot confirm pull for %s from %s:%d: %s", request_id, remote_host, remote_handshake_port, e
+            )
+            return False
         finally:
             if sock is not None:
                 self._return_remote_socket(sock, remote_host, remote_handshake_port)
                 logger.debug("Returned socket to pool for %s:%d", remote_host, remote_handshake_port)
 
+    @staticmethod
+    def _close_remote_socket(sock: Socket) -> None:
+        # Each REQ owns its context. A dead peer cannot drain an unsent message.
+        sock.close(linger=0)
+        sock.context.term()
+
+    def _discard_remote_socket(self, sock: Socket, host: str, port: int) -> None:
+        # Never spend another full retry budget on a failed peer while draining.
+        # During normal service a subsequent request can reconnect as usual.
+        if self._shutdown_deadline is not None:
+            with self.remote_sockets_lock:
+                self._disconnected_peers.add(make_zmq_path("tcp", host, port))
+        self._close_remote_socket(sock)
+
     def _get_remote_socket(self, remote_host: str, remote_handshake_port: int) -> zmq.Socket:  # type: ignore
         """Get a socket to the remote host."""
         remote_path = make_zmq_path("tcp", remote_host, remote_handshake_port)
         with self.remote_sockets_lock:
+            if remote_path in self._disconnected_peers:
+                raise RuntimeError(f"Mooncake peer disconnected during shutdown: {remote_path}")
             if self.remote_sockets[remote_path]:
                 return self.remote_sockets[remote_path].popleft()
 
@@ -1582,6 +1721,7 @@ class KVCacheRecvingThread(threading.Thread):
                 path=remote_path,
                 socket_type=zmq.REQ,  # type: ignore
                 bind=False,
+                linger=0,
             )
             sock.setsockopt(
                 zmq.SNDTIMEO,  # type: ignore
@@ -1648,6 +1788,14 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):
         assert vllm_config.kv_transfer_config is not None
+        # The internal ID is the reservation key. A late ACK for a reused
+        # external ID must never release a different request's blocks.
+        if (
+            getattr(envs, "VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", False)
+            and vllm_config.ec_transfer_config is not None
+            and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+        ):
+            raise ValueError("Mooncake KV pull requires request ID randomization on the producer")
         # vLLM main's KVConnectorBase_V1.__init__ tracks `_kv_cache_config`
         # (and `_role`), which `get_loaded_kv_cache_group_ids` reads.
         super().__init__(vllm_config, role, kv_cache_config)
@@ -1710,10 +1858,18 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
+    def shutdown(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.shutdown()
+
+    def release_registered_buffers(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.release_registered_buffers()
+
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """Get the finished recving and sending requests."""
-        assert self.connector_worker is not None
-        return self.connector_worker.get_finished()
+        results = self.get_transfer_results(finished_req_ids)
+        return results.finished_sending, results.finished_recving
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get the block ids whose KV load failed."""
@@ -1722,7 +1878,7 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
         assert self.connector_worker is not None
-        return self.connector_worker.get_transfer_results()
+        return self.connector_worker.get_transfer_results(finished_req_ids)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
@@ -2180,6 +2336,8 @@ class MooncakeConnectorScheduler:
 class MooncakeConnectorWorker:
     """Implementation of Worker side methods"""
 
+    _manages_transfer_engine = True
+
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig):
         self._get_prefill_decode_size(vllm_config)
         os.environ["ASCEND_TRANSFER_TIMEOUT"] = str(get_transfer_timeout_value())
@@ -2265,15 +2423,12 @@ class MooncakeConnectorWorker:
         # invalid device handle during HcclCommPrepare.
         device_name = str(torch.npu.current_device())
         inject_qos(vllm_config.kv_transfer_config.kv_connector_extra_config)
-        self.engine = global_te.get_transfer_engine(
-            self.side_channel_host,
-            device_name=device_name,
-        )
-        self.te_rpc_port = self.engine.get_rpc_port()
 
         # Background thread for sending or receiving KV caches.
         self.kv_send_thread: KVCacheSendingThread | None = None
         self.kv_recv_thread: KVCacheRecvingThread | None = None
+        self._main_buffers_registered = False
+        self._shutdown_complete = False
 
         # Handshake metadata of this worker
         self.xfer_handshake_metadata: MooncakeAgentMetadata | None = None
@@ -2289,6 +2444,17 @@ class MooncakeConnectorWorker:
             self.tp_num_need_pulls = num_d_block_heads // num_p_block_heads
         self.local_remote_block_port_mapping: dict[str, list[list[int]] | None] = {}
         self.remote_port_send_num: dict[str, dict[int, RemotePortInfo]] = {}
+
+        self.engine = global_te.get_transfer_engine(
+            self.side_channel_host, device_name=device_name, worker_managed=self._manages_transfer_engine
+        )
+        try:
+            self.te_rpc_port = self.engine.get_rpc_port()
+        except Exception:
+            if self._manages_transfer_engine:
+                global_te.release_worker_engine(self.engine)
+            self.engine = None
+            raise
 
     def _get_prefill_decode_size(self, vllm_config: VllmConfig):
         # get prefill tp and dp size from extra config
@@ -2755,6 +2921,9 @@ class MooncakeConnectorWorker:
             register_regions = collect_storage_merged_register_regions(kv_caches)
 
         validate_register_region_count(register_regions)
+        # Retain ownership even if rollback of a partial registration fails.
+        self._main_buffers_registered = True
+        self._shutdown_complete = False
         global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
 
         logger.debug(
@@ -2833,14 +3002,35 @@ class MooncakeConnectorWorker:
                 raise RuntimeError("Timeout waiting for KV Cache thread to be ready.")
             time.sleep(3)
 
+    def shutdown(self) -> None:
+        if not self._manages_transfer_engine or self._shutdown_complete:
+            return
+        for thread in (self.kv_send_thread, self.kv_recv_thread):
+            if thread is not None:
+                thread.shutdown(timeout=PULL_THREAD_SHUTDOWN_TIMEOUT_SECONDS)
+        self._shutdown_complete = True
+
+    def release_registered_buffers(self) -> None:
+        """Called by NPUWorker after both KV and EC have stopped and the device is idle."""
+        if not self._manages_transfer_engine or self.engine is None:
+            return
+        if not self._shutdown_complete:
+            raise RuntimeError("Mooncake pull threads must stop before unregistering KV buffers")
+        if self._main_buffers_registered:
+            global_te.release_buffers()
+            self._main_buffers_registered = False
+        if self.kv_recv_thread is not None:
+            self.kv_recv_thread.engine = None
+        global_te.release_worker_engine(self.engine)
+        self.engine = None
+
     def get_finished(self) -> tuple[set[str], set[str]]:
         results = self.get_transfer_results()
         return results.finished_sending, results.finished_recving
 
-    def get_transfer_results(self) -> KVConnectorTransferResults:
+    def get_transfer_results(self, finished_req_ids: set[str] | None = None) -> KVConnectorTransferResults:
         done_sending = (
-            self.kv_send_thread.get_and_clear_finished_requests(  # type: ignore[union-attr]
-            )
+            self.kv_send_thread.get_and_clear_finished_requests(finished_req_ids)  # type: ignore[union-attr]
             if self.kv_role == "kv_producer"
             else set()
         )

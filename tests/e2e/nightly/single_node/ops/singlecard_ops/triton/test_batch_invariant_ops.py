@@ -3,7 +3,9 @@
 
 import pytest
 import torch
+import torch_npu
 
+from vllm_ascend.batch_invariant import addmm_with_native_bf16_bias
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.batch_invariant.matmul import (
@@ -371,3 +373,25 @@ def test_addmm_batch_invariant_alpha_beta_precision(dtype, alpha, beta):
     expected = (expected + beta * input_.cpu().float()).to(dtype)
 
     assert_kernel_close(actual, expected)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A2, reason="Exercises the A2 BF16 bias projection")
+def test_addmm_bf16_projection_preserves_tiles_and_batch_invariance():
+    # Qwen2.5-VL-7B layer 0 shape for a 448px image; the final tile is partial.
+    generator = torch.Generator().manual_seed(SEED)
+    x = torch.randn((281, 3584), generator=generator).mul_(0.1).bfloat16()
+    weight = torch.randn((4608, 3584), generator=generator).mul_(0.1).bfloat16()
+    bias = torch.randn(4608, generator=generator).bfloat16()
+    expected = (x.float() @ weight.float().T + bias.float()).bfloat16()
+    x, weight, bias = (tensor.to(DEVICE) for tensor in (x, weight, bias))
+    # Match init_batch_invariance() in serving and restore the test worker's state.
+    previous_level = torch_npu.npu._get_deterministic_level()
+    try:
+        torch_npu.npu.set_deterministic_level(3)
+        actual = addmm_with_native_bf16_bias(bias, x, weight.T)
+        assert_kernel_close(actual, expected)
+        for length in (1, 128, 256):
+            prefix = addmm_with_native_bf16_bias(bias, x[:length], weight.T)
+            torch.testing.assert_close(prefix, actual[:length], rtol=0, atol=0)
+    finally:
+        torch_npu.npu.set_deterministic_level(previous_level)

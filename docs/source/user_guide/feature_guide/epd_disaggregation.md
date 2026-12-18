@@ -11,6 +11,23 @@ transport setups. Choose the setup for your hardware, start a single-host
 **1E + 1PD** service, then add shared caching and a second Encoder. The serving
 commands use the `ascend` Mooncake protocol in both setups.
 
+## MRV2 standalone encoder and Pull example
+
+For a local check with a shared EC directory, run the following from the
+repository root on two idle devices. The script starts E, PD and the proxy,
+checks their health, sends an image, runs the benchmark and stops the services.
+
+```bash
+MODEL=/path/to/Qwen2.5-VL-7B-Instruct MM_IMAGE_PATH=/path/to/example.png \
+CARD_E=0 CARD_PD=1 NUM_PROMPTS=4 bash examples/disaggregated_encoder/disagg_1e1pd_example.sh
+```
+
+For an independent encoder, start only the producer with `--mm-encoder-only`.
+A successful image request returns `ec_transfer_params` and zero completion
+tokens. Use the [MRV2 topology and protocol guide](../../developer_guide/Design_Documents/epd_disaggregation.md)
+for the full command, three-stage deployment and checks. This example uses
+`ECExampleConnector`. The rest of this page covers `ECMooncakeConnector`.
+
 ## Deployment overview
 
 ```text

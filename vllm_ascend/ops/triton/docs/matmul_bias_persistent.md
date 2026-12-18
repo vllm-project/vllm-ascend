@@ -48,3 +48,9 @@ The test guards the 1:1 wrapper against an fp32 CPU golden, across fp16/bf16, `b
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_batch_invariant_ops.py -k matmul_bias_persistent
 ```
+
+On Atlas A2 with the AscendC batch-invariant package, BF16 `aten::addmm` with a per-column bias and unit `alpha` and `beta`
+uses `torch_npu.npu_linear` under batch-invariant mode. This keeps the bias
+in the fused projection and avoids a cold-start tile accumulation error seen
+when Qwen2.5-VL-7B consumes external image embeddings. The precision test
+covers the 281 × 3584 input and the 4608 output channels of that projection.

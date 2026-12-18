@@ -8,6 +8,7 @@ import time
 import types
 import unittest
 from collections import defaultdict, deque
+from concurrent.futures import Future
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -21,6 +22,7 @@ from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.request import RequestStatus
 from zmq.constants import ROUTER
+from zmq.error import Again
 from zmq.sugar.socket import Socket
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -113,6 +115,17 @@ def make_agent_metadata(**overrides: Any) -> MooncakeAgentMetadata:
     return MooncakeAgentMetadata(**metadata)
 
 
+def test_epd_pull_producer_requires_distinct_reservation_ids():
+    config = MockVllmConfig()
+    config.ec_transfer_config = object()
+    config.kv_transfer_config.kv_role = "kv_producer"
+    with (
+        patch.object(sys.modules[MooncakeConnector.__module__].envs, "VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", True),
+        pytest.raises(ValueError, match="request ID randomization"),
+    ):
+        MooncakeConnector(config, KVConnectorRole.SCHEDULER)
+
+
 @pytest.mark.parametrize("pp_rank,pcp_rank,tp_rank,port", [(0, 0, 0, 5555), (0, 1, 1, 5560), (1, 0, 1, 5564)])
 def test_sender_endpoint_includes_pipeline_and_prefill_context_ranks(pp_rank, pcp_rank, tp_rank, port):
     """HIST-002 boundary: rank-local endpoint and readiness before receiving."""
@@ -152,7 +165,37 @@ def test_sender_endpoint_includes_pipeline_and_prefill_context_ranks(pp_rank, pc
         assert not sender.is_alive()
 
 
+def make_epd_sender():
+    config = MockVllmConfig()
+    config.ec_transfer_config = object()
+    return KVCacheSendingThread(
+        config, 0, 1, "prefill", "127.0.0.1", 6000, make_agent_metadata(), threading.Event(), {}, 0
+    )
+
+
 class TestKVCacheSendingThread(unittest.TestCase):
+    def test_shutdown_during_ack_retry(self):
+        module = sys.modules[KVCacheSendingThread.__module__]
+        attempted = threading.Event()
+
+        def blocked_ack(*args, **kwargs):
+            attempted.set()
+            raise Again()
+
+        with patch.object(module, "zmq_ctx") as transport:
+            socket = transport.return_value.__enter__.return_value
+            socket.recv_multipart.return_value = [b"peer", b"", msgspec.msgpack.encode((DONE_RECVING_MSG, "req", {}))]
+            socket.send_multipart.side_effect = blocked_ack
+            sender = make_epd_sender()
+            sender.task_tracker.add_req_to_process("req")
+            sender.start()
+            try:
+                self.assertTrue(attempted.wait(3))
+            finally:
+                sender.shutdown(timeout=3)
+            self.assertFalse(sender.is_alive())
+            transport.return_value.__exit__.assert_called_once()
+
     def test_multiple_done_messages_complete_only_after_all_pulls(self):
         """UT-IT: real sender counter gates completion; peers may finish in either order.
 
@@ -903,7 +946,12 @@ class TestKVCacheRecvingThreadBasic(unittest.TestCase):
         concurrent_jobs = []
         self.thread.executor.shutdown(wait=True)
         self.thread.executor = MagicMock()
-        self.thread.executor.submit.side_effect = lambda fn, *args: scheduled.append((fn, args))
+
+        def schedule(fn, *args):
+            scheduled.append((fn, args))
+            return MagicMock()
+
+        self.thread.executor.submit.side_effect = schedule
 
         def request(request_id, host, port):
             return {
@@ -1020,6 +1068,7 @@ class TestSocketManagement(unittest.TestCase):
         self.assertEqual(kwargs.get("path"), "tcp://test_host:12345")
         self.assertEqual(kwargs.get("socket_type"), zmq.REQ)  # type: ignore
         self.assertFalse(kwargs.get("bind", True))
+        self.assertEqual(kwargs["linger"], 0)
         mock_sock.setsockopt.assert_any_call(zmq.SNDTIMEO, int(self.thread.timeout * 1000))  # type: ignore
         mock_sock.setsockopt.assert_any_call(zmq.RCVTIMEO, int(self.thread.timeout * 1000))  # type: ignore
 
@@ -1664,7 +1713,8 @@ class TestMetadataHandling(unittest.TestCase):
                 self.thread._get_remote_metadata("host1", 5555)
 
             self.assertEqual(str(context.exception), "Network error")
-            mock_socket.close.assert_called_once()
+            mock_socket.close.assert_called_once_with(linger=0)
+            mock_socket.context.term.assert_called_once_with()
             mock_return_socket.assert_not_called()
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.time.sleep")
@@ -1684,13 +1734,17 @@ class TestMetadataHandling(unittest.TestCase):
         mock_get_socket.assert_called_once_with("host1", 5555)
         mock_send.assert_called_once()
         mock_recv.assert_called_once()
-        failed_socket.close.assert_called_once_with()
+        failed_socket.close.assert_called_once_with(linger=0)
+        failed_socket.context.term.assert_called_once_with()
         mock_return_socket.assert_not_called()
         mock_sleep.assert_not_called()
 
 
 class TestMainThreadLoop(unittest.TestCase):
     def setUp(self):
+        device = patch.object(torch.npu, "set_device")
+        self.set_device = device.start()
+        self.addCleanup(device.stop)
         self.engine = MagicMock()
         self.ready_event = threading.Event()
         self.vllm_config = MockVllmConfig()
@@ -1712,6 +1766,134 @@ class TestMainThreadLoop(unittest.TestCase):
             prefill_pp_layer_partition=None,
         )
         self.thread.request_queue = queue.Queue()
+
+    def _observe_queue_drain(self):
+        draining = threading.Event()
+        join_queue = self.thread.request_queue.join
+
+        def drain():
+            draining.set()
+            join_queue()
+
+        observer = patch.object(self.thread.request_queue, "join", side_effect=drain)
+        observer.start()
+        self.addCleanup(observer.stop)
+        return draining
+
+    def test_shutdown_after_peer_disconnect_stops_retrying_that_peer(self):
+        receiver = self.thread
+        socket = MagicMock(spec=Socket)
+        socket.recv.side_effect = Again()
+        receiver.remote_sockets["tcp://127.0.0.1:5555"].append(socket)
+        draining = self._observe_queue_drain()
+        get_socket = receiver._get_remote_socket
+
+        def wait_for_drain(host, port):
+            draining.wait(3)
+            return get_socket(host, port)
+
+        receiver.start()
+        with (
+            patch.object(receiver, "_get_remote_socket", side_effect=wait_for_drain),
+            patch(f"{KVCacheRecvingThread.__module__}.make_zmq_socket") as reconnect,
+        ):
+            for index in range(2):
+                req = str(index)
+                receiver.task_tracker.add_req_to_process(req)
+                receiver.add_request(req, req, ([index],), (), [], "other", "127.0.0.1", 5555, all_task_done=True)
+            receiver.shutdown(timeout=3)
+            reconnect.assert_not_called()
+        socket.recv.assert_called_once_with()
+        socket.close.assert_called_once_with(linger=0)
+        socket.context.term.assert_called_once_with()
+        self.assertEqual(receiver.get_and_clear_finished_requests(), {"0", "1"})
+        self.assertEqual(receiver.get_and_clear_invalid_block_ids(), {0, 1})
+
+    def test_shutdown_drains_cancelled_peer_handler(self):
+        future: Future[None] = Future()
+        self.assertTrue(future.cancel())
+        with patch.object(self.thread.executor, "submit", return_value=future):
+            self._check_rejected_request(awaiting_kvs=True)
+
+    def test_shutdown_after_pool_initializer_failure(self):
+        self.set_device.side_effect = RuntimeError("cannot initialize device")
+        self._check_rejected_request(awaiting_kvs=True)
+
+    def test_shutdown_after_rejected_peer_submission(self):
+        with patch.object(self.thread.executor, "submit", side_effect=RuntimeError("pool unavailable")):
+            self._check_rejected_request(awaiting_kvs=True)
+
+    def test_rejected_notification_releases_request_id_without_reporting_a_pull(self):
+        with patch.object(self.thread.executor, "submit", side_effect=RuntimeError("pool unavailable")):
+            self._check_rejected_request(awaiting_kvs=False)
+
+    def _check_rejected_request(self, *, awaiting_kvs):
+        receiver = self.thread
+        receiver.task_tracker.add_req_to_process("req")
+        blocks = ([7],) if awaiting_kvs else ()
+        receiver.add_request(
+            "req", "remote", blocks, (), [], "other", "127.0.0.1", 5555, all_task_done=True, awaiting_kvs=awaiting_kvs
+        )
+        with patch.object(receiver, "_send_done_recv_signal") as done:
+            receiver.start()
+            receiver.shutdown(timeout=3)
+            done.assert_called_once_with("remote", "127.0.0.1", 5555, {})
+        self.assertFalse(receiver.peer_request_queues)
+        self.assertFalse(receiver.active_peer_request_handlers)
+        self.assertEqual(receiver.get_and_clear_finished_requests(), {"req"} if awaiting_kvs else set())
+        self.assertEqual(receiver.get_and_clear_invalid_block_ids(), {7} if awaiting_kvs else set())
+        self.assertNotIn("req", receiver.task_tracker.reqs_to_process)
+        if not awaiting_kvs:
+            self.assertNotIn("req", receiver.failed_recv_requests)
+
+    def test_shutdown_drains_resubmitted_pulls_and_final_ack(self):
+        receiver = self.thread
+        count = MAX_REQUESTS_PER_PEER_HANDLER + 1
+        draining = self._observe_queue_drain()
+        last_ack = threading.Event()
+        release = threading.Event()
+        handled = []
+        socket = MagicMock(spec=Socket)
+        receiver.remote_sockets["peer"].append(socket)
+
+        def acknowledge(request_id, *args):
+            handled.append(request_id)
+            if len(handled) == count:
+                last_ack.set()
+                release.wait(5)
+            return True
+
+        def enqueue(index):
+            receiver.add_request(str(index), str(index), (), (), [], "prefill", "localhost", 1234, all_task_done=True)
+
+        # Keep the first peer handler busy until the entire FIFO is submitted.
+        # The last pull must then be resubmitted while shutdown is in progress.
+        for index in range(count):
+            enqueue(index)
+        with (
+            patch.object(receiver, "_transfer_kv_cache_all_groups", side_effect=lambda _: draining.wait(5)),
+            patch.object(receiver, "_send_done_recv_signal", side_effect=acknowledge),
+        ):
+            receiver.start()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "did not drain"):
+                    receiver.shutdown(timeout=0)
+                self.assertTrue(last_ack.wait(3))
+                self.assertTrue(draining.is_set())
+                with self.assertRaisesRegex(RuntimeError, "did not drain"):
+                    receiver.shutdown(timeout=0)
+                with self.assertRaisesRegex(RuntimeError, "stopping"):
+                    enqueue(count)
+                socket.close.assert_not_called()
+            finally:
+                release.set()
+                receiver.shutdown(timeout=3)
+        receiver.shutdown(timeout=0)
+        self.assertEqual(handled, [str(i) for i in range(count)])
+        self.assertFalse(receiver.is_alive())
+        self.assertFalse(receiver.remote_sockets)
+        socket.close.assert_called_once_with(linger=0)
+        socket.context.term.assert_called_once_with()
 
     @patch.object(KVCacheRecvingThread, "_submit_request")
     def test_run_loop_normal(self, mock_submit):
@@ -1735,6 +1917,7 @@ class TestMainThreadLoop(unittest.TestCase):
 
 class MockVllmConfig:
     num_hash_lookahead_tokens = 0
+    ec_transfer_config: object | None = None
 
     def __init__(self):
         self.model_config = MagicMock()
@@ -1848,7 +2031,10 @@ def wire_transfer_contract(monkeypatch, request):
     local_addrs, remote_addrs = [[0x1000, 0x2000]], [[0x3000, 0x4000]]
     lengths, local_strides, remote_strides, scales = [[64, 64]], [[80, 80]], [[96, 96]], [[1, 1]]
     caches: dict[str, tuple[torch.Tensor, ...]] = {layer_name: (torch.empty(1), torch.empty(1))}
-    if getattr(request, "param", None) == "split-kernels":
+    if getattr(request, "param", None) == "expanded-blocks":
+        # Each logical FullAttention block spans two kernel blocks.
+        scales, lengths = [[2, 2]], [[32, 32]]
+    elif getattr(request, "param", None) == "split-kernels":
         # One manager group, two transfer groups, different kernel scales.
         # This is a fixed mixed-layout schema, not a real-model accuracy test.
         config.model_config.hf_text_config.num_hidden_layers = 2
@@ -1890,6 +2076,7 @@ def wire_transfer_contract(monkeypatch, request):
         kv_caches=caches,
         kv_group2layeridx=worker.kv_group2layeridx,
         block_size_scale=worker.block_size_scale,
+        use_request_level_recv_errors=worker._use_request_level_recv_errors,
     )
     worker.kv_recv_thread = receiver
     peer = make_agent_metadata(
@@ -1981,32 +2168,37 @@ def test_empty_local_shard_still_completes_an_awaited_receive(wire_transfer_cont
     assert worker.get_finished() == (set(), {"decode-request"})
 
 
+def _wire_params(worker, remote_id, blocks, **params):
+    return {
+        "remote_request_id": remote_id,
+        "remote_engine_id": "prefill-engine",
+        "remote_host": "127.0.0.1",
+        "remote_port": 6000,
+        "remote_block_ids": (blocks,),
+        "remote_block_size": worker.block_size,
+        **params,
+    }
+
+
 @pytest.mark.parametrize(
     "computed_tokens,local_blocks,remote_offsets",
     [(0, [1, 2], [288, 384]), (16, [1, 2], [384, 480])],
     ids=["no-prefix", "partial-prefix"],
 )
+@pytest.mark.parametrize("reply", [b"ACK", b"EXPIRED", RuntimeError("lost ACK")])
 def test_metadata_to_wire_descriptors_and_completion(
-    wire_transfer_contract, computed_tokens, local_blocks, remote_offsets
+    wire_transfer_contract, computed_tokens, local_blocks, remote_offsets, reply
 ):
     """UT-IT: prefix + padded P/D layout reaches the backend without bridging mocks."""
     worker, receiver, engine, socket, peer = wire_transfer_contract
-    socket.recv.side_effect = [msgspec.msgpack.encode(peer), b"ACK"]
+    socket.recv.side_effect = [msgspec.msgpack.encode(peer), reply]
     metadata = MooncakeConnectorMetadata()
     metadata.reqs_in_batch.add("decode-request")
     metadata.add_new_req(
         "decode-request",
         (local_blocks,),
         48 - computed_tokens,
-        {
-            "remote_request_id": "prefill-request",
-            "remote_engine_id": "prefill-engine",
-            "remote_host": "127.0.0.1",
-            "remote_port": 6000,
-            "remote_block_ids": ([3, 4, 5],),
-            "remote_block_size": 16,
-            "num_computed_tokens": computed_tokens,
-        },
+        _wire_params(worker, "prefill-request", [3, 4, 5], num_computed_tokens=computed_tokens),
     )
     worker.start_load_kv(metadata)
     assert worker.get_finished() == (set(), set())
@@ -2022,10 +2214,86 @@ def test_metadata_to_wire_descriptors_and_completion(
     )
     messages = [msgspec.msgpack.decode(call.args[0]) for call in socket.send.call_args_list]
     assert messages == [[GET_META_MSG, ""], [DONE_RECVING_MSG, "prefill-request", {}]]
-    assert worker.get_block_ids_with_load_errors() == set()
+    assert worker.get_block_ids_with_load_errors() == (set() if reply == b"ACK" else set(local_blocks))
     assert worker.get_finished() == (set(), {"decode-request"})
     assert not receiver.task_tracker.reqs_to_process
     assert worker.get_finished() == (set(), set())
+
+
+def test_epd_pull_rejects_stale_reservations_without_losing_the_next_request(wire_transfer_contract):
+    """Exercise both ends of the control protocol through a reused connection."""
+    worker, receiver, _, _, peer = wire_transfer_contract
+    sender = make_epd_sender()
+    for remote_id in ("expired", "cancelled", "live", "next"):
+        sender.task_tracker.add_req_to_process(remote_id)
+    sender.add_delayed_request("expired", 0)
+    sender.add_delayed_request("live", time.time())
+    # The deadline applies before the next poll, which releases expired blocks.
+    assert sender._confirm_pull("expired", {}) == b"EXPIRED"
+    assert sender.get_and_clear_finished_requests({"cancelled", "live"}) == {"expired"}
+
+    client, server = MagicMock(spec=Socket), MagicMock(spec=Socket)
+    pool = receiver.remote_sockets[make_zmq_path("tcp", "127.0.0.1", 6000)]
+    pool.clear()
+    pool.append(client)
+
+    def reply():
+        server.recv_multipart.side_effect = [[b"peer", b"", client.send.call_args.args[0]], SystemExit]
+        with pytest.raises(SystemExit):
+            sender.run_busy_loop(server)
+        return server.send_multipart.call_args.args[0][-1]
+
+    sender.metadata = peer
+    client.recv.side_effect = reply
+    requests = [("cancelled", False), ("expired", False), ("live", True), ("live", False), ("next", True)]
+    metadata = MooncakeConnectorMetadata()
+    for block, (remote_id, _) in enumerate(requests, 1):
+        request_id = f"local-{block}"
+        metadata.reqs_in_batch.add(request_id)
+        metadata.add_new_req(request_id, ([block],), worker.block_size, _wire_params(worker, remote_id, [3]))
+    worker.start_load_kv(metadata)
+    # All pulls have already been admitted when the receiver starts draining.
+    receiver._shutdown_deadline = time.monotonic() + 10
+    for block, (remote_id, accepted) in enumerate(requests, 1):
+        receiver._handle_request(receiver.request_queue.get_nowait())
+        assert worker.get_block_ids_with_load_errors() == (set() if accepted else {block})
+        assert worker.get_finished() == (set(), {f"local-{block}"})
+        assert sender.get_and_clear_finished_requests() == ({remote_id} if accepted else set())
+    assert not sender.task_tracker.delayed_free_requests
+    assert not receiver.failed_recv_requests
+    client.close.assert_not_called()
+
+
+@pytest.mark.parametrize("wire_transfer_contract", ["expanded-blocks"], indirect=True)
+@pytest.mark.parametrize(
+    "transfer_ret,reply",
+    [(0, b"ACK"), (0, b"EXPIRED"), (0, RuntimeError("lost ACK")), (-1, b"ACK")],
+)
+def test_expanded_kernel_blocks_cannot_fail_another_request(wire_transfer_contract, transfer_ret, reply):
+    worker, receiver, engine, socket, peer = wire_transfer_contract
+    socket.recv.side_effect = [msgspec.msgpack.encode(peer), b"ACK", reply]
+    engine.batch_transfer_sync_read.side_effect = [0, transfer_ret]
+    metadata = MooncakeConnectorMetadata()
+    # Request A's first kernel block has the same ID as B's logical block.
+    for request_id, block_id in (("B", 4), ("A", 2)):
+        metadata.reqs_in_batch.add(request_id)
+        metadata.add_new_req(
+            request_id,
+            ([block_id],),
+            worker.block_size,
+            _wire_params(worker, "prefill-" + request_id, [block_id]),
+            local_full_block_ids=([block_id],),
+        )
+    worker.start_load_kv(metadata)
+    receiver._handle_request(receiver.request_queue.get_nowait())
+    receive = receiver.request_queue.get_nowait()
+    assert receive["local_block_ids"] == ([4, 5],)
+    receiver._handle_request(receive)
+    results = worker.get_transfer_results()
+    assert results.finished_recving == {"A", "B"}
+    assert worker.get_block_ids_with_load_errors() == set()
+    assert results.failed_recving == ({"A"} if transfer_ret or reply != b"ACK" else set())
+    assert not worker.get_transfer_results().failed_recving
 
 
 @pytest.mark.parametrize("done_ack", [b"ACK", b"NOT-ACK"], ids=["cleanup-succeeds", "cleanup-also-fails"])
@@ -2038,7 +2306,9 @@ def test_wire_transfer_failure_does_not_poison_next_request(wire_transfer_contra
     worker, receiver, engine, _, peer = wire_transfer_contract
     module = sys.modules[MooncakeConnectorWorker.__module__]
     socket = MagicMock(spec=Socket)
-    socket.recv.side_effect = [msgspec.msgpack.encode(peer), done_ack, b"ACK"]
+    restarted = msgspec.structs.replace(peer, te_rpc_port=9091)
+    next_replies = [msgspec.msgpack.encode(restarted), b"ACK"]
+    socket.recv.side_effect = [msgspec.msgpack.encode(peer), done_ack, *next_replies]
     socket_pool = receiver.remote_sockets[make_zmq_path("tcp", "127.0.0.1", 6000)]
     socket_pool.clear()
     socket_pool.append(socket)
@@ -2048,7 +2318,7 @@ def test_wire_transfer_failure_does_not_poison_next_request(wire_transfer_contra
     def record_transfer_error(message, request_id, error):
         failures.append(("transfer", request_id, error, sys.exc_info()[2]))
 
-    def record_cleanup_error(message, error):
+    def record_cleanup_error(message, request_id, host, port, error):
         failures.append(("cleanup", None, error, sys.exc_info()[2]))
 
     # Observe logging at its output boundary, not the transfer/cleanup helpers.
@@ -2057,10 +2327,11 @@ def test_wire_transfer_failure_does_not_poison_next_request(wire_transfer_contra
     engine.batch_transfer_sync_read.side_effect = [-1, 0]
     for request_id, block_id, expected_errors in [("a", 1, {1}), ("b", 2, set())]:
         if request_id == "b" and done_ack != b"ACK":
-            socket.close.assert_called_once_with()
+            socket.close.assert_called_once_with(linger=0)
+            socket.context.term.assert_called_once_with()
             assert not socket_pool  # The failed connection must not be reused.
             replacement = MagicMock(spec=Socket)
-            replacement.recv.return_value = b"ACK"
+            replacement.recv.side_effect = next_replies
             socket_pool.append(replacement)
             used_sockets.append(replacement)
         metadata = MooncakeConnectorMetadata()
@@ -2088,9 +2359,14 @@ def test_wire_transfer_failure_does_not_poison_next_request(wire_transfer_contra
         assert worker.get_finished() == (set(), set())
         assert receiver.request_queue.unfinished_tasks == 0
     assert engine.batch_transfer_sync_read.call_count == 2
+    assert [call.args[0] for call in engine.batch_transfer_sync_read.call_args_list] == [
+        "127.0.0.1:9090",
+        "127.0.0.1:9091",
+    ]
     assert [msgspec.msgpack.decode(call.args[0]) for sock in used_sockets for call in sock.send.call_args_list] == [
         [GET_META_MSG, ""],
         [DONE_RECVING_MSG, "prefill-a", {}],
+        [GET_META_MSG, ""],
         [DONE_RECVING_MSG, "prefill-b", {}],
     ]
     assert failures[0][:2] == ("transfer", "prefill-a")
@@ -3243,6 +3519,74 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertIsNotNone(worker.kv_send_thread)
         self.assertIsNone(worker.kv_recv_thread)
 
+    def test_release_requires_drain_and_retries_failed_unregistration(self):
+        module = sys.modules[MooncakeConnectorWorker.__module__]
+        connector = MooncakeConnector.__new__(MooncakeConnector)
+        connector.connector_worker = None
+        connector.shutdown()
+        connector.release_registered_buffers()
+        for role in ("kv_producer", "kv_consumer"):
+            with self.subTest(role=role), patch.object(module.global_te, "release_buffers") as release:
+                self.vllm_config.kv_transfer_config.kv_role = role
+                worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+                connector.connector_worker = worker
+                connector.register_kv_caches(self.kv_caches)
+                thread = cast(MagicMock, worker.kv_send_thread or worker.kv_recv_thread)
+                thread.shutdown.side_effect = [RuntimeError("timeout"), None]
+                with self.assertRaisesRegex(RuntimeError, "timeout"):
+                    connector.shutdown()
+                with self.assertRaisesRegex(RuntimeError, "must stop"):
+                    connector.release_registered_buffers()
+                connector.shutdown()
+                release.assert_not_called()
+                release.side_effect = [RuntimeError("unregister"), None]
+                with self.assertRaisesRegex(RuntimeError, "unregister"):
+                    connector.release_registered_buffers()
+                self.assertIs(worker.engine, self.mock_transfer_engine)
+                connector.release_registered_buffers()
+                self.assertIsNone(worker.engine)
+                if role == "kv_consumer":
+                    self.assertIsNone(thread.engine)
+                connector.shutdown()
+                connector.release_registered_buffers()
+                self.assertEqual(thread.shutdown.call_count, 2)
+                self.assertEqual(release.call_count, 2)
+
+    def test_port_failure_releases_worker_engine(self):
+        module = sys.modules[MooncakeConnectorWorker.__module__]
+        self.mock_transfer_engine.get_rpc_port.side_effect = RuntimeError("port unavailable")
+        with patch.object(module.global_te, "release_worker_engine") as release:
+            with self.assertRaisesRegex(RuntimeError, "port unavailable"):
+                MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+            release.assert_called_once_with(self.mock_transfer_engine)
+
+    def test_shutdown_before_buffer_registration(self):
+        module = sys.modules[MooncakeConnectorWorker.__module__]
+        worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+        with (
+            patch.object(module.global_te, "release_worker_engine") as release_engine,
+            patch.object(module.global_te, "release_buffers") as unregister,
+        ):
+            worker.shutdown()
+            worker.release_registered_buffers()
+            worker.release_registered_buffers()
+            unregister.assert_not_called()
+            release_engine.assert_called_once_with(self.mock_transfer_engine)
+            self.assertIsNone(worker.engine)
+
+    def test_release_after_partial_registration_failure(self):
+        module = sys.modules[MooncakeConnectorWorker.__module__]
+        worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+        with (
+            patch.object(module.global_te, "register_buffer", side_effect=RuntimeError("rollback failed")),
+            patch.object(module.global_te, "release_buffers") as release,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "rollback failed"):
+                worker.register_kv_caches(self.kv_caches)
+            worker.shutdown()
+            worker.release_registered_buffers()
+            release.assert_called_once_with()
+
     def test_register_combined_attention_cache_preserves_views_and_kernel_scale(self):
         for num_blocks in (2, 5):
             for scale in (1, 3):
@@ -3339,7 +3683,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     patch.object(module.torch.npu, "current_device", return_value=5),
                 ):
                     worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
-                backend.assert_called_once_with("127.0.0.1", device_name="5")
+                backend.assert_called_once_with("127.0.0.1", device_name="5", worker_managed=True)
                 self.assertEqual((worker._prefill_tp_size, worker._decode_tp_size), (prefill_tp, decode_tp))
                 self.assertEqual(worker.handshake_port, 5000)
 
@@ -3409,7 +3753,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     patch.object(module.torch.npu, "current_device", return_value=5) as current_device,
                 ):
                     worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
-                get_te.assert_called_once_with("127.0.0.1", device_name="5")
+                get_te.assert_called_once_with("127.0.0.1", device_name="5", worker_managed=True)
                 current_device.assert_called_once_with()
                 self.assertIs(worker.engine, self.mock_transfer_engine)
                 self.assertEqual(worker.te_rpc_port, 9090)
@@ -5281,12 +5625,12 @@ def test_unused_remote_ports_are_notified_once_by_primary_receiver(primary, has_
     receiver.local_handshake_port = 6000
     receiver.proc_not_transfer_request_lock = threading.Lock()
     receiver.proc_not_transfer_request = {}
-    sent = []
-    receiver._send_done_recv_signal = lambda *args: sent.append(args)
     ports = {7000: {"num": 0, "host": "idle-peer"}, 7001: {"num": 2, "host": "busy-peer"}} if has_ports else {}
-    for _ in range(2):
-        receiver._send_done_signal_to_free_remote_port("r", "default-peer", ports)
-    assert sent == ([("r", "idle-peer", 7000, ports)] if primary and has_ports else [])
+    with patch.object(receiver, "_send_done_recv_signal", return_value=True) as send:
+        for _ in range(2):
+            receiver._send_done_signal_to_free_remote_port("r", "default-peer", ports)
+    expected = [("r", "idle-peer", 7000, ports)] if primary and has_ports else []
+    assert [call.args for call in send.call_args_list] == expected
 
 
 @pytest.mark.parametrize("awaiting_kvs", [False, True])
@@ -5301,7 +5645,8 @@ def test_receive_completion_contract_is_preserved(awaiting_kvs, transfer_failed)
     receiver.proc_not_transfer_request_lock = threading.Lock()
     receiver.proc_not_transfer_request = {}
     receiver._reformat_pending_kv_caches = MagicMock()
-    receiver._clear_failed_recv_request = MagicMock()
+    receiver.failed_recv_requests_lock = threading.Lock()
+    receiver.failed_recv_requests = {"r"} if transfer_failed else set()
     receiver.task_tracker = MagicMock()
     receiver.request_queue = MagicMock()
     receiver._send_done_signal_to_free_remote_port = MagicMock()
@@ -5316,6 +5661,7 @@ def test_receive_completion_contract_is_preserved(awaiting_kvs, transfer_failed)
         "awaiting_kvs": awaiting_kvs,
     }
     receiver._handle_request(meta)
+    assert ("r" in receiver.failed_recv_requests) == (transfer_failed and awaiting_kvs)
     if transfer_failed:
         receiver._reformat_pending_kv_caches.assert_not_called()
     else:

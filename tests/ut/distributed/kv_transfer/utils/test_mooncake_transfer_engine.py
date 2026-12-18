@@ -3,12 +3,15 @@
 import importlib.util
 import threading
 import unittest
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
+
+from vllm_ascend.worker.sentinel import mooncake_recovery
 
 _WAIT_SECONDS = 5
 
@@ -87,23 +90,37 @@ class TestGlobalTE(unittest.TestCase):
             engine.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "ascend", "")
 
     def test_hbm_retry_replaces_registered_engine(self):
-        old, new = MagicMock(), MagicMock()
-        for engine in (old, new):
-            engine.initialize.return_value = 0
-            engine.register_memory.return_value = 0
-        global_te = self.global_te_cls()
-        with patch("mooncake.engine.TransferEngine", side_effect=[old, new]):
-            self.assertIs(global_te.get_transfer_engine("localhost", None), old)
-            global_te.register_buffer([4096], [512])
-            old.unregister_memory.return_value = 0
-            global_te.unregister_buffer()
-            global_te.register_buffer([8192], [1024])
-            self.assertEqual(global_te.release_engine_and_registrations(), [(4096, 512)])
-            self.assertFalse(global_te._unregistered_ptrs)
-            self.assertEqual(global_te.registered_buffers, [])
-            self.assertIs(global_te.get_transfer_engine("localhost", None), new)
-            global_te.register_buffer([4096], [512])
-            new.register_memory.assert_called_once_with(4096, 512)
+        for workers, shared in ((0, True), (1, False), (2, False), (2, True)):
+            old, new = MagicMock(), MagicMock()
+            for engine in (old, new):
+                engine.initialize.return_value = 0
+                engine.register_memory.return_value = 0
+                engine.unregister_memory.return_value = 0
+            backend = self.global_te_cls()
+            with (
+                self.subTest(workers=workers, shared=shared),
+                patch.object(mooncake_recovery, "global_te", backend),
+                patch("mooncake.engine.TransferEngine", side_effect=[old, new]),
+            ):
+                for _ in range(workers):
+                    self.assertIs(backend.get_transfer_engine("localhost", None, worker_managed=True), old)
+                if shared:
+                    self.assertIs(backend.get_transfer_engine("localhost", None), old)
+                backend.register_buffer([4096], [512])
+                backend.unregister_buffer()
+                backend.register_buffer([8192], [1024])
+                regions = backend.release_engine_and_registrations()
+                self.assertEqual(regions, [(4096, 512)])
+                self.assertFalse(backend._unregistered_ptrs)
+                self.assertEqual(backend.registered_buffers, [])
+                mooncake_recovery.restore_kv_transfer_resources(None, [], regions)
+                new.register_memory.assert_called_once_with(4096, 512)
+                backend.release_buffers()
+                for _ in range(workers):
+                    self.assertIs(backend.transfer_engine, new)
+                    backend.release_worker_engine(new)
+                self.assertEqual(backend._worker_users, 0)
+                self.assertIs(backend.transfer_engine, new if shared else None)
 
     def test_failed_initialization_is_not_retried(self):
         for failure in (-1, RuntimeError("native initialization failed")):
@@ -191,6 +208,52 @@ class TestGlobalTE(unittest.TestCase):
             global_te.register_buffer([100], [64])
             global_te.register_buffer([100], [64])
         engine.register_memory.assert_called_once_with(100, 64)
+
+    def test_worker_engine_dies_after_last_user_and_successful_unregistration(self):
+        class Engine:
+            def initialize(self, *args):
+                return 0
+
+            def register_memory(self, ptr, size):
+                return 0
+
+            def unregister_memory(self, ptr):
+                return 0
+
+        backend = self.global_te_cls()
+        with patch("mooncake.engine.TransferEngine", Engine):
+            first = backend.get_transfer_engine("localhost", None, worker_managed=True)
+            second = backend.get_transfer_engine("localhost", None, worker_managed=True)
+            ref = weakref.ref(first)
+            self.assertIs(first, second)
+            backend.register_buffer([1], [4096])
+            backend.release_worker_engine(first)
+            del first
+            self.assertIs(backend.transfer_engine, second)
+            with self.assertRaisesRegex(RuntimeError, "Unregister"):
+                backend.release_worker_engine(second)
+            backend.release_buffers()
+            backend.release_worker_engine(second)
+            del second
+            self.assertIsNone(ref())
+            self.assertIsNone(backend.transfer_engine)
+            self.assertIsNotNone(backend.get_transfer_engine("localhost", None))
+
+    def test_worker_release_preserves_process_lifetime_users(self):
+        for shared_first in (False, True):
+            backend = self.global_te_cls()
+            with patch("mooncake.engine.TransferEngine") as factory:
+                factory.return_value.initialize.return_value = 0
+                if shared_first:
+                    backend.get_transfer_engine("localhost", None)
+                engine = backend.get_transfer_engine("localhost", None, worker_managed=True)
+                if not shared_first:
+                    backend.get_transfer_engine("localhost", None)
+                engine.register_memory.return_value = 0
+                backend.register_buffer([1], [4096])
+                backend.release_worker_engine(engine)
+                self.assertIs(backend.transfer_engine, engine)
+                self.assertEqual(backend.registered_buffers, [(1, 4096)])
 
     def test_unregister_and_reregister_registered_buffers(self):
         global_te = self.global_te_cls()
@@ -361,6 +424,82 @@ class TestGlobalTE(unittest.TestCase):
                 unittest.mock.call(0x1000, 64),
             ],
         )
+
+    def test_partial_registration_rolls_back_only_successful_regions(self):
+        for failure in (-1, RuntimeError("native error")):
+            with self.subTest(failure=failure):
+                backend = self.global_te_cls()
+                engine = backend.transfer_engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+                engine.register_memory.side_effect = [0, failure, 0]
+                engine.unregister_memory.return_value = 0
+
+                with self.assertRaises(RuntimeError):
+                    backend.register_buffer([0x1000, 0x2000, 0x3000], [64, 128, 256])
+
+                engine.unregister_memory.assert_called_once_with(0x1000)
+                self.assertEqual(backend.registered_buffers, [])
+                backend.register_buffer([0x4000], [512])
+                engine.register_memory.assert_called_with(0x4000, 512)
+                self.assertEqual(backend.registered_buffers, [(0x4000, 512)])
+
+    def test_failed_registration_rollback_keeps_only_unreleased_regions(self):
+        backend = self.global_te_cls()
+        engine = backend.transfer_engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+        engine.register_memory.side_effect = [0, 0, 0, -1, 0]
+        engine.unregister_memory.side_effect = [0, -1, 0, 0]
+
+        with self.assertRaisesRegex(RuntimeError, "0x2000"):
+            backend.register_buffer([0x1000, 0x2000, 0x3000, 0x4000], [64, 128, 256, 512])
+
+        self.assertEqual(backend.registered_buffers, [(0x2000, 128)])
+        with self.assertRaisesRegex(RuntimeError, "release_buffers"):
+            backend.register_buffer([0x5000], [64])
+        backend.release_buffers()
+        self.assertEqual(
+            engine.unregister_memory.call_args_list, [call(0x1000), call(0x2000), call(0x3000), call(0x2000)]
+        )
+        backend.register_buffer([0x5000], [64])
+        self.assertEqual(backend.registered_buffers, [(0x5000, 64)])
+
+    def test_final_release_allows_new_batch_in_same_process(self):
+        backend = self.global_te_cls()
+        backend.release_buffers()
+        engine = backend.transfer_engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+        engine.register_memory.return_value = engine.unregister_memory.return_value = 0
+
+        backend.register_buffer([0x1000], [64])
+        backend.register_buffer([0x2000], [128])  # Another view shares the first registration.
+        backend.release_buffers()
+        backend.release_buffers()
+        backend.reregister_buffer()
+        backend.register_buffer([0x3000], [256])
+
+        engine.unregister_memory.assert_called_once_with(0x1000)
+        self.assertEqual(engine.register_memory.call_args_list, [call(0x1000, 64), call(0x3000, 256)])
+        self.assertIs(backend.transfer_engine, engine)
+        self.assertEqual(backend.registered_buffers, [(0x3000, 256)])
+
+    def test_final_release_skips_sleeping_buffers_and_resumes_after_native_error(self):
+        backend = self.global_te_cls()
+        engine = backend.transfer_engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+        engine.register_memory.return_value = 0
+        engine.unregister_memory.side_effect = [0, -1, RuntimeError("native error"), 0]
+
+        backend.register_buffer([0x1000, 0x2000], [64, 128])
+        with self.assertRaisesRegex(RuntimeError, "0x2000"):
+            backend.unregister_buffer()
+        with self.assertRaisesRegex(RuntimeError, "native error"):
+            backend.release_buffers()
+        self.assertEqual(backend.registered_buffers, [(0x2000, 128)])
+        backend.release_buffers()
+        backend.reregister_buffer()
+
+        self.assertEqual(engine.register_memory.call_count, 2)
+        self.assertEqual(
+            engine.unregister_memory.call_args_list, [call(0x1000), call(0x2000), call(0x2000), call(0x2000)]
+        )
+        self.assertEqual(backend.registered_buffers, [])
+        self.assertEqual(backend._unregistered_ptrs, set())
 
     def test_transfer_arrays_detection_and_dispatch(self):
         src = np.array([0xFF00000000100000, 0xFF00000000200000], dtype=np.uint64)

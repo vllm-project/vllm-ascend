@@ -1,5 +1,7 @@
 # feature_matrix
 
+See the [MRV2 encoder and EPD deployment matrix](../../developer_guide/Design_Documents/epd_disaggregation.md#tested-topologies) for per-stage requirements and verified configurations.
+
 The table below shows mutually exclusive features and the support on Ascend hardware, extended from the [vLLM table](https://docs.vllm.ai/en/latest/features/#feature-x-feature).
 
 The symbols used have the following meanings:

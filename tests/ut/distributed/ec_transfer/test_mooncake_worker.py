@@ -8,9 +8,16 @@ from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
+from vllm.distributed.ec_transfer import ec_transfer_state
+from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import ConsumerReservationManager
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
+from vllm.distributed.kv_transfer import kv_transfer_state
 
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
+    connector as connector_module,
+)
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_module,
 )
@@ -18,16 +25,22 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeConnectorMetadata,
     AsyncStoreGetExecutor,
 )
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import AscendProducerMemoryPool
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
+    AscendConsumerMemoryPool,
+    AscendContiguousAllocator,
+    AscendProducerMemoryPool,
+)
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import (
     AscendDeferredStoreBackend,
     PreparedStorePut,
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_client import AscendMooncakeEmbeddingStoreClient
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import AscendMooncakeTransfer
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.worker import (
     AscendECMooncakeWorker,
     _resolve_ascend_config,
 )
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 
 
 def _make_push(transfer_id: str, nbytes: int = 10) -> MagicMock:
@@ -80,6 +93,79 @@ def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     worker._consumer_memory = MagicMock()
     worker._flush_pending_pushes = MagicMock()
     return worker
+
+
+@pytest.mark.parametrize("drained", [True, False])
+def test_p2p_close_releases_engine_only_after_writers_and_pools_drain(drained, monkeypatch):
+    worker = _make_lifecycle_worker()
+    worker._store_config = None
+    worker._control_server = MagicMock()
+    worker._reservations = MagicMock()
+    worker._reservations.wait_for_writers.return_value = drained
+    worker._shutdown_drain_timeout_s = 1
+    monkeypatch.setattr(global_te, "registered_buffers", [])
+    monkeypatch.setattr(worker_module, "_PROCESS_LIFETIME_EC_OWNERS", [])
+    order = MagicMock()
+    order.attach_mock(worker._consumer_memory.close, "consumer")
+    order.attach_mock(worker._producer_memory.close, "producer")
+    order.attach_mock(worker._transfer.close, "engine")
+    with patch.object(torch.npu, "synchronize", order.sync):
+        worker.close()
+        worker.close()
+    assert order.mock_calls == ([call.sync(), call.consumer(), call.producer(), call.engine()] if drained else [])
+    assert bool(worker_module._PROCESS_LIFETIME_EC_OWNERS) is not drained
+
+
+@pytest.mark.parametrize("writer_timeout", [False, True])
+def test_failed_ec_cleanup_blocks_repeated_worker_shutdown(monkeypatch, writer_timeout):
+    from vllm_ascend.worker.worker import NPUWorker
+
+    ec = _make_lifecycle_worker()
+    ec.is_producer = False
+    ec.is_consumer = True
+    ec._store_config = None
+    ec._transfer = AscendMooncakeTransfer("host", 0)
+    engine = ec._transfer._engine = MagicMock()
+    engine.batch_register_memory.return_value = 0
+    engine.unregister_memory.return_value = 0 if writer_timeout else 1
+    ec._consumer_memory = AscendConsumerMemoryPool(256, ec._transfer, AscendContiguousAllocator(256))
+    ec._consumer_memory.prepare(torch.device("cpu"))
+    slab = ec._consumer_memory.tensor
+    ec._control_server = MagicMock()
+    ec._reservations = ConsumerReservationManager(ec._consumer_memory, 60, 16)
+    ec._shutdown_drain_timeout_s = 0
+    if writer_timeout:
+        _, writable = ec._reservations.reserve("transfer", "image", 16, (16,), "uint8", torch.uint8)
+        assert writable
+    with patch.object(connector_module, "AscendECMooncakeWorker", return_value=ec):
+        connector = connector_module.AscendECMooncakeConnector(MagicMock(), ECConnectorRole.WORKER)
+    kv = MagicMock()
+    monkeypatch.setattr(global_te, "registered_buffers", [(1234, 64)])
+    monkeypatch.setattr(worker_module, "_PROCESS_LIFETIME_EC_OWNERS", [])
+    monkeypatch.setattr(ec_transfer_state, "_EC_CONNECTOR_AGENT", connector)
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", kv)
+    monkeypatch.setattr(torch.npu, "synchronize", MagicMock())
+    worker = object.__new__(NPUWorker)
+    worker.profiler = None
+    worker.model_runner = MagicMock()
+    worker._static_kernel_runtime_initialized = False
+    worker.synchronize_device = MagicMock()
+
+    expected = "Timed out waiting for Mooncake EC writers" if writer_timeout else "unconfirmed memory registrations"
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match=expected):
+            worker.shutdown()
+    assert ec_transfer_state.get_ec_transfer() is connector
+    assert worker._pending_kv_release is kv
+    assert ec._consumer_memory.tensor is slab
+    assert ec._native_owners in worker_module._PROCESS_LIFETIME_EC_OWNERS
+    ec._control_server.close.assert_called_once()
+    if writer_timeout:
+        engine.unregister_memory.assert_not_called()
+    else:
+        engine.unregister_memory.assert_called_once_with(slab.data_ptr())
+    kv.release_registered_buffers.assert_not_called()
+    worker.model_runner.shutdown.assert_not_called()
 
 
 def test_p2p_sends_whole_tensors_once_per_session():

@@ -1,24 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from vllm.v1.worker.gpu.kv_connector import KVConnector
 
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
+from vllm_ascend.distributed.kv_transfer.utils.utils import kv_connector_tree
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
-
-
-def kv_connector_tree(connector: Any) -> Iterator[Any]:
-    """Include connectors nested in a vLLM MultiConnector."""
-    yield connector
-    for child in getattr(connector, "sub_connectors", ()):
-        yield from kv_connector_tree(child)
 
 
 def needs_mamba_state_copy_after_load(connector: Any) -> bool:
