@@ -1006,9 +1006,7 @@ async def _handle_completions(api: str, request: Request):
                 # The exception text stays server-side (logged above); the
                 # client gets a static message so no internal detail leaks out.
                 yield encode_response(
-                    {
-                        "error": {"message": "Streaming generation failed", "type": "server_error", "code": error_code}
-                    },
+                    {"error": {"message": "Streaming generation failed", "type": "server_error", "code": error_code}},
                     True,
                 )
                 yield b"data: [DONE]\n\n"

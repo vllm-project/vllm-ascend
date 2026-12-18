@@ -241,10 +241,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Pull only the test config data file from the PR ref via the GitHub
-          # API; no untrusted code is checked out into the workspace. The
-          # resolve step below still validates the PR-derived config against
-          # the base-branch config before using it.
+          # Fetch only the PR config via the GitHub API without checking out PR code.
+          # The resolver checks PR entries against the runner allowlist in the trusted
+          # base checkout's .github/actionlint.yaml. Unknown, dispatch-box and CPU-pool
+          # labels fail the run. Entries with unsafe shell characters are dropped.
           mkdir -p ./pr/.github/workflows/configs
           curl -fsSL --retry 3 --retry-delay 5 \
             -H "Accept: application/vnd.github.raw+json" \
@@ -486,10 +486,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Pull only the test config data file from the PR ref via the GitHub
-          # API; no untrusted code is checked out into the workspace. The
-          # resolve step below still validates the PR-derived config against
-          # the base-branch config before using it.
+          # Fetch only the PR config via the GitHub API without checking out PR code.
+          # The resolver checks PR entries against the runner allowlist in the trusted
+          # base checkout's .github/actionlint.yaml. Unknown, dispatch-box and CPU-pool
+          # labels fail the run. Entries with unsafe shell characters are dropped.
           mkdir -p ./pr/.github/workflows/configs
           curl -fsSL --retry 3 --retry-delay 5 \
             -H "Accept: application/vnd.github.raw+json" \

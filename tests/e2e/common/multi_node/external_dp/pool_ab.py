@@ -258,9 +258,7 @@ class _ControlChannel:
 class _ControlServer:
     """Accept one control connection per non-driver node."""
 
-    def __init__(
-        self, port: int, host: str, expected_clients: int = 1, timeout: int = READY_TIMEOUT_SECONDS
-    ):
+    def __init__(self, port: int, host: str, expected_clients: int = 1, timeout: int = READY_TIMEOUT_SECONDS):
         self.port = port
         self.host = host
         self.expected_clients = expected_clients
@@ -684,8 +682,9 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     def accuracy(runner: Any) -> list[float]:
         outputs = runner.generate_greedy([prefix], max_tokens=case.accuracy_max_tokens)
         answer = extract_pool_answer(outputs[0][1])
-        assert answer == case.secret, answer
-        print(f"[kv_pool_acc] secret answer={answer}", flush=True)
+        if answer != case.secret:
+            raise AssertionError("KV pool answer does not match the planted secret")
+        print(f"[kv_pool_acc] secret answer_len={len(answer)}", flush=True)
         return [1.0]
 
     def hit(runner: Any) -> dict[str, Any]:
