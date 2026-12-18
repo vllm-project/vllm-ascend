@@ -3,11 +3,40 @@
 This is an isolated research recipe for W10 in vLLM-Ascend issue #22572.
 It compares the shipped sleep implementation, the worker-restart experiment
 in PR #25780 and a cooperative HAL extension that keeps inference workers
-alive. It changes no installed modules. Start with the CPU-only summary.
+alive. Start with the CPU-only summary.
 
 ```bash
 python3 benchmarks/sleep_checkpoint/summarize.py
 ```
+
+## Known limitations
+
+- **Benchmark only.** Installing this branch or passing `--enable-sleep-mode`
+  alone cannot activate the prototype. The launcher patches Worker and CaMem
+  in a scratch copy of the pinned image package and preloads a user-space
+  library. It leaves installed packages and the host driver unchanged.
+  The adapter depends on private torch_npu and Triton interfaces.
+- **Cooperative recovery.** Workers keep their PIDs, but device contexts,
+  HCCL groups and graphs must be recreated. Drain all work first and use one
+  dedicated device per worker. The adapter cannot discover arbitrary external
+  handles. IPC, RDMA, external KV transfer, custom stream limits and queue
+  mode 2 are outside the contract. If any rank fails, keep the devices out
+  of service and do not resume the group.
+- **Weights and KV.** Level 1 needs host RAM for CaMem to save current
+  weights, including in-place updates. It drops KV contents. Level 2 can
+  discard reloadable weights. Remapping their storage does not restore the
+  values. The probe reloads the original disk shards while KV is paused.
+  It cannot recover newer trainer updates from those files.
+- **Model coverage.** Only DeepSeek-V4-Flash W4A8 was tested. Wake uses a
+  model-specific QLI warmup. The Level 2 probe also needs a packed W4A8
+  reload helper. Other models, speculative decoding (including MTP),
+  multi-node execution and online trainer weight transfer are unverified.
+- **Evidence.** The comparison covers single-host TP4 Level 1 only. Earlier
+  DP2 × TP4/EP8 and TP4 Level 2 probes disabled the queue and cache. The
+  packaged launcher still needs a fresh hardware run. We checked the
+  patched file hashes and replayed the audit against the original logs.
+  The 4 MiB maximum is a sampled increase over idle at three offsets.
+  It gives no continuous bound on HBM usage or production latency.
 
 ## Results and scope
 
@@ -27,8 +56,10 @@ idle reading, then sum both dies. The first sample starts immediately
 after the HTTP response. Native card 3 fell from 5314 to 1218 MiB in
 cycle 4 by the next sample. Physical release and reporting lag have not
 been isolated. The cooperative release gate is inside the timed request.
-It can wait up to 15 seconds between checks and retains over-limit samples.
-No gate retries were observed in this run.
+After an over-limit reading, the gate saves the sample and checks a
+15-second retry budget. If time remains it waits 250 ms before polling
+again. Each `npu-smi` call has its own 8-second timeout, so the budget
+does not cap the HTTP request duration. No retries were needed here.
 
 One container ran cooperative, native, then restart sequentially. Same
 model, queue mode 1 and ACLNN cache limit 10000, verified from every
@@ -53,7 +84,9 @@ The image digest in [launch.sh](launch.sh) pins vLLM 62d4bc3c7e and
 vLLM-Ascend 2bd343b559 with CANN 9.3.0.P253 and torch_npu 2.13.0.post1.
 The host ran driver 26.2.rc1. The companion is a user-space experiment
 in a personal fork of a driver mirror. It uses the installed HAL. Native
-Feature 15 was unavailable on this system.
+Feature 15 was unavailable on this system. Inside the container,
+[run.sh](run.sh) requires `TASK_QUEUE_ENABLE=1`, an unset
+`ACLNN_CACHE_LIMIT` (observed limit 10000) and no existing `LD_PRELOAD`.
 
 Run from the checkout containing this benchmark. Set WEIGHTS to the
 absolute host path containing all 38 DeepSeek-V4-Flash W4A8 shards.
@@ -63,10 +96,13 @@ companion contract before building. The restart file is verified by hash.
 ```bash
 set -eu
 assets=$(mktemp -d)
-git clone --depth 1 --branch feat/a3-process-checkpoint https://github.com/floatlibai/driver-mirror.git "$assets/driver"
-test "$(git -C "$assets/driver" rev-parse HEAD)" = 8fe4c395cf624686b97803644a2b0a92be9a1356
-git fetch --no-tags https://github.com/vllm-project/vllm-ascend.git refs/pull/25780/head
-git show adfc86d46b0570b03d5736f51865b08483c4b3e9:vllm_ascend/device_allocator/checkpoint_executor.py > "$assets/restart.py"
+git init -q "$assets/driver"
+git -C "$assets/driver" fetch --depth=1 https://github.com/floatlibai/driver-mirror.git 8fe4c395cf624686b97803644a2b0a92be9a1356
+git -C "$assets/driver" checkout --detach FETCH_HEAD
+git init -q --bare "$assets/restart.git"
+git -C "$assets/restart.git" remote add origin https://github.com/vllm-project/vllm-ascend.git
+git -C "$assets/restart.git" fetch --depth=1 --filter=blob:none origin adfc86d46b0570b03d5736f51865b08483c4b3e9
+git -C "$assets/restart.git" show FETCH_HEAD:vllm_ascend/device_allocator/checkpoint_executor.py > "$assets/restart.py"
 hal="$assets/driver/src/ascend_hal/svm/checkpoint"
 cat "$hal/README.md"
 name=a3-sleep-trial
@@ -100,12 +136,7 @@ devices or resume a failed group. Run with Python assertions enabled.
   bindings on both the owner and submission threads at a drained boundary.
   Without this step both queue-enabled trials failed during graph recapture
   in HcclAllReduce, with and without ACLNN caching. The experiment also
-  rebinds private events, streams and Triton kernels. Queue mode 2, custom
-  stream limits, IPC, RDMA, third-party device handles and live requests
-  at the boundary are outside its contract.
-- Level 1 in the comparison uses the original CaMem weight backup.
-  Graphs and HCCL groups are recreated. The test image uses a model-specific
-  QLI warmup. This is not a general checkpoint API or a released backend.
+  rebinds private events, streams and Triton kernels.
 
 ## Optional correctness probes
 
