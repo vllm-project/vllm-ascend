@@ -160,7 +160,7 @@ For more details, please refer to the [Installation Guide](../../getting_started
 
 ### 5.1 Single-Node Online Deployment
 
-Run docker container to start the vLLM server on single-NPU:
+Run docker container to start the vLLM server on single-NPU. The commands below take four positional parameters: `$1` visible devices, `$2` server port, `$3` data parallel size and `$4` tensor parallel size. For the single-NPU case in this section, example values for `$1~$4` are 0, 8000, 1, and 1.
 
 === "950DT Products"
 
@@ -170,7 +170,7 @@ Run docker container to start the vLLM server on single-NPU:
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     # Ensure the model path matches the directory recorded during download
-    vllm serve Qwen/Qwen3-VL-8B-Instruct \
+    vllm serve Eco-Tech/Qwen3-VL-8B-Instruct-w8a8-mxfp8 \
       --host 0.0.0.0 \
       --port $2 \
       --quantization ascend \

@@ -10,7 +10,7 @@
     1. `_build_keypool_metadata_kernel` has two modes, exposed by `build_keypool_metadata` and `build_tail_inputs`. They build compressed request boundaries/slots and raw-tail read/write addresses once per metadata build. The resulting buffers are reused across layers. Completed pools retain their compact output row even when their cache slot is evicted.
     2. After CANN `KeyPool` has consumed the old tail, `_write_keypool_caches_kernel` writes the raw FP32 tail and completed pooled keys in one launch. FP8 keys are quantized in the kernel; INT8 keys and FP16 scales are prepared by the backend. Non-MTP reads updated CANN state; MTP writes retained projected key/gate rows so rejected candidates can be overwritten after logical rollback. Both projections may live in one fused buffer; the write follows their row strides instead of requiring two contiguous halves.
     3. BF16 and FP8 use the shared `pool_key_indexer_nonempty` adapter to append one sentinel request and clamp empty pooled histories before CANN selection. The GLM backend quantizes FP8 queries after padding. INT8 calls the CANN operator directly and requires a build that supports empty completed-pool history.
-    4. `_pack_indices_kernel` preserves the selected history, appends the causal tail and clears padded rows/alignment columns in one launch. It can write directly into the SFA output buffer.
+    4. `_pack_indices_kernel` copies selected token IDs or expands selected pool IDs into token IDs, appends each query's causal tail and clears padded rows and alignment columns in one launch. It can write directly into the SFA output buffer.
 - **Supported modes**: Eager execution and fixed-shape NPU graph capture/replay.
 
 ## Parameters
@@ -68,12 +68,15 @@
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `indices` | Input/output | CANN token indices, `[T,I]`; reused in place when `output_buffer=None` | int32 | ND; padded row stride, contiguous columns |
+| `indices` | Input/output | Selected history IDs, `[T,I]`. Each entry is a token ID by default or a global pool ID when `pooled_indices=True`. | int32 | ND; padded row stride, contiguous columns |
 | `metadata` | Input | `positions[T]`, `cum_query_lens[R]` | int64 | Contiguous ND |
 | `topk` | Attribute | Maximum selected history tokens, a positive multiple of `P` | int | Scalar |
 | `pool_size` | Attribute | `P` | int | Scalar |
-| `output_buffer` | Optional output | Existing `[capacity,O]` SFA buffer; defaults to `indices` | int32 or `None` | ND; padded row stride, contiguous columns |
+| `output_buffer` | Optional output | Existing `[capacity,O]` SFA buffer. When omitted, token-ID mode writes into `indices` and pool-ID mode allocates a separate `[T,topk+P-1]` buffer. | int32 or `None` | ND; padded row stride, contiguous columns |
+| `pooled_indices` | Keyword-only attribute | Defaults to `False`. The DCP indexer sets this to `True` after merging the selected pool IDs across ranks. Pool ID `g` expands to token IDs `g*P` through `g*P+P-1`. A negative pool ID yields `P` entries of `-1`. | bool | Scalar |
 | Return value | Output | Logical token indices, `[T,1,topk+P-1]`; unused entries are -1 | int32 | View into the output buffer |
+
+For example, with `pooled_indices=True`, `P=4` and `topk=8`, a query at position 18 with selected pool IDs `[3, -1]` produces `[12, 13, 14, 15, -1, -1, -1, -1, 16, 17, 18]`. The final three tokens belong to that query's incomplete pool. At position 19 the pool is complete, so the same selection has no tail and the last three entries are `-1`.
 
 ## Constraints
 
@@ -85,7 +88,7 @@
 - `tail` rows, `cache` tokens and vector columns must be contiguous. Only tail page, compressed block, pooled-vector and key/gate row strides may include padding. `cache` has exactly one KV head. Metadata output buffers must not overlap unrelated tensors.
 - INT8 `scale_cache` must have shape `cache.shape[:-1]`, and `pooled_scales` must have one value per pooled row. Both must be supplied together; the FP16 scales use the managed cache page stride, so a P/D cache transfer carries keys and scales together. The kernel copies already quantized values and does not compute scales.
 - Invalid tail/pooled destinations are skipped. Valid destinations must be unique within their respective write set; duplicate destinations can race. CANN state and projections must be ready before cache writes. Reads of historical tail rows must finish before any overwrite.
-- Packing requires `R>0` for a nonempty launch, `I>=topk`, output capacity at least `T`, and `O>=topk+P-1`. In-place packing also requires `I>=topk+P-1`. Do not use partially overlapping input/output views. Raw positions and cache addresses use int64; final SFA token indices must fit int32.
+- Packing requires `R>0` for a nonempty launch. To cover the full history selection, the input needs `I>=topk` columns in token-ID mode or `I>=topk/P` columns in pool-ID mode. The output needs at least `T` rows and `topk+P-1` columns, including when the input is reused in place. Do not use partially overlapping input/output views. Raw positions and cache addresses use int64; final SFA token indices must fit int32.
 - Packing clears all output columns for rows beyond the final query end, and clears alignment columns beyond `topk+P-1`. Output rows beyond `T` and unselected cache bytes remain untouched.
 - Metadata handles padded requests, evicted slots and empty source vectors. A fully empty model forward is handled by the caller before index packing. Padding storage must still have the declared capacity.
 - Graph replay requires stable shapes, strides, addresses and scalar attributes. Request lengths, positions, slots and page contents can change in the existing buffers. Metadata is refreshed in capture/replay; cache writes and packing use those refreshed values.
