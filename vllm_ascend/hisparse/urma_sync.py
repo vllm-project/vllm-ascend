@@ -30,7 +30,8 @@ class LayerWaits:
 
     def __init__(self, copy_stream) -> None:
         self._recorded = 0
-        self.payload_events = None
+        self.descriptor_ready: torch.Event
+        self.payload_events: list[list[torch.Event]] | None = None
         self._producer_id = copy_stream.stream_id
         self._device = copy_stream.device
         self.bank_release = None

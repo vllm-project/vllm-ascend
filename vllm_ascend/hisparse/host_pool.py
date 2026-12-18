@@ -188,6 +188,7 @@ class MappedHostTensor:
         device_index = torch.npu.current_device()
         self.device = torch.device("npu", device_index)
         self.closed = False
+        self.offload_manager: AscendHiSparseOffloadManager
         self._urma_pool: UrmaPool | None = None
         self._memfabric_cleanup: ExitStack | None = None
         self._lib: ctypes.CDLL | None = None

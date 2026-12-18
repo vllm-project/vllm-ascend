@@ -1,5 +1,5 @@
 from collections.abc import Iterable
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -184,7 +184,7 @@ def communicator_switch():
 def torch_npu_graph_wrapper(*args, **kwargs):
     enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
-    capture = nullcontext()
+    capture: AbstractContextManager[None] = nullcontext()
     if isinstance(graph, UpdatableGraph):
         from vllm_ascend.hisparse.urma_prefetch import has_active_resources
 

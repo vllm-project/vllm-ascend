@@ -13,7 +13,7 @@ from vllm.logger import logger
 from vllm_ascend.hisparse import urma_sync
 from vllm_ascend.hisparse.urma_copy import UrmaPrefetchResources, allocate_descriptor_bank, capture_device
 
-_urma_resources = weakref.WeakSet()
+_urma_resources: weakref.WeakSet[UrmaPrefetchResources] = weakref.WeakSet()
 
 
 @lru_cache(maxsize=1)
