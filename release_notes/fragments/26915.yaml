@@ -1,0 +1,6 @@
+pr: 26915
+entries:
+  - category: bugfix
+    text: >-
+      Qwen3.8-Flash-Next no longer keeps a duplicate input embedding shard on
+      each prefill context parallel (PCP) rank when PCP weight sharding is enabled.
