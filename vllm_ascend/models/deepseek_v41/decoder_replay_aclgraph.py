@@ -220,10 +220,13 @@ class DecoderReplayAclGraphManager:
         pre_mix: torch.Tensor,
         positions: torch.Tensor,
         input_ids: torch.Tensor | None,
+        *,
+        bucket: int | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Gather `rows` into its bucket and replay the bucket's graph."""
         num_rows = rows.shape[0]
-        bucket = replay_bucket(self.sizes, num_rows)
+        if bucket is None:
+            bucket = replay_bucket(self.sizes, num_rows)
         if bucket is None:
             raise ValueError(f"replay batch of {num_rows} rows has no captured graph bucket")
         buffers = self.buffers[bucket]

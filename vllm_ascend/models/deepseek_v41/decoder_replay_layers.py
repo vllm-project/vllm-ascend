@@ -156,7 +156,11 @@ class AscendDecoderReplayLayers:
             if self.run_graph is not None and len(states) <= 4:
                 # The graph reads its inputs from the bucket's static buffers,
                 # so gather them straight there instead of allocating them.
-                row_outputs = self.run_graph(rows, *states)
+                # The bucket is the width the replay metadata was built at, not
+                # the kept-row count: an untrimmed break fills only the real
+                # rows, so recomputing the bucket from them would pick a
+                # narrower graph than the forward context replays.
+                row_outputs = self.run_graph(rows, *states, bucket=self.num_padded_rows)
             else:
                 for index, state in enumerate(states):
                     if state is None:
