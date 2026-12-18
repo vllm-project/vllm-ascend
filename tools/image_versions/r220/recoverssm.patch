@@ -1,0 +1,316 @@
+diff --git a/tests/ut/models/test_qwen4_exp_spec_cpu_length_sync.py b/tests/ut/models/test_qwen4_exp_spec_cpu_length_sync.py
+index 64ff2a11a..51347e707 100644
+--- a/tests/ut/models/test_qwen4_exp_spec_cpu_length_sync.py
++++ b/tests/ut/models/test_qwen4_exp_spec_cpu_length_sync.py
+@@ -79,10 +79,17 @@ def test_upstream_qsa_builder_remains_supported(runner):
+     assert policy.can_skip_qwen_cpu_length_sync(runner) is True
+
+
+-@pytest.mark.parametrize("multimodal", [False, True])
+-def test_text_and_ordinary_multimodal_use_device_lengths(runner, multimodal):
++@pytest.mark.parametrize(
++    ("architecture", "multimodal"),
++    [
++        ("Qwen4ExpForCausalLM", False),
++        ("Qwen4ExpForConditionalGeneration", True),
++        ("Qwen4MoeForConditionalGeneration", True),
++    ],
++)
++def test_text_and_ordinary_multimodal_use_device_lengths(runner, architecture, multimodal):
++    runner.model_config.architecture = architecture
+     if multimodal:
+-        runner.model_config.architecture = "Qwen4ExpForConditionalGeneration"
+         runner.supports_mm_inputs = True
+         runner.model_state.encoder_runner = NS(is_realtime=False)
+     assert policy.can_skip_qwen_cpu_length_sync(runner) is True
+@@ -173,3 +180,25 @@ def test_failed_snapshot_drain_keeps_policy_disabled(runner):
+     with pytest.raises(RuntimeError, match="D2H failed"):
+         runner.model_state.initialize_spec_cpu_length_sync(runner)
+     assert runner.model_state.can_skip_spec_cpu_length_sync() is False
++
++
++@pytest.mark.parametrize("consumer", ["gdn", "ple"])
++def test_recovery_only_skips_cpu_lengths_for_audited_builders(runner, consumer):
++    from vllm_ascend.attention.gdn_recoverssm_metadata import (
++        AscendGDNRecoverSSMAttentionBackend,
++        AscendGDNRecoverSSMMetadataBuilder,
++    )
++    from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
++
++    backend, builder = {
++        "gdn": (AscendGDNRecoverSSMAttentionBackend, AscendGDNRecoverSSMMetadataBuilder),
++        "ple": (AscendPLEBackend, AscendPLEMetadataBuilder),
++    }[consumer]
++    group = NS(backend=backend, get_metadata_builder=lambda _: object.__new__(builder))
++    runner.attn_groups[0].append(group)
++    runner.cache_config = NS(use_replayssm=False)
++    assert not policy.can_skip_qwen_cpu_length_sync(runner)
++    runner.cache_config.use_replayssm = True
++    assert policy.can_skip_qwen_cpu_length_sync(runner)
++    group.get_metadata_builder = lambda _: object.__new__(type("Unaudited", (builder,), {}))
++    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+diff --git a/vllm_ascend/attention/gdn.py b/vllm_ascend/attention/gdn.py
+index b6731e218..463b5b2a4 100644
+--- a/vllm_ascend/attention/gdn.py
++++ b/vllm_ascend/attention/gdn.py
+@@ -54,7 +54,7 @@ from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_
+ from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
+ from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
+ from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
+-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
++from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
+ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
+ from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
+
+@@ -329,7 +329,7 @@ def _rearrange_decode_qkv(
+     *,
+     allow_strided: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+-    """Split decode QKV, preserving views for the native fused recurrent API.
++    """Split decode QKV, preserving views for fused recurrent and RecoverSSM kernels.
+
+     Packed rows may have padding and a storage offset. The native API accepts
+     those views when each head is contiguous and the DMA row gap fits uint32.
+@@ -661,9 +661,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
+         b = b[:num_actual_tokens]
+         a = a[:num_actual_tokens]
+
+-        # Select the recurrent backend before splitting QKV so only the native
+-        # fused API receives strided views; fallback inputs remain contiguous.
++        # Select the input layout before splitting QKV. The original Triton
++        # path keeps contiguous heads and a separate output buffer.
+         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
++        use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
+         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
+         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
+         fuse_recurrent = (
+@@ -863,7 +864,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 self.value_dim // self.tp_size,
+                 self.head_k_dim,
+                 self.head_v_dim,
+-                allow_strided=fuse_recurrent,
++                allow_strided=fuse_recurrent or use_tilelang,
+             )
+         else:
+             query_spec, key_spec, value_spec = None, None, None
+@@ -934,10 +935,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
+         num_decode_tokens = attn_metadata.num_decode_tokens
+
+         # 2.1: Process the multi-query part
++        verify_out: torch.Tensor | None = None
+         if has_spec_decode:
+             if use_recoverssm:
+                 assert a_spec is not None
+                 assert b_spec is not None
++                assert value_spec is not None
++                # With gated normalization, the final buffer must not alias its input.
++                if use_tilelang and not is_mixed_batch:
++                    verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
+                 core_attn_out_spec = gdn_recoverssm_verify(
+                     self.A_log,
+                     a_spec,
+@@ -951,6 +957,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
+                     query_start_loc=spec_causal_conv1d_meta.query_start_loc,
+                     state_indices=spec_state_indices_tensor[:, 0],
+                     spec_query_len=self.num_spec + 1,
++                    use_tilelang=use_tilelang,
++                    out=verify_out,
+                 )
+             else:
+                 assert g_spec is not None
+@@ -1229,7 +1237,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
+             merged_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
+             core_attn_out[:num_actual_tokens] = merged_out.squeeze(0)
+         elif has_spec_decode:
+-            core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
++            if verify_out is None or core_attn_out_spec is not verify_out:
++                core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
+         else:
+             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+         maybe_save_kv_layer_to_connector(self.prefix, [])
+diff --git a/vllm_ascend/models/qwen4_exp/cache_config.py b/vllm_ascend/models/qwen4_exp/cache_config.py
+index d274c7e80..29ee667b9 100644
+--- a/vllm_ascend/models/qwen4_exp/cache_config.py
++++ b/vllm_ascend/models/qwen4_exp/cache_config.py
+@@ -121,7 +121,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
+     if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
+         return QSA_MAIN
+     if isinstance(spec, MambaSpec):
+-        if len(spec.shapes) == 2:
++        if len(spec.shapes) in (2, 3):
+             return GDN
+         if len(spec.shapes) == 1:
+             return PLE
+@@ -279,12 +279,16 @@ def build_qwen4_kv_cache_layout(
+             for size in (spec.head_size, spec.head_size_v)
+         )
+     )
+-    state_stride = round_up(max(conv_bytes + max_ssm_bytes, *(k + v for k, v in main_pages)), subpage_alignment)
++    replay_offset = conv_bytes + max_ssm_bytes
++    replay_bytes = max(_state_bytes(spec, 2) if len(spec.shapes) == 3 else 0 for spec in gdn_specs)
++    state_stride = round_up(max(replay_offset + replay_bytes, *(k + v for k, v in main_pages)), subpage_alignment)
+     regions = [
+         SlabRegion("r0", 0, state_stride, num_blocks),
+         SlabRegion("r1", 0, conv_bytes, num_blocks, state_stride),
+         SlabRegion("r2", conv_bytes, max_ssm_bytes, num_blocks, state_stride),
+     ]
++    if replay_bytes:
++        regions.append(SlabRegion("r3", replay_offset, replay_bytes, num_blocks, state_stride))
+     cursor = state_stride * num_blocks
+     for name, page_size in {
+         "r4": max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_RAW]),
+@@ -459,7 +463,7 @@ def _prepare_qsa_composite_groups(
+         )
+     main = {source: all_main[source] for source in raw}
+     compressed = {source: all_compressed[source] for source in raw}
+-    if not any(isinstance(spec, MambaSpec) and len(spec.shapes) == 2 for spec in kv_cache_spec.values()):
++    if not any(isinstance(spec, MambaSpec) and len(spec.shapes) in (2, 3) for spec in kv_cache_spec.values()):
+         raise ValueError("Qwen4 QSA cache layout requires GDN state specs")
+
+     main_names: set[str] = set()
+diff --git a/vllm_ascend/models/qwen4_exp/cpu_length_sync.py b/vllm_ascend/models/qwen4_exp/cpu_length_sync.py
+index ac746e8fd..828817cb6 100644
+--- a/vllm_ascend/models/qwen4_exp/cpu_length_sync.py
++++ b/vllm_ascend/models/qwen4_exp/cpu_length_sync.py
+@@ -46,11 +46,13 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
+         )
+         from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
+
++        from vllm_ascend.models.qwen4_exp.recoverssm_config import QWEN4_GDN_ARCHITECTURES
++
+         state = runner.model_state
+         if (
+             type(state) is not AscendQwen4ExpModelState
+             or type(runner.speculator) is not AscendMTPSpeculator
+-            or runner.model_config.architecture not in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
++            or runner.model_config.architecture not in QWEN4_GDN_ARCHITECTURES
+         ):
+             return False
+
+@@ -88,6 +90,16 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
+             AscendGDNFusedAttentionBackend: (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder),
+             PleShortConvAttentionBackend: (PleShortConvAttentionMetadataBuilder,),
+         }
++        if getattr(getattr(runner, "cache_config", None), "use_replayssm", False):
++            from vllm_ascend.attention.gdn_recoverssm_metadata import (
++                AscendGDNRecoverSSMAttentionBackend,
++                AscendGDNRecoverSSMMetadataBuilder,
++            )
++            from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
++
++            allowed_builders[AscendGDNRecoverSSMAttentionBackend] = (AscendGDNRecoverSSMMetadataBuilder,)
++            allowed_builders[AscendPLEBackend] = (AscendPLEMetadataBuilder,)
++            allowed_builders[PleShortConvAttentionBackend] += (AscendPLEMetadataBuilder,)
+         target_pairs = tuple(
+             (group.backend, type(group.get_metadata_builder(0)))
+             for cache_groups in runner.attn_groups
+diff --git a/vllm_ascend/models/qwen4_exp/model_state.py b/vllm_ascend/models/qwen4_exp/model_state.py
+index c6b2ab287..bbf41af45 100644
+--- a/vllm_ascend/models/qwen4_exp/model_state.py
++++ b/vllm_ascend/models/qwen4_exp/model_state.py
+@@ -46,6 +46,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
+     _skip_spec_cpu_length_sync: bool
+     ngram_context: torch.Tensor
+     ple_query_start_loc: torch.Tensor
++    recoverssm: Any
+
+     def __init__(
+         self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
+@@ -109,6 +110,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
+             layer.ngram_embedding.clear_prepared_rows()
+         return model_inputs
+
++    def initialize_kv_cache(self, kv_cache_config: Any, block_tables: Any) -> None:
++        super().initialize_kv_cache(kv_cache_config, block_tables)
++        if self.recoverssm is not None:
++            from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm
++
++            prepare_gdn_recoverssm(self.vllm_config, kv_cache_config)
++
+     def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+         metadata = super().prepare_attn(*args, **kwargs)
+         cudagraph_mode = kwargs.get("cudagraph_mode")
+diff --git a/vllm_ascend/models/qwen4_exp/mtp.py b/vllm_ascend/models/qwen4_exp/mtp.py
+index 262455b56..6f52736f0 100644
+--- a/vllm_ascend/models/qwen4_exp/mtp.py
++++ b/vllm_ascend/models/qwen4_exp/mtp.py
+@@ -14,6 +14,7 @@
+
+ """Ascend wrapper for Qwen3.8-Flash-Next MTP."""
+
++from copy import copy
+ from typing import Any
+
+ import regex as re
+@@ -31,6 +32,8 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
+ # and HyperConnection components before the MTP module is initialized.
+ from . import model as _model  # noqa: F401
+
++from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
++
+ _MTP_LAYER_PREFIX = re.compile(r"^mtp\.layers\.(\d+)(?=\.)")
+
+
+@@ -46,7 +49,7 @@ def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
+         return
+
+     architectures = set(draft_model_config.architectures or ())
+-    if "Qwen4ExpMTP" not in architectures:
++    if QWEN4_MTP_ARCHITECTURES.isdisjoint(architectures):
+         return
+
+     draft_text_config = draft_model_config.hf_text_config
+@@ -141,6 +144,17 @@ def _make_draft_vllm_config(
+     # Run before the Qwen4Exp MTP layers construct their rotary embeddings so
+     # graph capture cannot retain an undersized cache.
+     _align_qwen4_exp_mtp_position_cache(vllm_config)
++    if getattr(vllm_config.cache_config, "use_replayssm", False) or getattr(
++        vllm_config.cache_config, "use_kda_recoverssm", False
++    ):
++        # Qwen4 MTP has only QSA self-attention layers and no GDN/Mamba state.
++        # Isolate target ReplaySSM flags before upstream replace(..., model_config=draft)
++        # re-runs VllmConfig.validate_mamba_cached_kernel on the draft architecture.
++        draft_cache_config = copy(vllm_config.cache_config)
++        draft_cache_config.use_replayssm = False
++        draft_cache_config.use_kda_recoverssm = False
++        vllm_config = copy(vllm_config)
++        vllm_config.cache_config = draft_cache_config
+     if num_mtp_layers is None:
+         draft_vllm_config = _upstream_make_draft_vllm_config(
+             vllm_config,
+diff --git a/vllm_ascend/models/qwen_gdn_recoverssm.py b/vllm_ascend/models/qwen_gdn_recoverssm.py
+index 3ce0dea6a..a5c7164ec 100644
+--- a/vllm_ascend/models/qwen_gdn_recoverssm.py
++++ b/vllm_ascend/models/qwen_gdn_recoverssm.py
+@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
+ import torch
+
+ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
++from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
+ from vllm_ascend.utils import vllm_version_is
+
+ if TYPE_CHECKING:
+@@ -44,6 +45,8 @@ def is_gdn_model(config: "VllmConfig") -> bool:
+     validation remain untouched, so adding another GDN model type can not
+     change the KDA RecoverSSM path.
+     """
++    if is_qwen4_exp_gdn_model(config):
++        return True
+     model = config.model_config
+     hf = getattr(model, "hf_text_config", None) if model is not None else None
+     if hf is None:
+diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
+index 55813bb10..d75811308 100644
+--- a/vllm_ascend/worker/v2/attn_utils.py
++++ b/vllm_ascend/worker/v2/attn_utils.py
+@@ -1884,8 +1884,8 @@ def _reshape_kv_cache_v2(
+                     continue
+                 if owner.role == GDN:
+                     assert isinstance(kv_cache_spec, MambaSpec)
+-                    region_names = ("r1", "r2")
+-                    if len(region_names) != len(kv_cache_spec.shapes):
++                    region_names = ("r1", "r2", "r3")[:len(kv_cache_spec.shapes)]
++                    if len(kv_cache_spec.shapes) not in (2, 3):
+                         raise RuntimeError(
+                             f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
+                             f"role={owner.role}, shapes={kv_cache_spec.shapes}."
