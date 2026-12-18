@@ -1686,7 +1686,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
 ### 5.9 Pooled Prefill-Decode Disaggregation (A3) {: #59-pooled-prefill-decode-disaggregation-a3 }
 
-This example adds a shared MemCache DRAM pool to the single-host A3 deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3). Both service groups run on one 16-NPU host. Use the same W4A8-MTP checkpoint revision and tokenizer for both groups. [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) describes the validation-only two-host W4A8C8 variant.
+This section covers two pooled deployments. Sections 5.9.1–5.9.3 add a shared MemCache DRAM pool to the single-host A3 W4A8-MTP deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3); both service groups run on one 16-NPU host and use the same W4A8-MTP checkpoint revision and tokenizer. [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) covers the validation-only two-host A3 W4A8C8 variant.
 
 | Role | Physical devices | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
@@ -1714,7 +1714,7 @@ Copy this file to `mmc-local-standalone.conf` on each serving host and set the c
 
 #### 5.9.2 Configure Prefill and Decode
 
-Reuse the P and D launchers from [Section 5.4](#54-prefill-decode-disaggregation-a3), including their local prefix cache settings. Before running `vllm serve`, export the absolute path to the LocalService configuration and set the same cache hash seed in both environments:
+Reuse the P and D launchers from Sections [5.4.1](#541-w4a8-mtp-prefill-service-group) and [5.4.2](#542-w4a8-mtp-decode-service-group), including their local prefix cache settings. Before running `vllm serve`, export the absolute path to the LocalService configuration and set the same cache hash seed in both environments:
 
 ```bash
 export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
