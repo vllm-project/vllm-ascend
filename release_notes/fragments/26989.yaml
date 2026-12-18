@@ -1,0 +1,8 @@
+pr: 26989
+entries:
+  - category: performance
+    text: >-
+      On Ascend A5, you can try faster eager BF16 vision encoding for models with
+      16 attention heads of size 72 by setting `enable_mm_encoder_native_head_size`
+      to `true` in `--additional-config`. This experimental option is disabled by
+      default because it can change numerical results.
