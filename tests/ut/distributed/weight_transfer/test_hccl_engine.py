@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY, MagicMock, call, patch
@@ -202,6 +203,15 @@ def test_trainer_init_preserves_caller_pause(engine_cls, paused):
     client = MagicMock()
     client.is_paused.return_value = paused
     with patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init") as init:
+        if engine_cls is SparseHCCLTrainerWeightTransferEngine and not vllm_version_is("0.35.0"):
+            plan_info = replace(info, use_load_plan=True)
+            with pytest.raises(ValueError, match="requires metadata"):
+                engine_cls.trainer_init(plan_info, client=client)
+            plan_info.metadata = [ParamMeta(name="w", dtype=torch.float32, shape=(1,))]
+            with pytest.raises(NotImplementedError, match="use_load_plan"):
+                engine_cls.trainer_init(plan_info, client=client)
+            init.assert_not_called()
+            assert client.method_calls == []
         engine = engine_cls.trainer_init(info, client=client, source=source)
     assert engine.model_update_group is init.return_value
     expected = [call.init_weight_transfer_engine(ANY)]
