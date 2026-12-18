@@ -169,12 +169,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         return self.store_scheduler.batch_get_key_info(keys)
 
     def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
-        return self._build_scheduler_read_lease(metadata, {})
-
-    def _build_scheduler_read_lease(
-        self, metadata: AscendConnectorMetadata, held_since: dict[str, float]
-    ) -> SchedulerGvaReadLease | None:
-        """Resolve current addresses and acquire only keys not already pinned by this batch."""
         prepare_start_monotonic = time.monotonic()
         for event_id, (leased_keys, remaining_workers, cleanup_deadline) in list(self._scheduler_read_leases.items()):
             if prepare_start_monotonic >= cleanup_deadline:
@@ -204,23 +198,17 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                     key_gva_map[key] = gva
             if not key_gva_map:
                 return None
-            leased_gva_map = {key: addr for key, addr in key_gva_map.items() if key in held_since}
-            keys_to_lease = [key for key in key_gva_map if key not in held_since]
+            keys_to_lease = list(key_gva_map)
             lease_start_wall_time = time.time()
-            if leased_gva_map:
-                oldest = min(held_since[key] for key in leased_gva_map)
-                lease_start_wall_time -= time.monotonic() - oldest
-                prepare_start_monotonic = min(prepare_start_monotonic, oldest)
-            if keys_to_lease:
-                lease_statuses = self.store_scheduler.batch_add_lease(keys_to_lease, LAYERWISE_READ_LEASE_TTL_MS)
-                if lease_statuses is None or len(lease_statuses) != len(keys_to_lease):
-                    # Unknown successful adds must expire rather than risk releasing another step's pin.
-                    return None
-                leased_gva_map.update(
-                    (key, key_gva_map[key])
-                    for key, status in zip(keys_to_lease, lease_statuses, strict=True)
-                    if status == 0
-                )
+            lease_statuses = self.store_scheduler.batch_add_lease(keys_to_lease, LAYERWISE_READ_LEASE_TTL_MS)
+            if lease_statuses is None or len(lease_statuses) != len(keys_to_lease):
+                # We cannot tell which adds succeeded. Removing a key here could release
+                # a lease an earlier step still needs. Let any successful adds expire.
+                return None
+            # The queried address must stay valid until the key's lease is acquired.
+            leased_gva_map = {
+                key: key_gva_map[key] for key, status in zip(keys_to_lease, lease_statuses, strict=True) if status == 0
+            }
         except Exception:
             logger.warning("Scheduler GVA read preparation failed; using worker lookup", exc_info=True)
             return None
