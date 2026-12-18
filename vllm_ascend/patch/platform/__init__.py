@@ -29,6 +29,9 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PAT
 else:
     import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
 
+# Set the KDA checkpoint alignment on the common Scheduler base before
+# BalanceScheduler replaces it, including for already imported AsyncScheduler.
+import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
@@ -115,7 +118,5 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # Upstream plan: remove this patch once v0.36.0 support ends.
 
 import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
-
-import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
