@@ -92,6 +92,17 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         self.kv_transfer_config = vllm_config.kv_transfer_config
         self.connector_scheduler: MooncakeBaseConnectorScheduler | None = None
         self.connector_worker: MooncakeBaseConnectorWorker | None = None
+        self._local_decode_benchmark = self.kv_transfer_config.get_from_extra_config("local_decode_benchmark", False)
+        if not isinstance(self._local_decode_benchmark, bool):
+            raise ValueError("Mooncake local_decode_benchmark must be a boolean")
+        if self._local_decode_benchmark:
+            if self.kv_transfer_config.kv_role != "kv_consumer":
+                raise ValueError("Mooncake local_decode_benchmark requires kv_role='kv_consumer'")
+            if role == KVConnectorRole.SCHEDULER:
+                logger.warning(
+                    "Mooncake local_decode_benchmark is enabled. All requests use virtual prefill. "
+                    "No prompt KV is transferred from a producer. Generated text is not valid for inference."
+                )
 
     def shutdown(self) -> None:
         if self.connector_scheduler is not None:
@@ -115,9 +126,12 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         return "HND"
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
-        # vLLM main's scheduler uses this for skip_zeroing_group_ids and for
-        # the DSV4.1 SWA replay-window check; a P/D transfer restores the
-        # request's own blocks, i.e. every transfer group.
+        # A virtual receive writes no KV. Reporting a restored group would
+        # skip zeroing recycled blocks and incorrectly mark its SWA window as loaded.
+        params = request.kv_transfer_params
+        if params is not None and params.get("do_virtual", False):
+            return ()
+        # Real P/D transfers restore every transfer group.
         return self._kv_cache_config.transfer_group_ids
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
@@ -139,6 +153,21 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
+        if self._local_decode_benchmark:
+            # Replace routing before lease validation or proxy dispatch. The scheduler
+            # mutates these fields, so never share them across requests in a batch.
+            request.kv_transfer_params = {
+                "do_remote_prefill": True,
+                "do_virtual": True,
+                # Pull metadata requires a block table and peer fields even for
+                # virtual receives. The worker completes them before any lookup.
+                "remote_block_ids": tuple([0] for _ in self.kv_cache_config.kv_cache_groups),
+                "remote_engine_id": self.engine_id,
+                "remote_request_id": request.request_id,
+                "remote_num_prompt_tokens": request.num_prompt_tokens,
+                "remote_host": "",
+                "remote_port": 0,
+            }
         self.connector_scheduler.on_new_request(request)
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:

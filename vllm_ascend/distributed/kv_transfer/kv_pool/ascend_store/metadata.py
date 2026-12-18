@@ -121,7 +121,8 @@ class LoadSpec:
     kvpool_cached_tokens: int
     # Whether the scheduler allow us to load the tokens
     can_load: bool
-    # Raw KVPool hit length used to avoid storing an already pooled prefix.
+    # A bounded hybrid lookup proves no contiguous save coverage (zero).
+    # Unspecified legacy plans use their cached length as the save extent.
     kvpool_store_skip_tokens: int | None = None
 
     token_len: int = 0
@@ -133,14 +134,13 @@ class LoadSpec:
 
     @property
     def pool_hit_tokens(self) -> int:
-        """External pool coverage in tokens.
+        """Physical extent of a legacy full-page hit or the verified load endpoint."""
+        return self.kvpool_store_skip_tokens or self.kvpool_cached_tokens
 
-        Prefers the raw store-skip hit when the store reported one, else the
-        cached hit length. Load-range planning and save-range clamping share
-        this resolution; policies that must ignore the raw hit (eagle drafts,
-        hybrid groups that are not all cacheable) keep guards at call sites.
-        """
-        return self.kvpool_store_skip_tokens if self.kvpool_store_skip_tokens is not None else self.kvpool_cached_tokens
+    @property
+    def store_skip_tokens(self) -> int:
+        """Prefix eligible for range-based save skipping; zero leaves all candidates for the sender."""
+        return self.kvpool_cached_tokens if self.kvpool_store_skip_tokens is None else self.kvpool_store_skip_tokens
 
     def clamp_save_start(self, start_block: int, block_size: int) -> int:
         """Clamp ``start_block`` up past blocks the pool hit already covers.
@@ -150,7 +150,7 @@ class LoadSpec:
         """
         if not self.can_load:
             return start_block
-        return max(start_block, self.pool_hit_tokens // block_size)
+        return max(start_block, self.store_skip_tokens // block_size)
 
 
 def affinity_session_id_of(request: Any) -> str:
@@ -190,6 +190,8 @@ class ReqMeta:
     save_start_token: int = 0
     # Exact producer-computed boundary for an admitted shared PD handoff.
     published_prompt_end: int = 0
+    # Producer topology for PD continuation writes only. Ordinary reads use lookup's layout.
+    store_tp: int | None = None
     # Prefix found during admission, carried to later save-only steps as a hint.
     shared_pool_prefix_end: int = 0
 
@@ -255,6 +257,7 @@ class ReqMeta:
         *,
         draft_key_suffixes: list[int | str] | None = None,
         published_prompt_end: int = 0,
+        store_tp: int | None = None,
         shared_pool_prefix_end: int = 0,
         **transfer_fields: Any,
     ) -> None:
@@ -270,6 +273,7 @@ class ReqMeta:
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
         self.save_start_token = save_start_token
         self.published_prompt_end = published_prompt_end
+        self.store_tp = store_tp
         self.draft_key_suffixes = draft_key_suffixes or []
         self.shared_pool_prefix_end = shared_pool_prefix_end
         self.computed_prefix_tokens = computed_prefix_tokens

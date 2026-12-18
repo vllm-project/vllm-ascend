@@ -48,7 +48,7 @@ on:
 
 permissions:
   actions: write # re-run the ci-gate job of the newest E2E pull_request run
-  contents: read # checkout this repository's default branch for the script
+  contents: write # dispatch ci-gate-evaluate for the commit-status gate
   issues: write # create/add/remove the nightly-failure label
   pull-requests: write # read the PR's state, creation time, and head SHA
 
