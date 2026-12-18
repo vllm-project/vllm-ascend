@@ -826,7 +826,7 @@ class NPUModelRunner(GPUModelRunner):
             or self.adaptive_verification is None
             or self.speculative_config is None
             or self.speculative_config.method != "dspark"
-            or not is_deepseek_v41(self.model_config.hf_config)
+            or not getattr(self.get_model(), "supports_calibrated_dspark_verification", False)
             or self.adaptive_verification.num_bonus_tokens != 1
             or parallel.tensor_parallel_size != 1
             or parallel.pipeline_parallel_size != 1

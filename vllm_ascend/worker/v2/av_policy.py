@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+from numpy.typing import NDArray
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import BatchReqState
@@ -65,14 +66,15 @@ class Budget:
     online_k: int | None = None
 
     def local_choice(self, graphs: np.ndarray) -> int:
-        indices = graphs.searchsorted(self.n + np.arange(len(self.expected)))
-        costs = self.prices.forward[indices] + self.prices.extra[: len(indices)]
+        count = self.expected.size
+        indices = graphs.searchsorted(self.n + np.arange(count))
+        costs = self.prices.forward[indices] + self.prices.extra[:count]
         return int(np.argmax(self.expected / costs))
 
 
 def joint_choice(plan: Budget | None, graphs: np.ndarray, rank: int, size: int, reduce: Callable) -> int | None:
     """Vote before exchanging curves. Dummy and mixed steps also enter the fixed-size vote."""
-    header = np.zeros((size, 3), dtype=np.int32)
+    header: NDArray[np.int32] = np.zeros((size, 3), dtype=np.int32)
     if plan is not None:
         header[rank] = (len(graphs), plan.calibrated, plan.n + plan.k)
     reduce(torch.from_numpy(header))
@@ -85,14 +87,15 @@ def joint_choice(plan: Budget | None, graphs: np.ndarray, rank: int, size: int, 
     # The upstream DP refill admits as many drafts as fit in the selected graph.
     # Price those real rows, including ranks capped by their scheduled drafts.
     k = np.clip(graphs - plan.n, 0, len(plan.expected) - 1)
-    payload = np.zeros((size, 3, len(graphs)), dtype=np.float64)
+    payload: NDArray[np.float64] = np.zeros((size, 3, len(graphs)), dtype=np.float64)
     payload[rank, 0] = graphs
     payload[rank, 1] = np.where(graphs >= plan.n, plan.expected[k], 0)
     payload[rank, 2] = plan.prices.forward + plan.prices.extra[k]
     reduce(torch.from_numpy(payload))
     if not np.isfinite(payload).all() or not np.all(payload[:, 0] == graphs) or np.any(payload[:, 2] <= 0):
         return None
-    start, stop = graphs.searchsorted([low, high])
+    start = int(graphs.searchsorted(low))
+    stop = int(graphs.searchsorted(high))
     valid = np.all(payload[:, 1] > 0, axis=0)
     scores = np.where(valid, payload[:, 1].sum(axis=0) / payload[:, 2].max(axis=0), 0)
     best = start + int(scores[start : stop + 1].argmax())
