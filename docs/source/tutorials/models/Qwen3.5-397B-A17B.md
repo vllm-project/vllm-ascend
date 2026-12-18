@@ -735,6 +735,7 @@ vllm serve "${MODEL_PATH}" \
   --gpu-memory-utilization 0.95 \
   --quantization ascend \
   --kv-cache-dtype mxfp8 \
+  --mamba-ssm-cache-dtype bfloat16 \
   --enable-prefix-caching \
   --async-scheduling \
   --mm-processor-cache-gb 0 \
@@ -844,7 +845,8 @@ vllm serve "${MODEL_PATH}" \
   --gpu-memory-utilization 0.95 \
   --quantization ascend \
   --kv-cache-dtype mxfp8 \
-  --enable-prefix-caching \
+  --mamba-ssm-cache-dtype bfloat16 \
+  --no-enable-prefix-caching \
   --async-scheduling \
   --mm-processor-cache-gb 0 \
   --mm-encoder-tp-mode data \
@@ -1359,7 +1361,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
       --quantization ascend \
       --kv-cache-dtype mxfp8 \
       --mamba-ssm-cache-dtype bfloat16 \
-      --enable-prefix-caching \
+      --no-enable-prefix-caching \
       --async-scheduling \
       --mm-processor-cache-gb 0 \
       --mm-encoder-tp-mode data \
