@@ -50,6 +50,7 @@ class TestHixlDiscovery(unittest.TestCase):
         output, index, _, count = command[-4:]
         assigned = self.devices[: int(count)]
         self.assertEqual(env["ASCEND_RT_VISIBLE_DEVICES"], ",".join(map(str, assigned)))
+        self.assertEqual(env["ASCEND_SLOG_PRINT_TO_STDOUT"], "0")
         if len(assigned) == 8:
             self.assertEqual(env["ASCEND_GLOBAL_RESOURCE_CONFIG"], self.case["envs"]["ASCEND_GLOBAL_RESOURCE_CONFIG"])
         card = assigned[int(index)]
@@ -160,7 +161,9 @@ class TestHixlDiscovery(unittest.TestCase):
     def test_pd_tables_preserve_plane_and_inject_both_roles(self):
         commands = self.case["pd_server_cmds"]
         original = [cmd.copy() for cmd in commands]
-        prepared = hixl.prepare_pd_commands(self.root, commands, self.case["envs"], 8)
+        env = {**self.case["envs"], "ASCEND_SLOG_PRINT_TO_STDOUT": "1"}
+        prepared = hixl.prepare_pd_commands(self.root, commands, env, 8)
+        self.assertEqual(env["ASCEND_SLOG_PRINT_TO_STDOUT"], "1")
         self.assertEqual(commands, original)
         tables = self.root / "resources"
         for before, after in zip(original, prepared):

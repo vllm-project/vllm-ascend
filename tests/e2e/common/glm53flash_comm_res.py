@@ -100,7 +100,8 @@ def run_probe(root, index, assigned, environment, *, include_planes=False):
         output = root / (f"full-{index}" if attempt == 1 else f"full-{index}-retry")
         logs = output / "plogs"
         logs.mkdir(parents=True)
-        child_env = {**environment, "ASCEND_PROCESS_LOG_PATH": str(logs)}
+        # read_endpoints needs per-probe files even when the runner logs to stdout.
+        child_env = {**environment, "ASCEND_SLOG_PRINT_TO_STDOUT": "0", "ASCEND_PROCESS_LOG_PATH": str(logs)}
         command = [
             sys.executable,
             "-m",
@@ -316,7 +317,7 @@ def _discover_endpoints(root, assigned, environment, peer_to_peer):
         if shutil.which("hixl_tool", mode=os.F_OK, path=environment.get("PATH")):
             raise PermissionError("hixl_tool is on PATH but is not executable")
         print("Flash PD: hixl_tool absent from PATH, using Mooncake probes", flush=True)
-    # Only discovery needs DEBUG endpoint records; serving uses INFO.
+    # Enable GE debug records only for endpoint discovery.
     log_levels = [
         item
         for item in environment.get("ASCEND_MODULE_LOG_LEVEL", "").split(":")
