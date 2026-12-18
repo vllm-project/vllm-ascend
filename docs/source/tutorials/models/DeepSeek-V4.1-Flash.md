@@ -2709,7 +2709,7 @@ Select the tab for the target hardware.
 
 === "950DT DeepInfer"
 
-    #### 5.3.5 Memcache KV Cache Pool {: #deepinfer-memcache }
+    #### 5.3.2 Memcache KV Cache Pool {: #deepinfer-memcache }
 
     This example adds a three-tier KV Cache Pool (HBM, DRAM and SSD) to the
     two-server deployment in [950DT DeepInfer DP8 Prefill and DP8 Decode](#deepinfer-1p1d).
@@ -2731,7 +2731,7 @@ Select the tab for the target hardware.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
-    ##### 5.3.5.1 Prepare Memcache
+    ##### 5.3.2.1 Prepare Memcache
 
     On both nodes, create a separate working directory for the pooled deployment:
 
@@ -2813,7 +2813,7 @@ Select the tab for the target hardware.
     Keep MetaService running in its terminal. After MetaService is ready,
     Prefill and Decode can start concurrently in separate terminals.
 
-    ##### 5.3.5.2 Start the Decode Node with Pooling
+    ##### 5.3.2.2 Start the Decode Node with Pooling
 
     On Decode, save the following as `~/dsv41-memcache/run_dp_template.sh`,
     beside `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
@@ -2918,7 +2918,7 @@ Select the tab for the target hardware.
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
-    ##### 5.3.5.3 Start the Prefill Node with Pooling
+    ##### 5.3.2.3 Start the Prefill Node with Pooling
 
     On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
     beside its own `launch_online_dp.py`. Set this node's network, model, and
@@ -3027,7 +3027,7 @@ Select the tab for the target hardware.
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
-    ##### 5.3.5.4 Start the Proxy and Verify Pooling {: #deepinfer-pool-check }
+    ##### 5.3.2.4 Start the Proxy and Verify Pooling {: #deepinfer-pool-check }
 
     Each Prefill and Decode engine reports `Application startup complete.` in
     its terminal when startup is complete. Once all engines are ready, start
@@ -3095,7 +3095,7 @@ Select the tab for the target hardware.
 
 === "A3 series"
 
-    #### 5.3.2 Memcache KV Cache Pool
+    #### 5.3.3 Memcache KV Cache Pool
 
     This configuration extends the A3 1P1D deployment in [Section 5.2](#52-1p1d-pd-disaggregated-deployment) with a
     Memcache KV Cache Pool. `MooncakeConnectorV2` continues to transfer KV
@@ -3122,7 +3122,7 @@ Select the tab for the target hardware.
     memory before vLLM loads the model. Prepare one MetaService configuration and
     two LocalService configurations as described below.
 
-    ##### 5.3.2.1 Prepare the Memcache Services
+    ##### 5.3.3.1 Prepare the Memcache Services
 
     Create `meta.conf` on the node that runs MetaService:
 
@@ -3228,7 +3228,7 @@ Select the tab for the target hardware.
 
     <a id="deepseek-v41-a3-memcache-prefill"></a>
 
-    ##### 5.3.2.2 Start the Prefill Node with Pooling
+    ##### 5.3.3.2 Start the Prefill Node with Pooling
 
     On the Prefill node, save the following script as `run_dp_template.sh`.
     Set `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`, and
@@ -3361,7 +3361,7 @@ Select the tab for the target hardware.
         --vllm-start-port 7100
     ```
 
-    ##### 5.3.2.3 Start the Decode Node with Pooling
+    ##### 5.3.3.3 Start the Decode Node with Pooling
 
     On the Decode node, save the following script as `run_dp_template.sh`.
     Set `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`, and
@@ -3474,7 +3474,7 @@ Select the tab for the target hardware.
 
     <a id="deepseek-v41-a3-memcache-proxy"></a>
 
-    ##### 5.3.2.4 Startup and Verification
+    ##### 5.3.3.4 Startup and Verification
 
     Start the components in this order: Memcache MetaService, standalone Memcache
     on both Prefill and Decode nodes, Prefill engines, Decode engines, and then the
@@ -3527,7 +3527,7 @@ Select the tab for the target hardware.
 
 === "A2 series"
 
-    #### 5.3.3 Memcache KV Cache Pool
+    #### 5.3.4 Memcache KV Cache Pool
 
     This configuration extends the A2 1P1D deployment in
     [Section 5.2](#52-1p1d-pd-disaggregated-deployment) with a Memcache KV
@@ -3540,7 +3540,7 @@ Select the tab for the target hardware.
     the same W4A8 checkpoint and scheduling parameters as the A2 1P1D
     deployment.
 
-    ##### 5.3.3.1 Prepare Memcache
+    ##### 5.3.4.1 Prepare Memcache
 
     On both nodes, create a working directory for the pooled deployment:
 
@@ -3625,7 +3625,7 @@ Select the tab for the target hardware.
     Keep MetaService running in its terminal. Wait until ports `5000`,
     `6000`, and `8000` are listening before starting the engines.
 
-    ##### 5.3.3.2 Start the Prefill Node with Pooling
+    ##### 5.3.4.2 Start the Prefill Node with Pooling
 
     On the Prefill node, save the following as
     `~/dsv41-memcache/run_dp_template.sh`, beside `launch_online_dp.py`.
@@ -3727,7 +3727,7 @@ Select the tab for the target hardware.
     Start the two DP2/PCP4/TP1 Prefill engines with the launcher command
     from [Section 5.2.2.2](#5222-start-the-prefill-node).
 
-    ##### 5.3.3.3 Start the Decode Node with Pooling
+    ##### 5.3.4.3 Start the Decode Node with Pooling
 
     On the Decode node, save the following as
     `~/dsv41-memcache/run_dp_template.sh`, beside its own
@@ -3841,7 +3841,7 @@ Select the tab for the target hardware.
     > Decode recipe in [Section 5.2](#52-1p1d-pd-disaggregated-deployment)
     > keeps its setting.
 
-    ##### 5.3.3.4 Startup and Verification
+    ##### 5.3.4.4 Startup and Verification
 
     Start the components in this order: MetaService, Prefill engines, Decode
     engines, and then the PD proxy. Decode must not start until MetaService
@@ -3893,7 +3893,7 @@ Select the tab for the target hardware.
       node. `world_size` is the maximum number of LocalServices, not the DP
       size.
 
-#### 5.3.4 Mooncake KV Cache Pool on 950DT {: #deepseek-v41-950dt-mooncake-pool }
+#### 5.3.5 Mooncake KV Cache Pool on 950DT {: #deepseek-v41-950dt-mooncake-pool }
 
 Start with the [950DT DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode)
 templates and launcher. This two-node example uses the original MXFP checkpoint,
