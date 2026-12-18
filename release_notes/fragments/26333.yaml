@@ -1,0 +1,11 @@
+pr: 26333
+entries:
+  - category: documentation
+    text: >-
+      Added single-host W4A8C8 prefill-decode separation deployment
+      configurations for Qwen3.8-Flash-Next on Atlas A3 series and Ascend 950DT
+      products, including MooncakeConnectorV2 KV transfer, MindIE Coordinator
+      routing, functional verification endpoints, and recommended configuration
+      tables.
+    model: Qwen3.8-Flash-Next
+    hardware: [A3, A5]

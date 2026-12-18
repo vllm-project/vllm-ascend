@@ -31,8 +31,12 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 | `Qwen3.8-Flash-Next-w8a8-mtp` (quantized version) | A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w8a8-mtp) |
 | `Qwen3.8-Flash-Next-w4a8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8) |
 | `Qwen3.8-Flash-Next-w4a8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp) |
+| `Qwen3.8-Flash-Next-w4a8c8` (quantized version) | A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8) |
+| `Qwen3.8-Flash-Next-w4a8c8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp) |
 
 The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD roles must load the same checkpoint.
+
+If the W4A8C8 model is unavailable on ModelScope, replace the model ID in both `vllm serve` commands with the path to the corresponding local checkpoint and omit `export VLLM_USE_MODELSCOPE=True`.
 
 ## 4 Installation
 
@@ -472,7 +476,7 @@ The response should list the configured model name. After startup, use [Section 
 
 ### 5.2 Basic PD Separation Deployment
 
-Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Run P/D commands in separate terminals, then start the proxy after their APIs are ready.
+Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
 
 For 950DT products, basic PD, the image-and-text 10k case, and the long-context case use the same Docker container setup from [Section 4.1](#41-docker-image-installation), under the `950DT products` tab.
 
@@ -636,6 +640,163 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
 === "A3 series"
 
+    Both roles load `Eco-Tech/Qwen3.8-Flash-Next-w4a8c8`. Both roles use three MTP draft tokens, BF16 SSM states and direct MooncakeConnectorV2 transfer. The APIs and proxy listen on loopback. Run the commands in separate terminals in the same container.
+
+    | Setting | Prefill | Decode |
+    | --- | --- | --- |
+    | Visible devices | 0,1,2,3,4,5,6,7 | 8,9,10,11,12,13,14,15 |
+    | TP × PP × DP | 2 × 4 × 1 (EP2) | 2 × 1 × 4 (EP8) |
+    | API port | 18347 | 18348 |
+    | DP RPC port | 19345 | 19346 |
+    | Master port | 29450 | 29460 |
+    | Mooncake KV port | 33470 | 33480 |
+    | `HCCL_BUFFSIZE` | 4096 | 1024 |
+    | Maximum context / sequences / batched tokens | 143360 / 32 / 8192 | 143360 / 32 / 8192 |
+
+    **Key parameters (W4A8C8):**
+
+    Use PCP1 with PP4 for Prefill. The C8 runtime used for this example rejected PCP2. The commands below use the KV cache quantization settings from the checkpoint.
+
+    For a 48-layer checkpoint with INT8 calibration for the MTP draft layer, keep the commands as shown. To store the draft KV cache in BF16, add `--kv-cache-dtype-skip-layers 48` to both Prefill and Decode. This leaves the KV cache settings for target layers 0–47 unchanged.
+
+    **Shared environment:**
+
+    Run this block in both serving terminals. Set the host communication IP and its network interface. If the container entrypoint has already initialized CANN and ATB, skip the two `source` lines. Use the Python environment containing vLLM, vLLM Ascend, the custom operators and Mooncake.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+    unset CPLUS_INCLUDE_PATH CPATH C_INCLUDE_PATH
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
+    source /usr/local/Ascend/cann/set_env.sh
+    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
+    unset VLLM_VERSION MMC_LOCAL_CONFIG_PATH
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
+    site_dir=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+    ascend_dir=$(python -c 'from pathlib import Path; import vllm_ascend; print(Path(vllm_ascend.__file__).resolve().parent)')
+    vendor="$ascend_dir/_cann_ops_custom/vendors/custom_transformer"
+    export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+    export LD_LIBRARY_PATH="$vendor/op_api/lib:$ascend_dir:$site_dir/torch/lib:$site_dir/torch_npu/lib:$site_dir/memcache_hybrid/lib:$site_dir/memfabric_hybrid/lib:$site_dir/mooncake:${LD_LIBRARY_PATH:-}"
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export VLLM_USE_V2_MODEL_RUNNER=1 PYTHONHASHSEED=0
+    export ACL_OP_INIT_MODE=1 ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export VLLM_HOST_IP="$local_ip" HCCL_IF_IP="$local_ip"
+    export GLOO_SOCKET_IFNAME="$nic_name" TP_SOCKET_IFNAME="$nic_name" HCCL_SOCKET_IFNAME="$nic_name"
+    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+    ```
+
+    **Prefill:**
+
+    Only Prefill caches shared prefixes locally in this example. Decode receives KV from Prefill through Mooncake and keeps its local prefix cache disabled. For a 16k run without a shared prefix, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` and remove `--prefix-match-unit 128` on Prefill.
+
+    ```bash
+    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export HCCL_BUFFSIZE=4096 HCCL_BUFFSIZE_EP=4096
+    export HCCL_NPU_SOCKET_PORT_RANGE=62400-62499
+
+    export VLLM_USE_MODELSCOPE=True
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --host 127.0.0.1 \
+        --port 18347 \
+        --served-model-name qwen38-pool-pd-slo \
+        --generation-config auto \
+        --trust-remote-code \
+        --quantization ascend \
+        --tensor-parallel-size 2 \
+        --pipeline-parallel-size 4 \
+        --prefill-context-parallel-size 1 \
+        --data-parallel-size 1 \
+        --data-parallel-address "$local_ip" \
+        --data-parallel-rpc-port 19345 \
+        --master-addr "$local_ip" \
+        --master-port 29450 \
+        --max-model-len 143360 \
+        --max-num-seqs 32 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.9 \
+        --enable-prefix-caching \
+        --async-scheduling \
+        --enable-expert-parallel \
+        --mamba-ssm-cache-dtype bfloat16 \
+        --prefix-match-unit 128 \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --enforce-eager \
+        --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
+        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"33470","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1}}}'
+    ```
+
+    !!! note
+
+        When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only.
+
+    **Decode:**
+
+    ```bash
+    export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_PROC_BIND=false
+    export VLLM_ENGINE_READY_TIMEOUT_S=21600
+    export ASCEND_RT_VISIBLE_DEVICES=8,9,10,11,12,13,14,15
+    export HCCL_BUFFSIZE=1024
+    export HCCL_NPU_SOCKET_PORT_RANGE=62500-62599
+
+    export VLLM_USE_MODELSCOPE=True
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --host 127.0.0.1 \
+        --port 18348 \
+        --served-model-name qwen38-pool-pd-slo \
+        --generation-config auto \
+        --trust-remote-code \
+        --quantization ascend \
+        --tensor-parallel-size 2 \
+        --pipeline-parallel-size 1 \
+        --data-parallel-size 4 \
+        --data-parallel-address "$local_ip" \
+        --data-parallel-rpc-port 19346 \
+        --master-addr "$local_ip" \
+        --master-port 29460 \
+        --max-model-len 143360 \
+        --max-num-seqs 32 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.9 \
+        --no-enable-prefix-caching \
+        --async-scheduling \
+        --enable-expert-parallel \
+        --mamba-ssm-cache-dtype bfloat16 \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --compilation-config '{"cudagraph_capture_sizes":[4,8,12,16,32,40,44,48,64,96,128],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
+        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"33480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1}}}'
+    ```
+
+    **Proxy:**
+
+    Once both health checks return HTTP 200, start the proxy from the vLLM Ascend repository root.
+
+    ```bash
+    curl --fail --noproxy '*' http://127.0.0.1:18347/health
+    curl --fail --noproxy '*' http://127.0.0.1:18348/health
+    ```
+
+    ```bash
+    export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+    python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host 127.0.0.1 --port 18349 \
+        --prefiller-hosts 127.0.0.1 --prefiller-ports 18347 \
+        --decoder-hosts 127.0.0.1 --decoder-ports 18348
+    ```
+
+    Verify the PD path in a separate terminal.
+
+    ```bash
+    curl --fail --noproxy '*' http://127.0.0.1:18349/v1/chat/completions \
+        -H "Content-Type: application/json" \
+        -d '{"model":"qwen38-pool-pd-slo","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":1024,"temperature":0}'
+    ```
+
+=== "A3 series (W4A8)"
+
     This W4A8 PD deployment uses one 16-device A3 series host specified by `local_ip`. Prefill uses TP2 × PP4 × DP1 (EP2) on devices 0–7. Decode uses TP2 × DP4 (EP8) on devices 8–15. Both roles load the same checkpoint. The proxy routes requests through one Prefill API endpoint and one Decode API endpoint (1P1D); Decode runs four DP replicas behind its endpoint.
 
     Before starting:
@@ -795,6 +956,212 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     Inspect the prefill, decode, and proxy terminal output if the request fails.
 
 === "950DT products"
+
+    This single-host example uses a Qwen3.8-Flash-Next W4A8C8 checkpoint, MXFP8 KV cache, BF16 SSM states, and two MTP draft tokens. MooncakeConnectorV2 transfers KV directly between roles. MindIE Coordinator routes requests on port `28087`.
+
+    For W4A8-MXFP with three-tier MemCache pooling on 950DT, prepare the SSD and container in [Section 4.3](#43-docker-for-three-tier-pd-pooling) and use the pool configuration and launch commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool).
+
+    | Setting | Prefill | Decode |
+    | --- | --- | --- |
+    | Devices | 0,1 and 2,3 | 4,5 and 6,7 |
+    | Parallelism | TP2 × DP2 (EP4) | TP2 × DP2 (EP4) |
+    | API ports | 28088,28089 | 28092,28093 |
+    | Maximum context / sequences / batched tokens | 141312 / 128 / 8192 | 141312 / 128 / 8192 |
+    | `--gpu-memory-utilization` | 0.90 | 0.90 |
+
+    Both roles load `Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp`. Use matching vLLM and vLLM Ascend builds with MXFP8 support. Both commands set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`. If per-rank device isolation causes HIXL automatic discovery to fail with `No endpoint edges generated`, prepare the host’s [HIXL endpoint files](../../getting_started/installation.md#installation-multi-node-physical), mount `/etc/hixlep` as shown in Section 4.1, and add `"ascend_local_comm_res_path":"/etc/hixlep"` to `kv_connector_extra_config`.
+
+    Before starting the container, prepare two HCCL rank tables for this host. Map devices 0–3 to Prefill and 4–7 to Decode. Add `-v /etc/hccl:/etc/hccl:ro` to the Docker command if the host files are `/etc/hccl/prefill.json` and `/etc/hccl/decode.json`. Otherwise, mount the files at those container paths.
+
+    Use four Bash terminals, two per role. For each role, set `rank=0` in one terminal and `rank=1` in the other. Set the service IP and network interface in all four terminals. The two ranks of each role must share an IPC namespace for Engram.
+
+    **Key parameters (W4A8C8):**
+
+    Set `--block-size 1792` on both sides to use 1792 tokens per KV cache block. Both roles use `--kv-cache-dtype mxfp8` and exclude layer 48 from KV quantization with `--kv-cache-dtype-skip-layers 48`. To test Decode without NPUGraph EX, set `enable_npugraph_ex` to `false` on both Decode ranks and keep static kernels enabled.
+
+    Only Prefill caches shared prefixes locally in this example. Decode receives KV from Prefill through Mooncake and keeps its local prefix cache disabled. For uncached requests, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` on both Prefill ranks.
+
+    First-time Decode startup with `enable_static_kernel=true` compiles static kernels and can take over two hours; keep `VLLM_ENGINE_READY_TIMEOUT_S=10800` and preserve `VLLM_CACHE_ROOT` to reuse cached kernels across restarts.
+
+    **Shared environment:**
+
+    Check each Prefill and Decode terminal before starting the services. If the container entrypoint already initialized CANN, AscendNPU IR and ATB, skip the three `source` lines. Otherwise, adjust the paths for your installation and load CANN first so that `ASCEND_HOME_PATH` is set.
+
+    ```bash
+    source /usr/local/Ascend/cann/set_env.sh
+    source "$ASCEND_HOME_PATH/share/info/ascendnpu-ir/bin/set_env.sh"
+    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
+    ```
+
+    If the image already loads the bundled custom operators, skip the path exports below. For a separate GBSA package, load its environment after setting the paths. Verify the operators in Section 4.4 before continuing.
+
+    ```bash
+    ascend_dir=$(python -c 'from pathlib import Path; import vllm_ascend; print(Path(vllm_ascend.__file__).resolve().parent)')
+    vendor="$ascend_dir/_cann_ops_custom/vendors/custom_transformer"
+    export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+    export LD_LIBRARY_PATH="$vendor/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    ```
+
+    **Prefill:**
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+    rank=0  # Set to 1 in the second terminal for this role.
+    devices=(0,1 2,3)
+    export RANK_TABLE_FILE=/etc/hccl/prefill.json
+    unset CPLUS_INCLUDE_PATH CPATH C_INCLUDE_PATH
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
+    unset VLLM_VERSION
+    export HCCL_IF_IP="$local_ip"
+    export GLOO_SOCKET_IFNAME="$nic_name"
+    export TP_SOCKET_IFNAME="$nic_name"
+    export HCCL_SOCKET_IFNAME="$nic_name"
+    export ASCEND_RT_VISIBLE_DEVICES="${devices[rank]}"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export OMP_PROC_BIND=false
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_BUFFSIZE=1024
+    export HCCL_NPU_SOCKET_PORT_RANGE=auto
+    export VLLM_CACHE_ROOT="/tmp/qwen38-prefill-$rank"
+    export VLLM_HOST_IP="$local_ip"
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export VLLM_ENGINE_READY_TIMEOUT_S=10800
+    export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
+
+    export VLLM_USE_MODELSCOPE=True
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+        --host 0.0.0.0 \
+        --port "$((28088 + rank))" \
+        --served-model-name qwen38-flash-next-a5 \
+        --trust-remote-code \
+        --kv-cache-dtype mxfp8 \
+        --block-size 1792 \
+        --kv-cache-dtype-skip-layers 48 \
+        --mamba-ssm-cache-dtype bfloat16 \
+        --quantization ascend \
+        --tensor-parallel-size 2 \
+        --data-parallel-size 2 \
+        --data-parallel-size-local 1 \
+        --data-parallel-rank "$rank" \
+        --data-parallel-address "$local_ip" \
+        --data-parallel-rpc-port 13388 \
+        --max-model-len 141312 \
+        --max-num-seqs 128 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.90 \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --enable-prefix-caching \
+        --async-scheduling \
+        --enable-expert-parallel \
+        --compilation-config '{"cudagraph_mode":"NONE"}' \
+        --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":false,"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":2}' \
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":30000,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1}}}'
+    ```
+
+    !!! note
+
+        When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only.
+
+    **Decode:**
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+    rank=0  # Set to 1 in the second terminal for this role.
+    devices=(4,5 6,7)
+    export RANK_TABLE_FILE=/etc/hccl/decode.json
+    unset CPLUS_INCLUDE_PATH CPATH C_INCLUDE_PATH
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY
+    unset VLLM_VERSION
+    export HCCL_IF_IP="$local_ip"
+    export GLOO_SOCKET_IFNAME="$nic_name"
+    export TP_SOCKET_IFNAME="$nic_name"
+    export HCCL_SOCKET_IFNAME="$nic_name"
+    export ASCEND_RT_VISIBLE_DEVICES="${devices[rank]}"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export OMP_PROC_BIND=false
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_BUFFSIZE=1024
+    export HCCL_NPU_SOCKET_PORT_RANGE=auto
+    export VLLM_CACHE_ROOT="/tmp/qwen38-decode-$rank"
+    export VLLM_HOST_IP="$local_ip"
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export VLLM_ENGINE_READY_TIMEOUT_S=10800
+    export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
+
+    export VLLM_USE_MODELSCOPE=True
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+        --host 0.0.0.0 \
+        --port "$((28092 + rank))" \
+        --served-model-name qwen38-flash-next-a5 \
+        --trust-remote-code \
+        --kv-cache-dtype mxfp8 \
+        --block-size 1792 \
+        --kv-cache-dtype-skip-layers 48 \
+        --mamba-ssm-cache-dtype bfloat16 \
+        --quantization ascend \
+        --tensor-parallel-size 2 \
+        --data-parallel-size 2 \
+        --data-parallel-size-local 1 \
+        --data-parallel-rank "$rank" \
+        --data-parallel-address "$local_ip" \
+        --data-parallel-rpc-port 13389 \
+        --max-model-len 141312 \
+        --max-num-seqs 128 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.90 \
+        --no-enable-prefix-caching \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --async-scheduling \
+        --enable-expert-parallel \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false},"scheduler_config":{"recompute_scheduler_enable":true}}' \
+        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":2}' \
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30100,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1}}}'
+    ```
+
+    **MindIE Coordinator:**
+
+    In a separate terminal, run `python -m coord --help`. If `coord` is missing, follow the [standalone Coordinator guide (Chinese)](https://github.com/Ascend/MindIE-Motor/blob/master/docs/zh/user_guide/deployment/standalone.md) to install `mindie-motor-coord`. Check that the CLI supports `--dispatch-mode cpcd`, which routes requests to Prefill and then to Decode.
+
+    Check that every endpoint lists `qwen38-flash-next-a5` before starting the Coordinator in a separate terminal.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    for port in 28088 28089 28092 28093; do
+        curl --fail "http://${local_ip}:${port}/v1/models" || exit 1
+    done
+    ```
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    python -m coord --host "$local_ip" --port 28087 \
+        --prefill "${local_ip}:28088,28089" \
+        --decode "${local_ip}:28092,28093" \
+        --dispatch-mode cpcd
+    ```
+
+    Verify the full PD path from another terminal.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    curl --fail "http://${local_ip}:28087/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d '{"model":"qwen38-flash-next-a5","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":1024,"temperature":0}'
+    ```
+
+=== "950DT products (W4A8-MXFP)"
 
     This W4A8-MXFP deployment uses eight devices on one 950DT products host. Prefill and Decode each use TP2 × DP2 (EP4), with one command per role managing both DP replicas behind a single API endpoint. MooncakeConnectorV2 transfers KV cache between the two roles.
 
@@ -991,7 +1358,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         -d '{"model":"qwen38-flash-next-950-dt-pd","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":1024,"temperature":0}'
     ```
 
-**A2/A3 key parameters:**
+**A2/A3 key parameters (W4A8):**
 
 - A2 Prefill uses TP4 × PP2 × DP1 (EP4), and A3 Prefill uses TP2 × PP4 × DP1 (EP2). Both run in eager mode with `enable_prefill_mc2=true` and fused MC2 disabled. Check MC2 token limits before increasing the batch budget.
 - A2 and A3 Decode use TP2 × DP4 (EP8), `FULL_DECODE_ONLY`, NPU graph extension, static kernels, and recompute scheduling; super kernels are disabled.
@@ -1000,7 +1367,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 - Both roles set prefix caching, Mamba cache mode `align`, and Mamba state dtype `bfloat16`. Keep Mooncake TP/PP/DP declarations consistent with the model commands; clear `VLLM_PP_LAYER_PARTITION` to use the default partition.
 - Prefill sets `enable_fused_mc2=0` while enabling shared expert overlap.
 
-**950DT products key parameters:**
+**950DT products key parameters (W4A8-MXFP):**
 
 - Each command starts TP2 × DP2 (EP4) on four devices. `--api-server-count 1` exposes one API endpoint per role. Use distinct DP RPC ports for Prefill and Decode.
 - Model Runner V2, async scheduling, and expert parallelism are enabled.
@@ -2629,10 +2996,12 @@ Verify generation through `/v1/chat/completions`, using the API address and mode
 | A3 series colocated | `http://127.0.0.1:8088` | `qwen3.8-flash-next` |
 | 950DT products colocated | `http://127.0.0.1:8087` | `qwen3.8-flash-next-950-dt` |
 | A2 series PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a2-pd` |
-| A3 series PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a3-pd` |
+| A3 series W4A8C8 PD proxy | `http://127.0.0.1:18349` | `qwen38-pool-pd-slo` |
+| A3 series W4A8 PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a3-pd` |
 | A2 series long-context PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a2-pd` |
 | A3 series long-context PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a3-pd` |
-| 950DT products PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
+| 950DT products W4A8C8 Coordinator | `http://<LOCAL_SERVICE_IP>:28087` | `qwen38-flash-next-a5` |
+| 950DT products W4A8-MXFP PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
 | 950DT products image-and-text 10k PD proxy | `http://127.0.0.1:8246` | `qwen38-megamoe-sp-pd` |
 | 950DT products long-context PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
 | 950DT products three-tier pooling PD proxy | `http://127.0.0.1:8249` | `qwen38-megamoe-sp-pd` |
@@ -2847,11 +3216,15 @@ Use the configuration for your hardware and deployment mode. The table summarize
 | A3 series | Colocated | 0–7 | 8 × 1 × 1 | 131072 | 8 | 4096 |
 | 950DT products | Colocated | 0–3 | 4 × 1 × 1 | 141312 | 32 | 4096 |
 | A2 series | Prefill | 0–7 on prefill host | 4 × 2 × 1 | 141312 | 32 | 8192 |
-| A3 series | Prefill (basic PD) | 0–7 | 2 × 4 × 1 (EP2) | 262144 | 32 | 8192 |
-| 950DT products | Prefill (basic PD) | 0–3 | 2 × 1 × 2 (EP4) | 143360 | 64 | 4096 |
+| A3 series | Prefill (W4A8C8 PD) | 0–7 | 2 × 4 × 1 (EP2) | 143360 | 32 | 8192 |
+| A3 series | Prefill (W4A8 PD) | 0–7 | 2 × 4 × 1 (EP2) | 262144 | 32 | 8192 |
+| 950DT products | Prefill (W4A8C8 PD) | 0–3 | 2 × 1 × 2 (EP4) | 141312 | 128 | 8192 |
+| 950DT products | Prefill (W4A8-MXFP PD) | 0–3 | 2 × 1 × 2 (EP4) | 143360 | 64 | 4096 |
 | A2 series | Decode | 0–7 on decode host | 2 × 1 × 4 | 141312 | 32 | 8192 |
-| A3 series | Decode (basic PD) | 8–15 | 2 × 1 × 4 (EP8) | 262144 | 32 | 8192 |
-| 950DT products | Decode (basic PD) | 4–7 | 2 × 1 × 2 (EP4) | 143360 | 64 | 4096 |
+| A3 series | Decode (W4A8C8 PD) | 8–15 | 2 × 1 × 4 (EP8) | 143360 | 32 | 8192 |
+| A3 series | Decode (W4A8 PD) | 8–15 | 2 × 1 × 4 (EP8) | 262144 | 32 | 8192 |
+| 950DT products | Decode (W4A8C8 PD) | 4–7 | 2 × 1 × 2 (EP4) | 141312 | 128 | 8192 |
+| 950DT products | Decode (W4A8-MXFP PD) | 4–7 | 2 × 1 × 2 (EP4) | 143360 | 64 | 4096 |
 | A2 series | Prefill (image-and-text 10k) | 0–7 on prefill host | 4 × 2 × 1 (EP4) | 262144 | 32 | 8192 |
 | A3 series | Prefill (image-and-text 10k) | 0–7 | 4 × 2 × 1 (EP4) | 262144 | 32 | 8192 |
 | 950DT products | Prefill (image-and-text 10k) | 0–3 | 2 × 2 × 1 | 143360 | 64 | 8192 |
