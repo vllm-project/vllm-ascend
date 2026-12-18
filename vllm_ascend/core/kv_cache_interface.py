@@ -14,6 +14,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -30,6 +31,19 @@ from vllm_ascend.core.kv_cache_compat import (
     legacy_allocation_blocks,
     legacy_block_table_width,
 )
+
+
+@dataclass(frozen=True)
+class KVCacheBackingLayout:
+    """Logical block span and the physical owner of each independently scheduled layer."""
+
+    block_size: int
+    backing_layers: dict[str, str]
+
+
+def get_shared_backing_layers(groups: list[KVCacheGroup]) -> dict[str, str]:
+    """The draft group follows its target and shares pages, but not block IDs."""
+    return getattr(groups[-1], "backing_layers", {}) if groups else {}
 
 
 @dataclass(kw_only=True)
@@ -341,6 +355,11 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
+    """Compressed indexer history with the same DCP token owners as MLA."""
+
+
+@dataclass(frozen=True, kw_only=True)
 class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
     """Attention with multiple components in each kernel cache page."""
 
@@ -354,6 +373,13 @@ class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
 @dataclass(frozen=True, kw_only=True)
 class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
     """INT8 K/V with one FP32 GBSA K scale per token and head."""
+
+    @staticmethod
+    def get_backing_layout(specs: dict[str, KVCacheSpec]) -> KVCacheBackingLayout | None:
+        # Loading the model package eagerly would import the model on unrelated workers.
+        from vllm_ascend.models.minimax_m3.cache_config import get_dspark_backing_layout
+
+        return get_dspark_backing_layout(specs)
 
     @property
     def state_content_size_bytes(self) -> int:

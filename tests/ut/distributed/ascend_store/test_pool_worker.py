@@ -76,6 +76,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     SharedBlockData,
     get_partial_block_index,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import BlockKeyDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
     LAYERWISE_READ_LEASE_TTL_MS,
 )
@@ -373,6 +374,101 @@ def test_cache_coordinator_uses_kv_cache_config_retention_interval(retention_int
     assert coordinator_cls.call_args.args[0] is worker.kv_cache_config.kv_cache_groups
     assert coordinator_cls.call_args.kwargs["retention_interval"] == retention_interval
     assert coordinator_cls.call_args.kwargs["use_eagle"] is True
+
+
+@pytest.mark.parametrize(
+    "use_mla,num_layers", [(False, 1), (True, 3), (False, 3), (True, 1)], ids=["dense-1", "mla-3", "dense-3", "mla-1"]
+)
+# Verify MLA and non-MLA cache registration across layers without mutating inputs.
+def test_register_all_layer_buffers_without_mutating_caller(use_mla, num_layers, request):
+    test = unittest.TestCase()
+    request.addfinalizer(test.doCleanups)
+    worker = make_worker(
+        test,
+        use_mla=use_mla,
+        num_layers=num_layers,
+        use_layerwise=True,
+        extra_config={"backend": "memcache"},
+    )
+    worker._transfer_threads_started = True
+    caches = {
+        f"model.layers.{index}.self_attn.attn": (
+            torch.zeros((4, 16, 8)) if use_mla else (torch.zeros((4, 16, 1, 8)), torch.zeros((4, 16, 1, 8)))
+        )
+        for index in range(num_layers)
+    }
+    names = list(caches)
+    expected_pointers = [tensor.data_ptr() for value in caches.values() for tensor in ((value,) if use_mla else value)]
+    initialized = []
+    registered = []
+    worker.m_store.ensure_initialized.side_effect = lambda: initialized.append(True)
+    worker.m_store.register_buffer.side_effect = lambda buffers: registered.append(list(buffers))
+    worker.register_kv_caches(caches)
+    assert list(caches) == names
+    assert worker.group_num_layers == {0: num_layers}
+    assert worker.group_kv_caches_base_addr[0] == expected_pointers
+    assert initialized == [True]
+    assert len(registered) == 1
+    registered_pointers = [buffer.address for buffer in registered[0]]
+    registered_sizes = [buffer.size_bytes for buffer in registered[0]]
+    assert registered_pointers == expected_pointers
+    assert registered_sizes == [4 * 16 * 8 * 4] * len(expected_pointers)
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.bfloat16])
+# Verify sparse MLA registration uses one head shard for each supported dtype.
+def test_sparse_mla_registration_uses_single_head_shard(dtype, request):
+    test = unittest.TestCase()
+    request.addfinalizer(test.doCleanups)
+    worker = make_worker(test, use_mla=True, use_sparse=True, tp_size=2)
+    worker._transfer_threads_started = True
+    caches = {f"model.layers.{layer}.self_attn.attn": torch.zeros((4, 16, 8), dtype=dtype) for layer in range(2)}
+    registered = []
+    worker.m_store.register_buffer.side_effect = lambda buffers: registered.append(list(buffers))
+    worker.register_kv_caches(caches)
+    assert worker.use_sparse
+    assert worker.group_num_layers == {0: 2}
+    assert worker.get_group_tp_size(0) == 1
+    assert worker.group_kv_caches_base_addr[0] == [cache.data_ptr() for cache in caches.values()]
+    assert [(buffer.address, buffer.size_bytes) for buffer in registered[0]] == [
+        (cache.data_ptr(), cache.numel() * cache.element_size()) for cache in caches.values()
+    ]
+
+
+@pytest.mark.parametrize("hbm_hit_tokens,failed", [(0, False), (32, True)], ids=["load-all", "load-suffix-failure"])
+# Verify synchronous loading reads the uncached suffix and records failed blocks.
+def test_sync_load_only_reads_pool_suffix_and_tracks_failed_block(hbm_hit_tokens, failed, request):
+    test = unittest.TestCase()
+    request.addfinalizer(test.doCleanups)
+    worker = make_worker(test, extra_config={"backend": "mooncake", "load_async": False})
+    worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
+    count = (48 - hbm_hit_tokens) // 16
+    get_calls = []
+
+    def get(keys, addresses, sizes):
+        get_calls.append((list(keys), list(addresses), list(sizes)))
+        return [0] * (count - 1) + [int(failed)]
+
+    worker.m_store.get.side_effect = get
+    req = ReqMeta(
+        "sync-suffix",
+        token_len_chunk=48,
+        block_ids=[5, 7, 9],
+        block_hashes=[b"a", b"b", b"c"],
+        load_spec=LoadSpec(hbm_hit_tokens, 48, True, token_len=48),
+    )
+    metadata = AscendConnectorMetadata(set())
+    metadata.add_request(req)
+    worker.start_load_kv(metadata)
+    assert len(get_calls) == 1
+    keys, addresses, sizes = get_calls[0]
+    assert len(keys) == count
+    assert [key.rsplit("@", 1)[-1] for key in keys] == [value.hex() for value in [b"a", b"b", b"c"][-count:]]
+    assert addresses == [[1000 + block * 160] for block in [5, 7, 9][-count:]]
+    assert sizes == [[160]] * count
+    errors = worker.get_block_ids_with_load_errors()
+    assert errors == ({9} if failed else set())
+    assert worker.get_block_ids_with_load_errors() == set()
 
 
 class TestPCPPoolWorker(unittest.TestCase):
@@ -3521,7 +3617,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         for blocks in ([], [2], [2, 1, 2]):
             with self.subTest(blocks=blocks):
                 ids = np.array(blocks, dtype=np.int64)
-                gvas = np.arange(len(ids)) + 100
+                gvas: np.ndarray = np.arange(len(ids)) + 100
                 shared = SharedBlockData(ids, gvas, ["r1"], [True])
                 worker._stagger_shared_read(shared)
                 self.assertIs(shared.block_ids_arr, ids)
@@ -4966,7 +5062,7 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                         # Production resolves sharding via the sending thread;
                         # mirror the non-DCP PCP rotation (put_step == 1) here.
                         send_thread.block_write_sharding.return_value = (pcp_rank, pcp_size)
-                        send_thread.lookup.side_effect = lambda keys: [False] * len(keys)
+                        send_thread.check_keys_exist.side_effect = lambda keys, req_id=None: [0] * len(keys)
                         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(
                             start, end
                         )
@@ -5070,7 +5166,7 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                 # Production resolves sharding via the sending thread; this
                 # worker is single-PCP so every block belongs to this rank.
                 send_thread.block_write_sharding.return_value = (0, 1)
-                send_thread.lookup.return_value = [False, True]
+                send_thread.check_keys_exist.return_value = [0, 1]
                 worker.kv_send_thread = send_thread
                 req = ReqMeta(
                     req_id="r1",
@@ -5100,7 +5196,7 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         # single-PCP so every block belongs to this rank.
         send_thread.block_write_sharding.return_value = (0, 1)
         # Two sub-keys per block: block 0 exists, block 1 is missing.
-        send_thread.lookup.return_value = [True, True, False, False]
+        send_thread.check_keys_exist.return_value = [1, 1, 0, 0]
         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(start, end)
         worker.kv_send_thread = send_thread
         req = ReqMeta(
@@ -5133,7 +5229,7 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         # single-PCP so every block belongs to this rank.
         send_thread.block_write_sharding.return_value = (0, 1)
         # One missing sub-key in each block; only block 0 is repaired.
-        send_thread.lookup.return_value = [False, True, False, True]
+        send_thread.check_keys_exist.return_value = [0, 1, 0, 1]
         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(start, end)
         worker.kv_send_thread = send_thread
         req = ReqMeta(
@@ -5152,6 +5248,22 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         events = send_thread.update_kv_event.call_args.args[0]
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].block_hashes, [maybe_convert_block_hash(b"h0")])
+
+    def test_store_kv_tp_mismatch_skips_put_on_failed_existence_check(self):
+        worker = self._make_strided_worker()
+        worker.m_store, worker.enable_kv_events = MagicMock(), True
+        worker.m_store.exists.return_value = [0, -900]
+        sender = KVCacheStoreSendingThread(worker.m_store, worker.token_database, 4, tp_rank=0, enable_kv_event=True)
+        worker.kv_send_thread = sender
+        event = MagicMock()
+        req = ReqMeta("r1", token_len_chunk=4, block_ids_by_group=[[5]], block_hashes=[b"h0"], current_event=event)
+        sender.add_stored_request(req)
+
+        with self.assertLogs("vllm", level="WARNING"):
+            self.assertFalse(worker._store_kv_tp_mismatch(req))
+        worker.m_store.put.assert_not_called()
+        event.synchronize.assert_not_called()
+        self.assertEqual(sender.get_kv_events(), [])
 
 
 class TestKVPoolWorkerReachableMasks(unittest.TestCase):
@@ -5677,6 +5789,73 @@ class TestLazyInitGate(unittest.TestCase):
                     architectures=architectures,
                 )
                 self.assertEqual(backend_cls.call_args.kwargs["lazy_init"], expected)
+
+
+@pytest.fixture
+def review_layerwise_worker(request):
+    helper = TestKVPoolWorkerReachableMasks()
+    request.addfinalizer(helper.doCleanups)
+    return helper._make_worker()
+
+
+@pytest.mark.parametrize("entry,batch_size", [("_filter_pool_existing_keys", 0), ("_pool_keys_missing", 2)])
+def test_review_existing_key_filter_keeps_only_missing_states(review_layerwise_worker, entry, batch_size):
+    worker = review_layerwise_worker
+    worker.layerwise_max_transfer_blocks = batch_size
+    states = {"committed": 1, "absent": 0, "failed": -1}
+    worker.m_store = SimpleNamespace(
+        requires_exists_before_put=True,
+        exists=lambda keys: [states[key] for key in keys],
+        batch_is_exist=lambda keys: [states[key] for key in keys],
+    )
+
+    assert set(getattr(worker, entry)(list(states))) == {"absent", "failed"}
+
+
+@pytest.mark.parametrize("entry,states", [("_filter_pool_existing_keys", []), ("_pool_keys_missing", [1, 0, -1, 1])])
+def test_review_save_exists_count_mismatch_fails_open(review_layerwise_worker, entry, states):
+    worker = review_layerwise_worker
+    worker.layerwise_max_transfer_blocks = 0
+    worker.m_store = SimpleNamespace(
+        requires_exists_before_put=True, exists=lambda keys: states, batch_is_exist=lambda keys: states
+    )
+
+    assert set(getattr(worker, entry)(["a", "b", "c"])) == {"a", "b", "c"}
+
+
+@pytest.mark.parametrize(
+    "path,saved_tokens,pool_tokens,store_skip_tokens",
+    [("tasks", 32, 16, None), ("gva", 16, 32, None), ("block-key", 32, 16, 48)],
+)
+def test_review_save_start_preserves_saved_and_pool_prefix(
+    review_layerwise_worker, path, saved_tokens, pool_tokens, store_skip_tokens
+):
+    worker = review_layerwise_worker
+    worker.m_store = SimpleNamespace(
+        batch_is_exist=lambda keys: [0] * len(keys),
+        batch_alloc=lambda keys, sizes, lease_ttl_ms=0, session_ids=None: list(range(101, 101 + len(keys))),
+        batch_put_start=lambda keys, sizes: [0] * len(keys),
+    )
+    request = TestKVPoolWorkerReachableMasks._make_request(
+        save_start_token=saved_tokens,
+        load_spec=LoadSpec(0, pool_tokens, can_load=True, kvpool_store_skip_tokens=store_skip_tokens),
+    )
+    first_block = max(saved_tokens, pool_tokens if store_skip_tokens is None else store_skip_tokens) // 16
+    expected_keys = [worker._make_layerwise_full_key(0, f"h{index}") for index in range(first_block, 4)]
+
+    if path == "tasks":
+        worker._process_save_for_layer_batch([request], 0)
+        ranges = worker.layer_save_tasks[0][0].block_ranges
+        assert [(item.start_block, item.end_block) for item in ranges] == [(first_block, 4)]
+    elif path == "gva":
+        worker._data_plane._alloc_gvas_for_save([request])
+        assert request.can_save
+        assert request.transfer.save_keys == expected_keys
+        assert request.transfer.block_gvas_by_group_np[0][:first_block].tolist() == [0] * first_block
+    else:
+        BlockKeyDataPlane(worker)._prepare_single_put_session(request)
+        assert request.transfer.save_key_block_offset == first_block
+        assert request.transfer.save_block_keys == expected_keys
 
 
 if __name__ == "__main__":

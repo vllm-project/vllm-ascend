@@ -1,7 +1,9 @@
 # Source: https://github.com/vllm-project/vllm/blob/9b088c6667cbb9cce3eaa5ad937548aad36e8e7e/recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml
 # Extracted with vllm-project/recipes@4cfcfcd36d439dbc1e61bea4e3e86f43efd9a00f.
 meta:
-  date_updated: 2026-11-27
+  date_updated: 2026-12-16
+  default_variant:
+    ascend_910b: ascend_w4a8_a2
   hardware:
     ascend_910c: verified
     ascend_950dt_8x: verified
@@ -18,11 +20,11 @@ strategy_hardware:
   #   - multi_node_dep would size each host as a whole-node DEP pool, not the
   #     tutorial's global DP8 (A3) / DP4 (950DT) group;
   #   - single_node_tp is kept because the presets declare the extra DP flags;
-  #   - pd_cluster is enabled for the two qualified Huawei profiles only.
+  #   - pd_cluster is enabled for the qualified Huawei profiles (A3, 950DT and A2).
   #
-  # Atlas 800I A2 is the opposite case: its only validated lane is the
-  # two-node DEP group below, so single_node_tp -- which the base recipe lists
-  # and therefore offers everywhere -- is opted out on that exact profile.
+  # Atlas 800I A2 offers two lanes: the two-node DEP colocation group and the
+  # six-host PD disaggregation split, so single_node_tp -- which the base recipe
+  # lists and therefore offers everywhere -- is opted out on that profile.
   single_node_tp:
     ascend_910b: unsupported
   single_node_tep:
@@ -44,6 +46,7 @@ strategy_hardware:
     npu: unsupported
     ascend_910c: supported
     ascend_950dt_8x: supported
+    ascend_910b: supported
 features:
   spec_decoding:
     # DSpark draft shipped in the checkpoint: seven draft tokens, eager draft
@@ -155,36 +158,32 @@ variants:
         docker_serve_command: "vllm serve"
         install:
           pip: false
-  ascend_w8a8_a2:
+  ascend_w4a8_a2:
     hub: modelscope
-    model_id: Eco-Tech/Minimax-M3.1-Flash-w8a8
-    label: W8A8 (ASCEND A2)
-    precision: int8
-    # spec_decoding and text_only are not listed: DSpark ships inside the
-    # checkpoint and this variant's extra_args carry the validated
-    # --speculative-config, so neither is a choice on this lane. Omitting them
-    # here removes the pills entirely (isFeatureAllowedForVariant), which is
-    # stronger than leaving them present but defaulted off.
+    model_id: vllm-ascend/MiniMax-M3.1-Flash-W4A8
+    label: W4A8 (ASCEND A2)
+    precision: int4
+    # spec_decoding is not listed: DSpark ships inside the checkpoint and this
+    # variant's extra_args carry the tutorial's --speculative-config, so the
+    # feature pill is removed (isFeatureAllowedForVariant). The two A2 lanes
+    # differ in draft KV dtype, which the six-host PD preset adds via json_args.
     supported_features:
       - tool_calling
       - reasoning
-    # The Rust frontend is not qualified on this lane; the validated commands
+      - text_only
+    # The Rust frontend is not qualified on this lane; the tutorial commands
     # run the Python frontend.
     supported_frontends:
       - python
-    # The same W8A8 ModelScope build the A3 lane uses. 428B at int8 is about
-    # 514 GB to load (params x bytes x 1.2), matching the A3 and 950DT lanes.
-    # Stated at the model's own footprint rather than the node's 512 GB so the
-    # single-node fit check rules a one-host launch out by itself; the two-node
-    # DEP group shards the weights across both hosts.
-    vram_minimum_gb: 514
+    # The ModelScope W4A8 checkpoint is about 245 GB; 245 x 1.2 ~= 294 GB.
+    vram_minimum_gb: 294
     description: >-
-      ModelSlim W8A8 build of the MiniMax M3.1-Flash checkpoint (~428B total /
-      23B active) over two Atlas 800I A2 hosts, 8 x Ascend 910B4 (64 GB) each.
-      One DP group spans both hosts at global DP4 x TP4 with expert
-      parallelism (EP16); each host runs two local DP ranks over all eight
-      devices, and prefill plus decode share the same engine. Requires
-      --quantization ascend and the ModelScope repository.
+      ModelSlim W4A8 build of the MiniMax M3.1-Flash checkpoint (~428B total /
+      23B active) over Atlas 800I A2 hosts (8 x Ascend 910B4, 64 GB each).
+      Served as a two-node DP4 x TP4 co-located group or a six-host 1P1D PD
+      deployment: two Prefill hosts at DP1 x TP4 x PP4 and four Decode hosts at
+      global DP8 x TP4. Requires --quantization ascend and the ModelScope
+      repository.
     supported_hardware:
       - ascend_910b
     # No `tp:` map: a multi_node_dep command takes TP from the preset args, and
@@ -201,7 +200,7 @@ variants:
       - '--enable-prefix-caching'
       # DSpark is carried in extra_args rather than through features.spec_decoding
       # because the shared Ascend override sets a BF16 draft KV cache, while the
-      # validated A2 commands pass neither kv_cache_dtype nor an attention
+      # tutorial's A2 commands pass neither kv_cache_dtype nor an attention
       # backend. Enabling the feature would emit a second --speculative-config.
       - '--speculative-config'
       - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}'
@@ -574,23 +573,24 @@ presets:
       MooncakeConnectorV2. For 16K-input workloads the tutorial halves
       `max-num-seqs` to 64 and drops `max_cudagraph_capture_size`; that variant
       is not a separate preset.
-  ascend_a2_w8a8_multinode_dep:
-    label: A2 W8A8 two-node co-located (DP4 x TP4)
+  ascend_a2_w4a8_multinode_dep:
+    label: A2 W4A8 two-node co-located (DP4 x TP4)
     hardware: ascend_910b
     strategy: multi_node_dep
-    variants: [ascend_w8a8_a2]
+    data_parallel_lb: internal
+    variants: [ascend_w4a8_a2]
     workload: 131K input / 1K output chat and agentic traffic, vision input
     default: true
     description: >-
-      Two Atlas 800I A2 hosts, 8 x Ascend 910B4 (64 GB) each, joined into one
-      DP4 x TP4 / EP16 group. Every host runs prefill and decode in the same
-      engine over all eight devices with two local DP ranks; node 0 serves the
-      API and node 1 is headless.
+      Two Atlas 800I A2 hosts, 8 x Ascend 910B4 (64 GB) each, with the W4A8
+      checkpoint joined into one DP4 x TP4 / EP16 group. Every host runs prefill
+      and decode in the same engine over all eight devices with two local DP
+      ranks; node 0 serves the API and node 1 is headless.
     source:
       label: vLLM Ascend MiniMax-M3.1-Flash tutorial, multi-node A2
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html
-      key: minimax-m3.1-flash-a2-multinode-dep
-      revision: '2026-11-27'
+      key: minimax-m3.1-flash-a2-w4a8-multinode-dep
+      revision: '2026-12-16'
     image:
       vllm: quay.io/ascend/vllm-ascend:minimax-m3.1-flash
     select:
@@ -599,14 +599,10 @@ presets:
       nodes: 2
       frontend: python
       kv_offload: false
-      features:
-        # Both are carried by the variant's extra_args; enabling the shared
-        # feature would emit a second --speculative-config with a BF16 draft KV.
-        spec_decoding: false
     # Topology is stated explicitly: multi_node_dep alone defaults local DP to
     # the whole node (8) and adds no TP, which rendered DP16 / local8 with no
-    # --tensor-parallel-size. The validated commands run global DP4 / local2 /
-    # TP4 on both hosts.
+    # --tensor-parallel-size. The tutorial runs global DP4 / local2 / TP4 on
+    # both hosts.
     args:
       - '--port'
       - '11223'
@@ -620,11 +616,6 @@ presets:
       - '4096'
       - '--gpu-memory-utilization'
       - '0.92'
-      - '--reasoning-parser'
-      - minimax_m3
-      - '--enable-auto-tool-choice'
-      - '--tool-call-parser'
-      - minimax_m3
       - '--limit-mm-per-prompt'
       - '{"image":1,"video":0}'
       - '--enable-chunked-prefill'
@@ -632,12 +623,12 @@ presets:
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
-      - '{"enable_cpu_binding":true,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"weight_nz_mode":2}'
+      - '{"enable_cpu_binding":true,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"weight_nz_mode":1}'
       - '--safetensors-load-strategy'
       - prefetch
     # Per-host addresses are deliberately left out: the renderer emits a single
     # shared env map, so any value here would be imposed on both hosts. The
-    # validated commands set HCCL_IF_IP per node and pass no VLLM_HOST_IP at
+    # tutorial commands set HCCL_IF_IP per node and pass no VLLM_HOST_IP at
     # all, so both are left to the runbook rather than pinned to one host's IP.
     env:
       HCCL_BUFFSIZE: '1024'
@@ -645,17 +636,17 @@ presets:
       HCCL_CONNECT_TIMEOUT: '600'
       HCCL_SOCKET_IFNAME: $IFACE_NAME
       GLOO_SOCKET_IFNAME: $IFACE_NAME
-    # multi_node_dep appends --data-parallel-hybrid-lb, which makes node 1 a
-    # hybrid-LB worker instead of a plain --headless follower. The validated
-    # node-1 command passes --headless and no LB mode flag, so the inherited
-    # switch has to be dropped; a bare boolean cannot be negated any other way.
+    # multi_node_dep appends --data-parallel-hybrid-lb, which conflicts with
+    # data_parallel_lb: internal. The tutorial's node-1 command passes --headless
+    # and no LB mode flag, so the inherited switch has to be dropped; the
+    # renderer then emits --headless on node 1 for the internal DP peer.
     #
     # --block-size is dropped too: the base recipe pins 128 for the NVIDIA/AMD
     # MSA kernels, where the default is 16 and a mismatch aborts with "No common
     # block size for 16". On Ascend vllm_ascend.utils.refresh_block_size settles
     # the same 128 by itself (unset -> 128; any other value is corrected back to
     # 128 whenever prefix caching or chunked prefill is on, which this preset
-    # enables). The validated commands never passed it.
+    # enables). The tutorial commands never passed it.
     remove_args:
       - '--data-parallel-hybrid-lb'
       - '--block-size'
@@ -674,20 +665,183 @@ presets:
 
       ## Launch order and flags
 
-      **Node 1** — add `--headless` manually; the renderer's multi-node DEP
-      path does not emit it.
+      **Node 1** — `data_parallel_lb: internal` makes the renderer emit
+      `--headless` on node 1 automatically; keep it.
 
       Without `--headless` node 0 aborts with `Remote engine N must use
       --headless unless in external or hybrid dp lb mode`.
 
-      Do not re-add `--data-parallel-hybrid-lb`: the preset removes it, and
-      passing it would make node 1 a load-balancing worker instead of a plain
-      headless follower.
+      Do not re-add `--data-parallel-hybrid-lb`: it conflicts with
+      `data_parallel_lb: internal` and would make node 1 a load-balancing
+      worker instead of a plain headless follower.
 
       ## Evidence
 
-      Validated on two Atlas 800I A2 hosts with
-      `Eco-Tech/Minimax-M3.1-Flash-w8a8` from ModelScope.
+      Transcribed from the tutorial's Section 5.2 A2 W4A8 two-node colocation
+      deployment with `vllm-ascend/MiniMax-M3.1-Flash-W4A8` from ModelScope.
+  ascend_a2_w4a8_pd:
+    label: A2 W4A8 PD (2P + 4D)
+    hardware: ascend_910b
+    strategy: pd_cluster
+    variants: [ascend_w4a8_a2]
+    workload: Prefill/decode disaggregation, 133K context, DSpark
+    default: true
+    description: >-
+      Six Atlas 800I A2 hosts, 8 x Ascend 910B4 (64 GB) each. Two Prefill hosts
+      run one DP1 x TP4 x PP4 engine across hosts (P2 joins headless); four
+      Decode hosts share one global DP8 x TP4 group with two local DP ranks per
+      host, launched as one supervisor per Decode host in vLLM's multi-port
+      external load-balancer mode. KV moves over MooncakeConnectorV2 and the
+      Ascend Router fronts both pools.
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+      features:
+        # The A2 PD scripts pass no tool-call flags and both roles load text only.
+        tool_calling: false
+        text_only: true
+    source:
+      label: vLLM Ascend MiniMax-M3.1-Flash tutorial, six-host PD on A2
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html#53-pd-disaggregation-1p1d
+      key: minimax-m3.1-flash-a2-w4a8-pd
+      revision: '2026-12-16'
+    image:
+      vllm: quay.io/ascend/vllm-ascend:minimax-m3.1-flash
+    router_port: 1999
+    args:
+      - '--hf-overrides'
+      - '{"architectures":["MiniMaxM3SparseForCausalLM"]}'
+      - '--dtype'
+      - bfloat16
+      - '--seed'
+      - '1024'
+      - '--kv-cache-dtype'
+      - bfloat16
+      - '--enable-chunked-prefill'
+    env:
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.2"}'
+    json_args:
+      '--speculative-config':
+        kv_cache_dtype: bfloat16
+    roles:
+      prefill:
+        nodes: 2
+        parallelism: tep
+        dp: 1
+        tp: 4
+        pp: 4
+        args:
+          - '--port'
+          - '8000'
+          - '--master-port'
+          - '29501'
+          - '--data-parallel-size'
+          - '1'
+          - '--enforce-eager'
+          - '--max-num-seqs'
+          - '16'
+          - '--max-num-batched-tokens'
+          - '32768'
+          - '--max-num-scheduled-tokens'
+          - '32768'
+          - '--long-prefill-token-threshold'
+          - '32768'
+          - '--gpu-memory-utilization'
+          - '0.86'
+          - '--additional-config'
+          - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":2}'
+        env:
+          VLLM_PP_LAYER_PARTITION: '17,15,15,13'
+          VLLM_USE_FASTOKENS: '1'
+          HCCL_BUFFSIZE: '2048'
+          HCCL_IF_IP: $PREFILL_NODE_1
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+        json_args:
+          '--kv-transfer-config':
+            kv_port: '24000'
+            kv_connector_extra_config:
+              use_ascend_direct: true
+              prefill:
+                pp_layer_partition: '17,15,15,13'
+      decode:
+        nodes: 4
+        parallelism: dep
+        dp: 8
+        tp: 4
+        pp: 1
+        args:
+          - '--port'
+          - '8000'
+          - '--data-parallel-rpc-port'
+          - '12321'
+          - '--max-num-seqs'
+          - '128'
+          - '--max-num-batched-tokens'
+          - '2048'
+          - '--gpu-memory-utilization'
+          - '0.92'
+          - '--compilation-config'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - '--additional-config'
+          - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":2}'
+        env:
+          HCCL_BUFFSIZE: '1024'
+          HCCL_IF_IP: $DECODE_NODE_1
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+        json_args:
+          '--kv-transfer-config':
+            kv_port: '36200'
+            kv_connector_extra_config:
+              use_ascend_direct: true
+              prefill:
+                pp_layer_partition: '17,15,15,13'
+    runbook: |
+      ## Topology
+
+      Six Atlas 800I A2 hosts, eight Ascend 910B4 (64 GB) each:
+
+      - Prefill: two hosts run one DP1 x TP4 x PP4 engine (16 devices, expert
+        parallelism across all 16). P1 is node rank 0, the head, and the only
+        Prefill API on port 8000; P2 is node rank 1 and passes `--headless`.
+      - Decode: four hosts share one global DP8 x TP4 / EP16 group with two
+        local DP ranks per host. D1 carries the DP master and every host serves
+        two Decode API endpoints, 8000 and 8001.
+
+      ## Launch model
+
+      One Decode `vllm serve` supervisor per host, matching the tutorial's
+      external DP topology; the supervisor starts two child API servers on
+      8000-8001 and assigns `--data-parallel-start-rank` 0/2/4/6 on D1-D4.
+      Do not add `--data-parallel-rank`, `--data-parallel-external-lb` or
+      `--data-parallel-hybrid-lb`: the supervisor assigns ranks to children.
+      Start P1, P2 and D1-D4 within a few seconds of each other so the
+      distributed rendezvous completes, and start the Ascend Router after P1
+      and all Decode hosts print `Application startup complete`. P2 is headless
+      and does not print that HTTP readiness line.
+
+      ## Environment
+
+      Fill `$PREFILL_NODE_1`, `$PREFILL_NODE_2`, `$DECODE_NODE_1` through
+      `$DECODE_NODE_4`, and `$IFACE_NAME` per host. `--data-parallel-address`
+      stays `$DECODE_NODE_1` on every Decode host; each host's `HCCL_IF_IP`
+      uses its own node variable. Run `unset HCCL_INTRA_ROCE_ENABLE` before
+      launch; the tutorial requires it and the recipe cannot express an unset.
+      `ASCEND_LOCAL_COMM_RES` is the JSON string `{"version":"1.2"}`; quote it
+      by hand if the rendered command drops the quotes. Every Prefill and
+      Decode container needs `cann_ops_transformer` because
+      `enable_fused_mc2=2` is set on both roles.
+
+      ## Evidence and limits
+
+      Transcribed from the tutorial's Section 5.3 A2 six-host PD layout with
+      `vllm-ascend/MiniMax-M3.1-Flash-W4A8` from ModelScope and
+      MooncakeConnectorV2. The tutorial starts one per-rank Decode process per
+      local rank with `--data-parallel-rank`; this preset uses the multi-port
+      external load balancer supervisor with the same DP and TP topology, ports
+      and KV layout. The router port is pinned to the tutorial's 1999.
 hardware_notes:
   ascend_910c:
     title: Atlas 800I A3 runs the W8A8 ModelScope build with 100g of shm
@@ -718,29 +872,30 @@ hardware_notes:
       label: Ascend deployment
       href: '#ascend-deployment'
   ascend_910b:
-    title: Atlas 800I A2 runs the W8A8 build across two co-located hosts
+    title: Atlas 800I A2 runs the W4A8 build across two or six hosts
     body: >-
-      Verified on two Atlas 800I A2 hosts (8 x Ascend 910B4, 64 GB HBM per NPU)
-      with quay.io/ascend/vllm-ascend:minimax-m3.1-flash. The weights are
-      Eco-Tech/Minimax-M3.1-Flash-w8a8 from ModelScope. One multi_node_dep
-      preset reproduces the tutorial's two-node layout — node 0 serves the API,
-      node 1 is headless.
+      Runs the `vllm-ascend/MiniMax-M3.1-Flash-W4A8` ModelScope build on Atlas
+      800I A2 (8 x Ascend 910B4, 64 GB HBM per NPU) with
+      quay.io/ascend/vllm-ascend:minimax-m3.1-flash. The
+      `ascend_a2_w4a8_multinode_dep` preset reproduces the tutorial's two-node
+      colocation layout — node 0 serves the API, node 1 is headless. The
+      `ascend_a2_w4a8_pd` preset reproduces the six-host 1P1D PD disaggregation
+      layout with two Prefill hosts and four Decode hosts.
 
       Simple KV Offload and the Baseline preset are not supported on this
-      hardware: keep KV Offload at Off and the A2 W8A8 two-node preset
-      selected.
+      hardware: keep KV Offload at Off and select an A2 W4A8 preset.
     link:
       label: Ascend deployment
       href: '#ascend-deployment'
 notes:
   - title: Ascend PD requires the qualified preset
     when:
-      hardware: [ascend_910c, ascend_950dt_8x]
+      hardware: [ascend_910c, ascend_950dt_8x, ascend_910b]
       strategies: [pd_cluster]
     body: >-
       The prefill/decode cost model and role sizing in Baseline, Dynamo, SMG and
       the vLLM router do not describe the validated Ascend 1P1D lanes. Use the
-      A3 or 950DT PD preset, which pins the prefill TP/PP split, the global
+      A3, 950DT, or A2 W4A8 PD preset, which pins the prefill TP/PP split, the
       decode DP group, the Ascend Router and MooncakeConnectorV2 on both pools.
 guide_sections:
   ascend: |
@@ -748,8 +903,9 @@ guide_sections:
 
     MiniMax M3.1-Flash on Ascend runs from ModelScope builds of the
     quantization-aware checkpoint: `Eco-Tech/Minimax-M3.1-Flash-w8a8` on Atlas
-    800I A3 (16 x Ascend 910C, 64 GB HBM per NPU), the same build on a two-host
-    Atlas 800I A2 pool (8 x Ascend 910B4, 64 GB HBM each), and
+    800I A3 (16 x Ascend 910C, 64 GB HBM per NPU),
+    `vllm-ascend/MiniMax-M3.1-Flash-W4A8` on Atlas 800I A2 (8 x Ascend 910B4,
+    64 GB HBM each; two-node colocation or six-host PD disaggregation), and
     `Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8` on Atlas 950DT (8 NPUs, 96 GB each).
     The Hugging Face checkpoint `MiniMaxAI/MiniMax-M3.1-Flash` stores NVFP4
     experts and does not run on NPU; every Ascend build needs
@@ -766,38 +922,52 @@ guide_sections:
     | 950DT, 128K context, DP2 x TP4 / EP8, one host | `ascend_a5_w8a8_mxfp8_agg` |
     | A3, 1P1D, prefill DP1 x TP4 x PP4 + decode DP8 x TP4 over two hosts | `ascend_a3_w8a8_pd` |
     | 950DT, 1P1D, prefill DP1 x TP4 x PP2 + decode DP4 x TP4 over two hosts | `ascend_a5_w8a8_mxfp8_pd` |
-    | A2, 128K context, DP4 x TP4 / EP16 over two co-located hosts | `ascend_a2_w8a8_multinode_dep` |
+    | A2, 1P1D, two Prefill hosts (DP1 x TP4 x PP4) + four Decode hosts (DP8 x TP4) | `ascend_a2_w4a8_pd` |
+    | A2, 128K context, DP4 x TP4 / EP16 over two co-located hosts | `ascend_a2_w4a8_multinode_dep` |
 
-    Each PD preset is the default for the `pd_cluster` strategy on its hardware;
-    it needs three hosts and the Ascend Router. The single-node presets remain
-    the defaults for the single-node strategy. On A2 the two-node PRESET is the
-    default for `multi_node_dep`, which is the only strategy offered there.
+    Each PD preset is the default for the `pd_cluster` strategy on its hardware:
+    A3 and 950DT use three hosts, and A2 uses six hosts. All use the Ascend
+    Router. The single-node presets remain the defaults for the single-node
+    strategy. On A2 the two-node W4A8 preset is the default for `multi_node_dep`
+    and the six-host W4A8 preset is the default for `pd_cluster`.
 
-    **Placeholders in the generated commands.** The PD lanes carry six shell
+    **Placeholders in the generated commands.** The PD lanes carry shell
     variables; substitute them before launch:
 
-    - `$PREFILL_NODE_1` — the prefill host's address on the interface the decode
-      hosts and the router can reach.
+    - `$PREFILL_NODE_1` — the (first) prefill host's address on the interface
+      the decode hosts and the router can reach. It is also the `--master-addr`
+      of A2's two-host prefill engine.
+    - `$PREFILL_NODE_2` — the second A2 prefill host's own address, used for
+      its `HCCL_IF_IP`; it joins `$PREFILL_NODE_1` as node rank 1 with
+      `--headless`. A3 and 950DT prefill runs on one host and does not use it.
     - `$DECODE_NODE_1` — the first decode host, and the address of the global DP
-      group: both decode hosts pass it as `--data-parallel-address`, and the
+      group: every decode host passes it as `--data-parallel-address`, and the
       rank-0 child API server on D1 binds the DP coordination endpoint there.
       The supervisor process itself only serves the aggregated `/health`.
     - `$DECODE_NODE_2` — the second decode host's own address, used for its
-      `HCCL_IF_IP` and `VLLM_HOST_IP`. It is not the DP address: every decode
-      host keeps `--data-parallel-address $DECODE_NODE_1`.
+      `HCCL_IF_IP`. It is not the DP address: every decode host keeps
+      `--data-parallel-address $DECODE_NODE_1`.
+    - `$DECODE_NODE_3`, `$DECODE_NODE_4` — the third and fourth A2 decode
+      hosts' own addresses for `HCCL_IF_IP`. A3 and 950DT PD run two decode
+      hosts and do not use them.
     - `$DECODE_DP_RPC_PORT` — a free TCP port for the DP rendezvous, reachable
-      from both decode hosts and not bound by any other pool (for example 16920
-      on A3 and 6885 on 950DT, the values the tutorial uses).
-    - `$ROUTER_PORT` — the Ascend Router's listening port; the command builder
-      supplies a default, and the tutorial's proxy uses 19080. Make sure it is
-      free on the host that runs the router.
+      from all decode hosts and not bound by any other pool (for example 16920
+      on A3 and 6885 on 950DT, the values the tutorial uses). The A2 preset pins
+      12321.
+    - `$ROUTER_PORT` — the Ascend Router's listening port; the A3 and 950DT
+      command builder supplies a default while the tutorial's proxy uses 19080;
+      the A2 preset pins the tutorial's 1999.
     - `$IFACE_NAME` — the business NIC on that host, for `HCCL_SOCKET_IFNAME` and
-      `GLOO_SOCKET_IFNAME`. The recipe leaves `HCCL_IF_IP`, `VLLM_HOST_IP`, and
-      the socket variables explicit on every PD role because a multi-homed host
-      needs them to agree; the single-node presets do not set them.
+      `GLOO_SOCKET_IFNAME`. The recipe leaves `HCCL_IF_IP`, the A3/950DT
+      `VLLM_HOST_IP`, and the socket variables explicit on every PD role because
+      a multi-homed host needs them to agree; the single-node presets do not set
+      them.
 
-    Every other port is literal: prefill HTTP 8001, decode `--port` 8002, KV
-    transfer 36000 (prefill) and 36100 (decode).
+    Every other port is literal by lane. A3 and 950DT: prefill HTTP 8001, decode
+    `--port` 8002, KV transfer 36000 (prefill) and 36100 (decode). A2 PD:
+    prefill HTTP 8000 (P1 only; P2 is headless), decode base `--port` 8000
+    (children 8000-8001 per host), KV transfer 24000 (prefill) and 36200
+    (decode), and Decode DP RPC port 12321.
 
     **A2 two-node colocation.** The A2 lane is a different deploy type from the
     PD lanes above: one data-parallel group spans two hosts, and prefill plus
@@ -808,34 +978,47 @@ guide_sections:
 
     Export `HCCL_IF_IP` per host to that host's own business IP before launch —
     it is the only variable that differs between the two hosts, and the
-    validated commands set no `VLLM_HOST_IP`. Both hosts pass the **same**
+    tutorial commands set no `VLLM_HOST_IP`. Both hosts pass the **same**
     `--data-parallel-address` ($HEAD_IP, node 0's business IP). Start node 0
     first so the coordinator is listening, then node 1.
 
-    Node 1 takes `--data-parallel-start-rank 2` and **`--headless`**. The
-    headless flag is not emitted by the renderer's multi-node DEP path, so append
-    it by hand on node 1; without it node 0 aborts with `Remote engine N must
+    Node 1 takes `--data-parallel-start-rank 2` and **`--headless`**.
+    `data_parallel_lb: internal` makes the renderer emit `--headless` on node 1
+    automatically; keep it. Without it node 0 aborts with `Remote engine N must
     use --headless unless in external or hybrid dp lb mode`. Do not re-add
-    `--data-parallel-hybrid-lb` — the preset removes it, and passing it turns
-    node 1 into a load-balancing worker instead of a plain follower.
+    `--data-parallel-hybrid-lb` — it conflicts with `data_parallel_lb: internal`,
+    and passing it turns node 1 into a load-balancing worker instead of a plain
+    follower.
 
-    The A2 lane drafts seven DSpark tokens eagerly from the checkpoint's built-in
-    draft and keeps tool calling, the MiniMax reasoning parser and one image per
-    prompt. The hybrid KV cache manager is off.
+    The A2 colocation lane uses the W4A8 checkpoint, drafts seven DSpark tokens
+    eagerly from the built-in draft, and keeps tool calling, the MiniMax
+    reasoning parser and one image per prompt. The hybrid KV cache manager is
+    off.
+
+    **A2 six-host PD.** The `ascend_a2_w4a8_pd` preset adds the tutorial's
+    Section 5.3 A2 layout. Two Prefill hosts run one DP1 x TP4 x PP4 engine:
+    P1 is node rank 0 and the only Prefill API (port 8000), while P2 joins as
+    node rank 1 with `--headless`; the router registers only P1. Four Decode
+    hosts share one global DP8 x TP4 group with two local DP ranks per host;
+    each host serves 8000-8001 and D1 is the DP master. Both roles set
+    `enable_fused_mc2=2`, so every Prefill and Decode container needs
+    `cann_ops_transformer`.
 
     **Prefill.** One `vllm serve` process per role, TP4 with PP4 (A3) or PP2
     (950DT) and expert parallelism across the node, `--language-model-only`,
-    eager main model, and a DSpark draft on both pools. The A3 role exports
-    `VLLM_PP_LAYER_PARTITION=15,15,15,15` (the model has 60 layers, so this is
-    also the even split) and `ASCEND_LOCAL_COMM_RES`; unset the partition
+    eager main model, and a DSpark draft on both pools. On A2 the single Prefill
+    engine spans two hosts with PP4 across them; P1 is the head and P2 joins
+    with `--headless`. The A3 role exports `VLLM_PP_LAYER_PARTITION=15,15,15,15`
+    (the model has 60 layers, so this is also the even split), while A2 exports
+    `17,15,15,13`; both export `ASCEND_LOCAL_COMM_RES`. Unset the partition
     variable before starting any other lane on the same shell. Before launch,
-    run `unset HCCL_INTRA_ROCE_ENABLE` on the A3 PD hosts: the tutorial requires
-    it and it cannot be expressed as a recipe environment variable.
+    run `unset HCCL_INTRA_ROCE_ENABLE` on the A3 and A2 PD hosts: the tutorial
+    requires it and it cannot be expressed as a recipe environment variable.
 
-    **A3 `ASCEND_LOCAL_COMM_RES`.** This variable selects the HIXL local
+    **`ASCEND_LOCAL_COMM_RES`.** This variable selects the HIXL local
     communication resource for the HCCS fabric and must be the JSON string
     `{"version":"1.2"}`. The recipe renderer currently emits environment values
-    without shell quotes, so the copied A3 PD command passes `{version:1.2}`
+    without shell quotes, so the copied A3 and A2 PD commands pass `{version:1.2}`
     and HIXL cannot parse it. Until the renderer is fixed, quote it by hand: in
     the bare command, export `ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'`; in
     the Docker command, remove the generated `-e ASCEND_LOCAL_COMM_RES=...` and
@@ -843,17 +1026,17 @@ guide_sections:
     set this variable.
 
     **Decode.** One `vllm serve` supervisor per decode host, not one process per
-    rank. Both PD presets use vLLM's multi-port external load balancer: the
-    supervisor starts one child API server per local DP rank, each child owning
-    TP4 worth of NPUs, and it assigns `--data-parallel-start-rank` 0 (A3 D1), 4
-    (A3 D2), 0 (950DT D1) and 2 (950DT D2). A3 therefore serves children on
-    8002-8005 per host and 950DT on 8002-8003; the supervisor publishes
-    aggregated `/health` on vLLM's default port 9256, and
-    `--data-parallel-supervisor-port` moves only that health port. Do not add
-    `--data-parallel-rank`, `--data-parallel-external-lb` or
-    `--data-parallel-hybrid-lb`: the supervisor assigns ranks to children and
-    rejects those flags. Both decode hosts serve HTTP, so do not make the second
-    one headless.
+    rank. The A3, 950DT, and A2 PD presets use vLLM's multi-port external load
+    balancer: the supervisor starts one child API server per local DP rank, each
+    child owning TP4 worth of NPUs, and it assigns `--data-parallel-start-rank`
+    0 (A3 D1), 4 (A3 D2), 0 (950DT D1), 2 (950DT D2), and 0/2/4/6 on A2
+    D1-D4. A3 therefore serves children on 8002-8005 per host, 950DT on
+    8002-8003, and A2 on 8000-8001; the supervisor publishes aggregated `/health`
+    on vLLM's default port 9256, and `--data-parallel-supervisor-port` moves only
+    that health port. Do not add `--data-parallel-rank`,
+    `--data-parallel-external-lb` or `--data-parallel-hybrid-lb`: the supervisor
+    assigns ranks to children and rejects those flags. Every Decode host serves
+    HTTP; do not make any Decode host headless.
 
     The decode graph capture sizes are not cosmetic: at 128 sequences and seven
     draft tokens an A3 decode step holds 1024 tokens while that lane captures
@@ -861,37 +1044,45 @@ guide_sections:
     is enough, which is why the 16K-input variant of the tutorial drops
     `max_cudagraph_capture_size` instead of raising it.
 
-    **KV transfer.** Both pools use `MooncakeConnectorV2` (the catalog default
-    for `mooncake_ascend`) instead of the tutorial's `MooncakeConnectorV1`
-    config. The `kv_port` is the base side-channel port and the connector
-    derives the per-rank ports from the device index, so the tutorial's
-    `25000 + rank * 32` arithmetic is not needed. Keep
-    `kv_connector_extra_config` in sync with the tp/pp/dp flags if you change
-    the topology: the recipe fills the pool shapes from the rendered roles. A
-    tp or dp mismatch fails fast at startup with a `ValueError`; `pp` is not
-    part of that check, so a pp mismatch can surface later as a KV handshake
-    failure.
+    **KV transfer.** The pools use `MooncakeConnectorV2` (the catalog default
+    for `mooncake_ascend`). The `kv_port` is the base side-channel port and the
+    connector derives the per-rank ports from the device index, so the tutorial's
+    `25000 + rank * 32` arithmetic is not needed. A3 and 950DT keep the catalog's
+    36000 (prefill) and 36100 (decode); the A2 preset keeps the tutorial's 24000
+    (prefill) and 36200 (decode). Keep `kv_connector_extra_config` in sync with
+    the tp/pp/dp flags if you change the topology: the recipe fills the pool
+    shapes from the rendered roles. A tp or dp mismatch fails fast at startup
+    with a `ValueError`; `pp` is not part of that check, so a pp mismatch can
+    surface later as a KV handshake failure.
 
-    **Startup order.** Start prefill, D1 and D2 within a few seconds of each
-    other - a role started later blocks the distributed rendezvous, and the
-    roles started earlier fail when their ready timeout expires. On 950DT the
-    presets raise `VLLM_ENGINE_READY_TIMEOUT_S` to 1800 for the weight load and
-    multi-host rendezvous. Start the Ascend Router only after every host prints
-    `Application startup complete`, and point it at the prefill child (8001) and
-    at every decode child (8002-8005 or 8002-8003 on both decode hosts); a
-    single decode endpoint per host leaves the other local ranks idle.
+    **Startup order.** Start all hosts of the chosen lane (prefill, D1 and D2;
+    for A2: P1, P2, and D1-D4) within a few seconds of each other - a role
+    started later blocks the distributed rendezvous, and the roles started
+    earlier fail when their ready timeout expires. On 950DT the presets raise
+    `VLLM_ENGINE_READY_TIMEOUT_S` to 1800 for the weight load and multi-host
+    rendezvous. Start the Ascend Router only after every HTTP-serving instance
+    prints `Application startup complete` (A2 P2 is headless and does not), and
+    point it at the prefill endpoint(s) (8001 on A3; 8000 on A2 P1 only) and at
+    every decode child (8002-8005 or 8002-8003 on both A3/950DT decode hosts;
+    8000-8001 on all four A2 decode hosts); a single decode endpoint per host
+    leaves the other local ranks idle.
 
     **Features.** DSpark speculative decoding (seven tokens, eager draft, BF16
-    draft KV) is on in every lane. Tool calling is on for the A3 single-node and
-    950DT PD lanes and off for the A3 PD and 950DT single-node lanes, exactly as
-    in the tutorial; the MiniMax reasoning parser is on everywhere. Both PD
-    lanes load text only (`--language-model-only`). The A3 PD preset also passes
-    `--hf-overrides` with the sparse architecture its scripts use; the 950DT PD
-    scripts do not pass it, so that preset does not either.
+    draft KV) is on in every lane. Tool calling is on for the A3 single-node,
+    950DT PD, and A2 colocation lanes and off for the A3 PD, 950DT single-node,
+    and A2 PD lanes, exactly as in the tutorial; the MiniMax reasoning parser is
+    on everywhere. All PD lanes load text only (`--language-model-only`). The A3
+    and A2 PD presets pass `--hf-overrides` with the sparse architecture their
+    scripts use; the 950DT PD scripts do not pass it, so that preset does not
+    either. Every A2 container needs `cann_ops_transformer` because both A2
+    presets set `enable_fused_mc2=2`.
 
     **Not covered here.** The KV cache pool with `MultiConnector` (section 5.4),
     the 1M-token PD layout (section 5.5) and the 16K-input decode variant (64
     sequences, default graph capture) stay in the tutorial. The per-rank
-    `vllm serve` scripts of section 5.3 are replaced by the supervisor; the
-    Python load-balance proxy is now launched as the catalog's Ascend Router,
-    which runs the same `load_balance_proxy_server_example.py` from the image.
+    `vllm serve` scripts of section 5.3 are replaced by the supervisor (for A2,
+    the tutorial runs one Decode process per local rank with
+    `--data-parallel-rank`, while the preset runs the same DP8 x TP4 topology
+    through the multi-port supervisor); the Python load-balance proxy is now
+    launched as the catalog's Ascend Router, which runs the same
+    `load_balance_proxy_server_example.py` from the image.

@@ -18,8 +18,8 @@ is_decode_batch(batch: FlashAttentionMetadata | None)
 native_rms_norm(value, norm)
 mla_context(query, selected, kv, sink, scale, *, scores=None, query_fp32=None)
 native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
-prepare_indexpool_selection(visible, query_rows, pool_rows)
-native_indexpool_select(query, weights, pool, visible, selection_state=None, *, fuse_postprocess=False)
+prepare_indexpool_selection(visible, query_rows, pool_rows, *, paged=False)
+native_indexpool_select(query, weights, pool, visible, selection_state=None, *, fuse_postprocess=False, block_table=None, max_groups=None)
 reuse_prefill_metadata(device, key, create)
 logical_positions(first, end, device)
 window_candidates(positions, window)
@@ -47,14 +47,23 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 | context / logits / indices | Output | Attention values, sink-augmented logits or candidate IDs depending on entry | Query dtype / FP32 / integer | ND |
 | value, norm, batch, meta | Input | Activation and RMSNorm object, or HY4 metadata used to choose request/graph modes | Floating tensor / module / metadata object | Activation ND / host metadata |
 | cache, block_table, packed_pages | Input | Paged KV backing, physical table and optional prepared page view | UINT8 or native KV dtype / integer / tensor or None | Entry-specific paged layout |
-| pool, weights, weight | Input | Pooled IndexPool keys, head-score weights or per-head output projection | Floating | [G,128], [T,H], or per-head matrix as selected |
+| pool, weights, weight | Input | Pooled IndexPool keys, head-score weights or per-head output projection | Floating | Pool [G,128], or contiguous BF16 [physical_pages,groups_per_page,1,128] with block_table; weights [T,H]; projection per entry |
 | nope, q_nope, q_rope, even, odd, cos, sin | Input | Non-rotary query fields and rotary input/factor views | BF16/FP32 | Shapes/strides required by native rotary or expanded-window entry |
-| block_size, latent_dim, length, num_pages, pool_rows, query_rows, seq_len | Attribute/Input | Positive page/latent sizes and entry-specific token/page/query counts | Host integer or device length tensor for native entry | Scalar / ND |
-| fuse_layout, fuse_postprocess | Attribute | Enable the existing native layout packing or selection postprocess mode | bool | N/A |
+| block_size, latent_dim, length, num_pages, pool_rows, query_rows, seq_len, max_groups | Attribute/Input | Positive page/latent sizes and entry-specific token/page/query counts; max_groups is required for paged IndexPool | Host integer or device length tensor for native entry | Scalar / ND |
+| fuse_layout, fuse_postprocess, paged | Attribute | Native layout packing, selection postprocess mode or B1 paged-key metadata layout | bool | N/A |
 
 ## Constraints
 
 Native CANN entries require their documented packed C8 or BF16 layouts; these are distinct from tensor reference inputs. Mask negative candidates before softmax. Graph inputs and any supplied selection/output buffers must retain their capture addresses. Metadata reuse is scoped to the active forward and device stream. The pure tensor helpers are reference/composition utilities, not extra Triton kernels.
+
+The optional `block_table` selects BF16 paged keys for one request with
+query shape `[6,16,128]`. Tables are INT32/INT64 and one-dimensional or
+`[1,logical_pages]`; `max_groups` is the positive logical group capacity.
+The caller supplies current pages using the existing refresh/tail-write
+lifecycle. This path uses B1 metadata with the original last-query length
+and residual, including trailing padding, and retains the original sorting
+and candidate expansion. It adds no quantization, batched scorer, mirror,
+allocation budget or new Triton kernel. The default contiguous path is retained.
 
 ### JIT specialization and graph lifetime
 
@@ -70,14 +79,22 @@ There is no new standalone warmup registration in this file. Use the same public
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. This patch changes documentation only. No arithmetic, dispatch guard, allocation, JIT key, launch option, dtype, mutation or output layout is changed.
+- **Differences**: The optional B1 BF16 paged-key path removes the full-history snapshot when the model already owns matching BF16 pages. CANN arithmetic, metadata length/residual policy, sorting and expansion remain shared with the contiguous B1 path. Other native attention composition is unchanged.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases
 
 The linked C8 attention test covers the sparse/sink composition. It does not qualify every expanded-window or banded native CANN dispatch variant in this module.
 
-The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. This documentation patch does not add or claim a new hardware run.
+The existing `test_hy4_select_indexpool.py` also compares the B1 contiguous
+and paged wrappers on random, near-tie, duplicate-key and zero-weight inputs,
+short/inactive/trailing-padded rows, changed-input graph replay and ordered
+tail writes to a shared physical page. All 22 cases passed together on
+Ascend 950DT/CANN 9.3.0.P253, torch/torch-npu 2.13 and Triton-Ascend 3.6.
+Selected token IDs were compared exactly. Matched model checks are pending;
+these operator results do not establish an end-to-end accuracy score.
+
+The existing [C8 attention NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. The IndexPool results above do not qualify the other attention entries.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py

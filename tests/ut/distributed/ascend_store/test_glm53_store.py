@@ -31,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     LoadSpec,
     ReqMeta,
+    StoreLookupResult,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.models.glm5next.cache_config import (
@@ -63,15 +64,18 @@ def make_glm53_plan(layer_offset=0, *, use_recoverssm=False):
 
 
 def make_glm53_caches(plan):
-    # Match the runner's padded, aliased storage and 2 MiB NPU alignment.
+    # Match the unified runner's single 2 MiB-aligned backing and shared-slot offsets.
     storage = {}
     alignment = 2 * 1024 * 1024
+    backing_size = plan.kv_cache_tensors[0].size
+    buffer = np.zeros(backing_size + alignment, dtype=np.uint8)
+    aligned_offset = -buffer.ctypes.data % alignment
+    backing = torch.from_numpy(buffer[aligned_offset : aligned_offset + backing_size])
     for tensor in plan.kv_cache_tensors:
-        buffer = np.zeros(tensor.size + alignment, dtype=np.uint8)
-        offset = -buffer.ctypes.data % alignment
-        raw = torch.from_numpy(buffer[offset : offset + tensor.size])
-        for name in get_kv_cache_tensor_layers(tensor):
-            storage[name] = raw
+        slot_bytes = plan.num_blocks * tensor.block_stride
+        for layer_idx, name in enumerate(get_kv_cache_tensor_layers(tensor)):
+            start = tensor.offset + layer_idx * tensor.layer_stride
+            storage[name] = backing[start : start + slot_bytes]
     caches = {}
     for group in plan.kv_cache_groups:
         specs = group.kv_cache_spec
@@ -106,7 +110,7 @@ def make_glm53_caches(plan):
                 view = view.as_strided(
                     (plan.num_blocks, *shape), (spec.page_size_bytes // view.element_size(), *strides)
                 )
-                caches[name] = (view, view[..., :0]) if name.endswith(".attn") else (view,)
+                caches[name] = (view,)
     return caches
 
 
@@ -184,10 +188,10 @@ class TestGLM53Store(unittest.TestCase):
                 self.assertEqual(worker.cacheable_group_ids, [0, 2, 3, 4])
                 self.assertEqual(scheduler.kv_cache_group_ids, [0, 1, 2, 3, 4])
                 self.assertEqual(worker.cache_transfer_granularity, 512)
-                for prompt_len, hit, expected in ((512, 512, 0), (1024, 1024, 512), (1025, 1024, 1024)):
+                for prompt_len, expected in ((512, 0), (1024, 512), (1025, 1024)):
                     scheduler.client = MagicMock()
                     scheduler.client.closed = False
-                    scheduler.client.lookup.return_value = SimpleNamespace(hit_length=hit, tail_key_boundaries=())
+                    scheduler.client.lookup.return_value = StoreLookupResult(expected)
                     request = SimpleNamespace(
                         request_id="hit", prompt_token_ids=[1] * prompt_len, num_tokens=prompt_len, block_hashes=[]
                     )

@@ -181,6 +181,31 @@ def test_mixed_public_and_private_pages_preserve_logical_positions():
     assert w._step_load_keys == {"full:h0", private_key}
 
 
+def test_verified_gva_hit_loads_to_32_and_checks_candidate_save_keys():
+    w = worker()
+    w.grouped_block_size, w.hash_block_size, w.cache_transfer_granularity = [16], 16, 16
+    hashes = [f"h{i}" for i in range(5)]
+    keys = [f"full:{h}" for h in hashes]
+    w.m_store.batch_alloc(keys[:4], [4096] * 4, 0)
+    w.m_store.committed.update(keys[:4])
+    req = ReqMeta(
+        "resume",
+        target_token_len=80,
+        save_end_token=80,
+        can_save=True,
+        block_hashes=hashes,
+        block_ids_by_group_np=[np.array([11, 12, 13, 14, 15])],
+        load_spec=LoadSpec(0, 32, True, kvpool_store_skip_tokens=0),
+    )
+    with patch.object(w.m_store, "batch_is_exist", wraps=w.m_store.batch_is_exist) as save_probe:
+        w._data_plane.prepare_sessions([req])
+    w._process_load_for_layer_batch([req], 1)
+    assert set(w.m_store.queries) == set(keys[:2])
+    assert transferred(w, False) == {11: w.m_store.data[keys[0]], 12: w.m_store.data[keys[1]]}
+    save_probe.assert_called_once_with(keys)
+    assert req.transfer.save_keys == keys[4:]
+
+
 @pytest.mark.parametrize("owner", [True, False], ids=["writer", "replica"])
 def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(owner):
     import torch
@@ -196,7 +221,7 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
         w, SlidingWindowSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, sliding_window=9)
     )
     del w._compute_reachable_load_masks  # Exercise the worker's actual continuation path.
-    public = np.zeros(34, dtype=bool)
+    public: np.ndarray = np.zeros(34, dtype=bool)
     public[[3, 8]] = True
     ids = np.arange(1, 35)
     ids[[8, 28]] = 0
