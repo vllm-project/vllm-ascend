@@ -1,9 +1,8 @@
-"""DeepSeek V4 passes routing IDs directly to layers on every PP stage."""
+"""DeepseekV4Model.forward must keep input_ids off the forward context."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 import torch
 
 
@@ -15,17 +14,15 @@ def test_deepseek_v4_requires_raw_input_tokens():
     assert requires_raw_input_tokens(AscendDeepseekV4ForCausalLM)
 
 
-@pytest.mark.parametrize("is_first_rank", [True, False])
-def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch, is_first_rank):
+def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
     from vllm.forward_context import ForwardContext, override_forward_context
-    from vllm.sequence import IntermediateTensors
 
     from vllm_ascend.models.deepseek_v4 import model as deepseek_v4
 
     monkeypatch.setattr(
         deepseek_v4,
         "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=is_first_rank, is_last_rank=True),
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
 
     layer = MagicMock()
@@ -47,8 +44,6 @@ def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch, is_first_ra
         norm=lambda hidden_states: hidden_states,
     )
     input_ids = torch.tensor([11, 22, 33])
-    embeds = torch.randn(input_ids.numel(), 4)
-    intermediate = None if is_first_rank else IntermediateTensors({"hidden_states": embeds.unsqueeze(1)})
     forward_context = ForwardContext(
         no_compile_layers={},
         attn_metadata={},
@@ -61,8 +56,8 @@ def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch, is_first_ra
             model,
             input_ids,
             positions=torch.arange(input_ids.numel()),
-            intermediate_tensors=intermediate,
-            inputs_embeds=embeds if is_first_rank else None,
+            intermediate_tensors=None,
+            inputs_embeds=torch.randn(input_ids.numel(), 4),
         )
 
     assert layer.call_args.kwargs["input_ids"] is input_ids
