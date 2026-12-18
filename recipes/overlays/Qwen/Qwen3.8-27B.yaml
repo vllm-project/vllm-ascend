@@ -38,6 +38,18 @@ features:
               - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
           ascend_910c: *mtp
           ascend_950pr: *mtp
+          ascend_950pr_8x: *mtp
+          ascend_950dt: *mtp
+      # BF16 selects the core `mtp` mode, whose generic args use
+      # `"method":"mtp"`. On Ascend the tutorial spells the same in-checkpoint
+      # head `qwen3_5_mtp`, so render that method for every Ascend profile.
+      mtp:
+        hardware_overrides:
+          ascend_910b: *mtp
+          ascend_910c: *mtp
+          ascend_950pr: *mtp
+          ascend_950pr_8x: *mtp
+          ascend_950dt: *mtp
 
 variants:
   default:
@@ -251,10 +263,14 @@ variants:
           - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
 
 # Use the Python frontend even on explicit links to the core BF16/FP8 variants.
+# Scope each preset to the variants that would otherwise default to Rust: the
+# W8A8, W8A8C8 and MXFP8 variants already declare supported_frontends: [python],
+# so offering the same preset under them only duplicates the command.
 presets:
   ascend_910b_python:
     label: A2 Python frontend
     hardware: ascend_910b
+    variants: [default]
     default: true
     select: { frontend: python }
   ascend_910b_short:
@@ -266,21 +282,25 @@ presets:
   ascend_910c_python:
     label: A3 Python frontend
     hardware: ascend_910c
+    variants: [default]
     default: true
     select: { frontend: python }
   ascend_950pr_python:
     label: 950PR Python frontend
     hardware: ascend_950pr
+    variants: [default, fp8]
     default: true
     select: { frontend: python }
   ascend_950pr_8x_python:
     label: 950PR 8x Python frontend
     hardware: ascend_950pr_8x
+    variants: [default]
     default: true
     select: { frontend: python }
   ascend_950dt_python:
     label: 950DT Python frontend
     hardware: ascend_950dt
+    variants: [default]
     default: true
     select: { frontend: python }
 
@@ -600,6 +620,26 @@ guide_sections:
     from the final answer and returns it in the `reasoning_content`
     field of `chat.completions` responses, so clients get the answer
     body without the thinking inline.
+
+    ### What the page selects on Ascend
+
+    The Variant row lists every checkpoint in the core recipe. The NVIDIA
+    FP8, NVFP4, INT4 and MXFP4 builds and the 950-only MXFP8 builds are not
+    Ascend checkpoints: picking one moves Hardware to a profile that runs
+    it. On A2, A3 and 950PR use W8A8; on A2 and A3 W8A8C8 adds the INT8 KV
+    cache; on 950DT and 950PR 8x use the MXFP8 builds. BF16 is listed because
+    it is the core recipe's base checkpoint, but the Ascend tutorial does not
+    validate a BF16 serving configuration.
+
+    On A2 the three Preset entries are one per checkpoint: BF16 with the
+    Python frontend, W8A8 at 133120 tokens, and W8A8C8 with TP2 and INT8 KV
+    cache. W8A8 and W8A8C8 already require Python, so the Python-frontend
+    preset is not repeated for them.
+
+    The Ascend images ship no `vllm-rs` binary: keep Frontend on Python.
+    KV Offload (including LMCache) and the Advanced tuning flags are not
+    validated on Ascend; leave KV Offload Off and Advanced empty unless you
+    have tested the combination on the target NPU.
 
     ### Single-host disaggregation
 
