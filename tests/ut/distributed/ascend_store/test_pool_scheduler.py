@@ -399,6 +399,85 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
     return config
 
 
+def _glm_layerwise_scheduler(*, dcp=8, apc=True, kpool=True, role="kv_producer"):
+    config = make_config(kv_role=role, block_size=1152, extra_config={"backend": "memcache"})
+    config.cache_config.enable_prefix_caching = apc
+    config.model_config.hf_text_config = SimpleNamespace(index_kpool=1) if kpool else SimpleNamespace()
+    config.model_config.hf_config = config.model_config.hf_text_config
+    config.parallel_config.decode_context_parallel_size = dcp
+    config.parallel_config.cp_kv_cache_interleave_size = 1152
+    config.model_config.get_total_num_hidden_layers.return_value = 2
+    config.parallel_config.prefill_context_parallel_size = 8
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    attention = FullAttentionSpec(block_size=1152, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    kda = LegacyMambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=1152, mamba_cache_mode="align")
+    cache = SimpleNamespace(
+        kv_cache_groups=[KVCacheGroupSpec(["layer.0"], attention), KVCacheGroupSpec(["layer.1"], kda)],
+        hash_block_size=1152,
+        cache_hit_alignment_tokens=1152,
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={LAYERWISE_REUSE_BACKING_BYTES: 4096}),
+    )
+    scheduler = create_kv_pool_scheduler(config, use_layerwise=True, kv_cache_config=cache)
+    scheduler._get_layerwise_hit_tokens = MagicMock(return_value=0)
+    return scheduler
+
+
+def test_glm_layerwise_dcp_preserves_full_page_and_local_kda_checkpoints():
+    pool = _glm_layerwise_scheduler()
+    request = SimpleNamespace(
+        request_id="warm",
+        num_prompt_tokens=29502,
+        num_tokens=29502,
+        num_computed_tokens=0,
+        prompt_token_ids=range(29502),
+        shared_prefix_boundary=0,
+    )
+    assert pool.get_num_new_matched_tokens(request, 0) == (0, False)
+    core = SimpleNamespace(
+        block_size=9216,
+        hash_block_size=1152,
+        cache_config=pool.vllm_config.cache_config,
+        mamba_partial_cache_hit=True,
+        mamba_has_prefill_checkpoint_blocks=False,
+        mamba_shared_prefix_checkpoint=False,
+        num_hash_lookahead_tokens=0,
+    )
+    for end in (27648, 28800, 29502):
+        remaining = request.num_prompt_tokens - request.num_computed_tokens
+        request.num_computed_tokens += Scheduler._mamba_block_aligned_split(core, request, remaining)
+        assert request.num_computed_tokens == end
+
+
+@pytest.mark.parametrize(
+    "options, length, local, hit, junction, expected",
+    [
+        ({}, 14781, 0, 0, 0, 9216),
+        ({}, 27648, 0, 0, 0, 18432),
+        ({}, 27649, 0, 0, 0, 0),
+        ({}, 8000, 0, 0, 0, 0),
+        ({}, 29502, 0, 0, 28800, 28800),
+        ({}, 29502, 27648, 0, 0, 0),
+        ({}, 29502, 0, 27648, 0, 0),
+        ({"dcp": 1}, 29502, 0, 0, 0, 0),
+        ({"apc": False}, 29502, 0, 0, 0, 0),
+        ({"kpool": False}, 29502, 0, 0, 0, 0),
+        ({"role": "kv_consumer"}, 29502, 0, 0, 0, 0),
+    ],
+)
+def test_glm_layerwise_checkpoint_scope(options, length, local, hit, junction, expected):
+    pool = _glm_layerwise_scheduler(**options)
+    pool._get_layerwise_hit_tokens.return_value = hit
+    request = SimpleNamespace(
+        request_id="test",
+        num_prompt_tokens=length,
+        num_tokens=length,
+        prompt_token_ids=range(length),
+        shared_prefix_boundary=junction,
+    )
+    assert pool.get_num_new_matched_tokens(request, local) == (max(hit - local, 0), False)
+    assert request.shared_prefix_boundary == expected
+
+
 @pytest.mark.parametrize("num_speculative_blocks", [None, 0, 3])
 def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_blocks):
     config = make_config(extra_config={"backend": "mooncake"})
