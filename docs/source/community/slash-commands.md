@@ -297,7 +297,7 @@ PR stays blocked), so use `/ci run` when the PR is ready.
 Unlike `/ci rerun`, which only retries jobs that already failed inside an existing run,
 `/ci run` starts a fresh suite run against the current head commit. The suite scope
 follows the labels the PR currently carries: without any of them only the lightweight
-tier (`pre-commit` + `codeql` + `unit-test`, skipped when `ci-basic` is already green on this commit)
+tier (`pre-commit` + `unit-test`, plus advisory `codeql`, skipped when `ci-basic` is already green on this commit)
 runs; `ready-precise` adds the precise NPU E2E; `ready-a5` additionally dispatches the A5 suite;
 `main2main` dispatches the full dual-vLLM suite instead of the precise one. Each mode writes
 its own commit status, and the `ci-gate` bot aggregates them.
