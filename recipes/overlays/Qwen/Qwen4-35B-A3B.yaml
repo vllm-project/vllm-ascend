@@ -50,6 +50,10 @@ notes:
       ```bash
       curl --fail http://127.0.0.1:8062/v1/models
       ```
+  - when: {hardware: [ascend_910c, ascend_950dt], variants: [ascend_w4a8c8, ascend_a5_w4a8c8_mxfp]}
+    title: Optional static kernel for higher decode performance
+    body: |-
+      For PD disaggregation, `enable_static_kernel` is set to `false` on Decode by default to shorten cold-start compilation time. To further improve decode performance in long-running deployments, set `"enable_static_kernel": true` under `ascend_compilation_config` in Decode's `--additional-config` (expect longer initial graph capture and static-kernel compilation).
 features:
   spec_decoding:
     hardware_overrides:
@@ -340,7 +344,7 @@ presets:
             ascend_compilation_config:
               fuse_norm_quant: false
               enable_npugraph_ex: true
-              enable_static_kernel: true
+              enable_static_kernel: false
               enable_super_kernel: false
           --speculative-config:
             method: mtp
@@ -518,7 +522,7 @@ presets:
           --additional-config:
             ascend_compilation_config:
               enable_npugraph_ex: true
-              enable_static_kernel: true
+              enable_static_kernel: false
               enable_super_kernel: false
           --kv-transfer-config:
             MooncakeConnectorV2:
