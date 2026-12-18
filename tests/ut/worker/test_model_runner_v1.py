@@ -1895,7 +1895,7 @@ class TestNPUModelRunnerKVCache(unittest.TestCase):
 
         assert caches == {}
 
-    def _build_reinitialize_runner(self):
+    def _build_reinitialize_runner(self, physical_block_size=128, logical_block_size=128):
         runner = self._build_runner()
         runner.cache_config = SimpleNamespace(block_size=128)
         runner.max_model_len = 1024
@@ -1905,7 +1905,14 @@ class TestNPUModelRunnerKVCache(unittest.TestCase):
         runner.pin_memory = False
         runner.model_config.get_vocab_size.return_value = 32000
         runner.is_pooling_model = False
-        runner.input_batch = SimpleNamespace(logitsprocs=object())
+        block_table = SimpleNamespace(
+            physical_block_size=physical_block_size,
+            logical_block_size=logical_block_size,
+        )
+        runner.input_batch = SimpleNamespace(
+            logitsprocs=object(),
+            block_table=SimpleNamespace(block_tables=[block_table]),
+        )
         runner.offload_config = SimpleNamespace(uva=SimpleNamespace(cpu_offload_gb=0))
         runner.vllm_config.speculative_config = None
         runner.vllm_config.reasoning_config = None
@@ -1937,6 +1944,22 @@ class TestNPUModelRunnerKVCache(unittest.TestCase):
 
         input_batch_cls.assert_not_called()
         assert runner.input_batch is original_input_batch
+
+    def test_stale_single_group_reinitializes_with_final_sizes(self):
+        config = self._cache_config_with_block_sizes(128)
+        for physical_block_size, logical_block_size in ((16, 16), (128, 16)):
+            with (
+                self.subTest(physical=physical_block_size, logical=logical_block_size),
+                patch("vllm_ascend.worker.model_runner_v1.NPUInputBatch") as input_batch_cls,
+            ):
+                runner = self._build_reinitialize_runner(physical_block_size, logical_block_size)
+
+                runner.may_reinitialize_input_batch(config, [128])
+
+                input_batch_cls.assert_called_once()
+                assert runner.input_batch is input_batch_cls.return_value
+                assert input_batch_cls.call_args.kwargs["block_sizes"] == [128]
+                assert input_batch_cls.call_args.kwargs["kernel_block_sizes"] == [128]
 
     @patch("vllm_ascend.worker.model_runner_v1.NPUInputBatch")
     def test_kernel_size_change_reinitializes_with_flat_values(self, input_batch_cls):
