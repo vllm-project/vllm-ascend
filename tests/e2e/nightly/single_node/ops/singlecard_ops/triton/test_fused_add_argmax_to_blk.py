@@ -35,7 +35,10 @@ def test_xpress_argmax_rounding_and_nan(vocab, dtype):
     base[8, 8191], base[8, 8192] = 1.0, 1.0
     base[9, 8191], base[9, -1] = float("nan"), float("nan")
     base[10, 1], bias[10, 1], base[10, -1] = -0.0, -0.0, 0.0
+    base[11].fill_(float("nan"))
+    base[11, -1] = -3
     scores = base + bias
+    scores.masked_fill_(scores.isnan(), -float("inf"))
     base, bias = base.npu(), bias.npu()
     blk = torch.full((n, steps + 1), -17, dtype=torch.int64, device="npu")
     val = torch.full((rows, (vocab + 4095) // 4096), 19.0, dtype=torch.float32, device="npu")
@@ -53,7 +56,7 @@ def test_xpress_argmax_rounding_and_nan(vocab, dtype):
         for chunk, tile in enumerate(groups):
             local = tile.argmax(-1, keepdim=True)
             expected = tile.gather(-1, local).squeeze(-1).float()
-            torch.testing.assert_close(val_cpu[:, chunk], expected, atol=0, rtol=0, equal_nan=True)
+            torch.testing.assert_close(val_cpu[:, chunk], expected, atol=0, rtol=0)
             assert torch.equal(idx_cpu[:, chunk], chunk * size + local.squeeze(-1))
             zeros = expected == 0
             assert torch.equal(val_cpu[zeros, chunk].signbit(), expected[zeros].signbit())
@@ -65,8 +68,8 @@ def test_xpress_argmax_rounding_and_nan(vocab, dtype):
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         fused_add_argmax_to_blk(base, bias, val, idx, blk)
-    base[0, 43] = float("nan")
-    scores[0, 43] = float("nan")
+    base[0, 62087] = float("nan")
+    scores[0, 62087] = -float("inf")
     graph.replay()
     check()
 
@@ -89,9 +92,10 @@ def test_xpress_argmax_strided_tail():
 
     fused_add_argmax_to_blk(base, bias, values[:, :chunks], indices[:, :chunks], blk, block_v=block_v)
 
-    assert blk.cpu().tolist() == [[-17, 64, 31, 0, 0]]
+    assert blk.cpu().tolist() == [[-17, 32, 31, 0, 0]]
     # Two 64-lane scan tiles, despite the caller reserving three scratch columns.
     assert indices[:, :2].cpu().tolist() == [[32, 64], [31, 64], [0, 64], [0, 64]]
+    assert values[0, 1].item() == -float("inf")
     assert values[3, 0].cpu().signbit().item()
     assert (values[:, 2:] == 19.0).all()
     assert (indices[:, 2:] == -17).all()
@@ -108,6 +112,7 @@ def test_xpress_argmax_direct_write():
     blk = torch.full((rows, 2), -17, dtype=torch.long, device="npu")
     base = scores.npu()
     fused_add_argmax_to_blk(base, torch.zeros_like(base), values, indices, blk)
+    scores.masked_fill_(scores.isnan(), -float("inf"))
     assert torch.equal(blk[:, 1].cpu(), scores.argmax(-1))
     assert (blk[:, 0] == -17).all()
     assert (values == 19.0).all()

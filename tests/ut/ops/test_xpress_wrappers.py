@@ -27,13 +27,16 @@ def test_argmax_rejects_undersized_scratch():
         argmax.fused_add_argmax_to_blk(scores, scores, torch.empty(3, 1), indices, block, block_v=4)
 
 
-@pytest.mark.parametrize(("rows", "groups"), [(9, 5), (10, 2), (24, 2), (25, 1)])
-def test_argmax_dispatch(monkeypatch, rows, groups):
+@pytest.mark.parametrize(
+    ("cores", "rows", "groups"),
+    [(48, 9, 5), (48, 10, 2), (48, 24, 2), (48, 25, 1), (64, 12, 5), (64, 13, 2), (64, 32, 2), (64, 33, 1)],
+)
+def test_argmax_dispatch(monkeypatch, cores, rows, groups):
     from unittest.mock import MagicMock
 
     scan, merge = MagicMock(), MagicMock()
     monkeypatch.setattr(argmax, "init_device_properties_triton", lambda: None)
-    monkeypatch.setattr(argmax, "get_vectorcore_num", lambda: 48)
+    monkeypatch.setattr(argmax, "get_vectorcore_num", lambda: cores)
     monkeypatch.setattr(argmax, "_argmax_partial_kernel", scan)
     monkeypatch.setattr(argmax, "_argmax_to_block_kernel", merge)
     scores = torch.empty(rows, 151936, dtype=torch.bfloat16, device="meta")

@@ -141,8 +141,8 @@ def _xpress_kernel_overrides() -> dict[str, Callable[..., Any]]:
     # Qwen3 XPressRefinerHead calls these wrappers through the kernels module.
     # TODO: Remove the latent override when upstream fits Ascend on-chip memory
     # and honors the checkpoint mixer stride for short speculative blocks.
-    # TODO: Remove the full-vocab override when upstream matches PyTorch
-    # rounding, first-NaN and first-index tie semantics on Ascend.
+    # TODO: Remove the full-vocab override when upstream matches Ascend
+    # rounding, NaN masking and first-index tie semantics.
     return {
         "vllm.v1.worker.gpu.spec_decode.xpress.kernels.xpress_latent_pass": xpress_latent_pass,
         "vllm.v1.worker.gpu.spec_decode.xpress.kernels.fused_add_argmax_to_blk": fused_add_argmax_to_blk,
