@@ -22,11 +22,6 @@ const rendering = await import(pathToFileURL(path.join(renderer, "src/lib/recipe
 const read = (file) => yaml.load(fs.readFileSync(file, "utf8"));
 const recipesDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const taxonomy = read(path.join(renderer, "taxonomy.yaml"));
-const strategies = Object.fromEntries(["strategies", "kv_store"].flatMap((dir) =>
-  fs.readdirSync(path.join(renderer, dir)).filter((file) => file.endsWith(".yaml")).map((file) => {
-    const strategy = read(path.join(renderer, dir, file));
-    return [strategy.name, strategy];
-  })));
 
 // Only the shared feature surface and the core variants the overlay extends.
 const core = {
@@ -45,6 +40,13 @@ const core = {
   },
   compatible_strategies: ["single_node_tp", "single_node_tep", "single_node_dep", "pd_cluster"],
 };
+
+const strategies = Object.fromEntries(core.compatible_strategies.map((id) => {
+  const file = path.join(renderer, "strategies", `${id}.yaml`);
+  const strategy = read(file);
+  assert.equal(strategy?.name, id, `Expected strategy ${id} in ${file}`);
+  return [id, strategy];
+}));
 
 const overlay = read(path.join(recipesDir, "overlays/Qwen/Qwen3.8-Flash-Next.yaml"));
 const { recipe, errors } = overlayMerge.applyOverlay(core, overlay,
