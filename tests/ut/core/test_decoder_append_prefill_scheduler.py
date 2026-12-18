@@ -7,6 +7,7 @@ These tests do not establish NPU or API support.
 """
 
 import time
+from array import array
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -203,7 +204,9 @@ def make_scheduler(cls):
         block_size=16,
         include_finished_set=True,
     )
-    empty_blocks = SimpleNamespace(get_block_ids=lambda: ([],), blocks=([],))
+    empty_blocks = SimpleNamespace(
+        get_block_ids=lambda *, packed=False: (array("i"),) if packed else ([],), blocks=([],)
+    )
     manager = scheduler.kv_cache_manager
     manager.get_blocks.return_value = empty_blocks
     manager.get_block_ids.return_value = ([],)
