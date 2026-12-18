@@ -10,6 +10,7 @@ from vllm_ascend.worker.v2.av_policy import Budget, DecodePolicy, Prices, joint_
 
 class Event:
     ready = False
+    time: float
 
     def record(self):
         self.ready = False
