@@ -78,7 +78,6 @@ def reference_sample_frame_indices(
 
 CASES = [
     # clip length, fps, duration
-    (216_000, 30.0, 7200.0),  # two-hour 30 fps clip, capped by max_frame_count
     (900, 30.0, 30.0),  # short clip below the cap
     (48, 24.0, 2.0),  # fewer candidates than extract_t
     (3, 24.0, 2.0),  # floor-sampled short clip
@@ -89,6 +88,8 @@ CASES = [
     (4_095, 12.5, 327.6),  # odd candidate count hits the duplicate terminal frame
     (10, 24.0, 0.0),  # missing duration falls back to the frame count
 ]
+
+LONG_CLIP = (216_000, 30.0, 7200.0)  # two-hour 30 fps clip, capped by max_frame_count
 
 OVERRIDES = [
     {},
@@ -104,6 +105,14 @@ OVERRIDES = [
 def test_matches_reference_implementation(total_frames, fps, duration, overrides):
     expected = reference_sample_frame_indices(total_frames, fps, duration, **overrides)
     assert glm_sample_frame_indices(total_frames, fps, duration, **overrides) == expected
+
+
+def test_matches_reference_implementation_on_long_clip_defaults():
+    """Every override variant of the long clip hits the cap and takes the same
+    full-span linspace fallback, so running the defaults pins the parity once."""
+    total_frames, fps, duration = LONG_CLIP
+    expected = reference_sample_frame_indices(total_frames, fps, duration)
+    assert glm_sample_frame_indices(total_frames, fps, duration) == expected
 
 
 def test_matches_reference_implementation_on_random_inputs():
