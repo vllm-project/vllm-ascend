@@ -41,7 +41,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.utils.import_utils import import_from_path
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import get_draft_phase
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseForCausalLM
 from vllm_ascend.utils import is_vl_model
 
@@ -98,7 +98,7 @@ def _install_fused_allreduce_norm_fallback() -> None:
                 sp_enabled = get_current_vllm_config().parallel_config.use_sequence_parallel_moe
             except AssertionError:
                 sp_enabled = False
-            if sp_enabled and not (_EXTRA_CTX.is_draft_model and is_vl_model()):
+            if sp_enabled and not (get_draft_phase() is not None and is_vl_model()):
                 padding = (-hidden_states.shape[0]) % get_tensor_model_parallel_world_size()
                 if padding:
                     hidden_states = torch.nn.functional.pad(

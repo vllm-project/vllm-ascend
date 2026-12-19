@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm_ascend.ascend_forward_context import DraftPhase, draft_forward_phase
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel import mla_cp
 from vllm_ascend.attention.context_parallel.mla_cp import (
@@ -84,15 +85,8 @@ def test_fia_workspace_is_owned_and_reused_by_selected_graph(draft, prefill):
             tensor.zero_()
 
     with (
-        patch.object(
-            mla_cp,
-            "_EXTRA_CTX",
-            SimpleNamespace(
-                capturing=True,
-                is_draft_model=draft,
-                is_draft_model_prefill=prefill,
-            ),
-        ),
+        draft_forward_phase(DraftPhase.PREFILL if prefill else DraftPhase.DECODE if draft else None),
+        patch.object(mla_cp, "_EXTRA_CTX", SimpleNamespace(capturing=True)),
         patch.object(updatable_graph, "_ACTIVE_GRAPH", SimpleNamespace(get=lambda: selected)),
         patch.object(
             mla_cp.torch_npu,
