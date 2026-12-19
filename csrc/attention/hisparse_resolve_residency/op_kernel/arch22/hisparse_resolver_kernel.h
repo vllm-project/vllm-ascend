@@ -884,26 +884,234 @@ public:
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
         bool hasCold = false;
-        for (int32_t col = 0; col < cols; ++col) {
-            int32_t hostPage = keys.GetValue(col), devicePage = residentValues.GetValue(col);
-            int64_t host = int64_t(hostPage) * 128;
-            if (hostPage <= 0 || host >= int64_t(d.geometry[3])) host = -128;
-            else if (host + 127 >= int64_t(d.geometry[3])) return false;
-            int64_t device = devicePage >= 0 && devicePage != int64_t(d.geometry[15])
-                ? int64_t(devicePage) * 128 : -128;
-            const bool cold = host >= 0 && device < 0;
-            if (cold && !allowMixed) return false;
-            hasCold |= cold;
-            if (allowMixed) coldPages.SetValue(col, cold ? 1.0f : 0.0f);
-            int64_t mapped = device < 0 ? -128 : int64_t(devicePage) * d.geometry[19];
-            if (device > INT32_MAX - 127 || mapped > INT32_MAX - 127) return false;
-            if (d.geometry[23] && mapped >= 0) {
-                if (mapped >= int64_t(d.geometry[23])) mapped = -128;
-                else if (mapped + 127 >= int64_t(d.geometry[23])) return false;
+        {
+            // Vectorized per-column page translation replacing the scalar
+            // walk (the scalar version dominated the resident fast path:
+            // ~10 GM/UB scalar ops per column * up to 2048 columns). Tiles of
+            // kResolverArch22Tile columns are translated with fp32-exact
+            // compare/select ops; partial tail tiles and out-of-int32-domain
+            // geometry keep the scalar walk so semantics stay bit-identical.
+            const int64_t gHostRows = d.geometry[3];
+            const int64_t gNullBlock = d.geometry[15];
+            const int64_t gAttStride = d.geometry[19];
+            const int64_t gAttCap = d.geometry[23];
+            const bool vecOk = gHostRows > 0 && gHostRows <= int64_t(INT32_MAX / 128) &&
+                               gAttStride >= 128 && gAttStride <= int64_t(INT32_MAX / 128) &&
+                               gAttCap >= 0 && gAttCap <= int64_t(INT32_MAX / 128) &&
+                               gNullBlock >= 0 && gNullBlock < (1 << 24);
+            if (vecOk) {
+                const int32_t hostRowsLim = int32_t(gHostRows);
+                const int32_t nullBlock = int32_t(gNullBlock);
+                const int32_t attStride = int32_t(gAttStride);
+                const int32_t attCap = int32_t(gAttCap);
+                // fp32-exact page-domain thresholds. All thresholds are
+                // <= 2^24 (attStride >= 128 keeps mapMaxPage <= 2^24), so
+                // int32->fp32 casts and compare results are exact for all
+                // live lanes.
+                const int32_t hostMapPage = (hostRowsLim + 127) / 128;   // page >= this: host = -128
+                const int32_t hostGuardPage = hostRowsLim / 128;         // page >= this && < hostMapPage: reject
+                const int32_t devMaxPage = (INT32_MAX - 127) / 128;      // page > this: reject
+                const int32_t mapMaxPage = (INT32_MAX - 127) / attStride;
+                const int32_t capMapPage = attCap > 0 ? (attCap + attStride - 1) / attStride : 0;
+                const int32_t capGuardPage = attCap > 0 ? (attCap - 127 + attStride - 1) / attStride : 0;
+                auto floats = order[5 * kTile].ReinterpretCast<float>();
+                auto lower = order[6 * kTile];
+                auto oneF = order[kTile].ReinterpretCast<float>();      // 1.0f (allowMixed)
+                auto zeroF = order[4 * kTile].ReinterpretCast<float>(); // 0.0f (allowMixed)
+                auto mCol = order[9 * kTile].ReinterpretCast<uint8_t>();
+                auto mTmp = order[9 * kTile + kTile / 4].ReinterpretCast<uint8_t>();
+                auto mTmp2 = order[9 * kTile + kTile / 2].ReinterpretCast<uint8_t>();
+                auto mCold = order[9 * kTile + 3 * kTile / 4].ReinterpretCast<uint8_t>();
+                if (allowMixed) {
+                    Duplicate(oneF, 1.0f, kTile);
+                    Duplicate(zeroF, 0.0f, kTile);
+                    PipeBarrier<PIPE_V>();
+                }
+                Duplicate(lower, int32_t(-128), kTile);
+                PipeBarrier<PIPE_V>();
+                Sync<HardEvent::MTE2_V>();
+                const int32_t nTiles = (cols + kTile - 1) / kTile;
+                for (int32_t t = 0; t < nTiles; ++t) {
+                    const int32_t base = t * kTile;
+                    if (cols - base < kTile) break;
+                    constexpr int32_t maskHalf = kTile / 16;
+                    // ---- host table: host = page*128, invalid -> -128 ----
+                    Cast(floats, keys[base], RoundMode::CAST_NONE, kTile);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(mCol, floats, 0.0f, CMPMODE::GT, kTile);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(mTmp, floats, float(hostMapPage), CMPMODE::LT, kTile);
+                    PipeBarrier<PIPE_V>();
+                    And(mCol.ReinterpretCast<uint16_t>(), mCol.ReinterpretCast<uint16_t>(),
+                        mTmp.ReinterpretCast<uint16_t>(), maskHalf);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(mTmp, floats, float(hostGuardPage), CMPMODE::GE, kTile);
+                    PipeBarrier<PIPE_V>();
+                    And(mTmp.ReinterpretCast<uint16_t>(), mTmp.ReinterpretCast<uint16_t>(),
+                        mCol.ReinterpretCast<uint16_t>(), maskHalf);
+                    PipeBarrier<PIPE_V>();
+                    Sync<HardEvent::V_S>();
+                    auto words = mTmp.ReinterpretCast<uint32_t>();
+                    for (int32_t word = 0; word < kTile / 32; ++word) {
+                        if (words.GetValue(word)) return false;
+                    }
+                    Sync<HardEvent::S_V>();
+                    Muls(keys[base], keys[base], int32_t(128), kTile);
+                    PipeBarrier<PIPE_V>();
+                    Select(keys[base].ReinterpretCast<float>(), mCol, keys[base].ReinterpretCast<float>(),
+                           lower.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, kTile);
+                    PipeBarrier<PIPE_V>();
+                    // ---- device table: device = page*128, invalid -> -128 ----
+                    Cast(floats, residentValues[base], RoundMode::CAST_NONE, kTile);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(mTmp2, floats, 0.0f, CMPMODE::GE, kTile);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(mTmp, floats, float(nullBlock), CMPMODE::NE, kTile);
+                    PipeBarrier<PIPE_V>();
+                    And(mTmp2.ReinterpretCast<uint16_t>(), mTmp2.ReinterpretCast<uint16_t>(),
+                        mTmp.ReinterpretCast<uint16_t>(), maskHalf);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(mTmp, floats, float(devMaxPage), CMPMODE::GT, kTile);
+                    PipeBarrier<PIPE_V>();
+                    And(mTmp.ReinterpretCast<uint16_t>(), mTmp.ReinterpretCast<uint16_t>(),
+                        mTmp2.ReinterpretCast<uint16_t>(), maskHalf);
+                    PipeBarrier<PIPE_V>();
+                    Sync<HardEvent::V_S>();
+                    words = mTmp.ReinterpretCast<uint32_t>();
+                    for (int32_t word = 0; word < kTile / 32; ++word) {
+                        if (words.GetValue(word)) return false;
+                    }
+                    Sync<HardEvent::S_V>();
+                    // mapped = page*attStride. The scalar walk rejects any
+                    // device-valid column whose mapped exceeds int32 - 127
+                    // BEFORE the capacity clamp, so keep that reject for all
+                    // attCap values (large attentionBlockStride configs fall
+                    // back to the full resolver exactly like before).
+                    CompareScalar(mTmp, floats, float(mapMaxPage), CMPMODE::GT, kTile);
+                    PipeBarrier<PIPE_V>();
+                    And(mTmp.ReinterpretCast<uint16_t>(), mTmp.ReinterpretCast<uint16_t>(),
+                        mTmp2.ReinterpretCast<uint16_t>(), maskHalf);
+                    PipeBarrier<PIPE_V>();
+                    Sync<HardEvent::V_S>();
+                    words = mTmp.ReinterpretCast<uint32_t>();
+                    for (int32_t word = 0; word < kTile / 32; ++word) {
+                        if (words.GetValue(word)) return false;
+                    }
+                    Sync<HardEvent::S_V>();
+                    // Compact-capacity clamp mirrors the scalar walk:
+                    // page >= capMapPage -> -128, the guard band
+                    // [capGuardPage, capMapPage) rejects.
+                    Muls(mappedTable[base], residentValues[base], attStride, kTile);
+                    PipeBarrier<PIPE_V>();
+                    if (attCap > 0) {
+                        CompareScalar(mTmp, floats, float(capMapPage), CMPMODE::LT, kTile);
+                        PipeBarrier<PIPE_V>();
+                        And(mTmp.ReinterpretCast<uint16_t>(), mTmp.ReinterpretCast<uint16_t>(),
+                            mTmp2.ReinterpretCast<uint16_t>(), maskHalf);
+                        PipeBarrier<PIPE_V>();
+                        CompareScalar(mCold, floats, float(capGuardPage), CMPMODE::GE, kTile);
+                        PipeBarrier<PIPE_V>();
+                        And(mCold.ReinterpretCast<uint16_t>(), mCold.ReinterpretCast<uint16_t>(),
+                            mTmp.ReinterpretCast<uint16_t>(), maskHalf);
+                        PipeBarrier<PIPE_V>();
+                        Sync<HardEvent::V_S>();
+                        words = mCold.ReinterpretCast<uint32_t>();
+                        for (int32_t word = 0; word < kTile / 32; ++word) {
+                            if (words.GetValue(word)) return false;
+                        }
+                        Sync<HardEvent::S_V>();
+                        CompareScalar(mTmp, floats, float(capMapPage), CMPMODE::GE, kTile);
+                        PipeBarrier<PIPE_V>();
+                        And(mTmp.ReinterpretCast<uint16_t>(), mTmp.ReinterpretCast<uint16_t>(),
+                            mTmp2.ReinterpretCast<uint16_t>(), maskHalf);
+                        PipeBarrier<PIPE_V>();
+                        Select(mappedTable[base].ReinterpretCast<float>(), mTmp,
+                               lower.ReinterpretCast<float>(),
+                               mappedTable[base].ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, kTile);
+                        PipeBarrier<PIPE_V>();
+                    }
+                    Select(mappedTable[base].ReinterpretCast<float>(), mTmp2,
+                           mappedTable[base].ReinterpretCast<float>(),
+                           lower.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, kTile);
+                    PipeBarrier<PIPE_V>();
+                    Muls(residentValues[base], residentValues[base], int32_t(128), kTile);
+                    PipeBarrier<PIPE_V>();
+                    Select(residentValues[base].ReinterpretCast<float>(), mTmp2,
+                           residentValues[base].ReinterpretCast<float>(),
+                           lower.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, kTile);
+                    PipeBarrier<PIPE_V>();
+                    // ---- cold = host valid && device invalid ----
+                    Not(mTmp.ReinterpretCast<uint16_t>(), mTmp2.ReinterpretCast<uint16_t>(), maskHalf);
+                    PipeBarrier<PIPE_V>();
+                    And(mCold.ReinterpretCast<uint16_t>(), mTmp.ReinterpretCast<uint16_t>(),
+                        mCol.ReinterpretCast<uint16_t>(), maskHalf);
+                    PipeBarrier<PIPE_V>();
+                    Sync<HardEvent::V_S>();
+                    bool tileCold = false;
+                    words = mCold.ReinterpretCast<uint32_t>();
+                    for (int32_t word = 0; word < kTile / 32; ++word) {
+                        if (words.GetValue(word)) { tileCold = true; break; }
+                    }
+                    Sync<HardEvent::S_V>();
+                    if (allowMixed) {
+                        hasCold |= tileCold;
+                        Select(coldPages[base], mCold, oneF, zeroF,
+                               SELMODE::VSEL_TENSOR_TENSOR_MODE, kTile);
+                        PipeBarrier<PIPE_V>();
+                    } else if (tileCold) {
+                        return false;
+                    }
+                }
+                // Scalar tail for the partial final tile (identical walk).
+                const int32_t tailStart = (cols / kTile) * kTile;
+                Sync<HardEvent::V_S>();
+                for (int32_t col = tailStart; col < cols; ++col) {
+                    const int32_t hostPage = keys.GetValue(col);
+                    const int32_t devicePage = residentValues.GetValue(col);
+                    int64_t host = int64_t(hostPage) * 128;
+                    if (hostPage <= 0 || host >= int64_t(hostRowsLim)) host = -128;
+                    else if (host + 127 >= int64_t(hostRowsLim)) return false;
+                    int64_t device = devicePage >= 0 && devicePage != int64_t(nullBlock)
+                        ? int64_t(devicePage) * 128 : -128;
+                    const bool cold = host >= 0 && device < 0;
+                    if (cold && !allowMixed) return false;
+                    hasCold |= cold;
+                    if (allowMixed) coldPages.SetValue(col, cold ? 1.0f : 0.0f);
+                    int64_t mapped = device < 0 ? -128 : int64_t(devicePage) * int64_t(attStride);
+                    if (device > INT32_MAX - 127 || mapped > INT32_MAX - 127) return false;
+                    if (attCap && mapped >= 0) {
+                        if (mapped >= int64_t(attCap)) mapped = -128;
+                        else if (mapped + 127 >= int64_t(attCap)) return false;
+                    }
+                    keys.SetValue(col, int32_t(host));
+                    residentValues.SetValue(col, int32_t(device));
+                    mappedTable.SetValue(col, int32_t(mapped));
+                }
+            } else {
+                // Out-of-int32-domain geometry: keep the exact scalar walk.
+                for (int32_t col = 0; col < cols; ++col) {
+                    const int32_t hostPage = keys.GetValue(col);
+                    const int32_t devicePage = residentValues.GetValue(col);
+                    int64_t host = int64_t(hostPage) * 128;
+                    if (hostPage <= 0 || host >= d.geometry[3]) host = -128;
+                    else if (host + 127 >= d.geometry[3]) return false;
+                    int64_t device = devicePage >= 0 && devicePage != d.geometry[15]
+                        ? int64_t(devicePage) * 128 : -128;
+                    const bool cold = host >= 0 && device < 0;
+                    if (cold && !allowMixed) return false;
+                    hasCold |= cold;
+                    if (allowMixed) coldPages.SetValue(col, cold ? 1.0f : 0.0f);
+                    int64_t mapped = device < 0 ? -128 : int64_t(devicePage) * d.geometry[19];
+                    if (device > INT32_MAX - 127 || mapped > INT32_MAX - 127) return false;
+                    if (d.geometry[23] && mapped >= 0) {
+                        if (mapped >= int64_t(d.geometry[23])) mapped = -128;
+                        else if (mapped + 127 >= int64_t(d.geometry[23])) return false;
+                    }
+                    keys.SetValue(col, int32_t(host));
+                    residentValues.SetValue(col, int32_t(device));
+                    mappedTable.SetValue(col, int32_t(mapped));
+                }
             }
-            keys.SetValue(col, int32_t(host));
-            residentValues.SetValue(col, int32_t(device));
-            mappedTable.SetValue(col, int32_t(mapped));
         }
         auto token = order;
         auto safe = order[kTile];
