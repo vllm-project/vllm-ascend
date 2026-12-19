@@ -12,7 +12,7 @@ RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _gdn_recoverssm_verify_kernel(
     A_log_ptr,
     a_ptr,
@@ -26,6 +26,12 @@ def _gdn_recoverssm_verify_kernel(
     query_start_loc_ptr,
     state_indices_ptr,
     out_ptr,
+    z_ptr,
+    norm_weight_ptr,
+    norm_eps,
+    tokens,
+    stride_z_token: tl.constexpr,
+    SILU_GATE: tl.constexpr,
     null_block_id,
     scale,
     softplus_beta,
@@ -72,6 +78,13 @@ def _gdn_recoverssm_verify_kernel(
 
     bos = tl.load(query_start_loc_ptr + pid_b * stride_query_start_loc).to(tl.int64)
     eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(tl.int64)
+    if z_ptr is not None:
+        # The last request owns the unused graph tail. Do this before the
+        # empty-request return: padded requests can have equal boundaries.
+        if pid_b == tl.num_programs(2) - 1:
+            channels = tl.arange(0, BV)
+            for padded in range(tl.maximum(eos, 0), tokens):
+                tl.store(out_ptr + padded * stride_out_token + pid_h * stride_out_head + channels, 0.0)
     if bos == eos:
         return
     query_len = eos - bos
@@ -157,6 +170,17 @@ def _gdn_recoverssm_verify_kernel(
         # GDN output consumes the updated state, including for the last token.
         state = decayed_state + correction[:, None] * normalized_k[None, :]
         out = tl.sum(state * q[None, :], axis=1)
+        if z_ptr is not None:
+            # One program owns a whole V head. Match the BF16 boundary
+            # between recurrent attention and the original gated RMSNorm.
+            rounded = out.to(tl.bfloat16).to(tl.float32)
+            inv_rms = 1.0 / tl.sqrt(tl.sum(rounded * rounded, axis=0) / V + norm_eps)
+            weight = tl.load(norm_weight_ptr + offs_v).to(tl.float32)
+            z = tl.load(z_ptr + token * stride_z_token + pid_h * V + offs_v).to(tl.float32)
+            gate = tl.sigmoid(z)
+            if SILU_GATE:
+                gate = z * gate
+            out = rounded * inv_rms * weight * gate
         tl.store(out_ptr + token * stride_out_token + pid_h * stride_out_head + offs_v, out, mask_v)
 
         record_ptr = (
@@ -203,11 +227,16 @@ def gdn_recoverssm_verify(
     softplus_threshold: float = 20.0,
     use_qk_l2norm_in_kernel: bool = True,
     out: torch.Tensor | None = None,
+    z: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-6,
+    activation: str = "silu",
 ) -> torch.Tensor:
     """Return GDN outputs and compact records, leaving the checkpoint intact.
 
     Q/K use shape ``[1, T, HK, K]``; V uses ``[1, T, HV, V]``;
-    A/B use ``[T, HV]`` or ``[1, T, HV]``.
+    A/B use ``[T, HV]`` or ``[1, T, HV]``. With Z, one program normalizes
+    and gates a full V head and zeros any extra output rows for graph replay.
     """
     if q.ndim != 4 or q.shape[0] != 1 or k.shape != q.shape:
         raise ValueError("GDN RecoverSSM Q/K must have matching [1,T,HK,K] shapes")
@@ -260,14 +289,42 @@ def gdn_recoverssm_verify(
         out = torch.empty_like(v, memory_format=torch.contiguous_format)
     elif out.device != q.device:
         raise ValueError("GDN RecoverSSM output must share the input device")
-    if out.shape != v.shape or out.stride()[2:] != (dv, 1):
+    if (
+        out.ndim != 4
+        or out.shape[0] != 1
+        or out.shape[2:] != (hv, dv)
+        or out.shape[1] < tokens
+        or (z is None and out.shape != v.shape)
+        or out.stride()[2:] != (dv, 1)
+    ):
         raise ValueError("GDN RecoverSSM output shape or layout is incompatible")
+    if z is not None:
+        if (
+            dv != RECOVERSSM_VALUE_TILE_LARGE
+            or v.dtype != torch.bfloat16
+            or out.dtype != v.dtype
+            or not out.is_contiguous()
+            or z.dtype != v.dtype
+            or z.shape != v.shape[1:]
+            or z.stride()[1:] != (dv, 1)
+            or z.device != v.device
+            or norm_weight is None
+            or norm_weight.shape != (dv,)
+            or not norm_weight.is_contiguous()
+            or norm_weight.device != v.device
+            or activation not in ("silu", "swish", "sigmoid")
+        ):
+            raise ValueError("Fused GDN gated RMSNorm requires full 128-channel BF16 heads and matching Z/weight")
+    if z is not None and not tokens:
+        return out.zero_()
     if rows and tokens:
         block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE)
         # Larger A5 tiles reduce repeated K-side loads when the remaining grid
         # still has enough programs to keep the device occupied.
         is_a5 = is_950()
-        if is_a5 and block_v < RECOVERSSM_VALUE_TILE_LARGE and rows * hv >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS:
+        if z is not None:
+            block_v = dv
+        elif is_a5 and block_v < RECOVERSSM_VALUE_TILE_LARGE and rows * hv >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS:
             block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE_LARGE)
         grid = (triton.cdiv(dv, block_v), hv, rows)
         _gdn_recoverssm_verify_kernel[grid](
@@ -284,6 +341,12 @@ def gdn_recoverssm_verify(
             query_start_loc_ptr=query_start_loc,
             state_indices_ptr=state_indices,
             out_ptr=out,
+            z_ptr=z,
+            norm_weight_ptr=norm_weight,
+            norm_eps=norm_eps,
+            tokens=out.shape[1],
+            stride_z_token=z.stride(0) if z is not None else 0,
+            SILU_GATE=activation in ("silu", "swish"),
             null_block_id=0,
             scale=scale,
             softplus_beta=softplus_beta,
