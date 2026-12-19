@@ -1278,6 +1278,14 @@ class NPUWorker(GPUWorker):
                     )
                 finally:
                     self.model_runner.max_num_tokens = original_max_num_tokens
+                    # Upstream warmup_kernels disables the KV connector before the
+                    # dummy forwards and only re-enables it on the normal path.
+                    # If the warmup is skipped after an OOM, workers would return
+                    # no handshake metadata and the first request would fail in
+                    # the scheduler; restore the connector here as well.
+                    kv_connector = getattr(self.model_runner, "kv_connector", None)
+                    if kv_connector is not None and hasattr(kv_connector, "set_disabled"):
+                        kv_connector.set_disabled(False)
                     # A device fault inside the warmup leaves the ACL context
                     # unusable, and the release below then raises and hides the
                     # traceback that aborted startup. Cleanup must never mask the
