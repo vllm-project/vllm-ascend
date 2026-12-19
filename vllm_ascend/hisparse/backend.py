@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
+    from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
     from vllm_ascend.hisparse.host_pool import MappedHostTensor
 
 
@@ -44,8 +45,36 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
         max_union_rows=runtime.max_union_rows,
         device=runtime.device,
         max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
-        overlap=getattr(runtime.index_group, "_ascend_c8_plan", False),
+        overlap=getattr(runtime, "_ascend_c8_cache", None) is not None,
     )
+
+
+def _bind_overlap_host_cache(runtime: HiSparseRuntime, ops: HiSparseNPUOps) -> None:
+    """Only a fully bound group may publish the leader's refill plan."""
+    group = runtime.index_group
+    leader_ops = ops if runtime is group.leader else group.leader.cache_ops
+    if runtime is not group.leader and leader_ops.overlap_host_cache is None:
+        return
+    cache = getattr(runtime, "_ascend_c8_cache", None)
+    assert ops.workspace is not None
+    if (
+        cache is not None
+        and ops.attention_capacity >= ops.workspace.max_topk
+        and not (group.followers and cache.draft_layer)
+    ):
+        host = runtime.host_cache.unsqueeze(1)
+        try:
+            ops.overlap_host_cache = torch.ops._C_ascend.hisparse_mapped_host_view(
+                host, ops.host_mapping.address_of(host)
+            )
+            return
+        except (AttributeError, NotImplementedError, ValueError):
+            pass  # This binding cannot expose a mapped view.
+        except RuntimeError as exc:
+            if not str(exc).startswith("HiSparse requires a registered contiguous host cache"):
+                raise
+    # Bindings are leader-first. A failed follower disables only this generation.
+    leader_ops.overlap_host_cache = None
 
 
 def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -188,6 +217,8 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
         )
+        if attention_capacity:
+            _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
         return ops
