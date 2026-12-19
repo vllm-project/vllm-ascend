@@ -2,6 +2,8 @@ from importlib import import_module
 
 from vllm import ModelRegistry
 
+from vllm_ascend.models.deepseek_v41 import supports_input_embedding_host_vmm as supports_input_embedding_host_vmm
+
 # Keep scheduler-side layout selection independent of the model's device code.
 _KV_TRANSFER_ADAPTERS = {
     "MiniMaxM3SparseForCausalLM": ".minimax_m3.fp8_wire_cache",
