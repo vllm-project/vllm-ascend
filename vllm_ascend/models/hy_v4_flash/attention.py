@@ -184,6 +184,7 @@ class FlashIndexPool(nn.Module):
         group_map=None,
         history_context_key=None,
         normalization=None,
+        decode_factor_cache=None,
     ):
         if (
             eager_prefill
@@ -243,39 +244,33 @@ class FlashIndexPool(nn.Module):
             weight, multiplier = normalization
             vectors = ((vectors * multiplier[:, None]) * weight).bfloat16()
         decode = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
-        inverse = self._decode_inverse_frequency if decode else None
-        if inverse is None:
-            inverse = self.theta ** (
-                -torch.arange(0, self.rope_dim, 2, device=vectors.device, dtype=torch.float32) / self.rope_dim
+        factors = None
+        if decode_factor_cache is not None:
+            cache, selection = decode_factor_cache
+            # Geometry is local to this forward and stream. K positions also depend on the request tile.
+            key = (
+                "indexer_rope",
+                selection,
+                self.theta,
+                self.rope_dim,
+                tuple(self.sections or ()),
+                self.interleaved,
+                self.ratio,
+                positions.shape,
+                vectors.ndim,
             )
-            if decode:
-                self._decode_inverse_frequency = inverse
-        phase = positions.float().unsqueeze(-1) * inverse
-        if positions.ndim == 2:
-            if self.interleaved and decode:
-                axis = self._decode_rope_axis
-                if axis is None:
-                    dims = torch.arange(self.rope_dim // 2, device=vectors.device)
-                    axis = torch.zeros_like(dims)
-                    axis = torch.where((dims % 3 == 1) & (dims < 3 * self.sections[1]), 1, axis)
-                    axis = torch.where((dims % 3 == 2) & (dims < 3 * self.sections[2]), 2, axis)
-                    self._decode_rope_axis = axis
-                phase = torch.gather(phase, 0, axis.view(1, 1, -1).expand(1, phase.shape[1], -1)).squeeze(0)
-            elif self.interleaved:
-                from vllm.model_executor.layers.rotary_embedding.mrope import (
-                    apply_interleaved_rope,
-                )
-
-                phase = apply_interleaved_rope(phase, self.sections)
-            else:
-                parts = phase.split(self.sections, dim=-1)
-                phase = torch.cat([part[axis] for axis, part in enumerate(parts)], dim=-1)
-        if vectors.ndim == 3:
-            phase = phase.unsqueeze(1)
+            factor_table = cache.get("indexer_factors", cache)
+            factors = factor_table.get(key)
+            if factors is not None:
+                logger.info_once("HY4 indexer factors reused")
+        if factors is None:
+            factors = self._position_factors(positions, vectors.ndim == 3, decode)
+            if decode_factor_cache is not None:
+                factor_table[key] = factors
+        cos, sin = factors
         nope, rotary = vectors.split((INDEX_DIM - self.rope_dim, self.rope_dim), dim=-1)
         rotary_fp32 = rotary.float()
         even, odd = rotary_fp32[..., ::2], rotary_fp32[..., 1::2]
-        cos, sin = phase.cos(), phase.sin()
         if (
             is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
             and vectors.device.type == "npu"
@@ -298,6 +293,38 @@ class FlashIndexPool(nn.Module):
             ),
             dim=-1,
         )
+
+    def _position_factors(self, positions, head_axis, decode):
+        inverse = self._decode_inverse_frequency if decode else None
+        if inverse is None:
+            inverse = self.theta ** (
+                -torch.arange(0, self.rope_dim, 2, device=positions.device, dtype=torch.float32) / self.rope_dim
+            )
+            if decode:
+                self._decode_inverse_frequency = inverse
+        phase = positions.float().unsqueeze(-1) * inverse
+        if positions.ndim == 2:
+            if self.interleaved and decode:
+                axis = self._decode_rope_axis
+                if axis is None:
+                    dims = torch.arange(self.rope_dim // 2, device=positions.device)
+                    axis = torch.zeros_like(dims)
+                    axis = torch.where((dims % 3 == 1) & (dims < 3 * self.sections[1]), 1, axis)
+                    axis = torch.where((dims % 3 == 2) & (dims < 3 * self.sections[2]), 2, axis)
+                    self._decode_rope_axis = axis
+                phase = torch.gather(phase, 0, axis.view(1, 1, -1).expand(1, phase.shape[1], -1)).squeeze(0)
+            elif self.interleaved:
+                from vllm.model_executor.layers.rotary_embedding.mrope import (
+                    apply_interleaved_rope,
+                )
+
+                phase = apply_interleaved_rope(phase, self.sections)
+            else:
+                parts = phase.split(self.sections, dim=-1)
+                phase = torch.cat([part[axis] for axis, part in enumerate(parts)], dim=-1)
+        if head_axis:
+            phase = phase.unsqueeze(1)
+        return phase.cos(), phase.sin()
 
     def _encode_fp8(self, vectors, *, full_graph, output_dtype=torch.float32):
         if is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name)):
@@ -338,10 +365,15 @@ class FlashIndexPool(nn.Module):
         shared_positions=None,
         output_dtype=torch.float32,
         projected=None,
+        decode_factor_cache=None,
     ):
         query, weight = self.project_queries(hidden, q_c) if projected is None else projected
         rotated = self.rotate(
-            query, positions, shared_positions=shared_positions, eager_prefill=shared_positions is not None
+            query,
+            positions,
+            shared_positions=shared_positions,
+            eager_prefill=shared_positions is not None,
+            decode_factor_cache=decode_factor_cache,
         )
         return self._encode_fp8(rotated, full_graph=full_graph, output_dtype=output_dtype), weight
 
@@ -356,6 +388,7 @@ class FlashIndexPool(nn.Module):
         position_start=0,
         group_map=None,
         history_context_key=None,
+        decode_factor_cache=None,
     ):
         groups = raw.shape[0] // self.ratio
         raw = raw[: groups * self.ratio].reshape(groups, self.ratio, INDEX_DIM)
@@ -414,6 +447,7 @@ class FlashIndexPool(nn.Module):
             shared_positions=shared_positions,
             position_start=position_start,
             position_step=self.ratio,
+            decode_factor_cache=decode_factor_cache,
             history_context_key=history_context_key,
             normalization=normalization,
         )
