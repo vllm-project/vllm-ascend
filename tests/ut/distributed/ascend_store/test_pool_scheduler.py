@@ -642,40 +642,6 @@ class TestKVPoolScheduler(unittest.TestCase):
         )
         self.assertEqual(scheduler.swa_group_ids, set())
 
-    def test_mooncake_scheduler_keys_require_explicit_producer_opt_in(self):
-        for role, flag, enabled in (
-            ("kv_producer", None, False),
-            ("kv_producer", False, False),
-            ("kv_consumer", True, False),
-            ("kv_both", True, False),
-            ("kv_producer", True, True),
-        ):
-            with self.subTest(role=role, flag=flag):
-                extra = {"backend": "mooncake", "use_layerwise": True}
-                if flag is not None:
-                    extra["use_scheduler_lookup"] = flag
-                config = self._make_config(kv_role=role, extra_config=extra)
-                config.parallel_config.tensor_parallel_size = 2
-                config.model_config.get_total_num_kv_heads.return_value = 2
-                scheduler = create_kv_pool_scheduler(
-                    config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
-                )
-                self.assertEqual(scheduler.use_mooncake_scheduler_lookup, enabled)
-                self.assertFalse(scheduler.use_scheduler_lookup)
-                if not enabled:
-                    continue
-                store = scheduler.store_scheduler
-                store.batch_is_readable.return_value = [True, True, True, False, True, True]
-                request = MagicMock(
-                    request_id="r1", block_hashes=[b"h0", b"h1", b"h2"], prompt_token_ids=list(range(48)), num_tokens=48
-                )
-                self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (16, False))
-                store.batch_is_readable.assert_called_once()
-                self.assertEqual(
-                    scheduler.load_specs["r1"].scheduler_block_keys,
-                    (("llama-7b@6830@0",), ("llama-7b@6830@1",)),
-                )
-
     def test_mooncake_next_chunk_skips_only_complete_pool_hits(self):
         config = self._make_config(extra_config={"backend": "mooncake", "use_layerwise": True})
         scheduler = create_kv_pool_scheduler(

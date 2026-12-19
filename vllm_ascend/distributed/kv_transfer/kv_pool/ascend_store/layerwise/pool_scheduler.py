@@ -78,9 +78,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             and self.kvpp_size == 1
             and not self.dspark_draft_only_group_ids
         )
-        self.use_mooncake_scheduler_lookup = (
-            self._single_group_mooncake_producer and extra_config.get("use_scheduler_lookup") is True
-        )
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
                 vllm_config=vllm_config,
@@ -115,9 +112,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self._read_lease_worker_count = parallel_config.world_size
         # event_id -> (leased keys, remaining worker completions, local expiry on the monotonic clock).
         self._scheduler_read_leases: dict[int, tuple[list[str], int, float]] = {}
-        if self.use_mooncake_scheduler_lookup:
-            logger.info("Mooncake scheduler resolves block keys. Workers acquire native read sessions.")
-        elif extra_config.get("use_scheduler_lookup") is True:
+        if extra_config.get("use_scheduler_lookup") is True:
             logger.info(
                 "AscendStore layerwise read leases are acquired by the %s.",
                 "scheduler when possible" if self.use_scheduler_lookup else "worker",
@@ -334,10 +329,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             token_len = self._floor_to_cache_transfer_granularity(max(prompt_token_len, 0))
             if token_len < self.cache_transfer_granularity:
                 return None
-            if getattr(self, "use_mooncake_scheduler_lookup", False):
-                columns: list[tuple[str, ...]] = []
-                hit = self._lookup_block_key_contiguous(request, token_len, num_computed_tokens, columns)
-                return StoreLookupResult(hit, scheduler_block_keys=tuple(columns))
             return StoreLookupResult(self._get_block_key_layerwise_hit_tokens(request, token_len, num_computed_tokens))
 
         if self.use_layerwise_transfer:
@@ -429,7 +420,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         token_len: int,
         group_block_sizes: Sequence[int],
         skip_tokens: int,
-        hit_columns: list[tuple[str, ...]] | None = None,
     ) -> list[tuple[int, int, int]]:
         """Contiguous hit scan shared by both layerwise data planes.
 
@@ -470,9 +460,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 else:
                     break
 
-            if hit_columns is not None and num_hit_blocks:
-                # Share exactly the successful prefix of this request, never cache across requests.
-                hit_columns.extend(zip(*keys_by_block[:num_hit_blocks], strict=True))
             results.append(
                 (
                     (query_start_block + num_hit_blocks) * effective_block_size,
@@ -521,13 +508,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         request: "Request",
         token_len: int,
         num_computed_tokens: int,
-        hit_columns: list[tuple[str, ...]] | None = None,
     ) -> int:
         # The block-key plane stores one hash-addressed object per block and
         # keeps no per-group local-prefix state: scan the first group only,
         # with nothing to skip.
         del num_computed_tokens
-        results = self._query_contiguous_group_hits(request, token_len, [self._block_size], 0, hit_columns)
+        results = self._query_contiguous_group_hits(request, token_len, [self._block_size], 0)
         if not results:
             return 0
         hit_tokens, num_hit_blocks, num_probed_blocks = results[0]
