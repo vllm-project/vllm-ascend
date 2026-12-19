@@ -1950,7 +1950,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
         Use the same tenant and master endpoint on P and D. Create the SSD directory on each host and ensure it is writable. Confirm the installed backend assigns distinct worker storage paths; otherwise provide distinct paths per worker. Independent services with overlapping global ranks must not claim the same storage root. DRAM registration, local buffers and SSD capacity are per client/rank budgets, not a total-node memory cap.
 
-        Start one master before starting vLLM. These offload-on-eviction settings follow the [SSD backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-5-mooncakestore-ssd-offload-embedded-real-client-mode); verify flag support in the installed master:
+        Start one master before starting vLLM. These offload-on-eviction settings follow the [SSD backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-5-mooncake-store-ssd-offload-embedded-real-client-mode); verify flag support in the installed master:
 
         ```shell
         mooncake_master \
