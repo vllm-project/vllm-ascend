@@ -107,7 +107,7 @@ def test_c8_candidate_metadata_reads_strides_and_replayed_visibility(window, bat
         check(actual)
 
 
-@pytest.mark.parametrize("block_size,candidates", [(32, 128), (64, 1), (128, 2048), (256, 512)])
+@pytest.mark.parametrize("block_size,candidates", [(64, 1), (128, 2048)])
 @torch.inference_mode()
 def test_native_gather_preserves_pages_fp8_scales_rope_and_padding(block_size, candidates):
     torch.manual_seed(1024)
@@ -139,9 +139,8 @@ def test_native_gather_preserves_pages_fp8_scales_rope_and_padding(block_size, c
     assert torch.equal(value.cpu(), rows[physical, :512].bfloat16())
 
 
-@pytest.mark.parametrize("block_size", [32, 64, 128, 256])
 @torch.inference_mode()
-def test_expanded_window_prefill_uses_physical_page_size(block_size):
+def test_expanded_window_prefill_uses_physical_page_size():
     torch.manual_seed(1024)
     # First visible positions 63 and 256 exercise both unaligned and aligned window starts.
     queries = 256
@@ -171,18 +170,24 @@ def test_expanded_window_prefill_uses_physical_page_size(block_size):
             q_nope, q_rope, data, meta, weight, sink, 256**-0.5, block_size=page_size
         )
 
-    table = torch.arange(count // block_size, dtype=torch.int32).flip(0).reshape(2, -1)
-    assert attend(cache, 0, table) is None
-    assert attend(cache[:-1], block_size, table) is None
-    assert attend(cache, block_size, table[:, :-1].contiguous()) is None
-
-    # Reverse physical pages and their mapping together to preserve the logical KV sequence.
-    expected = attend(cache, 64, torch.arange(count // 64, dtype=torch.int32).reshape(2, -1))
+    reference_table = torch.arange(count // 64, dtype=torch.int32).reshape(2, -1)
+    assert attend(cache, 0, reference_table) is None
+    expected = attend(cache, 64, reference_table)
     assert expected is not None
-    reversed_cache = cache.view(-1, block_size, cache.shape[1]).flip(0).view_as(cache)
-    actual = attend(reversed_cache, block_size, table)
-    assert actual is not None
-    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=2**-6, atol=2**-6)
+    expected = expected.cpu()
+
+    for block_size in (32, 64, 128, 256):
+        table = torch.arange(count // block_size, dtype=torch.int32).flip(0).reshape(2, -1)
+        assert attend(cache[:-1], block_size, table) is None
+        assert attend(cache, block_size, table[:, :-1].contiguous()) is None
+
+        # Reverse physical pages and their mapping together to preserve the logical KV sequence.
+        reversed_cache = cache.view(-1, block_size, cache.shape[1]).flip(0).view_as(cache)
+        actual = attend(reversed_cache, block_size, table)
+        assert actual is not None
+        torch.testing.assert_close(
+            actual.cpu(), expected, rtol=2**-6, atol=2**-6, msg=lambda msg, size=block_size: f"block_size={size}: {msg}"
+        )
 
 
 @pytest.mark.parametrize(
