@@ -54,12 +54,31 @@ __all__ = [
     "WeightSwitchRepeatSpec",
     "WeightSwitchMixin",
     "WeightSwitchState",
+    "clone_expert_weights",
     "require_mx_weight_format",
 ]
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
     from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+
+
+def clone_expert_weights(layer: torch.nn.Module, tensor: torch.Tensor, *, fp32: bool = False) -> list[torch.Tensor]:
+    """Keep a fixed kernel list width without allocating inactive cross-layer slots."""
+    width = tensor.shape[0]
+    # Never infer padding from a short slot dictionary. Other backends can
+    # append shared experts, which must retain their own storage.
+    routed = getattr(layer, "routed_experts", layer)
+    padding = getattr(routed, "_cross_layer_padding", 0)
+    active = width - padding
+    if padding and (active <= 0 or len(routed._static_logical_to_local_slot) != active):
+        raise ValueError("Cross-layer EPLB weight tensor does not match its active slots")
+    # Unbind before slicing so FRACTAL_NZ weights use the standard clone path.
+    weights = [weight.clone() for weight in tensor.data.unbind(dim=0)[:active]]
+    if fp32:
+        weights = [weight.to(torch.float32) for weight in weights]
+    # Padding is never routed. Operators still expect valid read-only pointers.
+    return weights + [weights[0]] * padding if padding else weights
 
 
 def get_moe_num_logical_experts(
