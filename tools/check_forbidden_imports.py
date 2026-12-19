@@ -43,6 +43,9 @@ CHECK_IMPORTS = {
             "vllm_ascend/distributed/kv_transfer/kv_pool/cpu_offload/metadata.py",
             "vllm_ascend/distributed/weight_transfer/npu_ipc_engine.py",
             "tests/ut/distributed/test_hccl_weight_transfer.py",
+            # The deferred-restore patch extends a Core dataclass that is sent
+            # to the worker process, so the test round-trips it through pickle.
+            "tests/ut/patch/platform/test_patch_hisparse_deferred_restore.py",
         },
     ),
     "re": ForbiddenImport(
