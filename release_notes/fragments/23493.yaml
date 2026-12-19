@@ -1,0 +1,10 @@
+pr: 23493
+entries:
+  - category: documentation
+    text: >-
+      Fixed the Qwen3.8-Flash-Next tutorial A2 image tag: the A2 sections exported
+      a non-existent "<version>-a2" tag; they now use the bare "<version>" tag that
+      is published on quay.io (only A3/A5 carry a suffix). Added a note on the
+      one-off first-request JIT compile latency (~45s on a cold Triton cache) and
+      how to avoid it by persisting the Triton/torch.compile caches or warming up
+      after startup.
