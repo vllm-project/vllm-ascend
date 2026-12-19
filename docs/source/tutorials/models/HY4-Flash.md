@@ -36,7 +36,7 @@ Download the complete checkpoint to a local directory on each deployment host. I
 
 Prepare the NPU interconnect by following [Verify inter-node connectivity](../features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment).
 
-For PD disaggregation, prepare the UB endpoint configuration directory used by `ascend_local_comm_res_path`. Set `UB_ENDPOINTS_PATH` to that directory in both role scripts.
+For PD disaggregation, use HIXL 9.1.0 or later so that UB endpoints are discovered automatically. Set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in both role scripts; no per-NPU endpoint directory is required.
 
 ## 4 Installation
 
@@ -152,9 +152,9 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 
 === "950DT products"
 
-    Set `MODEL_PATH`, `VLLM_PATH`, `VLLM_ASCEND_PATH`, and `UB_ENDPOINTS_PATH` for the serving environment.
+    Set `MODEL_PATH`, `VLLM_PATH`, and `VLLM_ASCEND_PATH` for the serving environment.
 
-    The following configuration uses eight NPUs on one host. Prefill and Decode each run four DP ranks with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2`, and the MindIE Motor coordinator serves the OpenAI-compatible endpoint on port `8000`.
+    The following configuration uses eight NPUs on one host. Prefill and Decode each run four DP ranks with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2`, and the MindIE Motor coordinator serves the OpenAI-compatible endpoint on port `8000`. HIXL 9.1.0 or later discovers the UB endpoints automatically; `ASCEND_LOCAL_COMM_RES` in both scripts selects this mode.
 
     The example uses the FP8 checkpoint for both roles; vLLM detects the FP8 quantization from `config.json`. If you use the separate W4A4 Prefill or W4A8 Decode Ascend-quantized checkpoints, set `MODEL_PATH` to the corresponding directory and add `--quantization ascend` to that role's command.
 
@@ -178,7 +178,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
     MODEL_PATH="/models/Hy4-Flash-FP8"
     VLLM_PATH="<VLLM_SOURCE_DIRECTORY>"
     VLLM_ASCEND_PATH="<VLLM_ASCEND_SOURCE_DIRECTORY>"
-    UB_ENDPOINTS_PATH="<UB_ENDPOINT_CONFIG_DIRECTORY>"
 
     export PYTHONPATH="${VLLM_PATH}:${VLLM_ASCEND_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
@@ -187,6 +186,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_LOGGING_LEVEL=INFO
     export VLLM_USE_V2_MODEL_RUNNER=1
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export HCCL_IF_BASE_PORT=$((48600 + ${4:-0} * 100))
 
     exec vllm serve "$MODEL_PATH" \
@@ -229,15 +229,19 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             "kv_port": 30000,
             "engine_id": "hy4-flash-prefill",
             "kv_connector_extra_config": {
-                "ascend_local_comm_res_path": "'"$UB_ENDPOINTS_PATH"'",
                 "prefill": {
                     "tp_size": 1,
                     "dp_size": 4,
-                    "pp_size": 1
+                    "pp_size": 1,
+                    "pcp_size": 1,
+                    "dcp_size": 1
                 },
                 "decode": {
                     "tp_size": 1,
-                    "dp_size": 4
+                    "dp_size": 4,
+                    "pp_size": 1,
+                    "pcp_size": 1,
+                    "dcp_size": 1
                 }
             }
         }' \
@@ -264,7 +268,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
     MODEL_PATH="/models/Hy4-Flash-FP8"
     VLLM_PATH="<VLLM_SOURCE_DIRECTORY>"
     VLLM_ASCEND_PATH="<VLLM_ASCEND_SOURCE_DIRECTORY>"
-    UB_ENDPOINTS_PATH="<UB_ENDPOINT_CONFIG_DIRECTORY>"
 
     export PYTHONPATH="${VLLM_PATH}:${VLLM_ASCEND_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
@@ -273,6 +276,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_LOGGING_LEVEL=INFO
     export VLLM_USE_V2_MODEL_RUNNER=1
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export HCCL_IF_BASE_PORT=$((47600 + ${4:-0} * 100))
 
     exec vllm serve "$MODEL_PATH" \
@@ -320,15 +324,19 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             "kv_port": 30100,
             "engine_id": "hy4-flash-decode",
             "kv_connector_extra_config": {
-                "ascend_local_comm_res_path": "'"$UB_ENDPOINTS_PATH"'",
                 "prefill": {
                     "tp_size": 1,
                     "dp_size": 4,
-                    "pp_size": 1
+                    "pp_size": 1,
+                    "pcp_size": 1,
+                    "dcp_size": 1
                 },
                 "decode": {
                     "tp_size": 1,
-                    "dp_size": 4
+                    "dp_size": 4,
+                    "pp_size": 1,
+                    "pcp_size": 1,
+                    "dcp_size": 1
                 }
             }
         }' \
