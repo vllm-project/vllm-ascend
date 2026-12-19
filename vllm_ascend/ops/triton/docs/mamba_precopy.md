@@ -10,7 +10,7 @@
 - 算法流程（逐请求、逐状态独立处理）：
   1. 从三维 grid 获取 `batch_idx`、`state_idx` 和 `tile_idx`。
   2. 可选地通过 `idx_mapping_ptr` 获取请求下标，并查询源、目标物理 block。
-  3. 卷积状态仅由 tile 0 复制；DS 布局逐 dim row 复制，SD 布局连续复制。
+  3. 卷积状态仅由 tile 0 复制；DS 布局复用向量化助手 `_copy_ds_conv_state`（零偏移整块按 `uint64`/`uint8` 连续突发复制，`row_stride == 8` 的 4 元素 BF16/FP16 移位按 8 KiB `uint16` 分块并保留连续前缀掩码以支持原地左移，其余任意步长回退至 `[64, 16]` 二维字节分块），SD 布局连续复制。
   4. Temporal 状态由 `TEMPORAL_TILES` 个 CTA 分段复制，tail 由 tile 0 处理。
 - 支持模式：SD/DS 卷积布局、temporal 状态、V1/V2 请求索引、单 tile/多 tile temporal 复制。
 
