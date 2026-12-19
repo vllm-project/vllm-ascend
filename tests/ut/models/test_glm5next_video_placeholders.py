@@ -12,6 +12,7 @@ from tokenizers.models import WordLevel  # type: ignore[import-untyped]
 from transformers import PreTrainedTokenizerFast
 from transformers.video_utils import VideoMetadata
 from vllm.model_executor.models.glm4_1v import Glm4vDummyInputsBuilder
+from vllm.multimodal.parse import VideoProcessorItems
 
 from vllm_ascend.models.glm5next.multimodal import Glm5NextMultiModalProcessor, Glm5NextProcessingInfo
 from vllm_ascend.models.glm5next.processor import (
@@ -143,6 +144,18 @@ def test_request_overrides_do_not_leak_between_requests(processor):
 def test_invalid_fps_is_rejected(processor, fps):
     with pytest.raises(ValueError, match="positive fps"):
         processor.info._get_video_second_idx_glm46v({"fps": fps}, 1)
+
+
+def test_video_timestamps_use_indices_kept_by_processor(processor):
+    video = torch.zeros(48, 3, 28, 28, dtype=torch.uint8)
+    metadata = dict(fps=24.0, total_num_frames=48, duration=2.0, do_sample_frames=True)
+    items = {"video": VideoProcessorItems([(video, metadata)])}
+    sampled = VideoMetadata(fps=24.0, total_num_frames=48, frames_indices=[0, 12, 24, 36])
+    overrides = processor._sampled_frame_metadata_overrides(items, [sampled])
+
+    result = processor._with_video_timestamps({}, items, metadata_overrides=overrides)
+    assert result["timestamps"] == [[0, 1]]
+    assert metadata["do_sample_frames"] is True
 
 
 def test_empty_sampling_is_rejected(processor):
