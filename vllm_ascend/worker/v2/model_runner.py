@@ -145,6 +145,7 @@ from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
+from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
@@ -181,19 +182,9 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
-        model_config = getattr(vllm_config, "model_config", None)
-        self._is_diffusion_gemma = getattr(model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion"
-        if self._is_diffusion_gemma:
-            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
-                raise ValueError(
-                    "DiffusionGemma on Ascend does not support prefill context parallelism. "
-                    "Set --prefill-context-parallel-size to 1."
-                )
-            if self.ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
-                raise ValueError(
-                    "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
-                    "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
-                )
+        state_cls = get_runner_model_state_cls(vllm_config)
+        if hasattr(state_cls, "validate_ascend_config"):
+            state_cls.validate_ascend_config(vllm_config, self.ascend_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
@@ -289,12 +280,8 @@ class NPUModelRunner(GPUModelRunner):
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
             device=self.device,
+            use_upstream_inputs=getattr(state_cls, "use_upstream_inputs", False),
         )
-        if self._is_diffusion_gemma:
-            # Diffusion uses upstream input preparation rather than the FIA
-            # synthetic-request padding path.
-            # TODO: Remove this slice once the FIA synthetic-request padding path is retired.
-            self.input_buffers.query_start_loc = self.input_buffers.query_start_loc[: self.max_num_reqs + 1]
 
         # Pinned D2H staging for corrected device state after spec rejection.
         # RequestState.num_computed_tokens_np holds the host counts used by PCP.
@@ -308,15 +295,10 @@ class NPUModelRunner(GPUModelRunner):
         )
 
         # Ascend initializes MC2 before the upstream load_model sets decode_query_len.
-        bonus_tokens = 1
-        if self._is_diffusion_gemma:
-            from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaModelState
-
-            bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
         verification_width = (
             self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
         )
-        self.decode_query_len = verification_width + bonus_tokens
+        self.decode_query_len = verification_width + state_cls.num_new_sampled_tokens_per_step
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
         set_cos_and_sin(vllm_config, self.max_num_reqs, self.decode_query_len, self.dtype, self.device)
@@ -1346,8 +1328,7 @@ class NPUModelRunner(GPUModelRunner):
     ) -> AscendInputBatch | InputBatch:
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
-        if self._is_diffusion_gemma:
-            # Preserve upstream canvas allocation and its zero bonus tokens.
+        if self.input_buffers.use_upstream_inputs:
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 

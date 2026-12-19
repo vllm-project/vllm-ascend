@@ -6,10 +6,29 @@ from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaModelState
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
 
 class AscendDiffusionGemmaModelState(DiffusionGemmaModelState):
+    # Keep upstream canvas allocation and query offsets together.
+    use_upstream_inputs = True
+
+    @staticmethod
+    def validate_ascend_config(vllm_config, ascend_config):
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            raise ValueError(
+                "DiffusionGemma on Ascend does not support prefill context parallelism. "
+                "Set --prefill-context-parallel-size to 1."
+            )
+        if ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
+            raise ValueError(
+                "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
+                "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
+            )
+        if not is_950():
+            raise ValueError("DiffusionGemma on Ascend requires an Ascend 950DT NPU.")
+
     def __init__(self, vllm_config, *args, **kwargs):
         super().__init__(vllm_config, *args, **kwargs)
         self._token_positions = torch.arange(self.max_num_tokens, device=self.device, dtype=torch.int32)
