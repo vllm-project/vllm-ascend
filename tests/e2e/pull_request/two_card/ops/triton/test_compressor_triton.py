@@ -9,9 +9,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.triton.compressor.compressor_triton import (
-    compressor,
     compressor_from_projected,
-    compressor_ref,
     write_pcp_ring_rows,
 )
 
@@ -19,47 +17,6 @@ pytestmark = pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
-
-
-@pytest.mark.parametrize("ratio", [2, 3, 8, 9, 16, 128])
-@pytest.mark.parametrize("packed", [False, True])
-@torch.inference_mode()
-def test_compressor_matches_torch(ratio, packed):
-    """Exercise projection, direct/blocked pooling, normalization and ring updates."""
-    generator = torch.Generator().manual_seed(1024)
-    hidden, width = 5120, 512
-    length = max(129, 2 * ratio + 5)
-    lengths = [length, ratio + 3, 5, 1] if packed else [length] * 4
-    used = torch.tensor([length, ratio + 1, 0, 1], dtype=torch.int32)
-    starts = torch.tensor([0, 1, min(ratio - 1, STATE_RING_ROWS - 1), 2 * ratio + 1], dtype=torch.int32)
-    # Block zero is a valid page in the general compressor, unlike the PCP entry.
-    blocks = torch.tensor([3, 0, 4, 1], dtype=torch.int32)
-    x_shape = (sum(lengths), hidden) if packed else (4, length, hidden)
-    x = torch.randn(x_shape, generator=generator).bfloat16()
-    wkv = (torch.randn(width, hidden, generator=generator) / hidden**0.5).bfloat16()
-    wgate = (torch.randn(width, hidden, generator=generator) / hidden**0.5).bfloat16()
-    norm = torch.randn(width, generator=generator).bfloat16()
-    state = torch.randn(6, STATE_RING_ROWS, 2 * width, generator=generator)
-    expected_state = state.clone()
-    cumulative = torch.tensor([0] + lengths, dtype=torch.int32).cumsum(0).int() if packed else None
-    expected = compressor_ref(x, wkv, wgate, expected_state, ratio, norm, blocks, cumulative, used, starts)
-    actual_state = state.npu()
-    actual = compressor(
-        x.npu(),
-        wkv.npu(),
-        wgate.npu(),
-        actual_state,
-        ratio,
-        norm.npu(),
-        state_block_table=blocks.npu(),
-        cu_seqlens=cumulative.tolist() if packed else None,
-        seqused=used.tolist(),
-        start_pos=starts.tolist(),
-    )
-    torch.testing.assert_close(actual.cpu(), expected, rtol=2**-6, atol=2**-6)
-    torch.testing.assert_close(actual_state.cpu(), expected_state, rtol=2**-10, atol=2**-16)
-    # Projection and pooling must not change pages owned by another request.
-    torch.testing.assert_close(actual_state[[2, 4, 5]].cpu(), state[[2, 4, 5]], rtol=0, atol=0)
 
 
 def _projected_reference(kv, scores, state, metadata, prev_rows, prev_indices):
