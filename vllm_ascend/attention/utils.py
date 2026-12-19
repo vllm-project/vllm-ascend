@@ -270,14 +270,6 @@ def get_or_register_attention_buffer(
     return buffer
 
 
-def build_valid_topk_mask(
-    topk_indices: torch.Tensor,
-    seq_len_thresholds: torch.Tensor,
-) -> torch.Tensor:
-    """Mask padding and unwritten tail-block positions in SFA top-k rows."""
-    return (topk_indices >= 0) & (topk_indices < seq_len_thresholds)
-
-
 def get_sfa_qsfa_packed_head_dim(
     kv_lora_rank: int,
     qk_rope_head_dim: int,

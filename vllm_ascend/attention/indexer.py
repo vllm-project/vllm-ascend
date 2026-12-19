@@ -224,11 +224,6 @@ class AscendSFAIndexerMetadata:
     num_decode_tokens: int = 0
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     pcp_partitioned: bool = False
-    # Optional selection supplied by the owning attention implementation.
-    # Projection, rope and cache writes continue to use this backend.
-    # The selector receives ``(q_li, weights, indexer, metadata, q_li_scale)``;
-    # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
-    topk_selector: Any | None = None
     local_visible_lengths: torch.Tensor | None = None
     # Shared verbatim by the A5 metadata producer and QLI consumer.
     qli_dcp_args: dict[str, Any] | None = None
@@ -1219,9 +1214,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if indexer_metadata.num_actual_tokens == 0:
             return None
 
-        topk_selector = getattr(indexer_metadata, "topk_selector", None)
-        if topk_selector is not None:
-            return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
         if self._sharded_dcp and indexer_metadata.kv_gather_block_ids is None:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 

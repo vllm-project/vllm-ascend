@@ -608,7 +608,7 @@ def test_build_attn_metadata_sets_decode_only():
         patch(
             "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_factory",
             return_value=nullcontext(),
-        ),
+        ) as factory,
         patch.object(
             TargetDependentARSpeculator,
             "_build_attn_metadata",
@@ -625,6 +625,7 @@ def test_build_attn_metadata_sets_decode_only():
 
     assert result == {"draft": metadata}
     assert metadata.attn_state == AscendAttentionState.DecodeOnly
+    assert factory.call_args.kwargs["draft_index"] == 1
     parent_build.assert_called_once()
     speculator._update_decode_attn_metadata.assert_not_called()
 

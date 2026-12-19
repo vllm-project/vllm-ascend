@@ -3019,6 +3019,34 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             block_ids_by_group_np=[np.asarray(block_ids, dtype=np.int64) for block_ids in block_ids_by_group],
         )
 
+    def test_layerwise_gva_preserves_all_groups_and_block_ids_on_save_and_load(self):
+        worker = self._make_gva_worker(num_groups=3)
+        keys = [f"llama-7b@{group}@h0@0" for group in range(3)]
+        addresses = {key: 101 + group for group, key in enumerate(keys)}
+        store = worker.m_store
+        store.batch_alloc.side_effect = lambda keys, *_: [addresses[key] for key in keys]
+        store.batch_add_lease.side_effect = lambda keys, ttl: [0] * len(keys)
+        store.batch_get_key_info.side_effect = lambda keys, **kwargs: [
+            SimpleNamespace(size=lambda: 64, gva_list=lambda key=key: [addresses[key] + 100]) for key in keys
+        ]
+
+        save = self._make_gva_request(num_groups=3, can_save=True)
+        worker._data_plane._alloc_gvas_for_save([save])
+        self.assertEqual(save.transfer.save_keys, keys)
+        self.assertEqual([key for entry in store.batch_alloc.call_args_list for key in entry.args[0]], keys)
+        for entry in store.batch_alloc.call_args_list:
+            self.assertEqual(entry.args[3], ["r1"] * len(entry.args[0]))
+        self.assertEqual([ids.tolist() for ids in save.transfer.block_ids_by_group_np], [[7], [8], [9]])
+        self.assertEqual([gvas.tolist() for gvas in save.transfer.block_gvas_by_group_np], [[101], [102], [103]])
+
+        load = self._make_gva_request(num_groups=3, load_spec=LoadSpec(0, 16, True))
+        worker._data_plane._prepare_load_gvas([load])
+        self.assertEqual(load.transfer.load_keys, keys)
+        self.assertEqual([key for entry in store.batch_add_lease.call_args_list for key in entry.args[0]], keys)
+        self.assertEqual([ids.tolist() for ids in load.transfer.block_ids_by_group_np], [[7], [8], [9]])
+        self.assertEqual([gvas.tolist() for gvas in load.transfer.load_block_gvas_by_group_np], [[201], [202], [203]])
+        self.assertEqual(load.transfer.partial_load_gva_per_group, [0, 0, 0])
+
     def test_set_external_slot_release_waiter_gated_on_layerwise_transfer(self):
         waiter = MagicMock()
 
