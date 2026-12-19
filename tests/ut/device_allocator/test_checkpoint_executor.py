@@ -1,0 +1,478 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU tests for the worker lifetime and host checkpoint."""
+
+import ctypes
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import MagicMock, patch
+
+import torch
+
+from vllm_ascend.device_allocator import checkpoint_executor as checkpoint
+from vllm_ascend.device_allocator import npu_process_checkpoint as storage
+
+
+class TestCheckpointExecutor(TestCase):
+    @patch.object(storage.time, "sleep")
+    def test_transient_low_hbm_does_not_end_wait(self, sleep):
+        monitor = object.__new__(storage._HBMMonitor)
+        monitor.devices = [(0, 0), (0, 1)]
+        monitor.idle = [3100, 2800]
+        samples = [[3100, 2803], [3100, 5300], [3107, 2803], [3104, 2804]]
+        with patch.object(monitor, "read", side_effect=samples):
+            monitor.wait_for_release()
+        self.assertEqual(sleep.call_count, 3)
+
+    @patch.object(storage.time, "sleep")
+    def test_process_free_plateau_is_not_a_successful_hbm_check(self, sleep):
+        monitor = object.__new__(storage._HBMMonitor)
+        monitor.devices = [(4, 0), (4, 1)]
+        monitor.idle = [3100, 2800]
+        monitor.lib = MagicMock()
+
+        def empty(card, chip, processes, count):
+            self.assertEqual(len(processes), 64)
+            ctypes.cast(count, ctypes.POINTER(ctypes.c_int))[0] = 0
+            return 0
+
+        query = monitor.lib.dcmi_get_device_resource_info
+        query.side_effect = empty
+        # Negative changes on one die cannot offset usage on its peer.
+        samples = [[3113, 2795]] * 4 + [[7000, 2800]] + [[3112, 2796]] * 5
+        with patch.object(monitor, "read", side_effect=samples), patch.object(storage.logger, "warning") as warning:
+            monitor.wait_for_release()
+        self.assertEqual(sleep.call_count, 9)
+        self.assertEqual(query.call_count, 2)
+        warning.assert_called_once()
+        self.assertEqual(monitor.idle, [3100, 2800])
+
+    @patch.object(storage.time, "sleep")
+    def test_no_plateau_shortcut_on_busy_devices_or_missing_telemetry(self, sleep):
+        monitor = object.__new__(storage._HBMMonitor)
+        monitor.devices = [(4, 0), (4, 1)]
+        monitor.idle = [3100, 2800]
+        for result, count in [(0, 1), (1, 0), (0, -1), (None, 0)]:
+            monitor.lib = MagicMock()
+
+            def query(card, chip, processes, num, count=count, result=result):
+                ctypes.cast(num, ctypes.POINTER(ctypes.c_int))[0] = count
+                return result
+
+            monitor.lib.dcmi_get_device_resource_info = query if result is not None else None
+            samples = [[3107, 2806]] * 6 + [monitor.idle] * 2
+            with patch.object(monitor, "read", side_effect=samples) as read:
+                monitor.wait_for_release()
+            self.assertEqual(read.call_count, len(samples))
+
+    @patch.object(storage.time, "sleep")
+    def test_large_residual_keeps_deadline(self, sleep):
+        monitor = object.__new__(storage._HBMMonitor)
+        monitor.devices = [(4, 0)]
+        monitor.idle = [3100]
+        with (
+            patch.object(monitor, "read", return_value=[3750]),
+            patch.object(monitor, "_devices_empty", return_value=True) as empty,
+            patch.object(storage.time, "monotonic", side_effect=[0, 1, 2, 3, 4, 5, 30]),
+            patch.object(storage.logger, "warning") as warning,
+        ):
+            monitor.wait_for_release()
+        empty.assert_not_called()
+        self.assertEqual(sleep.call_count, 5)
+        warning.assert_called_once()
+
+    @patch.object(storage, "get_current_hardware_profile")
+    @patch("acl.rt.get_mem_info", create=True)
+    @patch("acl.rt.free", create=True)
+    @patch("acl.rt.malloc", create=True)
+    def test_normal_page_reclaim_is_bounded_and_best_effort(self, malloc, free, mem_info, profile):
+        size = 512 * 1024**2
+        profile.return_value.requires_checkpoint_page_reclaim = False
+        storage._trim_normal_pages()
+        mem_info.assert_not_called()
+        profile.return_value.requires_checkpoint_page_reclaim = True
+        threshold = size + 1024**3
+        mem_info.return_value = (threshold - 1, 8 << 30, 0)
+        storage._trim_normal_pages()
+        malloc.assert_not_called()
+        mem_info.return_value = (threshold, 8 << 30, 0)
+        malloc.side_effect = [(0, 1), RuntimeError("out of memory"), (1234, 0)]
+        free.return_value = 0
+        storage._trim_normal_pages()
+        storage._trim_normal_pages()
+        free.assert_not_called()
+        storage._trim_normal_pages()
+        malloc.assert_called_with(size, 2)
+        free.assert_called_once_with(1234)
+
+    @patch.object(storage, "_trim_normal_pages")
+    @patch("vllm_ascend.device_allocator.camem.CaMemAllocator.get_instance")
+    def test_reclaim_runs_after_unmap(self, get_allocator, trim):
+        worker = MagicMock()
+        allocator = get_allocator.return_value
+        trim.side_effect = lambda: allocator.sleep.assert_called_once_with(offload_tags=())
+        storage._release_resources(worker)
+        trim.assert_called_once_with()
+
+    @patch("torch_npu.get_npu_format", return_value=2)
+    @patch("acl.rt.memcpy", create=True)
+    def test_checkpoint_restores_updated_weights_and_checks_layout(self, memcpy, _format):
+        def copy_bytes(dst, capacity, src, length, direction):
+            self.assertEqual(length, capacity)
+            ctypes.memmove(dst, src, length)
+            return 0
+
+        memcpy.side_effect = copy_bytes
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "0"
+            updated = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3).T
+            source = [("scale", torch.tensor(4, dtype=torch.int8)), ("weight", updated)]
+            source.append(("alias", updated[0]))
+            path.write_bytes(bytes(updated.nbytes + 1))
+            self.assertEqual(storage._transfer(path, source, restore=False), updated.nbytes + 1)
+            target = [(name, torch.zeros_like(t)) for name, t in source[:2]]
+            target.append(("alias", target[1][1][0]))
+            with self.assertRaisesRegex(RuntimeError, "layout mismatch"):
+                storage._transfer(path, list(reversed(target)), restore=True)
+            storage._transfer(path, target, restore=True)
+            for (_, actual), (_, expected) in zip(target, source):
+                torch.testing.assert_close(actual, expected)
+
+    def make_executor(self, *, missing_dcmi=False, **parallel):
+        config = MagicMock()
+        config.parallel_config = SimpleNamespace(
+            nnodes=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_elastic_ep=False,
+            enable_fault_tolerance=False,
+            data_parallel_size=1,
+            data_parallel_size_local=1,
+            data_parallel_backend="mp",
+            data_parallel_external_lb=False,
+            data_parallel_hybrid_lb=False,
+            data_parallel_rank_local=0,
+            data_parallel_index=0,
+            assigned_physical_gpu_ids=None,
+            tensor_parallel_size=2,
+            world_size=2,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            _coord_store_port=0,
+        )
+        vars(config.parallel_config).update(parallel)
+        config.model_config = SimpleNamespace(
+            is_multimodal_model=False,
+            is_moe=True,
+            runner_type="generate",
+            sleep_mode_backend="camem",
+            enable_sleep_mode=True,
+            sleep_preserve_parameter_names=[],
+        )
+        config.lora_config = config.speculative_config = config.weight_transfer_config = None
+        config.kv_transfer_config = config.ec_transfer_config = None
+        config.cache_config.enable_extensible_kv_cache = False
+        first, second = MagicMock(), MagicMock()
+        first.collective_rpc.return_value = second.collective_rpc.return_value = [64, 32]
+        factory = patch.object(storage, "MultiprocExecutor", side_effect=[first, second])
+        factory.start()
+        self.addCleanup(factory.stop)
+        monitor_patch = (
+            patch.object(storage.ctypes, "CDLL", side_effect=OSError)
+            if missing_dcmi
+            else patch.object(storage, "_HBMMonitor")
+        )
+        with patch.object(checkpoint, "init_ascend_config"), monitor_patch as monitor:
+            executor = checkpoint.NPUCheckpointExecutor(config)
+            self.monitor = monitor
+        self.addCleanup(executor.shutdown)
+        executor.set_kv_cache_layout("LBNHC", 1)
+        executor.initialize_from_config(["rank0", "rank1"])
+        return executor, first, second
+
+    def test_dp_monitors_only_its_assigned_shard(self):
+        self.make_executor(
+            data_parallel_size=2,
+            data_parallel_size_local=2,
+            data_parallel_rank_local=1,
+            enable_expert_parallel=True,
+            assigned_physical_gpu_ids=[6, 4],
+        )
+        self.monitor.assert_called_once_with([6, 4])
+
+    def test_dp_applies_local_rank_offset_before_visibility_mapping(self):
+        with patch.object(storage.current_platform, "device_id_to_physical_device_id", side_effect=[7, 5]) as remap:
+            self.make_executor(
+                data_parallel_size=2,
+                data_parallel_size_local=2,
+                data_parallel_rank_local=1,
+                enable_expert_parallel=True,
+            )
+        self.monitor.assert_called_once_with([7, 5])
+        self.assertEqual([call.args[0] for call in remap.call_args_list], [2, 3])
+
+    def test_dp_workers_rendezvous_on_fresh_ports_after_launcher_exits(self):
+        published: dict[str, bytes] = {}
+        control = MagicMock(port=5001)
+        control.set.side_effect = published.__setitem__
+        control.get.side_effect = published.__getitem__
+        startup = MagicMock()
+        startup.get.return_value = b"5001"
+        options = dict(
+            data_parallel_size=2,
+            data_parallel_size_local=2,
+            enable_expert_parallel=True,
+            data_parallel_master_ip="127.0.0.1",
+            _coord_store_port=5000,
+        )
+        with (
+            patch.object(storage, "get_cached_tcp_store_client", return_value=startup),
+            patch.object(storage, "create_tcp_store", side_effect=[control, MagicMock(port=5002), control]),
+        ):
+            leader, _, _ = self.make_executor(data_parallel_rank=0, **options)
+            follower, _, _ = self.make_executor(data_parallel_rank=1, **options)
+
+        startup.set.assert_called_once_with("ascend_sleep_port", b"5001")
+        self.assertEqual(published, {"workers/1": b"5002"})
+        leader.sleep(2)
+        follower.sleep(2)
+        with (
+            patch.object(storage, "create_tcp_store", return_value=MagicMock(port=5003)),
+            patch.object(storage, "MultiprocExecutor", side_effect=[MagicMock(), MagicMock()]) as restart,
+        ):
+            leader.wake_up()
+            follower.wake_up()
+        for executor, entry in zip((leader, follower), restart.call_args_list):
+            self.assertEqual(entry.args[0].parallel_config._coord_store_port, 5003)
+            self.assertEqual(executor.parallel_config._coord_store_port, 5000)
+        control.get.assert_called_with("workers/2")
+
+    def test_rejects_remote_dp_or_external_balancing(self):
+        cases: list[dict[str, int | bool]] = [
+            dict(data_parallel_size=2),
+            dict(decode_context_parallel_size=2),
+            dict(enable_elastic_ep=True),
+            dict(enable_fault_tolerance=True),
+            dict(data_parallel_size=2, data_parallel_size_local=2, data_parallel_external_lb=True),
+        ]
+        for options in cases:
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "single-node"):
+                self.make_executor(**options)
+
+    def test_rejects_moe_dp_without_expert_parallelism(self):
+        with self.assertRaisesRegex(ValueError, "enable-expert-parallel"):
+            self.make_executor(data_parallel_size=2, data_parallel_size_local=2)
+
+    def test_backup_failure_keeps_workers_and_removes_partial_files(self):
+        executor, old, _ = self.make_executor()
+        old.collective_rpc.reset_mock()
+        with (
+            patch.object(storage.os, "posix_fallocate", side_effect=[None, OSError("tmpfs full")]),
+            self.assertRaisesRegex(OSError, "tmpfs full"),
+        ):
+            executor.sleep(1)
+        old.collective_rpc.assert_not_called()
+        self.assertIsNone(executor._checkpoint._snapshot)
+        self.assertFalse(executor.is_sleeping)
+        old.shutdown.assert_not_called()
+
+    def test_dp_reservation_failure_notifies_engine_before_peers_can_hang(self):
+        executor, old, _ = self.make_executor(
+            data_parallel_size=2, data_parallel_size_local=2, enable_expert_parallel=True
+        )
+        failed = MagicMock()
+        executor.register_failure_callback(failed)
+        with (
+            patch.object(storage.os, "posix_fallocate", side_effect=OSError("tmpfs full")),
+            self.assertRaisesRegex(OSError, "tmpfs full"),
+        ):
+            executor.sleep(1)
+        failed.assert_called_once()
+        old.shutdown.assert_called_once()
+        self.assertIsNone(executor._checkpoint._snapshot)
+
+    def test_dcmi_not_installed(self):
+        executor, _, new = self.make_executor(missing_dcmi=True)
+        executor.sleep(2)
+        executor.wake_up()
+        self.assertFalse(executor.is_sleeping)
+        self.assertEqual(new.collective_rpc.call_args.args[0], "compile_or_warm_up_model")
+
+    def test_failed_shutdown_reaps_children_before_notifying_engine(self):
+        executor, old, _ = self.make_executor()
+        old.shutdown.side_effect = RuntimeError("shutdown failed")
+        child = MagicMock()
+        old.workers = [SimpleNamespace(proc=child)]
+        child.is_alive.side_effect = [True, False]
+        failed = MagicMock()
+        executor.register_failure_callback(failed)
+        with self.assertRaisesRegex(RuntimeError, "shutdown failed"):
+            executor.sleep()
+        child.kill.assert_called_once()
+        child.join.assert_called_once()
+        failed.assert_called_once()
+        self.assertIsNone(executor._checkpoint._snapshot)
+
+    def test_shutdown_during_sleep_deletes_backup(self):
+        executor, old, _ = self.make_executor()
+        executor.sleep(1)
+        folder = Path(executor._checkpoint._snapshot.name)
+        executor.shutdown()
+        self.assertFalse(folder.exists())
+        old.shutdown.assert_called_once()
+
+    def test_staged_wake_does_not_schedule_before_kv_capture(self):
+        executor, old, new = self.make_executor()
+        executor.sleep(2)
+        old.shutdown.assert_called_once()
+        executor.sleep(2)
+        self.assertEqual(executor.collective_rpc("synchronize_device", non_block=True).result(), [None, None])
+        self.assertTrue(executor.is_sleeping)
+        with self.assertRaisesRegex(RuntimeError, "Wake NPU"):
+            executor.collective_rpc("execute_model")
+        with self.assertRaisesRegex(ValueError, "weights before"):
+            executor.wake_up(["kv_cache"])
+        executor.wake_up(["weights"])
+        self.assertEqual(executor.sleeping_tags, {"kv_cache"})
+        calls = new.collective_rpc.call_args_list
+        self.assertEqual(
+            [c.args[0] for c in calls], [storage._index_weights, "get_kv_cache_layer_configs", "set_kv_cache_layout"]
+        )
+        self.assertEqual(calls[-1].kwargs["args"], ("LBNHC", 1))
+        with self.assertRaisesRegex(RuntimeError, "Fully wake"):
+            executor.execute_model(None)
+        with self.assertRaisesRegex(RuntimeError, "Fully wake"):
+            executor.collective_rpc("execute_model")
+        with self.assertRaisesRegex(RuntimeError, "Finish waking"):
+            executor.sleep()
+        with self.assertRaisesRegex(ValueError, "already awake"):
+            executor.wake_up(["weights"])
+        executor.wake_up(["kv_cache"])
+        self.assertEqual(
+            [c.args[0] for c in calls[-3:]],
+            ["determine_available_memory", "initialize_from_config", "compile_or_warm_up_model"],
+        )
+        self.assertEqual(calls[-2].kwargs["args"], (["rank0", "rank1"],))
+        self.assertTrue(all(c.kwargs["timeout"] > 0 for c in calls))
+        self.assertFalse(executor.is_sleeping)
+
+    def test_failed_transition_terminates_workers_and_notifies_engine_once(self):
+        for stage in ("backup", "restore", "warmup"):
+            with self.subTest(stage=stage):
+                executor, old, new = self.make_executor()
+                failed = MagicMock()
+                executor.register_failure_callback(failed)
+                if stage == "backup":
+                    old.collective_rpc.side_effect = TimeoutError(stage)
+                    action = executor.sleep
+                else:
+                    executor.sleep(1)
+                    if stage == "restore":
+                        new.collective_rpc.side_effect = [[64, 32], TimeoutError(stage)]
+                    else:
+
+                        def fail_warmup(method, **kwargs):
+                            if method == "compile_or_warm_up_model":
+                                raise TimeoutError("warmup")
+                            return [64, 32]
+
+                        new.collective_rpc.side_effect = fail_warmup
+                    action = executor.wake_up
+                with self.assertRaisesRegex(TimeoutError, stage):
+                    action()
+                with self.assertRaisesRegex(RuntimeError, "failed"):
+                    executor.check_health()
+                executor.shutdown()
+                failed.assert_called_once()
+                (old if stage == "backup" else new).shutdown.assert_called_once()
+                self.assertIsNone(executor._checkpoint._snapshot)
+
+    def test_transient_monitor_failure_does_not_break_sleep_or_resume(self):
+        executor, old, new = self.make_executor()
+        del old._finalizer
+        del new.get_kv_cache_layer_configs
+        self.monitor.return_value.wait_for_release.side_effect = RuntimeError("dcmi")
+        executor.sleep(1)
+        folder = Path(executor._checkpoint._snapshot.name)
+        self.assertEqual(sorted(f.stat().st_size for f in folder.iterdir()), [32, 64])
+        self.assertTrue(executor.is_sleeping)
+        executor.wake_up()
+        self.assertFalse(folder.exists())
+        self.assertIn("get_kv_cache_spec", [c.args[0] for c in new.collective_rpc.call_args_list])
+        self.assertEqual(new.collective_rpc.call_args.args[0], "compile_or_warm_up_model")
+
+    def test_discard_does_not_restart_workers(self):
+        executor, old, _ = self.make_executor()
+        with self.assertRaisesRegex(ValueError, "Only KV"):
+            executor.discard(("invalid",))
+        self.assertFalse(executor.is_sleeping)
+        executor.discard(("kv_cache",))
+        executor.wake_up(["kv_cache"])
+        self.assertFalse(executor.is_sleeping)
+        old.shutdown.assert_not_called()
+        self.assertEqual(old.collective_rpc.call_args.args[0], "wake_up")
+        self.assertEqual(old.collective_rpc.call_args.kwargs["timeout"], 120)
+
+    def test_rpc_and_health_across_worker_generations(self):
+        executor, old, new = self.make_executor()
+        executor.collective_rpc("sleep", timeout=7)
+        self.assertEqual(old.collective_rpc.call_args.kwargs["timeout"], 7)
+        executor.sleep(2)
+        executor.check_health()
+        old.check_health.assert_not_called()
+        for kwargs in ({"args": (1,)}, {"unique_reply_rank": 0}, {"kv_output_aggregator": object()}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(RuntimeError, "Wake NPU"):
+                executor.collective_rpc("synchronize_device", **kwargs)
+        executor.wake_up(["weights"])
+        executor.check_health()
+        new.check_health.assert_called_once()
+        executor.wake_up()
+        executor.wake_up()
+        with self.assertRaisesRegex(ValueError, "already awake"):
+            executor.wake_up(["weights"])
+        executor.collective_rpc("probe", unique_reply_rank=0)
+        self.assertEqual(new.collective_rpc.call_args.kwargs["unique_reply_rank"], 0)
+        failure = MagicMock()
+        executor.register_failure_callback(failure)
+        worker_failed = new.register_failure_callback.call_args.args[0]
+        worker_failed()
+        worker_failed()
+        failure.assert_called_once()
+        new.shutdown.assert_called_once()
+
+    def test_shutdown_waits_for_suspend_and_cleans_files(self):
+        executor, old, _ = self.make_executor()
+        entered, release, closing = Event(), Event(), Event()
+
+        def hold_copy(method, **kwargs):
+            if method is storage._checkpoint_weights:
+                entered.set()
+                self.assertTrue(release.wait(5))
+
+        def shutdown():
+            closing.set()
+            executor.shutdown()
+
+        old.collective_rpc.side_effect = hold_copy
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            sleep = threads.submit(executor.sleep)
+            try:
+                self.assertTrue(entered.wait(5))
+                folder = Path(executor._checkpoint._snapshot.name)
+                close = threads.submit(shutdown)
+                self.assertTrue(closing.wait(5))
+                with self.assertRaises(TimeoutError):
+                    close.result(timeout=0.05)
+            finally:
+                release.set()
+            sleep.result(timeout=5)
+            close.result(timeout=5)
+        old.shutdown.assert_called_once()
+        self.assertFalse(folder.exists())
+        with self.assertRaisesRegex(RuntimeError, "shut down"):
+            executor.wake_up()
