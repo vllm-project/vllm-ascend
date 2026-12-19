@@ -17,6 +17,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -197,20 +198,28 @@ class PCPRowParallelLinear(RowParallelLinear):
         self.tp_rank = rank
         self.update_param_tp_status()
 
-    def forward(self, input_, pcp_output_indices=None):
+    def forward(self, input_, pcp_output_indices=None, *, pcp_output_packed=False):
         if self.input_is_parallel:
             input_parallel = input_
         else:
             input_parallel = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
-        bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
-        output = self.quant_method.apply(self, input_parallel, bias)
+        scatter = pcp_output_packed or pcp_output_indices is not None
+        indices = None if pcp_output_packed else pcp_output_indices
+        output = None
+        if self.pcp_group is not None and scatter:
+            from vllm_ascend.ops.collective_matmul import try_matmul_reduce_scatter
+
+            output = try_matmul_reduce_scatter(self, input_parallel, self.pcp_group, indices=indices)
+        if output is None:
+            bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
+            output = self.quant_method.apply(self, input_parallel, bias)
+            if self.pcp_group is not None and self.pcp_group.world_size > 1:
+                if scatter:
+                    output = self.pcp_group.reduce_scatter(output if indices is None else output[indices], dim=0)
+                else:
+                    output = self.pcp_group.all_reduce(output)
         # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
         # It does not reduce over PCP, so always combine those shards here.
-        if self.pcp_group is not None and self.pcp_group.world_size > 1:
-            if pcp_output_indices is not None:
-                output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-            else:
-                output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
             if self.pcp_group is None and pcp_output_indices is not None:
                 output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
@@ -635,10 +644,19 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return self.o_proj(output)[0]
 
     def _input_projection(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, *, pcp_context=None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
-        projected = self.in_proj_qkvbfg_a(hidden_states)[0]
+        if pcp_context is not None:
+            assert pcp_context.padded_gather_idx is not None
+            from vllm_ascend.ops.collective_matmul import gather_and_project
+
+            # Restore request order on every rank before recurrent state updates.
+            projected = gather_and_project(
+                self.in_proj_qkvbfg_a, hidden_states, self.pcp_group, restore_idx=pcp_context.hidden_restore_idx
+            )
+        else:
+            projected = self.in_proj_qkvbfg_a(hidden_states)[0]
         qkv, beta_raw, f_a, g_a = projected.split(
             [
                 3 * self.local_projection_size,
@@ -667,6 +685,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # PCP and fine-grained TP also need live metadata for projections and token routing.
     @eager_break_during_capture
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
+        """Run KDA in request order and return the rank-local output rows."""
         attn_metadata_raw = get_forward_context().attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
         pcp_context = getattr(attn_metadata, "pcp_context", None)
@@ -674,14 +693,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill
         )
         local_num_tokens = hidden_states.size(0)
-        if gather_pcp_tokens:
-            assert pcp_context is not None
-            assert pcp_context.padded_gather_idx is not None
-            # Restore both split prefills and single-owner decodes to global
-            # request order. Every rank must advance its KDA state, including
-            # ranks with no local requests and requests whose owner changes.
-            # State heads are sharded across the combined TP and PCP ranks.
-            hidden_states = self.pcp_group.all_gather(hidden_states, dim=0)[pcp_context.hidden_restore_idx]
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -692,9 +703,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             qkv, g1, beta, g2 = projections
             core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
         else:
-            qkv, g1, beta, g2 = self._input_projection(hidden_states)
+            qkv, g1, beta, g2 = self._input_projection(
+                hidden_states, pcp_context=pcp_context if gather_pcp_tokens else None
+            )
             core_attn_out = torch.empty(
-                (1, hidden_states.size(0), self.local_num_heads, self.head_dim),
+                (1, qkv.shape[0], self.local_num_heads, self.head_dim),
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
@@ -706,8 +719,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             beta=beta,
             core_attn_out=core_attn_out,
         )
-        core_attn_out = self.o_norm(core_attn_out, g2)
-        core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         use_pcp_reduce_scatter = False
         if gather_pcp_tokens:
             assert pcp_context is not None
@@ -718,10 +729,25 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             use_pcp_reduce_scatter = isinstance(self.o_proj, PCPRowParallelLinear) and (
                 self.is_pcp_decode_sharded or bool(pcp_context.global_batch.is_prefilling_np.all())
             )
+        packed = (
+            use_pcp_reduce_scatter
+            and get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_PACKED_OUTPUT)
+            and self.o_proj.pcp_group is not None
+            and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+            and getattr(self.o_norm, "supports_token_indices", False)
+        )
+        if packed:
+            assert pcp_context is not None
+            core_attn_out = self.o_norm(core_attn_out, g2, token_indices=pcp_context.padded_gather_idx)
+        else:
+            core_attn_out = self.o_norm(core_attn_out, g2)
+        core_attn_out = core_attn_out.squeeze(0).flatten(1)
         if use_pcp_reduce_scatter:
             assert pcp_context is not None
             logger.info_once("KDA PCP sharded output uses packed ReduceScatter.")
-            output = self.o_proj(core_attn_out, pcp_output_indices=pcp_context.padded_gather_idx)[0]
+            output = self.o_proj(
+                core_attn_out, pcp_output_indices=pcp_context.padded_gather_idx, pcp_output_packed=packed
+            )[0]
         else:
             output = self.o_proj(core_attn_out)[0]
             if gather_pcp_tokens:
