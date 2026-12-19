@@ -2614,6 +2614,8 @@ def _get_dyntra_lb_scheduler_cls(*, async_scheduling: bool) -> str:
 
 def _warn_decode_cudagraph_ceiling(vllm_config: VllmConfig) -> bool:
     """Warn when decode ACLGraph capture ceiling is smaller than max_num_seqs."""
+    from vllm.config.compilation import CUDAGraphMode
+
     compilation_config = getattr(vllm_config, "compilation_config", None)
     scheduler_config = getattr(vllm_config, "scheduler_config", None)
     model_config = getattr(vllm_config, "model_config", None)
