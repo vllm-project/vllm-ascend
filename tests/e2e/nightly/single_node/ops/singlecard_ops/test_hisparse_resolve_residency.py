@@ -419,6 +419,413 @@ def test_hisparse_resolve_residency_matches_torch_reference_iterative_scan():
     assert_matches_reference(actual, expected)
 
 
+def _assert_compact_matches_reference(
+    actual, expected, attention, attention_capacity, block, attn_blk_stride=None, msg=""
+):
+    stride = block if attn_blk_stride is None else attn_blk_stride
+    physical = expected[0]
+    mapped = torch.where(physical >= 0, physical // block * stride + physical % block, -1)
+    mapped = torch.where((mapped >= 0) & (mapped < attention_capacity), mapped, -1)
+    compacted = torch.full_like(mapped, -1)
+    for row in range(physical.shape[0]):
+        kept = mapped[row][mapped[row] >= 0]
+        compacted[row, : kept.numel()] = kept
+    torch.testing.assert_close(attention.cpu(), compacted, msg=f"{msg}attention")
+    torch.testing.assert_close(actual[1].cpu(), (mapped >= 0).sum(dim=1).to(torch.int32), msg=f"{msg}counts")
+    for name, got, wanted in zip(
+        ("indices", "swap_host", "swap_device", "swap_counts", "dgi", "lru", "stats"),
+        (actual[0], *actual[2:]),
+        (expected[0], *expected[2:]),
+    ):
+        torch.testing.assert_close(got.cpu(), wanted, msg=f"{msg}{name}")
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="",
+    feature="",
+    parallel="",
+    deploy="",
+    hardware="A5",
+    quantization="",
+    graph_mode="eager",
+)
+@pytest.mark.parametrize(
+    ("hot_size", "union_rows", "attention_capacity"),
+    [
+        (10240, 10240, 0),
+        (10240, 10240, 65536),
+        (14336, 14336, 0),
+        (14336, 14336, 65536),
+        (12288, 12288, 65536),
+        (16384, 16384, 65536),  # kHot=0, non-pow2 hashSize (19872)
+        (20480, 16384, 65536),  # tiles=640 > kThreads=512, non-pow2 hashSize (17696)
+        (4620, 4620, 0),  # tail hot slots (hot % 512 != 0 and hot % 32 != 0)
+    ],
+)
+def test_hisparse_resolve_residency_a5_specialized_hot_sizes(hot_size, union_rows, attention_capacity):
+    """Verify A5 2048-topk specialized, non-pow2 hash, multi-tile and tail hot paths."""
+    block, rows, topk, pages = 128, 2, 2048, 256
+    generator = torch.Generator().manual_seed(SEED)
+    logical = torch.randint(0, pages * block, (rows, topk), generator=generator, dtype=torch.int32)
+    logical[1, :256] = logical[0, :256]
+    # Include sentinel negative tokens and an out-of-range page token.
+    logical[0, :3] = torch.tensor([-1, -(2**31), pages * block], dtype=torch.int32)
+    logical[0, -64:] = -1
+    logical[1, -32:] = -1
+    requests = torch.zeros(rows, dtype=torch.int32)
+    states = torch.zeros(1, dtype=torch.int32)
+    source = torch.arange(1, pages + 1, dtype=torch.int32)[None, :]
+    resident = torch.zeros(1, pages, dtype=torch.int32)
+    resident[0, :16] = 500 + torch.arange(16, dtype=torch.int32)
+    hot_table = torch.arange(1, (hot_size + block - 1) // block + 1, dtype=torch.int32)[None, :]
+    dgi = torch.full((1, hot_size), -1, dtype=torch.int32)
+    cold_hosts = []
+    seen = set()
+    for token in logical.view(-1).tolist():
+        if token < 0 or token >= pages * block:
+            continue
+        page, offset = divmod(token, block)
+        if page >= 16:
+            host = int(source[0, page]) * block + offset
+            if host not in seen:
+                seen.add(host)
+                cold_hosts.append(host)
+                if len(cold_hosts) >= 512:
+                    break
+    dgi[0, : len(cold_hosts)] = torch.tensor(cold_hosts, dtype=torch.int32)
+    lru = torch.arange(hot_size, dtype=torch.int16)[None, :].contiguous()
+    # Seed a duplicate cached host ID in both slot 0 and slot len(cold_hosts) with slot 0 later in LRU
+    # so the kernel's min-slot selection matches CPU reference()'s last-seen-in-LRU mapping while protecting both.
+    if len(cold_hosts) >= 2:
+        dup_slot = len(cold_hosts)
+        dgi[0, dup_slot] = cold_hosts[0]
+        lru[0, 0], lru[0, dup_slot] = dup_slot, 0
+    expected = reference(logical, requests, states, source, resident, hot_table, dgi, lru, block)
+    actual, attention = run_resolver(
+        logical,
+        hot_table,
+        requests,
+        states,
+        source,
+        resident,
+        dgi,
+        lru,
+        block=block,
+        union_rows=union_rows,
+        host_rows=(pages + 2) * block,
+        attention_capacity=attention_capacity,
+        attention_block_stride=block,
+    )
+    if attention_capacity:
+        _assert_compact_matches_reference(actual, expected, attention, attention_capacity, block, msg="compact: ")
+    else:
+        assert_matches_reference(actual, expected)
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="",
+    feature="",
+    parallel="",
+    deploy="",
+    hardware="A5",
+    quantization="",
+    graph_mode="eager",
+)
+@pytest.mark.parametrize(
+    ("hot_size", "resident_null_block", "attention_capacity", "attention_block_stride", "all_valid", "extra_cold_src"),
+    [
+        (10240, 0, 65536, 128, False, False),
+        (14336, 0, 65536, 128, False, False),
+        (14336, 0, 65536, 128, True, False),  # all-valid compact shortcut (counts == topk)
+        (16384, 0, 65536, 128, False, False),  # non-pow2 hashSize also takes fast path
+        (14336, 2**32 + 1, 0, 256, False, False),  # wide sentinel must not truncate in int32; attn_blk_stride > 128
+        (14336, 1, 65536, 128, False, False),  # explicit non-zero resident_null_block triggers fallback when hit
+        (14336, 0, 65536, 128, False, True),  # src_cols > res_cols with live cold page must NOT fast-path
+    ],
+)
+def test_hisparse_resolve_residency_a5_all_resident_fast_path(
+    hot_size, resident_null_block, attention_capacity, attention_block_stride, all_valid, extra_cold_src
+):
+    """Verify A5 all-resident fast path and its fallback boundaries match CPU reference."""
+    block, rows, topk, res_pages = 128, 2, 2048, 256
+    src_pages = res_pages + 4 if extra_cold_src else res_pages
+    generator = torch.Generator().manual_seed(SEED + 1)
+    logical = torch.randint(0, res_pages * block, (rows, topk), generator=generator, dtype=torch.int32)
+    if extra_cold_src:
+        logical[0, :64] = (res_pages + 1) * block
+    elif not all_valid:
+        logical[0, -16:] = -1
+    requests = torch.zeros(rows, dtype=torch.int32)
+    states = torch.zeros(1, dtype=torch.int32)
+    source = torch.arange(1, src_pages + 1, dtype=torch.int32)[None, :]
+    resident = torch.arange(1, res_pages + 1, dtype=torch.int32)[None, :]
+    hot_table = torch.arange(1, (hot_size + block - 1) // block + 1, dtype=torch.int32)[None, :]
+    dgi = torch.full((1, hot_size), -1, dtype=torch.int32)
+    lru = torch.arange(hot_size, dtype=torch.int16)[None, :].contiguous()
+    # Reference sees resident padded to src_pages with null blocks so out-of-res_cols pages resolve cold.
+    ref_resident = torch.cat((resident, torch.full((1, src_pages - res_pages), -1, dtype=torch.int32)), dim=1)
+    expected = reference(
+        logical,
+        requests,
+        states,
+        source,
+        ref_resident,
+        hot_table,
+        dgi,
+        lru,
+        block,
+        resident_null_block=resident_null_block,
+    )
+
+    device = torch.device("npu", torch.npu.current_device())
+    l_d, ht_d, req_d, st_d, src_d, res_d, dgi_d, lru_d = [
+        t.to(device) for t in (logical, hot_table, requests, states, source, resident, dgi, lru)
+    ]
+    valid_rows = torch.tensor([rows], dtype=torch.int32, device=device)
+    errors = torch.zeros((rows, 8), dtype=torch.int32, device=device)
+    output = torch.empty_like(l_d)
+    resolved = torch.empty_like(l_d)
+    attention = torch.empty_like(l_d)
+    counts = torch.empty(rows, dtype=torch.int32, device=device)
+    sh = torch.full_like(output, -9)
+    sd = torch.full_like(output, -9)
+    sc = torch.empty_like(counts)
+    stats = torch.zeros(2, dtype=torch.int64, device=device)
+    _resolve_op()(
+        l_d,
+        ht_d,
+        req_d,
+        st_d,
+        src_d,
+        res_d,
+        valid_rows,
+        dgi_d,
+        lru_d,
+        output,
+        resolved,
+        errors,
+        attention,
+        counts,
+        sh,
+        sd,
+        sc,
+        None,
+        stats,
+        (src_pages + 2) * block,
+        block,
+        block,
+        block,
+        resident_null_block,
+        attention_block_stride,
+        hot_size,
+        attention_capacity,
+    )
+    torch.npu.synchronize()
+    assert torch.all(errors[:, 0].cpu() == 0).item()
+
+    actual = (output, counts, sh, sd, sc, dgi_d, lru_d, stats)
+    if attention_capacity:
+        _assert_compact_matches_reference(
+            actual, expected, attention, attention_capacity, block, attention_block_stride, msg="all_resident: "
+        )
+    else:
+        mapped = torch.where(expected[0] >= 0, expected[0] // block * attention_block_stride + expected[0] % block, -1)
+        torch.testing.assert_close(attention.cpu(), mapped, msg="all_resident: attention")
+        assert_matches_reference(actual, expected, msg="all_resident: ")
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="",
+    feature="",
+    parallel="",
+    deploy="",
+    hardware="A5",
+    quantization="",
+    graph_mode="eager",
+)
+@pytest.mark.parametrize("rows", [7, 8])
+def test_hisparse_resolve_residency_a5_positions_scan_boundary(rows):
+    """Test single-pass vs multi-tile miss scan threshold at positions = 7*2048 vs 8*2048 for hot=14336."""
+    block, topk, hot_size, pages = 128, 2048, 14336, 512
+    generator = torch.Generator().manual_seed(SEED + rows)
+    logical = torch.randint(0, pages * block, (rows, topk), generator=generator, dtype=torch.int32)
+    requests = torch.zeros(rows, dtype=torch.int32)
+    states = torch.zeros(1, dtype=torch.int32)
+    source = torch.arange(1, pages + 1, dtype=torch.int32)[None, :]
+    resident = torch.zeros(1, pages, dtype=torch.int32)
+    resident[0, :32] = 700 + torch.arange(32, dtype=torch.int32)
+    hot_table = torch.arange(1, hot_size // block + 1, dtype=torch.int32)[None, :]
+    dgi = torch.full((1, hot_size), -1, dtype=torch.int32)
+    dgi[0, :128] = (source[0, 32] * block) + torch.arange(128, dtype=torch.int32)
+    lru = torch.arange(hot_size, dtype=torch.int16)[None, :].contiguous()
+    expected = reference(logical, requests, states, source, resident, hot_table, dgi, lru, block)
+    actual, _ = run_resolver(
+        logical,
+        hot_table,
+        requests,
+        states,
+        source,
+        resident,
+        dgi,
+        lru,
+        block=block,
+        union_rows=hot_size,
+        host_rows=(pages + 2) * block,
+    )
+    assert_matches_reference(actual, expected, msg=f"rows={rows}: ")
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="",
+    feature="",
+    parallel="",
+    deploy="",
+    hardware="A5",
+    quantization="",
+    graph_mode="eager",
+)
+@pytest.mark.parametrize("hot_size", [10240, 14336])
+@pytest.mark.parametrize("compact", [False, True])
+def test_hisparse_resolve_residency_a5_overflow_and_abi_boundaries(hot_size, compact):
+    """Verify overflow preserves state & zeroes counts, strided logical, huge source page, valid_rows and miss_mask."""
+    block, topk, pages, max_union, overflow_tokens = 128, 2048, 256, 2048, 2400
+    # Rows 0-1: overflowing req 0 (2400 unique > max_union 2048); Rows 2-3: valid mixed sibling req 1;
+    # Row 4: invalid req=-1; Row 5: tail > valid_rows.
+    rows, valid_rows_count = 6, 5
+    logical_stride = topk + 16
+    generator = torch.Generator().manual_seed(SEED + 9)
+    padded_logical = torch.full((rows, logical_stride), -99, dtype=torch.int32)
+    core_logical = torch.randint(0, 14 * block, (rows, topk), generator=generator, dtype=torch.int32)
+    # Force 2400 unique cold tokens across req 0 (rows 0-1), exceeding max_union=2048 while fitting hash_size=4096.
+    core_logical[:2] = -1
+    core_logical[0, :1200] = torch.arange(32 * block, 32 * block + 1200, dtype=torch.int32)
+    core_logical[1, :1200] = torch.arange(32 * block + 1200, 32 * block + overflow_tokens, dtype=torch.int32)
+    # Inject a huge source page (> INT32_MAX // 128) in req 1 row 2 col 0; must be rejected cleanly by host_rows check.
+    core_logical[2, 0] = (pages - 1) * block + 5
+    padded_logical[:, :topk] = core_logical
+
+    requests = torch.tensor([0, 0, 1, 1, -1, 1], dtype=torch.int32)
+    states = torch.tensor([1, 0], dtype=torch.int32)
+    host_rows = pages * block
+    source = torch.arange(1, pages + 1, dtype=torch.int32).view(1, pages).repeat(2, 1)
+    source[1, pages - 1] = 1 << 25
+    resident = torch.zeros((2, pages), dtype=torch.int32)
+    resident[0, :8] = 600 + torch.arange(8, dtype=torch.int32)
+    hot_table = torch.arange(1, hot_size // block + 1, dtype=torch.int32).view(1, -1).repeat(2, 1)
+    dgi_init = torch.full((2, hot_size), -1, dtype=torch.int32)
+    lru_init = torch.arange(hot_size, dtype=torch.int16).view(1, hot_size).repeat(2, 1).contiguous()
+
+    # Golden reference only for valid non-overflowing sibling request (rows 2..3), masking huge host page out.
+    ref_logical = core_logical[2:4].clone()
+    ref_logical[ref_logical >= (pages - 1) * block] = -1
+    ref_expected = reference(
+        ref_logical,
+        torch.tensor([1, 1], dtype=torch.int32),
+        states,
+        source,
+        resident,
+        hot_table,
+        dgi_init,
+        lru_init,
+        block,
+    )
+
+    dev = torch.device("npu", torch.npu.current_device())
+    l_d, ht_d, req_d, st_d, src_d, res_d, dgi_d, lru_d = [
+        t.to(dev) for t in (padded_logical, hot_table, requests, states, source, resident, dgi_init, lru_init)
+    ]
+    l_view = l_d[:, :topk]
+    valid_rows = torch.tensor([valid_rows_count], dtype=torch.int32, device=dev)
+    errors = torch.full((rows, 8), 7, dtype=torch.int32, device=dev)
+    output = torch.full((rows, topk), 99, dtype=torch.int32, device=dev)
+    resolved = torch.full((rows, topk), 99, dtype=torch.int32, device=dev)
+    attention = torch.full((rows, topk), 99, dtype=torch.int32, device=dev)
+    counts = torch.full((rows,), 99, dtype=torch.int32, device=dev)
+    sh = torch.full((rows, topk), -9, dtype=torch.int32, device=dev)
+    sd = torch.full((rows, topk), -9, dtype=torch.int32, device=dev)
+    sc = torch.full((rows,), 99, dtype=torch.int32, device=dev)
+    miss_mask = torch.full((rows, topk), 3, dtype=torch.uint8, device=dev)
+    stats_init = torch.tensor([10, 20], dtype=torch.int64)
+    stats = stats_init.to(dev)
+    attn_cap = 131072 if compact else 0
+
+    _resolve_op()(
+        l_view,
+        ht_d,
+        req_d,
+        st_d,
+        src_d,
+        res_d,
+        valid_rows,
+        dgi_d,
+        lru_d,
+        output,
+        resolved,
+        errors,
+        attention,
+        counts,
+        sh,
+        sd,
+        sc,
+        miss_mask,
+        stats,
+        host_rows,
+        block,
+        block,
+        block,
+        0,
+        block,
+        max_union,
+        attn_cap,
+    )
+    torch.npu.synchronize()
+
+    # Overflowing req 0 (rows 0..1, state 1): tags/lru untouched, outputs reset to -1/0, errors[0,0] = 2400.
+    torch.testing.assert_close(dgi_d[1].cpu(), dgi_init[1])
+    torch.testing.assert_close(lru_d[1].cpu(), lru_init[1])
+    assert errors[0, 0].item() == overflow_tokens
+    assert torch.all(output[:2].cpu() == -1).item()
+    assert torch.all(attention[:2].cpu() == -1).item()
+    assert torch.all(counts[:2].cpu() == 0).item()
+    assert torch.all(sc[:2].cpu() == 0).item()
+
+    # Padded req=-1 row (4) and tail >= valid_rows (5): clean zero/sentinel outputs.
+    for row in (4, 5):
+        assert torch.all(errors[row].cpu() == 0).item()
+        assert torch.all(output[row].cpu() == -1).item()
+        assert torch.all(attention[row].cpu() == -1).item()
+        assert counts[row].item() == 0
+        assert sc[row].item() == 0
+        assert torch.all(miss_mask[row].cpu() == 0).item()
+
+    # Valid sibling req 1 (rows 2..3, state 0): matches reference + stats accumulated on pre-existing counters.
+    assert torch.all(errors[2].cpu() == 0).item()
+    assert resolved[2, 0].item() == -1
+    torch.testing.assert_close(output[2:4].cpu(), ref_expected[0])
+    torch.testing.assert_close(sc[2:4].cpu(), ref_expected[4])
+    torch.testing.assert_close(dgi_d[0].cpu(), ref_expected[5][0])
+    torch.testing.assert_close(lru_d[0].cpu(), ref_expected[6][0])
+    torch.testing.assert_close(stats.cpu(), stats_init + ref_expected[7])
+    if compact:
+        _assert_compact_matches_reference(
+            (output[2:4], counts[2:4], sh[2:4], sd[2:4], sc[2:4], dgi_d, lru_d, stats - stats_init.to(dev)),
+            ref_expected,
+            attention[2:4],
+            attn_cap,
+            block,
+            msg="sibling_compact: ",
+        )
+    else:
+        torch.testing.assert_close(counts[2:4].cpu(), ref_expected[1])
+        torch.testing.assert_close(attention[2:4].cpu(), ref_expected[0])
+    # First-reference misses equal swap_counts[2] + swap_counts[3].
+    assert int(miss_mask[2:4].sum().item()) == int(sc[2:4].sum().item())
+
+
 @_arch22_only
 @pytest.mark.parametrize("compact", [False, True])
 def test_hisparse_resolve_residency_random_request_unions(compact):
@@ -857,7 +1264,7 @@ def test_hisparse_resolve_residency_resident_fast_path_dynamic_graph(
     counts, swap_counts = (torch.empty(rows, dtype=torch.int32, device="npu") for _ in range(2))
     mask = torch.empty_like(indices, dtype=mask_dtype)
     stats = torch.zeros(2, dtype=torch.int64, device="npu")
-    errors = torch.empty((rows, 8), dtype=torch.int32, device="npu")
+    errors = torch.zeros((rows, 8), dtype=torch.int32, device="npu")
     valid_rows = torch.tensor([rows], dtype=torch.int32, device="npu")
     capacity = (resident_base + state_count * cols) * 256
 

@@ -65,10 +65,15 @@ __simt_callee__ inline int scan_tiles_small(
     return sums[kTotal];
 }
 
-__simt_callee__ inline int hash_slot(int key, int size) {
+template<bool kPow2Hash>
+__simt_callee__ inline int hash_slot(int key, int size, int mask) {
     const uint32_t mixed = uint32_t(key) * 2654435761U;
-    return (size & (size - 1)) == 0 ? int(mixed & (size - 1)) :
-        int((uint64_t(mixed) * uint32_t(size)) >> 32);
+    if constexpr (kPow2Hash) {
+        return int(mixed & uint32_t(mask));
+    } else {
+        return (size & (size - 1)) == 0 ? int(mixed & uint32_t(mask)) :
+            int((uint64_t(mixed) * uint32_t(size)) >> 32);
+    }
 }
 
 __simt_callee__ inline void store_miss(__ubuf__ uint64_t* d, int64_t index, int value) {
@@ -77,33 +82,47 @@ __simt_callee__ inline void store_miss(__ubuf__ uint64_t* d, int64_t index, int 
     else ((__gm__ int32_t*)d[15])[index] = value;
 }
 
-__simt_callee__ inline int lookup(__ubuf__ int* keys, int key, int size) {
-    int h = hash_slot(key, size);
+template<bool kPow2Hash>
+__simt_callee__ inline int lookup(__ubuf__ int* keys, int key, int size, int mask) {
+    int h = hash_slot<kPow2Hash>(key, size, mask);
     for (int probes = 0; probes < size; ++probes) {
         int old = keys[h];
         if (old == key) return h;
         if (old == -1) return -1;
-        h = h + 1 == size ? 0 : h + 1;
+        if constexpr (kPow2Hash) {
+            h = (h + 1) & mask;
+        } else {
+            h = h + 1 == size ? 0 : h + 1;
+        }
     }
     return -1;
 }
 
-template<bool kQualified>
-__simt_callee__ inline int attention_row(__ubuf__ uint64_t* d, int id) {
+template<bool kBlock128>
+__simt_callee__ inline int attention_row(int id, int blk, int attn_blk_stride, int64_t attn_cap) {
     // Widen before multiplying: a later int64 addition cannot fix overflow.
-    const int block = kQualified ? 128 : int(d[48]);
-    const int64_t mapped = id >= 0 ? int64_t(id / block) * int(d[51]) + id % block : -1;
-    return mapped >= 0 && mapped < int64_t(d[55]) ? int(mapped) : -1;
+    int64_t mapped = -1;
+    if (id >= 0) {
+        if constexpr (kBlock128) {
+            mapped = int64_t(id >> 7) * attn_blk_stride + (id & 127);
+        } else {
+            mapped = int64_t(id / blk) * attn_blk_stride + (id % blk);
+        }
+    }
+    return mapped >= 0 && mapped < attn_cap ? int(mapped) : -1;
 }
 
 // Only the optional Attention output is compacted. Refill still consumes the
 // original virtual-page row IDs and the unchanged request-union swap plan.
-template<bool kQualified>
+template<bool kBlock128, int kTopk>
 __simt_callee__ inline void compact_attention(
     __ubuf__ uint64_t* d, __ubuf__ int* scratch, int row, bool already_mapped = false) {
     const int tid = threadIdx.x;
-    const int topk = int(d[33]);
-    const int tiles = (topk + 31) / 32;
+    const int topk = kTopk ? kTopk : int(d[33]);
+    const int tiles = kTopk ? ((kTopk + 31) / 32) : ((topk + 31) / 32);
+    const int blk = kBlock128 ? 128 : int(d[48]);
+    const int attn_blk_stride = int(d[51]);
+    const int64_t attn_cap = int64_t(d[55]);
     auto physical = (__gm__ int32_t*)d[8];
     auto attention = (__gm__ int32_t*)d[9];
     auto counts = (__gm__ int32_t*)d[11];
@@ -118,7 +137,7 @@ __simt_callee__ inline void compact_attention(
     for (int base = 0; base < topk; base += kThreads) {
         const int col = base + tid;
         const int value = col < topk ? (already_mapped ? attention[target_row + col] :
-            attention_row<kQualified>(d, physical[source_row + col])) : -1;
+            attention_row<kBlock128>(physical[source_row + col], blk, attn_blk_stride, attn_cap)) : -1;
         if (col < topk) values[col] = value;
         const uint32_t mask = asc_ballot(int(value >= 0));
         if ((tid & 31) == 0 && col < topk) masks[col >> 5] = mask;
@@ -127,6 +146,12 @@ __simt_callee__ inline void compact_attention(
     int total;
     if (tiles <= 32) {
         total = scan_tiles_small(tid < tiles ? __popc(masks[tid]) : 0, offsets, sums, tid, tiles);
+    } else if (tiles <= kThreads) {
+        const int count = tid < tiles ? __popc(masks[tid]) : 0;
+        const int preceding = prefix(count, sums, tid);
+        total = sums[kTotal];
+        if (tid < tiles) offsets[tid] = preceding - count;
+        asc_syncthreads();
     } else {
         total = 0;
         for (int base = 0; base < tiles; base += kThreads) {
@@ -152,7 +177,7 @@ __simt_callee__ inline void compact_attention(
     asc_syncthreads();
 }
 
-template<bool kQualified>
+template<bool kBlock128, int kTopk, int kHot, bool kPow2Hash>
 __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     __ubuf__ uint64_t* d, __ubuf__ int* scratch, int first) {
     const int tid = threadIdx.x;
@@ -174,47 +199,65 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     auto stats = (__gm__ int64_t*)d[16];
     auto errors = (__gm__ int32_t*)d[17];
     auto num_valid_rows = (__gm__ int32_t*)d[18];
-    const int rows = d[32];
-    const int topk = kQualified ? 2048 : int(d[33]);
-    const int hot = kQualified ? 10240 : int(d[34]);
-    const int hash_size = kQualified ? 16384 : int(d[54]);
-    const bool compact = d[55] != 0;
+
+    const int rows = int(d[32]);
+    const int topk = kTopk ? kTopk : int(d[33]);
+    const int hot = kHot ? kHot : int(d[34]);
+    const int hash_size = int(d[54]);
+    const int hash_mask = hash_size - 1;
+    const int64_t attn_cap = int64_t(d[55]);
+    const bool compact = attn_cap != 0;
+    const int attn_stride = int(d[50]);
+    const int attn_blk_stride = int(d[51]);
+    const int counts_stride = int(d[52]);
+    const int64_t host_rows = int64_t(d[35]);
+    const int logical_stride = int(d[36]);
     const int valid_rows = num_valid_rows ? minimum(rows, maximum(0, num_valid_rows[0])) : rows;
+
     if (first >= valid_rows) {
         if (tid < 8 && errors) errors[first * 8 + tid] = 0;
         for (int i = tid; i < topk; i += kThreads) {
             const int64_t index = int64_t(first) * topk + i;
             output[index] = -1;
-            if (attention) attention[int64_t(first) * d[50] + i] = -1;
+            if (attention) attention[int64_t(first) * attn_stride + i] = -1;
             if (resolved) resolved[index] = -1;
             store_miss(d, index, 0);
         }
         if (tid == 0) {
-            if (counts) counts[int64_t(first) * d[52]] = 0;
+            if (counts) counts[int64_t(first) * counts_stride] = 0;
             if (swap_counts) swap_counts[first] = 0;
         }
         return;
     }
-    int request = requests ? requests[first] : first;
-    int state = states ? ((request >= 0 && request < int(d[37])) ? states[request] : -1) : request;
-    bool state_valid = state >= 0 && state < int(d[38]);
+
+    const int request = requests ? requests[first] : first;
+    const int state = states ? ((request >= 0 && request < int(d[37])) ? states[request] : -1) : request;
+    const bool state_valid = state >= 0 && state < int(d[38]);
+    const int src_cols = int(d[40]);
+    const int res_cols = int(d[44]);
+    const int64_t res_null = int64_t(d[47]);
+    const __gm__ int32_t* src_row = (source && state_valid && request >= 0 && request < int(d[39]))
+        ? (source + int64_t(request) * int(d[41])) : nullptr;
+    const __gm__ int32_t* res_row = (resident && state_valid && state < int(d[43]))
+        ? (resident + int64_t(state) * int(d[45])) : nullptr;
+
     // Source/Resident tables are immutable for this invocation. A complete
     // device-table proof lets every AIV translate its own row independently;
     // a mixed request still uses the original leader-owned union/LRU path.
     // The row loop handles dynamic topk, but page translation below assumes 128 tokens.
     const bool compact_pages_128 = compact && d[42] == 128 && d[46] == 128 && d[48] == 128;
-    if ((kQualified || compact_pages_128) && source && resident && requests && attention && num_valid_rows &&
-        int(d[50]) == topk && state_valid && state < int(d[43]) &&
-        request >= 0 && request < int(d[39]) && int(d[40]) > 0 && int(d[44]) > 0) {
-        const int host0 = source[int64_t(request) * d[41]];
-        const int page0 = resident[int64_t(state) * d[45]];
+    if (((kBlock128 && kTopk == 2048) || compact_pages_128) && src_row && res_row && requests && attention &&
+        num_valid_rows && attn_stride == topk && src_cols > 0 && res_cols > 0) {
+        const int host0 = src_row[0];
+        const int page0 = res_row[0];
         // The ordinary cold case returns to the old path without a page scan.
-        if (host0 <= 0 || (page0 >= 0 && page0 != int(d[47]))) {
+        if (host0 <= 0 || (page0 >= 0 && int64_t(page0) != res_null)) {
             bool missing = false;
-            for (int col = tid; col < int(d[40]); col += kThreads) {
-                const int host_page = source[int64_t(request) * d[41] + col];
-                const int page = col < int(d[44]) ? resident[int64_t(state) * d[45] + col] : int(d[47]);
-                missing |= host_page > 0 && (page < 0 || page > 0xFFFFFF || page == int(d[47]));
+            for (int col = tid; col < src_cols; col += kThreads) {
+                const int host_page = src_row[col];
+                const bool has_res = col < res_cols;
+                const int page = has_res ? res_row[col] : -1;
+                missing |= host_page > 0 && (!has_res || page < 0 || page > 0xFFFFFF || int64_t(page) == res_null);
             }
             const int lane = tid & 31;
             const uint32_t warp_missing = asc_ballot(int(missing));
@@ -230,19 +273,30 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             if (all_resident) {
                 int valid_count = 0;
                 bool attention_invalid = false;
+                const __gm__ int32_t* log_row = logical + int64_t(first) * logical_stride;
+                __gm__ int32_t* attn_out = attention + int64_t(first) * topk;
                 for (int i = tid; i < topk; i += kThreads) {
-                    const int token = logical[int64_t(first) * d[36] + i];
-                    const int col = token >= 0 ? token / 128 : -1;
-                    const int host_page = token >= 0 && col < int(d[40]) ? source[int64_t(request) * d[41] + col] : 0;
-                    int host = token >= 0 && host_page > 0 ? host_page * 128 + token % 128 : -1;
-                    const int page = token >= 0 && col < int(d[44]) ? resident[int64_t(state) * d[45] + col] : int(d[47]);
-                    const int device = token >= 0 && page >= 0 && page != int(d[47]) ? page * 128 + token % 128 : -1;
-                    if (host < 0 || int64_t(host) >= int64_t(d[35])) host = -1;
+                    const int token = log_row[i];
+                    int host = -1;
+                    int device = -1;
+                    if (token >= 0) {
+                        const int col = token >> 7;
+                        const int off = token & 127;
+                        const int host_page = col < src_cols ? src_row[col] : 0;
+                        if (host_page > 0) {
+                            const int64_t host64 = (int64_t(host_page) << 7) + off;
+                            if (host64 >= 0 && host64 < host_rows) host = int(host64);
+                        }
+                        if (col < res_cols) {
+                            const int page = res_row[col];
+                            if (page >= 0 && int64_t(page) != res_null) device = (page << 7) + off;
+                        }
+                    }
                     const int64_t index = int64_t(first) * topk + i;
                     output[index] = device;
-                    const int mapped = compact ? attention_row<kQualified>(d, device) :
-                        (device >= 0 ? device / 128 * int(d[51]) + device % 128 : -1);
-                    attention[int64_t(first) * d[50] + i] = mapped;
+                    const int mapped = compact ? attention_row<true>(device, 128, attn_blk_stride, attn_cap) :
+                        (device >= 0 ? (device >> 7) * attn_blk_stride + (device & 127) : -1);
+                    attn_out[i] = mapped;
                     attention_invalid |= mapped < 0;
                     if (resolved) resolved[index] = host;
                     store_miss(d, index, 0);
@@ -253,13 +307,13 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                     asc_syncthreads();
                     if (scratch[kError]) {
                         asc_syncthreads();
-                        compact_attention<kQualified>(d, scratch, first, true);
+                        compact_attention<true, kTopk>(d, scratch, first, true);
                     } else if (tid == 0 && counts) {
-                        counts[int64_t(first) * d[52]] = topk;
+                        counts[int64_t(first) * counts_stride] = topk;
                     }
                 } else if (counts) {
                     prefix(valid_count, scratch, tid);
-                    if (tid == 0) counts[int64_t(first) * d[52]] = scratch[kTotal];
+                    if (tid == 0) counts[int64_t(first) * counts_stride] = scratch[kTotal];
                 }
                 if (tid == 0 && swap_counts) swap_counts[first] = 0;
                 // Nonleader error rows were untouched by the original path.
@@ -268,9 +322,12 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             }
         }
     }
+
     if (requests && first > 0 && requests[first - 1] == request) return;
     int end = first + 1;
     while (requests && end < valid_rows && requests[end] == request) ++end;
+    const int num_rows = end - first;
+
     __ubuf__ int* keys = scratch;
     __ubuf__ int* values = keys + hash_size;
     __ubuf__ int* temp = values + hash_size;
@@ -280,287 +337,385 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     if (tid < kWarps + 8) sums[tid] = 0;
     if (tid < 8 && errors) errors[first * 8 + tid] = 0;
     asc_syncthreads();
+
+    const int src_blk = kBlock128 ? 128 : int(d[42]);
+    const int res_blk = kBlock128 ? 128 : int(d[46]);
+    const int hot_blk = kBlock128 ? 128 : int(d[48]);
+
     int cold_references = 0;
     for (int row = first; row < end; ++row) {
+        const __gm__ int32_t* log_row = logical + int64_t(row) * logical_stride;
+        __gm__ int32_t* out_row = output + int64_t(row) * topk;
+        __gm__ int32_t* resv_row = resolved ? (resolved + int64_t(row) * topk) : nullptr;
         int valid_count = 0;
         for (int i = tid; i < topk; i += kThreads) {
-            int token = logical[int64_t(row) * d[36] + i];
-            int host = token, device = -1;
+            const int token = log_row[i];
+            int host = token;
+            int device = -1;
             if (source) {
-                int col = token >= 0 ? token / int(d[42]) : -1;
-                bool valid = state_valid && token >= 0 && request >= 0 && request < int(d[39]) && col < int(d[40]);
-                int page = valid ? source[int64_t(request) * d[41] + col] : 0;
-                host = valid && page > 0 ? page * int(d[42]) + token % int(d[42]) : -1;
-                if (resident) {
-                    col = token >= 0 ? token / int(d[46]) : -1;
-                    valid = state_valid && token >= 0 && state < int(d[43]) && col < int(d[44]);
-                    page = valid ? resident[int64_t(state) * d[45] + col] : int(d[47]);
-                    device = valid && page >= 0 && page != int(d[47]) ? page * int(d[46]) + token % int(d[46]) : -1;
+                if constexpr (kBlock128) {
+                    const int col = token >= 0 ? (token >> 7) : -1;
+                    const int off = token & 127;
+                    const bool valid_src = src_row && token >= 0 && col < src_cols;
+                    const int page_s = valid_src ? src_row[col] : 0;
+                    const int64_t host64 = valid_src && page_s > 0 ? (int64_t(page_s) << 7) + off : -1;
+                    host = (host64 >= 0 && host64 < host_rows) ? int(host64) : -1;
+                    if (resident && res_row && token >= 0 && col < res_cols) {
+                        const int page_r = res_row[col];
+                        if (page_r >= 0 && int64_t(page_r) != res_null) device = (page_r << 7) + off;
+                    }
+                } else {
+                    int col = token >= 0 ? token / src_blk : -1;
+                    bool valid = src_row && token >= 0 && col < src_cols;
+                    int page = valid ? src_row[col] : 0;
+                    const int64_t host64 = valid && page > 0 ? int64_t(page) * src_blk + token % src_blk : -1;
+                    host = (host64 >= 0 && host64 < host_rows) ? int(host64) : -1;
+                    if (resident) {
+                        col = token >= 0 ? token / res_blk : -1;
+                        if (res_row && token >= 0 && col < res_cols) {
+                            page = res_row[col];
+                            if (page >= 0 && int64_t(page) != res_null) device = page * res_blk + token % res_blk;
+                        }
+                    }
                 }
             }
-            if (!state_valid || host < 0 || int64_t(host) >= int64_t(d[35])) host = -1;
+            if (!state_valid || host < 0 || int64_t(host) >= host_rows) host = -1;
             if (!state_valid) device = -1;
-            int64_t index = int64_t(row) * topk + i;
-            output[index] = device;
-            if (resolved) resolved[index] = host;
-            store_miss(d, index, 0);
+            out_row[i] = device;
+            if (resv_row) resv_row[i] = host;
+            store_miss(d, int64_t(row) * topk + i, 0);
             valid_count += device >= 0 || host >= 0;
-            if (device < 0 && host >= 0) {
-                ++cold_references;
-
-            }
+            if (device < 0 && host >= 0) ++cold_references;
         }
         if (counts && !compact) {
             prefix(valid_count, sums, tid);
-            if (tid == 0) counts[int64_t(row) * d[52]] = sums[kTotal];
+            if (tid == 0) counts[int64_t(row) * counts_stride] = sums[kTotal];
             asc_syncthreads();
         }
     }
+
     prefix(cold_references, sums, tid);
-    int total_references = sums[kTotal];
+    const int total_references = sums[kTotal];
     asc_syncthreads();
+
     if (!state_valid || total_references == 0 || sums[kError]) {
         const bool failed = sums[kError] != 0;
         if (compact) asc_syncthreads();
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
             if (compact) {
-                compact_attention<kQualified>(d, scratch, row);
-            } else for (int i = tid; i < topk; i += kThreads) {
-                int value = output[int64_t(row) * topk + i];
-                if (attention) attention[int64_t(row) * d[50] + i] =
-                    value >= 0 ? value / int(d[48]) * int(d[51]) + value % int(d[48]) : -1;
+                compact_attention<kBlock128, kTopk>(d, scratch, row);
+            } else if (attention) {
+                __gm__ int32_t* attn_out = attention + int64_t(row) * attn_stride;
+                const __gm__ int32_t* phys_row = output + int64_t(row) * topk;
+                for (int i = tid; i < topk; i += kThreads) {
+                    const int value = phys_row[i];
+                    if constexpr (kBlock128) {
+                        attn_out[i] = value >= 0 ? (value >> 7) * attn_blk_stride + (value & 127) : -1;
+                    } else {
+                        attn_out[i] = value >= 0 ? (value / hot_blk) * attn_blk_stride + (value % hot_blk) : -1;
+                    }
+                }
             }
         }
         if (tid == 0 && failed && errors) errors[first * 8] = -1;
         return;
     }
+
     // Match upstream's Resident-first path: initialize the union only when
-    // the request actually needs Host/Hot resolution. Re-read translated rows;
-    // resolved is invocation-owned and always bound by the wrapper.
+    // the request actually needs Host/Hot resolution. Re-read translated rows.
     for (int i = tid; i < hash_size; i += kThreads) {
         keys[i] = -1;
         values[i] = 0x7FFFFFFF;
     }
     asc_syncthreads();
+
     for (int row = first; row < end; ++row) {
+        const __gm__ int32_t* out_row = output + int64_t(row) * topk;
+        const __gm__ int32_t* resv_row = resolved + int64_t(row) * topk;
+        const int row_base = (row - first) * topk;
         for (int i = tid; i < topk; i += kThreads) {
-            const int64_t index = int64_t(row) * topk + i;
-            const int host = resolved[index];
-            if (output[index] < 0 && host >= 0) {
-                int h = hash_slot(host, hash_size);
+            const int host = resv_row[i];
+            if (out_row[i] < 0 && host >= 0) {
+                int h = hash_slot<kPow2Hash>(host, hash_size, hash_mask);
                 bool inserted = false;
                 for (int probe = 0; probe < hash_size; ++probe) {
-                    // Keys only transition from empty to an immutable host
-                    // ID during insertion. Occupied reads need no CAS. Values
-                    // only decrease, so a settled earlier position needs no min.
                     int old = keys[h];
                     if (old == -1) old = asc_atomic_cas(keys + h, -1, host);
                     if (old == -1 || old == host) {
-                        int position = (row - first) * topk + i;
+                        const int position = row_base + i;
                         if (values[h] > position) asc_atomic_min(values + h, position);
                         inserted = true;
                         break;
                     }
-                    h = h + 1 == hash_size ? 0 : h + 1;
+                    if constexpr (kPow2Hash) {
+                        h = (h + 1) & hash_mask;
+                    } else {
+                        h = h + 1 == hash_size ? 0 : h + 1;
+                    }
                 }
                 if (!inserted) asc_atomic_or(sums + kError, 1);
             }
         }
     }
     asc_syncthreads();
+
     if (sums[kError]) {
         if (tid == 0 && errors) errors[first * 8] = -1;
         if (compact) asc_syncthreads();
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
             if (compact) {
-                compact_attention<kQualified>(d, scratch, row);
-            } else for (int i = tid; i < topk; i += kThreads) {
-                const int value = output[int64_t(row) * topk + i];
-                if (attention) attention[int64_t(row) * d[50] + i] =
-                    value >= 0 ? value / int(d[48]) * int(d[51]) + value % int(d[48]) : -1;
+                compact_attention<kBlock128, kTopk>(d, scratch, row);
+            } else if (attention) {
+                __gm__ int32_t* attn_out = attention + int64_t(row) * attn_stride;
+                const __gm__ int32_t* phys_row = output + int64_t(row) * topk;
+                for (int i = tid; i < topk; i += kThreads) {
+                    const int value = phys_row[i];
+                    if constexpr (kBlock128) {
+                        attn_out[i] = value >= 0 ? (value >> 7) * attn_blk_stride + (value & 127) : -1;
+                    } else {
+                        attn_out[i] = value >= 0 ? (value / hot_blk) * attn_blk_stride + (value % hot_blk) : -1;
+                    }
+                }
             }
         }
         return;
     }
+
+    const __gm__ int32_t* dgi_row = dgi + int64_t(state) * hot;
+    __gm__ int16_t* lru_row = lru + int64_t(state) * hot;
+    const __gm__ int32_t* hot_table_row = table + int64_t(request) * int(d[49]);
+
     // Publish all hits before choosing ANY eviction. Duplicate cached host IDs
     // protect every copy; the minimum slot is selected, matching sorted keys.
     for (int slot = tid; slot < hot; slot += kThreads) {
-        int host = dgi[int64_t(state) * hot + slot];
-        int h = host >= 0 ? lookup(keys, host, hash_size) : -1;
+        const int host = dgi_row[slot];
+        const int h = host >= 0 ? lookup<kPow2Hash>(keys, host, hash_size, hash_mask) : -1;
         // Save membership while every Hot slot is visited. Reuse the existing
         // partition scratch only until all LRU membership masks are complete.
         temp[slot] = int(h >= 0);
         if (h >= 0) asc_atomic_min(values + h, kHit | slot);
     }
     asc_syncthreads();
+
     // Compute all warp hit masks first, then scan the tile counts once.
     // Preserve the exact stable LRU order while avoiding one block scan per
-    // 512-slot tile. No cross-AIV state or graph-lifetime changes.
+    // 512-slot tile.
     for (int base = 0; base < hot; base += kThreads) {
-        int p = base + tid;
-        int slot = p < hot ? int(lru[int64_t(state) * hot + p]) : -1;
-        bool member = slot >= 0 && slot < hot && temp[slot] != 0;
-        uint32_t mask = asc_ballot(int(p < hot && member));
-        if ((tid & 31) == 0 && p < hot) {
-            masks[p >> 5] = mask;
-            offsets[p >> 5] = __popc(mask);
+        const int p = base + tid;
+        if constexpr (kHot > 0 && (kHot % kThreads) == 0) {
+            const int slot = int(lru_row[p]);
+            const bool member = slot >= 0 && slot < hot && temp[slot] != 0;
+            const uint32_t mask = asc_ballot(int(member));
+            if ((tid & 31) == 0) {
+                masks[p >> 5] = mask;
+                offsets[p >> 5] = __popc(mask);
+            }
+        } else {
+            const int slot = p < hot ? int(lru_row[p]) : -1;
+            const bool member = slot >= 0 && slot < hot && temp[slot] != 0;
+            const uint32_t mask = asc_ballot(int(p < hot && member));
+            if ((tid & 31) == 0 && p < hot) {
+                masks[p >> 5] = mask;
+                offsets[p >> 5] = __popc(mask);
+            }
         }
     }
     asc_syncthreads();
-    int tiles = (hot + 31) / 32;
+
+    const int tiles = kHot ? ((kHot + 31) / 32) : ((hot + 31) / 32);
     int hit_count;
     if (tiles <= 32) {
         hit_count = scan_tiles_small(tid < tiles ? offsets[tid] : 0, offsets, sums, tid, tiles);
+    } else if (tiles <= kThreads) {
+        const int count = tid < tiles ? offsets[tid] : 0;
+        const int preceding = prefix(count, sums, tid);
+        hit_count = sums[kTotal];
+        if (tid < tiles) offsets[tid] = preceding - count;
+        asc_syncthreads();
     } else {
         hit_count = 0;
         for (int base = 0; base < tiles; base += kThreads) {
-            int tile = base + tid;
-            int count = tile < tiles ? offsets[tile] : 0;
-            int preceding = prefix(count, sums, tid);
-            int tile_total = sums[kTotal];
+            const int tile = base + tid;
+            const int count = tile < tiles ? offsets[tile] : 0;
+            const int preceding = prefix(count, sums, tid);
+            const int tile_total = sums[kTotal];
             if (tile < tiles) offsets[tile] = hit_count + preceding - count;
             asc_syncthreads();
             hit_count += tile_total;
         }
     }
+
     for (int p = tid; p < hot; p += kThreads) {
-        int slot = int(lru[int64_t(state) * hot + p]);
-        uint32_t mask = masks[p >> 5];
-        uint32_t bit = uint32_t(1) << (p & 31);
-        bool hit = (mask & bit) != 0;
-        int rank = offsets[p >> 5] + __popc(mask & (bit - 1)) + int(hit);
+        const int slot = int(lru_row[p]);
+        const uint32_t mask = masks[p >> 5];
+        const uint32_t bit = uint32_t(1) << (p & 31);
+        const bool hit = (mask & bit) != 0;
+        const int rank = offsets[p >> 5] + __popc(mask & (bit - 1)) + int(hit);
         temp[hit ? rank - 1 : hot - 1 - (p - rank)] = slot;
     }
     asc_syncthreads();
+
     // Count distinct misses first: bounds failure must not partially mutate LRU.
     int own_misses = 0;
     for (int h = tid; h < hash_size; h += kThreads) own_misses += keys[h] >= 0 && values[h] >= 0;
     prefix(own_misses, sums, tid);
-    int total_misses = sums[kTotal];
+    const int total_misses = sums[kTotal];
     asc_syncthreads();
+
     if (hit_count + total_misses > int(d[53]) || total_misses > hot - hit_count) {
         if (tid == 0 && errors) errors[first * 8] = hit_count + total_misses;
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
-            if (compact && tid == 0 && counts) counts[int64_t(row) * d[52]] = 0;
+            if (tid == 0 && counts) counts[int64_t(row) * counts_stride] = 0;
+            __gm__ int32_t* out_row = output + int64_t(row) * topk;
+            __gm__ int32_t* attn_out = attention ? (attention + int64_t(row) * attn_stride) : nullptr;
             for (int i = tid; i < topk; i += kThreads) {
-                output[int64_t(row) * topk + i] = -1;
-                if (attention) attention[int64_t(row) * d[50] + i] = -1;
+                out_row[i] = -1;
+                if (attn_out) attn_out[i] = -1;
             }
         }
         return;
     }
+
     // Scan all first-reference miss flags before changing hash values.
     // Stable global-position offsets preserve duplicate ordering and victims.
-    int positions = (end - first) * topk;
+    const int positions = num_rows * topk;
+    const int64_t swap_base = int64_t(first) * topk;
+    const int64_t base_idx = int64_t(first) * topk;
     if (positions <= minimum(tiles, kThreads) * 32) {
         for (int base = 0; base < positions; base += kThreads) {
-            int position = base + tid;
-            bool active = position < positions;
-            int row = first + position / topk, col = position % topk;
-            int host = active && output[int64_t(row) * topk + col] < 0 ? resolved[int64_t(row) * topk + col] : -1;
-            int h = host >= 0 ? lookup(keys, host, hash_size) : -1;
-            uint32_t mask = asc_ballot(int(h >= 0 && values[h] == position));
+            const int position = base + tid;
+            const bool active = position < positions;
+            const int64_t gidx = base_idx + position;
+            const int host = active && output[gidx] < 0 ? resolved[gidx] : -1;
+            const int h = host >= 0 ? lookup<kPow2Hash>(keys, host, hash_size, hash_mask) : -1;
+            const uint32_t mask = asc_ballot(int(h >= 0 && values[h] == position));
             if ((tid & 31) == 0 && active) {
                 masks[position >> 5] = mask;
                 offsets[position >> 5] = __popc(mask);
             }
         }
         asc_syncthreads();
-        int tiles = (positions + 31) / 32;
-        if (tiles <= 32) {
-            scan_tiles_small(tid < tiles ? offsets[tid] : 0, offsets, sums, tid, tiles);
+        const int pos_tiles = (positions + 31) / 32;
+        if (pos_tiles <= 32) {
+            scan_tiles_small(tid < pos_tiles ? offsets[tid] : 0, offsets, sums, tid, pos_tiles);
         } else {
-            int preceding = prefix(tid < tiles ? offsets[tid] : 0, sums, tid);
-            if (tid < tiles) offsets[tid] = preceding - __popc(masks[tid]);
+            const int preceding = prefix(tid < pos_tiles ? offsets[tid] : 0, sums, tid);
+            if (tid < pos_tiles) offsets[tid] = preceding - __popc(masks[tid]);
             asc_syncthreads();
         }
         for (int position = tid; position < positions; position += kThreads) {
-            uint32_t mask = masks[position >> 5];
-            uint32_t bit = uint32_t(1) << (position & 31);
+            const uint32_t mask = masks[position >> 5];
+            const uint32_t bit = uint32_t(1) << (position & 31);
             if (mask & bit) {
-                int rank = offsets[position >> 5] + __popc(mask & (bit - 1));
-                int row = first + position / topk, col = position % topk;
-                int host = resolved[int64_t(row) * topk + col];
-                int h = lookup(keys, host, hash_size);
-                int slot = temp[hot - 1 - rank];
-                int block = table[int64_t(request) * d[49] + slot / int(d[48])];
-                int physical = block * int(d[48]) + slot % int(d[48]);
+                const int rank = offsets[position >> 5] + __popc(mask & (bit - 1));
+                const int64_t gidx = base_idx + position;
+                const int host = resolved[gidx];
+                const int h = lookup<kPow2Hash>(keys, host, hash_size, hash_mask);
+                const int slot = temp[hot - 1 - rank];
+                int physical;
+                if constexpr (kBlock128) {
+                    const int blk = hot_table_row[slot >> 7];
+                    physical = (blk << 7) + (slot & 127);
+                } else {
+                    const int blk = hot_table_row[slot / hot_blk];
+                    physical = blk * hot_blk + (slot % hot_blk);
+                }
                 values[h] = kMiss | slot;
                 dgi[int64_t(state) * hot + slot] = host;
-                if (swap_host) swap_host[int64_t(first) * topk + rank] = host;
-                if (swap_device) swap_device[int64_t(first) * topk + rank] = physical;
-                store_miss(d, int64_t(row) * topk + col, 1);
+                if (swap_host) swap_host[swap_base + rank] = host;
+                if (swap_device) swap_device[swap_base + rank] = physical;
+                store_miss(d, gidx, 1);
             }
         }
         asc_syncthreads();
     } else {
-    int consumed = 0;
-    for (int base = 0; base < (end - first) * topk; base += kThreads) {
-        int position = base + tid;
-        bool active = position < (end - first) * topk;
-        int row = first + position / topk, col = position % topk;
-        int host = active && output[int64_t(row) * topk + col] < 0 ? resolved[int64_t(row) * topk + col] : -1;
-        int h = host >= 0 ? lookup(keys, host, hash_size) : -1;
-        bool miss = h >= 0 && values[h] == position;
-        int rank = prefix(miss, sums, tid) - 1 + consumed;
-        int tile_misses = sums[kTotal];
-        if (miss) {
-            int slot = temp[hot - 1 - rank];
-            int block = table[int64_t(request) * d[49] + slot / int(d[48])];
-            int physical = block * int(d[48]) + slot % int(d[48]);
-            values[h] = kMiss | slot;
-            dgi[int64_t(state) * hot + slot] = host;
-            if (swap_host) swap_host[int64_t(first) * topk + rank] = host;
-            if (swap_device) swap_device[int64_t(first) * topk + rank] = physical;
-            store_miss(d, int64_t(row) * topk + col, 1);
+        int consumed = 0;
+        for (int base = 0; base < positions; base += kThreads) {
+            const int position = base + tid;
+            const bool active = position < positions;
+            const int64_t gidx = base_idx + position;
+            const int host = active && output[gidx] < 0 ? resolved[gidx] : -1;
+            const int h = host >= 0 ? lookup<kPow2Hash>(keys, host, hash_size, hash_mask) : -1;
+            const bool miss = h >= 0 && values[h] == position;
+            const int rank = prefix(miss, sums, tid) - 1 + consumed;
+            const int tile_misses = sums[kTotal];
+            if (miss) {
+                const int slot = temp[hot - 1 - rank];
+                int physical;
+                if constexpr (kBlock128) {
+                    const int blk = hot_table_row[slot >> 7];
+                    physical = (blk << 7) + (slot & 127);
+                } else {
+                    const int blk = hot_table_row[slot / hot_blk];
+                    physical = blk * hot_blk + (slot % hot_blk);
+                }
+                values[h] = kMiss | slot;
+                dgi[int64_t(state) * hot + slot] = host;
+                if (swap_host) swap_host[swap_base + rank] = host;
+                if (swap_device) swap_device[swap_base + rank] = physical;
+                store_miss(d, gidx, 1);
+            }
+            asc_syncthreads();
+            consumed += tile_misses;
         }
-        // Finish this tile's reads and miss-slot writes before the next tile
-        // reuses the block prefix scratch or the output pass reads the slots.
-        asc_syncthreads();
-        consumed += tile_misses;
     }
-    }
-    int remaining = hot - hit_count - total_misses;
+
+    const int remaining = hot - hit_count - total_misses;
     for (int p = tid; p < hot; p += kThreads) {
-        int source_pos = p < remaining ? hot - 1 - total_misses - p :
+        const int source_pos = p < remaining ? hot - 1 - total_misses - p :
             (p < remaining + total_misses ? hot - 1 - (p - remaining) : p - remaining - total_misses);
-        lru[int64_t(state) * hot + p] = int16_t(temp[source_pos]);
+        lru_row[p] = int16_t(temp[source_pos]);
     }
+
     // The successful union path leaves kError clear. Its final barrier below
     // also retires all LRU readers before any compaction reuses scratch.
     bool attention_invalid = false;
     for (int row = first; row < end; ++row) {
         if (tid == 0 && swap_counts) swap_counts[row] = minimum(topk, maximum(0, total_misses - (row - first) * topk));
+        __gm__ int32_t* out_row = output + int64_t(row) * topk;
+        const __gm__ int32_t* resv_row = resolved + int64_t(row) * topk;
+        __gm__ int32_t* attn_out = attention ? (attention + int64_t(row) * attn_stride) : nullptr;
         for (int i = tid; i < topk; i += kThreads) {
-            int64_t index = int64_t(row) * topk + i;
-            int physical = output[index];
-            int host = resolved[index];
+            int physical = out_row[i];
+            const int host = resv_row[i];
             if (physical < 0 && host >= 0) {
-                int h = lookup(keys, host, hash_size);
-                int slot = values[h] & kSlotMask;
-                int block = table[int64_t(request) * d[49] + slot / int(d[48])];
-                physical = block * int(d[48]) + slot % int(d[48]);
+                const int h = lookup<kPow2Hash>(keys, host, hash_size, hash_mask);
+                const int slot = values[h] & kSlotMask;
+                if constexpr (kBlock128) {
+                    const int blk = hot_table_row[slot >> 7];
+                    physical = (blk << 7) + (slot & 127);
+                } else {
+                    const int blk = hot_table_row[slot / hot_blk];
+                    physical = blk * hot_blk + (slot % hot_blk);
+                }
             }
-            output[index] = physical;
-            if (attention) {
-                const int mapped = compact ? attention_row<kQualified>(d, physical) :
-                    (physical >= 0 ? physical / int(d[48]) * int(d[51]) + physical % int(d[48]) : -1);
-                attention[int64_t(row) * d[50] + i] = mapped;
+            out_row[i] = physical;
+            if (attn_out) {
+                int mapped;
+                if (compact) {
+                    mapped = attention_row<kBlock128>(physical, hot_blk, attn_blk_stride, attn_cap);
+                } else if constexpr (kBlock128) {
+                    mapped = physical >= 0 ? (physical >> 7) * attn_blk_stride + (physical & 127) : -1;
+                } else {
+                    mapped = physical >= 0 ? (physical / hot_blk) * attn_blk_stride + (physical % hot_blk) : -1;
+                }
+                attn_out[i] = mapped;
                 attention_invalid |= mapped < 0;
             }
         }
     }
+
     if (compact) {
         if (attention_invalid) asc_atomic_or(sums + kError, 1);
         asc_syncthreads();
         if (sums[kError]) {
             asc_syncthreads();
-            for (int row = first; row < end; ++row) compact_attention<kQualified>(d, scratch, row, true);
+            for (int row = first; row < end; ++row) compact_attention<kBlock128, kTopk>(d, scratch, row, true);
         } else if (tid == 0 && counts) {
-            for (int row = first; row < end; ++row) counts[int64_t(row) * d[52]] = topk;
+            for (int row = first; row < end; ++row) counts[int64_t(row) * counts_stride] = topk;
         }
     }
     if (tid == 0 && stats) {

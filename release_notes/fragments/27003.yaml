@@ -1,0 +1,10 @@
+pr: 27003
+entries:
+  - category: performance
+    text: >-
+      Generalized the Ascend 950 (A5) HiSparse residency resolver kernel
+      specialization beyond 10,240 hot slots (including 14,336 hot slots and
+      non-power-of-two hash tables), reducing single-op p50 latency on Ascend
+      950DT by up to 23.6% (1.31x) on the 4-row all-resident path and 14.6%
+      (1.17x) on the 4-row mixed path.
+    hardware: [A5]
