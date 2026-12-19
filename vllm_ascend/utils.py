@@ -960,7 +960,11 @@ def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
 
 def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
     """Expose the legacy mode to Ascend layout consumers."""
-    return "align" if cache_config.enable_prefix_caching else "none"
+    if not cache_config.enable_prefix_caching:
+        return "none"
+    if getattr(cache_config, "_statetier_active", None) is True:
+        return "none"
+    return "align"
 
 
 def get_kv_cache_tensor_layers(kv_cache_tensor) -> list[str]:

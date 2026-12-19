@@ -1,0 +1,7 @@
+pr: 25397
+entries:
+  - category: feature
+    text: Added opt-in StateTier elastic checkpoint pool and value-axis INT8 Triton snapshot/restore kernels for hybrid GDN/QSA models to expand recurrent-state prefix cache capacity without extra KV HBM allocation.
+    hardware: [A2, A5]
+  - category: config
+    text: Added `--additional-config '{"statetier_config":{"enabled":true}}'` (default `false`) to enable StateTier recurrent-state prefix caching on supported hybrid models with prefix caching enabled.
