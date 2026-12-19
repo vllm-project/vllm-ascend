@@ -1,0 +1,10 @@
+pr: 27195
+entries:
+  - category: feature
+    text: >-
+      On A5 with Model Runner V2, `--enable-sleep-mode` and
+      `--sleep-mode-offload-cudagraph` now release graph memory during sleep
+      and reuse the captured graphs on wake in `FULL`, `PIECEWISE` and
+      `FULL_AND_PIECEWISE` modes. This requires the CaMem backend, pipeline
+      parallel size 1 and speculative decoding disabled.
+    hardware: [A5]

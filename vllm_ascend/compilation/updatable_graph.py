@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Iterator, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
@@ -13,6 +14,7 @@ from vllm.logger import logger
 from vllm_ascend.utils import weak_ref_tensors
 
 Params = dict[str, Any]
+GraphPoolId = tuple[int, int]
 
 
 class ParamProvider(Protocol):
@@ -53,7 +55,24 @@ class SharedSource:
         ]
 
 
+@dataclass(frozen=True, slots=True)
+class _PoolRedirect:
+    source: GraphPoolId
+    target: GraphPoolId
+
+
 _ACTIVE_GRAPH: ContextVar["UpdatableGraph | None"] = ContextVar("capturing_updatable_graph", default=None)
+_POOL_REDIRECT: ContextVar[_PoolRedirect | None] = ContextVar("acl_graph_pool_redirect", default=None)
+
+
+@contextmanager
+def redirect_graph_pool(source: GraphPoolId, target: GraphPoolId) -> Iterator[None]:
+    """Redirect only captures that use the shared pool, leaving private pools intact."""
+    token = _POOL_REDIRECT.set(_PoolRedirect(source, target))
+    try:
+        yield
+    finally:
+        _POOL_REDIRECT.reset(token)
 
 
 @dataclass(slots=True)
@@ -85,6 +104,10 @@ class UpdatableGraph(torch.npu.NPUGraph):
         self.capture_token: Token[UpdatableGraph | None] | None = None
 
     def capture_begin(self, pool=None, capture_error_mode: str = "global") -> None:
+        # Compiled and breakable wrappers retain the pool selected before capture.
+        redirect = _POOL_REDIRECT.get()
+        if redirect is not None and pool == redirect.source:
+            pool = redirect.target
         super().capture_begin(pool=pool, capture_error_mode=capture_error_mode)
         assert self.capture_token is None
         self.capture_token = _ACTIVE_GRAPH.set(self)
