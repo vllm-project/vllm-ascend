@@ -6,19 +6,19 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) is the first natively multimodal model in the GLM-5 series. Built on a hybrid architecture that combines sparse and linear attention for the first time in the GLM series, it adopts Manifold-Constrained Hyper-Connections (mHC) and is trained on a 30T-token multimodal pre-training corpus. With 320B total parameters and only 18B active parameters, it outperforms GLM-5.2 across benchmarks and real-world workloads at one-tenth the price, while approaching Claude Opus 4.8 on coding and agentic benchmarks. GLM-5.3-Flash also supports controlling the thinking budget through the `reasoning_effort` parameter (`low`, `high`, `max`).
 
 This document shows the main verification steps of the model, including supported features, feature configuration, environment preparation, single-node deployment, Prefill-Decode (PD) disaggregated deployment, multi-node deployment, and accuracy and performance evaluation.
 
-`GLM-5.3-Flash` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for prefill-decode (PD) disaggregation and KV cache pooling.
+`GLM-5.3-Flash` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for Prefill-Decode (PD) disaggregation and KV cache pooling.
 
-Section 4 lists the vLLM-Ascend `{{ vllm_ascend_version }}` images for each platform.
+Section 4 lists the vLLM Ascend `{{ vllm_ascend_version }}` images for each platform.
 
-Use the matching upstream vLLM revision for the selected vLLM-Ascend version.
+Use the matching upstream vLLM revision for the selected vLLM Ascend version.
 For source builds, use the upstream vLLM tag recorded in
-`.github/vllm-release-tag.commit` at the selected vLLM-Ascend release tag.
+`.github/vllm-release-tag.commit` at the selected vLLM Ascend release tag.
 
 ## 2 Supported Features
 
@@ -206,7 +206,7 @@ list alone does not establish that a container has released its devices.
     image if they still use the legacy `glm-5.3-flash` image or a vLLM
     `0.23.0` environment. For source builds, follow the
     [installation guide](../../getting_started/installation.md) and use the
-    matching vLLM, vLLM-Ascend, and Transformers dependencies for the checked-out
+    matching vLLM, vLLM Ascend, and Transformers dependencies for the checked-out
     revision.
 
 ## 5 Online Service Deployment
@@ -768,6 +768,21 @@ For DP>1, the launcher executes the role script without filtering.
         --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
+    If `MooncakeConnectorV2` uses `use_layerwise=true` on both Prefill and Decode,
+    add `--dispatch-mode cdp` and set `--host` to the Coordinator IP reachable from Decode.
+
     **Key Parameter Descriptions**
 
     - `--data-parallel-size`, `--tensor-parallel-size`, and
@@ -1026,6 +1041,30 @@ For DP>1, the launcher executes the role script without filtering.
       --prefiller-ports $(seq "$P_PORT0" $((P_PORT0 + P_N - 1))) \
       --decoder-hosts $(printf "$D_IP %.0s" $(seq 1 "$D_N")) \
       --decoder-ports $(seq "$D_PORT0" $((D_PORT0 + D_N - 1)))
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    #!/usr/bin/env bash
+
+    P_IP="${P_IP:-<PREFILL_NODE_IP>}"
+    P_N=${P_N:-1}
+    P_PORT0=${P_PORT0:-9081}
+    D_IP="${D_IP:-<DECODE_NODE_IP>}"
+    D_N=${D_N:-16}
+    D_PORT0=${D_PORT0:-9900}
+
+    P_PORTS=$(seq -s, "$P_PORT0" "$((P_PORT0 + P_N - 1))")
+    D_PORTS=$(seq -s, "$D_PORT0" "$((D_PORT0 + D_N - 1))")
+
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+      --host 0.0.0.0 \
+      --port 8081 \
+      --prefill "${P_IP}:${P_PORTS}" \
+      --decode "${D_IP}:${D_PORTS}"
     ```
 
     **Key Parameter Descriptions**
@@ -1370,6 +1409,23 @@ For DP>1, the launcher executes the role script without filtering.
       --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
                       "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
       --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="${P0_IP:-<PREFILL_NODE0_IP>}"
+    P1_IP="${P1_IP:-<PREFILL_NODE1_IP>}"
+    D0_IP="${D0_IP:-<DECODE_NODE0_IP>}"
+    D1_IP="${D1_IP:-<DECODE_NODE1_IP>}"
+
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8081 \
+        --prefill "${P0_IP}:9081;${P1_IP}:9082" \
+        --decode "${D0_IP}:9900,9901,9902,9903;${D1_IP}:9900,9901,9902,9903"
     ```
 
     Send [verification requests](#6-functional-verification) to port
@@ -1818,9 +1874,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     #### A2 series {: #glm53-flash-5-4-a2 }
 
-    Use four A2 nodes with eight 64 GB devices each. `MultiConnector`
+    Use four A2 nodes with eight 64GB devices each. `MultiConnector`
     combines `MooncakeConnectorV2` for Prefill-to-Decode transfer with
-    `AscendStoreConnector` for non-layerwise MemCache pooling.
+    `AscendStoreConnector` for non-layerwise Memcache pooling.
 
     | Nodes | Parallelism | DP ranks | API ports |
     | --- | --- | --- | --- |
@@ -1896,7 +1952,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     | `<PYTHON_LIB_DIR>` | Use the `LIBDIR` printed by the second command. |
     | `<PATH_TO_MMC_LOCAL_CONF>` | Use the absolute path to the readable `mmc-local.conf` inside the container. |
 
-    ##### Prefill template with MemCache
+    ##### Prefill template with Memcache
 
     Save `run_p_pool.sh` on P0 and P1. Set the IP, interface, checkpoint
     and MemCache paths for each Prefill container.
@@ -2187,7 +2243,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       --vllm-start-port 9900
     ```
 
-    Check that the MemCache LocalServices are ready on all four nodes.
+    Check that the Memcache LocalServices are ready on all four nodes.
     Verify `GET /v1/models` on P0:9081, P1:9082 and ports 9900-9903
     on D0 and D1. In a separate terminal on P0, start the pool proxy.
 
@@ -2238,7 +2294,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
        `http://<PREFILL_NODE1_IP>:9082/metrics`. Send the same request
        to `http://127.0.0.1:28002/v1/completions`.
     3. Confirm that the counter increased on P1 and that its logs show
-       a MemCache hit and a successful load. Check the Decode logs for
+       a Memcache hit and a successful load. Check the Decode logs for
        successful KV transfers from both Prefill ranks.
 
     Stop the two temporary proxies when the check is complete. Continue
@@ -2316,7 +2372,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Follow the [vLLM-Ascend performance benchmark guide](../../developer_guide/performance_and_debug/performance_benchmark.md) for setup and workload examples. The [upstream vLLM benchmark reference](https://docs.vllm.ai/en/latest/benchmarking/) documents the shared benchmark CLI.
+Follow the [vLLM Ascend performance benchmark guide](../../developer_guide/performance_and_debug/performance_benchmark.md) for setup and workload examples. The [upstream vLLM benchmark reference](https://docs.vllm.ai/en/latest/benchmarking/) documents the shared benchmark CLI.
 
 ## 9 Performance Tuning
 
@@ -2400,6 +2456,6 @@ For common environment, installation, and general parameter issues, please refer
   increase `--gpu-memory-utilization` only if you need more KV cache.
   Retest with your heaviest workload after each change.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
