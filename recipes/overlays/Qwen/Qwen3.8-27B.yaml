@@ -6,7 +6,7 @@ meta:
     ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
-  date_updated: 2026-12-18
+  date_updated: 2026-12-19
   hardware:
     ascend_910b: supported
     ascend_910c: supported
@@ -38,6 +38,21 @@ features:
               - '{"method":"mtp","num_speculative_tokens":3}'
           ascend_910c: *mtp
           ascend_950pr: *mtp
+
+notes:
+  - title: Where to run the W8A8 command
+    when:
+      hardware: [ascend_910b, ascend_910c]
+      variants: [ascend_w8a8]
+    body: |
+      **Inside a prepared vLLM Ascend 0.34 container**, use **Install → pip / uv**.
+      Skip dependencies you already have and copy the exports and `vllm serve`
+      together. For local weights, replace the ModelScope ID with the directory
+      containing `config.json` inside the container. On a shared host, use a
+      free `--port`. If more than your two assigned NPUs are visible, set
+      `ASCEND_RT_VISIBLE_DEVICES` to your assigned pair before starting TP2.
+
+      **On the host**, use **Install → Docker (Ascend)** to start a new container.
 
 variants:
   default:
@@ -127,6 +142,11 @@ variants:
     hardware_overrides:
       ascend_910b:
         <<: *a2
+        install:
+          pip:
+            command: vllm --version
+            note: Check the CLI version inside your prepared vLLM Ascend 0.34 container.
+          docker: { vllm_version: '0.34.0' }
         extra_env: &aiv
           HCCL_OP_EXPANSION_MODE: AIV
         extra_args: &atlas
@@ -136,6 +156,11 @@ variants:
           - '0.9'
       ascend_910c:
         <<: *a3
+        install:
+          pip:
+            command: vllm --version
+            note: Check the CLI version inside your prepared vLLM Ascend 0.34 container.
+          docker: { vllm_version: '0.34.0' }
         extra_env: *aiv
         extra_args: *atlas
 
