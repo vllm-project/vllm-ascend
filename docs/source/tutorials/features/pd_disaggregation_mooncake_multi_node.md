@@ -347,7 +347,18 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
 
 ## 5. Deployment Configuration Reference
 
-Read this section before starting any service. It collects the topology, port, connector and timeout decisions that the launch commands in Section 6 depend on.
+Pass `--kv-transfer-config` as a JSON object to `vllm serve` on both P and D.
+
+| Parameter | Description |
+| --- | --- |
+| `kv_connector` | Connector name. Use the same connector on P and D. |
+| `kv_role` | `kv_producer` on P and `kv_consumer` on D. |
+| `kv_port` | Base port for KV transfer, separate from the HTTP port. |
+| `kv_connector_extra_config` | Connector-specific options. For `MooncakeConnectorV1`, specify `dp_size` and `tp_size` for both `prefill` and `decode` on each side. |
+
+`MooncakeConnectorV2` discovers the peer topology automatically. You can omit
+`prefill` and `decode` from `kv_connector_extra_config`. If you use
+the default Pull mode with no other options, you can omit `kv_connector_extra_config` entirely.
 
 ### 5.1 Port Planning
 
@@ -373,7 +384,7 @@ On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer, which
 !!! note "Timeout for long sequences or high concurrency"
 
     The fixed timeout below applies to `MooncakeConnectorV1`. For
-    `MooncakeConnectorV2`, use the renewable KV leases described below.
+    `MooncakeConnectorV2`, the timeout depends on `use_layerwise` as described below.
 
     For long sequences or high concurrency, the default KV-cache release timeout of 480 seconds may be insufficient. Increase it as needed by setting `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` in the prefiller startup script:
 
@@ -387,7 +398,12 @@ On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer, which
 
 #### 5.2.2 MooncakeConnectorV2 KV Leases {: #mooncakeconnectorv2-kv-leases}
 
-`MooncakeConnectorV2` retains producer KV
+`MooncakeConnectorV2` selects the transfer mode through `kv_connector_extra_config.use_layerwise`.
+
+- **Pull (`false`, default)** uses heartbeats to renew KV leases.
+- **Layerwise Push (`true` on both P and D)** uses `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (default 480 seconds) for sends on P and completion notifications on D. `kv_lease_duration` does not apply.
+
+In Pull mode, P retains KV
 blocks with an initial 120-second lease. While a request is waiting on D or its
 KV transfer is in progress, a
 dedicated connector thread sends batched heartbeats every 20 seconds. Each
@@ -433,9 +449,8 @@ to each side's existing `--kv-transfer-config`:
 }
 ```
 
-Heartbeats are always enabled for `MooncakeConnectorV2`. `kv_lease_duration`
-(default 120 seconds) replaces `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` for V2;
-there is no heartbeat switch or fallback to the former 480-second timeout.
+Pull always uses heartbeats. `kv_lease_duration` (default 120 seconds)
+controls KV retention on P, with no fallback to `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`.
 Configure the same duration on P and D, and upgrade P before D.
 MooncakeConnectorV1 keeps its existing timeout behavior.
 
@@ -578,9 +593,16 @@ Modify `run_dp_template.sh` on each node.
 
 ## 6. Start Prefiller and Decoder
 
-We can run the following scripts to launch a server on the prefiller/decoder node, respectively.
-
 ### 6.1 A3 (2P1D)
+
+For PD disaggregation without KV cache pooling, we recommend **Non-layerwise**.
+D pulls the KV cache after P finishes prefill. **Layerwise** lets P transfer
+each layer's KV cache while computing subsequent layers. Use the matching proxy in Section 7.
+
+On each node, save `launch_online_dp.py` and `run_dp_template.sh` from Section 5.4
+in the same directory. Copy the script for that node and mode into
+`run_dp_template.sh`, then run the corresponding `launch_online_dp.py` command in Section 6.1.3
+from that directory.
 
 #### 6.1.1 Layerwise
 
