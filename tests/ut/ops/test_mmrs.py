@@ -37,6 +37,7 @@ def make_config(**overrides):
     config = SimpleNamespace(
         lora_config=None,
         kv_transfer_config=None,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
     )
     for key, value in overrides.items():
@@ -558,6 +559,13 @@ def test_a3_int8_overlap_requires_transposed_nd_weight(harness, transposed, tp_s
         assert op._can_fuse(x) is transposed
         if tp_size == 2:
             assert not op._can_fuse(x[:8192])
+            config = make_config(scheduler_config=SimpleNamespace(max_num_batched_tokens=16383))
+            with patch.object(mmrs, "get_current_vllm_config", return_value=config):
+                capped_op = mmrs.SequenceParallelMMReduceScatterOp(
+                    h.layer, ATTENTION_LAYER_NAME, min_tokens=256, max_tokens=16384, enable_int8_overlap=True
+                )
+            assert not capped_op.keep_transposed_nd_weight
+            assert not capped_op._can_fuse(x)
         if transposed:
             quantize.return_value = (torch.zeros_like(x, dtype=torch.int8), torch.ones(tokens, device="meta"))
             expected = torch.zeros(tokens // tp_size, n, dtype=torch.bfloat16, device="meta")

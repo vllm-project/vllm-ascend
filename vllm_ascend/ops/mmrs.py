@@ -53,6 +53,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     # as the Kimi O-projection backend.
     MIN_K = 256
     MAX_K = 65535
+    TP2_INT8_PREFILL_TOKENS = 16384
 
     def __init__(
         self,
@@ -110,6 +111,12 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if weight is None or weight.ndim != 2 or weight.dtype != expected_dtype:
             return "requires INT8 projection weights" if self.int8_overlap else "requires unquantized BF16 projection weights"
         config = get_current_vllm_config()
+        if (
+            self.int8_overlap
+            and self.tp_size == 2
+            and config.scheduler_config.max_num_batched_tokens < self.TP2_INT8_PREFILL_TOKENS
+        ):
+            return "the scheduler token budget cannot reach the TP2 INT8 prefill shape"
         # MegaMoe holds the device AI CPU (KFC) comm resources; a second MC2
         # operator in this process fails HcclAllocComResourceByTiling (507018).
         if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
@@ -214,7 +221,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if self.int8_overlap:
             # Follow the overlap kernel's validated prefill shapes.
             if self.tp_size == 2:
-                if x.shape != (16384, 4096):
+                if x.shape[0] != self.TP2_INT8_PREFILL_TOKENS or x.shape[1] != 4096:
                     return False
             elif not 8192 <= x.shape[0] <= 32768 or x.shape[1] > 2560:
                 return False
