@@ -7,6 +7,8 @@ import torch
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w4a8.w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
@@ -327,6 +329,29 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         mock_comm.fused_experts.assert_called_once()
         self.assertEqual(mock_comm.fused_experts.call_args.kwargs["fused_experts_input"], mock_fused_input)
         self.assertTrue(torch.equal(output, expected_output))
+
+    def test_apply_gmm2_tuning_config(self):
+        mlp_input = SimpleNamespace(layer=self.build_layer(), group_list=torch.tensor([1]), group_list_type=1)
+        scale = torch.empty(1)
+        cases = [
+            (6145, AscendDeviceType.A2, [0, 0, -1]),
+            (6144, AscendDeviceType.A2, None),
+            (6145, AscendDeviceType.A3, None),
+        ]
+        for rows, device_type, expected in cases:
+            with (
+                patch(
+                    "vllm_ascend.quantization.methods.w4a8.w4a8.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device_type),
+                ),
+                patch(
+                    "vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_grouped_matmul",
+                    return_value=[torch.empty(rows, 4, dtype=torch.bfloat16)],
+                    create=True,
+                ) as gmm,
+            ):
+                self.quant_method.apply_gmm2(mlp_input, torch.empty(rows, 4, dtype=torch.int8), scale)
+            self.assertEqual(gmm.call_args.kwargs["tuning_config"], expected)
 
 
 class TestAscendW4A8DynamicLinearMethod(unittest.TestCase):
