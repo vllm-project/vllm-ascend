@@ -306,3 +306,29 @@ def test_grouped_rms_mask_and_optional_inverse(mode, precomputed):
     assert actual.data_ptr() == out.data_ptr()
     assert_float_close(out, expected.cpu())
     assert torch.count_nonzero(out[:, ::2]) == 0
+
+
+@pytest.mark.parametrize("tokens", [1, 48, 97])
+def test_four_layer_int8_group16_lookup(tokens):
+    device = torch.device("npu", torch.npu.current_device())
+    heads, width, rows = 16, 96, 127
+    hashes = torch.randint(-1, rows + 1, (4, 128, heads), dtype=torch.int32)
+    hashes[:, 0, :3] = torch.tensor([-1, 0, rows])
+    codes = [torch.randint(-128, 128, (rows, width), dtype=torch.int8) for _ in range(4)]
+    scales = [torch.rand(rows, width // 16) for _ in range(4)]
+    weights = [w.to(device) for w in codes]
+    factors = [s.to(device) for s in scales]
+    outputs = [torch.empty(tokens, heads, width, device=device, dtype=torch.float32) for _ in range(4)]
+
+    def pointers(buffers):
+        return tuple(torch.tensor([b.data_ptr()], device=device, dtype=torch.int64) for b in buffers)
+
+    assert try_gather_decode_engram_rows(
+        hashes.to(device)[:, :tokens], pointers(weights), (rows,) * 4, outputs, scale_ptrs=pointers(factors)
+    )
+    for layer, result in enumerate(outputs):
+        ids = hashes[layer, :tokens].long()
+        table = codes[layer].float() * scales[layer].repeat_interleave(16, dim=-1)
+        expected = table[ids.clamp(0, rows - 1)]
+        expected[(ids < 0) | (ids >= rows)] = 0
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
