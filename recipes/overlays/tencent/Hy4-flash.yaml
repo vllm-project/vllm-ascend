@@ -61,7 +61,7 @@ variants:
           - fp8
           - --attention_config.indexer_kv_dtype
           - fp8
-          - --enable-hybrid-kv-cache-manager
+          - --no-disable-hybrid-kv-cache-manager
           - --enable-prefix-caching
           - --engram-config
           - '{"cpu_offload":true,"dp_shared_memory":true}'
@@ -341,7 +341,7 @@ guide_sections:
       --served-model-name hy4-flash --tool-call-parser hy_v4 \
       --reasoning-parser hy_v4 --enable-auto-tool-choice --trust-remote-code \
       --dtype bfloat16 --quantization ascend \
-      --enable-hybrid-kv-cache-manager --enable-prefix-caching \
+      --no-disable-hybrid-kv-cache-manager --enable-prefix-caching \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8 \
       --max-model-len 1048576 \
