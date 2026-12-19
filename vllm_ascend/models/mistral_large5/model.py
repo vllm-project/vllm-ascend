@@ -8,8 +8,8 @@ from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_pa
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type: ignore[import-not-found]
-from vllm.models.mistral.mistral_large5.nvidia import model as ml5  # type: ignore[import-not-found]
-from vllm.models.mistral.mistral_large5.nvidia import moe  # type: ignore[import-not-found]
+from vllm.models.mistral.mistral5.nvidia import model as ml5  # type: ignore[import-not-found]
+from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
@@ -18,7 +18,7 @@ from .ops import copy_expert_shard, dequantize_expert_shard
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 
 
-class AscendNanoForCausalLM(ml5.MistralLarge5ForCausalLM):
+class AscendNanoForCausalLM(ml5.Mistral5ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         config = vllm_config.model_config.hf_text_config
         # Upstream hard-codes the layer constructors. Scope substitutions to
@@ -61,7 +61,7 @@ class AscendNanoForCausalLM(ml5.MistralLarge5ForCausalLM):
             nonlocal pending_bytes
             seen = set()
             for raw_name, tensor in weights:
-                name = ml5.map_ml5_weight_name(raw_name, blocks)
+                name = ml5.map_mistral5_weight_name(raw_name, blocks)
                 if name is None or ".indexer." in name or name.endswith((".qscale_weight", ".qscale_act")):
                     continue
                 if ".experts." not in name:

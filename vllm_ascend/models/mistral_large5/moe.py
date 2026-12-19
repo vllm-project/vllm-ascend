@@ -3,7 +3,7 @@ import torch
 import torch_npu
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size, tensor_model_parallel_all_reduce
-from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward  # type: ignore[import-not-found]
+from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward  # type: ignore[import-not-found]
 
 from .ops import combine_tokens, route_tokens, routed_clamped_relu2
 

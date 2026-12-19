@@ -8,7 +8,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.models.mistral.mistral_large5.nvidia.gdp import (  # type: ignore[import-not-found]
+from vllm.models.mistral.mistral5.nvidia.gdp import (  # type: ignore[import-not-found]
     MistralGDPAttention,
     _expand_householder_updates,
 )

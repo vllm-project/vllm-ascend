@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
+from vllm import ModelRegistry
 from vllm.config import CacheConfig, CompilationConfig, CompilationMode, CUDAGraphMode, ParallelConfig
 
 from vllm_ascend.models.mistral_large5.config import NanoConfig
@@ -23,13 +24,8 @@ from vllm_ascend.models.mistral_large5.ops import (
 
 class TestMistral5Nano(unittest.TestCase):
     def _import_nano(self, module):
-        upstream = "vllm.models.mistral.mistral_large5"
-        try:
-            import_module(f"{upstream}.nvidia.gdp")
-        except ModuleNotFoundError as exc:
-            if exc.name and (exc.name.startswith(upstream) or upstream.startswith(f"{exc.name}.")):
-                self.skipTest("requires vLLM's Mistral Large 5 implementation")
-            raise
+        if "Mistral5ForCausalLM" not in ModelRegistry.get_supported_archs():
+            self.skipTest("requires vLLM's Mistral 5 implementation")
         return import_module(f"vllm_ascend.models.mistral_large5.{module}")
 
     def test_upstream_construction_restores_factories_on_failure(self):
@@ -46,7 +42,7 @@ class TestMistral5Nano(unittest.TestCase):
             raise RuntimeError("failed to allocate layer")
 
         with (
-            patch.object(model.ml5.MistralLarge5ForCausalLM, "__init__", fail_after_construction_starts),
+            patch.object(model.ml5.Mistral5ForCausalLM, "__init__", fail_after_construction_starts),
             self.assertRaisesRegex(RuntimeError, "failed to allocate layer"),
         ):
             model.AscendNanoForCausalLM(vllm_config=vllm_config)
@@ -55,7 +51,7 @@ class TestMistral5Nano(unittest.TestCase):
         self.assertFalse(hasattr(config, "index_topk"))
 
     def test_dense_mqa_stops_at_indexer_budget(self):
-        quant = {"quant_method": "mistral_large5", "mxfp8_linears": True}
+        quant = {"quant_method": "mistral5", "mxfp8_linears": True}
         text = SimpleNamespace(
             hidden_size=3072, moe_latent_size=768, linear_num_householder=3, index_topk=2048, quantization_config=quant
         )
@@ -278,7 +274,7 @@ class TestMistral5Nano(unittest.TestCase):
 
         with (
             patch.object(model, "blocks_of_sublayers", return_value=None),
-            patch.object(model.ml5, "map_ml5_weight_name", side_effect=lambda name, _: name),
+            patch.object(model.ml5, "map_mistral5_weight_name", side_effect=lambda name, _: name),
             patch.object(model, "get_tensor_model_parallel_rank", return_value=0),
             patch.object(model, "get_tensor_model_parallel_world_size", return_value=1),
             patch.object(model, "_MAX_PENDING_EXPERT_BYTES", 16),

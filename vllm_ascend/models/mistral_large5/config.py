@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
 from vllm.config import CompilationMode, CUDAGraphMode
-from vllm.config.utils import is_runtime_default
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 
@@ -19,8 +18,8 @@ class NanoConfig(VerifyAndUpdateConfig):
         if model_config.quantization or model_config.quantization_config:
             raise ValueError("Nano loads the original MXFP4 experts into BF16. Omit --quantization.")
         quant = model_config.model_arch_config.quantization_config
-        if quant and quant.get("quant_method") != "mistral_large5":
-            raise ValueError("Nano requires the original MistralLarge5 MXFP4 checkpoint")
+        if quant and quant.get("quant_method") != "mistral5":
+            raise ValueError("Nano requires the original Mistral5 MXFP4 checkpoint")
 
         if config.index_topk != 2048 or model_config.max_model_len > config.index_topk:
             raise ValueError("Nano dense MQA requires --max-model-len 2048 or less (prompt plus output)")
@@ -29,7 +28,7 @@ class NanoConfig(VerifyAndUpdateConfig):
         del config.index_topk
 
         # The model loader consumes the packed weights itself. Do this before
-        # vLLM resolves the checkpoint's mixed mistral_large5 quantization.
+        # vLLM resolves the checkpoint's mixed mistral5 quantization.
         model_config.model_arch_config.quantization_config = None
         for cfg in (model_config.hf_config, config):
             if hasattr(cfg, "quantization_config"):
@@ -63,7 +62,7 @@ class NanoConfig(VerifyAndUpdateConfig):
             if compilation.mode:
                 raise ValueError("Nano requires compilation mode NONE")
             compilation.mode = CompilationMode.NONE
-            if is_runtime_default(compilation.cudagraph_mode):
+            if not compilation.cudagraph_mode:
                 compilation.cudagraph_mode = CUDAGraphMode.NONE
             if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
                 raise ValueError("Nano supports eager execution or FULL_DECODE_ONLY ACLGraph")
@@ -75,8 +74,6 @@ def register_nano():
     from vllm import ModelRegistry
     from vllm.model_executor.models.config import register_model_config
 
-    for architecture in ("MistralLarge5ForCausalLM", "MistralLarge5ForConditionalGeneration"):
-        register_model_config(architecture, NanoConfig)
-    ModelRegistry.register_model(
-        "MistralLarge5ForCausalLM", "vllm_ascend.models.mistral_large5.model:AscendNanoForCausalLM"
-    )
+    for task in ("CausalLM", "ConditionalGeneration"):
+        register_model_config(f"Mistral5For{task}", NanoConfig)
+    ModelRegistry.register_model("Mistral5ForCausalLM", "vllm_ascend.models.mistral_large5.model:AscendNanoForCausalLM")

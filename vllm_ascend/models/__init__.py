@@ -23,8 +23,8 @@ def configure_kv_transfer(config) -> None:
 
 
 def register_model():
-    # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75326.
-    if "MistralLarge5ForCausalLM" in ModelRegistry.get_supported_archs():
+    # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
+    if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
         from .mistral_large5.config import register_nano
 
         register_nano()
