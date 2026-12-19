@@ -53,6 +53,18 @@ def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch, release, 
 @pytest.mark.parametrize("backend", ["a5", "a2", "a3", "missing_fla", "other_device", "fp16"])
 def test_chunk32_raw_beta_routing(batch_kind, backend):
     """A5 FLA uses raw beta; other paths keep processed beta, including mixed/spec tokens."""
+    _check_prefill_dispatch(batch_kind, backend)
+
+
+@pytest.mark.parametrize("batch_kind", ["prefill", "mixed"])
+def test_layer_prefill_op_owns_only_prefill_suffix(batch_kind):
+    _check_prefill_dispatch(batch_kind, "a5", override=True)
+
+
+def _check_prefill_dispatch(batch_kind, backend, *, override=False):
+    if override:
+        from vllm_ascend.attention.batch_invariant import gdn as bi_gdn
+
     layer = _make_layer()
     layer.dt_bias.fill_(1.75)
     layer.A_log.fill_(0.5)
@@ -169,7 +181,31 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         }
         for name, kwargs in replacements.items():
             mocks[name] = stack.enter_context(patch(f"vllm_ascend.attention.gdn.{name}", **kwargs))
-        AscendGatedDeltaNetAttention._forward_core(layer, packed, b, a, output)
+        if override:
+            prefill = stack.enter_context(
+                patch.object(
+                    bi_gdn, "recurrent_prefill_op", side_effect=lambda owner, meta, q, k, v, *args, **kw: v.clone()
+                )
+            )
+            stack.enter_context(patch.object(bi_gdn, "recurrent_gated_delta_rule", mocks["recurrent_gated_delta_rule"]))
+            bi_gdn.prefill_core(layer, packed, b, a, output)
+        else:
+            AscendGatedDeltaNetAttention._forward_core(layer, packed, b, a, output)
+
+    if override:
+        prefill.assert_called_once()
+        owner, meta, _, _, value, raw_a, raw_b, state = prefill.call_args.args
+        assert owner is layer and meta is metadata and state is layer.kv_cache[1]
+        torch.testing.assert_close(raw_a, a[prefill_tokens])
+        torch.testing.assert_close(raw_b, b[prefill_tokens])
+        torch.testing.assert_close(value.flatten(), packed[prefill_tokens, 4:].flatten())
+        mocks["DeviceOperator.fla_gdn_prefill"].assert_not_called()
+        mocks["chunk_gated_delta_rule"].assert_not_called()
+        assert mocks["DeviceOperator.fused_gdn_gating"].call_count == int(batch_kind == "mixed")
+        assert mocks["recurrent_gated_delta_rule"].call_count == int(batch_kind == "mixed")
+        torch.testing.assert_close(output[:total], packed[:total, 4:].reshape(total, 1, 2))
+        torch.testing.assert_close(output[total], torch.full((1, 2), -99, dtype=dtype))
+        return
 
     use_fla = backend in ("a5", "a2", "a3")
     selected = "DeviceOperator.fla_gdn_prefill" if use_fla else "chunk_gated_delta_rule"

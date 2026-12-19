@@ -462,3 +462,12 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward
     _GDN_PATCH_TARGET._forward_core = AscendGatedDeltaNetAttention._forward_core
     _GDN_PATCH_TARGET._warmup_prefill_kernels = AscendGatedDeltaNetAttention._warmup_prefill_kernels
+
+
+def bind_batch_invariant_gdn(implementation):
+    """Use the registered recurrence and its cache contract on the concrete Qwen layer."""
+    # This module may load before worker initialization via patch_async_output.
+    # Leave its native bindings intact until the worker has applied the RL config.
+    _GDN_PATCH_TARGET.get_attn_backend = implementation.get_attn_backend
+    _GDN_PATCH_TARGET.get_prefill_chunk_alignment = implementation.get_prefill_chunk_alignment
+    _GDN_PATCH_TARGET._forward_core = implementation._forward_core

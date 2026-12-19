@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
+from importlib import import_module
 
 import torch
 import torch_npu
@@ -29,14 +30,14 @@ torch_sum = torch.sum
 
 
 if HAS_TRITON:
-    from vllm_ascend.ops.triton.batch_invariant.matmul import (
+    from vllm_ascend.ops.batch_invariant.softmax import softmax_batch_invariant
+    from vllm_ascend.ops.batch_invariant.triton.matmul import (
         addmm_batch_invariant,
         bmm_batch_invariant,
         linear_batch_invariant,
         matmul_batch_invariant,
         mm_batch_invariant,
     )
-    from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 
 
 try:
@@ -224,3 +225,33 @@ def init_batch_invariance():
                 "Batch-invariant mode requested but Triton or AscendC batch-invariant "
                 "ops is not available.skipping batch-invariant initialization."
             )
+
+
+def _load_gdn(native):
+    from vllm_ascend.device import device_config
+
+    # Other devices retain their existing GDN execution and scheduling policy.
+    if not device_config.is_950():
+        return native
+    return import_module("vllm_ascend.attention.batch_invariant.gdn").BatchInvariantGDN
+
+
+# Resolve only the selected implementation. In particular, loading the
+# generic operators must not import attention kernels during plugin discovery.
+_BATCH_INVARIANT_LOADERS = {
+    "gbsa": lambda _: import_module("vllm_ascend.ops.batch_invariant.gbsa").batch_invariant_gbsa,
+    "gdn": _load_gdn,
+    "ple": lambda _: import_module("vllm_ascend.attention.batch_invariant.ple").BatchInvariantPLELayer,
+    "qsa": lambda _: import_module("vllm_ascend.attention.batch_invariant.qsa").register_qsa_backends(),
+}
+
+
+def use_batch_invariant_impl(name: str):
+    """Resolve a compatible operator or class once, at its registration site."""
+
+    def select(native):
+        if not envs.VLLM_BATCH_INVARIANT:
+            return native
+        return _BATCH_INVARIANT_LOADERS[name](native)
+
+    return select

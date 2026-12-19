@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Location**: `vllm_ascend/ops/triton/batch_invariant/mean.py` — `mean_kernel`, 1:1 wrapper `mean_dim`, convenience wrapper `mean_batch_invariant`
+- **Location**: `vllm_ascend/ops/batch_invariant/triton/mean.py` — `mean_kernel`, 1:1 wrapper `mean_dim`, convenience wrapper `mean_batch_invariant`
 - **Function**: Batch-invariant mean along a single dimension: reduces the input viewed as `(M, N, K)` over the middle (reduced) dimension `N` with a running scalar accumulator. Part of the batch-invariant Triton family adapted from vllm for NPU.
 - **Formula** (per output element, computed independently):
     - `out[m, k] = (1 / N) · Σ_n x[m, n, k]` where the input is reshaped to `(M, N, K)` with `N` the reduced dimension (`M`/`K` are the products of the dims before/after it).

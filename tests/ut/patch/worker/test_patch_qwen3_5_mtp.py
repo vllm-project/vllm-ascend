@@ -60,6 +60,28 @@ def test_standard_gdn_constructor_registers_packed_weight_after_base_init(checkp
     assert not getattr(layer, "_ascend_internal_checkpoint_enabled", False)
 
 
+def test_qwen_gdn_binds_the_registered_recurrence_after_import(monkeypatch):
+    from vllm_ascend import batch_invariant as bi
+    from vllm_ascend.device import device_config
+
+    class QwenLayer:
+        forward = patch_qwen3_5.AscendGatedDeltaNetAttention.forward
+
+        def get_prefill_chunk_alignment(self):
+            return 64
+
+    monkeypatch.setattr(patch_qwen3_5, "_GDN_PATCH_TARGET", QwenLayer)
+    monkeypatch.setattr(device_config, "is_950", lambda: True)
+    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
+    selected = bi.use_batch_invariant_impl("gdn")(patch_qwen3_5.AscendGatedDeltaNetAttention)
+    assert QwenLayer().get_prefill_chunk_alignment() == 64
+    patch_qwen3_5.bind_batch_invariant_gdn(selected)
+    assert QwenLayer().get_prefill_chunk_alignment() == 1
+    assert QwenLayer._forward_core is selected._forward_core
+    assert QwenLayer.get_attn_backend is selected.get_attn_backend
+    assert QwenLayer.forward is patch_qwen3_5.AscendGatedDeltaNetAttention.forward
+
+
 def test_qwen3_5_text_attention_uses_standard_rope():
     attention = SimpleNamespace(
         config=SimpleNamespace(model_type="qwen3_5_moe_text"),

@@ -1168,8 +1168,14 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         )
     else:
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+        from vllm_ascend.batch_invariant import use_batch_invariant_impl
 
-        REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
+        gdn_cls = use_batch_invariant_impl("gdn")(AscendGatedDeltaNetAttention)
+        if gdn_cls is not AscendGatedDeltaNetAttention:
+            from vllm_ascend.patch.worker.patch_qwen3_5 import bind_batch_invariant_gdn
+
+            bind_batch_invariant_gdn(gdn_cls)
+        REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = gdn_cls
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
         registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
