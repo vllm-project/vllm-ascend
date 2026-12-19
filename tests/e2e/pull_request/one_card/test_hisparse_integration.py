@@ -768,9 +768,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(
                     handle.decode_batch = handle.host_mirror_required = True
                     handle.req_id_per_token = requests
                 else:
-                    from vllm.v1.hisparse.runtime import HiSparseForwardState
-
-                    handle._forwards[None] = HiSparseForwardState(
+                    handle._forwards[None] = runtime.HiSparseForwardState(
                         num_actual_tokens=written.numel(),
                         num_decode_tokens=written.numel(),
                         decode_batch=True,
@@ -791,7 +789,11 @@ def test_direct_target_mirror_survives_legal_draft_writes(
             proxy.finish_forward()  # Real Target-only descriptor DMA from Resident pages.
             assert proxy._overlap_draft and proxy._pending_event is worker.host_write_event
             draft = handles[2]
-            draft.num_actual_tokens = written.numel()
+            # Target mirror completion clears the forward state before draft writes.
+            if vllm_version_is("0.35.0"):
+                draft.num_actual_tokens = written.numel()
+            else:
+                draft._forwards[None] = runtime.HiSparseForwardState(num_actual_tokens=written.numel())
             destination, slots, count = draft.write_target(written.numel(), written.numel())
             assert count == written.numel()
             # Submit only the actual draft layer's writable rows; do not join
