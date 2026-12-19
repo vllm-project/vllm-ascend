@@ -1,8 +1,6 @@
-// The Qwen3.8-27B Ascend page must present one preset per checkpoint and the
-// tutorial's qwen3_5_mtp method for BF16. The hardware-wide Python-frontend
-// preset used to apply to the W8A8/W8A8C8 variants too, although those declare
-// supported_frontends: [python] and rendered the same command, and the BF16
-// lane selected the core `mtp` mode whose generic config says "method":"mtp".
+// The Python-frontend preset changes the frontend for BF16 and FP8.
+// The Ascend-only checkpoints already require Python, so the same preset
+// would duplicate their commands.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -83,11 +81,12 @@ test("A2 offers one preset per checkpoint, not one per variant and preset", () =
   ].sort());
 });
 
-test("W8A8 and W8A8C8 no longer re-offer the Python-frontend preset", () => {
-  for (const variant of ["ascend_w8a8", "ascend_w8a8c8"]) {
-    assert.ok(!presetKeys("ascend_910b", variant).includes("ascend_910b_python"), variant);
+test("Python-only checkpoints do not repeat the Python-frontend preset", () => {
+  for (const variant of ["ascend_w8a8", "ascend_w8a8c8", "ascend_w8a8_mxfp8", "ascend_w8a8c8_mxfp8"]) {
+    for (const hwId of recipe.variants[variant].supported_hardware) {
+      assert.ok(!presetKeys(hwId, variant).includes(`${hwId}_python`), `${hwId} ${variant}`);
+    }
   }
-  assert.ok(!presetKeys("ascend_910c", "ascend_w8a8c8").includes("ascend_910c_python"));
   assert.equal(recipes.resolvePresetKey(recipe, "ascend_910b", "single_node_tp", null, "ascend_w8a8"), "baseline");
 });
 
@@ -99,7 +98,7 @@ test("the Python-frontend preset still applies where it changes the frontend", (
   assert.ok(presetKeys("ascend_950pr", "fp8").includes("ascend_950pr_python"));
 });
 
-test("BF16 Spec Decoding emits the tutorial's qwen3_5_mtp method on every Ascend profile", () => {
+test("BF16 Spec Decoding preserves three-token MTP on every Ascend profile", () => {
   for (const hwId of ["ascend_910b", "ascend_910c", "ascend_950pr", "ascend_950pr_8x", "ascend_950dt"]) {
     const features = [...rendering.defaultFeaturesFor(recipe, hwId, "default"), "spec_decoding"];
     const result = rendering.renderCommand(recipe, "default", "single_node_tp", hwId, 1, features,
@@ -107,6 +106,6 @@ test("BF16 Spec Decoding emits the tutorial's qwen3_5_mtp method on every Ascend
     assert.ok(result, `${hwId} renders`);
     const i = result.argv.indexOf("--speculative-config");
     assert.ok(i >= 0, `${hwId} carries --speculative-config`);
-    assert.equal(JSON.parse(result.argv[i + 1]).method, "qwen3_5_mtp", hwId);
+    assert.deepEqual(JSON.parse(result.argv[i + 1]), { method: "mtp", num_speculative_tokens: 3 }, hwId);
   }
 });

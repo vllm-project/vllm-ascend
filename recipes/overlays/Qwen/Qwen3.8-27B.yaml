@@ -38,18 +38,6 @@ features:
               - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
           ascend_910c: *mtp
           ascend_950pr: *mtp
-          ascend_950pr_8x: *mtp
-          ascend_950dt: *mtp
-      # BF16 selects the core `mtp` mode, whose generic args use
-      # `"method":"mtp"`. On Ascend the tutorial spells the same in-checkpoint
-      # head `qwen3_5_mtp`, so render that method for every Ascend profile.
-      mtp:
-        hardware_overrides:
-          ascend_910b: *mtp
-          ascend_910c: *mtp
-          ascend_950pr: *mtp
-          ascend_950pr_8x: *mtp
-          ascend_950dt: *mtp
 
 variants:
   default:
@@ -623,15 +611,12 @@ guide_sections:
 
     ### What the page selects on Ascend
 
-    The Variant row lists every checkpoint in the core recipe. NVFP4 and
-    INT4 are NVIDIA builds, and W8A8C8 MXFP8 / W8A8 MXFP8 are 950DT or
-    950PR 8x builds: picking one moves Hardware to a profile that runs it.
-    The tutorial validates W8A8 on A2, A3 and 950PR, W8A8C8 on A2 and A3,
-    and the MXFP8 builds on 950DT and 950PR 8x. BF16 and native FP8 are
-    listed but not covered by the Ascend tutorial.
+    The Variant row includes checkpoints for other hardware. Selecting
+    NVFP4 or INT4 switches Hardware to a compatible NVIDIA profile.
+    The MXFP8 checkpoints require a compatible 950-series profile.
 
-    Spec Decoding uses the tutorial's `qwen3_5_mtp` method on every Ascend
-    profile; the builder labels that method MTP.
+    On BF16, selecting MTP under Spec Decoding sets `"method":"mtp"` and
+    `"num_speculative_tokens":3`.
 
     On A2 the three Preset entries are one per checkpoint: BF16 with the
     Python frontend, W8A8 at 133120 tokens, and W8A8C8 with TP2 and INT8 KV
