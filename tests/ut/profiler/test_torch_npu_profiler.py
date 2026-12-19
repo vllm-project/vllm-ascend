@@ -1,4 +1,5 @@
-from unittest.mock import MagicMock, patch
+import os
+from unittest.mock import MagicMock, call, patch
 
 from vllm.config import ProfilerConfig
 
@@ -6,6 +7,48 @@ from tests.ut.base import TestBase
 
 
 class TestTorchNPUProfilerWrapper(TestBase):
+    def test_graph_capture_starts_immediately_and_keeps_runtime_schedule(self):
+        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper, profile_aclgraph_capture
+
+        config = ProfilerConfig(profiler="torch", torch_profiler_dir="/path/to/traces", delay_iterations=2)
+        native = MagicMock()
+        with (
+            patch("vllm.distributed.utils.get_worker_rank_suffix", side_effect=["rank0", "rank1"]) as suffix,
+            patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config", side_effect=RuntimeError),
+            patch.object(TorchNPUProfilerWrapper, "_create_profiler", autospec=True, return_value=native) as create,
+        ):
+            for rank in (0, 1):
+                with profile_aclgraph_capture(config, rank):
+                    self.assertEqual(native.start.call_count, rank + 1)
+                    self.assertEqual(native.stop.call_count, rank)
+                self.assertEqual(native.stop.call_count, rank + 1)
+                self.assertEqual(create.call_args.args[0]._trace_name, f"aclgraph_capture_rank{rank}_pid{os.getpid()}")
+            self.assertEqual(suffix.call_args_list, [call(global_rank=0), call(global_rank=1)])
+            runtime = TorchNPUProfilerWrapper(config, "runtime")
+            runtime.start()
+            self.assertFalse(runtime.is_running)
+            runtime.step()
+            self.assertFalse(runtime.is_running)
+            runtime.step()
+            self.assertTrue(runtime.is_running)
+            runtime.stop()
+
+    def test_graph_capture_failure_stops_profiler_and_preserves_error(self):
+        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper, profile_aclgraph_capture
+
+        config = ProfilerConfig(profiler="torch", torch_profiler_dir="/path/to/traces")
+        native = MagicMock()
+        native.stop.side_effect = RuntimeError("profiler stop failed")
+        with (
+            patch("vllm.distributed.utils.get_worker_rank_suffix", return_value="rank0"),
+            patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config", side_effect=RuntimeError),
+            patch.object(TorchNPUProfilerWrapper, "_create_profiler", return_value=native),
+            self.assertRaisesRegex(RuntimeError, "graph capture failed"),
+            profile_aclgraph_capture(config, 0),
+        ):
+            raise RuntimeError("graph capture failed")
+        native.stop.assert_called_once_with()
+
     def test_start_creates_a_fresh_profiler_for_each_session(self):
         from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 

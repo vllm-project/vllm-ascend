@@ -16,7 +16,9 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from contextlib import suppress
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from typing import Any
 
 import torch_npu
@@ -24,6 +26,21 @@ from vllm.config import ProfilerConfig
 from vllm.profiler.wrapper import WorkerProfiler
 
 from vllm_ascend.ascend_config import get_ascend_config
+
+
+@contextmanager
+def profile_aclgraph_capture(profiler_config: ProfilerConfig, global_rank: int) -> Iterator[None]:
+    """Collect one startup trace without consuming the worker's runtime profiling session."""
+    from vllm.distributed.utils import get_worker_rank_suffix
+
+    rank_suffix = get_worker_rank_suffix(global_rank=global_rank)
+    profiler = TorchNPUProfilerWrapper(profiler_config, f"aclgraph_capture_{rank_suffix}_pid{os.getpid()}")
+    # The capture window has no worker iteration boundaries.
+    profiler.start(delay_iterations=0, max_iterations=0)
+    try:
+        yield
+    finally:
+        profiler.stop()
 
 
 class TorchNPUProfilerWrapper(WorkerProfiler):

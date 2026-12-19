@@ -20,18 +20,38 @@ from vllm_ascend.utils import vllm_version_is
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
 
-@pytest.mark.parametrize("enforce_eager", [False, True])
-def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
+@pytest.mark.parametrize(
+    "enforce_eager,mode,sizes,enabled,expect_profile",
+    [
+        (False, CUDAGraphMode.NONE, [1], True, False),
+        (True, CUDAGraphMode.FULL, [1], True, False),
+        (False, CUDAGraphMode.FULL, [], True, False),
+        (False, CUDAGraphMode.FULL, [1], False, False),
+        (False, CUDAGraphMode.FULL, [1], True, True),
+    ],
+)
+def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager, mode, sizes, enabled, expect_profile):
     from vllm_ascend.worker.worker import NPUWorker
 
     events: list[tuple[str] | tuple[str, int]] = []
+
+    @contextmanager
+    def profile_capture(config, rank):
+        assert config is worker.profiler_config and rank == worker.rank
+        events.append(("start",))
+        yield
+        events.append(("stop",))
+
     compilation_config = SimpleNamespace(
         compile_sizes=[2, 4],
-        cudagraph_mode=CUDAGraphMode.NONE,
+        cudagraph_mode=mode,
+        cudagraph_capture_sizes=sizes,
         get_compile_ranges=lambda: [],
         compilation_time=0.0,
     )
     worker = SimpleNamespace(
+        rank=1,
+        profiler_config=MagicMock(),
         vllm_config=SimpleNamespace(
             compilation_config=compilation_config,
             kernel_config=SimpleNamespace(enable_jit_warmup=True),
@@ -52,14 +72,20 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
             side_effect=lambda worker: events.append(("kernels",)),
         ),
         patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
-        patch("vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=False)),
+        patch(
+            "vllm_ascend.worker.worker.get_ascend_config",
+            return_value=SimpleNamespace(enable_cpu_binding=False, torch_npu_profile_graph_capture=enabled),
+        ),
+        patch("vllm_ascend.worker.worker.profile_aclgraph_capture", profile_capture),
         patch("vllm_ascend.worker.worker.set_random_seed", side_effect=lambda seed: events.append(("seed", seed))),
         patch("vllm_ascend.worker.worker.freeze_gc_heap", side_effect=lambda: events.append(("freeze_gc",))),
     ):
         profile.return_value.supports.return_value = False
         NPUWorker.compile_or_warm_up_model(worker)
     expected = [("dummy", 4), ("dummy", 2), ("kernels",)]
-    if not enforce_eager:
+    if expect_profile:
+        expected.extend([("start",), ("capture",), ("stop",)])
+    elif not enforce_eager:
         expected.append(("capture",))
     expected.extend([("seed", 0), ("freeze_gc",)])
     assert events == expected

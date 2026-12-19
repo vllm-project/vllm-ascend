@@ -1,0 +1,8 @@
+pr: 26890
+entries:
+  - category: feature
+    text: >-
+      Users can now record ACLGraph capture at startup by setting
+      `torch_npu_profile_graph_capture` to `true` in `--additional-config`
+      with the torch profiler enabled. Each worker writes a separate trace
+      under `torch_profiler_dir`. The option is off by default.
