@@ -441,6 +441,32 @@ class TestTokenDispatcherWithMC2(TestBase):
 
                 self.assertEqual(kwargs["comm_quant_mode"], expected)
 
+    def test_token_combine_zeroes_inactive_rows(self):
+        # npu_moe_distribute_combine_v2 skips x_active_mask == 0 rows, so
+        # token_combine must overwrite any stale NaN/Inf left in them.
+        cases = [
+            torch.tensor([True, False, True, False]),
+            torch.tensor([1, 0, 1, 0], dtype=torch.int8),
+            None,
+        ]
+        for mask in cases:
+            with self.subTest(mask=mask):
+                combined = torch.tensor(
+                    [[1.0, 2.0], [float("nan"), float("inf")], [3.0, 4.0], [float("-inf"), float("nan")]]
+                )
+                kwargs = {} if mask is None else {"x_active_mask": mask}
+                with (
+                    patch.object(self.dispatcher, "get_combine_mc_kwargs", return_value=kwargs),
+                    patch("torch_npu.npu_moe_distribute_combine_v2", return_value=combined, create=True),
+                ):
+                    output = self.dispatcher.token_combine(torch.randn(4, 2), MagicMock())
+                if mask is None:
+                    self.assertTrue(torch.isnan(output[1, 0]))
+                else:
+                    torch.testing.assert_close(
+                        output, torch.tensor([[1.0, 2.0], [0.0, 0.0], [3.0, 4.0], [0.0, 0.0]])
+                    )
+
     def test_get_dispatch_mc2_kwargs_with_mxfp8_quant(self):
         hidden_states = torch.randn(10, 128)
         topk_ids = torch.randint(0, 8, (10, 1))
