@@ -13,7 +13,11 @@ from vllm.model_executor.models.qwen3_xpress import Qwen3XPressForCausalLM, XPre
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.models.quarot_utils import align_draft_weights
-from vllm_ascend.ops.triton.spec_decode.fused_add_argmax_to_blk import DEFAULT_VOCAB_TILE_SIZE
+from vllm_ascend.ops.triton.spec_decode.fused_add_argmax_to_blk import (
+    DEFAULT_VOCAB_TILE_SIZE,
+    register_argmax_warmup,
+)
+from vllm_ascend.ops.triton.spec_decode.xpress_latent_pass import register_latent_warmup
 from vllm_ascend.utils import get_rotation_path
 from vllm_ascend.worker.v2.spec_decode.xpress.config import AscendXPressSpeculatorConfig
 
@@ -46,8 +50,11 @@ class AscendQwen3XPressForCausalLM(Qwen3XPressForCausalLM):
                 f"XPress requires num_speculative_tokens + 1 (anchor) <= head.block_size "
                 f"({head.block_size}), got {steps + 1}."
             )
-        if not head.topc and steps < head.block_size - 1:
-            head._scratch_buffers = partial(_short_block_scratch, head, steps)
+        register_latent_warmup(head, steps)
+        if not head.topc:
+            register_argmax_warmup(head, steps)
+            if steps < head.block_size - 1:
+                head._scratch_buffers = partial(_short_block_scratch, head, steps)
 
     def post_process(self, vllm_config: VllmConfig) -> None:
         rotation_path = get_rotation_path(vllm_config)

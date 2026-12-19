@@ -32,13 +32,13 @@ def test_argmax_rejects_undersized_scratch():
     [(48, 9, 5), (48, 10, 2), (48, 24, 2), (48, 25, 1), (64, 12, 5), (64, 13, 2), (64, 32, 2), (64, 33, 1)],
 )
 def test_argmax_dispatch(monkeypatch, cores, rows, groups):
-    from unittest.mock import MagicMock
+    from unittest.mock import ANY, MagicMock
 
     scan, merge = MagicMock(), MagicMock()
     monkeypatch.setattr(argmax, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(argmax, "get_vectorcore_num", lambda: cores)
-    monkeypatch.setattr(argmax, "_argmax_partial_kernel", scan)
-    monkeypatch.setattr(argmax, "_argmax_to_block_kernel", merge)
+    monkeypatch.setattr(argmax, "_SCAN", scan)
+    monkeypatch.setattr(argmax, "_MERGE", merge)
     scores = torch.empty(rows, 151936, dtype=torch.bfloat16, device="meta")
     values = torch.empty(rows, 38, device="meta")
     indices = torch.empty_like(values, dtype=torch.long)
@@ -46,8 +46,8 @@ def test_argmax_dispatch(monkeypatch, cores, rows, groups):
 
     argmax.fused_add_argmax_to_blk(scores, scores, values, indices, block)
 
-    scan.__getitem__.assert_called_once_with((groups, rows))
+    scan.assert_called_once_with(ANY, (groups, rows))
     if groups > 1:
-        merge.__getitem__.assert_called_once_with((rows,))
+        merge.assert_called_once_with(ANY, (rows,))
     else:
-        merge.__getitem__.assert_not_called()
+        merge.assert_not_called()

@@ -26,7 +26,11 @@ All tensors reside on the same NPU. For the validated checkpoint, V=151936, R=25
 
 ## Origin and Differences
 
-Adapted from upstream vLLM's `vllm.v1.worker.gpu.spec_decode.xpress.kernels.xpress_latent_pass`. The three launches bound on-chip storage on A3. The physical mixer stride preserves the checkpoint layout for short blocks. The active block width, mixer stride, rank, hidden width and tile dimensions are compile-time parameters. The request count changes the grid and the runtime integer `rows = N * (B - 1)` in both MLP kernels. Both MLP kernels mark `rows` as non-specializing so a single row or a batch divisible by 16 reuses the same compiled variant for a given kernel configuration. There is no operator-specific warmup registration.
+Adapted from upstream vLLM's `vllm.v1.worker.gpu.spec_decode.xpress.kernels.xpress_latent_pass`. The three launches bound on-chip storage on A3. The physical mixer stride preserves the checkpoint layout for short blocks. The active block width, mixer stride, rank, hidden width and tile dimensions are compile-time parameters. The request count changes the grid and the runtime integer `rows = N * (B - 1)` in both MLP kernels. Both MLP kernels mark `rows` as non-specializing so a single row or a batch divisible by 16 reuses the same compiled variant for a given kernel configuration.
+
+## JIT warmup
+
+Model initialization registers all three kernels for the configured draft width on both Top-C and full-vocabulary paths. On A3 at 3, 7 and 15 steps, memory profiling compiled all three kernels. JIT warmup reused those variants before graph capture, with no additional latent compilations during capture or serving.
 
 ## Tile sizes for Qwen3-8B-XPress-b16
 

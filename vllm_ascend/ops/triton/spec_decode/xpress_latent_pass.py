@@ -4,7 +4,10 @@
 """Latent projection, position mixing and SwiGLU for one XPress Jacobi pass."""
 
 import torch
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ops.triton.spec_decode.xpress_warmup import XPressJitKernel
 
 _MIN_PROJECTION_SLOTS = 16
 _PROJECTION_K_TILE = 256
@@ -114,6 +117,32 @@ def _down_residual_kernel(
     tl.store(out_ptr + row[:, None] * R + col[None, :], acc + residual, mask=valid)
 
 
+_PROJECT = XPressJitKernel(_project_and_mix_kernel)
+_SWIGLU = XPressJitKernel(_swiglu_kernel)
+_DOWN = XPressJitKernel(_down_residual_kernel)
+
+
+def _projection_meta(block, rank, mix_stride):
+    slots = max(_MIN_PROJECTION_SLOTS, triton.next_power_of_2(block))
+    return block, rank, mix_stride, slots, _PROJECTION_K_TILE, _PROJECTION_CHANNEL_TILE
+
+
+def _mlp_meta(rows, rank, hidden):
+    return rows, rank, hidden, _MLP_ROW_TILE, _MLP_K_TILE, _MLP_CHANNEL_TILE
+
+
+def register_latent_warmup(head, steps):
+    weight = TritonWarmupTensor(head.w1.weight.dtype)
+    mixed = TritonWarmupTensor(torch.float32)
+    ids = TritonWarmupTensor(torch.int64), TritonWarmupTensor(torch.int32)
+    # The folded mixer retains the checkpoint stride even for short blocks.
+    projection = _projection_meta(steps + 1, head.rank, head.block_size * head.rank)
+    mlp = _mlp_meta(steps, head.rank, head.mlp_gate.out_features)
+    _PROJECT.register_warmup([(*ids, weight, weight, weight, weight, mixed, *projection)])
+    _SWIGLU.register_warmup([(mixed, weight, weight, weight, *mlp)])
+    _DOWN.register_warmup([(weight, weight, mixed, weight, *mlp)])
+
+
 def xpress_latent_pass(
     blk,
     tok_am1,
@@ -148,44 +177,13 @@ def xpress_latent_pass(
     mixed = torch.empty((rows, rank), dtype=torch.float32, device=xh.device)
     product = wd_t.new_empty((rows, hidden))
     # Narrow output tiles bound the position-by-position mixer in on-chip memory.
-    projection_slot_tile = max(_MIN_PROJECTION_SLOTS, triton.next_power_of_2(block))
-    _project_and_mix_kernel[(n, triton.cdiv(rank, _PROJECTION_CHANNEL_TILE))](
-        blk,
-        tok_am1,
-        xh,
-        w1_weight,
-        wlat_t,
-        mix_kjc,
-        mixed,
-        block,
-        rank,
-        mix_kjc.stride(0),
-        projection_slot_tile,
-        _PROJECTION_K_TILE,
-        _PROJECTION_CHANNEL_TILE,
+    projection = _projection_meta(block, rank, mix_kjc.stride(0))
+    _PROJECT(
+        (blk, tok_am1, xh, w1_weight, wlat_t, mix_kjc, mixed, *projection),
+        (n, triton.cdiv(rank, _PROJECTION_CHANNEL_TILE)),
     )
     # Both dense projections operate on contiguous draft rows.
-    _swiglu_kernel[(triton.cdiv(rows, _MLP_ROW_TILE), triton.cdiv(hidden, _MLP_CHANNEL_TILE))](
-        mixed,
-        wg_t,
-        wu_t,
-        product,
-        rows,
-        rank,
-        hidden,
-        _MLP_ROW_TILE,
-        _MLP_K_TILE,
-        _MLP_CHANNEL_TILE,
-    )
-    _down_residual_kernel[(triton.cdiv(rows, _MLP_ROW_TILE), triton.cdiv(rank, _MLP_CHANNEL_TILE))](
-        product,
-        wd_t,
-        mixed,
-        lat_out,
-        rows,
-        rank,
-        hidden,
-        _MLP_ROW_TILE,
-        _MLP_K_TILE,
-        _MLP_CHANNEL_TILE,
-    )
+    mlp = _mlp_meta(rows, rank, hidden)
+    tiles = triton.cdiv(rows, _MLP_ROW_TILE)
+    _SWIGLU((mixed, wg_t, wu_t, product, *mlp), (tiles, triton.cdiv(hidden, _MLP_CHANNEL_TILE)))
+    _DOWN((product, wd_t, mixed, lat_out, *mlp), (tiles, triton.cdiv(rank, _MLP_CHANNEL_TILE)))
