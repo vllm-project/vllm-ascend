@@ -44,20 +44,6 @@ class AscendHiSparseCacheHandle:
             key = ("ascend_hisparse_all_hit", device, torch.int32, rows, topk, HOST_PLAN_BITMAP_WORDS)
             self._all_hit_plan = current_workspace_manager().get_persistent_resource(key, allocate)
 
-    @staticmethod
-    def available() -> bool:
-        """Require the packed overload, its Host alias and a plan-capable resolver."""
-        ops = torch.ops._C_ascend
-        try:
-            return (
-                ops.hisparse_c8_ops_available()
-                and ops.npu_fused_sparse_attention_overlap.c8.has_kernel_for_dispatch_key("PrivateUse1")
-                and ops.hisparse_mapped_host_view.default.has_kernel_for_dispatch_key("CPU")
-                and ops.hisparse_resolve_residency.c8.has_kernel_for_dispatch_key("PrivateUse1")
-            )
-        except AttributeError:
-            return False
-
     def all_hit_inputs(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         plan = self._all_hit_plan
         if not 0 < rows <= plan.shape[0]:

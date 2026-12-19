@@ -11,7 +11,6 @@ from torch.overrides import TorchFunctionMode
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
-from vllm.logger import logger
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
@@ -292,12 +291,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             and self.num_heads <= 64
             and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_C8_OVERLAP)
         )
-        if self.index_group_index == 0:
-            self.index_group._ascend_c8_enabled = eligible and AscendHiSparseCacheHandle.available()
-            if eligible and not self.index_group._ascend_c8_enabled:
-                logger.warning_once("HiSparse C8 overlap unavailable, using standard Gather and attention (extension)")
-        elif not eligible:
-            self.index_group._ascend_c8_enabled = False
+        if self.index_group_index == 0 or not eligible:
+            self.index_group._ascend_c8_enabled = eligible
         if self.index_group._ascend_c8_enabled:
             self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
             if self.index_group_index == 1:

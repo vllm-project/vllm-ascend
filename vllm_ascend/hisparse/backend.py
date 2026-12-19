@@ -69,17 +69,10 @@ def _bind_overlap_host_cache(runtime: HiSparseRuntime, ops: HiSparseNPUOps) -> N
         and not (group.followers and cache.draft_layer)
     ):
         host = runtime.host_cache.unsqueeze(1)
-        try:
-            ops.overlap_host_cache = torch.ops._C_ascend.hisparse_mapped_host_view(
-                host, ops.host_mapping.address_of(host)
-            )
-            return
-        except (AttributeError, NotImplementedError, ValueError):
-            pass  # This binding cannot expose a mapped view.
-        except RuntimeError as exc:
-            if not str(exc).startswith("HiSparse requires a registered contiguous host cache"):
-                raise
-    # Bindings are leader-first. A failed follower disables only this generation.
+        address = ops.host_mapping.address_of(host)
+        ops.overlap_host_cache = torch.ops._C_ascend.hisparse_mapped_host_view(host, address)
+        return
+    # Bindings are leader-first. An ineligible follower disables overlap for this binding.
     leader_ops.overlap_host_cache = None
 
 
