@@ -86,29 +86,6 @@ class _FakeCompiledFxGraph:
         return target(num_tokens)
 
 
-def test_freeze_disarms_codegen_and_prevents_runtime_recompile():
-    kernel, compile_configs, acl_graph, compiled_shapes = _make_codegen_kernel([3, 4, 6, 8])
-    graph = _FakeCompiledFxGraph(run_kernel=kernel)
-    sk.register_static_kernel_compiled_graph(graph)
-
-    # During startup capture: target captures multiples of 3 -> compiles 3 and 6.
-    assert graph(3) == 3
-    assert graph(6) == 6
-    assert compiled_shapes == [3, 6]
-
-    # Freeze after capture_model() finishes.
-    disarmed = sk.freeze_static_kernel_compilation()
-    assert disarmed == 1
-    assert sk.is_static_kernel_compilation_frozen() is True
-    assert compile_configs["static_kernel_compile"] is False
-    assert acl_graph.config["static_kernel_compile"] is False
-
-    # Live serving mixed-batch eager step hits leaked draft size 4 / 8 -> must NOT recompile.
-    assert graph(4) == 4
-    assert graph(8) == 8
-    assert compiled_shapes == [3, 6]
-
-
 def test_freeze_disarms_cached_load_artifacts_and_non_codegen_and_lazy_graphs():
     # 1) Cached load_artifacts(): _CompiledFxGraph(kernel) puts kernel in .runner, .run_kernel=None.
     cached_kernel, cached_cfg, _, cached_compiled = _make_codegen_kernel([4, 8])
@@ -211,15 +188,18 @@ def test_initialize_static_kernel_runtime_preserves_multi_compiler_graphs(monkey
     sk.register_static_kernel_compiled_graph(backbone_graph)
     assert backbone_graph(3) == 3
     assert backbone_graph(6) == 6
+    assert backbone_compiled == [3, 6]
 
     # 2) Draft/MTP head initializes runtime & compiles/registers its graph.
     sk.initialize_static_kernel_runtime(vllm_config)
     sk.register_static_kernel_compiled_graph(draft_graph)
     assert draft_graph(1) == 1
     assert draft_graph(2) == 2
+    assert draft_compiled == [1, 2]
 
     # 3) Freeze after capture_model() must disarm BOTH backbone and draft graphs.
     assert sk.freeze_static_kernel_compilation() == 2
+    assert sk.is_static_kernel_compilation_frozen() is True
     assert backbone_cfg["static_kernel_compile"] is False
     assert draft_cfg["static_kernel_compile"] is False
     assert sk._tracked_compiled_graphs == {}
