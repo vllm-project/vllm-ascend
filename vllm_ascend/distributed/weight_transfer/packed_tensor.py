@@ -404,16 +404,14 @@ def packed_npu_ipc_consumer(
     tensor_sizes: list[int],
     device_index: int,
     importer: NPUPackedBufferImporter | None = None,
+    *,
+    stage_on_host: bool = False,
 ) -> list[tuple[str, torch.Tensor]]:
     """Unpack a single packed IPC chunk into named tensors.
 
     Reconstructs the packed buffer via the IPC handle, unpacks into
-    individual tensors, and clones each into independent storage before
-    returning.  The clone is required because the producer reuses one
-    IPC buffer across chunks.
-    Clones add one chunk's payload storage on top of the shared buffer and any
-    loader-owned copies. Returned tensors may be retained or modified without
-    aliasing that buffer.
+    individual tensors, and copies each into independent storage before
+    returning. The producer can then reuse its IPC buffer across chunks.
 
     Args:
         ipc_handle: Mapping of NPU UUID to a ``rebuild_npu_tensor`` args tuple
@@ -427,6 +425,8 @@ def packed_npu_ipc_consumer(
         importer: ``None`` is safe only for single-chunk exports. For a
             multi-chunk export, pass the same importer for every chunk so
             the shared mapping is rebuilt only once.
+        stage_on_host: Copy slices synchronously to host memory when the
+            loader retains them until layer finalization.
     """
     if not isinstance(device_index, int) or isinstance(device_index, bool) or device_index < 0:
         raise ValueError(f"device_index must be a non-negative integer, got {device_index!r}")
@@ -470,7 +470,8 @@ def packed_npu_ipc_consumer(
     offset = 0
     for name, shape, dtype, size in zip(names, shapes, dtypes, tensor_sizes):
         raw = packed[offset : offset + size]
-        tensor = raw.clone().view(dtype).reshape(shape)
+        owned = raw.to(device="cpu", copy=True) if stage_on_host else raw.clone()
+        tensor = owned.view(dtype).reshape(shape)
         weights.append((name, tensor))
         offset += size
 

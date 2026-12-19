@@ -461,8 +461,11 @@ class AscendQwen4ExpForConditionalGeneration(
     pp_intermediate_tensors_are_full_tokens = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
+        from vllm_ascend.ascend_config import uses_private_qwen4_tables
+
         shared_ple_config(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.stage_packed_weights_on_host = uses_private_qwen4_tables(vllm_config)
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
