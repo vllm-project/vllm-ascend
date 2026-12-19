@@ -3,7 +3,7 @@
 
 from typing import TYPE_CHECKING
 
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
 from vllm_ascend.ascend_config import SparseKVOffloadConfig
@@ -22,6 +22,12 @@ if TYPE_CHECKING:
 
 class MooncakeSFACompatibleConnector(MooncakePullConnector):
     """Keep the V2 config name while isolating optional SFA policy."""
+
+    @classmethod
+    def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        # The pull scheduler transfers pages by block ID and truncates
+        # local request hashes with Core's configured lookahead.
+        return not kv_transfer_config.kv_connector_extra_config.get("use_layerwise", False)
 
     def __new__(
         cls,
