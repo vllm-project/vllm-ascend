@@ -394,7 +394,8 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         metadata.add_request(
             ReqMeta(
                 "r1",
-                block_ids=list(range(num_blocks)),
+                # Block 0 is reserved. Prefetch requires at least 512 valid GET slots.
+                block_ids=list(range(1, num_blocks + 1)),
                 block_hashes=[i.to_bytes(4, "big") for i in range(num_blocks)],
                 load_spec=LoadSpec(0, num_blocks * worker.block_size, can_load=True),
             )
