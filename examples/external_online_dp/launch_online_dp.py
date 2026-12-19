@@ -31,6 +31,19 @@ def parse_args():
         parser.error("Parallel sizes must be positive.")
     if args.dp_rank_start < 0 or args.dp_rank_start + args.dp_size_local > args.dp_size:
         parser.error("Local DP ranks exceed the global DP range.")
+    if not 1 <= args.dp_rpc_port <= 65535:
+        parser.error("--dp-rpc-port must be between 1 and 65535.")
+    if not 1 <= args.vllm_start_port <= 65535:
+        parser.error("--vllm-start-port must be between 1 and 65535.")
+    last_port = args.vllm_start_port + args.dp_size_local - 1
+    if last_port > 65535:
+        parser.error(f"--vllm-start-port and --dp-size-local would require API port {last_port}, above 65535.")
+    # Only rank 0 binds the TCP handshake port. A single DP rank uses local IPC.
+    if args.dp_size > 1 and args.dp_rank_start == 0 and args.vllm_start_port <= args.dp_rpc_port <= last_port:
+        parser.error(
+            f"--dp-rpc-port {args.dp_rpc_port} conflicts with the local API port range "
+            f"[{args.vllm_start_port}, {last_port}] on the DP master."
+        )
     if not os.path.isfile(args.template):
         parser.error(f"Template does not exist: {args.template}")
     return args
