@@ -1,9 +1,9 @@
 # Weekly accuracy guard for the full DeepSeek-V4.1-Flash BF16 checkpoint.
-# Two A3 nodes: global DP2 / TP1 / PCP8 / EP, one local DP rank per node.
-test_name: "DeepSeek-V4.1-Flash-BF16-A3-Acc"
+# Two A5 nodes: global DP2 / TP1 / PCP8 / EP, one local DP rank per node.
+test_name: "DeepSeek-V4.1-Flash-BF16-A5-Acc"
 model: "vllm-ascend/DeepSeek-V4.1-flash-bf16"
 num_nodes: 2
-npu_per_node: 16
+npu_per_node: 8
 dp_load_balancing: internal
 
 env_common: &env_common

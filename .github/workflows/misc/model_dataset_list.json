@@ -592,8 +592,7 @@
             "Eco-Tech/Kimi-K3.1-Pro-w4a8",
             "Eco-Tech/Qwen3.6-27B-W8A8-310P",
             "vllm-ascend/MiniMax-M3.1-Flash-W4A8",
-            "vllm-ascend/DeepSeek-V4-Flash-DSpark-BF16",
-            "vllm-ascend/DeepSeek-V4.1-flash-bf16"
+            "vllm-ascend/DeepSeek-V4-Flash-DSpark-BF16"
         ],
         "a5": [
             "Eco-Tech/DeepSeek-V3.1-w4a4c8-mxfp4",
@@ -644,7 +643,8 @@
             "Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8",
             "Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp",
             "Eco-Tech/Qwen3.5-397B-A17B-w8a8c8-mxfp8",
-            "vllm-ascend/DeepSeek-V4.1-flash-bf16-top32"
+            "vllm-ascend/DeepSeek-V4.1-flash-bf16-top32",
+            "vllm-ascend/DeepSeek-V4.1-flash-bf16"
         ],
         "310p": [
             "vllm-ascend/Qwen3-8B-w8a8sc-310-vllm-tp1",
