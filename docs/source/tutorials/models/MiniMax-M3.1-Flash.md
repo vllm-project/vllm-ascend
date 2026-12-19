@@ -185,8 +185,8 @@ For descriptions of the standard `vllm serve` arguments used in the deployment e
 | Single-node, A3 or 950DT products | 133000 |
 | PD colocation, A2 | 133000 |
 | PD disaggregation, A2 | 133000 |
-| PD disaggregation, A3 | 133000 |
-| PD disaggregation, 950DT products | 133000 |
+| Three-host PD with or without KV cache pooling, A3 | 1048576 |
+| Three-host PD with or without KV cache pooling, 950DT products | 1048576 |
 | 1M PD disaggregation, A3 or 950DT products ([Section 5.5](#55-1m-token-context-deployment)) | 1048576 |
 
 These values belong to different deployment profiles. Weights, communication buffers, parallelism, and KV caches share device memory, so a context budget that fits one profile may not fit another. Select a value that covers the prompt and generated tokens together, and check available KV cache capacity at the intended concurrency. The `1M` model limit in the support matrix does not mean every example configuration reserves enough memory for 1M-token requests. To use the `263000` setting reported in [Text Evaluation](#72-text-evaluation), update `MAX_MODEL_LEN` in the serving scripts, including both roles for PD deployment, and recheck memory capacity before evaluation.
@@ -638,7 +638,7 @@ The 950DT scripts target low latency with 128K input tokens and 1K output tokens
 | DP RPC port | 6884 | 6885, D1 is the DP master |
 | KV base port | 30000 | 25000 and 25032 on each host |
 | PP layer partition | `31,29` | — |
-| MAX_MODEL_LEN | 133000 | 133000 |
+| MAX_MODEL_LEN | 1048576 | 1048576 |
 | max-num-seqs | 128 | 128 per DP engine |
 | max-num-batched-tokens | 16384 | 8192 |
 | long-prefill-token-threshold | 2048 | vLLM default |
@@ -655,7 +655,7 @@ Keep `--kv-cache-dtype fp8` on all three hosts. On 950DT, the runtime can use mi
 
 Enable Indexer decode context parallelism (DCP) only for 128K input on D1 and D2. Set `--cp-kv-cache-interleave-size 128` to match the KV block size selected by the Ascend backend. Keep Indexer DCP disabled on Prefill and for 16K Decode.
 
-The `133000`-token limit on Prefill and Decode includes the formatted prompt and the generated tokens.
+The `1048576`-token limit on Prefill and Decode includes the formatted prompt and the generated tokens.
 
 **Deployment scripts**
 
@@ -921,7 +921,7 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
     SERVICE_PORT=19100
     KV_PORT=24000
     MAX_NUM_SEQS=16
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=16384
     MAX_SCHEDULED_TOKENS=16384
     LONG_PREFILL_TOKEN_THRESHOLD=16384
@@ -1069,7 +1069,7 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
     DP_RPC_PORT=16920
     KV_PORT=$((25000 + DP_RANK*32))
     MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=1024
     GPU_MEMORY_UTILIZATION=0.95
     COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
@@ -1188,7 +1188,7 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
     DP_RPC_PORT=16920
     KV_PORT=$((26000 + LOCAL_RANK*32))
     MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=1024
     GPU_MEMORY_UTILIZATION=0.95
     COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
@@ -1338,7 +1338,7 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
     DP_RPC_PORT=6884
     KV_PORT=30000
     MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=16384
     LONG_PREFILL_TOKEN_THRESHOLD=2048
     GPU_MEMORY_UTILIZATION=0.92
@@ -1453,7 +1453,7 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
     HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
 
     MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
@@ -1572,7 +1572,7 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
     HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
 
     MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
@@ -1991,7 +1991,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     SERVICE_PORT=19100
     KV_PORT=24000
     MAX_NUM_SEQS=16
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=16384
     MAX_SCHEDULED_TOKENS=16384
     LONG_PREFILL_TOKEN_THRESHOLD=16384
@@ -2134,7 +2134,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     DP_RPC_PORT=16920
     KV_PORT=$((25000 + DP_RANK*32))
     MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=1024
     GPU_MEMORY_UTILIZATION=0.95
     COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
@@ -2279,7 +2279,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     DP_RPC_PORT=16920
     KV_PORT=$((26000 + LOCAL_RANK*32))
     MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=1024
     GPU_MEMORY_UTILIZATION=0.95
     COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
@@ -2421,7 +2421,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     DP_RPC_PORT=6884
     KV_PORT=30000
     MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=16384
     LONG_PREFILL_TOKEN_THRESHOLD=2048
     GPU_MEMORY_UTILIZATION=0.92
@@ -2548,7 +2548,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
 
     MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
@@ -2676,7 +2676,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
 
     MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=133000
+    MAX_MODEL_LEN=1048576
     MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
@@ -4031,7 +4031,7 @@ Use the commands in [Section 5](#5-online-service-deployment) as starting config
 
 | Scenario | Starting Configuration | Parameters to Evaluate | Validation |
 | --- | --- | --- | --- |
-| Long context | Section 5.5 uses a total context of `1048576` tokens. The other examples use `133000`. | Set `MAX_MODEL_LEN` for the combined input and output budget and reduce `--max-num-seqs` if KV cache capacity is insufficient. | Confirm the requested context fits at the target concurrency before increasing load. |
+| Long context | Three-host PD on A3 and 950DT uses `1048576` tokens with or without KV cache pooling. Single-node and A2 examples use `133000`. | Set `MAX_MODEL_LEN` for the combined input and output budget and reduce `--max-num-seqs` if KV cache capacity is insufficient. | Confirm the requested context fits at the target concurrency before increasing load. |
 | Low latency | Single-node examples in Section 5.1. | Reduce request concurrency and compare `--max-num-seqs` and `--max-num-batched-tokens` settings. | Compare TTFT and TPOT alongside output-token throughput. |
 | High throughput | PD examples in Section 5.3. | Adjust `MAX_NUM_SEQS` and `MAX_BATCHED_TOKENS` on Prefill and Decode separately while keeping both connector topology declarations consistent. | Increase offered load gradually and check throughput, latency, and failed requests. |
 
