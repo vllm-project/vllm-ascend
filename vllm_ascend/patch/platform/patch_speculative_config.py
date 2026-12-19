@@ -214,7 +214,9 @@ def _normalize_glm_mla_dspark(self):
     if draft is None or not isinstance(config, SpeculatorsConfig):
         return
     source, _ = SpeculatorsConfig.get_config_dict(draft.model, revision=getattr(draft, "revision", None))
-    if "Glm5DSparkForCausalLM" not in (source.get("architectures") or ()):
+    from vllm_ascend.models.glm5_dspark import is_glm5_dspark_config
+
+    if not is_glm5_dspark_config(source):
         return
     mla_fields = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")
     if any(not isinstance(getattr(config, name, None), int) or getattr(config, name) <= 0 for name in mla_fields):

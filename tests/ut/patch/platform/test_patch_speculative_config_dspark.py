@@ -260,6 +260,39 @@ def test_glm_speculators_restores_mla_before_real_after_validator(initialize_dsp
     draft.registry.inspect_model_cls.assert_called_once_with(["Glm5DSparkForCausalLM"], draft)
 
 
+def test_glm_speculators_restores_mla_from_speculators_export(initialize_dspark, glm_dspark_checkpoint):
+    source = json.loads((glm_dspark_checkpoint / "config.json").read_text())
+    source["architectures"] = ["DSparkDraftModel"]
+    source["transformer_layer_config"]["model_type"] = "deepseek_v3"
+    (glm_dspark_checkpoint / "config.json").write_text(json.dumps(source))
+    hf_config = SpeculatorsConfig.from_pretrained(glm_dspark_checkpoint, local_files_only=True)
+    assert hf_config.architectures == ["Qwen3DSparkModel"]
+    config = initialize_dspark(hf_config, model=str(glm_dspark_checkpoint))
+    draft = config.draft_model_config
+    assert draft.architectures == ["Glm5DSparkForCausalLM"]
+    assert draft.use_mla
+    assert draft._architecture == "Glm5DSparkForCausalLM"
+
+
+def test_speculators_export_with_non_glm_nested_model_type_stays_qwen3(monkeypatch):
+    config = SpeculatorsConfig(architectures=["Qwen3DSparkModel"])
+    draft = SimpleNamespace(
+        hf_config=config,
+        model="/test/local-draft",
+        model_arch_config=SimpleNamespace(is_deepseek_mla=False),
+    )
+    spec = SimpleNamespace(draft_model_config=draft, update_arch_=MagicMock())
+    source = {
+        "architectures": ["DSparkDraftModel"],
+        "transformer_layer_config": {"model_type": "qwen3"},
+    }
+    monkeypatch.setattr(SpeculatorsConfig, "get_config_dict", lambda model, *, revision=None: (source, {}))
+    patch_speculative_config._normalize_glm_mla_dspark(spec)
+    assert draft.hf_config.architectures == ["Qwen3DSparkModel"]
+    assert draft.model_arch_config.is_deepseek_mla is False
+    spec.update_arch_.assert_not_called()
+
+
 def test_glm_speculators_rereads_the_draft_model_revision(monkeypatch, initialize_dspark, glm_dspark_checkpoint):
     hf_config = SpeculatorsConfig.from_pretrained(glm_dspark_checkpoint, local_files_only=True)
     model_id = "example/glm-dspark"
