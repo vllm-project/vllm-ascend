@@ -57,7 +57,10 @@ def _bad_words_kernel(
     - Minimized conditional branches
     - Improved load balancing
     """
-    pid = tl.program_id(0)
+    # Widen to int64 so `token_idx * logits_stride` (= vocab_size) does not
+    # overflow int32 for large prefill batches; matches gumbel.py /
+    # categorical_sample.py.
+    pid = tl.program_id(0).to(tl.int64)
     num_cores = tl.num_programs(0)
 
     # Calculate tokens per core for better load balancing
