@@ -45,9 +45,9 @@ struct MmParams {
     bool isLastK;
     bool isFirstK;
 };
-#define HC_PRE_CUBE_COMPUTE_TEMPLATE_PARAM template <bool enableSquareSum>
+#define HC_PRE_CUBE_COMPUTE_TEMPLATE_PARAM template <bool batchInvariant>
 
-#define HC_PRE_CUBE_COMPUTE_TEMPLATE_CLASS HcCubeCompute<enableSquareSum>
+#define HC_PRE_CUBE_COMPUTE_TEMPLATE_CLASS HcCubeCompute<batchInvariant>
 
 HC_PRE_CUBE_COMPUTE_TEMPLATE_PARAM
 class HcCubeCompute {
@@ -301,55 +301,80 @@ HC_PRE_CUBE_COMPUTE_TEMPLATE_PARAM
 __aicore__ inline void HC_PRE_CUBE_COMPUTE_TEMPLATE_CLASS::ComputeL0Pairs(
     uint64_t l1BaseKOffset, uint64_t curKL1Size, bool closeAccumulator, const MmParams &mmParams)
 {
-    for (uint64_t kL1Offset = 0; kL1Offset < curKL1Size; kL1Offset += K_L0_SIZE * 2) {
+    uint64_t innerK = K_L0_SIZE;
+    if constexpr (batchInvariant) {
+        // The two 32 KiB operand slots fit 8192 FP32 elements each.
+        // Bound the inner K tile by both the input height and the padded output width.
+        if (mmParams.curML1 <= 32 && curKL1Size % 256 == 0) {
+            innerK = 256;
+        } else if (mmParams.curML1 <= 64 && curKL1Size % 128 == 0) {
+            innerK = 128;
+        } else if (mmParams.curML1 <= 128 && curKL1Size % 64 == 0) {
+            innerK = 64;
+        }
+        // Both operands of the sum-of-squares product come from BF16 activations.
+        // Their significands fit exactly in HF32, as do the original converted inputs.
+        AscendC::SetHF32Mode(1);
+    }
+    for (uint64_t kL1Offset = 0; kL1Offset < curKL1Size; kL1Offset += innerK * 2) {
         uint64_t firstKOffset = l1BaseKOffset + kL1Offset;
-        bool firstIsLast = closeAccumulator && kL1Offset + K_L0_SIZE >= curKL1Size;
+        bool firstIsLast = closeAccumulator && kL1Offset + innerK >= curKL1Size;
 
         WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0A + l0aLoopIdx_ % L0A_BUF_NUM);
-        LoadAToL0A(kL1Offset, K_L0_SIZE, l1aLoopIdx_, mmParams);
+        LoadAToL0A(kL1Offset, innerK, l1aLoopIdx_, mmParams);
 
         WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
-        LoadAToL0B(kL1Offset, K_L0_SIZE, l1aLoopIdx_, mmParams);
-        MmadA2(firstKOffset, K_L0_SIZE, firstIsLast, mmParams);
+        LoadAToL0B(kL1Offset, innerK, l1aLoopIdx_, mmParams);
+        MmadA2(firstKOffset, innerK, firstIsLast, mmParams);
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
         l0bLoopIdx_++;
 
         WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
-        LoadBToL0B(firstKOffset % mmParams.xWsKSize, K_L0_SIZE, l1bLoopIdx_, mmParams);
-        AscendC::SetHF32Mode(1);
-        MmadAB(firstKOffset, K_L0_SIZE, firstIsLast, mmParams);
-        AscendC::SetHF32Mode(0);
+        LoadBToL0B(firstKOffset % mmParams.xWsKSize, innerK, l1bLoopIdx_, mmParams);
+        if constexpr (!batchInvariant) {
+            AscendC::SetHF32Mode(1);
+        }
+        MmadAB(firstKOffset, innerK, firstIsLast, mmParams);
+        if constexpr (!batchInvariant) {
+            AscendC::SetHF32Mode(0);
+        }
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
         l0bLoopIdx_++;
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0A + l0aLoopIdx_ % L0A_BUF_NUM);
         l0aLoopIdx_++;
 
-        uint64_t secondKL1Offset = kL1Offset + K_L0_SIZE;
+        uint64_t secondKL1Offset = kL1Offset + innerK;
         if (secondKL1Offset >= curKL1Size) {
-            AscendC::SetHF32Mode(0);
             continue;
         }
 
         uint64_t secondKOffset = l1BaseKOffset + secondKL1Offset;
-        bool secondIsLast = closeAccumulator && secondKL1Offset + K_L0_SIZE >= curKL1Size;
+        bool secondIsLast = closeAccumulator && secondKL1Offset + innerK >= curKL1Size;
         WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0A + l0aLoopIdx_ % L0A_BUF_NUM);
-        LoadAToL0A(secondKL1Offset, K_L0_SIZE, l1aLoopIdx_, mmParams);
+        LoadAToL0A(secondKL1Offset, innerK, l1aLoopIdx_, mmParams);
 
         WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
-        LoadAToL0B(secondKL1Offset, K_L0_SIZE, l1aLoopIdx_, mmParams);
-        MmadA2(secondKOffset, K_L0_SIZE, secondIsLast, mmParams);
+        LoadAToL0B(secondKL1Offset, innerK, l1aLoopIdx_, mmParams);
+        MmadA2(secondKOffset, innerK, secondIsLast, mmParams);
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
         l0bLoopIdx_++;
 
         WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
-        LoadBToL0B(secondKOffset % mmParams.xWsKSize, K_L0_SIZE, l1bLoopIdx_, mmParams);
-        AscendC::SetHF32Mode(1);
-        MmadAB(secondKOffset, K_L0_SIZE, secondIsLast, mmParams);
+        LoadBToL0B(secondKOffset % mmParams.xWsKSize, innerK, l1bLoopIdx_, mmParams);
+        if constexpr (!batchInvariant) {
+            AscendC::SetHF32Mode(1);
+        }
+        MmadAB(secondKOffset, innerK, secondIsLast, mmParams);
+        if constexpr (!batchInvariant) {
+            AscendC::SetHF32Mode(0);
+        }
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0B + l0bLoopIdx_ % L0B_BUF_NUM);
         l0bLoopIdx_++;
-        AscendC::SetHF32Mode(0);
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT_L0A + l0aLoopIdx_ % L0A_BUF_NUM);
         l0aLoopIdx_++;
+    }
+    if constexpr (batchInvariant) {
+        AscendC::SetHF32Mode(0);
     }
 }
 

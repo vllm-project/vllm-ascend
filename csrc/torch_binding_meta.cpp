@@ -729,7 +729,7 @@ compressor_meta(const at::Tensor &x, const at::Tensor &wkv, const at::Tensor &wg
                 const at::Tensor &rope_cos, const c10::optional<at::Tensor> &state_block_table,
                 const c10::optional<at::Tensor> &cu_seqlens, const c10::optional<at::Tensor> &seqused,
                 const c10::optional<at::Tensor> &start_pos, int64_t rope_head_dim, int64_t cmp_ratio, int64_t coff,
-                double norm_eps, int64_t rotary_mode, int64_t cache_mode)
+                double norm_eps, int64_t rotary_mode, int64_t cache_mode, [[maybe_unused]] bool batch_invariant)
 {
     // construct the output tensor
     auto x_dim = x.dim();
@@ -853,7 +853,8 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_attn_sharedkv_meta(const at::Tenso
     const c10::optional<at::Tensor> &seqused_q, const c10::optional<at::Tensor> &seqused_kv,
     const c10::optional<at::Tensor> &sinks, const c10::optional<at::Tensor> &metadata,
     double softmax_scale, int64_t cmp_ratio, int64_t ori_mask_mode, int64_t cmp_mask_mode, int64_t ori_win_left,
-    int64_t ori_win_right, c10::string_view layout_q, c10::string_view layout_kv, bool return_softmax_lse)
+    int64_t ori_win_right, c10::string_view layout_q, c10::string_view layout_kv, bool return_softmax_lse,
+    [[maybe_unused]] bool batch_invariant)
 {
     std::string layout_q_str = std::string(layout_q);
     std::tuple<at::Tensor, at::Tensor> output = construct_output_tensor(q, layout_q_str, return_softmax_lse);
@@ -1050,7 +1051,7 @@ at::Tensor construct_hc_pre_pre_output_tensor(const at::Tensor& x, int64_t hc_mu
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_meta(
     const at::Tensor& x, const at::Tensor& hc_fn, const at::Tensor& hc_scale, const at::Tensor& hc_base,
-    int64_t hc_mult, int64_t hc_sinkhorn_iters, double norm_eps, double hc_eps)
+    int64_t hc_mult, int64_t hc_sinkhorn_iters, double norm_eps, double hc_eps, [[maybe_unused]] bool batch_invariant)
 {
     auto output_tensors = construct_hc_pre_output_tensor(x, hc_mult);
     return {std::get<0>(output_tensors), std::get<1>(output_tensors), std::get<2>(output_tensors)};

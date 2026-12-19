@@ -31,6 +31,7 @@ from torch import nn
 
 # DeepseekV4Config is provided by Transformers on both supported versions.
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
+from vllm import envs
 from vllm.config import CacheConfig, VllmConfig
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -265,5 +266,6 @@ class Compressor(nn.Module):
             norm_eps=self.norm_eps,
             rotary_mode=2,
             cache_mode=1,
+            batch_invariant=envs.VLLM_BATCH_INVARIANT,
         )
         return compressed_kv, slot_mapping

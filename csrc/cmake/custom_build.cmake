@@ -671,6 +671,9 @@ if (BUILD_OPEN_PROJECT)
                 ${OP_BUILD_TOOL}
                 $<TARGET_FILE:op_host_aclnn>
                 ${base_aclnn_binary_dir}
+                COMMAND ${HI_PYTHON} ${PROJECT_SOURCE_DIR}/scripts/version_batch_invariant_api.py
+                        ${base_aclnn_binary_dir}
+                DEPENDS ${PROJECT_SOURCE_DIR}/scripts/version_batch_invariant_api.py
         )
     endif ()
 

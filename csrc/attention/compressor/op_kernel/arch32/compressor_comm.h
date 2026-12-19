@@ -149,6 +149,7 @@ struct Vec2SplitInfo {
 };
 
 struct ConstInfo {
+    bool batchInvariant = false;
     // 整个AICORE的任务信息, 左闭右开区间[ (bStart, s2Start), (bEnd, s2End) )
     uint32_t bStart = 0U;
     uint32_t sStart = 0U;

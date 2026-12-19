@@ -151,6 +151,7 @@ public:
 
 private:
     gert::TilingContext *context_ = nullptr;
+    bool batchInvariant_ = false;
     uint64_t tilingKey_ = 0;
     HcPreTilingData tilingData_;
     uint64_t aivCoreNum_ = 0;

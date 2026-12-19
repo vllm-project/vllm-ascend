@@ -71,6 +71,7 @@ public:
         this->Attr("hc_sinkhorn_iters").AttrType(OPTIONAL).Int(20);
         this->Attr("hc_eps").AttrType(OPTIONAL).Float(1e-6f); // default value
         this->Attr("norm_eps").AttrType(OPTIONAL).Float(1e-6f);
+        this->Attr("batch_invariant").AttrType(OPTIONAL).Bool(false);
 
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");

@@ -22,7 +22,7 @@
 
 namespace HcPre {
 using namespace AscendC;
-template <typename T>
+template <typename T, bool batchInvariant = false>
 class HcPreMembaseKSplitCorePart1 {
 public:
     __aicore__ inline HcPreMembaseKSplitCorePart1()
@@ -52,7 +52,7 @@ public:
 
         uint64_t wsOffset = tilingData->cubeCoreNum * SingleCubeCoreXCastSize;
         mmOutFp32WsGm.SetGlobalBuffer((__gm__ float *)workspace + wsOffset);
-        mmOuterInnerSize_ = CeilAlign(N_SIZE, MM_CACHE_LINE_BYTES / sizeof(float));
+        mmOuterInnerSize_ = CeilAlign(N_SIZE, batchInvariant ? static_cast<uint64_t>(BLOCK_CUBE) : MM_CACHE_LINE_BYTES / sizeof(float));
         mmOutFp32BufSize_ = tilingData->bs * mmOuterInnerSize_;
         wsOffset += CeilAlign(tilingData->cubeBlockDimK * mmOutFp32BufSize_ * sizeof(float),
             static_cast<uint64_t>(WORKSPACE_ALIGN_SIZE)) / sizeof(float);
@@ -72,14 +72,10 @@ public:
     }
 
     // 计算 (m,k) 网格分块索引与 GM 范围; curVectorBlockIdx 为 AIV 原始 blockIdx(奇偶分半用)
-    __aicore__ inline void GetMkBlockInfo(uint64_t &mGmBaseOffset, uint64_t &mGmEndOffset,
+    __aicore__ inline void GetMkBlockInfo(uint64_t curBlockIdx, uint64_t &mGmBaseOffset, uint64_t &mGmEndOffset,
         uint64_t &kGmStartOffset, uint64_t &kGmEndOffset, uint64_t &curVectorBlockIdx)
     {
-        uint64_t curBlockIdx = GetBlockIdx();
-        curVectorBlockIdx = curBlockIdx;
-        if ASCEND_IS_AIV {
-            curBlockIdx = curBlockIdx / NUM_TWO;
-        }
+        curVectorBlockIdx = GetBlockIdx();
         uint64_t mBlkDimIdx = curBlockIdx / tilingData->cubeBlockDimK;
         uint64_t kBlkDimIdx = curBlockIdx % tilingData->cubeBlockDimK;
         kBlkDimIdx_ = kBlkDimIdx;
@@ -92,6 +88,17 @@ public:
         mGmEndOffset = mGmBaseOffset + tilingData->multCoreSplitMSize;
         if (mGmEndOffset > static_cast<uint64_t>(tilingData->bs)) {
             mGmEndOffset = static_cast<uint64_t>(tilingData->bs);
+        }
+    }
+
+    __aicore__ inline void ReleaseCastBuffer()
+    {
+        // The vector cores can reuse the cast buffer once the cube's MTE2
+        // reads finish. Intermediate K tiles do not issue a FIX transfer.
+        if constexpr (batchInvariant) {
+            CrossCoreSetFlag<SYNC_MODE2, PIPE_MTE2>(SYNC_AIC_TO_AIV_FLAG);
+        } else {
+            CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
         }
     }
 
@@ -148,7 +155,7 @@ public:
                 cubeCompute_.SetBL1Mte1ToMte2Flag();
                 b1Prefetched = preloadNextB1;
                 a1Prefetched = preloadNextB1;
-                CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
+                ReleaseCastBuffer();
             } else {
                 CrossCoreWaitFlag(SYNC_AIC_TO_AIV_FLAG);
                 // vec.compute();
@@ -190,8 +197,8 @@ public:
     {
         if ASCEND_IS_AIC{
             // 初始设置
-            CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
-            CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_AIC_TO_AIV_FLAG);
+            ReleaseCastBuffer();
+            ReleaseCastBuffer();
         }
 
         uint64_t mGmBaseOffset = 0;
@@ -199,10 +206,23 @@ public:
         uint64_t kGmStartOffset = 0;
         uint64_t kGmEndOffset = 0;
         uint64_t curVectorBlockIdx = 0;
-        GetMkBlockInfo(mGmBaseOffset, mGmEndOffset, kGmStartOffset, kGmEndOffset, curVectorBlockIdx);
-        for (uint64_t mGmOffset = mGmBaseOffset; mGmOffset < mGmEndOffset;
-                mGmOffset += tilingData->mL1Size) {
-            ProcessMChunk(mGmOffset, mGmEndOffset, kGmStartOffset, kGmEndOffset, curVectorBlockIdx);
+        uint64_t core = GetBlockIdx();
+        if ASCEND_IS_AIV {
+            core /= NUM_TWO;
+        }
+        if constexpr (!batchInvariant) {
+            GetMkBlockInfo(core, mGmBaseOffset, mGmEndOffset, kGmStartOffset, kGmEndOffset, curVectorBlockIdx);
+            for (uint64_t m = mGmBaseOffset; m < mGmEndOffset; m += tilingData->mL1Size) {
+                ProcessMChunk(m, mGmEndOffset, kGmStartOffset, kGmEndOffset, curVectorBlockIdx);
+            }
+        } else {
+            uint64_t tasks = tilingData->cubeBlockDimM * tilingData->cubeBlockDimK;
+            for (uint64_t task = core; task < tasks; task += tilingData->cubeCoreNum) {
+                GetMkBlockInfo(task, mGmBaseOffset, mGmEndOffset, kGmStartOffset, kGmEndOffset, curVectorBlockIdx);
+                for (uint64_t m = mGmBaseOffset; m < mGmEndOffset; m += tilingData->mL1Size) {
+                    ProcessMChunk(m, mGmEndOffset, kGmStartOffset, kGmEndOffset, curVectorBlockIdx);
+                }
+            }
         }
         if ASCEND_IS_AIC {
             cubeCompute_.End();
@@ -232,7 +252,7 @@ private:
     LocalTensor<float> yCastLocal;
     LocalTensor<float> mmOutLocal;
 
-    HcCubeCompute<false> cubeCompute_;
+    HcCubeCompute<batchInvariant> cubeCompute_;
     static constexpr uint64_t SYNC_AIV_TO_AIC_FLAG = 8;
     static constexpr uint64_t SYNC_AIC_TO_AIV_FLAG = 9;
     static constexpr uint64_t SYNC_MODE2 = NUM_TWO;
@@ -245,7 +265,7 @@ private:
     uint64_t squareSumFp32BufSize_;
 };
 
-template <typename T, bool useOriginal>
+template <typename T, bool useOriginal, bool batchInvariant = false>
 class HcPreMembaseKSplitCorePart2 {
 public:
     __aicore__ inline HcPreMembaseKSplitCorePart2()
@@ -539,6 +559,15 @@ public:
             Max(output, output, input[NUM_TWO * rowFactorAlign], curRowFactor, COMPACT_HC_MULT, params);
             PipeBarrier<PIPE_V>();
             Max(output, output, input[3 * rowFactorAlign], curRowFactor, COMPACT_HC_MULT, params);
+        } else if constexpr (batchInvariant) {
+            // Pair adjacent lanes before adding their partials, as in a four-lane reduction.
+            Add(output, input, input[rowFactorAlign], curRowFactor, COMPACT_HC_MULT, params);
+            Add(rowBrcbLocal0, input[NUM_TWO * rowFactorAlign], input[3 * rowFactorAlign],
+                curRowFactor, COMPACT_HC_MULT, params);
+            PipeBarrier<PIPE_V>();
+            params.src0RepStride = rowStride;
+            params.src1RepStride = rowStride;
+            Add(output, output, rowBrcbLocal0, curRowFactor, COMPACT_HC_MULT, params);
         } else {
             Add(output, input, input[rowFactorAlign], curRowFactor, COMPACT_HC_MULT, params);
             PipeBarrier<PIPE_V>();
@@ -883,7 +912,7 @@ public:
         }
 
         int64_t stage1UsedCoreNum = tilingData->cubeBlockDimK;
-        int64_t mmLastAxisSize = CeilAlign(tilingData->hcMix, MM_CACHE_LINE_BYTES / sizeof(float));
+        int64_t mmLastAxisSize = CeilAlign(tilingData->hcMix, batchInvariant ? static_cast<uint64_t>(BLOCK_CUBE) : MM_CACHE_LINE_BYTES / sizeof(float));
         int64_t xCastFp32BufSize = tilingData->mL1Size *
             CeilAlign(tilingData->cvLoopKSize, MM_CACHE_LINE_BYTES / sizeof(float));
         int64_t workspaceSize1 = tilingData->cubeCoreNum * DOUBLE_BUFFER * xCastFp32BufSize;
@@ -1049,7 +1078,7 @@ public:
             return;
         }
         int64_t stage1UsedCoreNum = tilingData->cubeBlockDimK;
-        int64_t mmLastAxisSize = CeilAlign(tilingData->hcMix, MM_CACHE_LINE_BYTES / sizeof(float));
+        int64_t mmLastAxisSize = CeilAlign(tilingData->hcMix, batchInvariant ? static_cast<uint64_t>(BLOCK_CUBE) : MM_CACHE_LINE_BYTES / sizeof(float));
         int64_t xCastFp32BufSize = tilingData->mL1Size *
             CeilAlign(tilingData->cvLoopKSize, MM_CACHE_LINE_BYTES / sizeof(float));
         int64_t workspaceSize1 = tilingData->cubeCoreNum * DOUBLE_BUFFER * xCastFp32BufSize;

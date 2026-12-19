@@ -1666,6 +1666,8 @@ ge::graphStatus SparseAttnSharedkvTiling::DoOpTiling(SASTilingInfo *tilingInfo)
     workSpaces[0] = workspaceSize;
 
     // -------------set tilingdata-----------------
+    const auto *batchInvariant = context_->GetAttrs()->GetAttrPointer<bool>(BATCH_INVARIANT_ATTR_INDEX);
+    tilingData_.baseParams.set_batchInvariant(batchInvariant != nullptr && *batchInvariant);
     tilingData_.baseParams.set_batchSize(tilingInfo->bSize);
     tilingData_.baseParams.set_kvSeqSize(tilingInfo->s2Size);
     tilingData_.baseParams.set_qSeqSize(tilingInfo->s1Size);

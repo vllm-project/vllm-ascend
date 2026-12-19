@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import numpy.typing as npt
 import torch
+from vllm import envs as vllm_envs
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import VllmConfig
@@ -40,7 +41,7 @@ from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
@@ -158,6 +159,36 @@ from vllm_ascend.worker.v2.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
+
+
+def _apply_scheduled_pp_decode_ids(
+    input_ids: torch.Tensor,
+    req_ids: list[str],
+    query_start_loc: np.ndarray,
+    is_prefilling: np.ndarray,
+    cached_reqs: CachedRequestData,
+) -> None:
+    """Use the synchronized scheduler's committed IDs for ordinary PP decode rows."""
+    if not cached_reqs.new_token_ids:
+        return
+    by_request = dict(zip(cached_reqs.req_ids, cached_reqs.new_token_ids))
+    offsets = []
+    tokens = []
+    for i, req_id in enumerate(req_ids):
+        if is_prefilling[i]:
+            continue
+        ids = by_request.get(req_id)
+        if ids and len(ids) == 1 and query_start_loc[i + 1] - query_start_loc[i] == 1:
+            offsets.append(query_start_loc[i])
+            tokens.append(ids[0])
+    if not tokens:
+        return
+    if len(tokens) == len(req_ids):
+        async_copy_to_gpu(tokens, out=input_ids[: len(tokens)])
+        return
+    rows = async_copy_to_gpu(offsets, device=input_ids.device, dtype=torch.int64)
+    values = async_copy_to_gpu(tokens, device=input_ids.device, dtype=input_ids.dtype)
+    input_ids.index_copy_(0, rows, values)
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -1266,6 +1297,20 @@ class NPUModelRunner(GPUModelRunner):
             total_num_logits,
             self.model_state.num_new_sampled_tokens_per_step,
         )
+
+        if (
+            vllm_envs.VLLM_BATCH_INVARIANT
+            and self.use_pp
+            and self.num_speculative_steps == 0
+            and not self.vllm_config.scheduler_config.async_scheduling
+        ):
+            _apply_scheduled_pp_decode_ids(
+                self.input_buffers.input_ids,
+                req_ids,
+                query_start_loc_np,
+                batch_req_state.is_prefilling_np,
+                scheduler_output.scheduled_cached_reqs,
+            )
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
