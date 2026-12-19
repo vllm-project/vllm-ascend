@@ -1,0 +1,134 @@
+# A3 single-node (16 NPUs) validation for the BF16 DSpark checkpoint:
+# https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V4-Flash-DSpark-BF16
+# The converted checkpoint keeps the original FP8/FP4 quantization_config, so
+# clear it before loading the BF16 tensors.
+test_cases:
+  - name: DeepSeek-V4-Flash-DSpark-BF16-A3
+    model: vllm-ascend/DeepSeek-V4-Flash-DSpark-BF16
+    envs:
+      ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+      SERVER_PORT: DEFAULT_PORT
+      VLLM_USE_MODELSCOPE: "true"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      VLLM_USE_AOT_COMPILE: "0"
+      TORCHDYNAMO_DISABLE: "0"
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+      VLLM_RPC_TIMEOUT: "3600000"
+      VLLM_DP_POLLING_LOAD_BALANCE_ENABLE: "1"
+      HCCL_OP_EXPANSION_MODE: AI_CPU
+      HCCL_BUFFSIZE: "1024"
+      HCCL_CONNECT_TIMEOUT: "7200"
+      HCCL_EXEC_TIMEOUT: "7200"
+      HCCL_ASYNC_ERROR_HANDLING: "0"
+      HCCL_IF_BASE_PORT: "50000"
+      HCCL_NPU_SOCKET_PORT_RANGE: auto
+      HCCL_HOST_SOCKET_PORT_RANGE: auto
+      HCCL_EVENT_TIMEOUT: "14500"
+      ACL_DEVICE_SYNC_TIMEOUT: "14400"
+      ACL_STREAM_TIMEOUT: "14500000"
+      TASK_QUEUE_ENABLE: "0"
+      P2P_HCCL_BUFFSIZE: "0"
+      USE_MAX_V2: "0"
+      USE_MULTI_GROUPS_KV_CACHE: "1"
+      USE_MULTI_BLOCK_POOL: "1"
+      TORCH_NPU_USE_FOREACH_COPY: "0"
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      PYTHONUNBUFFERED: "1"
+      OMP_PROC_BIND: "false"
+      OMP_NUM_THREADS: "10"
+      NCCL_ALGO: Ring
+      ASYSTEM_SPEC_LOGPROBS_MASKED_FILL: "0"
+    server_cmd:
+      - --host
+      - 0.0.0.0
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - "2"
+      - --data-parallel-size-local
+      - "2"
+      - --tensor-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --distributed-executor-backend
+      - mp
+      - --api-server-count
+      - "1"
+      - --dtype
+      - auto
+      - --load-format
+      - auto
+      - --tokenizer-mode
+      - deepseek_v4
+      - --trust-remote-code
+      - --max-model-len
+      - "70000"
+      - --max-num-batched-tokens
+      - "2048"
+      - --max-num-seqs
+      - "48"
+      - --block-size
+      - "128"
+      - --gpu-memory-utilization
+      - "0.96"
+      - --safetensors-load-strategy
+      - prefetch
+      - --enable-chunked-prefill
+      - --no-enable-prefix-caching
+      - --disable-custom-all-reduce
+      - --cpu-offload-gb
+      - "0"
+      - --kv-cache-dtype
+      - auto
+      - --async-scheduling
+      - --seed
+      - "42"
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - --additional-config
+      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":false}'
+      - --hf-overrides
+      - '{"quantization_config": null}'
+    benchmarks:
+      acc_math500:
+        case_type: accuracy
+        dataset_path: vllm-ascend/math
+        request_conf: vllm_api_stream_chat
+        dataset_conf: math500_gen_0_shot_cot_chat_prompt
+        max_out_len: 20480
+        batch_size: 1024
+        baseline: 96.533333
+        threshold: 1
+        temperature: 0
+        seed: 1234
+      perf_gsm8k_2k:
+        case_type: performance
+        dataset_path: vllm-ascend/gsm8k
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 32
+        max_out_len: 2048
+        batch_size: 12
+        request_rate: 10000
+        temperature: 0
+        seed: 42
+        ignore_eos: true
+        baseline: 613.806667
+        threshold: 0.95
+      perf_16k_2k:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix0_in16384_bs1200_deepseek
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 32
+        max_out_len: 2048
+        batch_size: 12
+        request_rate: 10000
+        temperature: 0
+        seed: 42
+        ignore_eos: true
+        baseline: 383.173333
+        threshold: 0.95
