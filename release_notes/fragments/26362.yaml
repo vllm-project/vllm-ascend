@@ -1,0 +1,4 @@
+pr: 26362
+entries:
+  - category: bugfix
+    text: Fixed strict Kimi-K3 checkpoint loading when the checkpoint contains the convolution weight and omits its packed form.
