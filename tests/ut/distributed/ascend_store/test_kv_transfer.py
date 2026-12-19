@@ -2345,6 +2345,63 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
                     self.assertEqual(thread.get_and_clear_finished_requests(), {"hybrid"})
                     self.assertEqual(thread.request_queue.unfinished_tasks, 0)
 
+    def test_non_strict_malformed_get_result_fails_request(self):
+        malformed_results = [None, [], [0], [0, 0, 0], ["bad", 0]]
+        for result in malformed_results:
+            with self.subTest(result=result), patch.object(FakeStore, "get", return_value=result):
+                store = FakeStore()
+                thread = KVCacheStoreRecvingThread(
+                    m_store=store,
+                    token_database=FakeTokenDatabase(),
+                    block_size=16,
+                    tp_rank=0,
+                    dcp_size=1,
+                    ready_event=threading.Event(),
+                    invalid_block_ids=set(),
+                    invalid_block_ids_lock=threading.Lock(),
+                )
+                request = ReqMeta(
+                    "single-group-malformed",
+                    token_len_chunk=32,
+                    block_ids=[7, 8],
+                    block_hashes=[b"h0", b"h1"],
+                    can_save=True,
+                    load_spec=LoadSpec(0, 32, can_load=True, token_len=32),
+                )
+                thread.request_queue.put(request)
+                thread._handle_request(request)
+                self.assertEqual(thread.get_and_clear_failed_requests(), set())
+                self.assertEqual(thread._invalid_block_ids, {7, 8})
+                self.assertFalse(request.can_save)
+                self.assertEqual(thread.get_and_clear_finished_requests(), {"single-group-malformed"})
+                self.assertEqual(thread.request_queue.unfinished_tasks, 0)
+
+    def test_non_strict_aligned_partial_failure_marks_only_failed_block(self):
+        with patch.object(FakeStore, "get", return_value=[0, -1]):
+            store = FakeStore()
+            thread = KVCacheStoreRecvingThread(
+                m_store=store,
+                token_database=FakeTokenDatabase(),
+                block_size=16,
+                tp_rank=0,
+                dcp_size=1,
+                ready_event=threading.Event(),
+                invalid_block_ids=set(),
+                invalid_block_ids_lock=threading.Lock(),
+            )
+            request = ReqMeta(
+                "single-group-partial",
+                token_len_chunk=32,
+                block_ids=[7, 8],
+                block_hashes=[b"h0", b"h1"],
+                load_spec=LoadSpec(0, 32, can_load=True, token_len=32),
+            )
+            thread.request_queue.put(request)
+            thread._handle_request(request)
+            self.assertEqual(thread.get_and_clear_failed_requests(), set())
+            self.assertEqual(thread._invalid_block_ids, {8})
+            self.assertEqual(thread.get_and_clear_finished_requests(), {"single-group-partial"})
+
     def test_handle_request(self):
         store = FakeStore()
         db = FakeTokenDatabase()
