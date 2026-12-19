@@ -54,6 +54,26 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
+    extern void dcp_pack_output_lse_bf16_impl(
+        void *stream,
+        void *partial_output,
+        void *lse,
+        void *sum,
+        void *mask,
+        void *send,
+        uint32_t num_tokens,
+        uint32_t num_heads,
+        uint32_t head_dim,
+        uint64_t out_st,
+        uint64_t out_sh,
+        uint64_t lse_st,
+        uint64_t lse_sh,
+        uint64_t sum_st,
+        uint64_t sum_sh,
+        uint32_t from_stats,
+        uint32_t has_mask,
+        uint32_t aiv_num);
+
     extern void sgmv_shrink_impl(
         AscendType type,
         void *stream,
