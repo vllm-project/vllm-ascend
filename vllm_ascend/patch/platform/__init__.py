@@ -40,10 +40,12 @@ if (
     import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
 # HiSparse Decode: admit an import only when the pool can keep it resident,
-# and size the watermarks of the residency coordinator for long contexts.
+# size the watermarks of the residency coordinator for long contexts, and
+# optionally restore a long import behind the first decode steps.
 if supports_hybrid_hisparse_core():
     import vllm_ascend.patch.platform.patch_hisparse_admission_hold  # noqa
     import vllm_ascend.patch.platform.patch_hisparse_watermarks  # noqa
+    import vllm_ascend.patch.platform.patch_hisparse_deferred_restore  # noqa
 
 if profile.supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
@@ -188,6 +190,34 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #    Future Plan:
 #       Propose configurable watermarks and a pin watermark in vLLM core and
 #       remove the patch when both supported vLLM versions carry them.
+
+# ** File: platform/patch_hisparse_deferred_restore.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# 1. `vllm.v1.hisparse.coordinator.HiSparseCoordinator`
+#    (complete_host_import, _promote_imported_pages, _plan_page_transfers,
+#    _complete_host_writes), `vllm.v1.hisparse.types.SparseKVPageTransfer`
+#    and `vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker.`
+#    `HiSparseConnectorWorker._restore_pages`
+#    Why:
+#       Core restores every page of an imported request before its first
+#       decode step, and the request waits for the copy of the whole context.
+#       The scheduler has no setting for a partial restore, the page transfer
+#       has no field for it, and the worker restores on the stream of the
+#       step only.
+#    How:
+#       Off by default (`VLLM_ASCEND_HISPARSE_DEFERRED_RESTORE=0`). With N
+#       set, an import of more than N bulk pages keeps the new GPU pages of
+#       the bulk unbound, so the request reads these pages from the Host rows
+#       while the worker copies them on a side stream after the work already
+#       queued; the pages are bound once the regular completion event of the
+#       copy is reported. The transfer type of Core gets a `deferred` flag for
+#       the command to the worker. With 0 the four methods behave as Core's.
+#    Related PR (if no, explain why):
+#       No upstream PR. The gain is still being measured on the cluster; the
+#       option is experimental and off by default.
+#    Future Plan:
+#       Propose a deferred restore of the bulk pages in vLLM core once the
+#       measurement is complete and remove the patch.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 

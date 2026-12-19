@@ -61,6 +61,24 @@ def _float_env(name: str, default: float) -> float:
     return value
 
 
+def _int_env(name: str, default: int) -> int:
+    """Parse an int environment variable that holds a non-negative count.
+
+    Unset or empty values fall back to ``default``. A value that is not a
+    non-negative integer raises ValueError naming the variable.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected an integer.") from None
+    if value < 0:
+        raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected a non-negative integer.")
+    return value
+
+
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
@@ -134,6 +152,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # The default is 0.03; "0" releases every clean page on each step, as Core
     # does. Not sensitive.
     "VLLM_ASCEND_HISPARSE_PIN_WATERMARK": lambda: _float_env("VLLM_ASCEND_HISPARSE_PIN_WATERMARK", 0.03),
+    # Minimum number of bulk pages (every page before the tail page) of an
+    # imported request for vLLM Ascend to restore the pages on a side stream
+    # while the request already decodes from the Host rows. 0 (the default)
+    # restores every page before the first decode step, as vLLM Core does.
+    # Experimental: the performance gain of the deferred restore is still
+    # being measured; 8 was checked for correctness on 14 prompts.
+    "VLLM_ASCEND_HISPARSE_DEFERRED_RESTORE": lambda: _int_env("VLLM_ASCEND_HISPARSE_DEFERRED_RESTORE", 0),
 }
 
 # end-env-vars-definition

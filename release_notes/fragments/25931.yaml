@@ -32,3 +32,7 @@ entries:
     text: HiSparse Decode now keeps 3 % of the KV cache block pool free for restoring imported pages instead of 10 %, and a request that can read from the Host keeps its pages on the device while the pool holds another 3 % of its blocks free. Before, the third 1M-token request stayed 16 % on the Host and the whole batch ran on the slower row-fetch decode graph. VLLM_ASCEND_HISPARSE_TRANSITION_WATERMARK and VLLM_ASCEND_HISPARSE_PIN_WATERMARK set the two shares; set them to 0.1 and 0 to restore the previous behaviour.
     model: glm-5.3-flash
     hardware: [A3]
+  - category: feature
+    text: HiSparse Decode can restore the bulk pages of an imported request on a side stream while the request already decodes from the Host rows, instead of waiting for the copy of the whole context before the first decode step. The option is experimental and off by default; set VLLM_ASCEND_HISPARSE_DEFERRED_RESTORE to the minimum number of bulk pages of an import that is restored this way. Its performance gain is still being measured.
+    model: glm-5.3-flash
+    hardware: [A3]

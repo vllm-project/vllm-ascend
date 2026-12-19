@@ -48,7 +48,7 @@ class TestEnvVariables(TestBase):
                     handler_source = inspect.getsource(var_handler)
                     if var_name in self.boolean_vars or "_strict_binary_env(" in handler_source:
                         test_vals = ["1", "0"]
-                    elif "int(" in handler_source or "_positive_int_env(" in handler_source:
+                    elif any(token in handler_source for token in ("int(", "_int_env(", "_positive_int_env(")):
                         test_vals = ["123", "456"]
                     elif "_float_env(" in handler_source:
                         test_vals = ["0.5", "0.25"]
