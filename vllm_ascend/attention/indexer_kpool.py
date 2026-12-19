@@ -44,6 +44,11 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
+from vllm_ascend.attention.indexer_row_shard import (
+    balanced_indexer_row_shard,
+    ensure_prefill_shard_exchange_workspace,
+    prefill_shard_exchange_supported,
+)
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -75,46 +80,6 @@ MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK = 1024
 MIN_GLM53_INDEXER_TP_SHARD_COST = 16 * 1024 * 1024
 
 
-def balanced_indexer_row_shard(
-    seq_lens_cpu: torch.Tensor,
-    query_lens_cpu: torch.Tensor,
-    pool_size: int,
-    tp_size: int,
-    min_rows_per_rank: int,
-) -> tuple[int, ...] | None:
-    """Return contiguous per-rank query row counts balanced by scoring work.
-
-    Row cost is the number of pooled keys the row must score, which grows
-    with its visible history; contiguous slices keep the request order intact.
-    Declines below the per-rank row floor or the cumulative-cost floor, in
-    which case every rank scores the whole batch on the original path.
-    """
-    query_lens = query_lens_cpu.to(dtype=torch.int64, device="cpu")
-    seq_lens = seq_lens_cpu[: query_lens.shape[0]].to(dtype=torch.int64, device="cpu")
-    num_rows = int(query_lens.sum().item())
-    if tp_size < 2 or num_rows < min_rows_per_rank * tp_size:
-        return None
-
-    first_key = torch.repeat_interleave(seq_lens - query_lens + 1, query_lens)
-    row_in_request = torch.arange(num_rows, dtype=torch.int64, device="cpu") - torch.repeat_interleave(
-        torch.cumsum(query_lens, dim=0) - query_lens,
-        query_lens,
-    )
-    cumulative_cost = torch.cumsum((first_key + row_in_request) // pool_size, dim=0)
-    total_cost = int(cumulative_cost[-1].item()) if cumulative_cost.numel() else 0
-    if total_cost < MIN_GLM53_INDEXER_TP_SHARD_COST:
-        return None
-
-    targets = torch.arange(1, tp_size, dtype=torch.int64, device="cpu") * total_cost // tp_size
-    boundaries = [0, *torch.searchsorted(cumulative_cost, targets).tolist(), num_rows]
-    # Keep >= 1 row per rank; this also handles repeated costs from pooling.
-    for index in range(1, tp_size):
-        boundaries[index] = max(boundaries[index], boundaries[index - 1] + 1)
-    for index in range(tp_size - 1, 0, -1):
-        boundaries[index] = min(boundaries[index], boundaries[index + 1] - 1)
-    return tuple(boundaries[index + 1] - boundaries[index] for index in range(tp_size))
-
-
 @dataclass(frozen=True)
 class AscendIndexerKPoolRowShard:
     """One TP rank's contiguous slice of the replicated indexer query rows.
@@ -135,9 +100,6 @@ class AscendIndexerKPoolRowShard:
     block_table: torch.Tensor
 
 
-_ROW_SHARD_EXCHANGE_WORKSPACE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
-
-
 def _row_shard_exchange_chunk_rows(capacity: int, world_size: int) -> int:
     """Per-rank row chunk size that bounds the gathered output to O(capacity).
 
@@ -152,50 +114,6 @@ def _row_shard_exchange_chunk_rows(capacity: int, world_size: int) -> int:
     if capacity <= 0 or world_size <= 1:
         return capacity
     return (capacity + world_size - 1) // world_size
-
-
-def _row_shard_exchange_reservation_supported(parallel_config: Any, cudagraph_mode: Any) -> bool:
-    """Config-level precheck: can the sharded exchange ever run here?
-
-    The per-batch floors (row count, cumulative cost) are judged at planning
-    time; this deployment-shape predicate only gates the workspace
-    reservation made at model-build time.
-    """
-    return (
-        parallel_config.tensor_parallel_size > 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and parallel_config.decode_context_parallel_size == 1
-        and cudagraph_mode != CUDAGraphMode.FULL
-    )
-
-
-def _ensure_row_shard_exchange_workspace(
-    topk_buffer: torch.Tensor, width: int, world_size: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single scratch/gather pair per device, shared by every indexer layer.
-
-    Indexer layers execute sequentially within a step, each writing into the
-    shared ``topk_indices_buffer``; the exchange transients share that
-    lifetime, so one workspace serves all layers (and the MTP draft layers).
-    Slots are sized to ``chunk_rows = ceil(capacity / world_size)`` so the
-    gathered tensor stays ``O(capacity)`` (~1x ``topk_buffer``, matching
-    upstream ``all_gatherv``) instead of ``world_size * capacity``: total
-    workspace is ``(1 + 1 / tp) * capacity * width * element_size`` bytes
-    (72 MiB vs 577 MiB at TP8 / 8192 rows / 2051 int32 columns, -87.5%),
-    allocated once per process at backend init -- before the memory profile --
-    so the KV-cache budget accounts for it on every model runner (MRv2 profiles
-    with skip_attn and never executes the exchange).
-    """
-    workspace = _ROW_SHARD_EXCHANGE_WORKSPACE.get(topk_buffer.device)
-    if workspace is None:
-        chunk_rows = _row_shard_exchange_chunk_rows(topk_buffer.shape[0], world_size)
-        workspace = (
-            torch.empty((chunk_rows, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
-            torch.empty((world_size * chunk_rows, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
-        )
-        _ROW_SHARD_EXCHANGE_WORKSPACE[topk_buffer.device] = workspace
-    assert workspace[0].shape[1] == width, "shared exchange workspace width mismatch"
-    return workspace
 
 
 def _exchange_row_shard_topk(
@@ -213,7 +131,14 @@ def _exchange_row_shard_topk(
     execute in a single collective.
     """
     tp_group = get_tp_group()
-    scratch, gather_out = _ensure_row_shard_exchange_workspace(topk_buffer, width, tp_group.world_size)
+    chunk_rows = _row_shard_exchange_chunk_rows(topk_buffer.shape[0], tp_group.world_size)
+    scratch, gather_out = ensure_prefill_shard_exchange_workspace(
+        topk_buffer.device,
+        chunk_rows,
+        width,
+        tp_group.world_size * chunk_rows,
+        topk_buffer.dtype,
+    )
     local_rows = topk_buffer[shard.start : shard.stop, :width]
     num_rows = local_rows.shape[0]
     max_rows = max(shard.sizes)
@@ -472,6 +397,7 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             self.compress_ratio,
             self.tp_size,
             MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK,
+            MIN_GLM53_INDEXER_TP_SHARD_COST,
         )
         if sizes is None:
             return None
@@ -1088,14 +1014,19 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         # budget accounts for the worst sharded step even when profiling skips
         # attention (MRv2). All layers and the draft layers share one pair.
         parallel_config = vllm_indexer.vllm_config.parallel_config
-        if self.topk_indices_buffer is not None and _row_shard_exchange_reservation_supported(
+        if self.topk_indices_buffer is not None and prefill_shard_exchange_supported(
             parallel_config,
             vllm_indexer.vllm_config.compilation_config.cudagraph_mode,
         ):
-            _ensure_row_shard_exchange_workspace(
-                self.topk_indices_buffer,
+            chunk_rows = _row_shard_exchange_chunk_rows(
+                self.topk_indices_buffer.shape[0], parallel_config.tensor_parallel_size
+            )
+            ensure_prefill_shard_exchange_workspace(
+                self.topk_indices_buffer.device,
+                chunk_rows,
                 self.topk_output_width,
-                parallel_config.tensor_parallel_size,
+                parallel_config.tensor_parallel_size * chunk_rows,
+                self.topk_indices_buffer.dtype,
             )
         self._init_cann_ops()
         self._head_weight_f32 = None
