@@ -19,13 +19,12 @@ name: PR CI
 
 # ============ Reader's guide ============
 #
-# ONE workflow, FOUR modes; the trigger picks the mode, job ifs read it:
+# ONE workflow, THREE modes; the trigger picks the mode, job ifs read it:
 #
 #   Trigger                       | Mode      | Runs                        | Status
 #   ------------------------------+-----------+-----------------------------+------------------
 #   pull_request opened/reopened  | basic     | lightweight tier            | ci-basic (via bot)
 #   /ci run (pr-ci-run)           | e2e       | tier if needed + precise    | ci-e2e (+ ci-basic)
-#   /ci run + ready-a5 (pr-ci-a5) | a5        | curated A5 suite            | ci-e2e-a5
 #   /ci run + main2main           | main2main | full suite, both vLLM refs  | ci-e2e-main2main
 #
 # The NAME is "PR CI" (not the release branches' "E2E") so frozen release-branch
@@ -35,14 +34,14 @@ name: PR CI
 # Job graph (minimized jobs & containers):
 #   prepare (bare CPU, no container: mode, auth, guard, pending, reply,
 #            title check, API path filters, CodeQL langs, lint image, vLLM refs,
-#            immediate a5/m2m fan-out)
+#            immediate main2main fan-out)
 #     ├─> pre-commit             (basic, or e2e when ci-basic is not green)
 #     ├─> codeql                 (basic, or e2e when ci-basic is not green; skipped on docs-only)
 #     ├─> select-tests           (all modes; includes precision-test@v1.1.5 canary in basic)
 #     │     ├─> unit-test
 #     │     └─> prepare-csrc-cache ─> end-to-end-test (+ end-to-end-test-upstream)
 #     └─> publish-suite-status   (bare CPU, no container: suite verdict, status
-#                                 publish, delayed a5/m2m fan-out, and
+#                                 publish, delayed main2main fan-out, and
 #                                 ci-gate-evaluate dispatch to bot_ci_gate_status.yaml)
 #
 # ============ end reader's guide ============
@@ -51,7 +50,7 @@ run-name: >-
   ${{ github.event_name == 'pull_request' &&
       format('PR CI · basic · PR #{0}', github.event.pull_request.number) ||
       format('PR CI · {0} · PR #{1}',
-             github.event.action == 'pr-ci-run' && 'e2e' || (github.event.action == 'pr-ci-a5' && 'a5' || 'main2main'),
+             github.event.action == 'pr-ci-run' && 'e2e' || 'main2main',
              github.event.client_payload.pull_request.number) }}
 
 on:
@@ -63,7 +62,7 @@ on:
       - 'main'
       - 'releases/v*'
   repository_dispatch:
-    types: [pr-ci-run, pr-ci-a5, pr-ci-main2main]
+    types: [pr-ci-run, pr-ci-main2main]
 
 defaults:
   run:
@@ -108,7 +107,6 @@ jobs:
       base_ref: ${{ steps.resolve.outputs.base_ref }}
       base_sha: ${{ steps.resolve.outputs.base_sha }}
       has_ready_precise: ${{ steps.resolve.outputs.has_ready_precise }}
-      has_ready_a5: ${{ steps.resolve.outputs.has_ready_a5 }}
       has_main2main: ${{ steps.resolve.outputs.has_main2main }}
       has_no_run_label: ${{ steps.resolve.outputs.has_no_run_label }}
       basic_missing: ${{ steps.resolve.outputs.basic_missing }}
@@ -207,7 +205,7 @@ jobs:
             ***
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` ignored
-            > Every suite authorized by this PR's current labels already **passed** on commit `${{ steps.resolve.outputs.head_sha }}`. Push a new commit if the code changed, or ask a maintainer to add a test label (`ready-precise` / `ready-a5` / `main2main`) and comment `/ci run` again to run the newly authorized suite.
+            > Every suite authorized by this PR's current labels already **passed** on commit `${{ steps.resolve.outputs.head_sha }}`. Push a new commit if the code changed, or ask a maintainer to add a test label (`ready-precise` / `main2main`) and comment `/ci run` again to run the newly authorized suite.
           reactions: confused
 
       - name: Post already-failed refusal
@@ -236,7 +234,7 @@ jobs:
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · `/ci run` accepted
             > - **Commit**: `${{ steps.resolve.outputs.head_sha }}`
-            > - **Scopes**: lightweight tier${{ steps.resolve.outputs.has_ready_precise == 'true' && ' + precise E2E' || '' }}${{ steps.resolve.outputs.has_ready_a5 == 'true' && ' + A5 suite' || '' }}${{ steps.resolve.outputs.has_main2main == 'true' && ' + main2main dual-vLLM suite' || '' }}
+            > - **Scopes**: lightweight tier${{ steps.resolve.outputs.has_ready_precise == 'true' && ' + precise E2E' || '' }}${{ steps.resolve.outputs.has_main2main == 'true' && ' + main2main dual-vLLM suite' || '' }}
             > - **Progress**: [View workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [PR checks](${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.resolve.outputs.pr_number }}/checks)
           reactions: rocket
 
@@ -458,17 +456,15 @@ jobs:
            (needs.prepare.outputs.basic_missing == 'false' || needs.pre-commit.result == 'success') &&
            (needs.prepare.outputs.basic_missing == 'true' ||
             (needs.prepare.outputs.has_ready_precise == 'true' && needs.prepare.outputs.precise_skip != 'true'))) ||
-          (needs.prepare.outputs.mode == 'a5' &&
-           (needs.prepare.outputs.src == 'true' || needs.prepare.outputs.ci_pipeline_logic == 'true')) ||
           needs.prepare.outputs.mode == 'main2main'
         )
       }}
-    runs-on: ${{ needs.prepare.outputs.mode == 'a5' && 'linux-amd64-cpu-2-hk' || 'linux-amd64-cpu-4-hk' }}
+    runs-on: linux-amd64-cpu-4-hk
     container:
       image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
-      has_tests: ${{ steps.scope-a5.outputs.has_tests || steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.scope-smoke.outputs.has_tests || steps.noop.outputs.has_tests }}
-      test_groups: ${{ steps.scope-a5.outputs.test_groups || steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.scope-smoke.outputs.test_groups || steps.noop.outputs.test_groups }}
+      has_tests: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.scope-smoke.outputs.has_tests || steps.noop.outputs.has_tests }}
+      test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.scope-smoke.outputs.test_groups || steps.noop.outputs.test_groups }}
       has_ut: ${{ steps.scope-rec.outputs.has_ut || steps.scope-all.outputs.has_ut || steps.scope-smoke.outputs.has_ut || steps.noop.outputs.has_ut }}
       ut_test_groups: ${{ steps.scope-rec.outputs.ut_test_groups || steps.scope-all.outputs.ut_test_groups || steps.scope-smoke.outputs.ut_test_groups || steps.noop.outputs.ut_test_groups }}
       matched_modules: ${{ steps.scope-rec.outputs.matched_modules || steps.scope-all.outputs.matched_modules || steps.scope-smoke.outputs.matched_modules || steps.noop.outputs.matched_modules }}
@@ -514,7 +510,7 @@ jobs:
           echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Download test case map and coverage package
-        if: ${{ needs.prepare.outputs.mode != 'a5' && needs.prepare.outputs.mode != 'main2main' && !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
+        if: ${{ needs.prepare.outputs.mode != 'main2main' && !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
         env:
           BASE_REF: ${{ needs.prepare.outputs.base_ref }}
         run: |
@@ -559,7 +555,7 @@ jobs:
 
       - name: Recommend tests for current PR
         id: recommend
-        if: ${{ needs.prepare.outputs.mode != 'a5' && needs.prepare.outputs.mode != 'main2main' && !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
+        if: ${{ needs.prepare.outputs.mode != 'main2main' && !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
         run: |
           set -euo pipefail
           PR_SPEC="${{ github.repository }}#${{ needs.prepare.outputs.pr_number }}"
@@ -570,7 +566,7 @@ jobs:
             --map-file test_case_map.json
 
       - name: Merge extra tests from YAML
-        if: ${{ needs.prepare.outputs.mode != 'a5' && needs.prepare.outputs.mode != 'main2main' && needs.prepare.outputs.src == 'true' }}
+        if: ${{ needs.prepare.outputs.mode != 'main2main' && needs.prepare.outputs.src == 'true' }}
         run: |
           set -euo pipefail
           EXTRA_OBJECT="${COVERAGE_EXTRA_OBJECT:-}"
@@ -592,7 +588,6 @@ jobs:
 
       - name: Validate test coverage config
         id: coverage-config
-        if: needs.prepare.outputs.mode != 'a5'
         run: |
           errors_file="${RUNNER_TEMP}/coverage_config_errors.txt"
           max_reported_errors=20
@@ -617,7 +612,6 @@ jobs:
 
       - name: Decide test selection mode
         id: decide
-        if: needs.prepare.outputs.mode != 'a5'
         env:
           HAS_MAIN2MAIN: ${{ needs.prepare.outputs.mode == 'main2main' }}
           HAS_READY_PRECISE: ${{ needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.has_ready_precise == 'true' }}
@@ -641,8 +635,7 @@ jobs:
           cat "$LIST_FILE"
           python3 .github/workflows/scripts/select_tests.py \
             --test-list-file "$LIST_FILE" \
-            --separate-cpu-ut \
-            --skip-a5
+            --separate-cpu-ut
 
       - name: Select all tests
         id: scope-all
@@ -651,8 +644,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 .github/workflows/scripts/select_tests.py \
             --all-tests \
-            --separate-cpu-ut \
-            --skip-a5
+            --separate-cpu-ut
 
       - name: Select the CI pipeline smoke suite
         id: scope-smoke
@@ -676,18 +668,8 @@ jobs:
             echo "csrc_cache_target_ids=[]"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Select the A5 suite
-        id: scope-a5
-        if: needs.prepare.outputs.mode == 'a5'
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          python3 .github/workflows/scripts/select_tests.py \
-            --curated a5 \
-            --runner-label-override linux-aarch64-a5-fed-4
-
       - name: Add upstream test cache target
         id: cache-targets
-        if: needs.prepare.outputs.mode != 'a5'
         env:
           SELECTED_TARGET_IDS: ${{ steps.scope-rec.outputs.csrc_cache_target_ids || steps.scope-all.outputs.csrc_cache_target_ids || steps.scope-smoke.outputs.csrc_cache_target_ids || steps.noop.outputs.csrc_cache_target_ids }}
         run: |
@@ -775,22 +757,19 @@ jobs:
         needs.select-tests.result == 'success' &&
         needs.select-tests.outputs.has_tests == 'true' &&
         (
-          needs.prepare.outputs.mode == 'a5' ||
-          (
-            needs.prepare-csrc-cache.result == 'success' &&
+          needs.prepare-csrc-cache.result == 'success' &&
             (
               needs.select-tests.outputs.has_ut != 'true' ||
               needs.unit-test.result == 'success' ||
               (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'false')
             ) &&
-            (
-              needs.prepare.outputs.mode == 'main2main' ||
-              (needs.prepare.outputs.mode == 'e2e' &&
-               needs.prepare.outputs.has_main2main != 'true' &&
-               needs.prepare.outputs.has_ready_precise == 'true' &&
-               needs.prepare.outputs.precise_skip != 'true' &&
-               (needs.prepare.outputs.basic_missing == 'false' || needs.pre-commit.result == 'success'))
-            )
+          (
+            needs.prepare.outputs.mode == 'main2main' ||
+            (needs.prepare.outputs.mode == 'e2e' &&
+             needs.prepare.outputs.has_main2main != 'true' &&
+             needs.prepare.outputs.has_ready_precise == 'true' &&
+             needs.prepare.outputs.precise_skip != 'true' &&
+             (needs.prepare.outputs.basic_missing == 'false' || needs.pre-commit.result == 'success'))
           )
         )
       }}
@@ -1001,35 +980,6 @@ jobs:
                       emit("reason", "")
                       emit("description", "no NPU E2E required for this PR")
 
-          elif mode == "a5":
-              emit("status_context", "ci-e2e-a5")
-              if prep != "success":
-                  reason = f"prepare ended as '{prep}'"
-                  emit("state", "failure")
-                  emit("reason", reason)
-                  emit("description", reason[:120])
-              elif env("SELECT_RESULT") == "skipped":
-                  emit("state", "success")
-                  emit("reason", "")
-                  emit("description", "A5 suite not needed: the diff touches no A5-relevant path")
-              elif env("HAS_TESTS") != "true":
-                  emit("state", "failure")
-                  emit("reason", "the A5 selection produced no tests")
-                  emit("description", "the A5 selection produced no tests")
-              elif env("E2E_RESULT") != "success":
-                  reason = (
-                      "The A5 test suite ended as '"
-                      + env("E2E_RESULT")
-                      + "', expected 'success'. Open the end-to-end-test job above for details."
-                  )
-                  emit("state", "failure")
-                  emit("reason", reason)
-                  emit("description", reason[:120])
-              else:
-                  emit("state", "success")
-                  emit("reason", "")
-                  emit("description", "A5 suite passed")
-
           else:  # main2main
               if prep != "success":
                   problems.append(f"prepare ended as '{prep}'")
@@ -1119,7 +1069,7 @@ jobs:
           echo "$STATUS_CONTEXT -> $STATE (HTTP $CODE)"
           [ "$CODE" = "201" ] || { echo "::error::Writing the $STATUS_CONTEXT status failed (HTTP $CODE)."; exit 1; }
 
-      - name: Publish tier ci-basic status and fan out A5 / main2main (e2e mode)
+      - name: Publish tier ci-basic status and fan out main2main (e2e mode)
         if: >-
           ${{ always() && needs.prepare.outputs.mode == 'e2e' && steps.verdict.outputs.tier_ran == 'true' }}
         env:
@@ -1128,7 +1078,6 @@ jobs:
           TIER_STATE: ${{ steps.verdict.outputs.tier_state }}
           TIER_REASON: ${{ steps.verdict.outputs.tier_reason }}
           SHA: ${{ needs.prepare.outputs.head_sha }}
-          HAS_READY_A5: ${{ needs.prepare.outputs.has_ready_a5 }}
           HAS_MAIN2MAIN: ${{ needs.prepare.outputs.has_main2main }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           BASE_REF: ${{ needs.prepare.outputs.base_ref }}
@@ -1209,8 +1158,6 @@ jobs:
 
           if os.environ["HAS_MAIN2MAIN"] == "true":
               dispatch("pr-ci-main2main", "ci-e2e-main2main")
-          if os.environ["HAS_READY_A5"] == "true":
-              dispatch("pr-ci-a5", "ci-e2e-a5")
           PY
 
       - name: Request serialized ci-gate evaluation
