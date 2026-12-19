@@ -150,7 +150,46 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     def _uses_global_mamba_pcp(self) -> bool:
         return True
 
+    def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
+        # History depends on the previous step's committed tokens, never on
+        # the current embedding TP reduction. Keep the graph buffer address.
+        if (
+            self.uses_ngram_embedding
+            and not scheduled_encoder_inputs
+            and input_batch.pcp is None
+            and not getattr(input_batch, "is_dummy", False)
+            and input_batch.num_reqs > 0
+            and input_batch.num_tokens == 4 * input_batch.num_reqs
+            and int(input_batch.num_scheduled_tokens.max()) == 4
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            assert getattr(self, "_pending_history", None) is None
+            stream = getattr(self, "_history_stream", None)
+            if stream is None:
+                stream = self._history_stream = torch.npu.Stream()
+            main = torch.npu.current_stream()
+            stream.wait_stream(main)
+            try:
+                with torch.npu.stream(stream):
+                    result = self._build_history(input_batch, req_states)
+                self._pending_history = (input_batch, req_states, result)
+                return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+            except BaseException:
+                main.wait_stream(stream)
+                self._pending_history = None
+                raise
+        return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+
     def _prepare_ngram_context(self, input_batch, req_states):
+        pending = getattr(self, "_pending_history", None)
+        if pending is not None:
+            self._pending_history = None
+            torch.npu.current_stream().wait_stream(self._history_stream)
+            if pending[0] is input_batch and pending[1] is req_states:
+                return pending[2]
+        return self._build_history(input_batch, req_states)
+
+    def _build_history(self, input_batch, req_states):
         use_pcp = input_batch.pcp is not None and not getattr(input_batch, "is_dummy", False)
         num_reqs = input_batch.num_reqs
         context = self.ngram_context
