@@ -628,7 +628,7 @@ def test_mxfp8_fallback_preserves_sp_shard(mx, case):
 
 
 @pytest.mark.parametrize(
-    "case", ["hardware", "comm", "group_size", "interface", "tp", "megamoe", "decode_node", "owner"]
+    "case", ["hardware", "comm", "group_size", "interface", "tp", "width", "megamoe", "decode_node", "owner"]
 )
 def test_mxfp8_disabled_keeps_default_weight_layout(mx, case):
     h = mx
@@ -642,6 +642,8 @@ def test_mxfp8_disabled_keeps_default_weight_layout(mx, case):
         mmrs.torch_npu.npu_quant_mm_reduce_scatter = None
     elif case == "tp":
         h.group.world_size = h.layer.tp_size = 1
+    elif case == "width":
+        h.layer.input_size_per_partition = None
     elif case == "megamoe":
         mmrs.get_ascend_config.return_value.enable_fused_mc2 = 2
         mmrs.is_mega_moe_supported.return_value = True

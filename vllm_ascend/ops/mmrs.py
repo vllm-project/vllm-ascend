@@ -41,7 +41,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     format stays on the fallback.
     """
 
-    SUPPORTED_TP_SIZES = (2, 4, 8)
+    SUPPORTED_TP_SIZES: tuple[int, ...] = (2, 4, 8)
     # GEMM inner-dimension range supported by the fused kernel, same bounds
     # as the Kimi O-projection backend.
     MIN_K = 256
@@ -274,6 +274,8 @@ class SequenceParallelMXFP8MMReduceScatterOp(SequenceParallelMMReduceScatterOp):
         # The MX loader pads each local K partition to global group boundaries.
         # Check every partition here so all ranks agree even near a K limit.
         width = self.input_size_per_partition
+        if width is None:
+            return "requires a known TP input partition size"
         for rank in range(self.tp_size):
             left = rank * width % self.GROUP_SIZE
             k = left + width + (-(left + width) % self.GROUP_SIZE)
