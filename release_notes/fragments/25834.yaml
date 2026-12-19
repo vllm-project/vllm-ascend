@@ -1,0 +1,8 @@
+pr: 25834
+entries:
+  - category: bugfix
+    text: >-
+      Fixed stale speculative-decode metadata in padding rows of `gdn_prepare`
+      under `MIXED_SPEC` batches and prevented out-of-bounds or `NaN`
+      propagation on short or empty chunks in `causal_conv1d.extract_last_width`.
+    hardware: [A2, A3, A5]
