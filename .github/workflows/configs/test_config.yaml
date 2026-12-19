@@ -154,6 +154,9 @@ runner_mapping:
   # A2 mooncake KV-pool cases run on the shared a2-1 pool (NUMA-cpuset bound).
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_pool_ab_a2\.py$:
     default: a2-1
+  # Huginn LoopMax parity is validated on Ascend 910B3.
+  tests/e2e/pull_request/one_card/model_runner_v2/test_huginn_loopmax\.py$:
+    default: a2-b3-1
   # Native padded-head Q_B packing regressed on A3; keep its numerical test there.
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding\.py$:
     default: a3-2
@@ -205,6 +208,9 @@ partition:
   a2-1:
     runner_label: linux-aarch64-a2b1b3-1-hk-001
     count: 7
+  a2-b3-1:
+    runner_label: linux-aarch64-a2b3-1
+    count: 1
   a3-2:
     runner_label: linux-aarch64-a3-800i-2
     count: 5

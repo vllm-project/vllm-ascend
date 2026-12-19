@@ -23,6 +23,15 @@ def configure_kv_transfer(config) -> None:
 
 
 def register_model():
+    from transformers import AutoConfig
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
+
+    from .huginn_config import HuginnConfig
+
+    AutoConfig.register(HuginnConfig.model_type, HuginnConfig, exist_ok=True)
+    ModelRegistry.register_model("RavenForCausalLM", "vllm_ascend.models.huginn:RavenForCausalLM")
+    register_speculative_method("loopmax", "vllm_ascend.worker.v2.spec_decode.loopmax.config.LoopMaxSpeculatorConfig")
+
     # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
     # String registrations keep model imports lazy in non-worker processes.
     ModelRegistry.register_model(

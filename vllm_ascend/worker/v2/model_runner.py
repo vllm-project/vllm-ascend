@@ -363,6 +363,10 @@ class NPUModelRunner(GPUModelRunner):
             with track_host_offload_owners() as owners:
                 try:
                     super().load_model(load_dummy_weights, *args, **kwargs)
+                    if getattr(self.speculative_config, "custom_method", None) == "loopmax":
+                        before_drafter = torch.npu.memory_allocated(self.device)
+                        self.speculator.bind_model(self.model)
+                        self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_drafter
                 except BaseException:
                     # self.model may not exist yet. Close every recorded owner
                     # without collectives and retain failures for shutdown retry.
@@ -438,9 +442,14 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
-        d2h_record_source_ready(self)
-        self._lmhead_pad_size = None
+        if state is not None and getattr(self.speculative_config, "custom_method", None) == "loopmax":
+            self._loopmax_attn_metadata = state.attn_metadata
+        try:
+            output = super().sample_tokens(grammar_output)
+            d2h_record_source_ready(self)
+        finally:
+            self._loopmax_attn_metadata = None
+            self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
         # path (v1 parity: v1 finalizes at the end of sample_tokens).
         self._finalize_dump_data()
@@ -1026,6 +1035,9 @@ class NPUModelRunner(GPUModelRunner):
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+        select_batch = getattr(getattr(self, "cudagraph_manager", None), "select_batch", None)
+        if select_batch is not None:
+            select_batch(scheduler_output.num_scheduled_tokens if not dummy_run else ())
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 
@@ -1368,6 +1380,16 @@ class NPUModelRunner(GPUModelRunner):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
+        loopmax_metadata = getattr(self, "_loopmax_attn_metadata", None)
+        if (
+            grammar_output is None
+            and loopmax_metadata is not None
+            and not self.speculator.batch_invariant_verification
+            and self.speculator.can_verify(input_batch)
+        ):
+            logits = self.speculator.verify(input_batch, loopmax_metadata)
+            sampler_output = self.rejection_sampler(logits, input_batch, None)
+            return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
         if not lmhead_tp_enable():
             return super().sample(hidden_states, input_batch, grammar_output)
 
@@ -1877,7 +1899,12 @@ def graph_manager_wrapper(model_runner):
         decode_query_lens: Mapping[int, int] | None = None,
     ):
         assert decode_query_lens is not None
-        return ModelAclGraphManager(
+        manager_cls = ModelAclGraphManager
+        if getattr(vllm_config.model_config, "architecture", None) == "RavenForCausalLM":
+            from vllm_ascend.worker.v2.huginn_graph import HuginnGraphManager
+
+            manager_cls = HuginnGraphManager
+        return manager_cls(
             vllm_config,
             device,
             cudagraph_mode,

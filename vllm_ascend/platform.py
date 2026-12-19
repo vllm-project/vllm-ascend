@@ -874,6 +874,12 @@ class NPUPlatform(Platform):
             return
 
         _validate_speculative_watermarking(vllm_config)
+
+        if getattr(vllm_config.model_config, "architecture", None) == "RavenForCausalLM":
+            from vllm_ascend.patch.platform.patch_huginn import install_huginn_validation
+
+            install_huginn_validation()
+
         _normalize_sleep_backend(vllm_config.model_config)
 
         # vLLM #61392 folds `compress_ratios` into `layer_types`/`compress_rates`.
