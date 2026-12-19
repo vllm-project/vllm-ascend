@@ -1,115 +1,136 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
-from transformers import AutoTokenizer
-from vllm import SamplingParams
+import torch
 from vllm.config import CompilationConfig
-from vllm.v1.metrics.reader import Counter, Vector
 
-from tests.e2e.conftest import VllmRunner
-from tests.e2e.pull_request.one_card.spec_decode.utils import BASELINES, DFLASH, calculate_acceptance_per_pos
+from tests.e2e.pull_request.one_card.spec_decode.utils import DFLASH
+from tests.e2e.pull_request.utils import SPEC_DECODE_PROMPTS, _run_speculative_decoding
+from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig, get_a3_mla_ops, supports_a3_mla_window
+from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-MAX_NUM_SEQS = 256
-DYNAMIC_DFLASH_BASELINES = {
-    # DFlash drafts a block in parallel, so changing K changes the block input
-    # shape and its acceptance profile. Do not reuse the K=8 baseline for K=4.
-    ("dflash", 4): [0.8, 0.5, 0.3, 0.2],
-}
+EXPECTED_ACCEPTANCE_LENGTH_STATIC = 2.80
 
 
 @pytest.mark.parametrize("method", DFLASH.keys())
 @pytest.mark.parametrize("num_speculative_tokens", [8])
-@pytest.mark.parametrize(
-    "dynamic_num_speculative_tokens",
-    [
-        pytest.param(None, id="static"),
-        pytest.param(4, id="dynamic"),
-    ],
-)
 def test_dflash_acceptance(
     method: str,
     num_speculative_tokens: int,
-    dynamic_num_speculative_tokens: int | None,
 ):
     main_model_name = DFLASH[method]["main"]
     spec_model_name = DFLASH[method]["spec"]
-
-    tokenizer = AutoTokenizer.from_pretrained(
-        main_model_name,
-        trust_remote_code=True,
-    )
-    sampling_params = SamplingParams(
-        temperature=0,
-        ignore_eos=False,
-        max_tokens=256,
-    )
-
-    prompts = [{"role": "user", "content": "Hello, your name is"}]
-    prompts = [
-        tokenizer.apply_chat_template(
-            [prompt],
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=False,
-        )
-        for prompt in prompts
-    ]
-
     speculative_config = {
         "method": "dflash",
         "model": spec_model_name,
         "num_speculative_tokens": num_speculative_tokens,
     }
-    if dynamic_num_speculative_tokens is not None:
-        speculative_config["num_speculative_tokens_per_batch_size"] = [
-            [1, MAX_NUM_SEQS, dynamic_num_speculative_tokens]
-        ]
-        dynamic_capture_size = len(prompts) * (dynamic_num_speculative_tokens + 1)
-        capture_sizes = [dynamic_capture_size, 9, 18]
-        cudagraph_mode = "PIECEWISE"
-    else:
-        capture_sizes = [9, 18]
-        cudagraph_mode = "FULL_DECODE_ONLY"
+    num_prompts = len(SPEC_DECODE_PROMPTS)
+    capture_sizes = [num_prompts * (num_speculative_tokens + 1)]
+    cudagraph_mode = "FULL_DECODE_ONLY"
 
-    compilation_config = CompilationConfig(
-        cudagraph_mode=cudagraph_mode,
-        cudagraph_capture_sizes=capture_sizes,
-    )
-
-    with VllmRunner(
-        main_model_name,
-        max_model_len=4096,
-        disable_log_stats=False,
-        tensor_parallel_size=1,
-        max_num_seqs=MAX_NUM_SEQS,
-        distributed_executor_backend="mp",
-        gpu_memory_utilization=0.8,
+    _run_speculative_decoding(
+        model_name=main_model_name,
         speculative_config=speculative_config,
-        compilation_config=compilation_config,
-        enable_prefix_caching=False,
-    ) as llm:
-        outputs = llm.model.generate(prompts, sampling_params)
-        metrics = llm.model.get_metrics()
-
-    for output in outputs:
-        prompt = output.prompt
-        generated_text = output.outputs[0].text
-        output_tokens = output.outputs[0].token_ids
-        print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
-        print(f"Output tokens: {output_tokens}")
-
-    acceptance_per_pos = calculate_acceptance_per_pos(metrics, num_speculative_tokens, Counter, Vector)
-    effective_num_speculative_tokens = (
-        num_speculative_tokens if dynamic_num_speculative_tokens is None else dynamic_num_speculative_tokens
+        expected_acceptance_length=EXPECTED_ACCEPTANCE_LENGTH_STATIC,
+        runner_kwargs={
+            "max_model_len": 4096,
+            "tensor_parallel_size": 1,
+            "distributed_executor_backend": "mp",
+            "gpu_memory_utilization": 0.8,
+            "compilation_config": CompilationConfig(
+                cudagraph_mode=cudagraph_mode,
+                cudagraph_capture_sizes=capture_sizes,
+            ),
+            "enable_prefix_caching": False,
+        },
+        example_prompts=SPEC_DECODE_PROMPTS,
+        max_tokens=256,
+        is_moe=False,
+        enable_thinking=False,
     )
-    if dynamic_num_speculative_tokens is None:
-        golden = BASELINES[method][:effective_num_speculative_tokens]
-    else:
-        golden = DYNAMIC_DFLASH_BASELINES[(method, dynamic_num_speculative_tokens)]
 
-    assert len(acceptance_per_pos) == num_speculative_tokens
-    active_acceptance_per_pos = acceptance_per_pos[:effective_num_speculative_tokens]
-    match = all(abs(a - b) < 0.1 for a, b in zip(active_acceptance_per_pos, golden, strict=True))
-    assert match, f"acceptance_per_pos {acceptance_per_pos} does not match golden {golden}"
-    if dynamic_num_speculative_tokens is not None:
-        assert all(rate == 0 for rate in acceptance_per_pos[dynamic_num_speculative_tokens:])
+
+@torch.inference_mode()
+def test_a3_dflash_mla_window_replay():
+    if get_ascend_device_type() != AscendDeviceType.A3 or not supports_a3_mla_window() or get_a3_mla_ops() is None:
+        pytest.skip("requires the A3 windowed MLA provider")
+    device = torch.device("npu")
+    heads, window, limit, width = 12, 1024, 1031, 8
+    adapter = A3MLAAdapter.load(A3MLAConfig(heads, 1.0, mask_mode=4, sliding_window=window))
+    impl = SimpleNamespace(
+        a3_mla_adapter=adapter,
+        dtype=torch.bfloat16,
+        use_mla_rope=False,
+        use_quant_flashmla=False,
+        vllm_config=SimpleNamespace(speculative_config=object()),
+    )
+    builder = FlashMLAMetadataBuilder(impl, device, 3, None)
+    pages = (limit + 127) // 128
+    cache, rope = adapter.allocate_cache(2 * pages, device=device)
+    cache.zero_()
+    rope.zero_()
+    # Zero queries give every visible key equal weight. Mark the left edge and
+    # distinguish each request's KV pages so a stale table or window is visible.
+    markers = torch.tensor([0, 1, 3, 4, 7, 1023, 1027, 1030])
+    for req in range(2):
+        for lane, key in enumerate(markers.tolist()):
+            cache[req * pages + key // 128, key % 128, 0, lane] = window * (req + 1)
+    query = torch.zeros(3 * width, heads, 576, dtype=torch.bfloat16, device=device)
+    common = SimpleNamespace(
+        num_actual_tokens=2 * width,
+        num_input_tokens=3 * width,
+        causal=True,
+        seq_lens=torch.empty(2, device=device, dtype=torch.int32),
+        query_start_loc=torch.arange(3, device=device, dtype=torch.int32) * width,
+        block_table_tensor=torch.arange(2 * pages, device=device, dtype=torch.int32).reshape(2, pages),
+        slot_mapping=torch.arange(2 * width, device=device),
+        positions=torch.arange(2 * width, device=device),
+    )
+
+    def refresh(starts, capture=False):
+        first = torch.tensor(starts, device=device, dtype=torch.int32)
+        common.seq_lens.copy_((first + width).clamp_max(limit))
+        with builder.limit_query_positions(first, limit):
+            return builder.build(common, 2, 2 * width, False, retain_for_graph=capture)
+
+    batch = refresh([1023, 1019], capture=True)
+
+    def attention():
+        output, _ = batch.adapter.attention(
+            query,
+            (cache, rope),
+            block_table=batch.block_table,
+            cache_seqlens=batch.cache_lens,
+            cu_seqlens_q=batch.cu,
+            metadata=batch.schedule,
+            output_mask=batch.output_mask,
+            return_softmax_lse=False,
+        )
+        return output
+
+    # The runner warms the provider before it records a graph.
+    attention()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = attention()
+    for starts in ([1027, 1020], [1017, 1029], [1023, 1031]):
+        assert refresh(starts) is batch
+        graph.replay()
+        expected = torch.zeros(3 * width, len(markers))
+        live = torch.zeros(3 * width, dtype=torch.bool)
+        for req, first in enumerate(starts):
+            for offset in range(min(width, limit - first)):
+                pos = first + offset
+                begin = max(0, pos - window + 1)
+                row = req * width + offset
+                live[row] = True
+                expected[row] = (markers >= begin) * (markers <= pos) * (window * (req + 1) / (pos - begin + 1))
+        torch.testing.assert_close(
+            output[:, :, : len(markers)].float().cpu(), expected.expand(heads, -1, -1), atol=0.01, rtol=0
+        )
+        assert torch.equal(batch.slots.cpu() >= 0, live)

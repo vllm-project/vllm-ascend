@@ -1,0 +1,9 @@
+pr: 24261
+entries:
+  - category: performance
+    text: >-
+      Reduced peak temporary device memory for independent prefix-cache KV page
+      copies by copying directly between non-overlapping pages.
+      In an Ascend A5 microbenchmark copying 26 pairs of BF16 KV pages for the
+      Qwen3.6-35B-A3B + DFlash2 strided target layout, peak temporary allocation
+      decreased from 103.8 MiB to 17.1 MiB.
