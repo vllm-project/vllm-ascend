@@ -19,6 +19,7 @@ import ctypes
 import threading
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -40,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    BoundaryPut,
     ChunkedTokenDatabase,
     KeyMetadata,
     LoadSpec,
@@ -50,6 +52,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 # isort: on
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend, MmcDirect
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_backend import YuanrongBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KeyHeadMode,
@@ -1570,14 +1573,61 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         self.assertFalse(t.is_stored_request("r1"))
         self.assertEqual(t.request_queue.unfinished_tasks, 0)
 
+    def _assert_save_skipped(self, backend, outcome, mode="regular"):
+        backend.store = MagicMock()
+        check = backend.store.batch_is_exist
+        check.side_effect = [outcome]
+        sender = KVCacheStoreSendingThread(backend, FakeTokenDatabase(), 16, tp_rank=0, enable_kv_event=True)
+        if mode == "prefill_pp":
+            sender.kv_role = "kv_consumer"
+            sender.token_database.partitions = [1, 1]
+        boundary = mode == "boundary"
+        num_blocks = 1 if mode == "prefill_pp" else 2
+        req = ReqMeta(
+            "r-fail",
+            token_len_chunk=0 if boundary else 16 * num_blocks,
+            block_ids=[1, 2][:num_blocks],
+            block_hashes=[b"h0", b"h1"][:num_blocks],  # type: ignore[arg-type]
+            boundary_puts=[BoundaryPut(0, 1, 16), BoundaryPut(0, 2, 32)] if boundary else None,
+            token_ids=None if boundary else list(range(16 * num_blocks)),
+            original_block_size=16,
+            current_event=MagicMock(),
+            event_id=uuid4().int,
+        )
+        sender.add_stored_request(req)
+        sender.request_queue.put(req)
+        with self.assertLogs("vllm", level="WARNING"), patch.object(backend, "put") as put:
+            sender._handle_request(sender.request_queue.get_nowait())
+
+        check.assert_called_once()
+        self.assertEqual(len(check.call_args.args[0]), 2)
+        put.assert_not_called()
+        req.current_event.synchronize.assert_not_called()
+        self.assertNotIn(req.req_id, sender._saved_offsets)
+        self.assertEqual(sender.get_completed_events(), {req.event_id: 1})
+        self.assertEqual(sender.get_and_clear_finished_requests(), {req.req_id})
+        self.assertEqual(sender.get_kv_events(), [])
+        self.assertEqual(sender.request_queue.unfinished_tasks, 0)
+
+    def test_failed_existence_check_skips_put_and_completes_save(self):
+        for mode in ("regular", "boundary", "prefill_pp"):
+            for outcome in ([0, -900], [0, 2], [0], [0, False], RuntimeError("rpc fail")):
+                with self.subTest(mode=mode, outcome=outcome):
+                    backend = MemcacheBackend.__new__(MemcacheBackend)
+                    backend._lazy_init = False
+                    self._assert_save_skipped(backend, outcome, mode)
+
+    def test_yuanrong_exists_exception_skips_put_and_completes_save(self):
+        self._assert_save_skipped(YuanrongBackend.__new__(YuanrongBackend), RuntimeError("rpc fail"))
+
     def test_invalid_pp_lookup_logs_without_claiming_a_hit(self):
-        t, _ = self._make_thread()
-        t.kv_role = "kv_consumer"
+        t, store = self._make_thread(kv_role="kv_consumer")
         t.token_database.partitions = [1, 1]
-        for expanded, exists in (([], []), (["a", "b", "c"], []), (["a", "b", "c", "d"], [True])):
+        keys = ["a", "b", "c", "d"]
+        for expanded, exists in (([], []), (keys[:3], []), (keys, [1]), (keys, [1, 0, -900, 1])):
             with self.subTest(expanded=expanded, exists=exists):
                 t._decode_adaptor_prefill_pp = MagicMock(return_value=(expanded, [], []))
-                t.lookup = MagicMock(return_value=exists)
+                store.exists_result = exists
                 with self.assertLogs("vllm", level="ERROR"):
                     self.assertIsNone(t.lookup_store_keys(["x", "y"]))
 
@@ -2402,8 +2452,8 @@ class TestLayerBatchBuilder(unittest.TestCase):
         )
 
     @staticmethod
-    def _make_request(**overrides):
-        values = {
+    def _make_request(**overrides: Any) -> ReqMeta:
+        values: dict[str, Any] = {
             "req_id": "r1",
             "block_ids_by_group": [[2, 3]],
             "block_ids_by_group_np": [np.asarray([2, 3])],
