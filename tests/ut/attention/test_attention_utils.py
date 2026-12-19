@@ -288,3 +288,101 @@ def test_pcp_draft_override_is_scoped_to_model_tag(monkeypatch, tag):
     with set_model_tag(tag):
         assert not attention_utils.is_pcp_enabled(config)
     assert attention_utils.is_pcp_enabled()
+
+
+def test_select_seq_lens_deduplicates_device_to_host_sync_within_batch() -> None:
+    class _FakeDeviceTensor:
+        def __init__(self, vals: list[int], ptr: int) -> None:
+            self._vals = list(vals)
+            self._ptr = ptr
+            self.device = SimpleNamespace(type="npu")
+            self.shape = (len(vals),)
+            self.to_cpu_calls = 0
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def __getitem__(self, slc):
+            sub = _FakeDeviceTensor(self._vals[slc], self._ptr)
+            sub.to = self.to
+            return sub
+
+        def to(self, target: str) -> torch.Tensor:
+            assert target == "cpu"
+            self.to_cpu_calls += 1
+            return torch.tensor(self._vals, dtype=torch.int32)
+
+    fake_npu = _FakeDeviceTensor([12, 34], ptr=0x1000)
+    batch_cache: dict[tuple[int, int], torch.Tensor] = {}
+    spec_cfg = _spec_config("dflash", True)
+    vllm_cfg = _vllm_config("qwen3")
+
+    # Simulate two KV cache groups sharing one build_attn_metadata() batch cache
+    # (first call exercises the cache miss; second exercises the hit).
+    results = []
+    for _ in range(2):
+        common = _common_attn_metadata()
+        common.seq_lens = fake_npu  # type: ignore[assignment]
+        common._synced_seq_lens_cpu = batch_cache
+        results.append(_select_seq_lens(common, None, spec_cfg, vllm_cfg))
+
+    assert fake_npu.to_cpu_calls == 1
+    for res in results:
+        torch.testing.assert_close(res, torch.tensor([12, 34], dtype=torch.int32))
+
+    # Next decode step uses a fresh per-call cache and observes updated device values.
+    fake_npu._vals[:] = [15, 38]
+    next_step_common = _common_attn_metadata()
+    next_step_common.seq_lens = fake_npu  # type: ignore[assignment]
+    next_step_common._synced_seq_lens_cpu = {}
+    next_res = _select_seq_lens(next_step_common, None, spec_cfg, vllm_cfg)
+    assert fake_npu.to_cpu_calls == 2
+    torch.testing.assert_close(next_res, torch.tensor([15, 38], dtype=torch.int32))
+
+
+def test_dflash_aclgraph_run_fullgraph_honors_supports_decode_metadata_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
+
+    from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+    from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
+
+    class _CustomFlashSubclass(AscendFlashAttentionBackend):
+        pass
+
+    calls: list[object] = []
+
+    def _fake_super_run(self, desc):
+        calls.append(desc)
+        return "replayed"
+
+    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", _fake_super_run)
+
+    # 1) Backend declaring supports_decode_metadata_update=True bypasses FIA replay update.
+    mgr = object.__new__(DFlashAclGraphManager)
+    mgr.speculator = SimpleNamespace(
+        supports_decode_metadata_update=True,
+        attn_backends={"layer.0": object},
+        draft_graph_replay_metadata=None,
+    )
+    mgr.graphs = {}
+    assert mgr.run_fullgraph("desc_a") == "replayed"
+
+    # 2) Subclass of AscendFlashAttentionBackend also takes the direct replay path.
+    mgr2 = object.__new__(DFlashAclGraphManager)
+    mgr2.speculator = SimpleNamespace(
+        supports_decode_metadata_update=False,
+        attn_backends={"layer.0": _CustomFlashSubclass},
+        draft_graph_replay_metadata=None,
+    )
+    mgr2.graphs = {}
+    assert mgr2.run_fullgraph("desc_b") == "replayed"
+
+    # 3) Unattached speculator=None does not raise AttributeError.
+    mgr3 = object.__new__(DFlashAclGraphManager)
+    mgr3.speculator = None
+    mgr3.graphs = {"desc_c": SimpleNamespace(tasks=())}
+    assert mgr3.run_fullgraph("desc_c") == "replayed"
+
+    assert calls == ["desc_a", "desc_b", "desc_c"]

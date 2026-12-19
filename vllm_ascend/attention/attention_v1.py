@@ -422,21 +422,21 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         # padded tail must be reflected there. It reports speculative decode as
         # ChunkedPrefill, so decide from the per-request is_prefilling flags
         # (falling back to the state when they are unavailable).
-        is_prefilling = common_attn_metadata.is_prefilling
-        if is_prefilling is None:
-            decode_like = common_attn_metadata.attn_state in (
-                AscendAttentionState.DecodeOnly,
-                AscendAttentionState.SpecDecoding,
-            )
-        else:
-            decode_like = not bool(is_prefilling.any())
         if (
-            decode_like
-            and (common_attn_metadata.max_query_len or 0) > 1
+            (common_attn_metadata.max_query_len or 0) > 1
             and actual_seq_lengths_q
             and common_attn_metadata.num_input_tokens > actual_seq_lengths_q[-1]
         ):
-            actual_seq_lengths_q = actual_seq_lengths_q + [common_attn_metadata.num_input_tokens]
+            is_prefilling = common_attn_metadata.is_prefilling
+            if is_prefilling is None:
+                decode_like = common_attn_metadata.attn_state in (
+                    AscendAttentionState.DecodeOnly,
+                    AscendAttentionState.SpecDecoding,
+                )
+            else:
+                decode_like = not bool(is_prefilling.any())
+            if decode_like:
+                actual_seq_lengths_q = actual_seq_lengths_q + [common_attn_metadata.num_input_tokens]
         seq_lens_list = seq_lens.tolist()
         # Sequence-parallel (or cudagraph) padding makes the model runner insert a
         # dummy padding request into query_start_loc to satisfy the FIA TND-layout
