@@ -33,6 +33,7 @@ from vllm_ascend.platform import (
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
+    _set_pytorch_npu_alloc_env,
     _setup_compile_backend,
     _validate_adaptive_verification_config,
     _validate_deepseek_v4_tp_config,
@@ -937,6 +938,47 @@ def test_setup_compile_backend_disables_static_kernel_flags_without_cudagraph():
     assert ascend_cfg["enable_npugraph_ex"] is False
     assert ascend_cfg["enable_static_kernel"] is False
     assert ascend_cfg["enable_super_kernel"] is False
+
+
+@pytest.mark.parametrize(
+    "device,connector,role,initial,expected",
+    [
+        (AscendDeviceType.A2, "MooncakeD2RHConnectorV1", "kv_consumer", None, "expandable_segments:False"),
+        (AscendDeviceType.A2, "MooncakeD2RHConnectorV1", "kv_producer", None, "expandable_segments:True"),
+        (AscendDeviceType.A2, "MooncakeConnectorV1", "kv_consumer", None, "expandable_segments:True"),
+        (AscendDeviceType.A5, "MooncakeD2RHConnectorV1", "kv_consumer", None, "expandable_segments:True"),
+        (
+            AscendDeviceType.A2,
+            "MooncakeD2RHConnectorV1",
+            "kv_consumer",
+            "page_size:1g",
+            "page_size:1g,expandable_segments:False",
+        ),
+        (
+            AscendDeviceType.A2,
+            "MooncakeD2RHConnectorV1",
+            "kv_consumer",
+            "expandable_segments:True",
+            "expandable_segments:True",
+        ),
+        (AscendDeviceType.A2, "MooncakeD2RHConnectorV1", "kv_consumer", "max_split_size_mb:64", "max_split_size_mb:64"),
+    ],
+)
+def test_d2rh_allocator_default(device, connector, role, initial, expected):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        kv_transfer_config=KVTransferConfig(kv_connector=connector, kv_role=role),
+    )
+    with (
+        patch.dict(os.environ),
+        patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device)),
+    ):
+        if initial is None:
+            os.environ.pop("PYTORCH_NPU_ALLOC_CONF", None)
+        else:
+            os.environ["PYTORCH_NPU_ALLOC_CONF"] = initial
+        _set_pytorch_npu_alloc_env(config)
+        assert os.environ["PYTORCH_NPU_ALLOC_CONF"] == expected
 
 
 @pytest.mark.parametrize("use_custom_path", [True, False])

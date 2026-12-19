@@ -1,0 +1,8 @@
+pr: 26116
+entries:
+  - category: bugfix
+    text: The layerwise PD proxy stops retrying when generation runs out of tokens or repeated preemptions reach the --max-retries limit. Chat retries now honor max_completion_tokens when set. Non-streaming retries deduct the full number of generated tokens and reject invalid or missing completion counts.
+  - category: bugfix
+    text: MooncakeD2RHConnectorV1 can serve the first request without a missing cache configuration error. It preserves offsets within staged KV pages, uses separate control ports for data-parallel instances and skips host cache reuse when token IDs cannot distinguish different images or embeddings.
+  - category: config
+    text: Standalone MooncakeD2RHConnectorV1 decode consumers on Atlas A2 now default to expandable_segments:False instead of expandable_segments:True to avoid a memory release failure after an HCCS read timeout. Set PYTORCH_NPU_ALLOC_CONF=expandable_segments:True before startup to keep the previous behavior.

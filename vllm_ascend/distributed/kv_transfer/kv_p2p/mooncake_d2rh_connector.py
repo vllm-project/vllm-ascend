@@ -21,7 +21,6 @@ import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.core import kv_cache_utils
@@ -35,7 +34,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     KVCacheSendingThread,
     KVCacheTaskTracker,
     MooncakeAgentMetadata,
-    MooncakeConnectorMetadata,
     RemotePortInfo,
     SizedDict,
     build_layer_name_to_metadata_idx,
@@ -343,7 +341,7 @@ def get_d2rh_zmq_port(
     tp_size = parallel_config.tensor_parallel_size
     pp_size = parallel_config.pipeline_parallel_size
     pcp_size = parallel_config.prefill_context_parallel_size
-    dp_rank = parallel_config.data_parallel_rank
+    dp_rank = parallel_config.data_parallel_index
     device_index = get_parallel_device_index(tp_rank, tp_size, pp_rank, pcp_rank)
     dp_offset = get_dp_port_offset(dp_rank, tp_size, pp_size, pcp_size)
     base_port = int(kv_transfer_config.get_from_extra_config("d2rh_zmq_port", D2RH_ZMQ_PORT_BASE))
@@ -357,7 +355,7 @@ def get_scheduler_ready_zmq_port(vllm_config: VllmConfig) -> int:
     tp_size = parallel_config.tensor_parallel_size
     pp_size = parallel_config.pipeline_parallel_size
     pcp_size = parallel_config.prefill_context_parallel_size
-    dp_rank = parallel_config.data_parallel_rank
+    dp_rank = parallel_config.data_parallel_index
     dp_offset = get_dp_port_offset(dp_rank, tp_size, pp_size, pcp_size)
     base_port = int(
         kv_transfer_config.get_from_extra_config("d2rh_scheduler_ready_port", SCHEDULER_READY_ZMQ_PORT_BASE)
@@ -1372,18 +1370,21 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         cpu_remote_block_ids_groups: list[list[int]] = []
         for group_id, group_block_ids in enumerate(remote_block_ids):
             group_remote_tp_offset = offset_by_group.get(group_id, 0)
+            # V1 expands attention pages to kernel blocks. The hop-1 map
+            # still keys logical pages, so preserve each intra-page offset.
+            spec, layers = self.kv_group2layeridx[group_id]
+            scale = 1
+            if layers and spec["kv_cache_spec_type"] not in ("MambaSpec", "CircularBufferSpec"):
+                scale = self.cpu_block_size_scale[layers[0]][0]
             mapped_group_block_ids: list[int] = []
             for block_id in group_block_ids:
-                key_with_offset = (group_id, block_id, group_remote_tp_offset)
-                key_legacy = (group_id, block_id)
-                if key_with_offset in block_map:
-                    mapped_group_block_ids.append(block_map[key_with_offset])
-                elif key_legacy in block_map:
-                    mapped_group_block_ids.append(block_map[key_legacy])
-                else:
+                page, offset = divmod(block_id, scale)
+                host_page = block_map.get((group_id, page, group_remote_tp_offset), block_map.get((group_id, page)))
+                if host_page is None:
                     raise RuntimeError(
-                        f"CPU staging block map missing key {(group_id, block_id)} for request {remote_request_id}."
+                        f"CPU staging block map missing key {(group_id, page)} for request {remote_request_id}."
                     )
+                mapped_group_block_ids.append(host_page * scale + offset)
             cpu_remote_block_ids_groups.append(mapped_group_block_ids)
         cpu_remote_block_ids: BlockIds = tuple(cpu_remote_block_ids_groups)
         cpu_req_meta = dict(req_meta)
@@ -1770,14 +1771,10 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             )
         # Use the same hash granularity as Request, not the transfer page size.
         # Older runtimes without the resolver retain the token-chain fallback.
-        self._decode_hash_block_size: int | None = None
+        self._request_hash_block_size = getattr(kv_cache_config, "hash_block_size", None)
         resolve_block_sizes = getattr(kv_cache_utils, "resolve_kv_cache_block_sizes", None)
-        if (
-            self.kv_role == "kv_consumer"
-            and self.host_cache_hash_source == "decode"
-            and resolve_block_sizes is not None
-        ):
-            _, self._decode_hash_block_size = resolve_block_sizes(kv_cache_config, vllm_config)
+        if not self._request_hash_block_size and resolve_block_sizes is not None and kv_cache_config.kv_cache_groups:
+            _, self._request_hash_block_size = resolve_block_sizes(kv_cache_config, vllm_config)
         if self.kv_role == "kv_consumer":
             self.all_requests: set[str] = set()
             self.listeningthread = HostListeningThread(
@@ -1813,22 +1810,37 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             )
         return super()._get_group_transfer_info(group)
 
-    def _d2rh_prefix_fingerprint(self, request: "Request", end_token: int) -> bytes:
+    @staticmethod
+    def _can_hash_token_tail(request: "Request", start: int) -> bool:
+        # A chained prefix already covers salt and LoRA. Media and embeddings
+        # can add new identities anywhere in the remaining token range.
+        if getattr(request, "mm_features", None) or getattr(request, "prompt_embeds", None) is not None:
+            return False
+        return start > 0 or not (getattr(request, "cache_salt", None) or getattr(request, "lora_request", None))
+
+    def _d2rh_prefix_fingerprint(self, request: "Request", end_token: int) -> bytes | None:
         """Stable-within-engine fingerprint for KV content through end_token.
 
         Request.block_hashes is a chained hash, so the final complete hash
         already represents every complete token block before it.  Hash the
         remaining partial-block tokens explicitly to cover the prompt tail.
         """
-        hash_block_size = int(getattr(self.vllm_config.cache_config, "hash_block_size", None) or self.block_size)
+        hash_block_size = (
+            getattr(self, "_request_hash_block_size", None)
+            or getattr(self.vllm_config.cache_config, "hash_block_size", None)
+            or self.block_size
+        )
         complete_hashes = min(end_token // hash_block_size, len(request.block_hashes))
+        start = complete_hashes * hash_block_size
+        if not end_token or (start < end_token and not self._can_hash_token_tail(request, start)):
+            return None
         digest = hashlib.sha256()
         digest.update(b"d2rh-host-cache-v1")
         digest.update(struct.pack(">Q", end_token))
         if complete_hashes:
             digest.update(bytes(request.block_hashes[complete_hashes - 1]))
         token_ids = request.prompt_token_ids or []
-        for token_id in token_ids[complete_hashes * hash_block_size : end_token]:
+        for token_id in token_ids[start:end_token]:
             digest.update(struct.pack(">q", int(token_id)))
         return digest.digest()
 
@@ -1846,7 +1858,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             if group_info.is_state_group:
                 state_hash = self._d2rh_prefix_fingerprint(request, prompt_len)
                 pairs = [
-                    (block_id, hashlib.sha256(state_hash + struct.pack(">I", idx)).digest())
+                    (block_id, hashlib.sha256(state_hash + struct.pack(">I", idx)).digest() if state_hash else None)
                     for idx, block_id in enumerate(blocks)
                 ]
             else:
@@ -1878,7 +1890,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             else:
                 # KV transfer parameters cross the OpenAI HTTP boundary, so
                 # keep them JSON serializable. D workers decode hex to bytes.
-                result.append([pair[1].hex() for pair in pairs])
+                result.append([digest.hex() if digest else None for _, digest in pairs])
         return tuple(result)
 
     def _d2rh_get_decode_endpoint_hashes(
@@ -1892,10 +1904,12 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
         identity such as salt. Include partial hash-block tokens explicitly.
         The separate namespace prevents mixing these keys with legacy chains.
         """
-        hash_block_size = getattr(self, "_decode_hash_block_size", None)
+        hash_block_size = getattr(self, "_request_hash_block_size", None)
         block_hashes = getattr(request, "block_hashes", ())
         tokens = request.prompt_token_ids or []
-        if not hash_block_size or not block_hashes or len(block_hashes) < len(tokens) // hash_block_size:
+        # P may leave the final token for D. Never key a partial page as full.
+        prompt_len = self._state_prefill_token_count(len(tokens))
+        if not hash_block_size or not block_hashes or len(block_hashes) < prompt_len // hash_block_size:
             return None
         cp_size = max(1, self.pcp_size * self.dcp_size)
         result: list[list[str | None]] = []
@@ -1904,23 +1918,27 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             if not count:
                 result.append([])
                 continue
-            tokens_per_block = max(1, len(tokens)) if info.is_state_group else info.tokens_per_block * cp_size
-            total_blocks = math.ceil(len(tokens) / tokens_per_block)
+            tokens_per_block = max(1, prompt_len) if info.is_state_group else info.tokens_per_block * cp_size
+            total_blocks = math.ceil(prompt_len / tokens_per_block)
             if not info.is_state_group and count > total_blocks:
                 result.append([None] * count)
                 continue
             first = total_blocks - count if info.blocks_per_window and not info.is_state_group else 0
             group_hashes: list[str | None] = []
             for index in range(count):
-                end = len(tokens) if info.is_state_group else min((first + index + 1) * tokens_per_block, len(tokens))
+                end = prompt_len if info.is_state_group else min((first + index + 1) * tokens_per_block, prompt_len)
                 complete = end // hash_block_size
                 # Without one complete Request hash, retain the established
                 # fallback rather than inventing an incomplete cache identity.
                 if not complete:
                     return None
+                start = complete * hash_block_size
+                if start < end and not self._can_hash_token_tail(request, start):
+                    group_hashes.append(None)
+                    continue
                 digest = hashlib.sha256(b"d2rh-decode-host-cache-v2" + struct.pack(">IQ", group_id, end))
                 digest.update(bytes(block_hashes[complete - 1]))
-                for token_id in tokens[complete * hash_block_size : end]:
+                for token_id in tokens[start:end]:
                     digest.update(struct.pack(">q", int(token_id)))
                 if info.is_state_group:
                     digest.update(struct.pack(">I", index))
@@ -1942,8 +1960,10 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
         endpoint_hashes = self._d2rh_get_decode_endpoint_hashes(request, remote_block_ids)
         if endpoint_hashes is not None:
             return endpoint_hashes
+        if not self._can_hash_token_tail(request, 0):
+            return tuple([None] * len(group) for group in remote_block_ids)
         token_ids = request.prompt_token_ids or []
-        prompt_len = len(token_ids)
+        prompt_len = self._state_prefill_token_count(len(token_ids))
         token_bytes = np.asarray(token_ids, dtype=np.int64).tobytes()
         cp_size = max(1, self.pcp_size * self.dcp_size)
         result: list[list[str | None]] = []
@@ -2561,35 +2581,9 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
 class MooncakeD2RHConnectorV1(BaseMooncakeConnector):
     """V1 connector interface with D Host staging scheduler/worker extensions."""
 
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        role: KVConnectorRole,
-        kv_cache_config: KVCacheConfig | None = None,
-    ):
-        assert vllm_config.kv_transfer_config is not None
-        self._kv_transfer_config = vllm_config.kv_transfer_config
-        self.engine_id = self._kv_transfer_config.engine_id
-        self._connector_metadata = MooncakeConnectorMetadata()
-        self.connector_scheduler: MooncakeConnectorScheduler | None
-        self.connector_worker: MooncakeConnectorWorker | None
-
-        if role == KVConnectorRole.SCHEDULER:
-            assert kv_cache_config is not None
-            self.connector_scheduler = MooncakeConnectorScheduler(
-                vllm_config,
-                str(self.engine_id),
-                kv_cache_config,
-            )
-            self.connector_worker = None
-        elif role == KVConnectorRole.WORKER:
-            assert kv_cache_config is not None
-            self.connector_scheduler = None
-            self.connector_worker = MooncakeConnectorWorker(
-                vllm_config,
-                str(self.engine_id),
-                kv_cache_config,
-            )
+    @staticmethod
+    def _get_connector_classes() -> tuple[type[MooncakeConnectorScheduler], type[MooncakeConnectorWorker]]:
+        return MooncakeConnectorScheduler, MooncakeConnectorWorker
 
 
 # Preserve the configured connector name for external plugin loading.

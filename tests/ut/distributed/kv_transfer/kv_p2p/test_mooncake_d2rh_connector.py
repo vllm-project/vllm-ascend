@@ -43,7 +43,8 @@ class TestD2RHPorts:
                 tensor_parallel_size=2,
                 pipeline_parallel_size=2,
                 prefill_context_parallel_size=1,
-                data_parallel_rank=1,
+                data_parallel_rank=0,
+                data_parallel_index=1,
             ),
         )
 
@@ -388,6 +389,8 @@ class TestKVCacheRecvingThreadHop2:
         thread = object.__new__(d2rh.KVCacheRecvingThread)
         thread.remote_local_block_map = block_map_by_req
         thread.cpu_host = "127.0.0.1"
+        thread.kv_group2layeridx = {group: ({"kv_cache_spec_type": "FullAttentionSpec"}, [group]) for group in (0, 1)}
+        thread.cpu_block_size_scale = [[1], [1]]
         # Match the worker state used by the full-block-map diagnostic path.
         thread.log_full_block_map = False
         # _handle_request records the H2D request mapping before delegating.
@@ -433,6 +436,15 @@ class TestKVCacheRecvingThreadHop2:
             d2rh.KVCacheRecvingThread._transfer_kv_cache_all_groups(thread, req_meta)
 
         assert mock_transfer.call_args.args[0]["remote_block_ids"] == ([7],)
+
+    def test_expanded_kernel_ids_use_logical_host_pages(self):
+        thread = self._thread({})
+        block_map = {(0, 5, 0): 3, (0, 10, 0): 8, (0, 11, 0): 9}
+        thread.remote_local_block_map = {"req": block_map, "remote-req": block_map}
+        thread.cpu_block_size_scale = [[2]]
+        with patch.object(thread, "_transfer_staged_kv_cache_all_groups") as transfer:
+            thread._transfer_kv_cache_all_groups(self._req_meta(remote_block_ids=([10, 11],)))
+        assert transfer.call_args.args[0]["remote_block_ids"] == ([6, 7],)
 
     def test_missing_block_map_key_raises(self):
         thread = self._thread({"remote-req": {(0, 10): 3}})
