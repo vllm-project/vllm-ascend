@@ -475,14 +475,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
 
-    # TODO(vllm-project/vllm#65643): Remove this read-only property when
-    # CommonAttentionMetadata adds the writable pcp_partitioned field.
-    # Pass `input_batch.pcp is not None` through build_attn_metadata and
-    # preserve the flag in unpadded().
-    @property
-    def pcp_partitioned(self) -> bool:
-        """Whether this forward uses PCP-partitioned tokens and slots."""
-        return self.pcp_context is not None
+    # vLLM main added CommonAttentionMetadata.pcp_partitioned; keep the field on
+    # the Ascend subclass for the 0.35.0 lane and pass it through explicitly.
+    pcp_partitioned: bool = False
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
@@ -502,6 +497,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
             pcp_cache_group_idx=self.pcp_cache_group_idx,
+            pcp_partitioned=self.pcp_partitioned,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
             # NOTE: keep all tokens for block_table_tensor and slot_mapping otherwise

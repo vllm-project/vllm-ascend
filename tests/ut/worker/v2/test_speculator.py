@@ -184,6 +184,8 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
 
     speculator = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
     speculator.method = "mtp"
+    speculator.use_draft_logits = False
+    speculator.use_acceptance_estimator = False
     parallel = SimpleNamespace(
         enable_expert_parallel=True,
         prefill_context_parallel_size=1,
@@ -194,6 +196,8 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
     model = SimpleNamespace(runner_type="generate", hf_text_config=SimpleNamespace(num_experts_per_tok=4))
     draft = SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(), hf_text_config=model.hf_text_config)
     spec = SimpleNamespace(
+        method="mtp",
+        use_local_argmax_reduction=None,
         draft_model_config=draft,
         draft_load_config=None,
         draft_lm_head_quantization=None,
@@ -515,6 +519,7 @@ def test_prefill_preserves_mla_query_lengths_from_caller(runtime_mode):
     parent_prefill.assert_called_once()
     forwarded = parent_prefill.call_args.args[2]["draft"]
     assert forwarded is metadata
+    assert metadata.decode is not None
     assert metadata.decode.actual_seq_lengths_q == [2, 4, 6, 8]
     assert parent_prefill.call_args.args[3] is slot_mappings
 

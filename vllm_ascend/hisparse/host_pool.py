@@ -157,6 +157,8 @@ class MemFabricSharedHostRegion:
         # TransferEngine MRs retain the backing until process exit.
         pass
 
+    abort_startup_cleanup = cleanup
+
 
 class MappedHostTensor:
     """Retain mapped CPU storage until explicit close.

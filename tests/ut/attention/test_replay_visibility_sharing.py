@@ -51,14 +51,14 @@ def test_replay_plans_follow_visibility_not_physical_cache_group(
         if sparse_windows:
             owner._a5_causal_swa_indices = torch.empty(64, 1, owner._window_size, dtype=torch.int32)
             owner._a5_causal_swa_lengths = torch.empty(64, 1, dtype=torch.int32)
-        owner._device_backend = SimpleNamespace(
+        owner._device_backend = SimpleNamespace(  # type: ignore[assignment]
             mixed_quant_sparse_flash_mla_metadata=plan, build_window_indices=build_window
         )
         owner.enable_device_metadata()
     common = _batch(2, 0, "prefill").local
     floor = torch.zeros_like(common.seq_lens)
     batch_cache: dict[str, object] = {}
-    results, tasks = [], []
+    results, tasks = [], []  # type: ignore[var-annotated]
     for index, owner in enumerate(owners):
         view = floor[:]
         if index and different_floor:
@@ -66,7 +66,7 @@ def test_replay_plans_follow_visibility_not_physical_cache_group(
         results.append(
             owner.build(
                 0,
-                common.replace(replay_start=view, pcp_context=None),
+                common.replace(replay_start=view, pcp_context=None, pcp_partitioned=False),
                 common_v41_metadata={},
                 common_v41_batch_metadata=batch_cache,
                 v41_smla_override=isolated_override,

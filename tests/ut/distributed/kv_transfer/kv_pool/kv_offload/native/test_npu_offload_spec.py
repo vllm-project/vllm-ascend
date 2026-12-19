@@ -20,6 +20,7 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
     AscendOffloadingConnectorWorker,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_npu_worker_routes_store_and_load_by_direction() -> None:
@@ -326,7 +327,7 @@ def test_upstream_compatible_layout_uses_upstream_canonicalization(
         head_size=3,
         dtype=torch.bfloat16,
     )
-    worker, _ = _make_layout_worker(
+    worker, captured = _make_layout_worker(
         SimpleNamespace(
             num_blocks=4,
             kv_cache_groups=[SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)],
@@ -351,7 +352,13 @@ def test_upstream_compatible_layout_uses_upstream_canonicalization(
 
     worker.register_kv_caches(caches)
 
-    assert calls == [caches]
+    if vllm_version_is("0.35.0"):
+        assert calls == [caches]
+    else:
+        assert calls == []
+        assert len(captured) == 1
+        canonical = captured[0]
+        assert canonical.tensors[0].tensor.shape == (4, spec.page_size_bytes)
 
 
 def test_split_attention_cache_is_zero_copy(

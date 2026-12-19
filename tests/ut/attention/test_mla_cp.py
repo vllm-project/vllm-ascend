@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, assignment, attr-defined, method-assign, misc"
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
@@ -8,7 +9,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -29,6 +29,12 @@ from vllm_ascend.attention.mla_v1 import (
     DecodeMLAPreprocessResult,
 )
 from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu import cp_utils  # type: ignore[import-not-found]
 
 
 def test_mla_dcp_extends_v1_backend() -> None:
@@ -63,11 +69,12 @@ def test_mla_dcp_passes_runner_v2_cp_compatibility(dcp_size) -> None:
         ),
         speculative_config=None,
     )
-    with patch(
-        "vllm.v1.worker.cp_utils.get_layers_from_vllm_config",
+    with patch.object(
+        cp_utils,
+        "get_layers_from_vllm_config",
         return_value={"attention": SimpleNamespace(impl=impl)},
     ):
-        check_attention_cp_compatibility(config)
+        cp_utils.check_attention_cp_compatibility(config)
 
 
 @pytest.mark.parametrize("num_decodes", [1, 2], ids=["v1-padding", "v2-empty-row"])

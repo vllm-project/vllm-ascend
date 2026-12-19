@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, call-arg"
 # SPDX-License-Identifier: Apache-2.0
 
 import math
@@ -304,8 +305,8 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
     assert full_mgr.cache_hit_alignment_tokens == scheduler_size
     assert tail_mgr.cache_hit_alignment_tokens == scheduler_size
     assert tail_mgr.req_to_blocks["old"][0].block_hash is None
-    full_mgr.free("old")
-    tail_mgr.free("old")
+    full_mgr.block_pool.free_blocks(reversed(full_mgr.pop_blocks_for_free("old")))
+    tail_mgr.block_pool.free_blocks(reversed(tail_mgr.pop_blocks_for_free("old")))
     result = coordinator.find_longest_cache_hit(hashes, 64)
     assert result[1] == 64
     assert len(result[0]) == 2
@@ -313,7 +314,7 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
     assert result[0][1] == []
     tail_mgr.allocate_external_computed_blocks("new", 64, 0)
     assert len(tail_mgr.req_to_blocks["new"]) == 1
-    tail_mgr.free("new")
+    tail_mgr.block_pool.free_blocks(reversed(tail_mgr.pop_blocks_for_free("new")))
 
 
 def _make_kv_cache_tensor(size: int, layer_names: list[str]) -> KVCacheTensor:

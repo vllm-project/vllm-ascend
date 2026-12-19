@@ -365,18 +365,19 @@
 #
 #   3. `vllm.model_executor.models.config.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
 #    Why:
-#       Upstream rejects every Qwen4Exp speculative method except native MTP
-#       and n-gram, before the Ascend DFlash2 drafter can be initialized.
+#       On v0.35.0 upstream rejects every Qwen4Exp speculative method except
+#       native MTP and n-gram, before the Ascend DFlash2 drafter can be
+#       initialized. Main already permits DFlash/DSpark/extract_hidden_states
+#       for out-of-tree platforms (which includes Ascend).
 #    How:
-#       Suppress only that exact rejection for a DFlash2DraftModel draft using
-#       the dflash method. Other drafts and all other validation errors retain
-#       upstream behavior.
+#       On v0.35.0 suppress only that exact rejection for a DFlash2DraftModel
+#       draft using the dflash method; other drafts and validation errors keep
+#       upstream behavior. On main delegate directly to upstream.
 #    Related PR (if no, explain why):
-#       No upstream PR currently exposes a backend-specific speculative-method
-#       extension point for Qwen4Exp.
+#       Upstream added out-of-tree auxiliary speculative decoding support for
+#       Qwen4Exp, so the main-lane guard is no longer needed.
 #    Future Plan:
-#       Remove this guard once upstream permits backend-registered DFlash2
-#       drafts for Qwen4Exp.
+#       Remove this guard once v0.35.0 support ends.
 #
 # ** 22. File: platform/patch_torch_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -459,7 +459,9 @@ class TestDSAMetadataBuilders(TestCase):
                         builder._build_local_common_attn_metadata = Mock(return_value=self.common.replace(causal=True))
                         result = builder.build(
                             0,
-                            self.common.replace(causal=True).replace(pcp_context=context, pcp_cache_group_idx=group),
+                            self.common.replace(causal=True).replace(
+                                pcp_context=context, pcp_cache_group_idx=group, pcp_partitioned=True
+                            ),
                             num_actual_reqs=1,
                             common_ratio_to_sas_metadata=shared,
                         )
@@ -516,7 +518,7 @@ class TestDSAMetadataBuilders(TestCase):
             for index, builder in enumerate(builders):
                 builder.build(
                     0,
-                    self.common.replace(pcp_context=context, pcp_cache_group_idx=index),
+                    self.common.replace(pcp_context=context, pcp_cache_group_idx=index, pcp_partitioned=True),
                     num_actual_reqs=1,
                     common_ratio_to_sas_metadata=shared,
                 )
@@ -561,7 +563,7 @@ class TestDSAMetadataBuilders(TestCase):
             results.append(
                 builder.build(
                     0,
-                    self.common.replace(pcp_context=context, pcp_cache_group_idx=group),
+                    self.common.replace(pcp_context=context, pcp_cache_group_idx=group, pcp_partitioned=True),
                     num_actual_reqs=1,
                     common_ratio_to_sas_metadata=shared,
                     full_graph_mode=True,
@@ -598,7 +600,7 @@ class TestDSAMetadataBuilders(TestCase):
         shared: dict[Any, Any] = {}
         result = builder.build(
             0,
-            self.common.replace(pcp_context=context, pcp_cache_group_idx=0),
+            self.common.replace(pcp_context=context, pcp_cache_group_idx=0, pcp_partitioned=True),
             num_actual_reqs=0,
             common_ratio_to_sas_metadata=shared,
         )
@@ -636,7 +638,7 @@ class TestDSAMetadataBuilders(TestCase):
                 builder._build_local_dsa_metadata = Mock(side_effect=build_local)
                 builder.build(
                     0,
-                    self.common.replace(pcp_context=context, pcp_cache_group_idx=index),
+                    self.common.replace(pcp_context=context, pcp_cache_group_idx=index, pcp_partitioned=True),
                     num_actual_reqs=1,
                     common_ratio_to_sas_metadata=shared,
                 )

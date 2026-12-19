@@ -21,6 +21,7 @@ import vllm_ascend.distributed.ec_transfer.ec_connector.cpu.worker as worker_mod
 from vllm_ascend.distributed.ec_transfer.ec_connector.cpu.worker import (
     AscendECCPUWorker,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 class FakeStream:
@@ -124,6 +125,9 @@ def make_worker():
     worker._buf_pool = DescriptorBufferPool()
     worker._event_pool = []
     worker._mmap_pinned = True
+    if not vllm_version_is("0.35.0"):
+        worker._stats = upstream_worker_mod.ECCPUConnectorStats()
+        worker._encoder_events = deque()
     return worker
 
 
@@ -291,7 +295,18 @@ def test_upstream_completion_recycles_npu_transfer_resources():
         ]
     )
 
-    completed = worker._collect_finished(inflight, "save")
+    if vllm_version_is("0.35.0"):
+        completed = worker._collect_finished(inflight, "save")
+    else:
+        completed = worker._collect_finished(
+            inflight,
+            "save",
+            (
+                upstream_worker_mod.ECCPUMetricName.SAVE_BYTES,
+                upstream_worker_mod.ECCPUMetricName.SAVE_TIME,
+                upstream_worker_mod.ECCPUMetricName.SAVE_SIZE,
+            ),
+        )
 
     assert completed == ["hash"]
     assert inflight == deque()

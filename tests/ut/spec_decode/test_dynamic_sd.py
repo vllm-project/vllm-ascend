@@ -3,7 +3,13 @@
 """Regression tests for the dynamic speculative-decoding schedule helpers."""
 
 import pytest
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    import vllm.v1.spec_decode.dynamic.utils as _dynamic_sd_utils  # type: ignore[import-not-found]
+else:
+    import vllm.config.speculative as _dynamic_sd_utils
 
 
 def _make_lookup(
@@ -11,7 +17,7 @@ def _make_lookup(
     vllm_max_batch_size: int = 256,
     vllm_num_speculative_tokens: int = 3,
 ) -> list[int]:
-    return build_dynamic_sd_schedule_lookup(
+    return _dynamic_sd_utils.build_dynamic_sd_schedule_lookup(
         num_speculative_tokens_per_batch_size=num_speculative_tokens_per_batch_size,
         vllm_max_batch_size=vllm_max_batch_size,
         vllm_num_speculative_tokens=vllm_num_speculative_tokens,
@@ -77,7 +83,7 @@ def test_dynamic_sd_schedule_rejects_malformed_entry() -> None:
 
 def test_dynamic_sd_schedule_is_required() -> None:
     with pytest.raises(ValueError, match="is required"):
-        build_dynamic_sd_schedule_lookup(
+        _dynamic_sd_utils.build_dynamic_sd_schedule_lookup(
             num_speculative_tokens_per_batch_size=None,
             vllm_max_batch_size=256,
             vllm_num_speculative_tokens=5,

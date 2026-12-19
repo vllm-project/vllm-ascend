@@ -1,3 +1,4 @@
+# mypy: disable-error-code="assignment, method-assign"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
@@ -16,6 +17,7 @@ from vllm_ascend.attention.context_parallel import dsa_v41_cp
 from vllm_ascend.models.deepseek_v41 import cache_config, input_projections, model
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("use_flashmla", [False, True])
@@ -210,7 +212,11 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
     monkeypatch, backend, pcp, dcp, role, impl_cls, swa_bytes, long_bytes
 ):
     from vllm.config import KVTransferConfig
-    from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
+    else:
+        from vllm.v1.worker.gpu import cp_utils  # type: ignore[import-not-found]
 
     from vllm_ascend.models.layer.attention import layer as dsa_layer
     from vllm_ascend.ops import dsa
@@ -315,7 +321,7 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
     assert layer.dsa_attn.dsa_attn.impl is projector
     if pcp > 1 and dcp > 1 and role == "kv_producer":
         assert f"{prefix}.attn" not in context
-        check_attention_cp_compatibility(vllm_config)
+        cp_utils.check_attention_cp_compatibility(vllm_config)
     else:
         assert context[f"{prefix}.attn"] is layer.dsa_attn.dsa_attn
     assert type(layer.v41_impl) is impl_cls

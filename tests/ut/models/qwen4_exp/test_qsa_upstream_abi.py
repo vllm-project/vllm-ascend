@@ -11,7 +11,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.attention.ops import metadata as upstream_metadata_ops
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
-from vllm.v1.worker import cp_utils
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
@@ -19,10 +18,16 @@ from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, model_state, qsa
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu import cp_utils  # type: ignore[import-not-found]
 
 
 @pytest.fixture(autouse=True)
@@ -51,14 +56,14 @@ def test_indexer_accepts_main_packed_inputs_without_fused_preparation() -> None:
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(layer)
     metadata = SimpleNamespace(num_actual_tokens=2)
-    layer._metadata = Mock(return_value=(metadata, metadata))
+    layer._metadata = Mock(return_value=(metadata, metadata))  # type: ignore[method-assign]
     layer.skip_topk = False
     query = torch.empty((2, 4, 128))
     keys = torch.empty((2, 1, 128))
-    layer.project_qk = Mock(return_value=(query, keys))
-    layer._update_and_compress = Mock()
+    layer.project_qk = Mock(return_value=(query, keys))  # type: ignore[method-assign]
+    layer._update_and_compress = Mock()  # type: ignore[method-assign]
     selected = torch.zeros((2, 3), dtype=torch.int32)
-    layer._select = Mock(return_value=selected)
+    layer._select = Mock(return_value=selected)  # type: ignore[method-assign]
     # Deterministic input: assert_close treats NaN as unequal to itself, so
     # uninitialized memory would make the slice comparison below flaky.
     hidden_states = torch.arange(32, dtype=torch.float32).reshape(4, 8)
@@ -129,7 +134,7 @@ def test_main_falls_back_when_fused_projection_abi_is_not_satisfied(monkeypatch)
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "model.layers.0.self_attn.attn"
-    layer._main_fused_norm_rope_eligible = Mock(return_value=False)
+    layer._main_fused_norm_rope_eligible = Mock(return_value=False)  # type: ignore[method-assign]
     qkv = torch.empty((2, 8))
     positions = torch.arange(2)
 
@@ -143,7 +148,7 @@ def test_indexer_query_falls_back_when_fused_abi_is_not_satisfied(monkeypatch) -
     layer.index_n_heads, layer.index_head_dim, layer.index_kv_heads = 2, 4, 1
     projected = torch.arange(24, dtype=torch.float32).reshape(2, 12)
     layer.index_qk_proj = Mock(return_value=(projected, None))
-    layer._fused_norm_rope_eligible = Mock(return_value=False)
+    layer._fused_norm_rope_eligible = Mock(return_value=False)  # type: ignore[method-assign]
     layer.q_layernorm, layer.rotary_emb = object(), object()
     layer.indexer_dtype = projected.dtype
     norm = Mock(side_effect=lambda _norm, rows: rows + 1)
@@ -172,7 +177,7 @@ def test_indexer_compressed_key_falls_back_when_fused_abi_is_not_satisfied(monke
     torch.nn.Module.__init__(layer)
     layer.index_head_dim = 4
     layer.rotary_emb = SimpleNamespace(mrope_section=[1, 1, 0])
-    layer._fused_norm_rope_eligible = Mock(return_value=False)
+    layer._fused_norm_rope_eligible = Mock(return_value=False)  # type: ignore[method-assign]
     pooled = torch.empty((2, 4))
     first_positions = torch.arange(6).reshape(2, 3)
 
@@ -273,7 +278,7 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_m
         gate_out.copy_(projected_gate.view_as(gate_out))
         return projected_q, projected_k, projected_v, gate_out
 
-    layer._project_qkv_gate = Mock(side_effect=project_into_gate)
+    layer._project_qkv_gate = Mock(side_effect=project_into_gate)  # type: ignore[method-assign]
 
     hidden_states = torch.empty((2, 8))
     positions = torch.arange(2)
@@ -335,23 +340,23 @@ def test_pcp_row_map_keeps_full_graph_padding_slots_as_destinations(monkeypatch)
 
     rows, source_row_map = qsa._gather_pcp_cache_rows_for_store(
         local_rows,
-        context,
+        context,  # type: ignore[arg-type]
         6,
         allow_source_row_map=True,
     )
 
     assert rows is gathered_rows
-    assert source_row_map.data_ptr() == restore_idx.data_ptr()
+    assert source_row_map.data_ptr() == restore_idx.data_ptr()  # type: ignore[union-attr]
     torch.testing.assert_close(source_row_map, restore_idx)
-    assert source_row_map.shape == (6,)
-    torch.testing.assert_close(source_row_map[-2:], torch.zeros(2, dtype=torch.int64))
+    assert source_row_map.shape == (6,)  # type: ignore[union-attr]
+    torch.testing.assert_close(source_row_map[-2:], torch.zeros(2, dtype=torch.int64))  # type: ignore[index]
 
     slots = torch.tensor([40, 41, 42, 43, -1, -1])
     stores = Mock()
     monkeypatch.setattr(qsa, "_store_qsa_cache_rows", stores)
     key_cache, value_cache = torch.empty(1, 128, 1, 1), torch.empty(1, 128, 1, 1)
     qsa.AscendQSAImpl.do_kv_cache_update(
-        object(),
+        object(),  # type: ignore[arg-type]
         object(),
         rows,
         rows + 100,
@@ -413,12 +418,12 @@ def test_pcp_indexer_compresses_complete_groups_across_ranks(monkeypatch, hotpat
     torch.nn.Module.__init__(indexer)
     indexer.compress_ratio = 4
     indexer.skip_topk = skip_topk
-    indexer._fused_norm_rope_eligible = Mock(return_value=False)
+    indexer._fused_norm_rope_eligible = Mock(return_value=False)  # type: ignore[method-assign]
     indexer._fused_compression_eligible = Mock(return_value=False)
     indexer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: torch.empty(1))
     indexer.raw_key_cache = SimpleNamespace(key_cache=torch.empty(1), rope_position_cache=None)
     indexer.compressed_key_cache = SimpleNamespace(kv_cache=torch.empty(1))
-    indexer.normalize_compressed_keys = lambda keys, positions: keys
+    indexer.normalize_compressed_keys = lambda keys, positions: keys  # type: ignore[assignment, method-assign]
     global_keys = torch.tensor([10, 11, 12, 13]).view(4, 1, 1)
     raw_write = SimpleNamespace(
         num_actual_tokens=4,
@@ -474,13 +479,13 @@ def test_pcp_indexer_row_map_keeps_raw_key_and_position_slots_logical(monkeypatc
     torch.nn.Module.__init__(indexer)
     indexer.compress_ratio = 4
     indexer.skip_topk = False
-    indexer._fused_norm_rope_eligible = Mock(return_value=False)
+    indexer._fused_norm_rope_eligible = Mock(return_value=False)  # type: ignore[method-assign]
     indexer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: torch.empty(1))
     raw_cache = torch.empty(1)
     position_cache = torch.empty(1)
     indexer.raw_key_cache = SimpleNamespace(key_cache=raw_cache, rope_position_cache=position_cache)
     indexer.compressed_key_cache = SimpleNamespace(kv_cache=torch.empty(1))
-    indexer.normalize_compressed_keys = lambda keys, positions: keys
+    indexer.normalize_compressed_keys = lambda keys, positions: keys  # type: ignore[assignment, method-assign]
     local_keys = torch.tensor([10, 13, 10]).view(3, 1, 1)
     local_positions = torch.tensor([[0, 3, 0], [10, 13, 10], [20, 23, 20]])
     gathered_keys = torch.tensor([10, 13, 10, 11, 12, 10]).view(6, 1, 1)
@@ -586,8 +591,9 @@ def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch, non_
         max_seq_len=5,
         block_table_tensor=table,
         slot_mapping=torch.arange(2),
-        pcp_context=context,
+        pcp_context=context,  # type: ignore[arg-type]
         pcp_cache_group_idx=0,
+        pcp_partitioned=True,
     )
     local_mapping = torch.zeros(2, dtype=torch.int32)
     common._token_to_req_indices_cache = local_mapping
@@ -660,6 +666,7 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     common.block_table_tensor.zero_()
     common.slot_mapping = slots[indices]
     common.pcp_cache_group_idx = 0
+    common.pcp_partitioned = True
     common.pcp_context = AscendPCPAttentionContext(
         global_batch=batch,
         global_block_tables=(common.block_table_tensor[:1],),
@@ -913,6 +920,7 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
             is_prefilling=torch.zeros(2, dtype=torch.bool),
             kv_cache_config=cache_config,
             pcp_context=context,
+            pcp_partitioned=True,
             full_graph_mode=not capture,
             for_cudagraph_capture=capture,
         )
@@ -947,10 +955,10 @@ def test_pcp_indexer_projects_padding_for_collective_but_selects_only_live_queri
     torch.nn.Module.__init__(indexer)
     indexer.skip_topk = False
     raw = SimpleNamespace(num_actual_tokens=num_local_tokens, pcp_context=object())
-    indexer._metadata = lambda: (raw, raw)
-    indexer.project_qk = lambda hidden, positions: (hidden, hidden)
-    indexer._update_and_compress = Mock()
-    indexer._select = lambda query, metadata, out, **kwargs: query
+    indexer._metadata = lambda: (raw, raw)  # type: ignore[method-assign]
+    indexer.project_qk = lambda hidden, positions: (hidden, hidden)  # type: ignore[assignment, method-assign]
+    indexer._update_and_compress = Mock()  # type: ignore[method-assign]
+    indexer._select = lambda query, metadata, out, **kwargs: query  # type: ignore[method-assign]
     hidden = torch.arange(3).view(3, 1)
     positions = torch.arange(3)
 
@@ -987,7 +995,13 @@ def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch, is_hnd:
 
     monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", store)
     qsa.AscendQSAImpl.do_kv_cache_update(
-        object(), object(), rows, rows + 100, (key_cache, value_cache), slots, source_row_map=source_row_map
+        object(),  # type: ignore[arg-type]
+        object(),
+        rows,
+        rows + 100,
+        (key_cache, value_cache),
+        slots,
+        source_row_map=source_row_map,
     )
 
     expected = rows[2 if mapped else 0]
@@ -1148,7 +1162,11 @@ def test_main_fused_norm_rope_requires_contiguous_qkv(monkeypatch, layout, bundl
     else:
         qkv = torch.empty((2, width), dtype=torch.bfloat16)
 
-    eligible = qsa.AscendQwen4ExpQSAAttention._main_fused_norm_rope_eligible(layer, qkv, torch.arange(2))
+    eligible = qsa.AscendQwen4ExpQSAAttention._main_fused_norm_rope_eligible(  # type: ignore[arg-type]
+        layer,  # type: ignore[arg-type]
+        qkv,
+        torch.arange(2),
+    )
     assert eligible == (layout == "contiguous")
 
 
@@ -1223,12 +1241,12 @@ def test_indexer_preprojected_rows_match_live_selection_capacity(live, padded, p
     if pcp_active:
         raw.pcp_context = object()
     compressed = SimpleNamespace()
-    indexer._metadata = Mock(return_value=(raw, compressed))
+    indexer._metadata = Mock(return_value=(raw, compressed))  # type: ignore[method-assign]
     indexer.skip_topk = False
-    indexer.project_qk = Mock(side_effect=AssertionError("Must reuse fused projection"))
-    indexer._update_and_compress = Mock()
+    indexer.project_qk = Mock(side_effect=AssertionError("Must reuse fused projection"))  # type: ignore[method-assign]
+    indexer._update_and_compress = Mock()  # type: ignore[method-assign]
     output = torch.empty(live, 515, dtype=torch.int32)
-    indexer._select = Mock(return_value=output)
+    indexer._select = Mock(return_value=output)  # type: ignore[method-assign]
     query = torch.randn(padded, 4, 128)
     key = torch.randn(padded, 1, 128)
     positions = torch.arange(padded).repeat(3, 1)

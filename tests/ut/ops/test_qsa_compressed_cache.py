@@ -38,6 +38,7 @@ def test_segmented_source_rows_and_short_vectors(packed):
     namespace: dict[str, Any] = {
         "torch": torch,
         "HAS_TRITON": True,
+        "vllm_version_is": lambda _version: False,
         "_compress_qsa_groups_norm_mrope_store_segments_kernel": kernel,
     }
     exec(compile(tree, "<segmented-wrapper>", "exec"), namespace)

@@ -57,7 +57,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         patch("vllm_ascend.worker.worker.freeze_gc_heap", side_effect=lambda: events.append(("freeze_gc",))),
     ):
         profile.return_value.supports.return_value = False
-        NPUWorker.compile_or_warm_up_model(worker)
+        NPUWorker.compile_or_warm_up_model(worker)  # type: ignore[arg-type]
     expected = [("dummy", 4), ("dummy", 2), ("kernels",)]
     if not enforce_eager:
         expected.append(("capture",))
@@ -90,7 +90,7 @@ def test_triton_warmup_failure_prevents_capture():
         patch("vllm_ascend.worker.worker.freeze_gc_heap") as freeze_gc_heap,
         pytest.raises(RuntimeError, match="KDA compilation failed"),
     ):
-        NPUWorker.compile_or_warm_up_model(worker)
+        NPUWorker.compile_or_warm_up_model(worker)  # type: ignore[arg-type]
     assert worker.model_runner._dummy_run.call_args_list == [call(4), call(2)]
     worker.model_runner.capture_model.assert_not_called()
     freeze_gc_heap.assert_not_called()
@@ -110,7 +110,7 @@ class TestNPUWorkerV2(TestBase):
         from vllm_ascend.worker.worker import NPUWorker
 
         with patch.object(NPUWorker, "__init__", lambda self, **kwargs: None):
-            worker = NPUWorker()
+            worker = NPUWorker()  # type: ignore[call-arg]
             manager = MagicMock()
             manager.is_captured.return_value = True
             manager.get_cumulative_stats.return_value = {
@@ -146,7 +146,7 @@ class TestNPUWorkerV2(TestBase):
         from vllm_ascend.worker.worker import NPUWorker
 
         with patch.object(NPUWorker, "__init__", lambda self, **kwargs: None):
-            worker = NPUWorker()
+            worker = NPUWorker()  # type: ignore[call-arg]
         worker._static_kernel_runtime_initialized = False
         worker.model_runner = MagicMock()
         worker.vllm_config = MagicMock()
@@ -196,7 +196,7 @@ class TestNPUWorkerV2(TestBase):
                 side_effect=make_runner,
             ) as mm_encoder_runner,
         ):
-            worker = NPUWorker()
+            worker = NPUWorker()  # type: ignore[call-arg]
             worker.vllm_config = SimpleNamespace(is_mm_encoder_only=True)
             worker.rank = 1
 
@@ -276,7 +276,7 @@ class TestNPUWorkerV2(TestBase):
         mock_get_ascend_config.return_value = mock_ascend_config
 
         with patch.object(NPUWorker, "__init__", lambda self, **kwargs: None):
-            worker = NPUWorker()
+            worker = NPUWorker()  # type: ignore[call-arg]
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.parallel_config = MagicMock()
@@ -321,7 +321,7 @@ class TestNPUWorkerV2(TestBase):
         mock_get_pp_group.return_value.is_first_rank = True
 
         with patch.object(NPUWorker, "__init__", lambda self, **kwargs: None):
-            worker = NPUWorker()
+            worker = NPUWorker()  # type: ignore[call-arg]
             worker.model_runner = MagicMock()
             worker.model_runner.is_pooling_model = True
             worker.vllm_config = MagicMock()
@@ -367,7 +367,7 @@ class TestNPUWorkerV2(TestBase):
         profile = stack.enter_context(patch("vllm_ascend.worker.worker.get_current_hardware_profile"))
         stack.enter_context(patch("vllm_ascend.worker.worker.set_random_seed"))
         profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-        worker = NPUWorker()
+        worker = NPUWorker()  # type: ignore[call-arg]
         worker.model_runner = MagicMock()
         worker.model_runner.supports_v2_triton_warmup.return_value = False
         worker.model_runner._finegrained_tp_requires_graph = finegrained_graph
@@ -424,7 +424,7 @@ class TestNPUWorkerV2(TestBase):
             patch.object(torch.npu, "empty_cache"),
         ):
             profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-            worker = NPUWorker()
+            worker = NPUWorker()  # type: ignore[call-arg]
             worker.model_runner = MagicMock()
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
@@ -477,7 +477,7 @@ class TestNPUWorkerV2(TestBase):
             patch("vllm_ascend.worker.worker.set_random_seed"),
         ):
             profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-            worker = NPUWorker()
+            worker = NPUWorker()  # type: ignore[call-arg]
             # Shaped like the upstream MMEncoderModelRunner: no warmup capability.
             worker.model_runner = SimpleNamespace(
                 _dummy_run=lambda size: None,
@@ -533,7 +533,7 @@ class TestNPUWorkerV2(TestBase):
             patch.object(torch.npu, "empty_cache"),
         ):
             profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-            worker = NPUWorker()
+            worker = NPUWorker()  # type: ignore[call-arg]
             worker.model_runner = MagicMock()
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
@@ -597,7 +597,7 @@ class TestNPUWorkerV2(TestBase):
             patch.object(torch.npu, "empty_cache") as mock_empty_cache,
         ):
             profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-            worker = NPUWorker()
+            worker = NPUWorker()  # type: ignore[call-arg]
             worker.model_runner = MagicMock()
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
@@ -653,7 +653,7 @@ class TestNPUWorkerV2(TestBase):
             patch.object(torch.npu, "empty_cache"),
         ):
             profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-            worker = NPUWorker()
+            worker = NPUWorker()  # type: ignore[call-arg]
             worker.model_runner = MagicMock()
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
@@ -710,6 +710,8 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         draft = torch.nn.Linear(2, 2)
         worker.weight_transfer_engine = MagicMock(supports_draft_weight_update=True)
         worker._weight_update_active = False
+        worker._staging_executor = None
+        worker._staging_future = None
         worker._weight_update_is_draft = False
         worker._incomplete_weight_updates = set()
         worker._kv_cache_reclaimable = False
@@ -879,13 +881,15 @@ def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_tran
             KVTransferConfig(kv_connector="MooncakeConnector", kv_role="kv_both") if with_kv_transfer else None
         ),
     )
-    worker.get_kv_cache_spec = MagicMock(
+    worker.get_kv_cache_spec = MagicMock(  # type: ignore[method-assign]
         return_value={
             "compressed_attn": compressed_spec,
             "linear_attn": mamba_spec,
         }
     )
-    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
+    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(  # type: ignore[method-assign]
+        worker.get_kv_cache_spec()
+    )
     for use_sparse in (False, True):
         worker.model_runner = SimpleNamespace(
             supports_standardized_shared_kv_backing=True,

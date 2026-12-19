@@ -1,8 +1,13 @@
 import torch
 import torch_npu
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    import vllm.v1.sample.ops.topk_topp_sampler as _topk_topp_sampler  # type: ignore[import-not-found]
+else:
+    import vllm.v1.worker.gpu.sample.topk_topp_sampler as _topk_topp_sampler  # type: ignore[import-not-found]
 
 _USE_NPU_TOP_K_TOP_P = get_current_hardware_profile().supports(HardwareCapability.NPU_TOP_K_TOP_P)
 
@@ -30,7 +35,7 @@ def _apply_top_k_top_p_pytorch(
     has_topp_only_rows: bool = True,
 ) -> torch.Tensor:
     """Adapt the upstream reference implementation to the extra top-p flag."""
-    return apply_top_k_top_p_pytorch(logits, k=k, p=p)
+    return _topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k=k, p=p)
 
 
 def apply_top_k_top_p(
@@ -74,7 +79,7 @@ def apply_top_k_top_p(
         input_neginf = torch.isneginf(logits)
         sentinel = torch.finfo(logits.dtype).min
         sanitized = torch.where(input_neginf, sentinel, logits)
-        out = apply_top_k_top_p_pytorch(sanitized, k=k, p=p)
+        out = _topk_topp_sampler.apply_top_k_top_p_pytorch(sanitized, k=k, p=p)
         masked = torch.isneginf(out)
         out = torch.where(masked, mask_value, out)
         return torch.where(input_neginf & ~masked, float("-inf"), out)

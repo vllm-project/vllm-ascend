@@ -67,6 +67,7 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
+    vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
@@ -892,7 +893,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
                 return finish
 
-        gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
+        if vllm_version_is("0.35.0"):
+            gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
+        elif slot_mapping.shape[0] <= local_rows:
+            gathered_tensors = tuple(tensor[:num_replicated_tokens] for tensor in tensors)
+            slot_mapping = slot_mapping[:num_replicated_tokens]
+        else:
+            gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
         if self.enable_sparse_li_c4:
             gathered_tensors = tuple(tensor.view(dtype) for tensor, dtype in zip(gathered_tensors, tensor_dtypes))
         k_li = gathered_tensors[0]
