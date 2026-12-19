@@ -210,8 +210,10 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertIs(weight_views[-1], list_layer.w2_scale_bias_list)
 
         compact = self.build_layer()
-        compact._cross_layer_padding = 2
-        compact._static_logical_to_local_slot = {i: i for i in range(self.experts - 2)}
+        compact.routed_experts = SimpleNamespace(
+            _cross_layer_padding=2,
+            _static_logical_to_local_slot={i: i for i in range(self.experts - 2)},
+        )
         self.quant_method.process_weights_after_loading(compact)
         for view, original in zip(self.quant_method.get_eplb_weight_views(compact), weight_views):
             self.assertEqual(len(view), self.experts)

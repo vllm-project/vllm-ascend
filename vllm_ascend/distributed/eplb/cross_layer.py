@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-"""Opt-in cross-layer EPLB for V2 eager models."""
+"""Opt-in cross-layer EPLB for V2 eager execution and full decode graphs."""
 
 from typing import Any
 
@@ -31,7 +31,11 @@ class CrossLayerEplbState(AscendEplbState):
         """Collect the STAIR window on the same slots used for loading."""
         if self._online is not None:
             raise RuntimeError("Cross-layer EPLB is already active")
-        (model_state,) = self.model_states.values()
+        if len(self.model_states) != 1:
+            raise ValueError("Cross-layer EPLB requires exactly one target model")
+        # Load statistics use the registered model's config hash as their key.
+        self._target_key = next(iter(self.model_states))
+        model_state = self.model_states[self._target_key]
         group = get_eplb_group()
         if group.world_size != get_ep_group().world_size or group.rank_in_group != get_ep_group().rank_in_group:
             raise ValueError("Online EPLB requires identical EP and EPLB rank order")
@@ -65,8 +69,8 @@ class CrossLayerEplbState(AscendEplbState):
             return None
         if self._has_global_fresh_recorded_load():
             stats = self.collect_global_load_stats()
-            if stats is not None:
-                (sample,) = stats.values()
+            sample = stats.get(self._target_key) if stats is not None else None
+            if sample is not None:
                 self._online.rebalance(sample.values)
                 self._discard_samples_from_old_mapping()
             self._has_fresh_recorded_load = False

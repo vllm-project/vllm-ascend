@@ -11,6 +11,7 @@ import torch.nn as nn
 import vllm.distributed.eplb.eplb_state as upstream_eplb_state
 
 from vllm_ascend.ascend_config import EplbConfig
+from vllm_ascend.distributed.eplb.cross_layer import CrossLayerEplbState
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.distributed.eplb.placement import (
     ACTIVE_STATIC_CONTROLLER,
@@ -334,6 +335,7 @@ def test_cross_layer_collects_on_primary_slots():
         ctrl.bind_model_for_static_load(model, cfg, target)
         assert ctrl.maybe_register_model(model, target)
         ctrl.maybe_start_async_loop(True)
+        assert isinstance(ctrl.state, CrossLayerEplbState)
         assert not ctrl.state.is_async
         primary = [0, 1, -1, 2, 3, -1]
         expected = [primary, primary]
@@ -352,6 +354,22 @@ def test_cross_layer_collects_on_primary_slots():
         replicas.return_value.rebalance.assert_called_once()
         counts = replicas.return_value.rebalance.call_args.args[0].sum(dim=0)
         assert counts.tolist() == [[4, 8, 0, 0], [4, 8, 0, 0]]
+
+        # A missing target must never cause another model's histogram to be used.
+        key = next(iter(ctrl.state.model_states))
+        sample = SimpleNamespace(values=counts.unsqueeze(0))
+        other = SimpleNamespace(values=torch.zeros_like(sample.values))
+        replicas.return_value.rebalance.reset_mock()
+        with (
+            patch.object(ctrl.state, "_has_global_fresh_recorded_load", return_value=True),
+            patch.object(
+                ctrl.state, "collect_global_load_stats", side_effect=[{"other": other}, {"other": other, key: sample}]
+            ),
+        ):
+            ctrl.state.rearrange()
+            replicas.return_value.rebalance.assert_not_called()
+            ctrl.state.rearrange()
+            replicas.return_value.rebalance.assert_called_once_with(sample.values)
 
 
 def test_unsupported_cross_layer_model_releases_binding():

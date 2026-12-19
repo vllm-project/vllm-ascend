@@ -134,7 +134,7 @@ def test_cold_online_layout_has_no_active_redundancy(ep):
     slots = np.asarray(online.initial_online_layout(40, 384, ep)).reshape(40, ep, -1)
     assert np.all(slots[:, :, -1] == -1)
     assert np.all(slots[:, :, :-1].reshape(40, 384) == np.arange(384))
-    counts = np.ones((40, 384), dtype=np.int64)
+    counts: np.ndarray = np.ones((40, 384), dtype=np.int64)
     counts[5, 0] = 10000
     move = choose_move(slots, counts)
     assert move is not None and move.layer == 5 and move.donor == -1 and move.expert == 0
@@ -261,7 +261,7 @@ def test_gloo_staging_reuse_and_cancel(monkeypatch):
 
 def test_first_window_fills_disjoint_ranks_and_layers():
     table = np.asarray(online.initial_online_layout(4, 16, 8)).reshape(4, 8, 3)
-    counts = np.ones((4, 16), dtype=np.int64)
+    counts: np.ndarray = np.ones((4, 16), dtype=np.int64)
     for layer in range(4):
         counts[layer, layer * 4] = 100 + layer
     moves = online.initial_moves(table, counts)
