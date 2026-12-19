@@ -46,6 +46,7 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
         ascend_config.return_value.msmonitor_use_daemon = False
         pp_group.return_value.is_first_rank = False
         pp_group.return_value.is_last_rank = False
+        tp_group.return_value.world_size = 1
         pp_group.return_value.irecv_tensor_dict.return_value = ({"hidden_states": torch.ones(2, 4)}, [], [])
         for sp_enabled in (False, True):
             for forward_pass in (False, True):
@@ -67,19 +68,25 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                     worker.model_runner.intermediate_tensors = output
                     worker.model_runner.pp_handler.sequence_parallel = frozenset()
                     worker._pp_recv_specs = worker_module._build_pp_recv_specs(worker.model_runner)
-                    worker.model_runner.execute_model.return_value = output
-                    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=int(forward_pass))
+                    worker._pp_send_specs = worker._pp_recv_specs
+                    worker.model_runner.execute_model_state.input_batch = SimpleNamespace(
+                        num_tokens=2, num_tokens_after_padding=2
+                    )
+                    worker.model_runner.is_pooling_model = False
+                    worker.model_runner.execute_model.return_value = output if forward_pass else None
+                    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=2 if forward_pass else 0)
 
                     self.assertIsNone(worker.execute_model(scheduler_output))
 
                     group = None if sp_enabled else tp_group.return_value
                     if forward_pass:
                         pp_group.return_value.irecv_tensor_dict.assert_called_once_with(all_gather_group=group)
+                        pp_group.return_value.isend_tensor_dict.assert_called_once_with(
+                            output.tensors, all_gather_group=group
+                        )
                     else:
                         pp_group.return_value.irecv_tensor_dict.assert_not_called()
-                    pp_group.return_value.isend_tensor_dict.assert_called_once_with(
-                        output.tensors, all_gather_group=group
-                    )
+                        pp_group.return_value.isend_tensor_dict.assert_not_called()
 
 
 def _attach_sleep_backend(worker) -> None:
@@ -1178,11 +1185,12 @@ class TestNPUWorker(TestBase):
             mock_pp_group.irecv_tensor_dict.return_value = (received.tensors, None, None)
             mock_pp_group.isend_tensor_dict.return_value = []
 
-            # Mock return IntermediateTensors - use real type
-            mock_intermediate_output = MagicMock(spec=IntermediateTensors)
-            mock_intermediate_output.tensors = {"output_tensor": "data"}
-            mock_intermediate_output.kv_connector_output = None  # Set to None to trigger return None
-            worker.model_runner.execute_model.return_value = mock_intermediate_output
+            mock_get_tp_group.return_value.world_size = 1
+            worker._pp_send_specs = worker._pp_recv_specs
+            worker.model_runner.execute_model_state.input_batch = SimpleNamespace(
+                num_tokens=1, num_tokens_after_padding=1
+            )
+            worker.model_runner.execute_model.return_value = received
 
             mock_scheduler_output = MagicMock()
             mock_scheduler_output.total_num_scheduled_tokens = 1
@@ -1258,6 +1266,7 @@ class TestNPUWorker(TestBase):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
+            worker.vllm_config.parallel_config.pipeline_parallel_size = 1
             worker.vllm_config.model_config = MagicMock()
             worker.vllm_config.model_config.enable_sleep_mode = True
             worker.vllm_config.weight_transfer_config = None
@@ -1297,6 +1306,7 @@ class TestNPUWorker(TestBase):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
+            worker.vllm_config.parallel_config.pipeline_parallel_size = 1
             worker.vllm_config.model_config.enable_sleep_mode = False
             worker.vllm_config.weight_transfer_config = None
             worker.worker_sentinel = None

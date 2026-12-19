@@ -168,32 +168,73 @@ def _build_pp_recv_specs(model_runner: Any) -> dict[str, Any] | None:
     )
 
 
-def _check_pp_recv_tensors(
+def _check_pp_tensors(
     tensors: dict[str, torch.Tensor],
     specs: dict[str, Any],
     num_tokens: int,
-    pcp_manager: "AscendPCPManager | None",
-) -> None:
+    *,
+    padded_tokens: int | None = None,
+    pcp_manager: "AscendPCPManager | None" = None,
+) -> int:
+    """Check the local PP payload and return the common SP shard length."""
     pp_transport.check_intermediate_tensors(tensors, specs)
-    # The runner partitions PCP inputs after posting the receive, before this
-    # lazy callback. An empty PCP rank can legitimately receive zero rows.
+    # PCP partitions inputs after posting the receive, before the lazy check.
     if pcp_manager is not None:
         local_batch = pcp_manager._local_batch
         assert local_batch is not None
         num_tokens = local_batch.num_tokens
 
-    # Upstream checks shape[1:] only. A short first dimension can broadcast
-    # one row or leave stale tokens in the persistent buffer. SP shards can
-    # carry extra rows when the previous stage padded to a larger graph.
+    # Every plain tensor is sliced to the logical token count. SP keys share
+    # one shard length, determined by the *sending* stage's graph padding.
+    sp_rows = None
     for key, spec in specs.items():
-        required = num_tokens
-        if getattr(spec, "sequence_parallel", False):
-            required = cdiv(num_tokens, get_tp_group().world_size)
         shape = tensors[key].shape
-        if not shape or shape[0] < required:
+        if not shape:
+            raise RuntimeError(f"PP intermediate tensors: {key} has no token dimension")
+        expected = num_tokens
+        if getattr(spec, "sequence_parallel", False):
+            if sp_rows is None:
+                tp_size = get_tp_group().world_size
+                if padded_tokens is not None:
+                    sp_rows = min(cdiv(padded_tokens, tp_size), num_tokens)
+                else:
+                    # Different stages can replay different graph sizes.
+                    sp_rows = shape[0]
+                    if not cdiv(num_tokens, tp_size) <= sp_rows <= num_tokens:
+                        raise RuntimeError(
+                            f"PP intermediate tensors: invalid {key} shard of {sp_rows} rows for {num_tokens} tokens"
+                        )
+            expected = sp_rows
+        if shape[0] != expected:
+            raise RuntimeError(f"PP intermediate tensors: {key} has {shape[0]} rows, expected {expected}")
+    return sp_rows or 0
+
+
+def _check_pp_send_tensors(
+    tensors: dict[str, torch.Tensor], specs: dict[str, Any], num_tokens: int, padded_tokens: int
+) -> None:
+    """Agree on the transfer before any rank posts a partial or mismatched send."""
+    tp = get_tp_group()
+    error = None
+    try:
+        sp_rows = _check_pp_tensors(tensors, specs, num_tokens, padded_tokens=padded_tokens)
+    except (AttributeError, RuntimeError) as exc:
+        # A malformed payload (including non-tensor values) must still join
+        # the vote so that peers do not enter different collectives.
+        error = exc
+        sp_rows = -1
+
+    if tp.world_size > 1:
+        local = torch.tensor([num_tokens, sp_rows], dtype=torch.int32, device="cpu")
+        rows = torch.empty((tp.world_size, 2), dtype=local.dtype, device="cpu")
+        torch.distributed.all_gather_into_tensor(rows.view(-1), local, group=tp.cpu_group)
+        if error is None and not torch.equal(rows, local.expand_as(rows)):
             raise RuntimeError(
-                f"PP intermediate tensors: {key} has shape {tuple(shape)}, expected at least {required} rows"
+                f"PP intermediate tensors: TP ranks disagree on token and shard counts "
+                f"(-1 indicates a rejected payload): {rows.tolist()}"
             )
+    if error is not None:
+        raise error
 
 
 if TYPE_CHECKING:
@@ -360,6 +401,7 @@ class NPUWorker(GPUWorker):
         self._pp_send_work: list[Handle] = []
         # Expected intermediate-tensor specs for non-first PP ranks, checked on every receive.
         self._pp_recv_specs: dict[str, Any] | None = None
+        self._pp_send_specs: dict[str, Any] | None = None
 
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
@@ -1095,11 +1137,11 @@ class NPUWorker(GPUWorker):
             comm_postprocess = list(comm_postprocess or ())
             comm_postprocess.append(
                 partial(
-                    _check_pp_recv_tensors,
+                    _check_pp_tensors,
                     tensor_dict,
                     self._pp_recv_specs,
                     scheduler_output.total_num_scheduled_tokens,
-                    self.model_runner.pcp_manager,
+                    pcp_manager=self.model_runner.pcp_manager,
                 )
             )
             intermediate_tensors = AsyncIntermediateTensors(
@@ -1124,11 +1166,16 @@ class NPUWorker(GPUWorker):
             all_gather_group = None
         else:
             all_gather_group = get_tp_group()
+        if self._pp_send_specs is None:
+            raise RuntimeError("Missing PP intermediate tensor specs for the next stage")
+        state = self.model_runner.execute_model_state
+        assert state is not None
+        batch = state.input_batch
         tensors = output.tensors
+        _check_pp_send_tensors(tensors, self._pp_send_specs, batch.num_tokens, batch.num_tokens_after_padding)
         if len(tensors) > 1 and all_gather_group is not None and all_gather_group.world_size > 1:
-            # Receivers all-gather in metadata order. Match collective order
-            # across TP ranks even if their models inserted keys differently.
-            tensors = dict(sorted(tensors.items()))
+            # Use the same key order for all TP collectives.
+            tensors = {key: tensors[key] for key in self._pp_send_specs}
         self._pp_send_work = get_pp_group().isend_tensor_dict(
             tensors,
             all_gather_group=all_gather_group,
@@ -1178,6 +1225,18 @@ class NPUWorker(GPUWorker):
                     self.model_runner.load_model()
 
         self._pp_recv_specs = _build_pp_recv_specs(self.model_runner)
+        self._pp_send_specs = None
+        if self.vllm_config.parallel_config.pipeline_parallel_size > 1:
+            # Like upstream NcclTransport, learn the next stage's declarations
+            # once at load time. Relay keys can change at a stage boundary.
+            pp = get_pp_group()
+            specs: list[dict[str, Any] | None] = [None] * pp.world_size
+            torch.distributed.all_gather_object(specs, self._pp_recv_specs, group=pp.cpu_group)
+            if not pp.is_last_rank:
+                downstream = specs[pp.rank_in_group + 1]
+                if downstream is None:
+                    raise RuntimeError("Missing PP intermediate tensor specs for the next stage")
+                self._pp_send_specs = dict(sorted(downstream.items()))
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
