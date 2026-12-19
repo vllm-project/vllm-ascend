@@ -67,6 +67,7 @@ def _indexer_score_topk_int8(
     topk: int,
     region_size: int,
     head_scale: float,
+    is_prefill: bool,
 ) -> torch.Tensor:
     """INT32 dot -> FP32 ReLU/weighted sum -> summary scale -> causal IDs.
 
@@ -119,6 +120,7 @@ def _indexer_score_topk_int8(
     matmul_scale = (
         torch.ones(tile_size, dtype=torch.float32, device=index_q.device) if pages > 0 and columns > 0 else None
     )
+    share_keys = is_prefill and requests == 1
     for query_start in range(0, tokens, _QUERY_CHUNK):
         query_end = min(query_start + _QUERY_CHUNK, tokens)
         count = query_end - query_start
@@ -134,6 +136,11 @@ def _indexer_score_topk_int8(
         visible = torch.div(positions, region_size, rounding_mode="floor").clamp(min=0, max=max_region_len)
         visible = torch.where(valid_request, visible, 0)
         query = index_q[query_start:query_end].reshape(count, groups * heads, dim).contiguous()
+        # A single prefill request has one page table. Flatten its query
+        # heads for a 2D matmul, but keep visibility per token for TopK.
+        page_owners = safe_owners[:1] if share_keys else safe_owners
+        if share_keys:
+            query = query.flatten(0, 1)
         head_weights = weights[query_start:query_end].unsqueeze(-1)
         carry_scores = torch.full((count, groups, topk), -float("inf"), dtype=torch.float32, device=index_q.device)
         carry_ids = torch.full((count, groups, topk), -1, dtype=torch.int32, device=index_q.device)
@@ -147,12 +154,15 @@ def _indexer_score_topk_int8(
             logical_pages = torch.div(regions, summaries_per_page, rounding_mode="floor")
             offsets = regions % summaries_per_page
             if matmul_scale is not None:
-                physical = block_table[safe_owners[:, None], logical_pages.clamp(max=columns - 1)[None, :]]
+                physical = block_table[page_owners[:, None], logical_pages.clamp(max=columns - 1)[None, :]]
                 mapped = (logical_pages[None, :] < columns) & (physical >= 0) & (physical < pages)
-                mapped = mapped & causal
+                mapped = mapped & (causal.any(dim=0, keepdim=True) if share_keys else causal)
                 safe_pages = torch.where(mapped, physical, 0).to(torch.int64)
+                # Each dot is independent. Invalid mappings read page zero
+                # safely and have their scores zeroed below.
                 keys = mean_cache[safe_pages, offsets[None, :], 0, :]
-                keys = torch.where(mapped[..., None], keys, 0)
+                if share_keys:
+                    keys = keys.squeeze(0)
                 key_scales = scales[safe_pages, offsets[None, :]].to(torch.float32)
                 key_scales = torch.where(mapped, key_scales, 0.0)
                 # INT32 output bypasses quant/dequant scaling in the NPU API;
@@ -195,6 +205,7 @@ def indexer_score_topk(
     # attention call), so no extra scaling is applied here.
     head_scale: float = 1.0,
     summary_scale: torch.Tensor | None = None,
+    is_prefill: bool = False,
 ) -> torch.Tensor:
     """Select causal history regions, preserving the group-major ID ABI.
 
@@ -219,6 +230,8 @@ def indexer_score_topk(
         region_size: tokens per region (8).
         summary_scale: INT8-only FP16 [P,S] or [P,S,1] dequantization
             scales; query and cache must both be INT8 when supplied.
+        is_prefill: Allow a single INT8 prefill request to share one
+            gathered summary tile across all queries in a chunk.
 
     Returns:
         INT32 ``[G*T, topk]`` logical region IDs in ascending order with
@@ -239,6 +252,7 @@ def indexer_score_topk(
             topk=topk,
             region_size=region_size,
             head_scale=head_scale,
+            is_prefill=is_prefill,
         )
     if summary_scale is not None:
         raise ValueError("summary_scale is only supported for the Step5 INT8 path.")

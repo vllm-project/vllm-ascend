@@ -85,13 +85,21 @@ and reduction order can differ from the original fused implementation.
 
 Working tiles are at most 32 queries by 4096 regions. All tiles in one
 call reuse the token indices, region offsets and unit matmul scale.
+For a single prefill request, each query tile gathers one key matrix
+and one set of scales per region tile. The matmul combines the query
+and head dimensions. Each query still has its own causal mask, so a
+region that closes during prefill is visible only to later queries.
+Multiple requests retain separate page mappings.
+
 The output remains INT32 `[groups * tokens, topk]`, with ascending logical
 region IDs and `-1` tail padding. A token's current region is excluded.
 Equal scores select the smaller logical ID, without perturbing scores by
 an epsilon. Visible unmapped regions retain the existing zero-score rule.
 
-Eager execution can bound the scan with sequence lengths already available
-on the host. Graph replay uses a static bound and device-side masking.
+Eager decode and MTP verification use host sequence length upper bounds
+to limit the scan. This includes decode rows in mixed prefill/decode
+batches under `FULL_DECODE_ONLY`. Captured graphs retain a static bound
+and device-side masking so later replays can see longer histories.
 
 ## Validation
 

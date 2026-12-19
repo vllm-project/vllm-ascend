@@ -1,46 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks for managed INT8 pages and the production model handoff.
+"""CPU checks for managed INT8 pages and query scale propagation."""
 
-Only framework construction and device kernels are stubbed. Load the actual
-classes/methods to exercise aliasing, page reuse and Q-scale propagation.
-Run standalone with --confcutdir=tests/ut/models on a CPU-only machine.
-"""
-
-import ast
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-ROOT = Path(__file__).resolve().parents[3]
-SOURCES = ROOT / "vllm_ascend/models/step5"
-
-
-def cache_scope():
-    scope: dict[str, Any] = {"__name__": __name__}
-    path = SOURCES / "summary_cache.py"
-    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), scope)
-    return scope
-
-
-def load_node(path, name, scope, parent=None):
-    tree: ast.Module | ast.ClassDef = ast.parse(path.read_text(encoding="utf-8"))
-    if parent is not None:
-        tree = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == parent)
-    node = next(node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == name)
-    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[future, node], type_ignores=[])), str(path), "exec"), scope)
-    return scope[name]
+from vllm_ascend.models.step5 import model
+from vllm_ascend.models.step5.summary_cache import bind_int8_summary_cache
 
 
 def test_strided_pages_keep_data_and_scale_in_the_same_backing():
-    scope = cache_scope()
     raw = torch.full((3 * 8192 + 32,), 91, dtype=torch.uint8)
     pages = torch.as_strided(raw, (3, 1, 16, 288), (8192, 4608, 288, 1), storage_offset=32)
-    cache = scope["bind_int8_summary_cache"](pages)
+    cache = bind_int8_summary_cache(pages)
     assert cache.mean.shape == (3, 16, 256)
     assert cache.scale.shape == (3, 16, 1)
     assert cache.mean.stride() == (8192, 288, 1)
@@ -56,9 +30,8 @@ def test_strided_pages_keep_data_and_scale_in_the_same_backing():
 
 
 def test_whole_page_copy_and_recycle_include_scale():
-    bind = cache_scope()["bind_int8_summary_cache"]
     pages = torch.zeros((3, 1, 16, 288), dtype=torch.uint8)
-    cache = bind(pages)
+    cache = bind_int8_summary_cache(pages)
     cache.mean[0].fill_(17)
     cache.scale[0].fill_(0.25)
     pages[1].copy_(pages[0])
@@ -86,24 +59,20 @@ def test_reject_unsafe_summary_backing(kind):
     else:
         pages = torch.as_strided(raw, (2, 1, 16, 288), (4608, 4608, 288, 1), storage_offset=1)
     with pytest.raises((TypeError, ValueError)):
-        cache_scope()["bind_int8_summary_cache"](pages)
+        bind_int8_summary_cache(pages)
 
 
 @pytest.mark.parametrize("dtype", ["int8", "fp8"])
-def test_model_folds_query_scale_once_without_moving_signed_weights_before_relu(dtype):
+def test_model_folds_query_scale_once_without_moving_signed_weights_before_relu(monkeypatch, dtype):
     q = torch.zeros((2, 512), dtype=torch.bfloat16)
     k = torch.zeros((2, 256), dtype=torch.bfloat16)
     z = torch.zeros_like(k)
     scale = torch.tensor([[0.125, 0.5], [0.25, 1.0]], dtype=torch.float16)
     fused = Mock(return_value=(q, k, z))
     quant = Mock(return_value=(q.view(2, 2, 256).to(torch.int8), scale))
-    scope = dict(
-        torch=torch,
-        get_current_hardware_profile=lambda: SimpleNamespace(step5_indexer_dtype=dtype),
-        fused_indexer_qkz_norm_rope=fused,
-        quantize_step5_indexer_query=quant,
-    )
-    finish = load_node(SOURCES / "model.py", "_finish_indexer", scope, parent="AscendStep5DSAAttention")
+    monkeypatch.setattr(model, "get_current_hardware_profile", lambda: SimpleNamespace(step5_indexer_dtype=dtype))
+    monkeypatch.setattr(model, "fused_indexer_qkz_norm_rope", fused)
+    monkeypatch.setattr(model, "quantize_step5_indexer_query", quant)
     raw_weights = torch.tensor([[-2.0, 3.0], [5.0, -7.0]], dtype=torch.bfloat16)
     norm = SimpleNamespace(weight=torch.ones(256), bias=torch.zeros(256), variance_epsilon=1e-6, zero_centered=True)
     obj = SimpleNamespace(
@@ -114,7 +83,9 @@ def test_model_folds_query_scale_once_without_moving_signed_weights_before_relu(
         sparse_indexer_k_norm=norm,
         sparse_indexer_rotary_emb=SimpleNamespace(cos_sin_cache=torch.zeros((2, 32)), rotary_dim=32),
     )
-    out_q, out_k, out_z, weights = finish(obj, torch.arange(2), torch.zeros((2, 4)), q, k, z)
+    out_q, out_k, out_z, weights = model.AscendStep5DSAAttention._finish_indexer(
+        obj, torch.arange(2), torch.zeros((2, 4)), q, k, z
+    )
     expected = raw_weights.float().view(2, 1, 2) * (2**-0.5)
     if dtype == "int8":
         expected = expected * scale.float().view(2, 1, 2)
@@ -127,25 +98,3 @@ def test_model_folds_query_scale_once_without_moving_signed_weights_before_relu(
     torch.testing.assert_close(weights, expected, rtol=0, atol=0)
     assert weights[0, 0, 0] < 0 and weights[1, 0, 1] < 0
     assert out_k.dtype == out_z.dtype == torch.bfloat16
-
-
-def test_hardware_profile_selects_int8_only_for_a3_and_keeps_gbsa_precision():
-    scope: dict[str, Any] = {"__name__": __name__}
-    hardware = ROOT / "vllm_ascend/device/hardware.py"
-    exec(compile(hardware.read_text(encoding="utf-8"), str(hardware), "exec"), scope)
-    scope["get_device_config"] = lambda: SimpleNamespace(_device_type=scope["AscendDeviceType"].A3)
-    profile = ROOT / "vllm_ascend/device/hardware_profile.py"
-    tree = ast.parse(profile.read_text(encoding="utf-8"))
-    tree.body = [
-        node
-        for node in tree.body
-        if not (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("vllm_ascend."))
-    ]
-    exec(compile(tree, str(profile), "exec"), scope)
-    device = scope["AscendDeviceType"]
-    get_profile = scope["get_hardware_profile"]
-    assert get_profile(device.A3).step5_indexer_dtype == "int8"
-    assert get_profile(device.A3).step5_gbsa_softmax_precision == 0
-    for family in (device.A2, device.A5, device._310P):
-        assert get_profile(family).step5_indexer_dtype == "fp8"
-        assert get_profile(family).step5_gbsa_softmax_precision == 1

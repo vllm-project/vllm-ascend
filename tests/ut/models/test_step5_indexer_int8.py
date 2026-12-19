@@ -28,7 +28,10 @@ def adapter(monkeypatch):
         assert output_dtype == torch.int32
         assert scale.shape == (right.shape[-1],)
         assert scale.dtype == torch.float32 and torch.equal(scale, torch.ones_like(scale))
-        assert left.shape[0] <= 32 and right.shape[-1] <= module._REGION_CHUNK
+        assert left.ndim == right.ndim
+        if left.ndim == 3:
+            assert left.shape[0] == right.shape[0] <= module._QUERY_CHUNK
+        assert right.shape[-1] <= module._REGION_CHUNK
         calls.append((tuple(left.shape), tuple(right.shape)))
         return torch.matmul(left.to(torch.int64), right.to(torch.int64)).to(torch.int32)
 
@@ -134,6 +137,23 @@ def test_cross_chunk_ties_prefer_small_logical_ids(adapter, monkeypatch):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def test_single_prefill_shares_keys_but_masks_each_query(adapter, monkeypatch):
+    module, calls = adapter
+    monkeypatch.setattr(module, "_REGION_CHUNK", 8)
+    # After 64 cached tokens, each newly closed region beats all earlier
+    # regions. Its ID must first appear on the *next* query.
+    case = make_case((35,), (99,), regions=12, topk=2, strided=True)
+    case["weights"].fill_(1)
+    case["index_q"].fill_(1)
+    case["summary_scale"].fill_(1)
+    page = case["block_table"][0, 0]
+    case["mean_cache"][page, :12, 0, :] = torch.arange(12, dtype=torch.int8)[:, None]
+    actual = module.indexer_score_topk(**case, is_prefill=True)
+    torch.testing.assert_close(actual, golden(case), rtol=0, atol=0)
+    # Each tile has one key matrix regardless of the number of query heads.
+    assert calls == [((count * 2 * 3, 256), (256, width)) for count in (32, 3) for width in (8, 4)]
+
+
 def test_query_and_region_chunks_match_full_reference(adapter, monkeypatch):
     module, calls = adapter
     monkeypatch.setattr(module, "_REGION_CHUNK", 256)
@@ -143,7 +163,7 @@ def test_query_and_region_chunks_match_full_reference(adapter, monkeypatch):
         ones = Mock(wraps=torch.ones)
         patch.setattr(torch, "arange", arange)
         patch.setattr(torch, "ones", ones)
-        actual = module.indexer_score_topk(**case)
+        actual = module.indexer_score_topk(**case, is_prefill=True)
     torch.testing.assert_close(actual, golden(case), rtol=0, atol=0)
     assert (actual >= 512).any(), "The final partial tile must contribute selected IDs"
     assert len(calls) == 6

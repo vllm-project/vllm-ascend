@@ -10,6 +10,7 @@ SUMMARY_DIM = 256
 # A scale occupies one FP16 lane of its own block; the remaining lanes are
 # reserved padding. Data and scales therefore share page lifetime/transfer.
 SCALE_STORAGE_BYTES = 32
+SCALE_FP16_LANES = SCALE_STORAGE_BYTES // torch.float16.itemsize
 INT8_SUMMARY_ROW_BYTES = SUMMARY_DIM + SCALE_STORAGE_BYTES
 
 
@@ -29,13 +30,13 @@ def bind_int8_summary_cache(cache: torch.Tensor) -> Int8Step5SummaryCache:
     if cache.dtype != torch.uint8:
         raise TypeError("INT8 Step5 summary pages must use uint8 backing storage.")
     if cache.ndim != 4 or cache.shape[1] != 1 or cache.shape[-1] != INT8_SUMMARY_ROW_BYTES:
-        raise ValueError("INT8 Step5 summary pages must have shape [pages, 1, regions, 288].")
+        raise ValueError(f"INT8 Step5 summary pages must have shape [pages, 1, regions, {INT8_SUMMARY_ROW_BYTES}].")
     if cache.stride(-1) != 1 or cache.stride(-2) != INT8_SUMMARY_ROW_BYTES:
         raise ValueError("INT8 summary rows must be contiguous within each managed page.")
     if cache.stride(0) < cache.shape[2] * INT8_SUMMARY_ROW_BYTES:
         raise ValueError("INT8 summary pages must not overlap.")
     if cache.stride(0) % SCALE_STORAGE_BYTES or cache.data_ptr() % SCALE_STORAGE_BYTES:
-        raise ValueError("INT8 summary pages must be aligned to 32-byte store blocks.")
+        raise ValueError(f"INT8 summary pages must be aligned to {SCALE_STORAGE_BYTES}-byte store blocks.")
     rows = cache[:, 0]
     mean = rows[..., :SUMMARY_DIM].view(torch.int8)
     scale = rows[..., SUMMARY_DIM:].view(torch.float16)[..., :1]

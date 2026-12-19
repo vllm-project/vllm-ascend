@@ -142,7 +142,23 @@ def test_step5_int8_region_selection_modes(heads, mode):
         case = _make_case((4, 4), (2105, 4110), heads=heads)
     else:
         case = _make_case((17, 0, 18), (2065, 0, 4131), heads=heads)
+        case["is_prefill"] = True
     _check(case)
+
+
+@torch.inference_mode()
+def test_single_prefill_crosses_region_tile_boundary():
+    _require_a3()
+    # The last three regions close during this chunk. Make each a clear
+    # winner as soon as it becomes visible to a query.
+    case = _make_case((32,), (32800,), heads=4, regions=4099, topk=512)
+    case["is_prefill"] = True
+    case["weights"].fill_(1)
+    case["index_q"].fill_(1)
+    page = case["block_table"][0, -1]
+    case["mean_cache"][page, :3].fill_(127)
+    case["summary_scale"][page, :3].fill_(1)
+    _check(case, strided=True)
 
 
 @pytest.mark.parametrize("scale_3d", [False, True])

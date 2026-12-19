@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
 import torch
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.models.step5.common.csa_tail_ring import Step5CSATailRing  # type: ignore[import-not-found]
 from vllm.models.step5.common.sparse_summary_cache import (  # type: ignore[import-not-found]
@@ -382,9 +382,7 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
         self.gbsa_region_size = impl.region_size
         self.gbsa_topk = impl.topk_regions
         self.gbsa_block_size = kv_cache_spec.block_size
-        self._use_eager_indexer_bound = (
-            vllm_config.model_config.enforce_eager and get_current_hardware_profile().step5_indexer_dtype == "int8"
-        )
+        self._int8_indexer = get_current_hardware_profile().step5_indexer_dtype == "int8"
         self.capture_sizes = set(vllm_config.compilation_config.cudagraph_capture_sizes or [])
         # Graph-replay metadata buffers: on capture-sized steps the AICPU
         # tensor must live at a stable address (baked into the captured
@@ -580,6 +578,11 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
                     path="decode",
                     use_graph_shape=use_graph_shape,
                 )
+            # FULL_DECODE_ONLY runs mixed batches eagerly, even at a capture
+            # size. Keep the full width for any mode that can replay this step.
+            mode = self.vllm_config.compilation_config.cudagraph_mode
+            step_mode = mode.mixed_mode() if active_prefills else mode.decode_mode()
+            eager = self.vllm_config.model_config.enforce_eager or step_mode == CUDAGraphMode.NONE
             decode_metadata = AscendStep5DSADecodeMetadata(
                 seq_lens=seq_lens[:active_decodes],
                 block_table=block_table[:active_decodes],
@@ -587,7 +590,7 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
                 gbsa_metadata=gbsa_metadata,
                 indexer_max_region_len=(
                     _eager_decode_region_bound(common_attn_metadata, active_decodes, self.gbsa_region_size)
-                    if self._use_eager_indexer_bound
+                    if self._int8_indexer and eager
                     else None
                 ),
             )
@@ -942,6 +945,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             topk=self.topk_regions,
             region_size=self.region_size,
             summary_scale=getattr(self.summary_cache, "scale", None),
+            is_prefill=True,
         )
         out = gbsa_prefill_attention(
             query,

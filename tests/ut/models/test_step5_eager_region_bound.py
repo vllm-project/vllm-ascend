@@ -1,135 +1,126 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU checks for the production eager INT8 history bound and its handoff.
+"""CPU checks for the INT8 history bound from metadata construction to the Indexer."""
 
-Execute source AST with metadata stubs; no model or device module is loaded.
-"""
-
-import ast
-import unittest
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from unittest.mock import Mock
 
-SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/models/step5/sparse_attention.py"
+import pytest
+import torch
+from vllm.config import CUDAGraphMode
+from vllm.v1.attention.backend import CommonAttentionMetadata
 
-
-class CPUValues:
-    def __init__(self, values, device="cpu"):
-        self.values = list(values)
-        self.device = SimpleNamespace(type=device)
-
-    def numel(self):
-        return len(self.values)
-
-    def __getitem__(self, key):
-        if self.device.type != "cpu":
-            raise AssertionError("Device values must not be touched")
-        return CPUValues(self.values[key])
-
-    def max(self):
-        return max(self.values)
-
-    def cpu(self):
-        raise AssertionError("No new device-to-host copy is permitted")
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.step5 import sparse_attention as dsa
 
 
-class TestStep5EagerRegionBound(unittest.TestCase):
-    def setUp(self):
-        self.tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
-        node = next(
-            node
-            for node in self.tree.body
-            if isinstance(node, ast.FunctionDef) and node.name == "_eager_decode_region_bound"
-        )
-        scope: dict[str, Any] = {"CommonAttentionMetadata": object}
-        exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), scope)
-        self.bound = scope[node.name]
+def _bound(values, num_decodes=1):
+    metadata = SimpleNamespace(seq_lens_cpu_upper_bound=values, max_seq_len=8193)
+    return dsa._eager_decode_region_bound(metadata, num_decodes, 8)
 
-    @staticmethod
-    def _metadata(values=None, maximum=1048576, device="cpu"):
-        return SimpleNamespace(
-            seq_lens_cpu_upper_bound=None if values is None else CPUValues(values, device),
-            max_seq_len=maximum,
-        )
 
-    def test_ignores_padding_and_prefill_rows(self):
-        self.assertEqual(self.bound(self._metadata([4097, 4105, 1048576]), 2, 8), 513)
+def test_ignores_padding_and_prefill_rows():
+    assert _bound(torch.tensor([4097, 4105, 1048576]), 2) == 513
 
-    def test_region_edges_and_empty(self):
-        for length, expected in [(0, 0), (1, 0), (8, 0), (9, 1), (4096, 511), (4097, 512), (4105, 513)]:
-            with self.subTest(length=length):
-                self.assertEqual(self.bound(self._metadata([length]), 1, 8), expected)
-        self.assertEqual(self.bound(self._metadata([], maximum=1048576), 0, 8), 0)
 
-    def test_host_fallback_never_reads_device(self):
-        self.assertEqual(self.bound(self._metadata(None, maximum=8193), 2, 8), 1024)
-        self.assertEqual(self.bound(self._metadata([7], maximum=8193), 2, 8), 1024)
-        self.assertEqual(self.bound(self._metadata([7, 8], maximum=8193, device="npu"), 2, 8), 1024)
+def test_region_edges_and_empty():
+    for length, expected in [(0, 0), (1, 0), (8, 0), (9, 1), (4096, 511), (4097, 512), (4105, 513)]:
+        assert _bound(torch.tensor([length])) == expected
+    assert _bound(torch.empty(0), 0) == 0
 
-    def test_async_upper_bound_preserves_all_causal_candidates(self):
-        for actual in (1, 8, 9, 4096, 4104, 4105, 8192, 65536):
-            for query_len in (1, 2, 5):
-                if query_len > actual:
-                    continue
-                for lag in (0, 1, 4):
-                    width = self.bound(self._metadata([actual + lag]), 1, 8)
-                    for position in range(actual - query_len, actual):
-                        causal_regions = max(0, position // 8)
-                        self.assertGreaterEqual(width, causal_regions)
-                        self.assertEqual(min(causal_regions, width), causal_regions)
 
-    def test_only_eager_int8_enables_dynamic_python_loop(self):
-        builder = next(
-            node
-            for node in self.tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "AscendStep5DSAMetadataBuilder"
-        )
-        init = next(node for node in builder.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
-        value = next(
-            node.value
-            for node in ast.walk(init)
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Attribute) and target.attr == "_use_eager_indexer_bound"
-                for target in node.targets
-            )
-        )
-        expression = compile(ast.Expression(value), str(SOURCE), "eval")
-        for eager in (True, False):
-            for dtype in ("int8", "fp8"):
-                actual = eval(
-                    expression,
-                    {
-                        "vllm_config": SimpleNamespace(model_config=SimpleNamespace(enforce_eager=eager)),
-                        "get_current_hardware_profile": lambda dtype=dtype: SimpleNamespace(step5_indexer_dtype=dtype),
-                    },
-                )
-                self.assertEqual(actual, eager and dtype == "int8")
+def test_host_fallback_never_reads_device():
+    # A meta tensor has no data, so attempting to read it would raise.
+    for values in (None, torch.tensor([7]), torch.empty(2, device="meta")):
+        assert _bound(values, 2) == 1024
 
-    def test_decode_and_verify_pass_bound_or_original_fixed_width(self):
-        implementation = next(
-            node for node in self.tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendStep5DSAImpl"
-        )
-        for name, parameter in (("_forward_decode", "d"), ("_forward_verify", "decode_md")):
-            method = next(
-                node for node in implementation.body if isinstance(node, ast.FunctionDef) and node.name == name
-            )
-            call = next(
-                node
-                for node in ast.walk(method)
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "indexer_score_topk"
-            )
-            value = next(keyword.value for keyword in call.keywords if keyword.arg == "max_region_len")
-            expression = compile(ast.Expression(value), str(SOURCE), "eval")
-            for metadata_bound in (None, 0, 513):
-                actual = eval(
-                    expression,
-                    {
-                        parameter: SimpleNamespace(indexer_max_region_len=metadata_bound),
-                        "self": SimpleNamespace(_max_regions=131072),
-                    },
-                )
-                self.assertEqual(actual, 131072 if metadata_bound is None else metadata_bound)
+
+def test_async_upper_bound_preserves_all_causal_candidates():
+    for actual in (1, 8, 9, 4096, 4104, 4105, 8192, 65536):
+        for lag in (0, 1, 4):
+            width = _bound(torch.tensor([actual + lag]))
+            # The last query sees the most history, including in MTP verify.
+            assert width >= (actual - 1) // 8
+
+
+@pytest.mark.parametrize("query_len", [1, 3], ids=["decode", "verify"])
+@pytest.mark.parametrize(
+    "device, enforce_eager, mode, mixed, seq_len, expected",
+    [
+        (AscendDeviceType.A3, True, CUDAGraphMode.NONE, False, 4097, 512),
+        (AscendDeviceType.A3, False, CUDAGraphMode.NONE, False, 8, 0),
+        (AscendDeviceType.A3, False, CUDAGraphMode.FULL_DECODE_ONLY, True, 4097, 512),
+        (AscendDeviceType.A3, False, CUDAGraphMode.FULL_DECODE_ONLY, False, 4097, 19600),
+        (AscendDeviceType.A3, False, CUDAGraphMode.FULL_AND_PIECEWISE, True, 4097, 19600),
+        (AscendDeviceType.A5, True, CUDAGraphMode.NONE, False, 4097, 19600),
+        (AscendDeviceType.A5, False, CUDAGraphMode.FULL_DECODE_ONLY, True, 4097, 19600),
+    ],
+)
+def test_indexer_receives_decode_bound(monkeypatch, query_len, device, enforce_eager, mode, mixed, seq_len, expected):
+    impl = dsa.AscendStep5DSAImpl(
+        num_heads=4,
+        num_kv_heads=1,
+        head_size=192,
+        scale=192**-0.5,
+        topk_regions=512,
+        region_size=8,
+        proxy_dim=256,
+        max_num_seqs=2,
+        max_model_len=156800,
+        block_size=128,
+        num_speculative_tokens=query_len - 1,
+    )
+    layer = SimpleNamespace(impl=impl, layer_name="dsa")
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=enforce_eager),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        speculative_config=SimpleNamespace(num_speculative_tokens=query_len - 1, max_num_new_slots_for_drafting=0),
+        compilation_config=SimpleNamespace(
+            static_forward_context={"dsa": layer}, cudagraph_mode=mode, cudagraph_capture_sizes=[1, 3, 9, 11]
+        ),
+    )
+    monkeypatch.setattr(dsa, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(dsa, "gbsa_prefill_metadata", Mock())
+    monkeypatch.setattr(dsa, "gbsa_sparse_attention_metadata", Mock(return_value=torch.ones(1)))
+    builder = dsa.AscendStep5DSAMetadataBuilder(SimpleNamespace(block_size=128), ["dsa"], config, torch.device("cpu"))
+    # The longer prefill must not inflate the decode bound, even at a capture size.
+    starts = torch.tensor([0, query_len, query_len + 8] if mixed else [0, query_len], dtype=torch.int32)
+    lengths = torch.tensor([seq_len, 65536] if mixed else [seq_len], dtype=torch.int32)
+    tokens = int(starts[-1])
+    common = CommonAttentionMetadata(
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        seq_lens=lengths,
+        seq_lens_cpu_upper_bound=lengths,
+        num_reqs=len(lengths),
+        num_actual_tokens=tokens,
+        max_query_len=8 if mixed else query_len,
+        max_seq_len=int(lengths.max()),
+        block_table_tensor=torch.zeros(len(lengths), 1, dtype=torch.int32),
+        slot_mapping=torch.arange(tokens),
+    )
+    if mode == CUDAGraphMode.FULL_DECODE_ONLY and not mixed:
+        md = builder.build_for_cudagraph_capture(common)
+    else:
+        md = builder.build(0, common)
+
+    impl.summary_layer_name = "summary"
+    dtype = torch.int8 if device == AscendDeviceType.A3 else torch.uint8
+    impl.summary_cache = SimpleNamespace(mean=torch.zeros(1, 16, 256, dtype=dtype))
+    summary = dsa.AscendStep5SparseSummaryMetadata(common.slot_mapping, common.block_table_tensor)
+    context = SimpleNamespace(attn_metadata={"dsa": md, "summary": summary})
+    monkeypatch.setattr(dsa, "get_forward_context", lambda: context)
+    monkeypatch.setattr(impl, "_update_summary_state", Mock())
+    indexer = Mock()
+    monkeypatch.setattr(dsa, "indexer_score_topk", indexer)
+    monkeypatch.setattr(dsa, "gbsa_sparse_attention", lambda query, *args, **kwargs: query)
+    monkeypatch.setattr(dsa, "gbsa_prefill_attention", lambda query, *args, **kwargs: query)
+    rows = torch.zeros(tokens, 1)
+    impl.forward(layer, rows, torch.empty(2), rows, rows, rows, rows, rows.clone(), torch.arange(tokens))
+
+    assert indexer.call_args_list[0].kwargs["max_region_len"] == expected
+    assert [call.kwargs.get("is_prefill", False) for call in indexer.call_args_list] == (
+        [False, True] if mixed else [False]
+    )
