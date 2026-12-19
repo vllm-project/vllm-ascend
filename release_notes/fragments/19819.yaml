@@ -1,0 +1,13 @@
+pr: 19819
+entries:
+  - category: feature
+    text: >-
+      Serve Muse Spark Open with Ascend ModelSlim W4A8 MXFP quantization.
+      The checkpoint was validated with tensor and expert parallelism on eight
+      Ascend A5 NPUs. Use a vLLM build with the Muse Spark model package.
+    model: Muse-Spark-Open
+  - category: performance
+    text: >-
+      Fused Muse Spark sigmoid expert routing with the Ascend MoeGatingTopK
+      operator, preserving expert selection bias and route normalization.
+    model: Muse-Spark-Open

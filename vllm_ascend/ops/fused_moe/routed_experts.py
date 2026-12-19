@@ -648,6 +648,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and backend.supports_mega_gate(self, gate, hidden_states, image_token_mask)
         )
 
+    def _prepare_routed_output_for_finalize(
+        self, routed_output: torch.Tensor, activation_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Adapt the combined routed output before finalization collectives."""
+        return routed_output
+
     def forward_impl(
         self,
         *,
@@ -835,7 +841,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         assert _EXTRA_CTX.moe_comm_method is not None
         routed_out = _EXTRA_CTX.moe_comm_method.finalize(
-            hidden_states=fused_experts_results.routed_out,
+            hidden_states=self._prepare_routed_output_for_finalize(
+                fused_experts_results.routed_out, hidden_states.dtype
+            ),
             reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
             padded_hidden_states_shape=padded_hidden_states_shape,
         )
