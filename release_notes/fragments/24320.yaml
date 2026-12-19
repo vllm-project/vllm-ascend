@@ -1,0 +1,6 @@
+pr: 24320
+entries:
+  - category: bugfix
+    text: Fixed dynamic-concurrency UB_CQE/507011 failures during autoregressive speculative decoding with FULL draft graphs on Atlas A5. Each captured draft graph now uses a small independent HCCL domain; no configuration change is required.
+    model: qwen3.8-flash-next
+    hardware: [A5]
