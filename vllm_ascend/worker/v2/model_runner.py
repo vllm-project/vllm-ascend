@@ -145,7 +145,7 @@ from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPDecodeBalanceManager, AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
 from vllm_ascend.worker.v2.utils import (
@@ -346,6 +346,11 @@ class NPUModelRunner(GPUModelRunner):
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
+        if (
+            self.ascend_config.pcp_decode_balance_policy == "load_balance"
+            and self.vllm_config.parallel_config.pcp_shard_decode_requests
+        ):
+            return AscendPCPDecodeBalanceManager
         return AscendPCPManager
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
@@ -593,6 +598,10 @@ class NPUModelRunner(GPUModelRunner):
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
+                if isinstance(self.pcp_manager, AscendPCPDecodeBalanceManager):
+                    self.pcp_manager.decode_balance_flatten_guard_tau = (
+                        self.ascend_config.pcp_decode_balance_flatten_guard_tau
+                    )
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
                 self.model_state.pcp_manager = self.pcp_manager
@@ -971,6 +980,10 @@ class NPUModelRunner(GPUModelRunner):
             super().update_requests(scheduler_output)
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
+        if isinstance(self.pcp_manager, AscendPCPDecodeBalanceManager):
+            # A step that fails before partitioning can leave its plan behind.
+            # Clear it before collecting request state for the current step.
+            self.pcp_manager.clear_decode_partition_plan()
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
@@ -1027,6 +1040,22 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)
+        if (
+            batch_state is not None
+            and not dummy_run
+            and isinstance(self.pcp_manager, AscendPCPDecodeBalanceManager)
+            and not (self.adaptive_verification is not None and scheduler_output.scheduled_spec_decode_tokens)
+        ):
+            # Read the scheduler-populated CPU counts in the final batch order.
+            # Async speculation can make them optimistic, so use them only for
+            # cost. Input preparation still uses the corrected device lengths.
+            cost_context_lens = self.req_states.num_computed_tokens_np[batch_state.idx_mapping_np]
+            self.pcp_manager.prepare_decode_partition(
+                batch_state.req_ids,
+                batch_state.num_scheduled_tokens,
+                batch_state.is_prefilling_np,
+                cost_context_lens,
+            )
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
@@ -1078,6 +1107,8 @@ class NPUModelRunner(GPUModelRunner):
         seq_lens_cpu here.
         """
         self._check_finegrained_tp_graph_step(batch_desc.cg_mode)
+        if isinstance(self.pcp_manager, AscendPCPDecodeBalanceManager):
+            self.pcp_manager.validate_decode_dispatch(batch_desc)
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         graph_num_reqs = batch_desc.num_reqs

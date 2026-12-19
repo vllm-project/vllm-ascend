@@ -22,6 +22,7 @@ import torch
 import vllm.distributed as vllm_distributed
 from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.gpu.pcp_manager import RankSegment
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
@@ -42,6 +43,37 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDy
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 from vllm_ascend.worker.device_metadata import DeviceMetadataExecutor
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+
+def _segments_from_rows(rows: list[list[int]], offsets: np.ndarray) -> tuple[tuple[RankSegment, ...], ...]:
+    """Rebuild the segments represented by each rank's ordered global token rows."""
+    segments_by_rank: list[tuple[RankSegment, ...]] = []
+    for rank_rows in rows:
+        segments: list[RankSegment] = []
+        local_offset = 0
+        index = 0
+        while index < len(rank_rows):
+            global_start = int(rank_rows[index])
+            request_idx = int(np.searchsorted(offsets, global_start, side="right")) - 1
+            global_end = global_start + 1
+            index += 1
+            while index < len(rank_rows) and int(rank_rows[index]) == global_end:
+                next_request = int(np.searchsorted(offsets, rank_rows[index], side="right")) - 1
+                if next_request != request_idx:
+                    break
+                global_end += 1
+                index += 1
+            length = global_end - global_start
+            segments.append(
+                RankSegment(
+                    global_batch_req_idx=request_idx,
+                    global_batch_slice=slice(global_start, global_end),
+                    rank_local_batch_slice=slice(local_offset, local_offset + length),
+                )
+            )
+            local_offset += length
+        segments_by_rank.append(tuple(segments))
+    return tuple(segments_by_rank)
 
 
 @pytest.mark.parametrize("actual,padded", [(4, 4), (3, 4), (0, 4), (0, 0)])
@@ -121,23 +153,45 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
         num_computed_tokens_np=positions,
         is_prefilling_np=np.ones(len(lengths), dtype=np.bool_),
     )
-    rank_c2_metadata, rank_rows, gathered = [], [], []
+    rows_by_rank: list[list[int]] = []
+    segment_starts_by_rank: list[list[tuple[int, int]]] = []
+    segments_by_rank_list: list[tuple[RankSegment, ...]] = []
     for rank in range(world):
         rows: list[int] = []
         segment_starts: list[tuple[int, int]] = []
+        rank_segments: list[RankSegment] = []
+        local_offset = 0
         for req, length in enumerate(lengths):
             chunk = (int(length) + 2 * world - 1) // (2 * world)
             for part in (rank, 2 * world - 1 - rank):
                 offset = part * chunk
                 if offset < length:
-                    segment_starts.append((req, int(starts[req]) + offset))
-                    rows.extend(range(int(starts[req]) + offset, int(starts[req]) + min(offset + chunk, length)))
+                    global_start = int(starts[req]) + offset
+                    segment_len = min(int(chunk), int(length) - offset)
+                    segment_starts.append((req, global_start))
+                    rows.extend(range(global_start, global_start + segment_len))
+                    rank_segments.append(
+                        RankSegment(
+                            global_batch_req_idx=req,
+                            global_batch_slice=slice(global_start, global_start + segment_len),
+                            rank_local_batch_slice=slice(local_offset, local_offset + segment_len),
+                        )
+                    )
+                    local_offset += segment_len
+        rows_by_rank.append(rows)
+        segment_starts_by_rank.append(segment_starts)
+        segments_by_rank_list.append(tuple(rank_segments))
+    segments_by_rank = tuple(segments_by_rank_list)
+    rank_c2_metadata, rank_rows, gathered = [], [], []
+    for rank in range(world):
+        rows = rows_by_rank[rank]
+        segment_starts = segment_starts_by_rank[rank]
         c2_metadata = dsa_v41_cp.build_v41_pcp_c2_metadata(
             batch,
             world,
             rank,
             torch.device("cpu"),
-            decode_sharded=False,
+            segments_by_rank=segments_by_rank,
             min_send_rows=0,
             num_local_reqs=len(segment_starts),
             num_ring_rows=0,
@@ -149,7 +203,7 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
             world,
             rank,
             torch.device("cpu"),
-            decode_sharded=False,
+            segments_by_rank=segments_by_rank,
             min_send_rows=0,
             num_local_reqs=len(segment_starts),
             num_ring_rows=0,
@@ -192,14 +246,14 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
 
 
 @pytest.mark.parametrize(
-    "dcp,segments",
+    "segments",
     [
-        (1, [[(0, 2)], [(2, 4), (4, 6)]]),
-        (2, [[(0, 2), (5, 6)], [(2, 4), (4, 5)]]),
-        (2, [[(0, 3), (8, 9)], [(3, 6), (6, 8)]]),
+        [[(0, 2)], [(2, 4), (4, 6)]],
+        [[(0, 2), (5, 6)], [(2, 4), (4, 5)]],
+        [[(0, 3), (8, 9)], [(3, 6), (6, 8)]],
     ],
 )
-def test_c2_indices_follow_runtime_tail_ownership(dcp, segments):
+def test_c2_indices_follow_runtime_tail_ownership(segments):
     length = max(end for rank in segments for _, end in rank)
     batch = SimpleNamespace(
         num_reqs=1,
@@ -208,6 +262,16 @@ def test_c2_indices_follow_runtime_tail_ownership(dcp, segments):
         query_start_loc_np=np.array([0, length]),
         is_prefilling_np=np.array([True]),
     )
+    segments_by_rank_list: list[tuple[RankSegment, ...]] = []
+    for chunks in segments:
+        local_offset = 0
+        rank_segments = []
+        for start, end in chunks:
+            chunk_len = end - start
+            rank_segments.append(RankSegment(0, slice(start, end), slice(local_offset, local_offset + chunk_len)))
+            local_offset += chunk_len
+        segments_by_rank_list.append(tuple(rank_segments))
+    segments_by_rank = tuple(segments_by_rank_list)
     metadata, sent = [], []
     for rank, chunks in enumerate(segments):
         rows = torch.tensor([row for start, end in chunks for row in range(start, end)], dtype=torch.long)
@@ -216,8 +280,7 @@ def test_c2_indices_follow_runtime_tail_ownership(dcp, segments):
             2,
             rank,
             torch.device("cpu"),
-            decode_sharded=True,
-            dcp_world_size=dcp,
+            segments_by_rank=segments_by_rank,
             min_send_rows=0,
             num_local_reqs=len(chunks),
             num_ring_rows=0,
@@ -250,6 +313,7 @@ def test_c2_metadata_uses_cached_short_prefill_decode_ownership(world, query_len
     )
     # Decode requests are owned round-robin. Each rank's local rows start at zero.
     rank_rows = [[0], list(range(1, batch.num_tokens))] + [[] for _ in range(world - 2)]
+    segments_by_rank = _segments_from_rows(rank_rows, batch.query_start_loc_np)
     rank_metadata, gathered_rows = [], []
     for rank, rows in enumerate(rank_rows):
         metadata = dsa_v41_cp.build_v41_pcp_c2_metadata(
@@ -257,7 +321,7 @@ def test_c2_metadata_uses_cached_short_prefill_decode_ownership(world, query_len
             world,
             rank,
             torch.device("cpu"),
-            decode_sharded=True,
+            segments_by_rank=segments_by_rank,
             min_send_rows=0,
             num_local_reqs=int(bool(rows)),
             num_ring_rows=0,
@@ -280,6 +344,59 @@ def test_c2_metadata_uses_cached_short_prefill_decode_ownership(world, query_len
         assert metadata.ring_request_indices.tolist() == [0] + [1] * query_len
         assert metadata.ring_token_offsets.tolist() == [0] + list(range(query_len))
     np.testing.assert_array_equal(batch.is_prefilling_np, [False, True])
+
+
+def test_c2_metadata_reuses_load_balanced_segments():
+    """C2 ring metadata follows actual load-balanced owners instead of round-robin."""
+    batch = SimpleNamespace(
+        num_reqs=3,
+        num_tokens=3,
+        num_scheduled_tokens=np.ones(3, dtype=np.int32),
+        query_start_loc_np=np.array([0, 1, 2, 3], dtype=np.int32),
+        is_prefilling_np=np.zeros(3, dtype=np.bool_),
+    )
+    segments_by_rank = (
+        (RankSegment(0, slice(0, 1), slice(0, 1)),),
+        (
+            RankSegment(1, slice(1, 2), slice(0, 1)),
+            RankSegment(2, slice(2, 3), slice(1, 2)),
+        ),
+    )
+    plans: list[dsa_v41_cp.V41PCPC2Metadata] = []
+    sent_rows: list[torch.Tensor] = []
+    for rank, rank_segments in enumerate(segments_by_rank):
+        plan = dsa_v41_cp.build_v41_pcp_c2_metadata(
+            batch,
+            2,
+            rank,
+            torch.device("cpu"),
+            segments_by_rank=segments_by_rank,
+            min_send_rows=0,
+            num_local_reqs=len(rank_segments),
+            num_ring_rows=0,
+            buffers=None,
+            buffer_capacity=0,
+        )
+        rows = torch.tensor(
+            [
+                row
+                for segment in rank_segments
+                for row in range(segment.global_batch_slice.start, segment.global_batch_slice.stop)
+            ],
+            dtype=torch.long,
+        )
+        payload = torch.full_like(plan.send_token_indices, -1)
+        payload[plan.send_valid_mask] = rows[plan.send_token_indices[plan.send_valid_mask]]
+        sent_rows.append(payload)
+        plans.append(plan)
+
+    assert [int(plan.send_valid_mask.sum()) for plan in plans] == [1, 2]
+    gathered = torch.cat(sent_rows)
+    for plan in plans:
+        assert gathered[plan.ring_source_row_indices].tolist() == [0, 1, 2]
+        assert plan.ring_request_indices.tolist() == [0, 1, 2]
+    assert plans[0].prev_token_row_indices.tolist() == [-1]
+    assert plans[1].prev_token_row_indices.tolist() == [-1, -1]
 
 
 # Scheduler token IDs owned by each rank, in DualChunkSwap order. Repeated
@@ -562,6 +679,7 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
     global_padded = 24 if graph else num_tokens + 2
     local_padded = 24 if graph else max(map(len, rows)) + 2
     offsets = np.array([0, *np.cumsum(lengths), *([num_tokens] * (global_reqs - num_reqs))], dtype=np.int32)
+    segments_by_rank = _segments_from_rows(rows, offsets[: len(lengths) + 1])
     seq_lens = torch.tensor(
         [start + length for start, length in zip(computed, lengths)] + [0] * (global_reqs - num_reqs), dtype=torch.int32
     )
@@ -611,6 +729,7 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         global_block_tables=(tables, tables if scenario == "dummy" else tables + 16),
         global_slot_mappings=torch.stack([global_slots, torch.where(global_slots >= 0, global_slots + 128, -1)]),
         hidden_restore_idx=restore,
+        segments_by_rank=segments_by_rank,
     )
     local_ids = rows[rank]
     local_positions = torch.cat([positions[local_ids], torch.zeros(local_padded - len(local_ids), dtype=torch.int64)])
