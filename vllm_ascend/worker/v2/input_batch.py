@@ -54,14 +54,16 @@ class AscendInputBuffers(InputBuffers):
         max_num_reqs: int,
         max_num_tokens: int,
         device: torch.device,
-        reserve_fia_padding: bool = True,
+        use_upstream_inputs: bool = False,
     ):
         super().__init__(
             max_num_reqs,
             max_num_tokens,
             device,
         )
-        if reserve_fia_padding:
+        # Input preparation must use the layout selected at allocation time.
+        self.use_upstream_inputs = use_upstream_inputs
+        if not use_upstream_inputs:
             del self.query_start_loc
 
             # NOTE: For FULL mode we change +1 to +2 to reserve extra space for padding.

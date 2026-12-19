@@ -185,7 +185,6 @@ class NPUModelRunner(GPUModelRunner):
         state_cls = get_runner_model_state_cls(vllm_config)
         if hasattr(state_cls, "validate_ascend_config"):
             state_cls.validate_ascend_config(vllm_config, self.ascend_config)
-        self._use_upstream_inputs = getattr(state_cls, "use_upstream_inputs", False)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
@@ -281,7 +280,7 @@ class NPUModelRunner(GPUModelRunner):
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
             device=self.device,
-            reserve_fia_padding=not self._use_upstream_inputs,
+            use_upstream_inputs=getattr(state_cls, "use_upstream_inputs", False),
         )
 
         # Pinned D2H staging for corrected device state after spec rejection.
@@ -1329,7 +1328,7 @@ class NPUModelRunner(GPUModelRunner):
     ) -> AscendInputBatch | InputBatch:
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
-        if self._use_upstream_inputs:
+        if self.input_buffers.use_upstream_inputs:
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
