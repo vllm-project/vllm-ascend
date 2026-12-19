@@ -5,7 +5,7 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.worker.v2.sample.logprob import compute_token_logprobs
+from vllm_ascend.ops.triton.sample.topk_log_softmax import compute_token_logprobs
 
 
 def torch_compute_token_logprobs(logits: torch.Tensor, token_ids: torch.Tensor) -> torch.Tensor:
