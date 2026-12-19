@@ -721,12 +721,12 @@ class TestKVPoolScheduler(unittest.TestCase):
                 if not enabled:
                     continue
                 store = scheduler.store_scheduler
-                store.probe_readable_keys.return_value = [True, True, True, False, True, True]
+                store.batch_is_readable.return_value = [True, True, True, False, True, True]
                 request = MagicMock(
                     request_id="r1", block_hashes=[b"h0", b"h1", b"h2"], prompt_token_ids=list(range(48)), num_tokens=48
                 )
                 self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (16, False))
-                store.probe_readable_keys.assert_called_once()
+                store.batch_is_readable.assert_called_once()
                 self.assertEqual(
                     scheduler.load_specs["r1"].scheduler_block_keys,
                     (("llama-7b@6830@0",), ("llama-7b@6830@1",)),
