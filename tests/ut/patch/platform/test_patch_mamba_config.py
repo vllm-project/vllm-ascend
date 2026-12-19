@@ -344,6 +344,35 @@ def test_kv_store_aligns_mamba_cache_for_prefix_caching():
     assert config.cache_config.mamba_block_size == config.cache_config.block_size
 
 
+def test_store_aligns_blocks_without_enabling_hbm_prefix_cache():
+    config = _config(connector=SimpleNamespace(kv_connector="AscendStoreConnector"))
+    _run(config)
+    assert config.cache_config.mamba_block_size == config.model_config.max_model_len
+    from vllm.config import VllmConfig
+
+    # This validator runs after the model config hook in real startup.
+    assert VllmConfig.validate_mamba_block_size(config) is config
+    with patch.object(Platform, "update_block_size_for_backend"):
+        NPUPlatform.update_block_size_for_backend(config)
+    assert get_mamba_cache_mode(config) == "align"
+    assert config.cache_config.mamba_block_size == config.cache_config.block_size
+    assert config.cache_config.enable_prefix_caching is False
+
+
+@pytest.mark.parametrize("block_size,expected", [(None, 128), (4096, 128), (256, 256), (192, None)])
+def test_store_backend_alignment_preserves_valid_explicit_mamba_blocks(block_size, expected):
+    config = _config(connector=SimpleNamespace(kv_connector="AscendStoreConnector"))
+    config.cache_config.mamba_block_size = block_size
+    with patch.object(Platform, "update_block_size_for_backend"):
+        if expected is None:
+            with pytest.raises(AssertionError, match="multiple of block_size"):
+                NPUPlatform.update_block_size_for_backend(config)
+        else:
+            NPUPlatform.update_block_size_for_backend(config)
+            assert config.cache_config.mamba_block_size == expected
+    assert config.cache_config.enable_prefix_caching is False
+
+
 def test_disabled_hybrid_manager_does_not_force_align_mode():
     config = _config(
         connector=SimpleNamespace(kv_connector="AscendStoreConnector"),
@@ -374,7 +403,7 @@ def test_extract_hidden_states_does_not_force_align_mode():
     "disable_hybrid, speculative_method",
     [(False, None), (True, None), (False, "extract_hidden_states")],
 )
-def test_kv_store_without_prefix_caching_keeps_native_mamba_policy(disable_hybrid, speculative_method):
+def test_store_alignment_respects_hybrid_manager_and_speculation(disable_hybrid, speculative_method):
     config = _config(
         connector=SimpleNamespace(kv_connector="AscendStoreConnector"),
         disable_hybrid=disable_hybrid,
@@ -385,7 +414,8 @@ def test_kv_store_without_prefix_caching_keeps_native_mamba_policy(disable_hybri
 
     assert not config.cache_config.enable_prefix_caching
     assert config.cache_config.mamba_block_size == config.model_config.max_model_len
-    assert get_mamba_cache_mode(config.cache_config) == "none"
+    expected_mode = "align" if not disable_hybrid and speculative_method is None else "none"
+    assert get_mamba_cache_mode(config) == expected_mode
 
 
 @pytest.mark.parametrize("legacy_mode", ["none", "align", "all"])

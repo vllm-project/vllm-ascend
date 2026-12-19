@@ -288,10 +288,27 @@
 #       block size is set to 16 in vLLM which is not supported by Ascend.
 #    How：
 #       Set block size to 128 on npu.
+#       Preserve aligned recurrent-state blocks for AscendStore even when
+#       local HBM prefix caching is off, including main's manager-policy API.
 #    Related PR (if no, explain why):
 #       we'll fix this in vLLM soon.
 #    Future Plan:
 #       Remove this patch when vLLM merges the PR.
+#
+# ** 11. File: platform/patch_mamba_block_aligned_split.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target: `vllm.v1.core.sched.scheduler.Scheduler.__init__` and
+#       `Scheduler._mamba_block_aligned_split`.
+#   Why: Core gates recurrent checkpoint splitting on local prefix caching.
+#       Its final stop uses the base block size, which can skip the common
+#       DCP boundary needed for a reusable sparse KPool checkpoint.
+#   How: Enable splitting for Store-aligned Mamba layers without enabling
+#       local HBM lookups. Preserve consumer verification windows and use
+#       the scheduler's common boundary for sparse KPool prefills.
+#   Related PR: No upstream PR covers both requirements.
+#       Related issue: https://github.com/vllm-project/vllm/issues/54392
+#   Future plan: Remove both hooks when core can schedule external recurrent
+#       checkpoints independently of local APC at the resolved group boundary.
 #
 # ** 12. File: platform/patch_mamba_config_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

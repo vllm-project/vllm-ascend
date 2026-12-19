@@ -1,0 +1,4 @@
+pr: 26799
+entries:
+  - category: bugfix
+    text: Hybrid models using AscendStore can now reuse external prefixes when local prefix caching is disabled. Prefill preserves the recurrent checkpoint at the boundary shared by the cache groups.
