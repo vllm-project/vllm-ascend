@@ -241,7 +241,6 @@ def test_split_kv_cache_coalesces_interleaved_kernel_blocks() -> None:
     assert tuple(view.shape) == (num_blocks, page_bytes)
     assert tuple(view.stride()) == (page_bytes, 1)
     assert view.data_ptr() == key.data_ptr()
-    assert view.is_contiguous()
     assert view.dtype == torch.int8
     assert torch.equal(view, raw.view(num_blocks, page_bytes).view(torch.int8))
 
