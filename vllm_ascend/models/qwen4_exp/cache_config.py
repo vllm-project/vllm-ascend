@@ -118,7 +118,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
     # QSA main/raw/compressed owners. On vLLM 0.34.0 the group has no
     # manager_config, so identify them by the spec-level is_draft flag (set for
     # draft layers in get_kv_cache_spec).
-    if getattr(spec, "is_draft", False) and isinstance(spec, SlidingWindowSpec):
+    if isinstance(spec, SlidingWindowSpec) and getattr(spec, "is_draft", False):
         return HIDDEN
     if layer_name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec):
         return QSA_RAW
