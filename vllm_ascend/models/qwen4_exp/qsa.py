@@ -16,11 +16,12 @@
 
 import importlib
 import math
+import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
@@ -1444,6 +1445,48 @@ def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
         _qsa_full_graph_replay.reset(token)
 
 
+@dataclass(frozen=True, eq=False)
+class _UnionConfig:
+    """Static metadata inputs for one bound group. Never cache step-specific counts or schedules."""
+
+    bindings: tuple[tuple[str, int, weakref.ReferenceType[torch.Tensor]], ...]
+    candidate_slots: int
+    gbsa_metadata_config: tuple[int, int, int, str]
+
+    def matches(self, context) -> bool:
+        # Each builder owns a fixed layer group. MRV2 may replace its KV caches.
+        for name, cache_id, key in self.bindings:
+            cache = getattr(context.get(name), "kv_cache", None)
+            if id(cache) != cache_id:
+                return False
+            if not isinstance(cache, tuple) or not cache or cache[0] is not key():
+                return False
+        return True
+
+
+def _resolve_union_config(context, layer_names: list[str], candidate_slots: int) -> _UnionConfig | None:
+    gbsa_metadata_config = None
+    bindings = []
+    for index, name in enumerate(layer_names):
+        member = context.get(name)
+        cache = getattr(member, "kv_cache", None)
+        if not _qsa_cache_is_bound(cache) or not cache:
+            return None
+        if index and _compact_qsa_width(member) - 3 != candidate_slots:
+            return None
+        # C4/C8 restore preserves the page/head axes. Use the logical head dimension,
+        # since the packed MXFP4 cache stores two values per byte.
+        kv_heads, layout = resolve_qsa_kv_layout(cache[0])
+        layer_gbsa_metadata_config = (member.num_heads, kv_heads, member.head_dim, layout)
+        if gbsa_metadata_config is not None and gbsa_metadata_config != layer_gbsa_metadata_config:
+            return None
+        gbsa_metadata_config = layer_gbsa_metadata_config
+        bindings.append((name, id(cache), weakref.ref(cache[0])))
+    if gbsa_metadata_config is None:
+        return None
+    return _UnionConfig(tuple(bindings), candidate_slots, gbsa_metadata_config)
+
+
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     supports_idle_dp_metadata = True
 
@@ -1497,7 +1540,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         main_metadata = attn_metadata.get(layer_names[0])
         if main_metadata is None:
             return
-        layer = self.vllm_config.compilation_config.static_forward_context.get(layer_names[0])
+        context = self.vllm_config.compilation_config.static_forward_context
+        layer = context.get(layer_names[0])
         if not hasattr(layer, "indexer"):
             return
         compressed_metadata = attn_metadata.get(layer.indexer.compressed_key_cache.prefix)
@@ -1590,11 +1634,21 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             prepared_metadata_ids.add(id(main_metadata))
             return
 
+        # build() only plans quantized Union batches for a dedicated KV producer.
+        config = getattr(self, "_union_config", None) if request_plan.union_batches else None
+        if config is not None and config.matches(context):
+            candidate_slots = config.candidate_slots
+        else:
+            candidate_slots = _compact_qsa_width(layer) - 3
+            if request_plan.union_batches:
+                config = _resolve_union_config(context, layer_names, candidate_slots)
+                self._union_config = config
         main_metadata.qsa_request_plan = prepare_qsa_union_batches(
             request_plan,
             compressed_metadata.seq_lens,
             main_metadata.block_table,
-            candidate_slots=_compact_qsa_width(layer) - 3,
+            candidate_slots=candidate_slots,
+            gbsa_metadata_config=config.gbsa_metadata_config if config is not None else None,
         )
         self._prepare_request_layout(layer, main_metadata, attn_metadata)
         prepared_metadata_ids.add(id(main_metadata))
