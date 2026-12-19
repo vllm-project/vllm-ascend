@@ -13,7 +13,10 @@ transition watermark to that share of the pool, never below the hot-region
 cost of one request. ``VLLM_ASCEND_HISPARSE_PIN_WATERMARK`` (default 0.03)
 keeps the pages of a Host-readable request pinned while the pool holds that
 many free blocks. Below the line the request releases pages tail first until
-the pool reaches it again.
+the pool reaches it again. The same line applies when a restore completes:
+while the pool has room, pages that arrived from Host stay pinned instead of
+going back to the free queue, from where the next import would take them and
+leave the running batch on the row-fetch decode graph.
 """
 
 from __future__ import annotations
@@ -43,6 +46,12 @@ _UNPIN_ANCHORS = (
     "if not state.pinned_clean:",
     "self._unpin_pages(request_id, state, sorted(",
     "state.pinned_clean, reverse=True",
+)
+_COMPLETE_ANCHORS = (
+    "clean_runs: list[tuple[str, list[int]]] = []",
+    "if pending.restore:",
+    "self._record_copy(request_id, page_idx, pending.host_block)",
+    "self._unpin_pages(request_id, self.request_states[request_id], pages)",
 )
 _PATCH_APPLIED = "_ascend_watermarks_applied"
 _PIN_MIN_FREE_BLOCKS = "_ascend_pin_min_free_blocks"
@@ -111,9 +120,65 @@ def _unpin_clean_pages(self: HiSparseCoordinator, request_id: str, state: Any, m
     self._unpin_pages(request_id, state, released)
 
 
+@functools.wraps(HiSparseCoordinator._complete_host_writes)
+def _complete_host_writes(self: HiSparseCoordinator) -> None:
+    """Core's completion of Host writes; completed restores keep their pages above the pin line."""
+    completed = [
+        pending
+        for pending in self.pending_spills.values()
+        if pending.enqueue_applied
+        and pending.expected_worker_completions
+        and pending.worker_completions >= pending.expected_worker_completions
+    ]
+    completed_request_ids: dict[str, None] = {}
+    clean_runs: list[tuple[str, list[int]]] = []
+    restored_pages: dict[str, list[int]] = {}
+    for pending in completed:
+        self.pending_spills.pop(pending.transfer_id, None)
+        request_id, page_idx = pending.page
+        pending.request_state.pending_pages.pop(page_idx, None)
+        if self.request_states.get(request_id) is pending.request_state:
+            if not pending.restore:
+                pending.request_state.valid_pages.add(page_idx)
+            completed_request_ids[request_id] = None
+            if page_idx in pending.request_state.valid_pages:
+                pending.request_state.pinned_clean.add(page_idx)
+                if clean_runs and clean_runs[-1][0] == request_id:
+                    clean_runs[-1][1].append(page_idx)
+                else:
+                    clean_runs.append((request_id, [page_idx]))
+                if pending.restore:
+                    self._record_copy(request_id, page_idx, pending.host_block)
+                    restored_pages.setdefault(request_id, []).append(page_idx)
+        elif pending.request_state.publication is not None:
+            if not pending.restore:
+                pending.request_state.valid_pages.add(page_idx)
+            self._publish_detached_blocks(pending.request_state)
+        assert self.host_manager is not None
+        self.host_manager.block_pool.free_blocks([pending.host_block])
+    pin_min_free_blocks = getattr(self, _PIN_MIN_FREE_BLOCKS, 0)
+    for request_id, pages in clean_runs:
+        if self._can_read_from_host(request_id):
+            if pin_min_free_blocks and self.gpu_pool.get_num_free_blocks() >= pin_min_free_blocks:
+                # The pool has room for imports: the request keeps the pages it
+                # received from Host, like the pages of any resident request.
+                kept = set(restored_pages.get(request_id, ()))
+                if kept:
+                    pages = [page_idx for page_idx in pages if page_idx not in kept]
+                    if not pages:
+                        continue
+            self._unpin_pages(request_id, self.request_states[request_id], pages)
+    for request_id in completed_request_ids:
+        state = self.request_states[request_id]
+        while state.ready_prefix_pages in state.valid_pages:
+            state.ready_prefix_pages += 1
+        self._publish_host_blocks_if_ready(request_id)
+
+
 _ORIGINAL_INIT = HiSparseCoordinator.__init__
 _ORIGINAL_UPDATE_RESIDENCY = HiSparseCoordinator.update_residency
 _ORIGINAL_UNPIN_CLEAN_PAGES = HiSparseCoordinator._unpin_clean_pages
+_ORIGINAL_COMPLETE_HOST_WRITES = HiSparseCoordinator._complete_host_writes
 
 
 def _install(name: str, replacement: Any, original: Any, anchors: tuple[str, ...]) -> None:
@@ -132,6 +197,7 @@ def _install(name: str, replacement: Any, original: Any, anchors: tuple[str, ...
 
 # The pin watermark needs both residency methods; the transition watermark
 # only needs the constructor.
+_install("_complete_host_writes", _complete_host_writes, _ORIGINAL_COMPLETE_HOST_WRITES, _COMPLETE_ANCHORS)
 _install("update_residency", update_residency, _ORIGINAL_UPDATE_RESIDENCY, _RESIDENCY_ANCHORS)
 _install("_unpin_clean_pages", _unpin_clean_pages, _ORIGINAL_UNPIN_CLEAN_PAGES, _UNPIN_ANCHORS)
 if getattr(HiSparseCoordinator.update_residency, _PATCH_APPLIED, False) and getattr(

@@ -150,7 +150,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # resident pages (pin watermark). While the pool holds this many free
     # blocks, the pages stay pinned and the request reads from the device.
     # The default is 0.03; "0" releases every clean page on each step, as Core
-    # does. Not sensitive.
+    # does. The same line holds for the pages of a completed restore: while
+    # the pool has room they stay pinned instead of returning to the free
+    # queue, from where the next import would take them. Not sensitive.
     "VLLM_ASCEND_HISPARSE_PIN_WATERMARK": lambda: _float_env("VLLM_ASCEND_HISPARSE_PIN_WATERMARK", 0.03),
     # Minimum number of bulk pages (every page before the tail page) of an
     # imported request for vLLM Ascend to restore the pages on a side stream

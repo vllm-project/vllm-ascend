@@ -164,14 +164,17 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #      (`transition_watermark`)
 #   2. `vllm.v1.hisparse.coordinator.HiSparseCoordinator.update_residency`
 #   3. `vllm.v1.hisparse.coordinator.HiSparseCoordinator._unpin_clean_pages`
+#   4. `vllm.v1.hisparse.coordinator.HiSparseCoordinator._complete_host_writes`
 #    Why:
 #       Core fixes the share of the pool that stays free for imports at one
 #       tenth and releases every clean page of a request that can read from
 #       Host rows. With three 1M-token requests in a 25,861-block pool the
 #       tenth leaves the third request partly on Host, and the whole batch runs
-#       on the slower row-fetch decode graph. The watermarks are attributes of
-#       the coordinator with no configuration hook, and `update_residency` has
-#       no parameter for keeping pages pinned while the pool has room.
+#       on the slower row-fetch decode graph. Core also returns every page of a
+#       completed restore to the free queue although the request still reads
+#       it, and the next import takes these blocks from the running batch. Both
+#       methods have no parameter for keeping pages pinned while the pool has
+#       room.
 #    How:
 #       The constructor wrapper keeps Core's constructor and then sets the
 #       transition watermark to `VLLM_ASCEND_HISPARSE_TRANSITION_WATERMARK`
@@ -180,8 +183,10 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #       Core's versions with the pin watermark: while the pool holds
 #       `VLLM_ASCEND_HISPARSE_PIN_WATERMARK` (default 0.03) of its blocks free,
 #       a Host-readable request keeps its pages pinned; below that line it
-#       releases pages tail first until the pool reaches it. "0" restores
-#       Core's release of every clean page. Anchor lines of the three Core
+#       releases pages tail first until the pool reaches it. `_complete_host_writes`
+#       is Core's version with the same line: pages that arrived through a
+#       restore are not handed back while the pool has room. "0" restores
+#       Core's release of every clean page. Anchor lines of the four Core
 #       methods are checked, and a method whose Core version changed is left
 #       untouched with a warning.
 #    Related PR (if no, explain why):
