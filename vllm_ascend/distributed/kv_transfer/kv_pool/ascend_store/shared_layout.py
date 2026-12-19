@@ -316,6 +316,10 @@ class SharedPoolLayout:
         if remainder or (peer != dcp_size and dcp_size > 1 and interleave != chunk_size):
             raise ValueError("Cross-DCP requires contiguous, evenly divisible sequence shards")
         self.interleave = self.local_chunk_size if peer != dcp_size else interleave
+        # The peer-width optimization may split a contiguous native page into
+        # multiple Store objects. Keep the native stripe for destination math.
+        self.native_interleave = chunk_size if dcp_size == 1 or peer != dcp_size else interleave
+        self.requires_scatter = False
         self.metadata = metadata
         self.mla = all(isinstance(spec, MLAAttentionSpec) for spec in specs.values())
         # MLA has one head per sequence shard. GQA replicates complete heads on
@@ -424,24 +428,39 @@ class SharedPoolLayout:
         self.schema = hashlib.sha256(repr(schema).encode()).hexdigest()
         self.family = f"shared_v1_{'state' if self.state else 'hnd_kv'}_{self.schema}"
 
-    def producer_view(self, page, hash_size):
+    def producer_view(self, page, hash_size, dcp_layouts=None):
         """Project the registered D components onto P's object namespace.
 
         Only the wire geometry changes. Keep D's block_size, tensor views,
         head ownership and ordinary prefix lookup templates untouched.
         """
-        if page == self.chunk_size and hash_size == self.hash_block_size:
-            return self
         if page <= 0 or hash_size <= 0 or page % hash_size:
             raise ValueError("Invalid producer page or hash size")
-        if page != self.chunk_size:
-            if self.store_dcp_size != 1:
-                raise ValueError("Shared DCP requires equal logical page sizes")
-            if not self.state and any(page % spec.tokens_per_state for spec in self.specs.values()):
-                raise ValueError("Producer page splits a compressed row")
+        local = (self.store_dcp_size, self.common_dcp_size, self.interleave)
+        if dcp_layouts is None:
+            # Legacy manifests can only use the locally configured Store stripes.
+            if self.store_dcp_size > 1 and page != self.chunk_size:
+                raise ValueError("Legacy DCP handoffs require equal logical page sizes")
+            width, common, stripe = local
+        else:
+            width, common, stripe = dcp_layouts.get(next(iter(self.specs)), (1, 1, 1))
+        if width < 1 or common < 1 or stripe < 1 or width % common or page % width:
+            raise ValueError("Invalid producer DCP shard geometry")
+        if width > 1 and (not self.mla or (page // width) % stripe):
+            raise ValueError("Producer DCP interleave must divide the MLA shard")
+        alignment = stripe if width > 1 else page
+        if not self.state and any(alignment % spec.tokens_per_state for spec in self.specs.values()):
+            raise ValueError("Producer page or DCP interleave splits a compressed row")
+        remap = page != self.chunk_size or (width, common, stripe) != local
+        if not remap and hash_size == self.hash_block_size:
+            return self
         projected = copy(self)
         projected.chunk_size = page
-        projected.local_chunk_size = page // self.store_dcp_size
+        projected.store_dcp_size = width
+        projected.common_dcp_size = common
+        projected.interleave = stripe
+        projected.local_chunk_size = page // width
+        projected.requires_scatter = remap and not self.state
         projected.hash_block_size = hash_size
         projected._set_schema()
         return projected
@@ -580,43 +599,95 @@ class SharedPoolLayout:
 
     def _tail_parts(self, digest: str, valid_tokens: int):
         """Project a logical prefix onto non-empty local component ranges."""
-        rounds, tail = divmod(valid_tokens, self.interleave * self.store_dcp_size)
         partial = self.partial_digest(digest, valid_tokens)
         for rank, offset in self._sequence_parts():
-            residual = min(self.interleave, max(0, tail - rank * self.interleave))
-            rows = rounds * self.interleave + residual
+            rows = self._shard_tokens(rank, valid_tokens)
             if any(rows >= spec.tokens_per_state for spec in self.specs.values()):
                 for index, shard in enumerate(self.local_shards):
                     yield self.key(shard, partial, dcp_rank=rank), index, offset, rows
 
+    def _shard_tokens(self, rank, length):
+        rounds, tail = divmod(length, self.interleave * self.store_dcp_size)
+        residual = min(self.interleave, max(0, tail - rank * self.interleave))
+        return rounds * self.interleave + residual
+
     def partial_keys(self, digest: str, valid_tokens: int) -> tuple[str, ...]:
         return tuple(key for key, *_ in self._tail_parts(digest, valid_tokens))
 
+    def _owned_ranges(self, start, end):
+        """Map global positions to a P object offset and a D block-table slot."""
+        dst = self.native_interleave
+        src = self.interleave if self.store_dcp_size > 1 else self.chunk_size
+        first = start // dst
+        first += (self.metadata.dcp_rank - first) % self.dcp_size
+        for stripe in range(first, (end + dst - 1) // dst, self.dcp_size):
+            pos = max(start, stripe * dst)
+            stop = min(end, (stripe + 1) * dst)
+            while pos < stop:
+                # P resets its object offsets at every logical page. D's
+                # block table, including a local prefix, uses absolute slots.
+                source_stripe, inner = divmod(pos - start, src)
+                cycle, rank = divmod(source_stripe, self.store_dcp_size)
+                local = stripe // self.dcp_size * dst + pos % dst
+                index, offset = divmod(local, self.block_size)
+                count = min(stop - pos, src - inner)
+                yield rank, cycle * src + inner, index, offset, count
+                pos += count
+
     def restore_pages(self, start, length, digest, blocks, unhashed, local_tokens, receive_end):
-        """Scatter a contiguous producer object into private D pages in wire order."""
-        if self.state or self.store_dcp_size != 1:
-            raise ValueError("Only unstriped attention pages support PD scatter")
-        # A shared local prefix and the recomputed last token may both cut
-        # through a producer object. Preserve their byte offsets but never
-        # target a shared block or require an unallocated last-token page.
-        spans = []
-        end = start + length
-        for index in range(start // self.block_size, (end - 1) // self.block_size + 1):
-            base = index * self.block_size
-            block = None
-            if base < receive_end:
-                if index >= len(blocks) or not 0 < blocks[index] < self.num_blocks:
-                    raise ValueError("PD scatter has no allocated attention block")
-                private = blocks[index] in unhashed if unhashed is not None else base + self.block_size > local_tokens
-                if private:
-                    block = blocks[index]
-            spans.append((block, max(start - base, 0), min(end - base, self.block_size)))
-        if not any(block is not None for block, _, _ in spans):
-            return ()
-        keys = self.object_keys(digest) if length == self.chunk_size else self.partial_keys(digest, length)
-        return tuple(
-            plan for index, key in enumerate(keys) if (plan := self._component_object(key, index, spans)).segments
-        )
+        """Scatter the intersection of P and D stripes in producer byte order."""
+        if self.state or start % self.chunk_size or not 0 < length <= self.chunk_size:
+            raise ValueError("Invalid attention page for PD scatter")
+        spans: dict[int, list[tuple[int | None, int, int]]] = {}
+        cursors: dict[int, int] = {}
+        logical = self.block_size * self.dcp_size
+        for rank, source, index, offset, count in self._owned_ranges(start, start + length):
+            # A last-token-only D page need not have been allocated yet.
+            if index * logical >= receive_end:
+                continue
+            if index >= len(blocks) or not 0 < blocks[index] < self.num_blocks:
+                raise ValueError("PD scatter has no allocated attention block")
+            block = blocks[index]
+            private = block in unhashed if unhashed is not None else (index + 1) * logical > local_tokens
+            if not private:
+                continue
+            parts = spans.setdefault(rank, [])
+            gap = source - cursors.get(rank, 0)
+            if gap:
+                # Account for other D ranks and local hits in every component,
+                # without issuing any reads for those bytes.
+                parts.append((None, 0, gap))
+            if parts and parts[-1][0] == block and parts[-1][2] == offset:
+                parts[-1] = (block, parts[-1][1], offset + count)
+            else:
+                parts.append((block, offset, offset + count))
+            cursors[rank] = source + count
+
+        if length != self.chunk_size:
+            digest = self.partial_digest(digest, length)
+        plans = []
+        for rank, parts in spans.items():
+            remaining = self._shard_tokens(rank, length) - cursors[rank]
+            if remaining:
+                parts.append((None, 0, remaining))
+            for index, shard in enumerate(self.local_shards):
+                key = self.key(shard, digest, dcp_rank=rank)
+                plan = self._component_object(key, index, parts)
+                if plan.segments:
+                    plans.append(plan)
+        return tuple(plans)
+
+    def remapped_keys(self, digest, length, tp_rank, tp_size, store_tp):
+        """Partition P's existing key references independently of D's read fanout."""
+        if length != self.chunk_size:
+            digest = self.partial_digest(digest, length)
+        parts = self.store_dcp_size // self.common_dcp_size
+        for slot in range(tp_rank, store_tp, tp_size):
+            first = slot % self.common_dcp_size * parts
+            for rank in range(first, first + parts):
+                tokens = self._shard_tokens(rank, length)
+                if any(tokens >= spec.tokens_per_state for spec in self.specs.values()):
+                    yield self.key(0, digest, dcp_rank=rank)
 
     def partial_objects(self, start: int, block_id: int, digest: str, valid_tokens: int) -> tuple[PoolObject, ...]:
         """PD-only compact tail, preserving the full object's component order.

@@ -69,7 +69,9 @@ class PoolPDWorker:
         layouts = (
             self.transfer.prefix_layouts(request.store_tp)
             if request.producer_pages is None
-            else self.transfer.pd_layouts(request.store_tp, request.producer_pages, request.producer_hash_size)
+            else self.transfer.pd_layouts(
+                request.store_tp, request.producer_pages, request.producer_hash_size, request.producer_dcp
+            )
         )
         for gid, layout, draft in layouts:
             if writing and layout.replicated and layout.writer_rank != 0:
@@ -95,20 +97,20 @@ class PoolPDWorker:
                 unhashed = set(request.unhashed_block_ids[gid])
                 first = 0
             needs_tail = keys_only or writing or receive_end > complete * layout.chunk_size
+            scatter = not writing and request.producer_pages is not None and layout.requires_scatter
             pages = self._attention_pages(
                 request, layout, draft, first, complete, remainder if needs_tail else 0, tail_only
             )
             for index, length, digest in pages:
                 full = length == layout.chunk_size
                 start = index * layout.chunk_size
-                if keys_only:
+                if keys_only and scatter and (layout.store_dcp_size > 1 or layout.dcp_size > 1):
+                    plans.extend(
+                        layout.remapped_keys(digest, length, self.pool.tp_rank, self.pool.tp_size, request.store_tp)
+                    )
+                elif keys_only:
                     add_keys(layout, layout.object_keys(digest) if full else layout.partial_keys(digest, length))
-                elif (
-                    not writing
-                    and request.producer_pages is not None
-                    and layout.store_dcp_size == 1
-                    and layout.chunk_size != layout.block_size
-                ):
+                elif scatter:
                     plans.extend(
                         layout.restore_pages(start, length, digest, blocks, unhashed, request.local_tokens, receive_end)
                     )
@@ -216,7 +218,7 @@ class PoolPDWorker:
                 whole.append(plan)
         if partial:
             # Keyed GET cannot omit bytes from the middle of an object. Use
-            # offset reads for the boundary objects only. Keep background
+            # offset reads for DCP stripes and partial hits. Keep background
             # receive sessions separate from ordinary layerwise I/O.
             io = MemcacheStoreLayoutIO(self.transfer.io.backend, self.transfer.io.lease_ttl_ms)
             session = io.begin(partial, writing=False)
@@ -257,7 +259,10 @@ class PoolPDWorker:
             raise ValueError(request.load_error)
         if request.handoff_schema is not None:
             expected = self.transfer.describe_groups(
-                request.store_tp, pages=request.producer_pages, hash_size=request.producer_hash_size
+                request.store_tp,
+                pages=request.producer_pages,
+                hash_size=request.producer_hash_size,
+                dcp_layouts=request.producer_dcp,
             )["handoff_schema"]
             if request.handoff_schema != expected:
                 raise ValueError("Incompatible pool PD cache schema for producer Store TP")

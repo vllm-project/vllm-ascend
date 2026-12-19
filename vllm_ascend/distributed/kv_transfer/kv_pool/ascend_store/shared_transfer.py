@@ -580,22 +580,34 @@ class SharedPoolTransfer:
         yield from self.request_states.items()
         yield from self.draft_request_states.items()
 
-    def pd_layouts(self, store_tp, pages, hash_size):
+    def pd_layouts(self, store_tp, pages, hash_size, dcp_layouts=None):
         for gid, layout, draft in self.prefix_layouts(store_tp):
             if pages is not None:
-                layout = layout.producer_view(pages[gid], hash_size)
+                layout = layout.producer_view(pages[gid], hash_size, dcp_layouts)
+                if store_tp is None or store_tp % layout.common_dcp_size:
+                    raise ValueError("Producer DCP layout is incompatible with Store TP")
             yield gid, layout, draft
 
-    def describe_groups(self, store_tp=None, *, pages=None, hash_size=None):
+    def describe_groups(self, store_tp=None, *, pages=None, hash_size=None, dcp_layouts=None):
         if not self._registered:
             raise RuntimeError("Shared pool caches have not been registered")
         prefix_groups = set(self.layouts) | set(self.draft_layouts)
         state_groups = set(self.request_states) | set(self.draft_request_states)
-        families = [(draft, gid, layout.family) for gid, layout, draft in self.pd_layouts(store_tp, pages, hash_size)]
+        families = []
+        stripes = {}
+        for gid, layout, draft in self.pd_layouts(store_tp, pages, hash_size, dcp_layouts):
+            families.append((draft, gid, layout.family))
+            # A group can contain striped MLA and a replicated indexer. The
+            # first owner identifies each layout without listing every layer.
+            if layout.store_dcp_size > 1:
+                stripes[next(iter(layout.specs))] = [layout.store_dcp_size, layout.common_dcp_size, layout.interleave]
+        if dcp_layouts is not None and dcp_layouts != stripes:
+            raise ValueError("Unknown producer DCP layout")
         for draft, states in ((False, self.request_states), (True, self.draft_request_states)):
             families.extend((draft, gid, layout.metadata.cache_family) for gid, layout in states.items())
         return {
             "version": 1,
+            "dcp_layouts": stripes,
             "handoff_schema": hashlib.sha256(repr(sorted(families)).encode()).hexdigest(),
             "group_count": len(self.worker.kv_cache_config.kv_cache_groups),
             "target_groups": sorted(prefix_groups | state_groups),

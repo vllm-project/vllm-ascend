@@ -22,7 +22,21 @@ from .test_shared_io import MemoryBackend
 from .test_shared_layout import copy_modes, state
 
 
-def bind(backend, tp, pcp, dcp, rank, spec, caches, *, interleave=4, peer=None, role="kv_producer", hash_size=None):
+def bind(
+    backend,
+    tp,
+    pcp,
+    dcp,
+    rank,
+    spec,
+    caches,
+    *,
+    interleave=4,
+    peer=None,
+    role="kv_producer",
+    hash_size=None,
+    num_blocks=3,
+):
     # In a full DCP group rank order is sorted by global rank. A
     # PCP-only DCP group spans the PCP coordinates of a single TP rank.
     pcp_rank, tp_rank = divmod(rank, tp)
@@ -50,7 +64,7 @@ def bind(backend, tp, pcp, dcp, rank, spec, caches, *, interleave=4, peer=None, 
         cache_transfer_granularity=spec.block_size * dcp,
         hash_block_size=hash_size or spec.block_size * dcp,
         kv_cache_config=SimpleNamespace(
-            num_blocks=3, kv_cache_groups=[SimpleNamespace(layer_names=list(caches), kv_cache_spec=spec)]
+            num_blocks=num_blocks, kv_cache_groups=[SimpleNamespace(layer_names=list(caches), kv_cache_spec=spec)]
         ),
         _as_cache_tuple=tuple,
     )
@@ -303,6 +317,173 @@ def test_pd_producer_pages_restore_into_private_kernel_blocks(p_page, d_page, le
         torch.testing.assert_close(actual, expected)
     producer.transfer.close()
     decoder.transfer.close()
+
+
+def _stripe_endpoint(backend, geometry, rank, source, ratio, peer=None):
+    width, page, stripe = geometry
+    tp, pcp = (2, 2) if source and width > 1 else (4 if source else width, 1)
+    spec = MLAAttentionSpec(block_size=page, num_kv_heads=1, head_size=3, dtype=torch.float32, tokens_per_state=ratio)
+    values = tuple(torch.full((9, page // ratio, 1, n), -1.0) for n in (2, 1))
+    caches = {"model.layers.0.attn": tuple(t.view(-1, 2 // ratio, 1, t.shape[-1]) for t in values)}
+    worker = bind(
+        backend,
+        tp,
+        pcp,
+        width,
+        rank,
+        spec,
+        caches,
+        interleave=stripe,
+        peer=peer,
+        role="kv_producer" if source else "kv_consumer",
+        hash_size=2 if source else page,
+        num_blocks=9,
+    )
+    return worker, values
+
+
+def _fill_stripes(values, geometry, rank, blocks, length, ratio, local=0):
+    # Oracle independent of the transfer planner. Filter the global token
+    # sequence by owner, then pack its complete rows in local table order.
+    width, page, stripe = geometry
+    owned = [t for t in range(length) if t // stripe % width == rank]
+    for row in range(len(owned) // ratio):
+        token = owned[row * ratio]
+        if token < local:
+            continue
+        index, offset = divmod(row, page // ratio)
+        for component, value in enumerate(values):
+            value[blocks[index], offset] = token * 10 + component * 3 + torch.arange(value.shape[-1])
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize(
+    "prefill,decode,length,local,peer",
+    [
+        ((2, 4, 4), (4, 4, 4), 23, 0, None),
+        ((4, 4, 4), (2, 4, 4), 23, 8, None),
+        ((2, 6, 2), (4, 4, 4), 23, 16, None),
+        ((4, 4, 2), (2, 6, 6), 25, 12, None),
+        ((2, 4, 2), (2, 4, 4), 15, 0, None),
+        ((1, 6, 6), (4, 4, 2), 23, 16, None),
+        ((4, 4, 2), (1, 6, 6), 19, 6, None),
+        ((2, 8, 8), (4, 6, 2), 31, 0, 4),
+        ((2, 128, 128), (4, 128, 128), 512, 0, None),
+    ],
+)
+def test_pd_global_token_mapping_across_dcp_pages(prefill, decode, length, local, peer, ratio):
+    backend = MemoryBackend()
+    pins: Counter[str] = Counter()
+    releases: Counter[str] = Counter()
+    source_blocks = [3, 1, 6, 2, 7, 4, 8, 5]
+    page = prefill[0] * prefill[1]
+    hashes = [bytes([i]) for i in range(length // 2)]
+    tail = PoolPDRequest("r", length + 1, "prompt", [source_blocks], hashes, cache_tokens=length, store_tp=4)
+    for rank in range(4):
+        producer, values = _stripe_endpoint(backend, prefill, rank, True, ratio, peer)
+        _fill_stripes(values, prefill, producer.pool.dcp_rank, source_blocks, length, ratio)
+        groups = producer.transfer.describe_groups()
+        full = ReqMeta(
+            "r", block_ids_by_group=[source_blocks], block_hashes=hashes, can_save=True, save_end_token=length
+        )
+        plans = producer.transfer._plans(full, writing=True) + producer._plans(tail, tail_only=True, writing=True)
+        pins.update(producer._plans(tail, tail_only=False, writing=True, keys_only=True))
+        if plans:
+            copy_modes(producer.transfer.io, plans, True, False)
+        producer.transfer.close()
+    assert set(pins) == backend.readable
+    logical = decode[0] * decode[1]
+    blocks = [8, 1, 4, 7, 2, 6, 3, 5][: (length + logical - 1) // logical]
+    receive = replace(
+        tail,
+        block_ids=[blocks],
+        local_tokens=local,
+        unhashed_block_ids=[blocks[local // logical :]],
+        handoff_schema=groups["handoff_schema"],
+        producer_pages=[page],
+        producer_hash_size=2,
+        producer_dcp=groups["dcp_layouts"],
+    )
+    for rank in range(decode[0]):
+        decoder, values = _stripe_endpoint(backend, decode, rank, False, ratio)
+        expected = tuple(torch.full_like(t, -1) for t in values)
+        _fill_stripes(expected, decode, decoder.pool.dcp_rank, blocks, length, ratio, local)
+        before = decoder.transfer.describe_groups()
+        decoder._restore(receive)
+        assert before == decoder.transfer.describe_groups()
+        releases.update(decoder._plans(receive, tail_only=False, writing=False, keys_only=True))
+        for actual, wanted in zip(values, expected, strict=True):
+            torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+        decoder.transfer.close()
+    assert releases == pins
+    assert not backend.leases
+
+
+def test_pd_dcp_maps_replicated_indexer_independently():
+    backend = MemoryBackend()
+    tail = PoolPDRequest("r", 15, "prompt", [[1, 2]], [b"prefix"], store_tp=4)
+    for rank in range(4):
+        p, tensors = mla_worker(backend, 2, 2, 2, rank, True)
+        for name, (value,) in tensors.items():
+            if "indexer" in name:
+                value[1:] = torch.arange(16).view(2, 8, 1, 1)
+            else:
+                value[1:] = torch.arange(16).view(2, 2, 4)[:, p.pool.dcp_rank, :, None, None]
+        groups = p.transfer.describe_groups()
+        assert groups["dcp_layouts"] == {"model.layers.0.attn": [2, 2, 4]}
+        plans = p._plans(tail, tail_only=False, writing=True)
+        if plans:
+            copy_modes(p.transfer.io, plans, True, False)
+        p.transfer.close()
+    for rank in range(4):
+        d, tensors = mla_worker(backend, 4, 1, 4, rank, False, interleave=2)
+        receive = replace(
+            tail,
+            block_ids=[[2]],
+            producer_pages=[8],
+            producer_hash_size=8,
+            producer_dcp=groups["dcp_layouts"],
+            handoff_schema=groups["handoff_schema"],
+        )
+        d._restore(receive)
+        for name, (value,) in tensors.items():
+            expected = torch.full_like(value, -1)
+            width = 1 if "indexer" in name else 4
+            tokens = [t for t in range(15) if t // 2 % width == rank % width]
+            expected[2, : len(tokens)] = torch.tensor(tokens)[:, None, None]
+            torch.testing.assert_close(value, expected)
+        d.transfer.close()
+
+
+def test_pd_dcp_invalid_geometry_and_missing_ranges_fail_before_copy():
+    backend = MemoryBackend()
+    p, _ = _stripe_endpoint(backend, (2, 4, 4), 0, True, 2)
+    d, values = _stripe_endpoint(backend, (4, 4, 2), 0, False, 2)
+    groups = p.transfer.describe_groups()
+    receive = PoolPDRequest(
+        "r",
+        9,
+        "prompt",
+        [[1]],
+        [b"h"] * 4,
+        cache_tokens=8,
+        store_tp=4,
+        producer_pages=[8],
+        producer_hash_size=2,
+        producer_dcp=groups["dcp_layouts"],
+        handoff_schema=groups["handoff_schema"],
+    )
+    for geometry in ([2, 2, 3], [2, 2, 1], [2, 2, 2], [3, 3, 2], [2, 3, 2]):
+        with pytest.raises(ValueError, match="DCP|compressed|schema"):
+            d._restore(replace(receive, producer_dcp={"model.layers.0.attn": geometry}))
+    with pytest.raises(ValueError, match="allocated"):
+        d._restore(replace(receive, block_ids=[[0]]))
+    with pytest.raises(RuntimeError, match="lease"):
+        d._restore(receive)
+    assert not backend.leases
+    assert all(torch.all(t == -1) for t in values)
+    p.transfer.close()
+    d.transfer.close()
 
 
 def test_pcp_state_handoff_uses_decode_checkpoint_index(monkeypatch):

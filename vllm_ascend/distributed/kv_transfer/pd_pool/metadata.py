@@ -24,7 +24,7 @@ def _page_ends(pages, cache_end):
     return sorted({end for page in set(pages) if page for end in range(page, cache_end + 1, page)})
 
 
-def producer_manifest(tail, pages, hash_size, lookahead):
+def producer_manifest(tail, pages, hash_size, lookahead, dcp_layouts):
     ends = _page_ends(pages, tail.cache_tokens - lookahead)
     if ends and ends[-1] > len(tail.block_hashes) * hash_size:
         raise ValueError("Missing pool PD producer prefix hash")
@@ -32,6 +32,7 @@ def producer_manifest(tail, pages, hash_size, lookahead):
         "prompt": tail.prompt_digest,
         "pages": pages,
         "hash_size": hash_size,
+        "dcp_layouts": dcp_layouts,
         "hashes": [tail.block_hashes[end // hash_size - 1].hex() for end in ends],
     }
 
@@ -43,6 +44,18 @@ def read_producer_manifest(manifest, digest, cache_end, local_pages, lookahead):
     pages = manifest.get("pages")
     size = manifest.get("hash_size")
     hashes = manifest.get("hashes")
+    dcp_layouts = manifest.get("dcp_layouts")
+    if "dcp_layouts" in manifest and (
+        not isinstance(dcp_layouts, dict)
+        or any(
+            not isinstance(owner, str)
+            or not isinstance(geometry, list)
+            or len(geometry) != 3
+            or any(type(value) is not int or value <= 0 for value in geometry)
+            for owner, geometry in dcp_layouts.items()
+        )
+    ):
+        raise ValueError("Invalid pool PD producer DCP layout")
     if (
         type(size) is not int
         or size <= 0
@@ -64,7 +77,7 @@ def read_producer_manifest(manifest, digest, cache_end, local_pages, lookahead):
         if not isinstance(value, str) or not value or len(value) > 128 or bytes.fromhex(value).hex() != value:
             raise ValueError("Invalid pool PD producer hash")
         blocks[end // size - 1] = bytes.fromhex(value)
-    return pages, size, blocks
+    return pages, size, blocks, dcp_layouts
 
 
 def _encode_prompt_tokens(tokens: list[int]) -> bytes:
@@ -121,6 +134,8 @@ class PoolPDRequest:
     handoff_schema: str | None = None
     producer_pages: list[int] | None = None
     producer_hash_size: int | None = None
+    # None denotes a legacy handoff. An empty mapping means unstriped P.
+    producer_dcp: dict[str, list[int]] | None = None
 
 
 @dataclass

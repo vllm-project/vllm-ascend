@@ -35,6 +35,7 @@ class PoolPDScheduler:
         store_tp=None,
         handoff_schema=None,
         page_sizes=None,
+        dcp_layouts=None,
         require_schema=False,
         request_hash_block_size=None,
         hash_lookahead=0,
@@ -44,6 +45,7 @@ class PoolPDScheduler:
         self.handoff_ttl_s = handoff_ttl_s
         self.handoff_schema = handoff_schema
         self.page_sizes = page_sizes
+        self.dcp_layouts = dcp_layouts or {}
         self.manifests = {}
         self.require_schema = require_schema
         self.local_tp = local_tp
@@ -111,8 +113,12 @@ class PoolPDScheduler:
             # the producer pages. It checks both restores and release-only hits.
             if not self.pool.can_put:
                 return None
-            if receive.producer_pages != self.page_sizes or receive.producer_hash_size != self.pool.hash_block_size:
-                return "Different producer page or hash sizes require read-only Decode"
+            if (
+                receive.producer_pages != self.page_sizes
+                or receive.producer_hash_size != self.pool.hash_block_size
+                or (receive.producer_dcp is not None and receive.producer_dcp != self.dcp_layouts)
+            ):
+                return "Different producer page, hash or DCP layouts require read-only Decode"
         if self.handoff_schema is None:
             return None
         if receive.handoff_schema is None:
@@ -170,7 +176,7 @@ class PoolPDScheduler:
         length, digest = identity
         cache_end = self._cache_tokens(length)
         params = request.kv_transfer_params or {}
-        pages = hash_size = error = None
+        pages = hash_size = dcp_layouts = error = None
         hashes = list(request.block_hashes)
         if params.get("do_remote_decode") and self.page_sizes is not None:
             # A final sampled token must never turn a private page into a
@@ -179,7 +185,7 @@ class PoolPDScheduler:
             del hashes[limit:]
         elif params.get("pool_pd_protocol") == self.handoff_protocol + PAGE_PROTOCOL_SUFFIX:
             try:
-                pages, hash_size, hashes = read_producer_manifest(
+                pages, hash_size, hashes, dcp_layouts = read_producer_manifest(
                     params.get("pool_pd_manifest"), digest, cache_end, self.page_sizes, self.hash_lookahead
                 )
             except ValueError as exc:
@@ -195,6 +201,7 @@ class PoolPDScheduler:
             self.handoff_ttl_s if params.get("do_remote_decode") else 0,
             producer_pages=pages,
             producer_hash_size=hash_size,
+            producer_dcp=dcp_layouts,
             load_error=error,
             draft_key_suffixes=(
                 draft_key_suffixes(
@@ -260,7 +267,7 @@ class PoolPDScheduler:
             metadata.tails.append(tail)
             if self.page_sizes is not None:
                 self.manifests[rid] = producer_manifest(
-                    tail, self.page_sizes, self.pool.hash_block_size, self.hash_lookahead
+                    tail, self.page_sizes, self.pool.hash_block_size, self.hash_lookahead, self.dcp_layouts
                 )
             self.tail_scheduled.add(rid)
         return metadata

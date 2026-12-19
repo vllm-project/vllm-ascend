@@ -516,7 +516,8 @@ def test_scheduler_cpd_contract_and_last_token_recompute():
 def test_scheduler_handoff_carries_only_producer_page_hashes(mtp):
     pool = MagicMock(hash_block_size=2, shared_mtp_lookahead=1)
     pool.build_connector_meta.return_value = step()
-    producer = PoolPDScheduler(pool, handoff_schema="producer", page_sizes=[6, 4, 0], transfer_mtp=mtp)
+    dcp = {"model.layers.0.attn": [2, 2, 3]}
+    producer = PoolPDScheduler(pool, handoff_schema="producer", page_sizes=[6, 4, 0], dcp_layouts=dcp, transfer_mtp=mtp)
     req = request(list(range(13)), block_hashes=[bytes([i]) for i in range(6)])
     producer.requests["r"] = req
     output = SimpleNamespace(
@@ -548,10 +549,12 @@ def test_scheduler_handoff_carries_only_producer_page_hashes(mtp):
     )
     receive = decoder.receives["r"]
     assert receive.load_error is None and receive.producer_pages == [6, 4, 0]
+    assert receive.producer_dcp == dcp
     assert receive.block_hashes == [b"", b"\x01", b"\x02", b"\x03", b"", b"\x05"]
     assert receive.draft_key_suffixes == ([2, 4, 6, 8, 10, 12] if mtp else [])
     assert req.block_hashes == [b"local"] * 3
     changes: list[dict[str, object]] = [{"prompt": "wrong"}, {"pages": [7, 4, 0]}, {"hashes": []}]
+    changes.extend([{"dcp_layouts": {"layer": [2, 2, 0]}}, {"dcp_layouts": {"layer": [True, 1, 1]}}])
     for change in changes:
         req.kv_transfer_params = params | {"pool_pd_manifest": params["pool_pd_manifest"] | change}
         assert decoder._request(req, []).load_error

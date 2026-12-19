@@ -6,7 +6,7 @@ entries:
       `LayerwisePoolConnector` and compatible shared `AscendStoreConnector` deployments.
       Keep PP at 1 and enable PCP only on Prefill for disaggregated serving.
       Use `kv_consumer` with `save_decode_cache=false` for read-only Decode.
-      Upgrade Decode first to accept producer page hashes and, at DCP=1,
-      different scheduler page sizes. For different MLA DCP widths, set
-      `decode_dcp_size` on Prefill and `prefill_dcp_size` on Decode and
-      match the logical page sizes.
+      Upgrade Decode first to accept producer page hashes and MLA handoffs
+      across different DCP widths, interleaves and logical page sizes.
+      Omit `decode_dcp_size` and `prefill_dcp_size` for native layouts.
+      Ordinary prefix reuse still requires compatible Store keys.

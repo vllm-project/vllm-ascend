@@ -42,7 +42,10 @@ def test_registered_layouts_are_authoritative():
     transfer = object.__new__(SharedPoolTransfer)
     transfer._registered = False
     transfer.worker = SimpleNamespace(kv_cache_config=SimpleNamespace(kv_cache_groups=[None] * 4))
-    transfer.layouts = {0: SimpleNamespace(specs={}, family="full"), 3: SimpleNamespace(specs={}, family="state")}
+    transfer.layouts = {
+        0: SimpleNamespace(specs={}, family="full", store_dcp_size=1),
+        3: SimpleNamespace(specs={}, family="state", store_dcp_size=1),
+    }
     transfer.request_states = {2: SimpleNamespace(metadata=SimpleNamespace(cache_family="ring"))}
     transfer._replicated_indexers = []
     transfer.draft_layouts = {}
@@ -52,6 +55,7 @@ def test_registered_layouts_are_authoritative():
     transfer._registered = True
     manifest = transfer.describe_groups()
     schema = manifest.pop("handoff_schema")
+    assert manifest.pop("dcp_layouts") == {}
     assert len(schema) == 64 and manifest == description()
     transfer.layouts = {1: transfer.layouts[3], 0: transfer.layouts[0]}
     moved_schema = transfer.describe_groups()["handoff_schema"]
