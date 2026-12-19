@@ -80,6 +80,10 @@ def test_enable_wo_b_mmrs_installs_op_and_sets_shard_size():
         patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=group),
         patch.object(mmrs_module, "get_current_vllm_config", return_value=config),
         patch.object(mmrs_module, "get_current_hardware_profile", return_value=profile),
+        # The inlined MegaMoe gate reads the ascend config singleton, which
+        # is not initialized in this test; keep the fused MC2 check inactive.
+        patch.object(mmrs_module, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
+        patch.object(mmrs_module, "is_mega_moe_supported", return_value=False),
         patch.object(mmrs_module.torch_npu, "npu_mm_reduce_scatter_base", create=True),
     ):
         enabled = layer._enable_wo_b_mm_reduce_scatter()
@@ -111,6 +115,9 @@ def test_enable_wo_b_mmrs_skips_ineligible_configs(case):
         patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=group),
         patch.object(mmrs_module, "get_current_vllm_config", return_value=config),
         patch.object(mmrs_module, "get_current_hardware_profile", return_value=profile),
+        # Same inactive MegaMoe gate as above for the unquantized cases.
+        patch.object(mmrs_module, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
+        patch.object(mmrs_module, "is_mega_moe_supported", return_value=False),
         patch.object(mmrs_module.torch_npu, "npu_mm_reduce_scatter_base", create=True),
     ):
         enabled = layer._enable_wo_b_mm_reduce_scatter()

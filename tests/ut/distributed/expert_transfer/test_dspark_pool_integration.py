@@ -357,6 +357,7 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
     runner.model_state = SimpleNamespace(finish_execution=Mock())
     runner.vllm_config = object()
     runner.pcp_manager = None
+    runner.speculator = None
     runner._target_uses_flashmla = False
     runner._start_dump_data = Mock()
     scheduled = SimpleNamespace(total_num_scheduled_tokens=6, num_scheduled_tokens={"request": 6})
