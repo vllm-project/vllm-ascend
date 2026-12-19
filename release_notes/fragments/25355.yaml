@@ -1,0 +1,4 @@
+pr: 25355
+entries:
+  - category: bugfix
+    text: Fixed a crash at startup or adapter load ("hidden in should be smaller than hidden out") when serving LoRA adapters whose rank exceeds a tensor-parallel-sharded output width, e.g. rank-32 adapters on Qwen3.5-27B at TP=2. These configurations now serve normally.
