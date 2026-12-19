@@ -1,0 +1,11 @@
+pr: 25551
+entries:
+  - category: bugfix
+    text: >
+      Fixed the fused MoE routing support check to validate the expert count
+      instead of the hidden size. MoE configurations whose expert count is not
+      divisible by the expert-group count no longer crash in the fused
+      aclnnMoeGatingTopK kernel at runtime, and configurations that were
+      silently running the slow torch grouped top-k fallback now use the fused
+      kernel (routing measured up to 13x faster on 910B2 for 1k-token batches,
+      4.8x at 4k).
