@@ -1416,6 +1416,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             self._init_routing_input_ids_cache(vllm_config)
             rollback.pop_all()
 
+    def validate_weight_reload(self) -> None:
+        if self.has_engram:
+            for layer_id in self.local_engram_layer_ids:
+                table = self.layers[layer_id].engram.embed_tokens
+                table._validate_weight_update_storage()
+
     @property
     def local_engram_layer_ids(self) -> tuple[int, ...]:
         return tuple(
