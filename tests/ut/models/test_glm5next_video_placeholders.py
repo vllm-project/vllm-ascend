@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compare prompt replacements with real CPU video preprocessing, without weights."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -289,3 +290,24 @@ def test_image_profile_uses_processor_token_limit(processor, options, expected_t
     # The image processor accepts max_image_tokens and ignores max_pixels.
     assert info.get_max_image_tokens() == expected_tokens
     assert 0 < int(grid.prod()) // hf.image_processor.merge_size**2 <= expected_tokens
+
+
+@pytest.mark.parametrize("use_hub_id", [False, True])
+def test_glm_processor_loads_checkpoint_configs(processor, tmp_path, monkeypatch, use_hub_id):
+    # An offline Hub snapshot has no corresponding directory under the model ID.
+    revision = "a" * 40
+    snapshot = tmp_path / "models--org--glm" / "snapshots" / revision
+    snapshot.mkdir(parents=True)
+    config = {"image_processor": {"max_image_tokens": 512}, "video_processor": {"max_image_tokens": 240000}}
+    (snapshot / "processor_config.json").write_text(json.dumps(config))
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", True)
+    info = processor.info
+    info.ctx.tokenizer = info.get_tokenizer()
+    info.ctx.model_config = SimpleNamespace(model="org/glm" if use_hub_id else str(snapshot), revision=revision)
+    del info._glm5_next_hf_processor
+
+    loaded = info.get_hf_processor()
+    assert loaded.tokenizer is info.ctx.tokenizer
+    assert loaded.image_processor.max_image_tokens == 512
+    assert loaded.video_processor.max_image_tokens == 30000
