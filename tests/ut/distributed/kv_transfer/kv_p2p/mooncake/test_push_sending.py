@@ -1088,6 +1088,32 @@ def test_mamba_final_chunk_merges_pcp_conv_projections_and_state(worker, monkeyp
     assert sizes == [2, 2, 2, 2, 2, 2, 4]
 
 
+@pytest.mark.parametrize(
+    "remote_identity", [None, ("fp4_288", "scale"), ("fp4_352", "different"), ("fp4_352", "scale")]
+)
+def test_push_checks_fp4_cache_identity_before_write(worker, monkeypatch, remote_identity):
+    layer = worker.transfer_metadata.layer_names[0]
+    local_identity = ("fp4_352", "scale")
+    worker.transfer_metadata.fp4_cache_identities[layer] = local_identity
+    remote = remote_metadata()
+    if remote_identity is not None:
+        remote.metadata_by_pp_rank[0].fp4_cache_identities[layer] = remote_identity
+    monkeypatch.setattr(worker, "_get_remote_metadata", lambda _: remote)
+
+    worker.start_load_kv(source_meta(scheduled=8))
+    worker.wait_for_save()
+    wait_for_completions(worker)
+
+    worker._send_done.assert_called_once()
+    error = worker._send_done.call_args.args[1]
+    if remote_identity == local_identity:
+        worker.engine.batch_transfer_sync_write.assert_called_once()
+        assert error is None
+    else:
+        worker.engine.batch_transfer_sync_write.assert_not_called()
+        assert "FP4 cache identity mismatch" in error
+
+
 @pytest.mark.parametrize("invalid_second", [False, True])
 @pytest.mark.parametrize("prefix_hit", [False, True])
 def test_layer_batch_groups_valid_requests_and_isolates_invalid_blocks(worker, invalid_second, prefix_hit):

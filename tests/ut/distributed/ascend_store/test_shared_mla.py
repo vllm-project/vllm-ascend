@@ -226,3 +226,68 @@ def test_quantization_semantics_are_not_inferred_from_equal_payload_size():
         layout.register({"layer.0": (torch.zeros((2, 4, 1, 8), dtype=torch.int8),)}, 2)
         keys.append(layout.key(0, "same-prefix"))
     assert keys[0] != keys[1]
+
+
+def test_shared_fp4_mla_layout_requires_and_hashes_latent_identity(monkeypatch):
+    from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+    from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import fp4_sfa_cache_identity
+
+    spec = AscendMLAAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=352,
+        dtype=torch.uint8,
+        cache_dtype_str="fp4",
+        cache_sparse_sfa_fp4=True,
+    )
+    with pytest.raises(ValueError, match="Shared FP4 MLA layout requires cache identity"):
+        SharedPoolLayout(
+            KeyMetadata("model", 0, 0, 0),
+            {"layer.0": spec},
+            local_tp=1,
+            store_tp=1,
+            rank=0,
+            chunk_size=4,
+            hash_block_size=4,
+            cache_prefix="epoch",
+        )
+
+    cache = (torch.zeros((2, 4, 1, 352), dtype=torch.uint8),)
+    keys = []
+    for scale in (1.0, 8.0, 1.0):
+        layout = SharedPoolLayout(
+            KeyMetadata("model", 0, 0, 0),
+            {"layer.0": spec},
+            local_tp=1,
+            store_tp=1,
+            rank=0,
+            chunk_size=4,
+            hash_block_size=4,
+            cache_prefix="epoch",
+            fp4_identities={"layer.0": fp4_sfa_cache_identity(352, scale)},
+        )
+        layout.register({"layer.0": cache}, 2)
+        keys.append(layout.key(0, "same-prefix"))
+    assert keys[0] != keys[1]
+    assert keys[0] == keys[2]
+
+    worker = SimpleNamespace(
+        model_name="model",
+        tp_rank=0,
+        tp_size=1,
+        hash_block_size=4,
+        kv_cache_config=SimpleNamespace(num_blocks=2),
+        vllm_config=SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"store_tp_size": 1, "cache_prefix": "epoch"})
+        ),
+        _as_cache_tuple=lambda value: value,
+    )
+    transfer = SharedPoolTransfer.__new__(SharedPoolTransfer)
+    transfer.worker = worker
+    transfer.regions = {}
+    layouts: dict[int, SharedPoolLayout] = {}
+    fake_layer = SimpleNamespace(impl=SimpleNamespace(fp4_latent_scale=8.0))
+    monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda _cfg, _cls: {"layer.0": fake_layer})
+    transfer._register_group(0, 4, {"layer.0": spec}, {"layer.0": cache}, layouts, {})
+    assert layouts[0].key(0, "same-prefix") == keys[1]
