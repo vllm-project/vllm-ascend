@@ -1,0 +1,4 @@
+pr: 27221
+entries:
+  - category: bugfix
+    text: Fixed a crash on the first request when MultiConnector saves separate key and value caches through ExampleConnector on Ascend.
