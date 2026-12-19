@@ -1,0 +1,4 @@
+pr: 24270
+entries:
+  - category: bugfix
+    text: Fixed incorrect linear outputs for static symmetric W8A8 compressed-tensors checkpoints that omit the activation zero point.
