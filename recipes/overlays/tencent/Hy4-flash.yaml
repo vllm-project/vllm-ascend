@@ -126,11 +126,12 @@ presets:
         tool_calling: true
         reasoning: true
         spec_decoding: true
+    env:
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
     json_args:
       --kv-transfer-config:
         MooncakeConnectorV2:
           kv_connector_extra_config:
-            ascend_local_comm_res_path: /path/to/ub_endpoints
             decode:
               pp_size: null
             extra_config:
@@ -201,8 +202,8 @@ presets:
               engine_id: hy4-p4d8-d
     runbook: >-
       Use the prepared local W4A4 and W4A8 checkpoint directories in the
-      respective serving commands. Replace the UB endpoint directory with
-      the local path on each host. Use the rank-by-rank launch in the Guide
+      respective serving commands. HIXL 9.1.0 or later discovers UB endpoints
+      automatically on both hosts. Use the rank-by-rank launch in the Guide
       for per-rank HCCL port isolation and the MindIE Motor Coordinator for
       request routing. Keep KV Offload set to Off for direct PD transfer.
 
@@ -216,9 +217,9 @@ hardware_notes:
       embedded Decode DFly weights. Set KV Offload to Off; live Mooncake V2
       transfer and host-resident Engram tables remain enabled.
       Replace the source model ID in each generated command with the
-      corresponding local checkpoint path and mount both weights and UB
-      resources in their worker containers. Use the Guide for the per-rank
-      launcher and Coordinator entry point.
+      corresponding local checkpoint path and mount the weights in their
+      worker containers. PD uses HIXL automatic endpoint discovery. Use the
+      Guide for the per-rank launcher and Coordinator entry point.
     link:
       label: Hy4 Flash Ascend deployment tutorial
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html
@@ -241,9 +242,9 @@ guide_sections:
     their Engram tables and the Decode DFly weights. Set `HY4_PREFILL_MODEL_PATH`
     and `HY4_DECODE_MODEL_PATH` to their local directories on the respective
     hosts. On each host, set `HY4_PD_RUNTIME` to the prepared runtime prefix
-    that contains `bin/vllm`, and set `HY4_UB_ENDPOINTS_PATH` to its local UB
-    endpoint directory. Use the same unique `HY4_PD_ID` on both hosts. Set
-    `PREFILL_HOST_IP` and `DECODE_HOST_IP` to IPv4 addresses reachable from the
+    that contains `bin/vllm`. Use HIXL 9.1.0 or later with automatic UB
+    endpoint discovery on both hosts. Use the same unique `HY4_PD_ID` on both
+    hosts. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to IPv4 addresses reachable from the
     other host and the Coordinator. Verify host and NPU interconnects using the
     [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html).
 
@@ -261,7 +262,6 @@ guide_sections:
     #!/usr/bin/env bash
     set -euo pipefail
     : "${HY4_PD_RUNTIME:?Set the prepared HY4 PD runtime prefix}"
-    : "${HY4_UB_ENDPOINTS_PATH:?Set the UB endpoint directory}"
     : "${HY4_PD_ID:?Set a deployment identifier shared by both roles}"
 
     if [[ $# -ne 10 ]]; then
@@ -272,6 +272,7 @@ guide_sections:
     shift
     rank=$4
     export VLLM_HOST_IP=$5
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     case "$role" in
         prefill)
             expected_dp=4
@@ -303,18 +304,17 @@ guide_sections:
         exit 2
     fi
 
-    kv_transfer=$(python3 - "$kv_role" "$kv_port" "$HY4_PD_ID-$role" "$HY4_UB_ENDPOINTS_PATH" <<'PY'
+    kv_transfer=$(python3 - "$kv_role" "$kv_port" "$HY4_PD_ID-$role" <<'PY'
     import json
     import sys
 
-    role, port, engine_id, endpoints = sys.argv[1:]
+    role, port, engine_id = sys.argv[1:]
     print(json.dumps({
         "kv_connector": "MooncakeConnectorV2",
         "kv_role": role,
         "kv_port": int(port),
         "engine_id": engine_id,
         "kv_connector_extra_config": {
-            "ascend_local_comm_res_path": endpoints,
             "prefill": {"tp_size": 1, "dp_size": 4, "pp_size": 1},
             "decode": {"tp_size": 1, "dp_size": 8},
             "extra_config": {"hixl_engine": {"options": {"GlobalResourceConfig": {
