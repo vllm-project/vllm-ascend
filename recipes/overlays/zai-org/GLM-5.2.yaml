@@ -130,6 +130,18 @@ variants:
         docker_serve_command: "vllm serve"
         install:
           pip: false
+guide_sections:
+  coordinator: |
+    ## MindIE-Motor Coordinator for layerwise transfer on Ascend 950DT
+
+    For the [950DT layerwise deployment](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html), start the workers first. Run the Coordinator in place of the Ascend Router. Set `PROXY_IP` to an address reachable from Decode and `P0_IP`, `D0_IP`, and `D1_IP` to the worker addresses.
+
+    ```bash
+    python3 -m coord --host "$PROXY_IP" --port 8000 --dispatch-mode cdp \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
 presets:
   ascend_a2_w8a8c8_pd:
     label: W8A8C8 PD (1P + 1D)
