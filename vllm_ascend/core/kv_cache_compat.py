@@ -454,7 +454,7 @@ def get_group_layout(group) -> kvi.KVCacheSpec:
     """Present a legacy layout to Ascend code that plans physical storage."""
     if not isinstance(group, kvi.KVCacheGroup):
         return group.kv_cache_spec
-    distinct = tuple(dict.fromkeys(group.kv_cache_specs.values()))
+    distinct = group.distinct_specs
     if len(distinct) == 1:
         return _legacy_group_spec(group, distinct[0])
     return UniformTypeKVCacheSpecs(
