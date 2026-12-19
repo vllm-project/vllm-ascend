@@ -4,8 +4,6 @@
 
 This is the first release candidate of vLLM Ascend v0.34.0, aligned with upstream vLLM v0.34.0. This model-focused release brings performance and serving improvements for **DeepSeek-V4.1-Flash-1017** on A2, A3, and 950DT products, and adds support for **Kimi-K3.1-Pro** on A3 and 950DT products. It also improves context parallelism, speculative decoding, quantized communication, and KV Cache Pool reliability. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/) to get started.
 
-The vLLM Ascend v0.34.0 commercial release supports **DeepSeek-V4.1-Flash-1017** on A2, A3, and 950DT products.
-
 The table below describes the model and hardware scope of this release. Features are hardware- and deployment-specific; follow the linked model guide for checkpoint selection and supported combinations.
 
 | Model | Hardware | Release Scope |
