@@ -1,0 +1,19 @@
+pr: 26063
+entries:
+  - category: dependency
+    text: >-
+      Previously unpinned, vLLM Ascend wheels and sdists now declare the exact
+      paired vLLM version as a dependency, so pip resolves the matching vLLM
+      version automatically when installing `vllm-ascend`. vLLM is still
+      installed from its source distribution, so pass `--no-binary vllm` and
+      set `VLLM_TARGET_DEVICE=empty` when installing it.
+  - category: feature
+    text: >-
+      Nightly vLLM Ascend wheels for A2, A3, 310P, and 950 are now published
+      to https://repo.huaweicloud.com/ascend/repos/pypi/nightly together with
+      the matching vLLM source distribution. Install them with `--pre`,
+      `--no-binary vllm`, `VLLM_TARGET_DEVICE=empty`, and
+      `VLLM_SKIP_VERSION_SUFFIX=1`. Add
+      `--extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly/platforms/<platform>`
+      for `a2`, `a3`, `310p`, or `950`, plus the nightly root, release, and
+      PyTorch CPU indexes shown in the installation guide.

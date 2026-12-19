@@ -33,7 +33,7 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
 
 === "pip installation"
 
-    This installation method currently supports only **A2** builds and does not automatically support A3, Atlas 300I Duo, Atlas 200I Pro, or 950DT Products. For other hardware, use a prebuilt image, the uv installation, or a source installation.
+    The release package installed by this method currently supports only **A2** builds and does not automatically support A3, Atlas 300I Duo, Atlas 200I Pro, or 950DT Products. For other hardware on a release install, use a prebuilt image, the uv installation, or a source installation. Nightly wheels are published for each platform under the nightly index described below.
 
     <!-- doctest: installation-pip-install -->
 
@@ -169,6 +169,23 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
         is stored in the specified directory instead of `csrc/build_cache`.
         Clear the custom cache separately after verifying it is safe to
         remove, especially if it is shared by other builds.
+
+??? note "Install the nightly build"
+
+    The [nightly index](https://repo.huaweicloud.com/ascend/repos/pypi/nightly) hosts a vLLM source distribution built from the verified vLLM commit and the latest vLLM Ascend wheels built from `main`, published for every supported platform under `nightly/platforms/{a2,a3,310p,950}`. Nightly vLLM Ascend wheels use a `<next-release>.dev<YYYYMMDD>` version and pin the matching vLLM dev version in their metadata, so a single command installs and pairs both packages, and `-U` picks up the latest nightly. Because these are pre-release versions, pass `--pre` (the platform index below is `a3`; replace it with `a2`, `310p`, or `950` for your device):
+
+    ```bash
+    VLLM_TARGET_DEVICE=empty VLLM_SKIP_VERSION_SUFFIX=1 \
+    pip install -U -v --pre --no-binary vllm \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly/platforms/a3 \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+        --extra-index-url https://download.pytorch.org/whl/cpu/ \
+        vllm-ascend
+    ```
+
+    - `VLLM_TARGET_DEVICE=empty` builds the vLLM sdist without CUDA/CPU kernels (those are provided by torch-npu and vLLM Ascend instead).
+    - `VLLM_SKIP_VERSION_SUFFIX=1` keeps the built vLLM version exactly the pinned dev version, without a `+empty` local suffix.
 
 After completing any of the three installation methods, install the kernel packages for your hardware in the same Python environment:
 

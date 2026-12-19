@@ -15,12 +15,37 @@
 # This file is a part of the vllm-ascend project.
 #
 
+# Release Code and Wheel
+#
+# Publishes vLLM Ascend wheels/sdists:
+# - tag push (v*): release artifacts -> PyPI and the OBS release indexes.
+# - workflow_dispatch with an old tag: rebuild and publish that tag, same
+#   targets as a tag push.
+# - schedule (nightly cron) or workflow_dispatch with tag=main: nightly
+#   artifacts -> the OBS nightly index only (never PyPI):
+#   pypi/packages/ascend/repos/pypi/nightly/{vllm,vllm-ascend,platforms}.
+#   Wheels built from main pin the vLLM dev version derived from
+#   .github/vllm-main-verified.commit and carry a clean
+#   <next-release>.dev<YYYYMMDD> version. A vLLM sdist built from that
+#   commit is published
+#   alongside and old sdists are kept, enabling a fixed one-command nightly
+#   install that always takes the newest build (per-platform wheels live
+#   under nightly/platforms/{a2,a3,310p,950}; a3 shown as example):
+#   pip install -U --pre --no-binary vllm \
+#       --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly/platforms/a3 \
+#       --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
+#       vllm-ascend
+
 name: Release Code and Wheel
 
 on:
   push:
     tags:
       - 'v*'
+  schedule:
+    # 21:30 Beijing time; publishes nightly wheels/sdists to the OBS nightly
+    # index (see header comment).
+    - cron: '30 13 * * *'
   workflow_dispatch:
     inputs:
       # Keep the options list in sync with the validate-tag job's allowlist.
@@ -70,9 +95,163 @@ jobs:
               echo "::error::tag '${TAG}' is not in the allowed workflow_dispatch options"; exit 1;;
           esac
 
-  build_and_release_code:
+  resolve_vllm_version:
+    name: Resolve vLLM dependency pin
     needs: [validate-tag]
-    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
+    # The scheduled nightly cron only runs on the upstream repository; forks
+    # (which lack the OBS secrets) skip it and everything downstream.
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') && (github.event_name != 'schedule' || github.repository_owner == 'vllm-project') }}
+    runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+    outputs:
+      is_nightly: ${{ steps.resolve.outputs.is_nightly }}
+      vllm_commit: ${{ steps.resolve.outputs.vllm_commit }}
+      vllm_public: ${{ steps.resolve.outputs.vllm_public }}
+      vllm_pin: ${{ steps.resolve.outputs.vllm_pin }}
+      vllm_ascend_version: ${{ steps.resolve.outputs.vllm_ascend_version }}
+      expected_version: ${{ steps.resolve.outputs.expected_version }}
+      torch_version: ${{ steps.resolve.outputs.torch_version }}
+    steps:
+      - name: checkout vllm-ascend
+        if: ${{ github.event_name != 'workflow_dispatch' }}
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: checkout vllm-ascend ${{ inputs.tag }}
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.tag }}
+
+      - name: Resolve pin and nightly mode
+        id: resolve
+        run: |
+          set -eu
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # Isolate resolver tooling (setuptools-scm/packaging) in a venv so
+          # it does not conflict with or mutate the container's system Python
+          # packages.
+          python3 -m venv "$RUNNER_TEMP/resolve-venv"
+          . "$RUNNER_TEMP/resolve-venv/bin/activate"
+          python3 -m pip install --quiet packaging
+          IS_NIGHTLY="false"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            IS_NIGHTLY="true"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.tag }}" = "main" ]; then
+            IS_NIGHTLY="true"
+          fi
+          echo "is_nightly=${IS_NIGHTLY}" >> "$GITHUB_OUTPUT"
+
+          # The vLLM sdist build imports torch at setup.py module level.
+          # Derive the version from requirements.txt instead of hardcoding
+          # it, so the sdist build environment follows the paired torch
+          # automatically.
+          TORCH_VERSION=$(grep -E '^torch==' requirements.txt | head -n 1 | cut -d= -f3)
+          if [ -z "$TORCH_VERSION" ]; then
+            echo "::error file=requirements.txt::no 'torch==' entry found"
+            exit 1
+          fi
+          echo "torch_version=${TORCH_VERSION}" >> "$GITHUB_OUTPUT"
+
+          if [ "$IS_NIGHTLY" = "true" ]; then
+            # Nightly wheels pair with the vLLM main commit verified by CI.
+            VLLM_COMMIT=$(tr -d '[:space:]' < .github/vllm-main-verified.commit)
+            if ! echo "$VLLM_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "::error file=.github/vllm-main-verified.commit::invalid vLLM main commit: ${VLLM_COMMIT}"
+              exit 1
+            fi
+            echo "vllm_commit=${VLLM_COMMIT}" >> "$GITHUB_OUTPUT"
+
+            # The vLLM dev version cannot be derived from the
+            # bare SHA; it needs upstream git history for `git describe`.
+            # A blobless clone keeps commit/tag refs without file blobs.
+            git clone --filter=blob:none https://github.com/vllm-project/vllm.git vllm-upstream
+            git -C vllm-upstream checkout "$VLLM_COMMIT"
+            python3 -m pip install setuptools-scm packaging
+            VLLM_VERSION=$(python3 - <<'PYEOF'
+          from setuptools_scm import get_version
+
+          # Keep identical to VLLM_GIT_DESCRIBE_COMMAND in vllm's setup.py.
+          print(
+              get_version(
+                  root="vllm-upstream",
+                  git_describe_command=[
+                      "git", "describe", "--dirty", "--tags", "--long",
+                      "--abbrev=40", "--match", "v[0-9]*",
+                  ],
+              )
+          )
+          PYEOF
+          )
+            # Pin the public dev version (no +gSHA local segment); the same
+            # version is forced onto the vLLM sdist via VLLM_VERSION_OVERRIDE.
+            VLLM_PUBLIC=$(python3 -c "from packaging.version import Version; print(Version('${VLLM_VERSION}').public)")
+            echo "vllm_public=${VLLM_PUBLIC}" >> "$GITHUB_OUTPUT"
+            echo "vllm_pin=vllm==${VLLM_PUBLIC}" >> "$GITHUB_OUTPUT"
+
+            # Nightly wheel version: <next-release>.dev<UTC build date>. The tags
+            # reachable from main predate the current release line (they are
+            # not on main's history), so a setuptools-scm version would be
+            # stale and not monotonic. Derive the base from the paired vLLM
+            # series instead: clean versions let
+            # `pip install -U --pre vllm-ascend` pick the newest nightly, and
+            # nightly outranks already published releases.
+            VLLM_ASCEND_BASE=$(python3 -c "from packaging.version import Version; v = Version('${VLLM_PUBLIC}'); print(f'{v.major}.{v.minor}.0')")
+            VLLM_ASCEND_VERSION="${VLLM_ASCEND_BASE}.dev$(date -u +%Y%m%d)"
+            echo "vllm_ascend_version=${VLLM_ASCEND_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "expected_version=${VLLM_ASCEND_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "Resolved nightly vLLM ${VLLM_VERSION} (public ${VLLM_PUBLIC}) at ${VLLM_COMMIT}"
+            echo "Nightly vllm-ascend wheel version: ${VLLM_ASCEND_VERSION}"
+          else
+            echo "vllm_commit=" >> "$GITHUB_OUTPUT"
+            echo "vllm_public=" >> "$GITHUB_OUTPUT"
+            echo "vllm_ascend_version=" >> "$GITHUB_OUTPUT"
+            echo "expected_version=" >> "$GITHUB_OUTPUT"
+            if [ -f .github/vllm-release-tag.commit ] && grep -q 'def get_vllm_pin' setup.py; then
+              # Release wheels pair with the vLLM release tag mapped to
+              # vllm==<version>. The Activate steps write this pin back into
+              # .github/vllm-release-tag.commit before each build, and the
+              # verify step asserts it in the wheel METADATA. Older tags may
+              # track the pairing file without a setup.py that consumes it;
+              # require get_vllm_pin() so rebuilding them stays pin-free.
+              RELEASE_TAG=$(tr -d '[:space:]' < .github/vllm-release-tag.commit)
+              VLLM_VERSION="${RELEASE_TAG#v}"
+              if [ -z "$VLLM_VERSION" ]; then
+                echo "::error file=.github/vllm-release-tag.commit::empty vLLM release tag"
+                exit 1
+              fi
+              # The package version comes from the checked-out vllm-ascend
+              # tag, not from the paired vLLM version (e.g. v0.34.0rc1 pairs
+              # with v0.34.0). Normalize the tag the same way setuptools-scm
+              # does so the build verification compares matching values.
+              VLLM_ASCEND_TAG=$(git describe --tags --exact-match --match 'v*') || {
+                echo "::error::release build must run from an exact vllm-ascend tag"
+                exit 1
+              }
+              VLLM_ASCEND_VERSION=$(VLLM_ASCEND_TAG="${VLLM_ASCEND_TAG}" python3 - <<'PYEOF'
+          import os
+          from packaging.version import Version
+
+          print(Version(os.environ["VLLM_ASCEND_TAG"].removeprefix("v")))
+          PYEOF
+          )
+              echo "vllm_pin=vllm==${VLLM_VERSION}" >> "$GITHUB_OUTPUT"
+              echo "expected_version=${VLLM_ASCEND_VERSION}" >> "$GITHUB_OUTPUT"
+              echo "Resolved release vLLM pin: vllm==${VLLM_VERSION} (vllm-ascend version ${VLLM_ASCEND_VERSION})"
+            else
+              # Old tags predate the pin contract (missing pairing file or a
+              # setup.py without get_vllm_pin); keep building them without one.
+              echo "vllm_pin=" >> "$GITHUB_OUTPUT"
+              echo "No vLLM pin contract at this ref; building without vLLM pin"
+            fi
+          fi
+
+  build_and_release_code:
+    needs: [validate-tag, resolve_vllm_version]
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') && needs.resolve_vllm_version.result == 'success' }}
     name: release code
     runs-on: linux-amd64-cpu-2-hk
     strategy:
@@ -105,12 +284,45 @@ jobs:
         run: |
           python3 -m pip install twine setuptools_scm
 
+      - name: Activate vllm pin
+        if: ${{ needs.resolve_vllm_version.outputs.vllm_pin != '' }}
+        run: |
+          # Rewrite the bare pairing tag to the full pin so the sdist
+          # metadata declares Requires-Dist: vllm==X. Source checkouts keep
+          # the bare tag and stay unpinned (developers/CI manage vLLM
+          # themselves). See get_vllm_pin() in setup.py.
+          echo '${{ needs.resolve_vllm_version.outputs.vllm_pin }}' > .github/vllm-release-tag.commit
+          # Keep the rewritten tracked file out of git status so
+          # setuptools-scm's `git describe --dirty` still reports the clean
+          # release tag instead of a local +g<sha>.d<date> version.
+          git update-index --assume-unchanged .github/vllm-release-tag.commit
+
       - name: Generate tar.gz
         env:
           SOC_VERSION: ascend910b1
+          # Nightly builds force a clean <next-release>.dev<date> sdist
+          # version (the git tags reachable from main would produce a stale
+          # version). Releases leave it empty; setuptools-scm ignores an
+          # empty SETUPTOOLS_SCM_PRETEND_VERSION and uses the tag instead.
+          SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.resolve_vllm_version.outputs.vllm_ascend_version }}
+          EXPECTED_VERSION: ${{ needs.resolve_vllm_version.outputs.expected_version }}
         run: |
           python3 setup.py sdist
           ls dist
+          python3 - <<'EOF'
+          import glob
+          import os
+
+          expected = os.environ.get("EXPECTED_VERSION", "")
+          sdists = sorted(glob.glob("dist/*.tar.gz"))
+          assert len(sdists) == 1, f"expected exactly one sdist, got {sdists}"
+          name = os.path.basename(sdists[0]).removesuffix(".tar.gz")
+          version = name.split("-", 1)[1] if "-" in name else ""
+          assert "+" not in version, f"sdist version {version} has a local segment"
+          if expected:
+              assert version == expected, f"sdist version {version} != expected {expected}"
+          print(f"sdist verified: {sdists[0]} (version {version})")
+          EOF
 
       - name: Archive tar.gz
         uses: actions/upload-artifact@v7
@@ -123,9 +335,39 @@ jobs:
         run: |
           python3 -m twine upload dist/* -u __token__ -p ${{ secrets.PYPI_TOKEN }}
 
+      - name: Upload sdist to nightly index (OBS)
+        if: ${{ needs.resolve_vllm_version.outputs.is_nightly == 'true' }}
+        env:
+          OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_ID }}
+          OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY }}
+        run: |
+          python3 -m pip install esdk-obs-python --quiet
+          python3 - <<'EOF'
+          import glob
+          import os
+          from obs import ObsClient
+
+          OBS_BUCKET = 'ascend-artifcat-packages'
+          OBS_PATH = 'pypi/packages/ascend/repos/pypi/nightly/vllm-ascend'
+          client = ObsClient(
+              access_key_id=os.environ['OBS_ACCESS_KEY'],
+              secret_access_key=os.environ['OBS_SECRET_KEY'],
+              server='https://obs.cn-north-4.myhuaweicloud.com'
+          )
+          sdists = sorted(glob.glob('dist/*.tar.gz'))
+          assert sdists, "no sdist found in dist/"
+          for file in sdists:
+              object_key = f"{OBS_PATH}/{os.path.basename(file)}"
+              resp = client.putFile(OBS_BUCKET, object_key, file)
+              if resp.status < 300:
+                  print(f'Uploaded: {object_key}')
+              else:
+                  raise Exception(f'Failed to upload {object_key}: {resp.errorMessage}')
+          EOF
+
   build_and_release_wheel:
-    needs: [validate-tag]
-    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
+    needs: [validate-tag, resolve_vllm_version]
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') && needs.resolve_vllm_version.result == 'success' }}
     name: build and release wheel
     strategy:
       matrix:
@@ -147,6 +389,19 @@ jobs:
           submodules: recursive
           ref: ${{ inputs.tag }}
 
+      - name: Activate vllm pin
+        if: ${{ needs.resolve_vllm_version.outputs.vllm_pin != '' }}
+        run: |
+          # Rewrite the bare pairing tag to the full pin so the wheel
+          # metadata declares Requires-Dist: vllm==X. The Dockerfile copies
+          # the workspace into the build container. See get_vllm_pin() in
+          # setup.py.
+          echo '${{ needs.resolve_vllm_version.outputs.vllm_pin }}' > .github/vllm-release-tag.commit
+          # Keep the rewritten tracked file out of git status so
+          # setuptools-scm's `git describe --dirty` still reports the clean
+          # release tag instead of a local +g<sha>.d<date> version.
+          git update-index --assume-unchanged .github/vllm-release-tag.commit
+
       - name: Free up disk space
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
@@ -158,6 +413,7 @@ jobs:
           ls
           docker build -f ./.github/workflows/dockerfiles/Dockerfile.buildwheel.a2 \
           --build-arg PY_VERSION=${{ matrix.python-version }} \
+          --build-arg VLLM_ASCEND_VERSION=${{ needs.resolve_vllm_version.outputs.vllm_ascend_version }} \
           -t wheel:v1 .
           docker run --rm \
           --entrypoint /bin/bash \
@@ -177,6 +433,41 @@ jobs:
           python3 -m pip install auditwheel patchelf
           python3 .github/workflows/scripts/wheel/auto_exclude.py dist
           ls dist
+
+      - name: Verify vLLM pin and version in wheel metadata
+        if: ${{ needs.resolve_vllm_version.outputs.vllm_pin != '' }}
+        env:
+          VLLM_PIN: ${{ needs.resolve_vllm_version.outputs.vllm_pin }}
+          EXPECTED_VERSION: ${{ needs.resolve_vllm_version.outputs.expected_version }}
+        run: |
+          python3 - <<'EOF'
+          import glob
+          import os
+          import zipfile
+
+          pin = os.environ["VLLM_PIN"]
+          expected = os.environ.get("EXPECTED_VERSION", "")
+          wheels = sorted(glob.glob("dist/*.whl"))
+          assert wheels, "no wheels found in dist/"
+          for wheel in wheels:
+              with zipfile.ZipFile(wheel) as zf:
+                  metadata_name = next(
+                      n for n in zf.namelist() if n.endswith(".dist-info/METADATA")
+                  )
+                  metadata = zf.read(metadata_name).decode()
+              needle = f"Requires-Dist: {pin}"
+              assert needle in metadata, f"{wheel}: missing {needle}"
+              header = metadata.split("\n\n", 1)[0]
+              version = next(
+                  line.split(":", 1)[1].strip()
+                  for line in header.splitlines()
+                  if line.startswith("Version:")
+              )
+              assert "+" not in version, f"{wheel}: local version segment in {version}"
+              if expected:
+                  assert version == expected, f"{wheel}: version {version} != expected {expected}"
+              print(f"{wheel}: found {needle}, version {version}")
+          EOF
 
       - name: Verify automatic platform tags
         run: |
@@ -219,15 +510,45 @@ jobs:
           path: dist/
 
       - name: Release
-        if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag != 'main') }}
         run: |
           python3 -m pip install twine
           python3 -m twine upload --verbose dist/*.whl -u __token__ -p ${{ secrets.PYPI_TOKEN }}
 
+      - name: Upload wheels to nightly index (OBS)
+        if: ${{ needs.resolve_vllm_version.outputs.is_nightly == 'true' }}
+        env:
+          OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_ID }}
+          OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY }}
+        run: |
+          python3 -m pip install esdk-obs-python --quiet
+          python3 - <<'EOF'
+          import glob
+          import os
+          from obs import ObsClient
+
+          OBS_BUCKET = 'ascend-artifcat-packages'
+          OBS_PATH = 'pypi/packages/ascend/repos/pypi/nightly/vllm-ascend'
+          client = ObsClient(
+              access_key_id=os.environ['OBS_ACCESS_KEY'],
+              secret_access_key=os.environ['OBS_SECRET_KEY'],
+              server='https://obs.cn-north-4.myhuaweicloud.com'
+          )
+          wheels = sorted(glob.glob('dist/*.whl'))
+          assert wheels, "no wheels found in dist/"
+          for file in wheels:
+              object_key = f"{OBS_PATH}/{os.path.basename(file)}"
+              resp = client.putFile(OBS_BUCKET, object_key, file)
+              if resp.status < 300:
+                  print(f'Uploaded: {object_key}')
+              else:
+                  raise Exception(f'Failed to upload {object_key}: {resp.errorMessage}')
+          EOF
+
 
   build_and_release_wheel_a3:
-    needs: [validate-tag]
-    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
+    needs: [validate-tag, resolve_vllm_version]
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') && needs.resolve_vllm_version.result == 'success' }}
     name: build and release wheel (A3)
     strategy:
       matrix:
@@ -249,6 +570,19 @@ jobs:
           submodules: recursive
           ref: ${{ inputs.tag }}
 
+      - name: Activate vllm pin
+        if: ${{ needs.resolve_vllm_version.outputs.vllm_pin != '' }}
+        run: |
+          # Rewrite the bare pairing tag to the full pin so the wheel
+          # metadata declares Requires-Dist: vllm==X. The Dockerfile copies
+          # the workspace into the build container. See get_vllm_pin() in
+          # setup.py.
+          echo '${{ needs.resolve_vllm_version.outputs.vllm_pin }}' > .github/vllm-release-tag.commit
+          # Keep the rewritten tracked file out of git status so
+          # setuptools-scm's `git describe --dirty` still reports the clean
+          # release tag instead of a local +g<sha>.d<date> version.
+          git update-index --assume-unchanged .github/vllm-release-tag.commit
+
       - name: Free up disk space
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
@@ -260,6 +594,7 @@ jobs:
           ls
           docker build -f ./.github/workflows/dockerfiles/Dockerfile.buildwheel.a3 \
           --build-arg PY_VERSION=${{ matrix.python-version }} \
+          --build-arg VLLM_ASCEND_VERSION=${{ needs.resolve_vllm_version.outputs.vllm_ascend_version }} \
           -t wheel-a3:v1 .
           docker run --rm \
           --entrypoint /bin/bash \
@@ -279,6 +614,41 @@ jobs:
           python3 -m pip install auditwheel patchelf
           python3 .github/workflows/scripts/wheel/auto_exclude.py dist
           ls dist
+
+      - name: Verify vLLM pin and version in wheel metadata
+        if: ${{ needs.resolve_vllm_version.outputs.vllm_pin != '' }}
+        env:
+          VLLM_PIN: ${{ needs.resolve_vllm_version.outputs.vllm_pin }}
+          EXPECTED_VERSION: ${{ needs.resolve_vllm_version.outputs.expected_version }}
+        run: |
+          python3 - <<'EOF'
+          import glob
+          import os
+          import zipfile
+
+          pin = os.environ["VLLM_PIN"]
+          expected = os.environ.get("EXPECTED_VERSION", "")
+          wheels = sorted(glob.glob("dist/*.whl"))
+          assert wheels, "no wheels found in dist/"
+          for wheel in wheels:
+              with zipfile.ZipFile(wheel) as zf:
+                  metadata_name = next(
+                      n for n in zf.namelist() if n.endswith(".dist-info/METADATA")
+                  )
+                  metadata = zf.read(metadata_name).decode()
+              needle = f"Requires-Dist: {pin}"
+              assert needle in metadata, f"{wheel}: missing {needle}"
+              header = metadata.split("\n\n", 1)[0]
+              version = next(
+                  line.split(":", 1)[1].strip()
+                  for line in header.splitlines()
+                  if line.startswith("Version:")
+              )
+              assert "+" not in version, f"{wheel}: local version segment in {version}"
+              if expected:
+                  assert version == expected, f"{wheel}: version {version} != expected {expected}"
+              print(f"{wheel}: found {needle}, version {version}")
+          EOF
 
       - name: Verify automatic platform tags
         run: |
@@ -322,8 +692,8 @@ jobs:
 
 
   build_and_release_wheel_310p:
-    needs: [validate-tag]
-    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
+    needs: [validate-tag, resolve_vllm_version]
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') && needs.resolve_vllm_version.result == 'success' }}
     name: build and release wheel (310P)
     strategy:
       matrix:
@@ -345,6 +715,19 @@ jobs:
           submodules: recursive
           ref: ${{ inputs.tag }}
 
+      - name: Activate vllm pin
+        if: ${{ needs.resolve_vllm_version.outputs.vllm_pin != '' }}
+        run: |
+          # Rewrite the bare pairing tag to the full pin so the wheel
+          # metadata declares Requires-Dist: vllm==X. The Dockerfile copies
+          # the workspace into the build container. See get_vllm_pin() in
+          # setup.py.
+          echo '${{ needs.resolve_vllm_version.outputs.vllm_pin }}' > .github/vllm-release-tag.commit
+          # Keep the rewritten tracked file out of git status so
+          # setuptools-scm's `git describe --dirty` still reports the clean
+          # release tag instead of a local +g<sha>.d<date> version.
+          git update-index --assume-unchanged .github/vllm-release-tag.commit
+
       - name: Free up disk space
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
@@ -356,6 +739,7 @@ jobs:
           ls
           docker build -f ./.github/workflows/dockerfiles/Dockerfile.buildwheel.310p \
           --build-arg PY_VERSION=${{ matrix.python-version }} \
+          --build-arg VLLM_ASCEND_VERSION=${{ needs.resolve_vllm_version.outputs.vllm_ascend_version }} \
           -t wheel-310p:v1 .
           docker run --rm \
           --entrypoint /bin/bash \
@@ -375,6 +759,41 @@ jobs:
           python3 -m pip install auditwheel patchelf
           python3 .github/workflows/scripts/wheel/auto_exclude.py dist
           ls dist
+
+      - name: Verify vLLM pin and version in wheel metadata
+        if: ${{ needs.resolve_vllm_version.outputs.vllm_pin != '' }}
+        env:
+          VLLM_PIN: ${{ needs.resolve_vllm_version.outputs.vllm_pin }}
+          EXPECTED_VERSION: ${{ needs.resolve_vllm_version.outputs.expected_version }}
+        run: |
+          python3 - <<'EOF'
+          import glob
+          import os
+          import zipfile
+
+          pin = os.environ["VLLM_PIN"]
+          expected = os.environ.get("EXPECTED_VERSION", "")
+          wheels = sorted(glob.glob("dist/*.whl"))
+          assert wheels, "no wheels found in dist/"
+          for wheel in wheels:
+              with zipfile.ZipFile(wheel) as zf:
+                  metadata_name = next(
+                      n for n in zf.namelist() if n.endswith(".dist-info/METADATA")
+                  )
+                  metadata = zf.read(metadata_name).decode()
+              needle = f"Requires-Dist: {pin}"
+              assert needle in metadata, f"{wheel}: missing {needle}"
+              header = metadata.split("\n\n", 1)[0]
+              version = next(
+                  line.split(":", 1)[1].strip()
+                  for line in header.splitlines()
+                  if line.startswith("Version:")
+              )
+              assert "+" not in version, f"{wheel}: local version segment in {version}"
+              if expected:
+                  assert version == expected, f"{wheel}: version {version} != expected {expected}"
+              print(f"{wheel}: found {needle}, version {version}")
+          EOF
 
       - name: Verify automatic platform tags
         run: |
@@ -418,8 +837,8 @@ jobs:
 
 
   build_and_release_wheel_a5:
-    needs: [validate-tag]
-    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
+    needs: [validate-tag, resolve_vllm_version]
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') && needs.resolve_vllm_version.result == 'success' }}
     name: build and release wheel (A5)
     strategy:
       matrix:
@@ -441,6 +860,19 @@ jobs:
           submodules: recursive
           ref: ${{ inputs.tag }}
 
+      - name: Activate vllm pin
+        if: ${{ needs.resolve_vllm_version.outputs.vllm_pin != '' }}
+        run: |
+          # Rewrite the bare pairing tag to the full pin so the wheel
+          # metadata declares Requires-Dist: vllm==X. The Dockerfile copies
+          # the workspace into the build container. See get_vllm_pin() in
+          # setup.py.
+          echo '${{ needs.resolve_vllm_version.outputs.vllm_pin }}' > .github/vllm-release-tag.commit
+          # Keep the rewritten tracked file out of git status so
+          # setuptools-scm's `git describe --dirty` still reports the clean
+          # release tag instead of a local +g<sha>.d<date> version.
+          git update-index --assume-unchanged .github/vllm-release-tag.commit
+
       - name: Free up disk space
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
@@ -453,6 +885,7 @@ jobs:
           docker build -f ./.github/workflows/dockerfiles/Dockerfile.buildwheel.a5 \
           --build-arg PY_VERSION=${{ matrix.python-version }} \
           --build-arg MAX_JOBS=2 \
+          --build-arg VLLM_ASCEND_VERSION=${{ needs.resolve_vllm_version.outputs.vllm_ascend_version }} \
           -t wheel-a5:v1 .
           docker run --rm \
           --entrypoint /bin/bash \
@@ -472,6 +905,41 @@ jobs:
           python3 -m pip install auditwheel patchelf
           python3 .github/workflows/scripts/wheel/auto_exclude.py dist
           ls dist
+
+      - name: Verify vLLM pin and version in wheel metadata
+        if: ${{ needs.resolve_vllm_version.outputs.vllm_pin != '' }}
+        env:
+          VLLM_PIN: ${{ needs.resolve_vllm_version.outputs.vllm_pin }}
+          EXPECTED_VERSION: ${{ needs.resolve_vllm_version.outputs.expected_version }}
+        run: |
+          python3 - <<'EOF'
+          import glob
+          import os
+          import zipfile
+
+          pin = os.environ["VLLM_PIN"]
+          expected = os.environ.get("EXPECTED_VERSION", "")
+          wheels = sorted(glob.glob("dist/*.whl"))
+          assert wheels, "no wheels found in dist/"
+          for wheel in wheels:
+              with zipfile.ZipFile(wheel) as zf:
+                  metadata_name = next(
+                      n for n in zf.namelist() if n.endswith(".dist-info/METADATA")
+                  )
+                  metadata = zf.read(metadata_name).decode()
+              needle = f"Requires-Dist: {pin}"
+              assert needle in metadata, f"{wheel}: missing {needle}"
+              header = metadata.split("\n\n", 1)[0]
+              version = next(
+                  line.split(":", 1)[1].strip()
+                  for line in header.splitlines()
+                  if line.startswith("Version:")
+              )
+              assert "+" not in version, f"{wheel}: local version segment in {version}"
+              if expected:
+                  assert version == expected, f"{wheel}: version {version} != expected {expected}"
+              print(f"{wheel}: found {needle}, version {version}")
+          EOF
 
       - name: Verify automatic platform tags
         run: |
@@ -514,10 +982,21 @@ jobs:
           path: dist/
 
 
-  generate_and_upload_variant_index:
-    name: generate and upload variant index
-    needs: [build_and_release_wheel, build_and_release_wheel_a3, build_and_release_wheel_310p, build_and_release_wheel_a5]
-    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+  publish_wheels:
+    name: generate variant index and upload wheels
+    needs: [resolve_vllm_version, build_and_release_wheel, build_and_release_wheel_a3, build_and_release_wheel_310p, build_and_release_wheel_a5]
+    if: >-
+      !cancelled() &&
+      needs.resolve_vllm_version.result == 'success' &&
+      needs.build_and_release_wheel.result == 'success' &&
+      needs.build_and_release_wheel_a3.result == 'success' &&
+      needs.build_and_release_wheel_310p.result == 'success' &&
+      needs.build_and_release_wheel_a5.result == 'success' &&
+      (
+        github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && inputs.tag != 'main') ||
+        needs.resolve_vllm_version.outputs.is_nightly == 'true'
+      )
     runs-on: ubuntu-24.04
     steps:
       - name: Download all wheel artifacts
@@ -528,6 +1007,7 @@ jobs:
           merge-multiple: true
 
       - name: Collect variant wheels
+        if: ${{ needs.resolve_vllm_version.outputs.is_nightly != 'true' }}
         run: |
           mkdir -p combined-variants
           find all-wheels/ -path '*/variants/*.whl' -exec cp {} combined-variants/ \;
@@ -542,6 +1022,7 @@ jobs:
           python-version: "3.12"
 
       - name: Generate combined variant index
+        if: ${{ needs.resolve_vllm_version.outputs.is_nightly != 'true' }}
         run: |
           pip install git+https://github.com/wheelnext/variantlib.git@67a62d53fb8b5a91334d9632bc7d1546ee67349e --quiet
           variantlib generate-index-json -d combined-variants/
@@ -553,6 +1034,7 @@ jobs:
           pip install esdk-obs-python --quiet
 
       - name: Upload variant wheels and index to OBS
+        if: ${{ needs.resolve_vllm_version.outputs.is_nightly != 'true' }}
         env:
           OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_ID }}
           OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY }}
@@ -581,15 +1063,23 @@ jobs:
         env:
           OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_ID }}
           OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY }}
+          IS_NIGHTLY: ${{ needs.resolve_vllm_version.outputs.is_nightly }}
         run: |
           python3 - <<'EOF'
           import os, glob
           from obs import ObsClient
           OBS_BUCKET = 'ascend-artifcat-packages'
           # Plain (non-variant) wheels consumed by plain pip, e.g.
+          # release:
           #   --index-url https://repo.huaweicloud.com/ascend/repos/pypi/platforms/a3
           #   --find-links https://repo.huaweicloud.com/ascend/repos/pypi/platforms/a3/vllm-ascend/
-          OBS_PLATFORM_ROOT = 'pypi/packages/ascend/repos/pypi/platforms'
+          # nightly:
+          #   --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly/platforms/a3
+          OBS_PLATFORM_ROOT = (
+              'pypi/packages/ascend/repos/pypi/nightly/platforms'
+              if os.environ['IS_NIGHTLY'] == 'true'
+              else 'pypi/packages/ascend/repos/pypi/platforms'
+          )
           platform_wheels = sorted(glob.glob('all-wheels/platforms/*/*.whl'))
           if not platform_wheels:
               raise Exception('No per-platform wheels found; expected all-wheels/platforms/*/*.whl')
@@ -606,4 +1096,88 @@ jobs:
                   print(f'Uploaded: {object_key}')
               else:
                   raise Exception(f'Failed to upload {object_key}: {resp.errorMessage}')
+          EOF
+
+
+  build_vllm_sdist:
+    name: Build and upload vLLM sdist (nightly)
+    needs: resolve_vllm_version
+    if: ${{ needs.resolve_vllm_version.outputs.is_nightly == 'true' }}
+    runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+    steps:
+      - name: Clone vLLM at verified commit
+        run: |
+          git clone --filter=blob:none https://github.com/vllm-project/vllm.git vllm-upstream
+          git -C vllm-upstream checkout "${{ needs.resolve_vllm_version.outputs.vllm_commit }}"
+
+      - name: Build sdist
+        working-directory: vllm-upstream
+        env:
+          # Force the exact public dev version (no local
+          # +gSHA segment) so the sdist filename version equals the pin that
+          # the nightly vllm-ascend wheels declare.
+          VLLM_VERSION_OVERRIDE: ${{ needs.resolve_vllm_version.outputs.vllm_public }}
+        run: |
+          # Isolate vLLM build dependencies in a venv so it does not conflict
+          # with or mutate the container's system Python packages.
+          python3 -m venv "$RUNNER_TEMP/vllm-sdist-venv"
+          . "$RUNNER_TEMP/vllm-sdist-venv/bin/activate"
+          # vllm's setup.py imports torch, torch.utils.cpp_extension and
+          # setuptools_rust at module level even for a pure sdist build.
+          python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cpu/ \
+            "torch==${{ needs.resolve_vllm_version.outputs.torch_version }}" \
+            setuptools-scm setuptools-rust wheel packaging
+          python3 setup.py sdist
+          ls dist
+          python3 - <<'EOF'
+          import glob
+          import os
+          from packaging.version import Version
+
+          expected = Version(os.environ["VLLM_VERSION_OVERRIDE"])
+          sdists = glob.glob("dist/vllm-*.tar.gz")
+          assert len(sdists) == 1, f"expected exactly one sdist, got {sdists}"
+          name = sdists[0].removeprefix("dist/vllm-").removesuffix(".tar.gz")
+          assert Version(name) == expected, f"sdist version {name} != {expected}"
+          print(f"sdist verified: {sdists[0]} (version {expected})")
+          EOF
+
+      - name: Archive vLLM sdist
+        uses: actions/upload-artifact@v7
+        with:
+          name: vllm-sdist-${{ needs.resolve_vllm_version.outputs.vllm_public }}
+          path: vllm-upstream/dist/
+
+      - name: Upload vLLM sdist to nightly index (OBS)
+        env:
+          OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_ID }}
+          OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY }}
+        run: |
+          # Isolate the OBS SDK in a venv so it does not conflict with or
+          # mutate the container's system Python packages.
+          python3 -m venv "$RUNNER_TEMP/obs-venv"
+          . "$RUNNER_TEMP/obs-venv/bin/activate"
+          python3 -m pip install esdk-obs-python --quiet
+          python3 - <<'EOF'
+          import glob
+          import os
+          from obs import ObsClient
+
+          OBS_BUCKET = 'ascend-artifcat-packages'
+          OBS_PATH = 'pypi/packages/ascend/repos/pypi/nightly/vllm'
+          client = ObsClient(
+              access_key_id=os.environ['OBS_ACCESS_KEY'],
+              secret_access_key=os.environ['OBS_SECRET_KEY'],
+              server='https://obs.cn-north-4.myhuaweicloud.com'
+          )
+          sdists = sorted(glob.glob('vllm-upstream/dist/vllm-*.tar.gz'))
+          assert len(sdists) == 1, f"expected exactly one sdist, got {sdists}"
+          object_key = f"{OBS_PATH}/{os.path.basename(sdists[0])}"
+          resp = client.putFile(OBS_BUCKET, object_key, sdists[0])
+          if resp.status < 300:
+              print(f'Uploaded: {object_key}')
+          else:
+              raise Exception(f'Failed to upload {object_key}: {resp.errorMessage}')
           EOF
