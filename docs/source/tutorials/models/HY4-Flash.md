@@ -249,6 +249,8 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 
     **Decode Node (D)**
 
+    The Decode example captures powers of two. With five-token DFly on A5, this lets batches of five to seven requests per rank use the optimized eight-request IndexPool path. Check padding and latency against your traffic before adding intermediate sizes.
+
     Save the following as `run_decode.sh`:
 
     ```bash
@@ -300,7 +302,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --compilation-config '{
             "mode": 0,
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "decode_cudagraph_capture_request_sizes": [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128],
+            "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8, 16, 32, 64, 128],
             "max_decode_cudagraph_capture_tokens": 512
         }' \
         --speculative-config '{
