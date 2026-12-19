@@ -68,7 +68,7 @@ def _assert_expected_answers(outputs, name: str) -> None:
         )
 
 
-def _run_dp2_tp2(capfd: pytest.CaptureFixture[str]):
+def _run_dp2_tp2(capfd: pytest.CaptureFixture[str], policy: str):
     runner_kwargs: dict[str, Any] = {
         "data_parallel_size": 2,
         "tensor_parallel_size": 2,
@@ -87,6 +87,7 @@ def _run_dp2_tp2(capfd: pytest.CaptureFixture[str]):
         "dp_request_timeout": 1800,
         "enable_eplb": True,
         "eplb_config": {
+            "policy": policy,
             "window_size": 2,
             "step_interval": 2,
             "num_redundant_experts": 4,
@@ -125,6 +126,7 @@ def _run_dp2_tp2(capfd: pytest.CaptureFixture[str]):
 
 
 @pytest.mark.e2e_model(MODEL)
+@pytest.mark.parametrize("policy", ["stair", "deepinfer"])
 @pytest.mark.e2e_coverage(
     arch="moe",
     feature="eplb",
@@ -146,8 +148,9 @@ def _run_dp2_tp2(capfd: pytest.CaptureFixture[str]):
 @wait_until_npu_memory_free(target_free_percentage=0.7, max_wait_seconds=180)
 def test_qwen3_moe_w8a8_dp2_tp2_async_eplb_accuracy(
     capfd: pytest.CaptureFixture[str],
+    policy: str,
 ):
-    eplb_outputs, output = _run_dp2_tp2(capfd)
+    eplb_outputs, output = _run_dp2_tp2(capfd, policy)
     _assert_expected_answers(eplb_outputs, "MRV2 asynchronous EPLB")
     captured = capfd.readouterr()
     output += captured.out + captured.err

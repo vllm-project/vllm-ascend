@@ -18,6 +18,7 @@ from vllm.v1.executor.multiproc_executor import WorkerProc
 from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.distributed.eplb.policy.deepinfer import DeepInferEplbPolicy
 from vllm_ascend.patch.platform import patch_eplb
 
 
@@ -82,18 +83,22 @@ def test_parallel_and_vllm_config_keep_upstream_validation():
     )
 
 
-def test_eplb_policy_config_supports_stair_and_default():
+def test_eplb_policy_config_supports_ascend_policies_and_default():
     assert EPLBConfig().policy == "stair"
     assert EPLBConfig(policy="stair", use_async=True).policy == "stair"
     assert EPLBConfig(policy="default").policy == "default"
+    assert EPLBConfig(policy="deepinfer", use_async=True).policy == "deepinfer"
 
-    with pytest.raises(ValueError, match="Input should be 'default' or 'stair'"):
+    with pytest.raises(ValueError, match="Input should be .*deepinfer"):
         EPLBConfig(policy="other")
     with pytest.raises(ValueError, match="torch_nccl communicator is incompatible"):
         EPLBConfig(policy="stair", communicator="torch_nccl")
+    with pytest.raises(ValueError, match="torch_nccl communicator is incompatible"):
+        EPLBConfig(policy="deepinfer", communicator="torch_nccl")
 
     patch_eplb._patch_eplb_policy_config()
     assert EPLBConfig().policy == "stair"
+    assert EPLBConfig(policy="deepinfer").policy == "deepinfer"
 
 
 def test_eplb_communicator_config_supports_hixl():
@@ -418,6 +423,39 @@ def test_async_rebalance_passes_current_prepared_stats_to_policy():
         policy.rebalance_experts.call_args.kwargs["rank_node_ids"],
         rank_node_ids,
     )
+
+
+def test_async_rebalance_runs_deepinfer_with_temporal_snapshot():
+    history = torch.tensor([[[10, 10, 0, 0]], [[0, 0, 10, 10]]])
+    current = torch.tensor([[0, 1, 2, 3]])
+    communicator = SimpleNamespace()
+    model_state = SimpleNamespace(
+        communicator=communicator,
+        eplb_stats=SimpleNamespace(
+            global_expert_load_window=history,
+            num_replicas=4,
+            num_groups=1,
+            num_nodes=2,
+            num_gpus=2,
+        ),
+        _policy_load_stats=patch_eplb.PreparedLoadStats(history),
+        _last_committed_mean_ratios=None,
+    )
+    state = SimpleNamespace(
+        policy=DeepInferEplbPolicy(),
+        get_rank_node_ids=lambda: np.array([0, 1]),
+    )
+
+    def legacy_rebalance(model_state, eplb_state, physical_to_logical_map_cpu, cuda_stream):
+        raise AssertionError("temporal snapshots must use the custom policy adapter")
+
+    result = patch_eplb._wrap_async_rebalance(legacy_rebalance)(model_state, state, current, None)
+    assert result.tolist() == [[0, 2, 1, 3]]
+    assert result.changed_layer_count == 1
+    np.testing.assert_array_equal(result.rank_node_ids, [0, 1])
+    # No explicit-source metadata: reuse the existing ordinary transfer path.
+    assert not hasattr(communicator, patch_eplb._EXPLICIT_TRANSFER_TARGET_ATTR)
+    assert current.tolist() == [[0, 1, 2, 3]]
 
 
 def test_async_transfer_wrapper_executes_explicit_sources(monkeypatch):
