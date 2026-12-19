@@ -328,6 +328,11 @@ The response should list the configured model name. After startup, use [Section 
 
 Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
 
+To add [MemCache pooling with RecoverSSM](../../user_guide/feature_guide/speculative_decoding.md#recoverssm),
+wrap each Mooncake configuration below in a `MultiConnector` alongside
+`AscendStoreConnector`. Keep the P/D topology and ports for this model.
+Use PP, PCP and DCP of 1 on both sides and enable `--use-replayssm` on both.
+
 === "A2 series"
 
     | Parameter | Prefill | Decode |
