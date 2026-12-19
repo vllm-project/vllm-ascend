@@ -1,0 +1,7 @@
+pr: 25814
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a first-request hang that could leave a DeepSeek V4.1 prefill
+      instance unresponsive on Ascend A3 when using layerwise Memcache
+      with device SDMA for KV cache pooling.
