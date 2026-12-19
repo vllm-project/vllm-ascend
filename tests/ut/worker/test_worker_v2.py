@@ -636,6 +636,7 @@ class TestNPUWorkerV2(TestBase):
 
             mock_warmup_kernels.assert_called_once()
             assert worker.model_runner.max_num_tokens == 8192
+            worker.model_runner.kv_connector.set_disabled.assert_called_once_with(False)
             assert mock_empty_cache.called
 
     def test_compile_or_warm_up_model_releases_leftover_warmup_request_slots(self):
