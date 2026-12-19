@@ -831,3 +831,26 @@ def test_trim_threshold_gate_excludes_the_image_token_mask_replay():
     AscendModelState._initialize_replay_trim_threshold(state, layers)
 
     assert layers.trim_threshold is None
+
+
+def test_trim_threshold_gate_respects_cudagraph_decoder_replay():
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = _gate_state()
+    state.vllm_config.compilation_config.cudagraph_decoder_replay = False
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold is None
+
+
+def test_graph_uses_replay_batch_starts_at_the_threshold():
+    replay = replay_mod.AscendDecoderReplayLayers(2, lambda *states: states, [])
+
+    assert not replay.graph_uses_replay_batch(8)
+
+    replay.trim_threshold = 8
+
+    assert not replay.graph_uses_replay_batch(7)
+    assert replay.graph_uses_replay_batch(8)

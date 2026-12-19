@@ -313,6 +313,7 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
     replay_batch = SimpleNamespace(
         num_reqs=1,
         num_reqs_after_padding=8,
+        num_tokens_after_padding=16,
         is_prefilling_np=np.array([True]),
         idx_mapping_np=np.array([0], dtype=np.int32),
         is_dummy=False,
@@ -353,3 +354,12 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
     state.decoder_replay_state.layers.trim_threshold = None
     state.prepare_attn(batch, CUDAGraphMode.PIECEWISE, (), slots, [], None)
     assert state._replay_start.copy_count == 4
+
+    # 10. Hit -> miss -> hit again: after the miss cleared the device buffer,
+    #     the next prefix-cache replay carries its own replay_start.
+    state.decoder_replay_state.layers.trim_threshold = 8
+    state._replay_start_np[0] = 7
+    state.prepare_attn(replay_batch, CUDAGraphMode.PIECEWISE, (), slots, [], None)
+    assert state._replay_start.copy_count == 5
+    expected = torch.tensor([7], dtype=torch.int32)
+    torch.testing.assert_close(state.decoder_replay_state.calls[-1][0], expected)
