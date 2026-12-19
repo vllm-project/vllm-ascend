@@ -134,7 +134,7 @@ def process_weight(linear_weight: torch.Tensor, rotation_weight: torch.Tensor):
 @torch.no_grad()
 def align_draft_weights(model, projection, vllm_config):
     """Align draft inputs with the rotated target without modifying shared weights."""
-    rotation_path = get_rotation_path(vllm_config)
+    rotation_path = get_rotation_path(vllm_config, resolve_remote=True)
     if rotation_path is not None:
         rotation = get_rotation_matrix(rotation_path).cpu()
         weight = projection.weight
