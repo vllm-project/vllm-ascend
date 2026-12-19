@@ -139,8 +139,10 @@ from pathlib import Path
 from typing import Any, NamedTuple, cast
 
 import httpx
+import msgspec
 import regex as re
 import uvicorn
+import zmq.asyncio
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from uvicorn.supervisors import Multiprocess
@@ -1068,6 +1070,32 @@ async def stream_service_response(
         await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
 
 
+async def _abandon_hybrid_prefill(params: dict[str, Any]) -> None:
+    """Best effort only before decoder dispatch. Missing ACKs fall back to P's timeout."""
+    if not params or not params.get("can_abandon_hybrid_prefill"):
+        return
+
+    async def notify(host: str, port: int, payload: bytes) -> None:
+        with zmq.asyncio.Context.instance().socket(zmq.REQ) as sock:
+            sock.setsockopt(zmq.LINGER, 0)
+            sock.setsockopt(zmq.SNDTIMEO, 1000)
+            sock.setsockopt(zmq.RCVTIMEO, 1000)
+            sock.connect(f"tcp://{host}:{port}")
+            await sock.send(payload)
+            await sock.recv()
+
+    try:
+        payload = msgspec.msgpack.encode((b"abandon_hybrid_prefill", params["remote_request_id"]))
+        peers = params.get("remote_multi_nodes_meta_mapping") or {
+            str(rank): {"host": params["remote_host"]} for rank in range(params["remote_ptp_size"])
+        }
+        await asyncio.gather(
+            *(notify(peer["host"], params["remote_port"] + int(rank), payload) for rank, peer in peers.items())
+        )
+    except Exception:
+        logger.warning("Could not abandon prefill %s", params.get("remote_request_id"), exc_info=True)
+
+
 async def _abort_prefill_selection(
     runtime: WorkerRuntime,
     prefiller_key: str,
@@ -1148,6 +1176,9 @@ async def assign_instances(
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
         if decoder_key is not None:
             await runtime.schedule("release_decoder", decoder_key, decoder_score)
+        # No decoder has received these block IDs. Never signal after a POST
+        # attempt, even if the connection fails before the first response.
+        await _abandon_hybrid_prefill(kv_transfer_params)
         raise
 
     logger.debug("Using %s %s", prefiller_client.base_url, decoder_client.base_url)

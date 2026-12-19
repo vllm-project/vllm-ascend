@@ -1,9 +1,44 @@
 import asyncio
 from contextlib import aclosing
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import msgspec
 import pytest
+import zmq.asyncio
 
 from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
+
+
+def test_cancel_before_decode_returns_hybrid_hold_to_producer(monkeypatch):
+    async def run():
+        with zmq.asyncio.Context.instance().socket(zmq.REP) as producer:
+            port = producer.bind_to_random_port("tcp://127.0.0.1")
+            params = dict(
+                can_abandon_hybrid_prefill=True,
+                remote_port=port,
+                remote_request_id="internal-p",
+                remote_multi_nodes_meta_mapping={"0": {"host": "127.0.0.1"}},
+            )
+            response = SimpleNamespace(json=lambda: {"kv_transfer_params": params})
+            runtime = SimpleNamespace(
+                get_client=AsyncMock(), schedule=AsyncMock(side_effect=[{"key": "p"}, asyncio.CancelledError(), None])
+            )
+            monkeypatch.setattr(proxy, "get_runtime", lambda: runtime)
+            monkeypatch.setattr(
+                proxy,
+                "get_global_args",
+                lambda: SimpleNamespace(enable_prefill_affinity=False, max_retries=1, retry_delay=0),
+            )
+            monkeypatch.setattr(proxy, "send_request_to_service", AsyncMock(return_value=response))
+            task = asyncio.create_task(proxy.assign_instances("/completions", {}, 100, is_initial_request=True))
+            payload = await asyncio.wait_for(producer.recv(), 3)
+            await producer.send(b"ACK")
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert msgspec.msgpack.decode(payload) == [b"abandon_hybrid_prefill", "internal-p"]
+
+    asyncio.run(run())
 
 
 def test_replayed_first_chunk_closes_preopened_decoder_on_retry():
