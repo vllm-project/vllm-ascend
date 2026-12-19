@@ -32,7 +32,7 @@ Prepare the Hy4-Flash FP8 checkpoint, including its tokenizer, model configurati
 
 Download the complete checkpoint to a local directory on each deployment host. In Section 4.1, replace `<HY4_FLASH_FP8_PATH>` with that host directory. The container mounts it at `/models/Hy4-Flash-FP8`, which is the model path used by the serving and benchmark commands below.
 
-The examples in this tutorial use the FP8 checkpoint with the dedicated `hy4-flash-a5` images. The W4A4 Prefill and W4A8 Decode checkpoints are exercised by the Hy4 Flash recipe on `nightly-main-a5`; to use them here, point `MODEL_PATH` at the local checkpoint and add `--quantization ascend`. This tutorial does not re-validate that substitution.
+The examples in this tutorial use the FP8 checkpoint with the dedicated `hy4-flash-a5` images. The W4A4 Prefill and W4A8 Decode checkpoints are exercised by the Hy4 Flash recipe on `nightly-main-a5`; to use them here, point `MODEL_PATH` at the local checkpoint and add `--quantization ascend`. The serving examples in this tutorial were validated with the FP8 checkpoint; validate the W4A4/W4A8 substitution on the target deployment.
 
 ### 3.2 Verify Multi-node Communication
 
@@ -254,6 +254,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             "enable_mlapo": false,
             "enable_fused_mc2": 0,
             "multistream_overlap_shared_expert": true,
+            "enable_shared_expert_dp": true,
             "ascend_compilation_config": {
                 "enable_npugraph_ex": false
             },
@@ -282,6 +283,8 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
     export VLLM_LOGGING_LEVEL=INFO
     export VLLM_USE_V2_MODEL_RUNNER=1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export PYTHONHASHSEED=0
     export HCCL_IF_BASE_PORT=$((47600 + ${4:-0} * 100))
 
     exec vllm serve "$MODEL_PATH" \
@@ -352,13 +355,16 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             "multistream_overlap_shared_expert": true,
             "ascend_compilation_config": {
                 "enable_npugraph_ex": false
+            },
+            "scheduler_config": {
+                "recompute_scheduler_enable": true
             }
         }'
     ```
 
     With five DFly draft tokens, a decode graph holds six tokens per request. The 512-token cap therefore makes the 64-request bucket the largest reachable graph (6 × 64 = 384); a 128-request bucket needs `max_decode_cudagraph_capture_tokens` raised to at least 768. The listed sizes are examples for this 128-request service, not defaults.
 
-    This single-host P4D4 example does not set the P4D8 recipe's additional Decode overrides (`HCCL_OP_EXPANSION_MODE=AIV` and `PYTHONHASHSEED=0`) or its `enable_shared_expert_dp` / `recompute_scheduler_enable` settings; those target the recipe's DP8 group and are not required here.
+    The Decode script sets `HCCL_OP_EXPANSION_MODE=AIV` and `PYTHONHASHSEED=0` and enables recompute scheduling; Prefill enables shared expert DP. These follow the corresponding settings in the Hy4 Flash recipe.
 
     **Start the services**
 
