@@ -565,6 +565,9 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
     positions = query_rows * topk
     union = min(positions, hot_size)
     torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union)
+    size = torch.ops._C_ascend.hisparse_resolver_workspace_size(hot_size, union, query_rows)
+    assert size > 0
+    workspace = torch.empty(size, dtype=torch.uint8, device="npu")
     blocks = hot_size // block + 1
     indices = (torch.arange(positions, dtype=torch.int32) % union).view(query_rows, topk).npu()
     requests = torch.zeros(query_rows, dtype=torch.int32, device="npu")
@@ -613,6 +616,7 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
             block,
             union,
             blocks * block if compact else 0,
+            workspace=workspace,
         )
 
     def forward():
@@ -687,6 +691,8 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
     [
         (False, 4, (1 << 53) + 1),
         (True, 4, (1 << 53) + 1),
+        (False, 257, (1 << 32) - 1),
+        (True, 257, (1 << 32) - 1),
     ],
 )
 def test_hisparse_resolve_residency_int64_stats_carry(capture, request_count, initial):

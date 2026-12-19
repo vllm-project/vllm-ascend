@@ -4,6 +4,20 @@
 #include <cstdint>
 
 namespace vllm_ascend::hisparse {
+// Keep ACLNN scratch planning and arch22 tiling in sync.
+inline constexpr uint64_t resolver_coop_stride(uint64_t hot, uint64_t hash_size, uint64_t aiv) {
+    auto align64 = [](uint64_t x) { return (x + 63ULL) & ~63ULL; };
+    // Keys, values, ordered entries, bitmap, P2 hits, P3 evictions/hits and metadata.
+    return align64(hash_size * 4) + 2 * align64(hash_size * 2) +
+           align64(((hot + 255) / 256) * 32) + align64(hot * 4) + 2 * align64(hot * 2) +
+           align64(256 + (aiv > 64 ? aiv : 64) * 64);
+}
+
+inline constexpr uint64_t resolver_workspace_bytes(uint64_t rows, uint64_t aiv, uint64_t stride) {
+    constexpr uint64_t sys_workspace = 16ULL * 1024 * 1024;
+    return sys_workspace + (rows < aiv / 2 ? rows : aiv / 2) * stride;
+}
+
 // SIMT kernels must reserve DCache space out of the UB capacity reported by
 // GetCoreMemSize before declaring local memory via SetLocalMemorySize (the
 // same pattern as k2q_csr / scatter_nd_update_sk on this target).

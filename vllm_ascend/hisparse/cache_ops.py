@@ -35,9 +35,7 @@ _BATCH_INVALIDATE_TILE = 2048
 
 def _load_resolver():
     namespace = torch.ops._C_ascend
-    if not all(
-        hasattr(namespace, name) for name in ("hisparse_resolver_validate_scratch", "hisparse_resolve_residency")
-    ):
+    if not all(hasattr(namespace, name) for name in ("hisparse_resolver_workspace_size", "hisparse_resolve_residency")):
         raise RuntimeError("HiSparse requires its compiled AscendC resolver. Rebuild vllm-ascend for this target.")
     return namespace
 
@@ -57,7 +55,8 @@ class ResolverWorkspace:
         if not 0 < self.max_topk <= hot_size:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
         self.native = _load_resolver()
-        self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
+        size = self.native.hisparse_resolver_workspace_size(hot_size, max_union_rows, max_rows)
+        self.aclnn_workspace = torch.empty(size, dtype=torch.uint8, device=device) if size else None
         # One resolved Host row per selected token, not per Hot-cache slot.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
@@ -287,6 +286,7 @@ class HiSparseNPUOps:
             arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
             arguments["max_union_rows"],
             self.attention_capacity,
+            workspace=workspace.aclnn_workspace,
         )
 
     def hisparse_gather_compact(
