@@ -2306,7 +2306,7 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
                          └─ D2: ranks 2–3 (:31260, :31261)
     ```
 
-    This text-only W8A8 profile uses a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global DP4 × TP8 × PP1 group. All three hosts are Atlas 800I A3 machines, each with 16 visible 64 GB NPU devices. Here, 1M means **1,048,576 input tokens**. The total context limit is `1050624`, reserving 2048 positions for generation; the verification request below caps generation at 256 tokens. Use the model image and W8A8 checkpoint from Sections 3 and 4 on every node. The validated runtime uses vLLM 0.32.0, torch_npu 2.10.0.post7, and CANN 9.2.0, with the M3.1 operators and selected-parameter prefetch options shown below available in the image.
+    This text-only W8A8 profile uses a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global DP4 × TP8 × PP1 group. All three hosts are Atlas 800I A3 machines, each with 16 visible 64GB NPU devices. Here, 1M means **1,048,576 input tokens**. The total context limit is `1050624`, reserving 2048 positions for generation; the verification request below caps generation at 256 tokens. Use the model image and W8A8 checkpoint from Sections 3 and 4 on every node. The validated runtime uses vLLM 0.32.0, torch_npu 2.10.0.post7, and CANN 9.2.0, with the M3.1 operators and selected-parameter prefetch options shown below available in the image.
 
     | Host | Global DP / TP / PP | Local DP ranks | API ports | Batched-token budget |
     | --- | --- | --- | --- | --- |
@@ -2320,7 +2320,7 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
 
 === "950DT products"
 
-    This text-only W8A8-MXFP8 profile uses three 950DT products hosts, each with eight 96 GB NPUs (24 NPUs in total). One Prefill service uses DP1 × TP4 × PP2 on the first host. One distributed Decode service uses a global DP4 × TP4 × PP1 / EP16 group across the other two hosts: D1 serves ranks 0–1 and D2 serves ranks 2–3. Each Decode host exposes one HTTP API for its two local ranks; D2 also serves HTTP and must not use `--headless`.
+    This text-only W8A8-MXFP8 profile uses three 950DT products hosts, each with eight 96GB NPUs (24 NPUs in total). One Prefill service uses DP1 × TP4 × PP2 on the first host. One distributed Decode service uses a global DP4 × TP4 × PP1 / EP16 group across the other two hosts: D1 serves ranks 0–1 and D2 serves ranks 2–3. Each Decode host exposes one HTTP API for its two local ranks; D2 also serves HTTP and must not use `--headless`.
 
     ```text
     Client → Proxy (:19080) → Prefill (DP1 × TP4 × PP2, :31050)
@@ -3479,6 +3479,6 @@ The scripts in Section 5.3 already include this setting. It changes only the dra
 
 If logs stop progressing or the process exits, inspect the first error in every affected role log. Check that `MODEL_PATH` points to the matching weight variant mounted in Section 4, confirm the expected devices are visible with `npu-smi info`, and compare the actual startup command with the corresponding platform example. For PD communication failures, also recheck `LOCAL_IP`, `NIC_NAME`, and [inter-node connectivity](#32-verify-multi-node-communication). For memory errors, review the context budget and concurrency described in [Section 5](#5-online-service-deployment) and the [out-of-memory FAQ](../../faqs.md#12-how-to-handle-the-out-of-memory-issue).
 
-### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

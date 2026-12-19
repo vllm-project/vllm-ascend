@@ -3498,7 +3498,7 @@ because the kernel can fall back to smaller pages under memory pressure.
 For common environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).
 
-### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 

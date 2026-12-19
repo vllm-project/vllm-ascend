@@ -1617,7 +1617,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
     "$MEMC_PYTHON" -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    Keep the process running and ensure all P/D nodes can reach the configured MetaService address and ports. Reuse an existing healthy service. This step starts only MetaService, without per-node standalone MMC processes.
+    Keep the process running and ensure all P/D nodes can reach the configured MetaService address and ports. Reuse an existing healthy service. This step starts only MetaService, without per-node standalone MemCache processes.
 
 #### 5.3.4 Start the Standalone MemCache Processes {: #534-start-the-standalone-memcache-processes}
 
@@ -2352,7 +2352,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
 === "Prefill"
 
-    For the high-throughput deployment in Section 5.4, use the complete Prefill script below and save it as `run_ep64_prefill.sh` on P0-P3. The script uses the same Prefill parallelism and 1M context length as the 950DT example in [Section 5.2.1](#521-create-the-engine-templates). It sets `--max-num-batched-tokens 12288`, omits `--num-gpu-blocks-override`, and sets the connector's `decode` topology to DP64 / TP1 / DCP1. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy.
+    For the high-throughput deployment in Section 5.4, use the complete Prefill script below and save it as `run_ep64_prefill.sh` on P0–P3. The script uses the same Prefill parallelism and 1M context length as the 950DT example in [Section 5.2.1](#521-create-the-engine-templates). It sets `--max-num-batched-tokens 12288`, omits `--num-gpu-blocks-override`, and sets the connector's `decode` topology to DP64 / TP1 / DCP1. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy.
 
     ```bash
     #!/usr/bin/env bash
@@ -2477,7 +2477,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
 === "Decode"
 
-    Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode master IP, and model-path placeholders. Use the same coordinator address and RPC port on all eight hosts.
+    Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode master IP, and model-path placeholders. Use the same master address and RPC port on all eight hosts.
 
     ```bash
     #!/usr/bin/env bash
@@ -2623,7 +2623,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
 #### 5.4.2 Start the Engines and Proxy {: #542-start-the-engines-and-proxy}
 
-**Start Prefill (P0-P3)**
+**Start Prefill (P0–P3)**
 
 On each P host, edit the variables at the top of `run_ep64_prefill.sh`. Set the local IP, NIC, model paths, and ports for that host, and assign `NODE_RANK` as follows:
 
@@ -2634,15 +2634,15 @@ On each P host, edit the variables at the top of `run_ep64_prefill.sh`. Set the 
 | P2 | `2` |
 | P3 | `3` |
 
-Use the P0 IP for `MASTER_ADDR` and the same Prefill `MASTER_PORT` on all four P hosts. Set `API_PORT` to the Prefill API port that the Proxy will use for P0. Start P0 first, then P1-P3, running the following command directly on each host:
+Use the P0 IP for `MASTER_ADDR` and the same Prefill `MASTER_PORT` on all four P hosts. Set `API_PORT` to the Prefill API port that the Proxy will use for P0. Start P0 first, then P1–P3, running the following command directly on each host:
 
 ```bash
 bash run_ep64_prefill.sh
 ```
 
-The script automatically adds `--headless` on P1-P3. Only P0 exposes the Prefill API.
+The script automatically adds `--headless` on P1–P3. Only P0 exposes the Prefill API.
 
-**Start Decode (D0-D7)**
+**Start Decode (D0–D7)**
 
 Assign node indices `0` through `7` to the eight D hosts and run the script directly on each host, starting with the coordinator host at index `0`:
 
@@ -2658,7 +2658,7 @@ Both templates declare the same P/D topology and use block size `1536`, FP8 atte
 
 **Start the Proxy**
 
-After the P0 API and all 64 Decode APIs are ready, run the following command in the prepared environment on the Proxy host. Replace the source-directory, Proxy-port, P0-endpoint, and D0-D7 IP placeholders. The arrays register P0 as the Prefill endpoint and ports `18564` through `18571` on each D host as the 64 Decode endpoints.
+After the P0 API and all 64 Decode APIs are ready, run the following command in the prepared environment on the Proxy host. Replace the source-directory, Proxy-port, P0-endpoint, and D0–D7 IP placeholders. The arrays register P0 as the Prefill endpoint and ports `18564` through `18571` on each D host as the 64 Decode endpoints.
 
 ```bash
 DECODER_IPS=(
@@ -2832,6 +2832,6 @@ For common environment, installation, and parameter questions, refer to the [pub
 
 - **Q: How is DSpark enabled in PD separation?** A: Prepare a DSpark draft checkpoint compatible with the target model on this platform and replace `<YOUR_DRAFT_MODEL_PATH>` in both templates with its local directory. Apply the role-specific `--speculative-config` from [Section 5.1](#51-pd-deployment), [Section 5.2](#52-long-context), or [Section 5.3](#53-pooled-pd). Keep the draft checkpoint and `num_speculative_tokens` identical on both sides, and retain `--enforce-eager` for the Prefill target model.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

@@ -6883,6 +6883,6 @@ No. Keep thinking enabled for the GLM-5.3 commands on this page. If thinking is 
 the model still generates reasoning text. vLLM returns this text in the
 `content` field, while vLLM Ascend returns it in the `reasoning` field.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
