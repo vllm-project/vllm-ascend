@@ -901,6 +901,9 @@ class NPUPlatform(Platform):
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
+        # Report MTP draft layers that stay unused because no
+        # --speculative-config reached the server (#24546).
+        _warn_if_mtp_draft_layers_unused(vllm_config)
 
         # 3.Auto detect quantization method and verify cache dtype
         maybe_auto_detect_quantization(vllm_config)
@@ -2809,3 +2812,62 @@ def _validate_draft_decode_context_parallel_config(vllm_config: VllmConfig) -> N
             "num_speculative_tokens_per_batch_size from "
             "--speculative-config."
         )
+
+
+# The config fields that declare the number of MTP draft layers, in the order
+# upstream vLLM reads them: Qwen4Exp and Qwen3.5 name the count
+# ``mtp_num_hidden_layers``, the other MTP models ``num_nextn_predict_layers``.
+_MTP_DRAFT_LAYER_FIELDS = ("mtp_num_hidden_layers", "num_nextn_predict_layers")
+
+
+def _warn_if_mtp_draft_layers_unused(vllm_config: VllmConfig) -> None:
+    """Report MTP draft layers that no speculative config makes use of.
+
+    A ``--speculative-config`` that never reaches the server (for example a
+    quoting problem in the launch script) leaves the engine running without
+    speculative decoding: no warning, no error and no spec decoding metrics,
+    only a slower decode. Report the unused draft layers once at startup so
+    that misconfiguration is visible in the server log (#24546).
+    """
+    if getattr(vllm_config, "speculative_config", None) is not None:
+        return
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None:
+        return
+
+    hf_config = getattr(model_config, "hf_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+
+    # Multimodal checkpoints carry the MTP head in the text config, text-only
+    # checkpoints in the top-level config, so both are inspected.
+    num_mtp_layers = 0
+    num_mtp_layers_field = ""
+    seen: set[int] = set()
+    for config in (hf_config, hf_text_config):
+        if config is None or id(config) in seen:
+            continue
+        seen.add(id(config))
+        for field in _MTP_DRAFT_LAYER_FIELDS:
+            num_layers = getattr(config, field, None)
+            if isinstance(num_layers, bool) or not isinstance(num_layers, int):
+                continue
+            # The first field the config declares decides, as upstream does.
+            if num_layers > num_mtp_layers:
+                num_mtp_layers = num_layers
+                num_mtp_layers_field = field
+            break
+
+    if num_mtp_layers <= 0:
+        return
+
+    model_type = getattr(hf_config, "model_type", None) or getattr(hf_text_config, "model_type", None)
+    model_type = model_type or "unknown"
+    logger.warning_once(
+        "Speculative decoding is not enabled, but model %s declares %d MTP draft layer(s) "
+        "(%s). Pass --speculative-config to enable MTP; otherwise the draft layers stay "
+        "unused and decoding runs at the non-speculative speed.",
+        model_type,
+        num_mtp_layers,
+        num_mtp_layers_field,
+    )
