@@ -40,7 +40,7 @@ from vllm.triton_utils import triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
@@ -405,6 +405,57 @@ def _rearrange_decode_qkv(
         key.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
         value.contiguous().view(1, num_tokens, value_dim // head_v_dim, head_v_dim),
     )
+
+
+def _stable_token_index(
+    owner: nn.Module,
+    index: torch.Tensor,
+    attr: str,
+) -> torch.Tensor:
+    """Materialise ``index`` in a persistent, address-stable buffer.
+
+    ``eager_break_during_capture`` re-enters the layer body on every replay of
+    a piecewise graph, while the metadata builder hands out fresh ``argsort``
+    slices for the spec/non-spec token indices. Recording a temporary tensor
+    bakes its address into the graph, so the replay reads another batch's
+    indices. Refreshing a buffer owned by the layer keeps the address fixed and
+    the content current.
+    """
+    n = int(index.shape[0])
+    buf = getattr(owner, attr, None)
+    if (
+        buf is None
+        or buf.numel() < n
+        or buf.dtype != index.dtype
+        or buf.device != index.device
+    ):
+        buf = torch.empty(max(n, 8192), dtype=index.dtype, device=index.device)
+        setattr(owner, attr, buf)
+    buf[:n].copy_(index)
+    return buf[:n]
+
+
+def _bound_gdn_state_slots(
+    index: torch.Tensor | None,
+    num_slots: int,
+) -> torch.Tensor | None:
+    """Map out-of-range recurrent state slots onto ``NULL_BLOCK_ID`` in place.
+
+    Speculative decoding derives a state row from ``num_accepted_tokens`` and
+    the GDN kernels index the state table with it unboundedly (upstream
+    vllm#50021). A stale count therefore reads past the request's row and trips
+    ``GatherV3Base::CheckIdxValue`` on Ascend. The lookup happens inside the
+    fla_npu kernels, so mask the slots handed over here; ``NULL_BLOCK_ID`` is
+    the sentinel those kernels treat as "no state". Writing in place keeps the
+    buffer address stable for cudagraph replay.
+    """
+    if index is None or num_slots <= 0 or index.numel() == 0:
+        return index
+    # ``masked_fill_`` avoids the ``full_like`` temporary this hot path would
+    # otherwise allocate on every step.
+    invalid = (index < 0) | (index >= num_slots)
+    index.masked_fill_(invalid, NULL_BLOCK_ID)
+    return index
 
 
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
@@ -792,10 +843,32 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         has_spec_decode = attn_metadata.num_spec_decodes > 0
         spec_token_indx = attn_metadata.spec_token_indx
         non_spec_token_indx = attn_metadata.non_spec_token_indx
+        # Piecewise-graph replay needs address-stable token indices.
+        if spec_token_indx is not None:
+            spec_token_indx = _stable_token_index(
+                self, spec_token_indx, "_gdn_spec_index_buf"
+            )
+        if non_spec_token_indx is not None:
+            non_spec_token_indx = _stable_token_index(
+                self, non_spec_token_indx, "_gdn_non_spec_index_buf"
+            )
         spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
         self_kv_cache = self.kv_cache
         ssm_state = self_kv_cache[1]
+        # Stale speculative counts must not index past a request's state row.
+        num_state_slots = int(ssm_state.shape[0])
+        spec_state_indices_tensor = _bound_gdn_state_slots(
+            spec_state_indices_tensor, num_state_slots
+        )
+        non_spec_state_indices_tensor = _bound_gdn_state_slots(
+            non_spec_state_indices_tensor, num_state_slots
+        )
+        prefill_state_indices = attn_metadata.prefill_state_indices
+        if prefill_state_indices is not None:
+            attn_metadata.prefill_state_indices = _bound_gdn_state_slots(
+                prefill_state_indices, num_state_slots
+            )
         num_actual_tokens = attn_metadata.num_actual_tokens
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
