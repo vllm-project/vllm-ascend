@@ -136,6 +136,7 @@ from .oscar import register_oscar_rotations, restore_oscar_output_, rotate_oscar
 
 try:
     from .qsa_projection_quant import (  # type: ignore[import-not-found,import-untyped]
+        can_fuse_qsa_bf16_qkv_indexer_projection,
         can_fuse_qsa_mxfp8_qkv_indexer_projection,
         can_fuse_qsa_qkv_indexer_projection,
         can_fuse_qsa_separate_projection_prepare,
@@ -151,6 +152,7 @@ except ModuleNotFoundError as exc:
     def _qsa_projection_optimization_unavailable(*args, **kwargs) -> bool:
         return False
 
+    can_fuse_qsa_bf16_qkv_indexer_projection = _qsa_projection_optimization_unavailable
     can_fuse_qsa_mxfp8_qkv_indexer_projection = _qsa_projection_optimization_unavailable
     can_fuse_qsa_qkv_indexer_projection = _qsa_projection_optimization_unavailable
     can_fuse_qsa_separate_projection_prepare = _qsa_projection_optimization_unavailable
@@ -1394,6 +1396,13 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if saved_row_lengths:
             metadata["saved_row_lengths"] = True
         prepared = None if reuse_selection else getattr(attn_metadata, field, None)
+        async_gbsa = getattr(attn_metadata, "_async_gbsa_meta", None)
+        if async_gbsa is not None and kv_format is QSAKVCacheFormat.BF16:
+            attn_metadata._async_gbsa_meta = None
+            async_meta, async_evt = async_gbsa
+            torch.npu.current_stream().wait_event(async_evt)
+            if not reuse_selection and prepared is None:
+                prepared = async_meta
         if prepared is not None:
             metadata["prepared_metadata"] = prepared
         result = qsa_gbsa_attention(
@@ -2192,6 +2201,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and (
                 can_fuse_qsa_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
                 or can_fuse_qsa_mxfp8_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
+                or (
+                    _is_mtp_qsa(self)
+                    and can_fuse_qsa_bf16_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
+                )
             )
         ):
             self.index_qk_size = self.indexer.index_qk_proj.output_size
@@ -2363,13 +2376,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         positions: torch.Tensor,
         gate_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        # MTP FULL graph reuses the temporary rotary-cache workspace, so keep
-        # the graph-safe decomposition for the draft layer.
-        if (
-            getattr(self, "is_mtp_qsa", False)
-            or self.layer_name.startswith("mtp.")
-            or not self._main_fused_norm_rope_eligible(qkv, positions)
-        ):
+        # MTP FULL graph capture is only safe with the fused rotary path once
+        # cos_sin_cache is pre-materialized in the target device/dtype.
+        if not _mtp_rotary_ready(self, qkv) or not self._main_fused_norm_rope_eligible(qkv, positions):
             result = super()._project_qkv_gate(qkv, positions)
             if gate_out is None:
                 return result
@@ -2698,6 +2707,23 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
 
 
+def _is_mtp_qsa(layer) -> bool:
+    return getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp.")
+
+
+def _mtp_rotary_ready(layer, projection: torch.Tensor, *, capture_only: bool = False) -> bool:
+    """Avoid a temporary rotary workspace for both packed and separate MTP projections."""
+    if not _is_mtp_qsa(layer) or (capture_only and not torch.npu.is_current_stream_capturing()):
+        return True
+    cache = getattr(getattr(layer, "rotary_emb", None), "cos_sin_cache", None)
+    return (
+        isinstance(cache, torch.Tensor)
+        and cache.dtype == projection.dtype
+        and cache.device == projection.device
+        and cache.is_contiguous()
+    )
+
+
 def _qsa_shared_dynamic_quant_with_output(
     hidden_states: torch.Tensor,
     positions: torch.Tensor,
@@ -2714,7 +2740,7 @@ def _qsa_shared_dynamic_quant_with_output(
             can_share_qsa_quant_input(hidden_states)
             and fused_projection.dtype == torch.bfloat16
             and fused_projection.is_contiguous()
-            and not getattr(layer, "is_mtp_qsa", False)
+            and _mtp_rotary_ready(layer, fused_projection)
             and layer._fused_prepare_rope_eligible(positions)
         ):
             layer._run_qsa(
@@ -2743,9 +2769,8 @@ def _qsa_shared_dynamic_quant_with_output(
         layer.use_fused_qsa_prepare
         and can_fuse_qsa_separate_projection_prepare(layer.qkv_proj, layer.indexer.index_qk_proj)
         # Eager MTP uses the same BF16 projection contract. During capture,
-        # retain its established rotary-workspace fallback until the complete
-        # MTP graph/cache lifetime is independently validated.
-        and (not layer.layer_name.startswith("mtp.") or not torch.npu.is_current_stream_capturing())
+        # require a pre-materialized rotary cache before taking the fused path.
+        and _mtp_rotary_ready(layer, qkv, capture_only=True)
         and layer._main_fused_norm_rope_eligible(qkv, positions)
     ):
         index_projection, _ = layer.indexer.index_qk_proj(prepared)
