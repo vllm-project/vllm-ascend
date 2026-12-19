@@ -56,6 +56,11 @@ from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.ops.fused_moe.symm_comm import (
+    get_symm_comm_for_ag_dispatch,
+    get_symm_comm_for_rs,
+    should_use_async_shared_add_in_symm_rs,
+)
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -648,6 +653,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and backend.supports_mega_gate(self, gate, hidden_states, image_token_mask)
         )
 
+    def pop_symm_shared_state(self):
+        state = getattr(self, "_symm_shared_state", (False, None))
+        self._symm_shared_state = (False, None)
+        return state
+
     def forward_impl(
         self,
         *,
@@ -658,10 +668,20 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         mega_gate: torch.nn.Module | None = None,
         prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
+        precomputed_local_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        early_shared_cb=None,
+        symm_shared_ready_flag: torch.Tensor | None = None,
     ):
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
         if routes and self.layer_name in routes:
             with bind_draft_moe_layer(self.layer_name):
+                extra_kwargs = {}
+                if precomputed_local_topk is not None:
+                    extra_kwargs["precomputed_local_topk"] = precomputed_local_topk
+                if early_shared_cb is not None:
+                    extra_kwargs["early_shared_cb"] = early_shared_cb
+                if symm_shared_ready_flag is not None:
+                    extra_kwargs["symm_shared_ready_flag"] = symm_shared_ready_flag
                 return self._forward_with_preselected_comm(
                     hidden_states,
                     router_logits,
@@ -670,7 +690,15 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     mega_gate=mega_gate,
                     prequantized_mx=prequantized_mx,
                     image_token_mask=image_token_mask,
+                    **extra_kwargs,
                 )
+        extra_kwargs = {}
+        if precomputed_local_topk is not None:
+            extra_kwargs["precomputed_local_topk"] = precomputed_local_topk
+        if early_shared_cb is not None:
+            extra_kwargs["early_shared_cb"] = early_shared_cb
+        if symm_shared_ready_flag is not None:
+            extra_kwargs["symm_shared_ready_flag"] = symm_shared_ready_flag
         return self._forward_with_preselected_comm(
             hidden_states,
             router_logits,
@@ -679,6 +707,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             mega_gate=mega_gate,
             prequantized_mx=prequantized_mx,
             image_token_mask=image_token_mask,
+            **extra_kwargs,
         )
 
     def _forward_with_preselected_comm(
@@ -691,6 +720,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         mega_gate: torch.nn.Module | None,
         prequantized_mx: tuple[torch.Tensor, ...] | None,
         image_token_mask: torch.Tensor | None = None,
+        precomputed_local_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        early_shared_cb=None,
+        symm_shared_ready_flag: torch.Tensor | None = None,
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
@@ -710,6 +742,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             sync_lora_context(self.quant_method, lora_context)
 
         num_source_tokens = hidden_states.shape[0]
+        source_hidden_dim = hidden_states.shape[-1]
+        source_dtype = hidden_states.dtype
         prepare_quant_type = self.quant_type
         if (
             prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP)
@@ -725,8 +759,41 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             prepare_quant_type = QuantType.NONE
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_done = None
+        symm_ag_disp_cfg = None
         if (
+            precomputed_local_topk is not None
+            and mega_gate is None
+            and topk_after is None
+            and isinstance(moe_comm_method, AllGatherCommImpl)
+        ):
+            local_topk_ids, local_topk_weights = precomputed_local_topk
+            symm_ag_disp_ctx = get_symm_comm_for_ag_dispatch(
+                self.moe_config,
+                hidden_dim=source_hidden_dim,
+                top_k=local_topk_ids.shape[1],
+                num_experts=self.moe_config.num_local_experts,
+                m_pad=_EXTRA_CTX.max_tokens_across_dp,
+            )
+            if symm_ag_disp_ctx is not None:
+                symm_ag_disp_cfg = (
+                    symm_ag_disp_ctx,
+                    _EXTRA_CTX.max_tokens_across_dp,
+                    prequantized_mx,
+                )
+        topk_done = None
+        if symm_ag_disp_cfg is not None:
+            assert precomputed_local_topk is not None
+            local_topk_ids, local_topk_weights = precomputed_local_topk
+            moe_comm_method.prepare_finalize.num_tokens = hidden_states.shape[0]
+            if hasattr(moe_comm_method.prepare_finalize, "_uneven_dp_splits"):
+                moe_comm_method.prepare_finalize._uneven_dp_splits = None
+                moe_comm_method.prepare_finalize._uneven_dp_offset = 0
+            mc2_mask = None
+            padded_hidden_states_shape = None
+            pertoken_scale = None
+            topk_weights = local_topk_weights
+            topk_ids = local_topk_ids
+        elif (
             mega_gate is None
             and topk_after is None
             and self._can_route_on_owner(moe_comm_method, enable_force_load_balance)
@@ -785,6 +852,44 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
+        symm_rs_ctx = None
+        if (
+            mega_gate is None
+            and isinstance(moe_comm_method, AllGatherCommImpl)
+            and source_dtype == torch.bfloat16
+            and not self.moe_config.is_sequence_parallel
+            and self.moe_config.pcp_size == 1
+        ):
+            symm_rs_ctx = get_symm_comm_for_rs(
+                self.moe_config,
+                hidden_dim=source_hidden_dim,
+                top_k=self.moe_config.experts_per_token,
+                m_pad=_EXTRA_CTX.max_tokens_across_dp,
+            )
+        if symm_ag_disp_cfg is not None:
+            moe_comm_method.token_dispatcher._symm_ag_dispatch_cfg = symm_ag_disp_cfg
+        self._symm_shared_state = (False, None)
+        async_shared_flag = None
+        if symm_rs_ctx is not None:
+            tp_fused_mlp_active = getattr(self, "_tp_fused_mlp_cfg", None) is not None
+            if (
+                num_source_tokens > 0
+                and early_shared_cb is not None
+                and symm_shared_ready_flag is not None
+                and should_use_async_shared_add_in_symm_rs(tp_fused_mlp_active)
+            ):
+                async_shared_flag = symm_shared_ready_flag
+            moe_comm_method.token_dispatcher._symm_unpermute_rs_cfg = (
+                symm_rs_ctx,
+                _EXTRA_CTX.max_tokens_across_dp,
+                num_source_tokens,
+                async_shared_flag,
+            )
+            moe_comm_method.token_dispatcher._symm_rs_completed = False
+            moe_comm_method.token_dispatcher._symm_rs_fused_shared = False
+            moe_comm_method.token_dispatcher._symm_early_shared_out = None
+            moe_comm_method.token_dispatcher._symm_early_shared_cb = early_shared_cb
+        symm_rs_done = False
         try:
             if mega_gate is None:
                 fused_experts_results: FusedExpertsResult = self.quant_method.apply(
@@ -809,6 +914,25 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         finally:
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
+            if symm_ag_disp_cfg is not None:
+                moe_comm_method.token_dispatcher._symm_ag_dispatch_cfg = None
+            if symm_rs_ctx is not None:
+                symm_rs_done = bool(getattr(moe_comm_method.token_dispatcher, "_symm_rs_completed", False))
+                symm_rs_fused_shared = bool(
+                    getattr(moe_comm_method.token_dispatcher, "_symm_rs_fused_shared", False)
+                )
+                early_shared_result = getattr(moe_comm_method.token_dispatcher, "_symm_early_shared_out", None)
+                if async_shared_flag is not None and not symm_rs_fused_shared and early_shared_result is not None:
+                    _, fallback_evt = early_shared_result
+                    if fallback_evt is not None:
+                        torch.npu.current_stream().wait_event(fallback_evt)
+                    async_shared_flag.zero_()
+                self._symm_shared_state = (symm_rs_fused_shared, early_shared_result)
+                moe_comm_method.token_dispatcher._symm_unpermute_rs_cfg = None
+                moe_comm_method.token_dispatcher._symm_rs_completed = False
+                moe_comm_method.token_dispatcher._symm_rs_fused_shared = False
+                moe_comm_method.token_dispatcher._symm_early_shared_cb = None
+                moe_comm_method.token_dispatcher._symm_early_shared_out = None
 
         eplb_state = self.router.eplb_state
         if eplb_state is not None:
@@ -834,11 +958,14 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
 
         assert _EXTRA_CTX.moe_comm_method is not None
-        routed_out = _EXTRA_CTX.moe_comm_method.finalize(
-            hidden_states=fused_experts_results.routed_out,
-            reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
-            padded_hidden_states_shape=padded_hidden_states_shape,
-        )
+        if symm_rs_done:
+            routed_out = fused_experts_results.routed_out
+        else:
+            routed_out = _EXTRA_CTX.moe_comm_method.finalize(
+                hidden_states=fused_experts_results.routed_out,
+                reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
+                padded_hidden_states_shape=padded_hidden_states_shape,
+            )
 
         # Clear per-forward LoRA state from long-lived singletons.
         if lora_context is not None:

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import weakref
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -27,11 +28,18 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import ForwardContext
+from vllm.forward_context import ForwardContext, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack, get_layer_from_name
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+    _layer_name_type,
+    _moe_forward_shared,
+    _resolve_layer_name,
+    _unpack,
+    get_layer_from_name,
+)
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -42,10 +50,12 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
+from vllm_ascend.ops.fused_moe.dsv41_guards import is_dsv41_model, register_dsv41_model_from_current_config
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.ops.fused_moe.routed_experts_capture import collect_local_routing_rows
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import deepseek_v4_image_token_mask
 from vllm_ascend.ops.fused_moe.shared_experts import (
     AscendSharedExperts,
     PreparedSharedExpertExecution,
@@ -53,6 +63,13 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SubmittedSharedExpertGateUp,
     shared_expert_gate_add_is_local,
 )
+from vllm_ascend.ops.fused_moe.symm_comm import (
+    can_use_packed_mxfp8_allgather,
+    create_shared_ready_flag,
+    ensure_symm_comm_initialized,
+    is_symm_fused_shared_enabled,
+)
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import super_kernel_scope
 
 
@@ -92,6 +109,61 @@ direct_register_custom_op(
     op_name="ascend_moe_forward_shared_sp",
     op_func=_moe_forward_shared,
     fake_impl=_ascend_moe_forward_shared_sp_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def _ascend_moe_forward_symm_combined(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+    hidden_dim_unpadded: int,
+    image_token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """DSV4.1 symm_comm custom op that fuses shared+routed combine inside the op.
+
+    When P3-1 (`symm_unpermute_reduce_scatter`) fuses ``shared_out`` directly
+    (decode ``m_pad <= 64``), ``_forward_impl`` returns ``(None, routed_out)``
+    and no standalone Add kernel is launched. When P3-1 falls back (e.g.
+    prefill ``m_pad > 64``), ``shared_out`` is added inside this op so the
+    compiled graph always sees a single combined Tensor output.
+    """
+    del hidden_dim_unpadded
+    layer = get_layer_from_name(_resolve_layer_name(layer_name))
+    shared_out, routed_out = layer._forward_impl(
+        hidden_states,
+        router_logits,
+        shared_experts_input,
+        input_ids,
+        image_token_mask=image_token_mask,
+        allow_symm_fused_shared=True,
+    )
+    if shared_out is not None:
+        return layer._combine_shared_and_routed_output(shared_out, routed_out)
+    return routed_out
+
+
+def _ascend_moe_forward_symm_combined_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: object,
+    hidden_dim_unpadded: int,
+    image_token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    del router_logits, shared_experts_input, input_ids, layer_name, image_token_mask
+    if hidden_dim_unpadded > 0:
+        return hidden_states.new_empty((*hidden_states.shape[:-1], hidden_dim_unpadded))
+    return torch.empty_like(hidden_states)
+
+
+direct_register_custom_op(
+    op_name="ascend_moe_forward_symm_combined",
+    op_func=_ascend_moe_forward_symm_combined,
+    fake_impl=_ascend_moe_forward_symm_combined_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
@@ -140,6 +212,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
     _explicit_muls_add: bool = False
+    _logged_shared_quant_reuse: bool = False
     # The value the router's gating kernel was constructed with; ``None`` when
     # the router does not take a routed_scaling_factor at all.
     _router_routed_scaling_factor: float | None = None
@@ -189,6 +262,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Resolved once so the hot path never reads the config. See
         # ``_plain_tail_add_enabled`` for why the graph modes keep foreach.
         self._plain_tail_add = _plain_tail_add_enabled()
+        register_dsv41_model_from_current_config()
 
         self.quant_type = routed_experts.quant_type
         self.routed_experts.router = router
@@ -208,11 +282,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         setup_moe_comm_method(
             self.moe_config, self.quant_type, packed_weights=getattr(scheme, "deepgemm_packed_weights", None)
         )
+        symm_ctx = ensure_symm_comm_initialized(self.moe_config)
         if self.moe_config.deepgemm_mega_moe and (
             shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
         ):
             raise ValueError("DeepGEMM shared and routed experts must use the same input without a gate")
         self.ascend_shared_experts = None
+        self._symm_shared_ready_flag: torch.Tensor | None = None
         if shared_experts is not None:
             routed_experts.return_with_event = True
             self.ascend_shared_experts = AscendSharedExperts(
@@ -223,6 +299,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             )
             if self.moe_config.deepgemm_mega_moe:
                 routed_experts._deepgemm_mega_moe_shared_experts = weakref.ref(self.ascend_shared_experts)
+            elif symm_ctx is not None:
+                self._symm_shared_ready_flag = create_shared_ready_flag()
             # Weight loading runs after construction, so the shared expert
             # hands out a live payload that it fills in once both shared
             # linears are rebuilt. Install it explicitly here: the routed
@@ -322,16 +400,31 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             )
             hidden_dim_unpadded = self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0
 
+        can_symm_fn = getattr(self, "_can_use_symm_fused_shared", None)
+        allow_symm_fused_shared = (
+            defer_add_input is None and can_symm_fn is not None and can_symm_fn(og_hidden_dim_pre_xform)
+        )
         layer_name = self._encode_layer_name()
         if prequantized_mx is None:
-            result = self._forward_entry(
-                hidden_states,
-                router_logits,
-                shared_experts_input,
-                input_ids,
-                layer_name,
-                hidden_dim_unpadded,
-            )
+            if allow_symm_fused_shared:
+                result = torch.ops.vllm.ascend_moe_forward_symm_combined(
+                    hidden_states,
+                    router_logits,
+                    shared_experts_input,
+                    input_ids,
+                    layer_name,
+                    hidden_dim_unpadded,
+                    image_token_mask,
+                )
+            else:
+                result = self._forward_entry(
+                    hidden_states,
+                    router_logits,
+                    shared_experts_input,
+                    input_ids,
+                    layer_name,
+                    hidden_dim_unpadded,
+                )
         else:
             # The enclosing mHC+MoE custom op already owns these scratch
             # views. Keep them within that op instead of exposing them in FX.
@@ -346,6 +439,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 input_ids,
                 prequantized_mx=prequantized_mx,
                 image_token_mask=image_token_mask,
+                allow_symm_fused_shared=allow_symm_fused_shared,
             )
 
         #
@@ -358,7 +452,10 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         #    them first and all-reduce the sum in _maybe_reduce_final_output.
 
         # Extract outputs from result
-        shared_output, fused_output = _unpack(result)
+        if allow_symm_fused_shared and prequantized_mx is None:
+            shared_output, fused_output = None, result
+        else:
+            shared_output, fused_output = _unpack(result)
 
         if self._megamoe_shared_expert_fused or self._shared_gate_add_enabled:
             # The selected kernel already combined the shared contribution
@@ -766,14 +863,155 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         self,
         prepared_shared_input: PreparedSharedExpertInput,
         shared_input_ready: torch.npu.Event,
+        *,
+        record_quant_ready: bool = False,
     ) -> PreparedSharedExpertExecution | None:
         shared_experts = self.ascend_shared_experts
         assert shared_experts is not None
         if not getattr(shared_experts, "multistream_overlap", False):
             return None
+        if record_quant_ready:
+            return shared_experts.prepare_for_router_overlap(
+                prepared_shared_input,
+                shared_input_ready,
+                record_quant_ready=True,
+            )
         return shared_experts.prepare_for_router_overlap(
             prepared_shared_input,
             shared_input_ready,
+        )
+
+    def _compute_local_topk_for_packed_ag(
+        self,
+        shared_hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        image_token_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.gate is not None and self.routed_experts.router is not None
+        router = self.routed_experts.router
+        bias_vl = getattr(router, "bias_vl", None)
+
+        bf16_mega_gate = None
+        try:
+            # Lazy load optional deep_gemm extension on first gated call.
+            from vllm_ascend.third_party.deepgemm import _get_deepgemm
+
+            dg_mod = _get_deepgemm()
+            bf16_mega_gate = getattr(dg_mod, "bf16_mega_gate", None) if dg_mod is not None else None
+        except Exception:
+            bf16_mega_gate = None
+
+        if bf16_mega_gate is not None:
+            if bias_vl is not None and (image_token_mask is not None or input_ids is not None):
+                if image_token_mask is not None:
+                    mask = image_token_mask[: shared_hidden_states.shape[0]]
+                else:
+                    assert input_ids is not None
+                    mask = deepseek_v4_image_token_mask(
+                        input_ids[: shared_hidden_states.shape[0]],
+                        router.image_sentinel_lo,
+                    )
+                image_bias = bias_vl
+            else:
+                mask = None
+                image_bias = None
+            return bf16_mega_gate(
+                shared_hidden_states,
+                self.gate.weight,
+                self.routed_experts.moe_config.experts_per_token,
+                False,
+                0,
+                router.routed_scaling_factor,
+                0,
+                bias=self.gate.e_score_correction_bias,
+                image_bias=image_bias,
+                image_token_mask=mask,
+            )
+
+        # Fallback when DeepGEMM-Ascend bf16_mega_gate is unavailable: run the
+        # native local router on local rows before packed MXFP8 AllGather.
+        router_input = self._prepare_router_input(shared_hidden_states, shared_hidden_states)
+        local_logits = self._apply_router_linear(router_input)
+        local_ids_arg = input_ids[: shared_hidden_states.shape[0]] if input_ids is not None else None
+        local_wts, local_ids = router._compute_native_routing(
+            shared_hidden_states,
+            local_logits,
+            torch.int32,
+            input_ids=local_ids_arg,
+            input_ids_are_local=True,
+        )
+        return local_ids, local_wts
+
+    def _prepare_packed_ag_router_and_milestones(
+        self,
+        prepared_shared_input: PreparedSharedExpertInput,
+        shared_hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        *,
+        input_ids: torch.Tensor | None = None,
+        image_token_mask: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.npu.Event | None,
+        torch.npu.Event | None,
+        SubmittedSharedExpertGateUp | None,
+        tuple[torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        shared_prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None
+        shared_input_ready = maybe_record_event()
+        prepared_execution = self._prepare_shared_for_router_overlap(
+            prepared_shared_input,
+            shared_input_ready,
+            record_quant_ready=True,
+        )
+        local_ids, local_wts = self._compute_local_topk_for_packed_ag(
+            shared_hidden_states,
+            input_ids,
+            image_token_mask=image_token_mask,
+        )
+        precomputed_local_topk = (local_ids, local_wts)
+        router_output_ready = maybe_record_event()
+        if prepared_execution is not None and prepared_execution.gate_up_input_ready is not None:
+            gate_up_in = prepared_execution.gate_up_input
+            prequant_pair: tuple[torch.Tensor, torch.Tensor] | None = None
+            if isinstance(gate_up_in, tuple) and len(gate_up_in) == 2:
+                prequant_pair = (gate_up_in[0], gate_up_in[1])
+            elif isinstance(gate_up_in, PreparedLinearInput) and gate_up_in.scale is not None:
+                prequant_pair = (gate_up_in.quantized, gate_up_in.scale)
+            if (
+                prequant_pair is not None
+                and prequant_pair[0].dtype == torch.float8_e4m3fn
+                and prequant_pair[0].shape == shared_hidden_states.shape
+                and prequant_pair[0].is_contiguous()
+                and prequant_pair[1].is_contiguous()
+            ):
+                torch.npu.current_stream().wait_event(prepared_execution.gate_up_input_ready)
+                shared_prequantized_mx = prequant_pair
+            if shared_prequantized_mx is not None and not AscendMoERunner._logged_shared_quant_reuse:
+                AscendMoERunner._logged_shared_quant_reuse = True
+                logger.info(
+                    "[PACKED_MXFP8_SHARED_QUANT_REUSE] ENABLED shape=%s src=%s",
+                    tuple(shared_prequantized_mx[0].shape),
+                    type(gate_up_in).__name__,
+                )
+        shared_experts = self.ascend_shared_experts
+        assert shared_experts is not None
+        submitted_gate_up = (
+            shared_experts.enqueue_gate_up_after_router(
+                prepared_execution,
+                router_output_ready,
+            )
+            if prepared_execution is not None
+            else None
+        )
+        return (
+            router_logits,
+            shared_input_ready,
+            router_output_ready,
+            submitted_gate_up,
+            precomputed_local_topk,
+            shared_prequantized_mx,
         )
 
     def _prepare_router_and_milestones(
@@ -824,6 +1062,30 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         )
         return router_logits, shared_input_ready, router_output_ready, submitted_gate_up
 
+    def _can_use_symm_fused_shared(
+        self,
+        og_hidden_dim_pre_xform: int | None,
+    ) -> bool:
+        shared_experts = self.ascend_shared_experts
+        return (
+            is_dsv41_model()
+            and is_symm_fused_shared_enabled()
+            and shared_experts is not None
+            and not self._megamoe_shared_expert_fused
+            and not self._shared_gate_add_enabled
+            and self.routed_input_transform is None
+            and self.routed_output_transform is None
+            and og_hidden_dim_pre_xform is None
+            and self.moe_config.tp_group.world_size == 1
+            and self.moe_config.ep_size == 1
+            and 2 <= self.moe_config.dp_size <= 8
+            and not self.moe_config.is_sequence_parallel
+            and self.moe_config.pcp_size == 1
+            and self.routed_scaling_factor == 1.0
+            and shared_experts.multistream_overlap
+            and shared_experts.parallel_mode() is SharedExpertParallelMode.TENSOR_PARALLEL
+        )
+
     def _forward_impl(
         self,
         hidden_states: torch.Tensor,
@@ -833,6 +1095,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         *,
         prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
+        allow_symm_fused_shared: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
         # Runs inside the ``moe_forward`` / ``ascend_moe_forward_shared_sp``
@@ -887,25 +1150,97 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 if shared_input_is_gathered
                 else self.ascend_shared_experts.prepare_input_before_routed(shared_hidden_states)
             )
-            router_logits, shared_input_ready, router_output_ready, submitted_gate_up = (
-                self._prepare_router_and_milestones(
+            use_packed_ag = False
+            if (
+                getattr(self, "is_internal_router", False)
+                and not self._megamoe_shared_expert_fused
+                and shared_hidden_states is hidden_states
+                and is_forward_context_available()
+            ):
+                layer_moe_comm_type = get_moe_comm_type_for_layer(_EXTRA_CTX, getattr(self, "layer_name", None))
+                use_packed_ag = can_use_packed_mxfp8_allgather(
+                    self.routed_experts,
+                    self.gate,
+                    hidden_states,
+                    moe_comm_type=layer_moe_comm_type,
+                    max_tokens_across_dp=_EXTRA_CTX.max_tokens_across_dp,
+                    in_profile_run=_EXTRA_CTX.in_profile_run,
+                )
+            if use_packed_ag:
+                (
+                    router_logits,
+                    shared_input_ready,
+                    router_output_ready,
+                    submitted_gate_up,
+                    precomputed_local_topk,
+                    shared_prequantized_mx,
+                ) = self._prepare_packed_ag_router_and_milestones(
+                    prepared_shared_input,
+                    shared_hidden_states,
+                    router_logits,
+                    input_ids=input_ids,
+                    image_token_mask=image_token_mask,
+                )
+            else:
+                (
+                    router_logits,
+                    shared_input_ready,
+                    router_output_ready,
+                    submitted_gate_up,
+                ) = self._prepare_router_and_milestones(
                     prepared_shared_input,
                     shared_hidden_states,
                     router_logits,
                 )
-            )
+                precomputed_local_topk = None
+                shared_prequantized_mx = None
+            early_shared_cb = None
+            if (
+                allow_symm_fused_shared
+                and submitted_gate_up is not None
+                and not defer_shared_output_wait
+                and not self._megamoe_shared_expert_fused
+                and shared_hidden_states is hidden_states
+            ):
+                shared_experts_ref = self.ascend_shared_experts
+                submitted_ref = submitted_gate_up
+                early_shared_cb = lambda evt, signal_flag=None, signal_one=None: (
+                    shared_experts_ref.enqueue_finish_after_event(
+                        submitted_ref, evt, signal_flag=signal_flag, signal_one=signal_one
+                    )
+                )
+
+            routed_extra_kwargs: dict[str, Any] = {}
+            effective_prequant = shared_prequantized_mx if shared_prequantized_mx is not None else prequantized_mx
+            if effective_prequant is not None:
+                routed_extra_kwargs["prequantized_mx"] = effective_prequant
+            if image_token_mask is not None:
+                routed_extra_kwargs["image_token_mask"] = image_token_mask
+            if precomputed_local_topk is not None:
+                routed_extra_kwargs["precomputed_local_topk"] = precomputed_local_topk
+            if early_shared_cb is not None:
+                routed_extra_kwargs["early_shared_cb"] = early_shared_cb
+                if self._symm_shared_ready_flag is not None:
+                    routed_extra_kwargs["symm_shared_ready_flag"] = self._symm_shared_ready_flag
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 input_ids=input_ids,
+                **routed_extra_kwargs,
             )
+            pop_symm = getattr(self.routed_experts, "pop_symm_shared_state", None)
+            symm_rs_fused_shared, early_shared_result = pop_symm() if pop_symm is not None else (False, None)
             assert isinstance(milestones, RoutedMoEMilestones)
             milestones.shared_input_ready = shared_input_ready
             milestones.router_output_ready = router_output_ready
             if prepared_shared_input.is_gathered:
                 milestones.routed_finalize_done = torch.npu.current_stream().record_event()
 
-            fuse_gate_add = self._shared_gate_add_enabled
+            fuse_gate_add = (
+                self._shared_gate_add_enabled
+                and not symm_rs_fused_shared
+                and early_shared_result is None
+            )
             if (
                 fuse_gate_add
                 and self.ascend_shared_experts.parallel_mode()
@@ -930,12 +1265,17 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 ):
                     gate_add_kwargs["routed_output_is_reduced"] = True
 
-            if self._megamoe_shared_expert_fused:
-                # The shared expert GMM1 + activation + GMM2 runs inside the
-                # MegaMoe operator on the routed stream, so its contribution
-                # is already contained in routed_out. Skip the standalone
-                # forward to avoid computing it twice.
+            if self._megamoe_shared_expert_fused or symm_rs_fused_shared:
+                # The shared expert contribution is already fused into
+                # routed_out (either by MegaMoe or by P3-1 symm_unpermute_rs).
+                # Skip the standalone forward to avoid computing it twice.
                 shared_out = None
+            elif early_shared_result is not None:
+                # Early shared MLP was already enqueued on the auxiliary stream,
+                # but P3-1 fell back without fusing shared_out; wait and return.
+                shared_out, shared_out_ready = early_shared_result
+                if shared_out_ready is not None:
+                    torch.npu.current_stream().wait_event(shared_out_ready)
             elif submitted_gate_up is None:
                 shared_out = self.ascend_shared_experts.forward(
                     prepared_shared_input,

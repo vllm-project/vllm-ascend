@@ -43,6 +43,7 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
 )
+from vllm_ascend.ops.fused_moe.symm_comm import get_sdma_signal_one
 from vllm_ascend.ops.fused_moe.token_dispatcher import (
     MoETokenDispatcher,
     TokenDispatcherWithAll2AllV,
@@ -179,6 +180,20 @@ class MoECommMethod(ABC):
             fused_experts_input=fused_experts_input,
         )
         token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+
+        early_shared_cb = getattr(self.token_dispatcher, "_symm_early_shared_cb", None)
+        if early_shared_cb is not None:
+            symm_rs_cfg = getattr(self.token_dispatcher, "_symm_unpermute_rs_cfg", None)
+            async_flag = symm_rs_cfg[3] if symm_rs_cfg is not None else None
+            if async_flag is not None:
+                self.token_dispatcher._symm_early_shared_out = early_shared_cb(
+                    None,
+                    signal_flag=async_flag,
+                    signal_one=get_sdma_signal_one(async_flag.device),
+                )
+            else:
+                after_dispatch_evt = maybe_record_event()
+                self.token_dispatcher._symm_early_shared_out = early_shared_cb(after_dispatch_evt)
 
         mlp_compute_input = build_mlp_compute_input(
             fused_experts_input=fused_experts_input,
