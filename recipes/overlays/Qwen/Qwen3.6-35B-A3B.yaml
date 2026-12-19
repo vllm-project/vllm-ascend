@@ -352,8 +352,8 @@ presets:
     shared_node: false
     router_port: 8000
     source:
-      label: Qwen3.6-35B-A3B A3 W8A8 TP2 PD tutorial (pinned revision)
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#53-prefill-decode-disaggregation
+      label: vLLM Ascend Mooncake component preparation
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/features/pd_disaggregation_mooncake_multi_node.html#4-mooncake-component-preparation
     select: &direct_select
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -428,7 +428,7 @@ presets:
       service IP and `IFACE_NAME` to its network interface. Use NPUs 4,5
       for Prefill and 6,7 for Decode (TP2 each).
 
-      Follow the linked W8A8 TP2 tutorial to load the bundled Mooncake
+      Follow the linked Mooncake component guide to load the bundled Mooncake
       library in each shell.
       To use local weights, mount the weight directory and replace both the
       model and tokenizer IDs with `/mnt/weight/Qwen3.6-35B-A3B-w8a8`.
