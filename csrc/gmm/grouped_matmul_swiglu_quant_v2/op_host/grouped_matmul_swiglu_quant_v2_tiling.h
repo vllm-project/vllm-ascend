@@ -140,6 +140,7 @@ constexpr int64_t PERCHANNEL_WSCALE_DIM_LIMIT = 2;
 constexpr int64_t PERGROUP_WSCALE_DIM_LIMIT = 3;
 constexpr int64_t A4W4_WEIGHT_NOTRANS_TILING_KEY_MODE = 4;
 constexpr int64_t A4W4_WEIGHT_TRANS_TILING_KEY_MODE = 5;
+constexpr int64_t A8W4_MSD_NZ_TILING_KEY_MODE = 6;
 constexpr int64_t A8W8_FUSION_KEY_MODE = 3;
 constexpr int64_t A8W4_MSD_TILING_KEY_MODE = 2;
 constexpr int64_t SPLITWORKSPACE_TILING_KEY_MODE = 1;
@@ -147,6 +148,8 @@ constexpr int64_t COMMON_TILING_KEY_MODE = 0;
 constexpr int64_t A8W4_BASEM = 128;
 constexpr int64_t A8W4_BASEK = 256;
 constexpr int64_t A8W4_BASEN = 256;
+constexpr int64_t A8W4_PRE_NZ_BASEM = 256;
+constexpr int64_t A8W4_PRE_NZ_BASEN = 128;
 constexpr int64_t SIZE_OF_HALF_2 = 2;
 
 class GroupedMatmulSwigluQuantV2Tiling : public Ops::Transformer::OpTiling::TilingBaseClass {
