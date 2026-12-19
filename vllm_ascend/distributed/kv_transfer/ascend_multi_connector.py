@@ -40,15 +40,13 @@ if TYPE_CHECKING:
     from vllm_ascend.hisparse.connector import HiSparseConnector
 
 
-def _supports_multinode_hisparse_store(vllm_config: "VllmConfig", children: list[dict], nnodes: int) -> bool:
-    """Only a single TP replica may span hosts. Store admission still checks the transport."""
-    store = next((child for child in children if child.get("kv_connector") == "AscendStoreConnector"), {})
-    extra = store.get("kv_connector_extra_config") or {}
+def _supports_multinode_hisparse_store(vllm_config: "VllmConfig", store_config: dict[str, Any], nnodes: int) -> bool:
+    """Allow one tensor-parallel replica across hosts with private Host pages."""
     parallel = vllm_config.parallel_config
     return (
-        extra.get("backend") == "mooncake_memfabric"
-        and not extra.get("use_layerwise", False)
-        and "store_tp_size" not in extra
+        store_config.get("backend") == "mooncake_memfabric"
+        and not store_config.get("use_layerwise", False)
+        and "store_tp_size" not in store_config
         and 1 < nnodes <= parallel.tensor_parallel_size
         and parallel.tensor_parallel_size % nnodes == 0
         and parallel.pipeline_parallel_size == 1
@@ -176,18 +174,17 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 from vllm.distributed.parallel_state import get_node_count
 
                 nnodes = get_node_count()
-            if nnodes != 1 and (
-                getattr(kv_cache_config, "hisparse_shared_host_pool", False)
-                or not _supports_multinode_hisparse_store(vllm_config, children, nnodes)
-            ):
-                raise ValueError(
-                    f"HiSparse with AscendStore requires single-node colocated Prefill and Decode, got {nnodes} nodes."
-                )
             child_names = [child["kv_connector"] for child in children]
-            self._hisparse_store_shutdown_order = (
-                child_names.index("AscendStoreConnector"),
-                child_names.index("HiSparseConnector"),
-            )
+            store_index = child_names.index("AscendStoreConnector")
+            if nnodes != 1:
+                store_config = children[store_index].get("kv_connector_extra_config") or {}
+                shared_host = getattr(kv_cache_config, "hisparse_shared_host_pool", False)
+                if shared_host or not _supports_multinode_hisparse_store(vllm_config, store_config, nnodes):
+                    raise ValueError(
+                        "This HiSparse Store configuration requires single-node colocated Prefill and Decode, "
+                        f"got {nnodes} nodes. Multi-node TP requires MemFabric and private Host pages."
+                    )
+            self._hisparse_store_shutdown_order = (store_index, child_names.index("HiSparseConnector"))
 
         super().__init__(
             vllm_config=vllm_config,

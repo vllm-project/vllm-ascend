@@ -119,35 +119,6 @@ def test_unconfirmed_transfer_stops_without_releasing_buffers(sdk, monkeypatch, 
     sdk.unregister_buffer.assert_not_called()
 
 
-@pytest.mark.parametrize("count", [124819, 63725, 122880, 61440])
-def test_memfabric_device_block_alignment(count):
-    from vllm_ascend.hisparse.host_pool import aligned_device_blocks
-
-    block_bytes = 419840
-    device = SimpleNamespace(host_resident=False, size=count * block_bytes)
-    host = SimpleNamespace(host_resident=True, size=123)
-    config = SimpleNamespace(num_blocks=count, kv_cache_tensors=[device, device, host])
-    blocks = aligned_device_blocks(config, PAGE, explicit=False)
-    assert 0 < blocks <= count
-    assert blocks * block_bytes % PAGE == 0
-    assert config.num_blocks == count
-    assert host.size == 123
-    if count == blocks:
-        assert aligned_device_blocks(config, PAGE, explicit=True) == count
-    else:
-        with pytest.raises(ValueError, match="positive multiple"):
-            aligned_device_blocks(config, PAGE, explicit=True)
-
-
-def test_memfabric_rejects_too_small_device_slab():
-    from vllm_ascend.hisparse.host_pool import aligned_device_blocks
-
-    device = SimpleNamespace(host_resident=False, size=PAGE - 1)
-    config = SimpleNamespace(num_blocks=1, kv_cache_tensors=[device])
-    with pytest.raises(ValueError, match="positive multiple"):
-        aligned_device_blocks(config, PAGE, explicit=False)
-
-
 def test_memfabric_alignment_only_for_hisparse_store():
     from vllm_ascend.hisparse.host_pool import uses_hisparse_memfabric_store
 
