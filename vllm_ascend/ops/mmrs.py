@@ -295,8 +295,10 @@ class SequenceParallelMXFP8MMReduceScatterOp(SequenceParallelMMReduceScatterOp):
             return False
         left, right = getattr(self.layer, "mxfp8_tp_padding", (0, 0))
         k = width + left + right
-        weight = self.layer.weight
-        scale = self.layer.weight_scale
+        weight = getattr(self.layer, "weight", None)
+        scale = getattr(self.layer, "weight_scale", None)
+        if weight is None or scale is None:
+            return False
         # The loader packs two E8M0 groups per pair of uint8 scale bytes.
         return (
             self.MIN_K <= k < self.MAX_K

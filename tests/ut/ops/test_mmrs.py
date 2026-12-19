@@ -581,6 +581,24 @@ def test_mxfp8_mmrs_reuses_prepared_input_and_nd_weights(mx, tp_size, tokens):
     h.layer.quant_method.apply.assert_not_called()
 
 
+@pytest.mark.parametrize("attribute", ["weight", "weight_scale"])
+@pytest.mark.parametrize("missing", [True, False], ids=["absent", "none"])
+def test_mxfp8_fusion_waits_for_loaded_weights(mx, attribute, missing):
+    op = mmrs.SequenceParallelMXFP8MMReduceScatterOp(mx.layer, ATTENTION_LAYER_NAME)
+    x = torch.empty(2, 256, dtype=torch.bfloat16)
+    tensor = getattr(mx.layer, attribute)
+    if missing:
+        delattr(mx.layer, attribute)
+    else:
+        setattr(mx.layer, attribute, None)
+
+    assert not op._can_fuse(x)
+    mx.weight_format.assert_not_called()
+
+    setattr(mx.layer, attribute, tensor)
+    assert op._can_fuse(x)
+
+
 @pytest.mark.parametrize("case", ["decode", "mixed", "profile", "unaligned", "nz", "scale", "weight"])
 def test_mxfp8_fallback_preserves_sp_shard(mx, case):
     h = mx
