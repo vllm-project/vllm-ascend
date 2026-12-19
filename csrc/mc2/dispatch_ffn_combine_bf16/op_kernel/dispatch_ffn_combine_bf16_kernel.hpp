@@ -1012,35 +1012,35 @@ private:
             int64_t workspaceOffset = 0;
             expandedRowIdx = params.ptrWorkspace;
 
-            workspaceOffset += AlignUp(params.problemShape.m(), 256) * params.topK * sizeof(int32_t);
+            workspaceOffset += static_cast<int64_t>(AlignUp(params.problemShape.m(), 256)) * params.topK * sizeof(int32_t);
             ptrcumsumMM = params.ptrWorkspace + workspaceOffset;
 
-            workspaceOffset += (params.EP * params.EP * params.expertPerRank) * sizeof(int32_t);
+            workspaceOffset += static_cast<int64_t>(params.EP) * params.EP * params.expertPerRank * sizeof(int32_t);
 
-            workspaceOffset += (params.EP * params.EP * params.expertPerRank) * sizeof(int32_t);
+            workspaceOffset += static_cast<int64_t>(params.EP) * params.EP * params.expertPerRank * sizeof(int32_t);
             ptrPerTokenScale = params.ptrWorkspace + workspaceOffset;
 
-            workspaceOffset += params.maxOutputSize * sizeof(ElementPerTokenScale);
+            workspaceOffset += static_cast<int64_t>(params.maxOutputSize) * sizeof(ElementPerTokenScale);
             ptrPerTokenScale2 = params.ptrWorkspace + workspaceOffset;
 
-            workspaceOffset += params.maxOutputSize * sizeof(ElementPerTokenScale);
+            workspaceOffset += static_cast<int64_t>(params.maxOutputSize) * sizeof(ElementPerTokenScale);
             ptrTokenPerExpert =  params.ptrWorkspace + workspaceOffset;
 
-            workspaceOffset += (params.EP * params.EP * params.expertPerRank) * sizeof(int32_t);
+            workspaceOffset += static_cast<int64_t>(params.EP) * params.EP * params.expertPerRank * sizeof(int32_t);
             ptrC = params.ptrWorkspace + workspaceOffset; //7
 
-            workspaceOffset += params.maxOutputSize * params.problemShape.n() * sizeof(ElementC);
+            workspaceOffset += static_cast<int64_t>(params.maxOutputSize) * params.problemShape.n() * sizeof(ElementC);
             ptrC2 = params.ptrWorkspace + workspaceOffset; //8
 
-            workspaceOffset += params.maxOutputSize * n2 * sizeof(ElementC);
+            workspaceOffset += static_cast<int64_t>(params.maxOutputSize) * n2 * sizeof(ElementC);
             ptrA = params.ptrWorkspace + workspaceOffset; //9
 
-            workspaceOffset += params.maxOutputSize * params.problemShape.k() * sizeof(ElementA);
+            workspaceOffset += static_cast<int64_t>(params.maxOutputSize) * params.problemShape.k() * sizeof(ElementA);
             ptrPermutedToken = params.ptrWorkspace + workspaceOffset; //10
 
-            workspaceOffset += params.maxOutputSize * k2 * sizeof(ElementA);
+            workspaceOffset += static_cast<int64_t>(params.maxOutputSize) * k2 * sizeof(ElementA);
             ptrSumBeforeRank = params.ptrWorkspace + workspaceOffset;
-            workspaceOffset += params.EP * sizeof(int32_t) * FLAGSTRIDE;
+            workspaceOffset += static_cast<int64_t>(params.EP) * sizeof(int32_t) * FLAGSTRIDE;
             ptrSoftFlagBase = reinterpret_cast<__gm__ float*>(params.ptrWorkspace + workspaceOffset);
 
         }

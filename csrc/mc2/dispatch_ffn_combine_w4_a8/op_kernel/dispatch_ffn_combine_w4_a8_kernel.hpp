@@ -1228,19 +1228,19 @@ private:
             int64_t workspaceOffset = 0;
             expandedRowIdx = params.ptrWorkspace;
 
-            workspaceOffset += AlignUp(params.problemShape.m(), 256) * params.topK * sizeof(int32_t);
+            workspaceOffset += static_cast<int64_t>(AlignUp(params.problemShape.m(), 256)) * params.topK * sizeof(int32_t);
             ptrcumsumMM = params.ptrWorkspace + workspaceOffset;
 
-            workspaceOffset += (params.EP * params.EP * params.expertPerRank) * sizeof(int32_t);
+            workspaceOffset += static_cast<int64_t>(params.EP) * params.EP * params.expertPerRank * sizeof(int32_t);
             ptrPerTokenScale = params.ptrWorkspace + workspaceOffset;
 
-            workspaceOffset += params.maxOutputSize * sizeof(ElementPerTokenScale);
+            workspaceOffset += static_cast<int64_t>(params.maxOutputSize) * sizeof(ElementPerTokenScale);
             ptrPerTokenScale2 = params.ptrWorkspace + workspaceOffset;
 
-            workspaceOffset += params.maxOutputSize * sizeof(ElementPerTokenScale);
+            workspaceOffset += static_cast<int64_t>(params.maxOutputSize) * sizeof(ElementPerTokenScale);
             ptrTokenPerExpert = params.ptrWorkspace + workspaceOffset;
 
-            workspaceOffset += (params.EP * params.EP * params.expertPerRank) * sizeof(int32_t);
+            workspaceOffset += static_cast<int64_t>(params.EP) * params.EP * params.expertPerRank * sizeof(int32_t);
             // GMM1 output (ptrC) and GMM2 output (ptrC2) alias — their lifetimes are separated by SYNCFLAGC2V barrier
             ptrC = params.ptrWorkspace + workspaceOffset;
             ptrC2 = params.ptrWorkspace + workspaceOffset;
@@ -1263,17 +1263,17 @@ private:
                 ptrA1Int4 = params.ptrWorkspace + workspaceOffset;
                 ptrA2Int4 = params.ptrWorkspace + workspaceOffset;
 
-                workspaceOffset += params.maxOutputSize * (params.problemShape.k() > k2 ? params.problemShape.k() : k2);
+                workspaceOffset += static_cast<int64_t>(params.maxOutputSize) * (params.problemShape.k() > k2 ? params.problemShape.k() : k2);
 
                 ptrCGMM1 = params.ptrWorkspace + workspaceOffset;
                 ptrCGMM2 = params.ptrWorkspace + workspaceOffset;
             }
             ptrSumBeforeRank = params.ptrWorkspace + workspaceOffset;
-            workspaceOffset += params.EP * sizeof(int32_t) * params.expertPerRank;
+            workspaceOffset += static_cast<int64_t>(params.EP) * sizeof(int32_t) * params.expertPerRank;
 
 #ifdef SOFT_SYNC
             ptrSoftFlagBase = reinterpret_cast<__gm__ float *>(params.ptrWorkspace + workspaceOffset);
-            workspaceOffset += params.EP * sizeof(int32_t) * FLAGSTRIDE;
+            workspaceOffset += static_cast<int64_t>(params.EP) * sizeof(int32_t) * FLAGSTRIDE;
 #endif
 
 #ifdef ENABLE_TIMER
