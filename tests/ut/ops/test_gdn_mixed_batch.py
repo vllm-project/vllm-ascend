@@ -599,6 +599,166 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):
         varlen_conv.assert_not_called()
 
 
+@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.parametrize("batch_kind", ["single", "decode", "padded", "mixed"])
+def test_qwen36_tilelang_forward_core_uses_warmed_layouts(monkeypatch, window, batch_kind):
+    from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as provider
+    from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import can_use_chunked_verify
+
+    ns = SimpleNamespace
+    mixed = batch_kind == "mixed"
+    padded = batch_kind == "padded"
+    single = batch_kind == "single"
+    hk, hv, channels = 8, 16, 4096
+    live_spec = 1 if single else window if mixed else window + 1
+    tokens = window + 2 if mixed else 3 * window if padded else live_spec
+    if single or mixed:
+        spec_offsets, spec_pages = [0, live_spec], [1]
+    elif padded:
+        spec_offsets, spec_pages = [0, window, live_spec, live_spec], [1, 2, 0]
+    else:
+        spec_offsets, spec_pages = [0, window, live_spec], [1, 2]
+    config = ns(
+        model_config=ns(
+            architecture="Qwen3_5MoeForConditionalGeneration",
+            dtype=torch.bfloat16,
+            hf_text_config=ns(
+                model_type="qwen3_5_moe_text",
+                linear_num_key_heads=16,
+                linear_num_value_heads=32,
+                linear_key_head_dim=128,
+                linear_value_head_dim=128,
+            ),
+        ),
+        cache_config=ns(use_replayssm=True, mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="bfloat16"),
+        speculative_config=ns(method="mtp", num_speculative_tokens=window - 1),
+        parallel_config=ns(tensor_parallel_size=2),
+    )
+    monkeypatch.setattr(provider, "HAS_TILELANG", True)
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(provider, "_triton_verify", Mock(side_effect=AssertionError("Triton Verify fallback")))
+
+    layer = _make_layer()
+    layer.vllm_config = config
+    layer.use_gdn_recoverssm = True
+    layer.num_k_heads, layer.num_v_heads, layer.tp_size = 16, 32, 2
+    layer.key_dim, layer.value_dim = 16 * 128, 32 * 128
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer.num_spec = window - 1
+    layer.model_config.dtype = torch.bfloat16
+    layer.conv1d = nn.Conv1d(1, channels, 4, bias=False).to(torch.bfloat16)
+    initialize_packed_conv_weight(layer)
+    _pack_conv_weights(layer.conv1d)
+    layer.A_log = torch.zeros(hv * 2)[::2]
+    layer.dt_bias = torch.zeros(hv * 2, dtype=torch.bfloat16)[::2]
+    layer.kv_cache = (
+        torch.zeros(5, channels, window + 2, dtype=torch.bfloat16),
+        torch.zeros(5, hv, 128, 128, dtype=torch.bfloat16),
+        torch.zeros(5, hv, window, 257, dtype=torch.float32),
+    )
+    layer.norm = ns(forward_oot=lambda recurrent, z, out: out.copy_(recurrent))
+
+    packed = (torch.arange(tokens * (channels + 128)).reshape(tokens, channels + 128) % 17).to(torch.bfloat16)
+    packed = packed[:, :channels]
+    a = torch.ones(tokens, hv * 2, dtype=torch.bfloat16)[:, :hv]
+    b = torch.zeros(tokens, hv * 2, dtype=torch.bfloat16)[:, hv:]
+    z = torch.ones(tokens, hv, 128, dtype=torch.bfloat16)
+    output = torch.empty_like(z)
+    meta = _make_mixed_metadata()
+    meta.num_actual_tokens = tokens
+    meta.num_spec_decodes = 1 if mixed or single else 2
+    meta.num_spec_decode_tokens = live_spec
+    meta.num_decodes = meta.num_decode_tokens = 0
+    meta.num_prefills = 1 if mixed else 0
+    meta.num_prefill_tokens = 2 if mixed else 0
+    if mixed:
+        meta.spec_token_indx = torch.arange(2, tokens, dtype=torch.long)
+        meta.non_spec_token_indx = torch.tensor([0, 1], dtype=torch.long)
+        meta.non_spec_query_start_loc = torch.tensor([0, 2], dtype=torch.int32)
+        meta.non_spec_state_indices_tensor = torch.tensor([3], dtype=torch.int32)
+        meta.prefill_state_indices = torch.tensor([3], dtype=torch.int64)
+        meta.prefill_query_start_loc = meta.non_spec_query_start_loc
+        meta.non_spec_prefill_metadata.causal_conv1d.query_start_loc = meta.non_spec_query_start_loc
+        meta.non_spec_prefill_metadata.causal_conv1d.cache_indices = meta.non_spec_state_indices_tensor
+        meta.non_spec_prefill_metadata.causal_conv1d.initial_state_mode = torch.tensor([1], dtype=torch.int32)
+    # Exercise a checkpoint view with a wider backing row/padding than the
+    # convolution offsets. The actual builder normally materializes dense IDs.
+    checkpoint_ids = torch.tensor(spec_pages + ([0] if padded else []), dtype=torch.int32)
+    meta.spec_state_indices_tensor = checkpoint_ids.repeat_interleave(2).view(-1, 2)[:, :1]
+    offsets = torch.tensor(spec_offsets, dtype=torch.int32).repeat_interleave(2)[::2]
+    meta.spec_decode_metadata = GDNSpecDecodeMetadata(
+        spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
+            query_start_loc=offsets,
+            cache_indices=checkpoint_ids[: len(spec_pages)],
+            num_accepted_tokens=torch.ones(len(spec_pages), dtype=torch.int32),
+        ),
+        actual_seq_lengths=offsets,
+    )
+
+    def conv_update(x, *args, out, **kwargs):
+        assert out.is_contiguous()
+        # Emulate a convolution implementation returning a padded row view.
+        # A cold TileLang QKV specialization must not reach graph capture.
+        returned = x.new_empty((x.shape[0], channels + 128))[:, :channels]
+        returned.copy_(x)
+        return returned
+
+    def tilelang_verify(a_log, gate_a, gate_b, bias, q, k, v, **kwargs):
+        for tensor in (q, k, v):
+            assert tensor.stride()[1:] == (channels, 128, 1)
+        assert all(t.is_contiguous() for t in (a_log, bias, gate_a, gate_b))
+        assert gate_a.stride() == gate_b.stride() == (hv, 1)
+        assert kwargs["state_indices"].tolist() == spec_pages
+        assert kwargs["state_indices"].stride() == kwargs["query_start_loc"].stride() == (1,)
+        assert kwargs["spec_query_len"] == window
+        assert kwargs["out"] is None  # Gated RMSNorm has a separate output.
+        assert kwargs["zero_output_padding"] is True
+        result = torch.zeros_like(v, memory_format=torch.contiguous_format)
+        result[:, :live_spec].copy_(v[:, :live_spec])
+        return result
+
+    selected = Mock(side_effect=tilelang_verify)
+    kernels = ns(can_use_chunked_verify=can_use_chunked_verify, verify=selected)
+    monkeypatch.setattr(provider, "_resolve_ops", lambda *args: kernels)
+    context = ForwardContext(
+        no_compile_layers={layer.prefix: layer}, attn_metadata={layer.prefix: meta}, slot_mapping={}
+    )
+    with (
+        override_forward_context(context),
+        patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=ns(world_size=1)),
+        patch("vllm_ascend.attention.gdn.get_current_hardware_profile", return_value=ns(supports=lambda _: False)),
+        patch("vllm_ascend.attention.gdn.wait_for_kv_layer_from_connector"),
+        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
+        patch("vllm_ascend.attention.gdn.causal_conv1d_update", side_effect=conv_update),
+        patch(
+            "vllm_ascend.attention.gdn.causal_conv1d_fn",
+            side_effect=lambda x, *args, **kwargs: x.reshape(-1, 2 * hk + hv, 128).transpose(0, 1).contiguous(),
+        ),
+        patch(
+            "vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating",
+            side_effect=lambda A, a, b, d, **kw: (torch.zeros_like(a).unsqueeze(0), torch.ones_like(b).unsqueeze(0)),
+        ),
+        patch("vllm_ascend.attention.gdn.clear_ssm_states"),
+        patch(
+            "vllm_ascend.attention.gdn.chunk_gated_delta_rule",
+            side_effect=lambda **kw: (kw["v"].clone(), kw["initial_state"].clone()),
+        ) as prefill,
+        patch("vllm_ascend.attention.gdn.recurrent_gated_delta_rule", side_effect=AssertionError("native fallback")),
+        patch(
+            "vllm_ascend.attention.gdn.fused_recurrent_gated_delta_rule",
+            side_effect=AssertionError("upstream fallback"),
+        ),
+    ):
+        AscendGatedDeltaNetAttention._forward_core(layer, packed, b, a, output, z=z)
+
+    selected.assert_called_once()
+    assert prefill.call_count == int(mixed)
+    expected = packed[:, 2 * hk * 128 :].reshape(tokens, hv, 128).clone()
+    if padded:
+        expected[live_spec:].zero_()
+    torch.testing.assert_close(output, expected)
+
+
 @pytest.mark.parametrize("mixed,head_dim", [(False, 16), (True, 16), (False, 2)])
 def test_prefill_conv_layout_for_pure_and_mixed_batches(mixed, head_dim):
     layer = _make_layer()

@@ -37,6 +37,27 @@ _GDN_ARCHITECTURES = frozenset(
 )
 
 
+def is_qwen3_5_moe_gdn_target(config: "VllmConfig | None") -> bool:
+    """Identify the Qwen3.5 MoE target architecture used by Qwen3.6-35B."""
+    model = getattr(config, "model_config", None)
+    spec = getattr(config, "speculative_config", None)
+    if model is None or model is getattr(spec, "draft_model_config", None):
+        return False
+    hf = getattr(model, "hf_text_config", None)
+    if getattr(hf, "model_type", None) != "qwen3_5_moe_text":
+        return False
+    supported = ("Qwen3_5MoeForCausalLM", "Qwen3_5MoeForConditionalGeneration")
+    architecture = getattr(model, "architecture", None)
+    if architecture is not None:
+        return architecture in supported
+    architectures = (
+        getattr(model, "architectures", None)
+        or getattr(getattr(model, "hf_config", None), "architectures", None)
+        or ()
+    )
+    return any(name in supported for name in architectures)
+
+
 def is_gdn_model(config: "VllmConfig") -> bool:
     """Return whether the model has a supported Qwen GDN descriptor path.
 

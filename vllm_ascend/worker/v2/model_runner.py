@@ -568,6 +568,32 @@ class NPUModelRunner(GPUModelRunner):
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
+            from vllm_ascend.models.qwen_gdn_recoverssm import is_qwen3_5_moe_gdn_target
+
+            if not is_qwen3_5_moe_gdn_target(getattr(self, "vllm_config", None)):
+                return
+            from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import uses_tilelang_gdn_recovery
+
+            if not uses_tilelang_gdn_recovery(self.vllm_config):
+                return
+            if getattr(getattr(self, "model_state", None), "recoverssm", None) is None:
+                raise RuntimeError("Qwen3.6 TileLang GDN requires the RecoverSSM model-state lifecycle")
+            kernel_config = getattr(self.vllm_config, "kernel_config", None)
+            mode = self.cudagraph_manager.cudagraph_mode
+            if mode != CUDAGraphMode.NONE and (
+                registry is None or not getattr(kernel_config, "enable_jit_warmup", True)
+            ):
+                raise ValueError("Qwen3.6 TileLang GDN RecoverSSM with ACL Graph requires JIT warmup")
+            if registry is not None:
+                from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm
+
+                # Cache views and target metadata builders have their final
+                # layouts here, while the worker warmup registry is active.
+                prepare_gdn_recoverssm(
+                    self.vllm_config,
+                    self.kv_cache_config,
+                    attn_groups=self.attn_groups,
+                )
 
     def _has_target_flashmla_attention(self) -> bool:
         # Draft attention has its own graph dispatch. Only target layers may

@@ -53,6 +53,7 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.models.qwen_gdn_recoverssm import is_qwen3_5_moe_gdn_target
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
@@ -395,10 +396,14 @@ def _rearrange_decode_qkv(
         and mixed_qkv.stride(0) >= 2 * key_dim + value_dim
         and (mixed_qkv.stride(0) - head_k_dim) * mixed_qkv.element_size() <= _MAX_RECURRENT_GDN_DMA_GAP_BYTES
     ):
+        # Keep a single packed pitch even when T=1 or a TP rank has only one
+        # key head. view() may infer different strides for singleton axes.
+        row_stride = mixed_qkv.stride(0)
+        packed_strides = (num_tokens * row_stride, row_stride, 128, 1)
         return (
-            query.view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
-            key.view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
-            value.view(1, num_tokens, value_dim // head_v_dim, head_v_dim),
+            query.as_strided((1, num_tokens, key_dim // head_k_dim, head_k_dim), packed_strides),
+            key.as_strided((1, num_tokens, key_dim // head_k_dim, head_k_dim), packed_strides),
+            value.as_strided((1, num_tokens, value_dim // head_v_dim, head_v_dim), packed_strides),
         )
     return (
         query.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
@@ -851,7 +856,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if has_spec_decode:
             spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
             spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
-            output_spec = torch.empty_like(mixed_qkv_spec)
+            # TileLang warmup registers packed QKV and dense-head QKV. Keep the
+            # convolution output row pitch independent of the projection view.
+            output_spec = torch.empty_like(
+                mixed_qkv_spec,
+                memory_format=torch.contiguous_format if use_tilelang else torch.preserve_format,
+            )
             conv_update = (
                 causal_conv1d_update_varlen
                 if attn_metadata.spec_decode_metadata.use_upstream_conv
@@ -870,6 +880,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 null_block_id=0,
                 out=output_spec,
             )
+            if use_tilelang and output_spec.stride() != (output_spec.shape[1], 1):
+                # contiguous() can preserve a noncanonical T stride when T=1.
+                output_spec = output_spec.contiguous().as_strided(output_spec.shape, (output_spec.shape[1], 1))
             mixed_qkv_spec = output_spec
 
         # A head-sharded layer already sees every request in causal order.
@@ -1091,24 +1104,45 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 assert a_spec is not None
                 assert b_spec is not None
                 assert value_spec is not None
+                verify_offsets = spec_causal_conv1d_meta.query_start_loc
+                verify_indices = spec_state_indices_tensor[: verify_offsets.numel() - 1, 0]
+                a_log = self.A_log
+                dt_bias = self.dt_bias
+                if use_tilelang:
+                    # The ordinary projections and builder buffers already
+                    # have the registered layout. Normalize only unusual views.
+                    if a_log.stride() != (1,):
+                        a_log = a_log.contiguous()
+                    if dt_bias.stride() != (1,):
+                        dt_bias = dt_bias.contiguous()
+                    if a_spec.stride() != (a_spec.shape[1], 1):
+                        a_spec = a_spec.contiguous().as_strided(a_spec.shape, (a_spec.shape[1], 1))
+                    if b_spec.stride() != (b_spec.shape[1], 1):
+                        b_spec = b_spec.contiguous().as_strided(b_spec.shape, (b_spec.shape[1], 1))
+                    if verify_offsets.stride() != (1,):
+                        verify_offsets = verify_offsets.contiguous()
+                    if verify_indices.stride() != (1,):
+                        verify_indices = verify_indices.contiguous().as_strided(verify_indices.shape, (1,))
                 # With gated normalization, the final buffer must not alias its input.
                 if use_tilelang and not is_mixed_batch and z is None:
                     verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
                 core_attn_out_spec = gdn_recoverssm_verify(
-                    self.A_log,
+                    a_log,
                     a_spec,
                     b_spec,
-                    self.dt_bias,
+                    dt_bias,
                     query_spec,
                     key_spec,
                     value_spec,
                     checkpoint_state=ssm_state,
                     replay_cache=self_kv_cache[2],
-                    query_start_loc=spec_causal_conv1d_meta.query_start_loc,
-                    state_indices=spec_state_indices_tensor[:, 0],
+                    query_start_loc=verify_offsets,
+                    state_indices=verify_indices,
                     spec_query_len=self.num_spec + 1,
                     use_tilelang=use_tilelang,
                     out=verify_out,
+                    zero_output_padding=use_tilelang
+                    and is_qwen3_5_moe_gdn_target(getattr(self, "vllm_config", None)),
                 )
             else:
                 assert g_spec is not None
