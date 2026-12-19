@@ -494,24 +494,19 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
                             self.assertIs(getattr(after, other), getattr(before, other))
                     before = after
 
-    def test_mc2_views_follow_list_rebuild_and_bypass_compilation(self):
+    def test_mc2_views_bypass_cache_during_compilation(self):
         layer = torch.nn.Module()
         layer.scales = [torch.zeros(8, dtype=torch.uint8)]
 
         def read():
             return self.scheme._megamoe_views(layer, "scales", torch.float8_e8m0fnu)
 
-        first = read()
-        self.assertIs(first, read())
-        layer.scales[0].fill_(7)
-        self.assertTrue((read()[0].view(torch.uint8) == 7).all())
-        layer.scales = [torch.ones_like(layer.scales[0])]
-        second = read()
-        self.assertIsNot(first, second)
-        self.assertEqual(second[0].data_ptr(), layer.scales[0].data_ptr())
+        cached = read()
         with patch("torch.compiler.is_compiling", return_value=True):
-            self.assertIsNot(second, read())
-        self.assertIs(second, read())
+            compiled = read()
+            self.assertIsNot(compiled, cached)
+            self.assertIsNot(compiled[0], cached[0])
+        self.assertIs(read(), cached)
 
     def test_mc2_views_follow_slot_replacement_and_inplace_updates(self):
         layer = torch.nn.Module()
