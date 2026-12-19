@@ -11,6 +11,8 @@ extern "C" int launch_moon_filter(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_
                                   uint32_t);
 
 #ifdef VLLM_ASCEND_MOON_DEVICE
+extern "C" int launch_moon_wide_device(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, void*,
+                                      uint32_t);
 extern "C" int launch_moon_device(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, void*,
                                  uint32_t);
 #endif
@@ -20,6 +22,7 @@ constexpr int64_t kDmaAlignmentBytes = 32;
 constexpr int64_t kStatusWords = kDmaAlignmentBytes / sizeof(int32_t);
 constexpr int64_t kScratchWords = 9216 / sizeof(int32_t);
 constexpr int64_t kRowWords = kStatusWords + kScratchWords;
+constexpr int64_t kWideRowWords = kStatusWords + 4096 + 2 * 160;
 using Result = std::tuple<at::Tensor, at::Tensor>;
 
 int64_t vector_cores() {
@@ -37,6 +40,7 @@ int64_t vector_cores() {
   return cores;
 }
 
+template <int64_t rowWords>
 Result moon_meta(const at::Tensor& logits, const at::Tensor& k, const std::optional<at::Tensor>& p) {
   TORCH_CHECK(logits.dim() == 2 && logits.sym_size(1) == 248320 && logits.sym_size(0) >= 1 &&
               logits.sym_size(0) <= 128 && logits.scalar_type() == at::kFloat && logits.is_contiguous(),
@@ -48,14 +52,14 @@ Result moon_meta(const at::Tensor& logits, const at::Tensor& k, const std::optio
   };
   check(k, at::kInt);
   if (p) check(*p, at::kFloat);
-  auto state = at::empty_symint(c10::SymDimVector{rows * kRowWords}, logits.options().dtype(at::kInt));
+  auto state = at::empty_symint(c10::SymDimVector{rows * rowWords}, logits.options().dtype(at::kInt));
   return {at::empty_like(logits), state};
 }
 
-template <auto launch>
+template <auto launch, int64_t rowWords = kRowWords>
 Result try_moon(const at::Tensor& logits, const at::Tensor& k, const std::optional<at::Tensor>& p) {
   const c10::OptionalDeviceGuard guard(logits.device());
-  auto result = moon_meta(logits, k, p);
+  auto result = moon_meta<rowWords>(logits, k, p);
   auto stream = c10_npu::getCurrentNPUStream().stream();
   at_npu::native::OpCommand cmd;
   cmd.Name("moon_filter");
@@ -87,7 +91,10 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
 #ifdef VLLM_ASCEND_MOON_DEVICE
   ops.def("_moon_device(Tensor logits, Tensor k, Tensor? p) -> (Tensor, Tensor)");
   ops.impl("_moon_device", c10::DispatchKey::PrivateUse1, &try_moon<launch_moon_device>);
-  ops.impl("_moon_device", c10::DispatchKey::Meta, &moon_meta);
+  ops.impl("_moon_device", c10::DispatchKey::Meta, &moon_meta<kRowWords>);
+  ops.def("_moon_wide(Tensor logits, Tensor k, Tensor? p) -> (Tensor, Tensor)");
+  ops.impl("_moon_wide", c10::DispatchKey::PrivateUse1, &try_moon<launch_moon_wide_device, kWideRowWords>);
+  ops.impl("_moon_wide", c10::DispatchKey::Meta, &moon_meta<kWideRowWords>);
 #endif
-  ops.impl("_try_moon", c10::DispatchKey::Meta, &moon_meta);
+  ops.impl("_try_moon", c10::DispatchKey::Meta, &moon_meta<kRowWords>);
 }

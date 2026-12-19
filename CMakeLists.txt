@@ -62,7 +62,8 @@ endif()
 # A2 distribution wheels target 910B1. Check the actual chip before enabling the route.
 if(SOC_VERSION MATCHES "^ascend910b[13]$|^ascend910_93")
     set(BUILD_MOON_DEVICE ON)
-    list(APPEND VLLM_ASCEND_CUSTOM_OP ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sampling/moon_device.cpp)
+    list(APPEND VLLM_ASCEND_CUSTOM_OP ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sampling/moon_device.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sampling/moon_wide.cpp)
 endif()
 
 if(SOC_VERSION MATCHES "ascend950|ascend960")

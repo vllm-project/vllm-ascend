@@ -51,6 +51,34 @@ def test_device_recovery(moon):
     assert_same_bits(logits, original)
 
 
+@torch.inference_mode()
+def test_wide_replay_with_changing_requests(moon):
+    if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
+        pytest.skip("Wide replay targets Ascend 910B3 or 910_9382")
+    op = torch.ops._C_ascend._moon_wide
+    logits, k, p = inputs(8)
+    k.fill_(40)
+    for _ in range(3):
+        op(logits, k, p)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        out, _ = op(logits, k, p)
+
+    keys = torch.tensor([20, 31, 32, 40, 50, 64, 100, 128], dtype=torch.int32)
+    generator = torch.Generator().manual_seed(355)
+    for i, probability in enumerate([0.95, 1 / 3, 1.0, 0.04] * 2):
+        logits.copy_(torch.randn(logits.shape, generator=generator))
+        logits[0, :192] = 12
+        k.copy_(keys.roll(i))
+        p.fill_(probability)
+        original = logits.clone()
+        graph.replay()
+        ref = apply_top_k_top_p(original.clone(), k=k, p=p)
+        assert_same_bits(out, ref)
+        assert_same_bits(logits, original)
+
+
 def inputs(rows):
     x = torch.randn(rows, 248320, generator=torch.Generator().manual_seed(7)).npu()
     k = torch.full((rows,), 20, dtype=torch.int32, device="npu")

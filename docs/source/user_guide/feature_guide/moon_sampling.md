@@ -2,7 +2,7 @@
 
 Moon filters FP32 logits before the V2 sampler draws a token. On a single
 Ascend 910B3 (A2) or 910_9382 (A3), the worker can select Moon automatically
-for small Top-K requests, including requests that also set Top-P.
+for Top-K requests up to K=128, including requests that also set Top-P.
 No extra sampling flag or list of batch sizes is required.
 
 ## When it runs
@@ -32,9 +32,18 @@ response = client.completions.create(
 ```
 
 The worker checks the whole active batch. Each of its 1 to 128 rows must
-have a Top-K value from 1 through 31. Top-P can vary by request.
-If one request disables Top-K or sets it to 32 or higher, the whole batch
-uses the standard filter. Standalone Top-P also uses the standard filter.
+have a Top-K value from 1 through 128. Top-P can vary by request.
+
+| Active Top-K values | Filter for the entire batch |
+| --- | --- |
+| All between 1 and 31 | Moon small kernel |
+| All between 1 and 128, at least one above 31 | Moon wide kernel |
+| Any disabled or above 128 | Standard filter |
+
+For example, requests with K=20 and K=128 run together on the wide
+kernel. Replacing the second request with standalone Top-P sends both
+requests to the standard filter. A missing wide operator also sends the
+whole batch to the standard filter when the batch requires it.
 
 ## Fallback and output
 
@@ -51,7 +60,9 @@ maximum and no NaNs or positive infinities.
 
 To check the active route in an NPU profile, look for `moon_device_scan`,
 `moon_device_finish` and either `moon_repair_k` or `moon_repair_p`.
-The last kernel inspects each row and skips rows already completed.
+The wide kernels use the names `moon_wide_device_scan`,
+`moon_wide_device_finish`, `moon_wide_repair_k` and `moon_wide_repair_p`.
+The repair kernel inspects each row and skips rows already completed.
 Seeing that kernel in a trace alone does not mean every row needed repair.
 For a comparison, use the same model, graph settings, active batch
 composition and sampling parameters on both builds. A change to eager

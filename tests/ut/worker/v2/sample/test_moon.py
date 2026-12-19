@@ -146,8 +146,16 @@ class TestMoon(TestCase):
             batch.idx_mapping_np = mapping
             with route.scope(sampler, batch):
                 self.assertIsNone(try_replay(x, k, p))
+        self.ops._moon_wide = Mock(return_value=(x, object()))
+        batch.idx_mapping_np = np.array([0, 1])
+        for top_k in (32, 40, 128):
+            states.top_k.np[1] = top_k
+            with route.scope(sampler, batch):
+                self.assertIs(try_replay(x, k, p), x)
+                self.assertIs(try_replay(x, k, None), x)
+        self.assertEqual(self.ops._moon_wide.call_count, 6)
         batch.idx_mapping_np = np.array([2, 2])
-        for top_k, top_p in ((0, 1), (32, 1), (248320, 0.95), (20, 0), (20, np.nan)):
+        for top_k, top_p in ((0, 1), (129, 1), (248320, 0.95), (20, 0), (20, np.nan)):
             states.top_k.np[2], states.top_p.np[2] = top_k, top_p
             with route.scope(sampler, batch):
                 self.assertIsNone(try_replay(x, k, p))

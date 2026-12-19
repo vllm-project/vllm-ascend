@@ -3,6 +3,7 @@ entries:
   - category: performance
     text: >-
       On a single Ascend 910B3 or 910_9382, the V2 sampler automatically uses Moon for
-      eligible FP32 Top-K and combined Top-K and Top-P requests with a vocabulary
+      eligible FP32 Top-K and combined Top-K and Top-P batches of up to 128 rows
+      with K from 1 through 128 per request. It requires a vocabulary
       of 248320 tokens and FULL_DECODE_ONLY graphs. It handles ties on the NPU
       without waiting for a host decision. Standalone Top-P keeps the stock path.
