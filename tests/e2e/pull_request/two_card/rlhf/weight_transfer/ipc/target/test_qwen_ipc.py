@@ -6,8 +6,8 @@
 import pytest
 
 from tests.e2e.common.rlhf.weight_transfer.case import (
+    QWEN35_CASE,
     QWEN38_CASE,
-    QWEN_CASES,
     WeightUpdateModelCase,
     pytest_model_cases,
 )
@@ -19,8 +19,9 @@ from tests.e2e.common.rlhf.weight_transfer.npu_ipc import (
 @pytest.mark.parametrize(
     ("case", "packed", "reload_mode"),
     [
-        *pytest_model_cases("npu_ipc", model_cases=QWEN_CASES, reload_modes=("layerwise", "direct")),
-        *pytest_model_cases("npu_ipc", model_cases=(QWEN38_CASE,), reload_modes=("layerwise",)),
+        *pytest_model_cases(QWEN35_CASE, reload_modes=("layerwise", "direct")),
+        *pytest_model_cases(QWEN35_CASE, packed_modes=(True,), reload_modes=("layerwise",)),
+        *pytest_model_cases(QWEN38_CASE, reload_modes=("layerwise",)),
     ],
 )
 def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, reload_mode: str):
