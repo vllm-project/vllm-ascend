@@ -105,7 +105,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return "hardware does not support the BF16 MM ReduceScatter kernel"
         # Keep the KFC workaround (#25581) on the BF16 backend. A5 MXFP8
         # uses the channel-based MegaMoe implementation.
-        if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
+        if not get_ascend_config().enable_fused_mc2:
+            return None
+        # Plain fused MC2 also sets this flag but does not use MegaMoe.
+        if is_mega_moe_supported():
             return "concurrent MMRS and MegaMoe communication is disabled"
         return None
 
@@ -184,12 +187,19 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         if x.ndim != 2 or x.shape[0] < max(1, self.min_tokens):
             return False
-        if self.max_tokens is not None and x.shape[0] >= self.max_tokens:
-            return False
+        # BF16 has an exclusive upper bound. MXFP8 uses the tiler's byte limit.
+        if self.max_tokens is not None:
+            if x.shape[0] >= self.max_tokens:
+                return False
         return self._supports_input(x)
 
     def _supports_input(self, x: torch.Tensor) -> bool:
-        return x.dtype == torch.bfloat16 and self.MIN_K <= x.shape[1] < self.MAX_K and self._weight_supported(x)
+        # Check the BF16 kernel's input constraints before querying the NPU weight format.
+        if x.dtype != torch.bfloat16:
+            return False
+        if not self.MIN_K <= x.shape[1] < self.MAX_K:
+            return False
+        return self._weight_supported(x)
 
     def _weight_supported(self, x: torch.Tensor) -> bool:
         """Check the weight layout for the fused kernel, per forward.
@@ -301,23 +311,37 @@ class SequenceParallelMXFP8MMReduceScatterOp(SequenceParallelMMReduceScatterOp):
         scale = getattr(self.layer, "weight_scale", None)
         if weight is None or scale is None:
             return False
-        # The loader packs two E8M0 groups per pair of uint8 scale bytes.
-        return (
-            self.MIN_K <= k < self.MAX_K
-            and weight.shape == (k, n)
-            and weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-            and weight.is_contiguous()
-            and scale.shape == ((k + 63) // 64, n, 2)
-            and scale.dtype == torch.uint8
-            and scale.is_contiguous()
-            and torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_ND
-            and torch_npu.get_npu_format(scale) == ACL_FORMAT_FRACTAL_ND
-        )
+        # MMRS consumes the loader's contiguous [K, N] FP8 weight with TP padding included in K.
+        if not self.MIN_K <= k < self.MAX_K:
+            return False
+        if weight.shape != (k, n):
+            return False
+        if weight.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+            return False
+        if not weight.is_contiguous():
+            return False
+
+        # Each pair of E8M0 scale bytes covers two groups of 32 values along K.
+        if scale.shape != ((k + 63) // 64, n, 2):
+            return False
+        if scale.dtype != torch.uint8:
+            return False
+        if not scale.is_contiguous():
+            return False
+
+        # Contiguous tensors can still use NZ storage. MMRS requires both tensors in ND.
+        if torch_npu.get_npu_format(weight) != ACL_FORMAT_FRACTAL_ND:
+            return False
+        return torch_npu.get_npu_format(scale) == ACL_FORMAT_FRACTAL_ND
 
     def _run_fused(self, input_: torch.Tensor) -> torch.Tensor:
         # Reuse the QMM scheme's TP padding and DynamicMxQuant scale algorithm.
         prepared = self.scheme.prepare_input_for_overlap(self.layer, input_)
-        assert prepared is not None and prepared.scale is not None
+        # A selected MXFP8 projection must supply both tensors before launching the collective.
+        if prepared is None:
+            raise AssertionError("MXFP8 MMRS requires a prepared input")
+        if prepared.scale is None:
+            raise AssertionError("MXFP8 MMRS requires activation scales")
         output, _ = torch_npu.npu_quant_mm_reduce_scatter(
             prepared.quantized,
             self.layer.weight,
