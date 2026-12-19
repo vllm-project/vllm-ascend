@@ -33,7 +33,12 @@ import torch
 
 from tests.e2e.common.rlhf.weight_transfer import reference_check as utils
 from tests.e2e.common.rlhf.weight_transfer import weight_source
-from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_VISION_CASE, MODEL_CASES, STEP5_CASE
+from tests.e2e.common.rlhf.weight_transfer.case import (
+    DEEPSEEK_V4_VISION_CASE,
+    GLM53_FLASH_CASE,
+    MODEL_CASES,
+    STEP5_CASE,
+)
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     live_update_serve_args,
     reference_serve_args,
@@ -82,8 +87,8 @@ def test_reference_and_lane_differ_only_in_the_load_path():
     # under the case's own model name and tokenizer.
     assert lane.pop("--load-format") == "dummy"
     assert lane.pop("--weight-transfer-config") == '{"backend": "hccl"}'
-    assert reference.pop("--tokenizer") == CASE.model
-    assert reference.pop("--served-model-name") == CASE.model
+    assert lane.pop("--tokenizer") == reference.pop("--tokenizer") == CASE.model
+    assert lane.pop("--served-model-name") == reference.pop("--served-model-name") == CASE.model
     assert "--load-format" not in reference
 
     assert lane == reference
@@ -272,3 +277,27 @@ def test_vision_weight_source_keeps_text_router_buffer_without_duplicate(monkeyp
     source = weight_source.FixedRandomWeightSource(DEEPSEEK_V4_VISION_CASE, torch.device("cpu"))
 
     assert "model.layers.3.mlp.gate.e_score_correction_bias" in [meta.name for meta in source.metadata]
+
+
+def test_glm53_flash_checkpoint_layout(monkeypatch):
+    from transformers import Glm5NextTextConfig
+
+    text = Glm5NextTextConfig()
+    config = SimpleNamespace(text_config=text)
+    monkeypatch.setattr(weight_source.AutoConfig, "from_pretrained", lambda *args, **kwargs: config)
+
+    source = weight_source.make_weight_source(GLM53_FLASH_CASE, torch.device("cpu"))
+    shapes = {meta.name: tuple(meta.shape) for meta in source.metadata}
+
+    # Both startup and live updates use this source, so a missing tensor could go unnoticed.
+    assert shapes["lm_head.weight"] == (text.vocab_size, text.hidden_size)
+    assert shapes["model.layers.3.mlp.gate.e_score_correction_bias"] == (text.n_routed_experts,)
+    conv_shape = (text.linear_num_heads * text.linear_head_dim, 1, text.linear_conv_kernel_dim)
+    assert {name: shape for name, shape in shapes.items() if "conv1d" in name} == {
+        f"model.layers.{layer}.self_attn.{proj}_conv1d.weight": conv_shape for layer in range(3) for proj in "qkv"
+    }
+    assert {
+        "model.layers.0.hc_attn_fn",
+        "model.layers.0.hc_ffn_fn",
+        "model.layers.0.self_attn.f_a_proj.weight",
+    } <= shapes.keys()

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -18,7 +19,9 @@ from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
     deepseek_v4_draft_parameters,
     deepseek_v4_vision_params,
     expand_fused_expert_params,
+    expand_glm53_flash_params,
     expand_minimax_m3_params,
+    glm53_flash_checkpoint_name,
     minimax_m3_checkpoint_name,
     qwen3_draft_parameters,
 )
@@ -41,6 +44,7 @@ class WeightUpdateModelCase:
     # (``DeepseekV41WeightSource`` in ``weight_source``).
     weight_source_factory: Callable[[Any, torch.device], WeightSource] | None = None
     meta_config_attribute: str | None = None
+    meta_model_factory: Callable[[Any], torch.nn.Module] | None = None
     checkpoint_model_prefix: str | None = None
     checkpoint_name_map: Callable[[str], str] | None = None
     checkpoint_param_expander: Callable[[str, tuple[int, ...]], list[tuple[str, tuple[int, ...]]]] = (
@@ -218,6 +222,50 @@ QWEN38_CASE = WeightUpdateModelCase(
     ),
 )
 
+
+def _mxfp8_weight_source(
+    case: WeightUpdateModelCase,
+    device: torch.device,
+    *,
+    base_case: WeightUpdateModelCase,
+    projection_pattern: str | None,
+    check_weights: tuple[str, ...],
+) -> WeightSource:
+    import torch
+
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP8_SCHEME, MXFPWeightSource
+
+    source = MXFPWeightSource(
+        case, device, scheme=MXFP8_SCHEME, base_case=base_case, projection_pattern=projection_pattern
+    )
+    # Cold load and live transfer share the recipe, so both could silently skip the same projection.
+    metadata = {param.name: param for param in source.metadata}
+    assert source.quant_description["group_size"] == 32
+    for name in check_weights:
+        weight = metadata[name]
+        assert weight.dtype == torch.float8_e4m3fn, f"{name}: expected FP8 E4M3, got {weight.dtype}"
+        scale = metadata[name + "_scale"]
+        assert scale.dtype == torch.uint8, f"{scale.name}: expected uint8, got {scale.dtype}"
+        rows, inputs = weight.shape
+        expected = (rows, math.ceil(inputs / 32))
+        assert tuple(scale.shape) == expected, f"{scale.name}: expected {expected}, got {scale.shape}"
+    return source
+
+
+def mxfp8_case(
+    base: WeightUpdateModelCase, *, case_id: str, check_weights: tuple[str, ...], projection_pattern: str | None = None
+) -> WeightUpdateModelCase:
+    """Apply the sender-side MXFP8 recipe to an existing reduced model."""
+    return replace(
+        base,
+        id=case_id,
+        weight_source_factory=partial(
+            _mxfp8_weight_source, base_case=base, projection_pattern=projection_pattern, check_weights=check_weights
+        ),
+        extra_server_args=(*base.extra_server_args, "--quantization", "ascend"),
+    )
+
+
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     id="deepseek-v4-flash-bf16",
     model="deepseek-ai/DeepSeek-V4-Flash",
@@ -348,6 +396,50 @@ GLM51_CASE = WeightUpdateModelCase(
 )
 
 GLM_CASES = (GLM51_CASE,)
+
+
+def _glm53_flash_meta_model(config: Any) -> torch.nn.Module:
+    """Transformers exposes the GLM-5.3 Flash text backbone without a causal LM head."""
+    import torch
+    from transformers import Glm5NextTextModel
+
+    model = torch.nn.Module()
+    model.model = Glm5NextTextModel(config)
+    model.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    return model
+
+
+GLM53_FLASH_CASE = WeightUpdateModelCase(
+    id="glm-5.3-flash-kda-sfa-mhc",
+    # ModelScope's zai-org mirror lacks the tokenizer files.
+    model="ZhipuAI/GLM-5.3-Flash" if envs.VLLM_USE_MODELSCOPE else "zai-org/GLM-5.3-Flash",
+    hf_overrides={
+        "architectures": ["Glm5NextForCausalLM"],
+        # The generated weights use a separate recipe from the published FP8 checkpoint.
+        "quantization_config": None,
+        "text_config": {
+            "num_hidden_layers": 4,
+            "n_routed_experts": 8,
+            "num_nextn_predict_layers": 0,
+            "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+            "mlp_layer_types": ["dense"] * 3 + ["sparse"],
+            "indexer_types": ["full"] * 4,
+        },
+    },
+    meta_config_attribute="text_config",
+    meta_model_factory=_glm53_flash_meta_model,
+    checkpoint_name_map=glm53_flash_checkpoint_name,
+    checkpoint_param_expander=expand_glm53_flash_params,
+    extra_server_args=(
+        "--block-size",
+        "128",
+        "--max-num-seqs",
+        "1",
+        "--max-num-batched-tokens",
+        "512",
+        "--no-enable-prefix-caching",
+    ),
+)
 
 
 # Bound KV allocation to leave room for the sparse-attention graph workspace.

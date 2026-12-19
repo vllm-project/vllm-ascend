@@ -209,6 +209,11 @@ def deepseek_v4_vision_params(config: Any) -> list[tuple[str, tuple[int, ...], t
     return params
 
 
+def glm53_flash_checkpoint_name(name: str) -> str:
+    """Map the HF mHC and KDA names to the GLM-5.3 Flash checkpoint."""
+    return name.replace(".attn_hc.", ".hc_attn_").replace(".ffn_hc.", ".hc_ffn_").replace(".forget_gate.", ".")
+
+
 def minimax_m3_checkpoint_name(name: str) -> str:
     """Map native HF text tensors to MiniMax's published checkpoint namespace."""
     if name.startswith("lm_head."):
@@ -249,6 +254,16 @@ def expand_fused_expert_params(name: str, shape: tuple[int, ...]) -> list[tuple[
         num_experts, hidden, inter = shape
         return [(f"{prefix}{expert}.down_proj.weight", (hidden, inter)) for expert in range(num_experts)]
     return [(name, shape)]
+
+
+def expand_glm53_flash_params(name: str, shape: tuple[int, ...]) -> list[tuple[str, tuple[int, ...]]]:
+    """Split HF's fused KDA convolution into the three checkpoint projections."""
+    if name.endswith(".self_attn.conv1d.weight"):
+        assert shape[0] % 3 == 0, f"{name}: expected three equal convolution shards"
+        shard_shape = (shape[0] // 3, *shape[1:])
+        prefix = name.removesuffix(".conv1d.weight")
+        return [(f"{prefix}.{proj}_conv1d.weight", shard_shape) for proj in ("q", "k", "v")]
+    return expand_fused_expert_params(name, shape)
 
 
 def expand_minimax_m3_params(name: str, shape: tuple[int, ...]) -> list[tuple[str, tuple[int, ...]]]:
