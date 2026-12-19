@@ -35,7 +35,7 @@ build_mla_logits(scores, candidates, sink, scale)
 attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, block_size, projection_weights=None)
 ```
 
-Expanded-window prefill reads 64- or 128-token KV pages. The physical page size controls the starting page and KV span. The attention window stays at 512 tokens, including the current token.
+Expanded-window prefill uses the runtime KV page size to compute the starting page and KV span. It requires a positive page size and whole physical pages. The attention window stays at 512 tokens, including the current token.
 
 The table groups parameters shared by the interfaces above; a parameter belongs only to the signatures that declare it. Private JIT arguments are implementation details, not additional host API parameters.
 

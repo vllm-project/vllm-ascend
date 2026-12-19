@@ -107,7 +107,7 @@ def test_c8_candidate_metadata_reads_strides_and_replayed_visibility(window, bat
         check(actual)
 
 
-@pytest.mark.parametrize("block_size,candidates", [(64, 1), (128, 2048)])
+@pytest.mark.parametrize("block_size,candidates", [(32, 128), (64, 1), (128, 2048), (256, 512)])
 @torch.inference_mode()
 def test_native_gather_preserves_pages_fp8_scales_rope_and_padding(block_size, candidates):
     torch.manual_seed(1024)
@@ -139,15 +139,15 @@ def test_native_gather_preserves_pages_fp8_scales_rope_and_padding(block_size, c
     assert torch.equal(value.cpu(), rows[physical, :512].bfloat16())
 
 
+@pytest.mark.parametrize("block_size", [32, 64, 128, 256])
 @torch.inference_mode()
-def test_expanded_window_prefill_uses_physical_page_size():
+def test_expanded_window_prefill_uses_physical_page_size(block_size):
     torch.manual_seed(1024)
-    # The first visible rows are 64 and 128. Only the first falls halfway through a 128-token page.
+    # First visible positions 63 and 256 exercise both unaligned and aligned window starts.
     queries = 256
-    prefixes = (575, 639)
+    prefixes = (574, 767)
     rows = queries * len(prefixes)
-    table = torch.arange(13, -1, -1, dtype=torch.int32).reshape(2, 7)
-    count = table.numel() * 128
+    count = 2 * 1024
     latent = torch.randn(count, 1, 512, device="npu", dtype=torch.bfloat16)
     rope = torch.randn(count, 64, device="npu", dtype=torch.bfloat16)
     payload, scales = torch_npu.npu_dynamic_block_quant(
@@ -165,18 +165,22 @@ def test_expanded_window_prefill_uses_physical_page_size():
         expanded_window_plan=None,
     )
 
-    def attend(block_size, block_table):
+    def attend(data, page_size, block_table):
         meta.block_table = block_table.to("npu")
         return attention_ops.attend_expanded_window(
-            q_nope, q_rope, cache, meta, weight, sink, 256**-0.5, block_size=block_size
+            q_nope, q_rope, data, meta, weight, sink, 256**-0.5, block_size=page_size
         )
 
-    # Represent identical logical tokens with two 64-token pages per physical 128-token page.
-    halves = torch.stack((2 * table, 2 * table + 1), dim=-1).flatten(1)
-    expected = attend(64, halves)
+    table = torch.arange(count // block_size, dtype=torch.int32).flip(0).reshape(2, -1)
+    assert attend(cache, 0, table) is None
+    assert attend(cache[:-1], block_size, table) is None
+    assert attend(cache, block_size, table[:, :-1].contiguous()) is None
+
+    # Reverse physical pages and their mapping together to preserve the logical KV sequence.
+    expected = attend(cache, 64, torch.arange(count // 64, dtype=torch.int32).reshape(2, -1))
     assert expected is not None
-    assert attend(128, table[:, :-1].contiguous()) is None
-    actual = attend(128, table)
+    reversed_cache = cache.view(-1, block_size, cache.shape[1]).flip(0).view_as(cache)
+    actual = attend(reversed_cache, block_size, table)
     assert actual is not None
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=2**-6, atol=2**-6)
 
