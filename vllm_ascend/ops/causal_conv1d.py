@@ -56,25 +56,31 @@ def causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
-    activation: str | None = "silu",
     conv_states: torch.Tensor | None = None,
-    has_initial_state: torch.Tensor | None = None,
-    cache_indices: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
     pad_slot_id: int = PAD_SLOT_ID,
+    null_block_id: int | None = None,
+    metadata=None,
+    validate_data: bool = False,
 ):
     """
     PyTorch implementation of causal_conv1d_fn.
+
+    Parameters mirror the upstream signature; ``null_block_id``, ``metadata``
+    and ``validate_data`` are accepted and unused.
 
     Args:
         x: (dim, cu_seq_len) for varlen
         weight: (dim, width)
         bias: (dim,)
-        activation: str
         conv_states: (..., dim, width - 1)
-        has_initial_state: (batch) bool
-        cache_indices: (batch) int32
         query_start_loc: (batch + 1) int32
+        cache_indices: (batch) int32
+        has_initial_state: (batch) bool
+        activation: str
         pad_slot_id: int
 
     Returns:
@@ -165,10 +171,19 @@ def causal_conv1d_update(
     conv_state_indices: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
+    max_query_len: int = -1,
+    null_block_id: int | None = None,
+    validate_data: bool = False,
+    out: torch.Tensor | None = None,
+    enable_pdl: bool = False,
     pad_slot_id: int = PAD_SLOT_ID,
 ):
     """
     PyTorch implementation of causal_conv1d_update.
+
+    Parameters mirror the upstream signature; ``max_query_len``,
+    ``null_block_id``, ``validate_data``, ``out`` and ``enable_pdl`` are
+    accepted and unused. ``pad_slot_id`` is Ascend-only and kept last.
 
     Args:
         x: Input tensor
