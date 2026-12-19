@@ -54,12 +54,8 @@ def test_prepare_qsa_rope_cache_matches_eager(dtype: torch.dtype, axes: int, spl
     assert positions.stride(-1) == 2
 
     output = torch.full((*positions.shape, width), 17, dtype=dtype, device="npu")
-    cos_output = (
-        torch.full((*positions.shape, half_width), 19, dtype=dtype, device="npu") if split_output else None
-    )
-    sin_output = (
-        torch.full((*positions.shape, half_width), 23, dtype=dtype, device="npu") if split_output else None
-    )
+    cos_output = torch.full((*positions.shape, half_width), 19, dtype=dtype, device="npu") if split_output else None
+    sin_output = torch.full((*positions.shape, half_width), 23, dtype=dtype, device="npu") if split_output else None
 
     used = prepare_qsa_rope_cache_npu(positions, cache, output, cos_output, sin_output)
     torch.npu.synchronize()
