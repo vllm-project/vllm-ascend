@@ -352,8 +352,8 @@ presets:
     shared_node: false
     router_port: 8000
     source:
-      label: Qwen3.6-35B-A3B, section 5.3
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#53-prefill-decode-disaggregation
+      label: Qwen3.6-35B-A3B A3 W8A8 TP2 PD tutorial (pinned revision)
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#53-prefill-decode-disaggregation
     select: &direct_select
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -428,7 +428,8 @@ presets:
       service IP and `IFACE_NAME` to its network interface. Use NPUs 4,5
       for Prefill and 6,7 for Decode (TP2 each).
 
-      Follow section 5.3 to load the bundled Mooncake library in each shell.
+      Follow the linked W8A8 TP2 tutorial to load the bundled Mooncake
+      library in each shell.
       To use local weights, mount the weight directory and replace both the
       model and tokenizer IDs with `/mnt/weight/Qwen3.6-35B-A3B-w8a8`.
       Start the workers in separate shells with MooncakeConnectorV2. Once
@@ -446,8 +447,8 @@ presets:
     shared_node: false
     router_port: 8000
     source:
-      label: Qwen3.6-35B-A3B, section 5.2
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#52-prefill-decode-disaggregation-950dt-products
+      label: Qwen3.6-35B-A3B 950DT PD tutorial
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#52-950dt-products
     select: *direct_select
     args: ['--seed', '1024', '--data-parallel-size-local', '1', '--max-model-len', '262144', '--use-replayssm']
     json_args:
@@ -890,12 +891,16 @@ guide_sections:
     For other deployments, use the [versioned scripts](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#5-online-service-deployment).
     Section 5.1 uses two logical devices on Atlas 300I Duo with FP16 and TP2.
     For direct 1P1D, use the paired Prefill and Decode commands from the
-    [950DT preset](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=pd_cluster&preset=ascend_950dt_pd)
-    (section 5.2, NPUs 0 and 1) or the
-    [A3 preset](?hardware=ascend_910c&variant=ascend_w8a8_a3&strategy=pd_cluster&preset=ascend_a3_pd)
-    (section 5.3, NPUs 4–5 and 6–7). Run both workers on one host and use
-    the same service IP for `PREFILL_NODE_1` and `DECODE_NODE_1`.
-    On 950DT, prepare `/etc/hixlep` before launching Docker.
+    [950DT preset](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=pd_cluster&preset=ascend_950dt_pd) or the
+    [A3 W8A8 TP2 preset](?hardware=ascend_910c&variant=ascend_w8a8_a3&strategy=pd_cluster&preset=ascend_a3_pd).
+    Run both workers on one host and use the same service IP for
+    `PREFILL_NODE_1` and `DECODE_NODE_1`.
+    On 950DT, follow the preset runbook for automatic HIXL discovery or
+    manual `/etc/hixlep` setup.
+
+    In the [A3 tab of Section 5.2](https://docs.vllm.ai/projects/ascend/en/main/tutorials/models/Qwen3.6-35B-A3B.html#52-a3-series),
+    the W4A8C8 example runs two Prefill instances on dies 0 and 1 and two
+    Decode ranks on dies 2 and 3.
 
     To test section 5.4, choose the matching 1P1D MemCache preset on the
     W8A8 (A3) or W8A8 MXFP8 (950DT) checkpoint. It places both workers on the same host and
