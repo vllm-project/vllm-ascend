@@ -55,6 +55,10 @@ ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
 set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
+if(SOC_VERSION MATCHES "ascend310p.*")
+    list(REMOVE_ITEM VLLM_ASCEND_CUSTOM_OP
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/lora_shrink_cube.cpp")
+endif()
 
 if(SOC_VERSION MATCHES "ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
