@@ -1,0 +1,7 @@
+pr: 26715
+entries:
+  - category: config
+    text: >-
+      Cleaned up Ascend recipe overlays by removing redundant `*_core_python`
+      default presets for GLM-5.3, GLM-5.3-Flash, Qwen3.5-397B-A17B, and
+      Qwen3.6-35B-A3B.
