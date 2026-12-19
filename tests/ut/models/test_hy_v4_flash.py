@@ -2130,3 +2130,16 @@ def test_indexpool_decode_factors_reuse_only_matching_selection(monkeypatch):
         actual = layer.rotate(x, positions + offset, decode_factor_cache=({"indexer_factors": shared}, label))
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert len(shared) == 2
+
+
+def test_quant_swa_does_not_absorb_query_twice():
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer._hy4_quant_prolog = {}
+    layer.latent_dim = 512
+    layer._decode_key_projection = torch.empty(2, 192, 512)
+    layer._decode_value_projection = torch.empty(2, 512, 256)
+    latent, rotary = torch.randn(3, 2, 512), torch.randn(3, 2, 64)
+    query, value = layer._absorb_query(latent, rotary)
+    assert torch.equal(query, torch.cat((latent, rotary), dim=-1))
+    assert value is layer._decode_value_projection
