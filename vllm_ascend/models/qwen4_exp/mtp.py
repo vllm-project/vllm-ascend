@@ -282,7 +282,14 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             # Attention must populate KV for every token. The single remaining
             # MLP and the final HC mix need only the selected request rows.
             hidden_states, block_input, injection = layer.attn_hyper_connection.mix(hidden_states)
+            if indices.shape[0] == 0:
+                update_kv = getattr(layer.self_attn, "try_mtp_kv_only", None)
+                if update_kv is not None and update_kv(block_input, positions):
+                    return block_input[:0], hidden_states[:0]
             attn_out = layer.self_attn(hidden_states=block_input, positions=positions)
+            if indices.shape[0] == 0:
+                # A KV-only prefill has no consumers after this layer's cache writes.
+                return attn_out[:0], hidden_states[:0]
             hidden_states, attn_out, injection = gather_mtp_step0_rows(hidden_states, attn_out, injection, indices)
             hidden_states, block_input, injection = layer.mlp_hyper_connection.combine_and_mix(
                 hidden_states, attn_out, injection
@@ -333,6 +340,8 @@ upstream_mtp.Qwen4ExpMultiTokenPredictor = AscendQwen4ExpMultiTokenPredictor
 
 class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
+
+    supports_step0_kv_only = True
 
     def step0_early_slice(self, indices: torch.Tensor):
         """Offer post-attention slicing only for a single, token-independent MTP tail."""

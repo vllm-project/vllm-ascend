@@ -2264,6 +2264,46 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         result, _ = self.o_proj(gated)
         return result
 
+    def try_mtp_kv_only(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> bool:
+        """Populate all three BF16 caches when the single draft layer has no output consumers."""
+        if (
+            not self.fuse_indexer_projection
+            or not self.is_mtp_qsa
+            or self.vllm_config.kv_transfer_config is not None
+            or getattr(self, "q_rot", None) is not None
+            or hidden_states.device.type != "npu"
+            or not can_share_qsa_quant_input(hidden_states)
+            or not self._fused_prepare_rope_eligible(positions)
+            or not _qsa_cache_is_bound(self.kv_cache)
+        ):
+            return False
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict):
+            return False
+        main = metadata[self.layer_name]
+        pair = self.indexer._metadata()
+        if pair is None or getattr(main, "qsa_dcp_batches", None) is not None:
+            return False
+        raw, compressed = pair
+        rows = main.num_actual_tokens
+        if (
+            getattr(raw, "pcp_context", None) is not None
+            or rows != raw.num_actual_tokens
+            or rows != hidden_states.size(0)
+        ):
+            return False
+        projection, _ = self.qkv_proj(hidden_states)
+        if not can_share_qsa_quant_input(projection) or not _mtp_rotary_ready(self, projection):
+            return False
+        gate = projection.new_empty((rows, self.num_heads, self.head_dim))
+        _, kv, _, token_k, _ = self._project_qkv_indexer_gate(projection, positions, gate)
+        self.indexer._update_and_compress(token_k, positions, raw, compressed)
+        # K/V normally piggyback on top-k selection. Commit them explicitly when skipping it.
+        key = kv[:, 0].view(rows, self.num_kv_heads, self.head_dim)
+        value = kv[:, 1].view(rows, self.num_kv_heads, self.head_dim)
+        self.impl.do_kv_cache_update(self, key, value, self.kv_cache, main.slot_mapping)
+        return True
+
     def _load_mxfp4_v_scale(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
         # ModelSlim exports the global KV channels before TP sharding. Reject
         # truncated scales before the shared loader can broadcast them to fit.
