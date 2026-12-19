@@ -13,6 +13,7 @@ rules.
 ├── L1/checklist.md        # Project-wide rules distilled from AGENTS.md
 ├── L2/<domain>/
 │   ├── checklist.md       # Domain-specific review rules (gated by CODEOWNERS)
+│   ├── metrics.yaml       # Calibration counters behind keep-or-kill (RFC #26832)
 │   └── lessons/*.md       # Optional experience cards (auto-indexed if entries have rule IDs)
 ├── context/
 │   └── architecture.md    # Repo module map and upstream inheritance surfaces
@@ -26,6 +27,14 @@ The three documentation domains (`doc-quality`, `model-tutorial`, and
 `feature-guide`) are thin wrappers: their detailed review standards live in a
 private internal repository and are fetched into `L2/<domain>/upstream/` at CI
 runtime.
+
+`L2/<domain>/metrics.yaml` is that domain's calibration signal store: how many
+findings were upheld (`hits`), how many were judged noise (`false_positives`),
+the derived `false_positive_rate`, and when the last verdict landed
+(`last_calibrated`, UTC). It is the keep-or-kill input for `checklist.md`, so it
+lives in the repo rather than in a PR comment: `/review clean` deletes comments,
+including human replies. Automation writes only `metrics.yaml`; the checklists
+and `lessons/*.md` stay with the domain owner.
 
 The workflow and runner script that consume this directory live in
 `.github/workflows/ai_review.yml` and `.github/workflows/scripts/ai_review.py`.

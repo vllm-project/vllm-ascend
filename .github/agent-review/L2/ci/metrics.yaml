@@ -1,0 +1,8 @@
+# Calibration counters for the ci domain (RFC #26832).
+# Updated by the review workflow from finding-level verdicts.
+# false_positive_rate = false_positives / (hits + false_positives).
+domain: ci
+hits: 0
+false_positives: 0
+false_positive_rate: 0.0
+last_calibrated: null
