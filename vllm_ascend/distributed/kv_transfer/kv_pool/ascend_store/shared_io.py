@@ -13,6 +13,10 @@ from vllm.logger import logger
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange, PoolRangeIndex
 
 
+def _is_valid_gva(gva: int) -> bool:
+    return 0 < int(gva) < (1 << 64) - 1
+
+
 class MemCacheAllocationError(RuntimeError):
     """The native batch allocator returned a null GVA for an object."""
 
@@ -164,10 +168,11 @@ class MemcacheStoreLayoutIO:
                     info is None or info.size() != plan.size for info, plan in zip(infos, plans, strict=True)
                 ):
                     raise RuntimeError("MemCache object size differs from the local StoreLayout")
-                gvas = [info.gva_list()[0] for info in infos]
+                # SSD entries can precede a directly readable memory replica.
+                gvas = [next(filter(_is_valid_gva, info.gva_list()), 0) for info in infos]
             if writing and len(gvas) == len(plans) and any(int(gva) == 0 for gva in gvas):
                 raise MemCacheAllocationError("MemCache could not allocate all requested objects")
-            if len(gvas) != len(plans) or any(not 0 < int(gva) < (1 << 64) - 1 for gva in gvas):
+            if len(gvas) != len(plans) or not all(map(_is_valid_gva, gvas)):
                 raise RuntimeError("MemCache allocation/read lease failed")
             session.gvas = tuple(int(gva) for gva in gvas)
             session.completed = tuple(bytearray(len(plan.segments)) for plan in plans)
