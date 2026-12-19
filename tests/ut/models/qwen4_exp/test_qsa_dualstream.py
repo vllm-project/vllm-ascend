@@ -372,3 +372,26 @@ def test_prepacked_main_checkpoint_matches_separate_shards(monkeypatch, loader_n
     torch.testing.assert_close(packed.weight, expected)
     assert packed.tp_rank == packed.weight.tp_rank == rank
     assert packed.loaded_shard_ids["weight"] == {0, 1, 2, 3}
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_piecewise_direct_qsa_uses_runtime_layer(monkeypatch, packed):
+    # Tracing has no live request metadata. It must not specialize output to zeros.
+    layer = SimpleNamespace(layer_name="qsa")
+    runtime = Mock()
+    ctx = SimpleNamespace(attn_metadata=None, no_compile_layers={"qsa": runtime})
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(qsa, "_encode_layer_name", lambda name: name)
+    monkeypatch.setattr(qsa, "_resolve_layer_name", lambda name: name)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    op = Mock()
+    monkeypatch.setattr(torch.ops.vllm, "ascend_qsa_runtime", op)
+    hidden, positions, output = torch.ones(2, 4), torch.arange(2), torch.empty(2, 4)
+    q, k, v = (None, None, None) if packed else tuple(torch.ones_like(hidden) for _ in range(3))
+    qkv, gate = (torch.ones(2, 12), torch.empty_like(hidden)) if packed else (None, None)
+    qsa.AscendQwen4ExpQSAAttention._run_qsa(layer, hidden, positions, q, k, v, output, qkv=qkv, gate=gate)
+    op.assert_called_once_with(hidden, positions, q, k, v, output, qkv, gate, "qsa")
+    qsa._qsa_runtime_fake(*op.call_args.args)
+    runtime._run_qsa.assert_not_called()
+    qsa._qsa_runtime(*op.call_args.args)
+    runtime._run_qsa.assert_called_once_with(hidden, positions, q, k, v, output, qkv=qkv, gate=gate)
