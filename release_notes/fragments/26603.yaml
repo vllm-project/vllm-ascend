@@ -1,0 +1,4 @@
+pr: 26603
+entries:
+  - category: performance
+    text: Qwen4Exp can combine QKV and Indexer projections for eligible MXFP8 C8 layers and write contiguous K and V planes for quantization.
