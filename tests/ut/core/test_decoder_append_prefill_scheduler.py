@@ -269,6 +269,7 @@ def enqueue(scheduler, request_id="miss", *, marked=True, hits=0, output_tokens=
     )
     if hasattr(NativeRequest, "skip_reading_external_kv"):
         request.prefix_cache_hit_limit = None
+        request.has_failed_kv_load = False
     else:
         request.skip_reading_prefix_cache = False
     scheduler.requests[request_id] = request
