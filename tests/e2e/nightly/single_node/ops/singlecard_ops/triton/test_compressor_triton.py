@@ -12,6 +12,7 @@ from vllm_ascend.ops.triton.compressor.compressor_triton import (
     compressor,
     compressor_from_projected,
     compressor_ref,
+    pack_pcp_c2_rows,
     write_pcp_ring_rows,
 )
 
@@ -19,6 +20,85 @@ pytestmark = pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
+
+
+@pytest.mark.parametrize(
+    "tokens,send_rows,width",
+    [
+        # Observed DeepSeek V4.1 PCP C2 serving shapes.
+        (21, 13, 512),
+        (36, 24, 512),
+        (1024, 33, 512),
+        (270, 39, 512),
+        (1028, 39, 512),
+        (918, 81, 512),
+        # Single token, tile tail and empty inputs.
+        (1, 7, 129),
+        (0, 5, 512),
+        (8, 0, 64),
+    ],
+)
+@pytest.mark.parametrize("strided", [False, True])
+@torch.inference_mode()
+def test_pack_pcp_c2_rows(tokens, send_rows, width, strided):
+    generator = torch.Generator().manual_seed(22331)
+    shape = (tokens, 2 * width + 1 if strided else width)
+    kv_cpu = torch.randn(shape, generator=generator, dtype=torch.float32)
+    scores_cpu = torch.randn(shape, generator=generator, dtype=torch.float32)
+    kv, scores = kv_cpu.npu(), scores_cpu.npu()
+    if strided:
+        kv_cpu, scores_cpu = kv_cpu[:, 1::2], scores_cpu[:, 1::2]
+        kv, scores = kv[:, 1::2], scores[:, 1::2]
+        assert kv.storage_offset() == scores.storage_offset() == 1
+
+    indices = torch.arange(send_rows, dtype=torch.int64) % max(tokens, 1)
+    # Include duplicate, negative and out-of-range indices.
+    boundary_indices = torch.tensor([0, tokens - 1, -1, tokens, 0, 2**40], dtype=torch.int64)
+    count = min(send_rows, boundary_indices.numel())
+    indices[:count] = boundary_indices[:count]
+    valid = torch.ones(send_rows, dtype=torch.bool)
+    valid[::7] = False
+    expected = torch.zeros(send_rows, 2 * width, dtype=torch.float32)
+    selected = valid & (indices >= 0) & (indices < tokens)
+    expected[selected] = torch.cat((kv_cpu[indices[selected]], scores_cpu[indices[selected]]), dim=-1)
+
+    indices_npu, valid_npu = indices.npu(), valid.npu()
+    output = torch.full((send_rows, 2 * width), float("nan"), device="npu", dtype=torch.float32)
+    assert pack_pcp_c2_rows(kv, scores, indices_npu, valid_npu, output) is output
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+    graph = None
+    # Replay one observed shape in both contiguous and offset-strided layouts.
+    # The eager call above has already compiled the exact layout before capture.
+    if (tokens, send_rows, width) == (21, 13, 512):
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            pack_pcp_c2_rows(kv, scores, indices_npu, valid_npu, output)
+
+        # Change tensor contents while retaining every captured address.
+        kv_cpu.add_(1)
+        scores_cpu.mul_(2)
+        indices.copy_(indices.roll(1))
+        valid.logical_not_()
+        kv.copy_(kv_cpu)
+        scores.copy_(scores_cpu)
+        indices_npu.copy_(indices)
+        valid_npu.copy_(valid)
+        expected.zero_()
+        selected = valid & (indices >= 0) & (indices < tokens)
+        expected[selected] = torch.cat((kv_cpu[indices[selected]], scores_cpu[indices[selected]]), dim=-1)
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+    # Invalid rows must overwrite values left by the previous invocation.
+    valid_npu.zero_()
+    if graph is None:
+        assert pack_pcp_c2_rows(kv, scores, indices_npu, valid_npu, output) is output
+    else:
+        graph.replay()
+    torch.testing.assert_close(output.cpu(), torch.zeros_like(expected), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
