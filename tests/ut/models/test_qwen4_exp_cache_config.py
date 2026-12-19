@@ -15,6 +15,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -23,6 +24,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
     HIDDEN,
     PLE,
+    _classify_spec,
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
     _prepare_qsa_composite_groups,
@@ -1181,3 +1183,33 @@ def test_whole_page_sharing_uses_one_tp4_page_for_qsa_or_complete_gdn():
     gdn_ssm[1].zero_()
     assert torch.count_nonzero(qsa[1].flatten()[: 798 * 1024 // 2]) == 0
     assert torch.count_nonzero(qsa[[0, 2]]) == 0
+
+
+def _sliding_window_spec(is_draft: bool) -> SlidingWindowSpec:
+    """A DFlash2 draft-style sliding-window spec, optionally draft-marked."""
+    return SlidingWindowSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+        sliding_window=512,
+        is_draft=is_draft,
+    )
+
+
+def test_draft_sliding_window_spec_classifies_as_hidden() -> None:
+    """DFlash2 draft sliding-window layers are hidden, not unclassified.
+
+    On vLLM 0.34.0 the group has no manager_config and is_eagle_group is False
+    for DFlash, so the spec-level is_draft flag must identify these layers;
+    otherwise engine init fails with the 'incomplete ... SlidingWindowSpec'
+    ValueError.
+    """
+    spec = _sliding_window_spec(is_draft=True)
+    assert _classify_spec("model.layers.0.self_attn.attn", spec) == HIDDEN
+
+
+def test_non_draft_sliding_window_spec_is_not_hidden() -> None:
+    """A non-draft sliding-window layer is not reclassified as hidden."""
+    spec = _sliding_window_spec(is_draft=False)
+    assert _classify_spec("model.layers.0.self_attn.attn", spec) is None
