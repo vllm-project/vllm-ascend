@@ -111,6 +111,43 @@ def _mooncake_transfer(role):
     )
 
 
+@pytest.mark.parametrize(
+    "role,method,sequence_parallel,error",
+    [
+        (None, None, False, None),
+        (None, "dfly", False, None),
+        ("kv_consumer", "dfly", False, None),
+        ("kv_consumer", None, True, "sequence-parallel MoE"),
+        (None, "dfly", True, "sequence-parallel MoE"),
+        ("kv_producer", "dfly", False, "KV producer"),
+        ("kv_both", "dfly", False, "separate KV"),
+        (None, "mtp", False, "requires DFly"),
+    ],
+)
+def test_pipeline_decode_roles(runtime, role, method, sequence_parallel, error):
+    runtime.parallel_config.pipeline_parallel_size = 2
+    runtime.parallel_config.tensor_parallel_size = 2
+    runtime.parallel_config.use_sequence_parallel_moe = sequence_parallel
+    runtime.model_config.enforce_eager = True
+    runtime.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    runtime.kv_transfer_config = _mooncake_transfer(role) if role else None
+    runtime.speculative_config = SimpleNamespace(method=method) if method else None
+    if error is None:
+        model.validate_runtime(runtime)
+    else:
+        with pytest.raises(ValueError, match=error):
+            model.validate_runtime(runtime)
+
+
+@pytest.mark.parametrize("eager,ihc", [(False, True), (True, False)])
+def test_pipeline_requires_eager_ihc(runtime, eager, ihc):
+    runtime.parallel_config.pipeline_parallel_size = 2
+    runtime.model_config.enforce_eager = eager
+    runtime.model_config.hf_text_config.enable_ihc = ihc
+    with pytest.raises(ValueError, match="eager iHC"):
+        model.validate_runtime(runtime)
+
+
 def test_modelslim_w4a4_supports_dedicated_prefill(runtime):
     runtime.kv_transfer_config = _mooncake_transfer("kv_producer")
     runtime.quant_config.quant_description["model_quant_type"] = "W4A4_MXFP4"

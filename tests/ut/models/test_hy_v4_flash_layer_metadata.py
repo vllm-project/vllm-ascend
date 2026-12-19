@@ -136,8 +136,21 @@ def test_model_head_processor_preserves_options_and_dtype(monkeypatch):
     fallback.assert_called_once_with(head, hidden, None)
 
 
-@pytest.mark.parametrize("existing_hook", [None, Mock(return_value=None)])
-def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(monkeypatch, existing_hook):
+@pytest.mark.parametrize(
+    "pp,role,last,existing_hook,install",
+    [
+        (1, "kv_consumer", True, None, True),
+        (1, "kv_consumer", True, Mock(return_value=None), False),
+        (1, None, True, None, False),
+        (2, None, False, None, False),
+        (2, None, True, None, True),
+        (2, "kv_producer", True, None, False),
+        (2, "kv_consumer", False, None, False),
+    ],
+)
+def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(
+    monkeypatch, pp, role, last, existing_hook, install
+):
     from vllm_ascend.models.hy_v4_flash.vocab import project_fp32_head
     from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor
 
@@ -154,12 +167,16 @@ def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(monkeypa
 
     monkeypatch.setattr(model, "validate_runtime", lambda config: None)
     monkeypatch.setattr(model, "is_950", lambda: True)
-    monkeypatch.setattr(model, "is_decode_consumer", lambda config: True)
+    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_last_rank=last))
     monkeypatch.setattr(model.HYV4ForCausalLM, "__init__", init_target)
     monkeypatch.setattr(model.AscendHYV4FlashForCausalLM, "init_weight_loading", lambda self, config: None)
-    target = model.AscendHYV4FlashForCausalLM(vllm_config=SimpleNamespace())
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role=role) if role else None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
+    )
+    target = model.AscendHYV4FlashForCausalLM(vllm_config=config)
     assert target.lm_head is head
-    assert head.projection_hook is (project_fp32_head if existing_hook is None else existing_hook)
+    assert head.projection_hook is (project_fp32_head if install else existing_hook)
 
 
 @pytest.mark.parametrize("shape", [(3, 7), (2, 3, 7)])

@@ -70,15 +70,18 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     config = model.hf_text_config
     config.validate_flash_config()
     parallel = vllm_config.parallel_config
-    if parallel.pipeline_parallel_size > 1 and not (
-        model.enforce_eager
-        and uses_prefill_ops(vllm_config)
-        and config.enable_ihc
-        and vllm_config.speculative_config is None
-    ):
-        raise ValueError(
-            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill with speculative decoding disabled"
-        )
+    spec = vllm_config.speculative_config
+    transfer = vllm_config.kv_transfer_config
+    if parallel.pipeline_parallel_size > 1:
+        if not model.enforce_eager or not config.enable_ihc:
+            raise ValueError("HYV4 Flash Ascend pipeline parallelism requires eager iHC")
+        if transfer is not None and transfer.kv_role == "kv_both":
+            raise ValueError("HYV4 Flash PP requires separate KV producer and consumer roles")
+        if uses_prefill_ops(vllm_config):
+            if spec is not None:
+                raise ValueError("HYV4 Flash PP on a KV producer requires speculative decoding to be disabled")
+        elif parallel.use_sequence_parallel_moe:
+            raise ValueError("HYV4 Flash PP decode requires sequence-parallel MoE to be disabled")
     for field in (
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
@@ -117,12 +120,10 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         model.quantization != "ascend" or ascend.megamoe_shared_expert_fusion or not use_cann_megamoe(vllm_config)
     ):
         raise ValueError("HYV4 Flash fused MC2 requires CANN MegaMoE (enable_fused_mc2=2) with ModelSlim MXFP and EP")
-    spec = vllm_config.speculative_config
     if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
         raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
     # Packed cache pages include IndexPool and position state. Mooncake V2 pull
     # copies these replicated MLA pages whole, including across unequal TP sizes.
-    transfer = vllm_config.kv_transfer_config
     if transfer is not None and (
         transfer.kv_connector != "MooncakeConnectorV2" or transfer.get_from_extra_config("use_layerwise", False)
     ):
@@ -625,7 +626,12 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
         HYV4ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self.token_lookback_depth = self.model.token_lookback_depth
         self.init_weight_loading(vllm_config)
-        if is_950() and is_decode_consumer(vllm_config):
+        # With automatic KV sizing, avoid a temporary FP32 vocabulary copy
+        # on the sampling stage, including when running without a drafter.
+        standalone_pp = (
+            vllm_config.kv_transfer_config is None and vllm_config.parallel_config.pipeline_parallel_size > 1
+        )
+        if is_950() and (standalone_pp or is_decode_consumer(vllm_config)) and get_pp_group().is_last_rank:
             self.logits_processor = FlashLogitsProcessor(self.logits_processor)
             # DFly shares this head, but owns a public logits processor. Its
             # projection hook must use the same BF16-input/FP32-output path.
