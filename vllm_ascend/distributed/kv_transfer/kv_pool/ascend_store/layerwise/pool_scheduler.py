@@ -581,11 +581,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 return [False] * len(keys_by_block)
             readable = [status == 1 for status in existence_statuses]
         else:
-            readable = (
-                self.store_scheduler.probe_readable_keys(all_keys)
-                if getattr(self, "use_mooncake_scheduler_lookup", False)
-                else self.store_scheduler.batch_is_readable(all_keys)
-            )
+            readable = self.store_scheduler.batch_is_readable(all_keys)
             if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
                 raise RuntimeError("Layerwise readability probe returned invalid results")
 

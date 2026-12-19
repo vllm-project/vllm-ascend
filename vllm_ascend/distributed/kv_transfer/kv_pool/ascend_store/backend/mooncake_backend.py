@@ -686,22 +686,6 @@ class MooncakeBackend(Backend):
         if removed_count < 0:
             raise RuntimeError(f"Mooncake remove_all failed with code {removed_count}")
 
-    def probe_readable_keys(self, keys: list[str]) -> list[bool]:
-        """Probe once at scheduling time without acquiring a process-local read session."""
-        if self._store_initialized and not self._prefetch_conf.enabled:
-            with self._store_init_lock:
-                if self.store is None:
-                    return [False] * len(keys)
-                try:
-                    # In Mooncake 0.3.14.post1, "none" leaves read lease acquisition to the workers.
-                    results = self.store.batch_probe_key(keys, "none")
-                    states = require_aligned_batch_results("batch_probe_key", keys, results)
-                    if all(state in (0, 1) for state in states):
-                        return [state == 1 for state in states]
-                except (RuntimeError, TypeError, ValueError):
-                    logger.debug("Mooncake probe failed, using the standard readability check", exc_info=True)
-        return self.batch_is_readable(keys)
-
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
         """Map committed Mooncake objects to the common readability contract."""
         states = require_aligned_batch_results("batch_is_exist", keys, self.batch_is_exist(keys))
