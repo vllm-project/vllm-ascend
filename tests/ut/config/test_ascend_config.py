@@ -414,8 +414,8 @@ class TestAscendConfig(TestBase):
                 "cross_node_transfer_limit": -1,
                 "replica_search_num_stages": 4,
                 "replica_search_radius": 8,
-                "replica_search_beam_size": 64,
-                "placement_search_backtrack_limit": 32,
+                "replica_search_beam_size": 16,
+                "placement_search_backtrack_limit": 8,
             },
         )
         self.assertEqual(config.stair_config.rank_transfer_limit, 2)

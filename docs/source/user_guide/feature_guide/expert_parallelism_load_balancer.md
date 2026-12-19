@@ -374,8 +374,8 @@ be booleans, and each field is range checked at startup.
 | `cross_node_transfer_limit` | `-1` | -1 or non-negative | Maximum outgoing and incoming cross-node expert transfers for each node in one layer plan. `-1` removes the limit; `0` disables cross-node transfers. |
 | `replica_search_num_stages` | `4` | 1–8 | Number of risk-ordered expert groups handled by the FlashTree-style replica search. |
 | `replica_search_radius` | `8` | 0–32 | Maximum distance from the greedy extra-replica budget explored at each search stage. |
-| `replica_search_beam_size` | `64` | 1–128 | Maximum unique replica-count candidates kept after each search stage. |
-| `placement_search_backtrack_limit` | `32` | 0–64 | Maximum feasible-branch reversals while constrained LPT places one candidate. `0` disables them. |
+| `replica_search_beam_size` | `16` | 1–128 | Maximum unique replica-count candidates kept after each search stage. |
+| `placement_search_backtrack_limit` | `8` | 0–64 | Maximum feasible-branch reversals while constrained LPT places one candidate. `0` disables them. |
 
 Example:
 

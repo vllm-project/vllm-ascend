@@ -1,0 +1,23 @@
+pr: 26617
+entries:
+  - category: config
+    text: >-
+      The EPLB STAIR planner now searches less deeply by default:
+      `additional_config.eplb_config.stair_config.replica_search_beam_size`
+      defaults to 16 (was 64) and
+      `additional_config.eplb_config.stair_config.placement_search_backtrack_limit`
+      defaults to 8 (was 32). The new defaults suit unlimited expert movement
+      (`rank_transfer_limit: -1`, the default); with a finite
+      `rank_transfer_limit` or `cross_node_transfer_limit`, consider the previous
+      values (64 and 32) or other higher values. Valid ranges are unchanged.
+  - category: performance
+    text: >-
+      With EPLB enabled, the new STAIR search defaults reduce planning cost. In a
+      P/D-disaggregated prefill-stage test on A3 with 8 cards (16 dies) serving
+      GLM-5.3-Flash W8A8, the previous defaults (64/32) showed about 2% higher
+      mean TTFT (with only about 1% less fluctuation), about 13% higher TTFT P90
+      and about 30% higher TTFT P99 than the new defaults (16/8), with a
+      comparable number of expert moves in the logs. No configuration changes
+      are required.
+    model: glm-5.3-flash
+    hardware: [A3]
