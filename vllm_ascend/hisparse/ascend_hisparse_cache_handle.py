@@ -82,8 +82,6 @@ class AscendHiSparseCacheHandle:
         assert host is not None
         rows, topk = logical_topk.shape
         group = runtime.index_group
-        if prefetch_followers and getattr(group, "_ascend_pending_follower_rows", None) is not None:
-            raise RuntimeError("HiSparse follower prefetch tail was not released")
         shared_rows = runtime._step_rows(rows)
         shared = group.shared_topk
         physical = shared.physical_topk_indices[shared_rows]
@@ -118,38 +116,17 @@ class AscendHiSparseCacheHandle:
             overlap_plan=plan,
         )
         if prefetch_followers:
-            group.followers[0]._stage_this_layer(shared_rows)
-            if len(group.followers) > 1:
-                group._ascend_pending_follower_rows = shared_rows
+            self._stage_followers(shared_rows)
         return physical, plan, host
 
-    def release_prefetch_tail(self, rows: int) -> None:
-        runtime = self.cache.runtime
-        group = runtime.index_group
-        shared_rows = getattr(group, "_ascend_pending_follower_rows", None)
-        if shared_rows is None:
-            return
-        step = group.leader._swap_step
-        valid_step = (
-            runtime is group.followers[0]
-            and shared_rows == slice(rows * (step - 1), rows * step)
-            and runtime._swap_step + 1 == step
-            and runtime._swap_staged
-            and all(follower._swap_step + 1 == step and not follower._swap_staged for follower in group.followers[1:])
-        )
-        if not valid_step:
-            raise RuntimeError("HiSparse follower prefetch tail has a different decode step")
-        group._ascend_pending_follower_rows = None
-        self._stage_prefetch_tail(shared_rows)
-
-    def _stage_prefetch_tail(self, shared_rows: slice) -> None:
-        # Core's _stage_this_layer waits on compute for every layer. F2 and
-        # later followers share a single dependency, but need distinct events
-        # for Core's wait_for_staged_swap to consume them independently.
+    def _stage_followers(self, shared_rows: slice) -> None:
+        # Match Core's single copy-stream submission for the whole group.
+        # The fused operator handles the leader. Followers still wait on
+        # separate events so each can run as soon as its own rows are ready.
         group = self.cache.runtime.index_group
         group.copy_stream.wait_stream(torch.accelerator.current_stream())
         with group.copy_stream:
-            for follower in group.followers[1:]:
+            for follower in group.followers:
                 follower._swap_rows(shared_rows)
                 if follower._layer_ready_event is None:
                     follower._layer_ready_event = torch.Event()

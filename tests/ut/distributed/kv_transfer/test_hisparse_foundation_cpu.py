@@ -1457,7 +1457,7 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(
             assert packed_query is None
             assert (plan[:, :k] == -1).all() and (plan[:, k:] == 0).all()
         else:
-            assert copies == [11 + step]  # F1 only until its own forward releases F2/F3.
+            assert copies == expected_copies  # All followers before leader attention.
         launches.append(impl.index_group_index)
         return query
 
@@ -1502,10 +1502,9 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(
         assert resolutions == [not short_cache] * (step + 1)
         assert launches == ([] if short_cache else [0, 1, 2, 3])
         assert ready == ([0, 1, 2, 3] if short_cache else [])
-        assert dependencies == ([0] if short_cache else [0, 1])
+        assert dependencies == [0]
         assert len(waits) == len({id(event) for event in waits}) == (4 if short_cache else 3)
         assert copies == expected_copies
-        assert getattr(group, "_ascend_pending_follower_rows", None) is None
 
 
 def test_c8_overlap_routes_mixed_decode_prefix_then_pure_decode(prefill_mask_builder, monkeypatch):

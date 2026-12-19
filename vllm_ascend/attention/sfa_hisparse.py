@@ -508,12 +508,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
                         and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
                     )
                 self.index_group._ascend_c8_decode = use_overlap
-        elif self.index_group_index == 1 and attn_metadata is not None:
-            overlap = self.ascend_hisparse_cache_handle
-            if overlap is not None and self.index_group._ascend_c8_decode:
-                # The owner layer has finished submitting its attention, MoE
-                # and collectives. Prefetch the tail during this layer's work.
-                overlap.release_prefetch_tail(attn_metadata.num_decode_tokens)
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
