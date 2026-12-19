@@ -10,7 +10,9 @@ speculative drafter needs: graph-keyed tiling buffers that
 so the speculator can skip its eager draft metadata rebuild in FULL graph
 mode. The parent module imports the ``flash_attn_npu_3`` extension at module
 level, and this module chain loads only in workers that select this backend.
-Verify-side FIA is implemented in attention_v1.
+The verify side also runs FA3 here: the target's self-attention selects
+this backend too and masks tree verification with ``fa3_custom_mask``
+instead of the V1 attention path.
 """
 
 import torch
@@ -26,19 +28,42 @@ from vllm_ascend.attention.flash_attention_v3 import (
     AscendFlashAttentionMetadataBuilder,
     _get_window_size,
 )
+from vllm_ascend.attention.tree_attention.common_tree import (
+    _tree_spec_mask_caps,
+    align_up,
+    dummy_tree_visibility,
+    need_dummy_tree_visibility_for_capture,
+    seq_lens_are_tree_query,
+)
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
 
+def _is_draft_loader() -> bool:
+    """The loader tag distinguishes draft attention from target verification."""
+    from vllm.compilation import backends
+
+    return backends.model_tag == "dflash_head"
+
+
 class AscendTreeDraftFA3AttentionBackend(AscendFlashAttentionBackend):
-    """The stock FA3 backend serving the DFlash2 tree draft."""
+    """The stock FA3 backend serving the DFlash2 draft and the tree target.
+
+    The platform seam resolves this one class for both models; the loader
+    tag picks the pair: the draft keeps its graph-buffer tiling builder,
+    the target gets the verify pair that attaches the FA3 custom mask.
+    """
 
     @staticmethod
     def get_impl_cls() -> type["AscendTreeDraftFA3AttentionImpl"]:
-        return AscendTreeDraftFA3AttentionImpl
+        return AscendTreeDraftFA3AttentionImpl if _is_draft_loader() else AscendTreeVerifyFA3AttentionImpl
 
     @staticmethod
     def get_builder_cls() -> type["AscendTreeDraftFA3AttentionMetadataBuilder"]:
-        return AscendTreeDraftFA3AttentionMetadataBuilder
+        return (
+            AscendTreeDraftFA3AttentionMetadataBuilder
+            if _is_draft_loader()
+            else AscendTreeVerifyFA3AttentionMetadataBuilder
+        )
 
 
 class AscendTreeDraftFA3AttentionMetadata(AscendFlashAttentionMetadata):
@@ -218,3 +243,141 @@ class AscendTreeDraftFA3AttentionImpl(AscendFlashAttentionImpl):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         logger.info_once("Using Ascend FA3 for the MegaTree draft.", scope="process")
+
+
+class _FA3VerifyMaskStore:
+    """Persistent flat int8 mask; graph replay reuses the recorded address."""
+
+    flat: torch.Tensor | None = None
+
+
+_FA3_VERIFY_MASK_STORE = _FA3VerifyMaskStore()
+
+
+class AscendTreeVerifyFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBuilder):
+    """Stock FA3 builder plus the flat int8 tree mask for verification steps.
+
+    The stock build computes the AICPU tiling and the graph-stable buffers
+    unchanged. This subclass attaches the FA3 custom mask: one flat
+    ``[total_q, kv]`` int8 blocked mask (1 = blocked) per step, written
+    into a persistent buffer so FULL-graph replay keeps reading the
+    captured address, and clears causality for masked steps (the custom
+    mask is then the final effective mask, which FA3 requires).
+    """
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: AscendCommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> AscendFlashAttentionMetadata:
+        common = common_attn_metadata
+        tree_mask = self._fa3_verify_mask(common)
+        if tree_mask is not None:
+            common = common.replace(causal=False)
+        metadata = super().build(common_prefix_len, common, fast_build)
+        if tree_mask is not None:
+            metadata.fa3_tree_mask = tree_mask
+        return metadata
+
+    def _fa3_verify_mask(self, common: AscendCommonAttentionMetadata) -> torch.Tensor | None:
+        """Build the flat custom mask for one step, or None for stock steps."""
+        num_decode = common.num_reqs
+        if num_decode <= 0:
+            return None
+        visibility = common.tree_visibility
+        if visibility is None:
+            # Target FULL capture runs on a dummy batch; identity visibility
+            # keeps the captured tree_fwd launch well-formed. Per-replay
+            # builds refill the same storage with the real tree.
+            if not common.for_cudagraph_capture:
+                return None
+            if not (
+                need_dummy_tree_visibility_for_capture()
+                and seq_lens_are_tree_query(common.seq_lens, num_decode)
+            ):
+                return None
+            visibility = dummy_tree_visibility(num_decode, self.device)
+        num_tree_reqs = min(num_decode, visibility.shape[0], common.seq_lens.shape[0])
+        if num_tree_reqs <= 0:
+            return None
+        query_len = 1 + visibility.shape[-1]
+        caps = _tree_spec_mask_caps()
+        if caps is not None:
+            query_len = max(query_len, caps[1])
+            alloc_rows = max(num_decode, caps[0]) * query_len
+            alloc_kv = caps[2]
+        else:
+            alloc_rows = num_decode * query_len
+            alloc_kv = align_up(int(common.seq_lens[:num_tree_reqs].max()), 128)
+        store = _FA3_VERIFY_MASK_STORE
+        if store.flat is None or store.flat.shape[0] < alloc_rows or store.flat.shape[1] < alloc_kv:
+            store.flat = torch.full((alloc_rows, alloc_kv), 1, dtype=torch.int8, device=self.device)
+        flat = store.flat
+        # Padding rows (and any request past the visibility table) stay fully
+        # blocked; live requests are refilled below on the same storage.
+        flat.fill_(1)
+        qsl_cpu = common.query_start_loc_cpu
+        seq_lens = common.seq_lens
+        counts = qsl_cpu[1 : num_tree_reqs + 1] - qsl_cpu[:num_tree_reqs]
+        roots = (seq_lens[:num_tree_reqs] - counts.to(seq_lens.device)).to(torch.int32)
+        # Per-request kernel invocations keep query_start_loc alignment for
+        # truncated verification rows; the kernel values are bit-identical to
+        # the V1 attention mask's (committed KV visible, draft by visibility).
+        from vllm_ascend.ops.triton.spec_decode.tree.input_prep import fill_tree_attention_mask_triton
+
+        for b in range(num_tree_reqs):
+            start = int(qsl_cpu[b])
+            cnt = int(qsl_cpu[b + 1]) - start
+            if cnt <= 0:
+                continue
+            block = flat[start : start + cnt].view(1, 1, cnt, flat.shape[1])
+            fill_tree_attention_mask_triton(block, visibility[b : b + 1], roots[b : b + 1])
+        active = max(
+            1,
+            min(
+                num_decode,
+                int(torch.searchsorted(qsl_cpu[: num_decode + 1], common.num_actual_tokens)),
+            ),
+        )
+        return flat[: int(qsl_cpu[active])]
+
+
+class AscendTreeVerifyFA3AttentionImpl(AscendFlashAttentionImpl):
+    """The stock FA3 impl; verification wraps the call in the tree mask.
+
+    Masked steps carry ``fa3_tree_mask`` on the metadata with causality
+    cleared, so the stock call already passes ``causal=False`` and no
+    window; this override only enters the ``fa3_custom_mask`` context
+    around it. Everything else (KV write, HND view, tiling) is the
+    parent's.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        logger.info_once("Using Ascend FA3 with the tree custom mask for the MegaTree target.", scope="process")
+
+    def forward(
+        self,
+        layer,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: AscendFlashAttentionMetadata | None,
+        output: torch.Tensor | None = None,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        tree_mask = getattr(attn_metadata, "fa3_tree_mask", None) if attn_metadata is not None else None
+        if tree_mask is None:
+            return super().forward(
+                layer, query, key, value, kv_cache, attn_metadata, output, output_scale, output_block_scale
+            )
+        # Loaded lazily: only workers that selected this backend import it.
+        from flash_attn_npu_3 import fa3_custom_mask
+
+        with fa3_custom_mask(tree_mask):
+            return super().forward(
+                layer, query, key, value, kv_cache, attn_metadata, output, output_scale, output_block_scale
+            )
