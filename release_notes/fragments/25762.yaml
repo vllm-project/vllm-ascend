@@ -1,0 +1,7 @@
+pr: 25762
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a reshape error and incorrect weight dimensions when manually
+      reloading MXFP8 linear layers with an odd number of scales or padded
+      tensor-parallel shards.
