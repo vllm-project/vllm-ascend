@@ -127,6 +127,7 @@ def gather_ssm_states(
     has_initial_state: torch.Tensor,
     *,
     output_dtype: torch.dtype | None = None,
+    workspace: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Gather selected rows from a state cache with a padded batch stride.
 
@@ -142,11 +143,18 @@ def gather_ssm_states(
     """
     _validate_gather_inputs(state, indices, has_initial_state)
 
-    output = torch.empty(
-        (indices.numel(), *state.shape[1:]),
-        dtype=state.dtype if output_dtype is None else output_dtype,
-        device=state.device,
-    )
+    shape = (indices.numel(), *state.shape[1:])
+    dtype = state.dtype if output_dtype is None else output_dtype
+    if (
+        workspace is not None
+        and workspace.shape == shape
+        and workspace.dtype == dtype
+        and workspace.device == state.device
+        and workspace.is_contiguous()
+    ):
+        output = workspace
+    else:
+        output = torch.empty(shape, dtype=dtype, device=state.device)
     if indices.numel() == 0:
         return output
 
