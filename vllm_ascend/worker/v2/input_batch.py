@@ -81,8 +81,9 @@ class AscendInputBuffers(InputBuffers):
         # define seq_lens_np for easier calculation with numpy.
         self.seq_lens_np: np.ndarray = self.seq_lens_cpu.numpy()
 
-        # Logical (request count, token count), scoped to PIECEWISE dummy execution.
-        # None keeps the default layout for other dummy/capture paths.
+        # Logical (request count, token count), scoped to PIECEWISE and NONE (eager)
+        # token-only padded dummy execution. None keeps the default layout for other
+        # dummy/capture paths.
         self.dummy_batch_shape: tuple[int, int] | None = None
 
 
@@ -118,7 +119,7 @@ class AscendInputBatch(InputBatch):
         # preserves logical query lengths separately from graph padding.
         num_tokens_after_padding = num_tokens
         if input_buffers.dummy_batch_shape is not None:
-            # PIECEWISE pads model inputs without adding scheduled queries.
+            # PIECEWISE and eager SP/shared-expert-DP pad model inputs without adding scheduled queries.
             num_reqs, num_tokens = input_buffers.dummy_batch_shape
             assert num_tokens <= num_tokens_after_padding
         input_batch = InputBatch.make_dummy(

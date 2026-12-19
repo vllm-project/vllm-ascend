@@ -2350,6 +2350,7 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
             dcp_local_seq_lens=dcp_local_seq_lens,
             positions=torch.arange(8, dtype=torch.int32),
             attn_state=None,
+            is_dummy=False,
         )
         metadata = model_state.prepare_attn(
             input_batch=input_batch,

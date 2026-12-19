@@ -843,7 +843,12 @@ class NPUModelRunner(GPUModelRunner):
             try:
                 if dummy_buffers is not None:
                     # Nested dummy forwards outside this path must not inherit a logical shape.
-                    if self.pcp_manager is None and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
+                    # Both PIECEWISE and NONE (eager, e.g. FlashComm1 / shared-expert DP)
+                    # can pad tokens without adding scheduled queries.
+                    if self.pcp_manager is None and self.compilation_config.cudagraph_mode in (
+                        CUDAGraphMode.PIECEWISE,
+                        CUDAGraphMode.NONE,
+                    ):
                         dummy_buffers.dummy_batch_shape = (
                             len(scheduler_output.num_scheduled_tokens),
                             scheduler_output.total_num_scheduled_tokens,
