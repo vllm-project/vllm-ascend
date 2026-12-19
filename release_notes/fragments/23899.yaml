@@ -1,0 +1,10 @@
+pr: 23899
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an AscendStore request with load_async=true whose KV load failed
+      being reloaded and failing again on every engine step under
+      kv_load_failure_policy='recompute' instead of being recomputed locally,
+      when the failed load left the request without a valid cached prefix (a
+      batch that failed as a whole, an unreadable first block, or a receive
+      thread that had died).
