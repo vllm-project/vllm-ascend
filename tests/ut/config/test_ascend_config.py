@@ -1385,6 +1385,13 @@ class TestSparseKVOffloadConfig(TestBase):
 
 
 class TestSchedulerConfig(TestBase):
+    def test_enable_pp_boundary_overlap_is_opt_in_and_strict(self):
+        self.assertFalse(SchedulerConfig.from_additional_config({}).enable_pp_boundary_overlap)
+        enabled = SchedulerConfig.from_additional_config({"scheduler_config": {"enable_pp_boundary_overlap": True}})
+        self.assertTrue(enabled.enable_pp_boundary_overlap)
+        with self.assertRaises(ValidationError):
+            SchedulerConfig.from_additional_config({"scheduler_config": {"enable_pp_boundary_overlap": "false"}})
+
     def test_defaults(self):
         config = SchedulerConfig.from_additional_config({})
 

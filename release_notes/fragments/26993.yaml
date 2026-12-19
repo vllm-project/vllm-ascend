@@ -1,0 +1,4 @@
+pr: 26993
+entries:
+  - category: performance
+    text: Users serving Qwen3.5 MoE on Ascend with pipeline parallelism can opt in to persistent activation slots and communication overlap by setting scheduler_config.enable_pp_boundary_overlap to true in additional_config.

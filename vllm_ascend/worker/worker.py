@@ -119,6 +119,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.distributed.pp_boundary import PPBoundaryTransport
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -551,6 +552,9 @@ class NPUWorker(GPUWorker):
         self._refresh_after_weight_update()
 
     def shutdown(self) -> None:
+        if (transport := getattr(self, "_pp_boundary", None)) is not None:
+            transport.close()
+            self._pp_boundary = None
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
@@ -745,6 +749,16 @@ class NPUWorker(GPUWorker):
         # in ray scenario. see https://github.com/vllm-project/vllm/pull/26845
         # for more details
         self.device = self._init_device()
+        self._pp_boundary: PPBoundaryTransport | None = None
+        if get_ascend_config().scheduler_config.enable_pp_boundary_overlap is True and get_pp_group().world_size > 1:
+            with set_current_vllm_config(self.vllm_config):
+                self._pp_boundary = PPBoundaryTransport(get_pp_group())
+            logger.info(
+                "PP persistent overlap batches=%d in_flight_tokens=%d max_num_seqs=%d",
+                self.vllm_config.max_concurrent_batches,
+                self.vllm_config.max_in_flight_tokens,
+                self.vllm_config.scheduler_config.max_num_seqs,
+            )
         compilation = get_ascend_config().ascend_compilation_config
         static_kernel_compilation = "disabled"
         if compilation.enable_static_kernel:
@@ -1049,6 +1063,7 @@ class NPUWorker(GPUWorker):
                 handle.wait()
             self._pp_send_work = []
 
+        transport = getattr(self, "_pp_boundary", None)
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and not get_pp_group().is_first_rank:
@@ -1056,9 +1071,12 @@ class NPUWorker(GPUWorker):
                 all_gather_group = None
             else:
                 all_gather_group = get_tp_group()
-            tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-                all_gather_group=all_gather_group
-            )
+            if transport is not None:
+                tensor_dict, comm_handles, comm_postprocess = transport.recv(all_gather_group)
+            else:
+                tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
+                    all_gather_group=all_gather_group
+                )
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
@@ -1082,10 +1100,14 @@ class NPUWorker(GPUWorker):
             all_gather_group = None
         else:
             all_gather_group = get_tp_group()
-        self._pp_send_work = get_pp_group().isend_tensor_dict(
-            output.tensors,
-            all_gather_group=all_gather_group,
-        )
+        if transport is not None:
+            if forward_pass:
+                transport.send(output.tensors, all_gather_group, len(scheduler_output.num_scheduled_tokens))
+        else:
+            self._pp_send_work = get_pp_group().isend_tensor_dict(
+                output.tensors,
+                all_gather_group=all_gather_group,
+            )
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.
@@ -1129,6 +1151,9 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
+
+        if (transport := getattr(self, "_pp_boundary", None)) is not None:
+            transport.reserve(self.model_runner.get_model(), self.vllm_config, self.device)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
