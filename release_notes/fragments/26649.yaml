@@ -1,8 +1,0 @@
-pr: 26649
-entries:
-  - category: documentation
-    text: >-
-      Added a Hy4 Flash recipe for Ascend 950DT with W4A8 colocated DP8
-      serving and a two-host W4A4 Prefill DP4 / W4A8 Decode DP8 deployment.
-      Both use expert parallelism and a 1,048,576-token context limit.
-      The PD guide includes MindIE Motor Coordinator routing.
