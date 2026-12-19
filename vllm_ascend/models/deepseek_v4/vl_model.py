@@ -59,6 +59,8 @@ class AscendDeepseekV4ForConditionalGeneration(
     """DeepSeek-V4 vision entry point using the Ascend text backbone."""
 
     requires_raw_input_tokens = True
+    mm_prefix_clamp_sliding_window = True
+    mm_prefix_span_leading_pad_modulus = 4
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
