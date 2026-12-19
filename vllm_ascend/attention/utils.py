@@ -49,6 +49,24 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
+@torch.no_grad()
+def store_fused_projection(impl: MLAAttentionImpl, name: str, value: torch.Tensor, *, preserve_storage: bool) -> None:
+    """Keep an existing graph input at its captured address when reprocessing weights."""
+    previous = getattr(impl, name, None)
+    if previous is None or not preserve_storage:
+        setattr(impl, name, value)
+        return
+    if (
+        previous.shape != value.shape
+        or previous.stride() != value.stride()
+        or previous.dtype != value.dtype
+        or previous.device != value.device
+        or (value.device.type == "npu" and torch_npu.get_npu_format(previous) != torch_npu.get_npu_format(value))
+    ):
+        raise RuntimeError(f"{type(impl).__name__}: graph-bound projection {name} changed layout during weight reload")
+    previous.copy_(value)
+
+
 def apply_prefill_as_decode_mask(
     is_prefilling: np.ndarray | torch.Tensor,
     prefill_runs_as_decode: np.ndarray | torch.Tensor | None = None,
