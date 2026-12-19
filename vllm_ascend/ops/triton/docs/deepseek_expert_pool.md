@@ -1,5 +1,8 @@
 # DeepSeek expert-pool routing
 
+This page covers DSpark routing with expert weight offload. For weights that
+stay on the NPUs, see [resident expert pooling](center_expert_pool.md).
+
 ## Description
 
 - **Function**: `route_experts` builds a batch-wide expert candidate pool and

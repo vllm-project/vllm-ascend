@@ -114,6 +114,21 @@ def test_invalid_metadata_is_rejected_before_scratch_mutation(kernels, name, val
         kernel.__getitem__.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "result",
+    [
+        torch.zeros(256, 2, dtype=torch.int32)[:, 0],
+        torch.zeros(256, dtype=torch.int64),
+        torch.zeros(255, dtype=torch.int32),
+        torch.empty(256, device="meta", dtype=torch.int32),
+    ],
+)
+def test_reduced_votes_are_checked_before_selection(kernels, result):
+    with pytest.raises(ValueError, match="reduce_votes"):
+        op.route_experts(**make_inputs(), reduce_votes=lambda _: result)
+    kernels[1].__getitem__.assert_not_called()
+
+
 def test_empty_batch_returns_empty_outputs_without_launch_or_scratch_mutation(kernels):
     inputs = make_inputs(rows=0)
     weights, ids = op.route_experts(**inputs)
