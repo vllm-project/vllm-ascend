@@ -33,11 +33,11 @@ variants:
     install:
       pip: false
       docker:
-        command: docker pull quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler
-        note: Use the dedicated Hy4 Flash image with matching prepared weights.
+        command: docker pull quay.io/ascend/vllm-ascend:nightly-main-a5
+        note: Use the nightly A5 image with matching prepared weights.
     hardware_overrides:
       ascend_950dt:
-        docker_image: quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler
+        docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_ipc: host
         docker_ub: true
         docker_serve_command: vllm serve
