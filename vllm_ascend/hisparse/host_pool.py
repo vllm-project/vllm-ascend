@@ -318,26 +318,6 @@ def uses_hisparse_memfabric_store(transfer: KVTransferConfig | None) -> bool:
     )
 
 
-def aligned_device_blocks(config, alignment: int, *, explicit: bool) -> int:
-    """Keep the complete registration envelope inside the original device slab."""
-    count = config.num_blocks
-    sizes = {t.size for t in config.kv_cache_tensors if not t.host_resident}
-    if not sizes:
-        return count
-    if len(sizes) != 1 or count <= 0:
-        raise ValueError("HiSparse MemFabric Store requires a single nonempty device slab")
-    size = sizes.pop()
-    if size <= 0 or size % count:
-        raise ValueError("Invalid HiSparse device slab geometry")
-    # A multiple of this many blocks ends on a registration page. Core
-    # already reserves the leading alignment gap for the shared slab.
-    step = alignment // math.gcd(size // count, alignment)
-    aligned = count - count % step
-    if not aligned or (explicit and aligned != count):
-        raise ValueError(f"HiSparse MemFabric Store requires a positive multiple of {step} device blocks")
-    return aligned
-
-
 def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
     if transfer is None or transfer.kv_connector != "MultiConnector":
         return False
