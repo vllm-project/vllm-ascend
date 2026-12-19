@@ -34,7 +34,7 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import AclnnCacheConfig, KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     is_pooled_pcp_producer,
@@ -946,7 +946,7 @@ class NPUPlatform(Platform):
 
         # 10.Set pytorch NPU allocator env and CANN host ACLNN OpExecCache limit (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
-        _set_aclnn_cache_limit_env(vllm_config, ascend_config=ascend_config)
+        _set_aclnn_cache_limit_env(vllm_config)
 
         # Resolve any model-owned transfer view before scheduler and worker configs diverge.
         if vllm_config.kv_transfer_config is not None:
@@ -2176,152 +2176,223 @@ def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
 
 # CANN libnnopbase.so OpExecCacheManager defaults ACLNN_CACHE_LIMIT to 10,000
 # and rejects new entries without eviction once its primary Map-1 cache reaches
-# the limit.  The cache is process-local host metadata.  A pure Decode worker
-# benefits from retaining the raw layer/bucket sizing, while Prefill and mixed
-# workers see open-ended dynamic shapes and need a conservative starting point.
+# the limit.  Because the cache is process-local host metadata, we:
+# 1. Leave pure Prefill (kv_producer) and non-decode multimodal workloads at
+#    CANN's 10,000 default to avoid open-ended dynamic-shape host RSS growth.
+# 2. Auto-size pure Decode (kv_consumer) and standard/mixed text LLM serving
+#    from PP-sharded local layers and capture buckets, bounded above by both
+#    a container/host RAM budget per local worker and a hard cap of 500,000.
+# 3. Never lower ACLNN_CACHE_LIMIT below CANN's 10,000 default, and always
+#    preserve any non-empty user-supplied ACLNN_CACHE_LIMIT verbatim.
 _CANN_ACLNN_CACHE_DEFAULT = 10_000
 _CANN_ACLNN_CACHE_HARD_MAX = 500_000
 _ACLNN_ENTRIES_PER_LAYER_PER_SHAPE = 16
 _ACLNN_EAGER_SHAPE_HEADROOM = 256
+# Conservative upper bound per Map-1 entry (~19-25 KiB/entry observed in CANN
+# 9.3.0 native RSS telemetry) and max share of host/container RAM across all
+# local workers combined.
+_ACLNN_ESTIMATED_ENTRY_BYTES = 32 * 1024
+_ACLNN_HOST_RAM_FRACTION = 0.02
+_CGROUP_V2_MEMORY_MAX_PATH = "/sys/fs/cgroup/memory.max"
+_CGROUP_V1_MEMORY_LIMIT_PATH = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+_CGROUP_UNLIMITED_SENTINEL_BYTES = 1 << 50
+
+
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _aclnn_cache_role(vllm_config: VllmConfig) -> str:
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
-    role = getattr(kv_transfer_config, "kv_role", None)
-    if role in ("kv_consumer", "kv_producer", "kv_both"):
-        return role
+    if kv_transfer_config is None:
+        return "mixed"
     if getattr(kv_transfer_config, "kv_connector", None) == "MultiConnector":
         extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
         connectors = extra_config.get("connectors", []) if isinstance(extra_config, dict) else []
         roles = {connector.get("kv_role") for connector in connectors if isinstance(connector, dict)}
         if len(roles) == 1 and roles <= {"kv_consumer", "kv_producer", "kv_both"}:
             return str(roles.pop())
+        return "mixed"
+    role = getattr(kv_transfer_config, "kv_role", None)
+    if role in ("kv_consumer", "kv_producer", "kv_both"):
+        return role
     return "mixed"
 
 
-def _aclnn_cache_world_size(vllm_config: VllmConfig) -> int:
+def _is_multimodal_model(model_config: Any) -> bool:
+    """Return True for multimodal models whose non-decode steps see dynamic media shapes."""
+    if model_config is None:
+        return False
+    # ModelConfig.is_multimodal_model is a bool property (multimodal_config is not None).
+    is_mm = getattr(model_config, "is_multimodal_model", None)
+    if isinstance(is_mm, bool):
+        return is_mm
+    hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None or not hasattr(hf_config, "__dict__"):
+        return False
+    return vars(hf_config).get("vision_config") is not None
+
+
+def _aclnn_cache_local_workers(vllm_config: VllmConfig) -> int:
+    """Return the number of worker processes sharing this host's RAM."""
     parallel_config = getattr(vllm_config, "parallel_config", None)
-    world_size = getattr(parallel_config, "world_size", None)
-    if isinstance(world_size, int) and world_size > 0:
-        return world_size
+    if parallel_config is None:
+        return 1
 
-    world_size = 1
-    for name in ("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size"):
-        value = getattr(parallel_config, name, 1) if parallel_config is not None else 1
-        if isinstance(value, int) and value > 0:
-            world_size *= value
-    return world_size
+    backend = getattr(parallel_config, "distributed_executor_backend", None)
+    nnodes_raw = getattr(parallel_config, "nnodes", 1)
+    nnodes = nnodes_raw if _is_positive_int(nnodes_raw) else 1
 
+    dp_size_raw = getattr(parallel_config, "data_parallel_size", 1)
+    dp_size = dp_size_raw if _is_positive_int(dp_size_raw) else 1
 
-def _aclnn_cache_config(vllm_config: VllmConfig) -> AclnnCacheConfig:
-    additional_config = getattr(vllm_config, "additional_config", None) or {}
-    raw_config = additional_config.get("aclnn_cache_config", {})
-    if isinstance(raw_config, AclnnCacheConfig):
-        return raw_config
-    if not isinstance(raw_config, dict):
-        raise ValueError("additional_config.aclnn_cache_config must be a dict")
-    return AclnnCacheConfig(**raw_config)
-
-
-def _aclnn_cache_budget_entries(
-    cache_config: AclnnCacheConfig,
-    *,
-    host_ram_bytes: int | None,
-    world_size: int,
-) -> int | None:
-    if cache_config.host_memory_budget_bytes is not None:
-        budget_bytes = cache_config.host_memory_budget_bytes
+    dp_local_raw = getattr(parallel_config, "data_parallel_size_local", None)
+    if _is_positive_int(dp_local_raw):
+        dp_local = dp_local_raw
     else:
-        if host_ram_bytes is None:
-            try:
-                host_ram_bytes = int(psutil.virtual_memory().total)
-            except (AttributeError, OSError, TypeError, ValueError):
-                return None
-        budget_bytes = int(host_ram_bytes * cache_config.host_memory_budget_fraction / max(world_size, 1))
-    return max(1, budget_bytes // cache_config.estimated_entry_bytes)
+        # data_parallel_size_local == 0 (external DP sentinel) or absent on
+        # lightweight test stubs: distribute DP evenly across nodes.
+        dp_local = max(1, dp_size // nnodes)
+
+    world_size = getattr(parallel_config, "world_size", None)
+    if backend == "external_launcher" and _is_positive_int(world_size):
+        # Under external_launcher, ParallelConfig.world_size already multiplies
+        # by data_parallel_size; do not double-count DP.
+        return max(1, world_size // nnodes)
+
+    try:
+        local_world_size = getattr(parallel_config, "local_world_size", None)
+    except (ValueError, ZeroDivisionError):
+        local_world_size = None
+
+    if _is_positive_int(local_world_size):
+        if backend == "external_launcher":
+            return local_world_size
+        return local_world_size * dp_local
+
+    dp_node_groups = max(1, dp_size // dp_local)
+    nnodes_within_dp = max(1, nnodes // dp_node_groups)
+    if _is_positive_int(world_size):
+        return max(1, world_size // nnodes_within_dp) * dp_local
+
+    workers = 1
+    for name in (
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+    ):
+        value = getattr(parallel_config, name, 1)
+        if _is_positive_int(value):
+            workers *= value
+    return max(1, workers // nnodes_within_dp) * dp_local
+
+
+def _read_cgroup_memory_limit_bytes() -> int | None:
+    """Read container cgroup memory limit (v2 then v1), if finite."""
+    for path in (_CGROUP_V2_MEMORY_MAX_PATH, _CGROUP_V1_MEMORY_LIMIT_PATH):
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = f.read().strip()
+        except OSError:
+            continue
+        if not raw or raw == "max":
+            continue
+        try:
+            limit = int(raw)
+        except ValueError:
+            continue
+        if limit > 0:
+            return limit
+    return None
+
+
+def _get_host_memory_limit_bytes() -> int | None:
+    """Return the effective host/container RAM limit in bytes."""
+    host_total: int | None = None
+    try:
+        total = int(psutil.virtual_memory().total)
+        if total > 0:
+            host_total = total
+    except (AttributeError, OSError, TypeError, ValueError):
+        host_total = None
+
+    cgroup_limit = _read_cgroup_memory_limit_bytes()
+    if cgroup_limit is not None and host_total is not None:
+        return min(cgroup_limit, host_total)
+    if cgroup_limit is not None:
+        return cgroup_limit if cgroup_limit < _CGROUP_UNLIMITED_SENTINEL_BYTES else None
+    return host_total
 
 
 def _compute_aclnn_cache_limit(
     vllm_config: VllmConfig,
     *,
     host_ram_bytes: int | None = None,
-    world_size: int | None = None,
-    cache_config: AclnnCacheConfig | None = None,
 ) -> int:
-    cache_config = cache_config or _aclnn_cache_config(vllm_config)
     role = _aclnn_cache_role(vllm_config)
+    if role == "kv_producer":
+        return _CANN_ACLNN_CACHE_DEFAULT
+
     model_config = getattr(vllm_config, "model_config", None)
+    if role != "kv_consumer" and _is_multimodal_model(model_config):
+        return _CANN_ACLNN_CACHE_DEFAULT
+
     hf_text_config = (
         getattr(model_config, "hf_text_config", None) or getattr(model_config, "hf_config", None)
         if model_config is not None
         else None
     )
-    num_layers = 32
-    if hf_text_config is not None:
-        num_layers = int(getattr(hf_text_config, "num_hidden_layers", 32) or 32)
+    raw_layers = getattr(hf_text_config, "num_hidden_layers", None) if hf_text_config is not None else None
+    num_layers = raw_layers if _is_positive_int(raw_layers) else 32
+
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    pp_raw = getattr(parallel_config, "pipeline_parallel_size", 1) if parallel_config is not None else 1
+    pp_size = pp_raw if _is_positive_int(pp_raw) else 1
+    local_num_layers = math.ceil(num_layers / pp_size)
 
     spec_config = getattr(vllm_config, "speculative_config", None)
     draft_mc = getattr(spec_config, "draft_model_config", None) if spec_config is not None else None
     if draft_mc is not None:
         draft_hf = getattr(draft_mc, "hf_text_config", None) or getattr(draft_mc, "hf_config", None)
-        if draft_hf is not None:
-            num_layers += int(getattr(draft_hf, "num_hidden_layers", 2) or 2)
-        else:
-            num_layers += 2
+        draft_raw = getattr(draft_hf, "num_hidden_layers", None) if draft_hf is not None else None
+        local_num_layers += draft_raw if _is_positive_int(draft_raw) else 2
 
     comp_config = getattr(vllm_config, "compilation_config", None)
     capture_sizes = getattr(comp_config, "cudagraph_capture_sizes", None) if comp_config is not None else None
-    num_capture_shapes = len(capture_sizes) if capture_sizes else 0
+    num_capture_shapes = len(capture_sizes) if isinstance(capture_sizes, (list, tuple, set, range)) else 0
     if draft_mc is not None and num_capture_shapes > 0:
         # Draft models capture an additional bucket set alongside the target backbone.
         num_capture_shapes *= 2
 
     sched_config = getattr(vllm_config, "scheduler_config", None)
-    max_batched = 0
-    if sched_config is not None:
-        max_batched = int(getattr(sched_config, "max_num_batched_tokens", 0) or 0)
+    max_batched_raw = getattr(sched_config, "max_num_batched_tokens", None) if sched_config is not None else None
+    max_batched = max_batched_raw if _is_positive_int(max_batched_raw) else 0
     eager_headroom = min(max_batched, _ACLNN_EAGER_SHAPE_HEADROOM) if max_batched > 0 else _ACLNN_EAGER_SHAPE_HEADROOM
 
-    estimated = (num_capture_shapes + eager_headroom) * num_layers * _ACLNN_ENTRIES_PER_LAYER_PER_SHAPE
-    raw_limit = max(_CANN_ACLNN_CACHE_DEFAULT, min(estimated, _CANN_ACLNN_CACHE_HARD_MAX))
-    if role == "kv_consumer":
-        target_limit = raw_limit
-    else:
-        target_limit = cache_config.conservative_limit
+    estimated = (num_capture_shapes + eager_headroom) * local_num_layers * _ACLNN_ENTRIES_PER_LAYER_PER_SHAPE
 
-    worker_count = world_size or _aclnn_cache_world_size(vllm_config)
-    budget_entries = _aclnn_cache_budget_entries(cache_config, host_ram_bytes=host_ram_bytes, world_size=worker_count)
-    if budget_entries is not None:
-        target_limit = min(target_limit, budget_entries)
-    return max(1, min(target_limit, _CANN_ACLNN_CACHE_HARD_MAX))
+    upper_cap = _CANN_ACLNN_CACHE_HARD_MAX
+    effective_ram = host_ram_bytes if _is_positive_int(host_ram_bytes) else _get_host_memory_limit_bytes()
+    if effective_ram is not None:
+        local_workers = _aclnn_cache_local_workers(vllm_config)
+        per_worker_budget_bytes = int(effective_ram * _ACLNN_HOST_RAM_FRACTION / local_workers)
+        ram_budget_entries = max(
+            _CANN_ACLNN_CACHE_DEFAULT,
+            per_worker_budget_bytes // _ACLNN_ESTIMATED_ENTRY_BYTES,
+        )
+        upper_cap = min(upper_cap, ram_budget_entries)
+
+    return max(_CANN_ACLNN_CACHE_DEFAULT, min(estimated, upper_cap))
 
 
-def _set_aclnn_cache_limit_env(
-    vllm_config: VllmConfig,
-    *,
-    ascend_config=None,
-    host_ram_bytes: int | None = None,
-    world_size: int | None = None,
-) -> None:
+def _set_aclnn_cache_limit_env(vllm_config: VllmConfig) -> None:
     existing = envs_ascend.ACLNN_CACHE_LIMIT
     if existing is not None and existing.strip() != "":
         return
-    cache_config = getattr(ascend_config, "aclnn_cache_config", None)
-    if not isinstance(cache_config, AclnnCacheConfig):
-        cache_config = None
-    limit = _compute_aclnn_cache_limit(
-        vllm_config,
-        host_ram_bytes=host_ram_bytes,
-        world_size=world_size,
-        cache_config=cache_config,
-    )
-    if limit != _CANN_ACLNN_CACHE_DEFAULT:
+    limit = _compute_aclnn_cache_limit(vllm_config)
+    if limit > _CANN_ACLNN_CACHE_DEFAULT:
         os.environ["ACLNN_CACHE_LIMIT"] = str(limit)
-        logger.info(
-            "Set ACLNN_CACHE_LIMIT=%d for %s role (host budget is process-local).",
-            limit,
-            _aclnn_cache_role(vllm_config),
-        )
+        logger.info("Set ACLNN_CACHE_LIMIT=%d", limit)
 
 
 def _disable_expandable_segments() -> None:

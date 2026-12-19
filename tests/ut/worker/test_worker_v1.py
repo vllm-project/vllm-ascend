@@ -348,10 +348,8 @@ class TestNPUWorker(TestBase):
     @patch("vllm_ascend.worker.worker.init_ascend_config")
     @patch("vllm_ascend.worker.worker.check_ascend_device_type")
     @patch("vllm_ascend.worker.worker.TorchNPUProfilerWrapper")
-    @patch("vllm_ascend.platform._set_aclnn_cache_limit_env")
     def test_init_npu_worker_cache_dtype(
         self,
-        mock_set_limit,
         mock_profiler_wrapper,
         mock_check_ascend_device_type,
         mock_init_ascend_config,
@@ -370,9 +368,6 @@ class TestNPUWorker(TestBase):
             (None, {"fp16": torch.float16}, torch.float16, False),
             ("float32", {"float32": torch.float32}, torch.float32, True),
         )
-        events = []
-        mock_set_limit.side_effect = lambda *args, **kwargs: events.append("set_limit")
-        mock_register_ascend_customop.side_effect = lambda *args, **kwargs: events.append("register_customop")
         for cache_dtype, dtype_map, expected_dtype, enable_sleep_mode in cases:
             with self.subTest(cache_dtype=cache_dtype):
                 # Reset decorator-level mocks per case: subTest iterations
@@ -386,10 +381,8 @@ class TestNPUWorker(TestBase):
                     mock_register_atb_extensions,
                     mock_ops,
                     mock_adapt_patch,
-                    mock_set_limit,
                 ):
                     mocked.reset_mock()
-                events.clear()
                 # configure_ascend_file_logging() creates directories under
                 # str(ascend_log_path); a fresh mock keeps that path unique
                 # across cases instead of colliding with the previous one.
@@ -423,25 +416,9 @@ class TestNPUWorker(TestBase):
                 mock_register_atb_extensions.assert_called_once()
                 mock_register_ascend_customop.assert_called_once()
                 mock_init_ascend_config.assert_called_once_with(self.vllm_config_mock)
-                mock_set_limit.assert_called_once()
-                self.assertLess(events.index("set_limit"), events.index("register_customop"))
                 mock_check_ascend_device_type.assert_called_once()
                 # Profiler is lazily initialized - not created during __init__ (RFC #6954)
                 mock_profiler_wrapper.assert_not_called()
-
-    @patch("vllm_ascend.platform._set_aclnn_cache_limit_env")
-    @patch("vllm_ascend.worker.worker.init_ascend_config")
-    def test_worker_cache_policy_bootstrap_hook(self, mock_init_config, mock_set_limit):
-        """Ray/external workers set ACLNN policy through the pre-op bootstrap hook."""
-        from vllm_ascend.worker.worker import _initialize_aclnn_cache_limit
-
-        ascend_config = MagicMock()
-        mock_init_config.return_value = ascend_config
-        result = _initialize_aclnn_cache_limit(self.vllm_config_mock)
-
-        self.assertIs(result, ascend_config)
-        mock_init_config.assert_called_once_with(self.vllm_config_mock)
-        mock_set_limit.assert_called_once_with(self.vllm_config_mock, ascend_config=ascend_config)
 
     @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
     @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", side_effect=[(100, 200), (150, 200)])

@@ -82,7 +82,7 @@ from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-e
 
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import AscendConfig, KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
@@ -201,15 +201,6 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             gpu_worker.HAS_TRITON = has_triton
 
 
-def _initialize_aclnn_cache_limit(vllm_config: VllmConfig) -> AscendConfig:
-    """Set the ACLNN policy before worker-side custom-op registration."""
-    ascend_config = init_ascend_config(vllm_config)
-    from vllm_ascend.platform import _set_aclnn_cache_limit_env
-
-    _set_aclnn_cache_limit_env(vllm_config, ascend_config=ascend_config)
-    return ascend_config
-
-
 def _min_free_bytes_across_ranks(free_bytes: int) -> int:
     """Return the smallest warmup memory budget among the ranks running the batch.
 
@@ -273,11 +264,6 @@ class NPUWorker(GPUWorker):
 
         adapt_patch()
 
-        # Driver-side config validation normally sets the process environment
-        # before workers start.  Ray and external-launcher workers can start in
-        # a fresh process, so repeat the pure policy before registering any
-        # custom op that could create an ACLNN executor.
-        ascend_config = _initialize_aclnn_cache_limit(vllm_config)
         # Register ops when worker init.
         from vllm_ascend import ops
 
@@ -286,6 +272,7 @@ class NPUWorker(GPUWorker):
             _register_atb_extensions()
         register_ascend_customop(vllm_config)
         # init ascend config and soc version
+        ascend_config = init_ascend_config(vllm_config)
         from vllm_ascend.logger import configure_ascend_file_logging
 
         configure_ascend_file_logging(ascend_config.ascend_log_path)

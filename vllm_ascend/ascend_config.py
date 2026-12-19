@@ -165,21 +165,6 @@ class KVPPConfig:
             raise ValueError("KVPP currently supports only non-hybrid MLA models.")
 
 
-@config(config=ConfigDict(frozen=True, extra="forbid"))
-class AclnnCacheConfig:
-    """Bounds for the process-local CANN ACLNN OpExecCache estimate.
-
-    ``conservative_limit`` is a workload-tunable starting point for prefill and
-    mixed-role workers.  The default comes from the 2,048-entry production
-    observation in PR #23763.  It is not a hardware-independent guarantee.
-    """
-
-    conservative_limit: int = Field(default=2048, gt=0)
-    host_memory_budget_bytes: int | None = Field(default=None, gt=0)
-    host_memory_budget_fraction: float = Field(default=0.01, gt=0.0, le=1.0, allow_inf_nan=False)
-    estimated_entry_bytes: int = Field(default=2048, gt=0)
-
-
 @config
 class AscendCompilationConfig:
     """Configuration for controlling the behavior of Ascend graph optimization.
@@ -807,12 +792,6 @@ class AscendConfig:
                 },
                 "decoder_append_prefill_enable": false
             },
-            "aclnn_cache_config": {
-                "conservative_limit": 2048,
-                "host_memory_budget_bytes": null,
-                "host_memory_budget_fraction": 0.01,
-                "estimated_entry_bytes": 2048
-            },
             "sparse_kv_offload_config": {
                 "enabled": false,
                 "topk_buffer_size": -1,
@@ -922,7 +901,6 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
-    aclnn_cache_config: AclnnCacheConfig = dataclasses.field(default_factory=AclnnCacheConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
