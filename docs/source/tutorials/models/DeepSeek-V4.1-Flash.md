@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash-1017
+# DeepSeek-V4.1-Flash
 
 ## 1 Introduction
 
