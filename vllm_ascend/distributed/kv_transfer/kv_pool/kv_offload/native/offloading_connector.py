@@ -111,6 +111,8 @@ def _coalesce_interleaved_split_cache(
     """
     if not parts or len(parts) != len(part_block_bytes):
         return None
+    if num_blocks <= 0:
+        return None
     if any(part.ndim < 1 for part in parts):
         return None
     first = parts[0]
@@ -120,12 +122,6 @@ def _coalesce_interleaved_split_cache(
         for part in parts
     ):
         return None
-    for part in parts:
-        expected_stride = 1
-        for size, stride in zip(reversed(part.shape[1:]), reversed(part.stride()[1:])):
-            if size > 1 and stride != expected_stride:
-                return None
-            expected_stride *= size
     slot_bytes = sum(part_block_bytes)
     if slot_bytes <= 0 or unpadded_page_size_bytes % slot_bytes:
         return None
@@ -136,6 +132,8 @@ def _coalesce_interleaved_split_cache(
         if part.stride(0) * part.element_size() != slot_bytes:
             return None
         if part.shape[0] < num_blocks * kernel_blocks_per_page:
+            return None
+        if not part[0].is_contiguous():
             return None
     base_ptr = min(part.data_ptr() for part in parts)
     ranges = sorted(
