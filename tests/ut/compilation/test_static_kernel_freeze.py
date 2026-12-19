@@ -160,3 +160,22 @@ def test_late_compile_and_late_registration_stay_disarmed_until_reset():
     sk.reset_static_kernel_compilation_state()
     assert sk.is_static_kernel_compilation_frozen() is False
 
+
+def test_freeze_tracks_non_weakrefable_slotted_graph_and_clears_registry():
+    class _SlottedGraph:
+        __slots__ = ("run_kernel",)
+
+        def __init__(self, run_kernel):
+            self.run_kernel = run_kernel
+
+    kernel, cfg, _, compiled = _make_codegen_kernel([4, 8])
+    slotted = _SlottedGraph(kernel)
+    sk.register_static_kernel_compiled_graph(slotted)
+
+    assert sk.freeze_static_kernel_compilation() == 1
+    assert cfg["static_kernel_compile"] is False
+    assert sk._tracked_compiled_graphs == {}
+    assert kernel(4) == 4
+    assert compiled == []
+
+

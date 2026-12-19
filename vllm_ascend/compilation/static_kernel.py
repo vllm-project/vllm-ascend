@@ -5,7 +5,6 @@ import atexit
 import logging
 import os
 import signal
-import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -29,7 +28,7 @@ STATIC_KERNEL_BLACKLIST = (
     "PoolKeyIndexer",  # glm5.3-flash
 )
 
-_tracked_compiled_graphs: weakref.WeakSet[Any] = weakref.WeakSet()
+_tracked_compiled_graphs: dict[int, Any] = {}
 _static_kernel_compilation_frozen: bool = False
 
 
@@ -68,31 +67,41 @@ def _disarm_callable_globals(fn: Any) -> bool:
     disarmed = _disarm_config_dict(fn_globals.get("compile_configs"))
     acl_graph = fn_globals.get("acl_graph")
     if acl_graph is not None:
-        disarmed = _disarm_config_dict(getattr(acl_graph, "_config", None)) or disarmed
-        disarmed = _disarm_config_dict(getattr(acl_graph, "config", None)) or disarmed
+        if _disarm_config_dict(getattr(acl_graph, "_config", None)):
+            disarmed = True
+        if _disarm_config_dict(getattr(acl_graph, "config", None)):
+            disarmed = True
     return disarmed
 
 
 def _disarm_static_kernel_graph(graph: Any) -> bool:
     disarmed = _disarm_callable_globals(graph)
-    disarmed = _disarm_compiler_config(getattr(graph, "_config", None)) or disarmed
-    disarmed = _disarm_compiler_config(getattr(graph, "config", None)) or disarmed
+    if _disarm_compiler_config(getattr(graph, "_config", None)):
+        disarmed = True
+    if _disarm_compiler_config(getattr(graph, "config", None)):
+        disarmed = True
 
     for attr in ("run_kernel", "runner", "execution_kernel"):
         child = getattr(graph, attr, None)
         if child is None or child is graph:
             continue
-        disarmed = _disarm_callable_globals(child) or disarmed
-        disarmed = _disarm_compiler_config(getattr(child, "_config", None)) or disarmed
-        disarmed = _disarm_compiler_config(getattr(child, "config", None)) or disarmed
+        if _disarm_callable_globals(child):
+            disarmed = True
+        if _disarm_compiler_config(getattr(child, "_config", None)):
+            disarmed = True
+        if _disarm_compiler_config(getattr(child, "config", None)):
+            disarmed = True
         exec_kernel = getattr(child, "execution_kernel", None)
         if exec_kernel is not None and exec_kernel is not child:
-            disarmed = _disarm_callable_globals(exec_kernel) or disarmed
+            if _disarm_callable_globals(exec_kernel):
+                disarmed = True
         for mgr_attr in ("_aclgraph_manager", "graph"):
             mgr = getattr(child, mgr_attr, None)
             if mgr is not None and mgr is not child:
-                disarmed = _disarm_config_dict(getattr(mgr, "_config", None)) or disarmed
-                disarmed = _disarm_config_dict(getattr(mgr, "config", None)) or disarmed
+                if _disarm_config_dict(getattr(mgr, "_config", None)):
+                    disarmed = True
+                if _disarm_config_dict(getattr(mgr, "config", None)):
+                    disarmed = True
     return disarmed
 
 
@@ -108,10 +117,7 @@ def register_static_kernel_compiled_graph(graph: Any) -> None:
     if _static_kernel_compilation_frozen:
         _disarm_static_kernel_graph(graph)
         return
-    try:
-        _tracked_compiled_graphs.add(graph)
-    except TypeError:
-        logger.debug("Compiled graph %r is not weak-referenceable; skipping freeze tracking.", type(graph))
+    _tracked_compiled_graphs[id(graph)] = graph
 
 
 def freeze_static_kernel_compilation() -> int:
@@ -128,9 +134,10 @@ def freeze_static_kernel_compilation() -> int:
     global _static_kernel_compilation_frozen
     _static_kernel_compilation_frozen = True
     disarmed = 0
-    for graph in list(_tracked_compiled_graphs):
+    for graph in list(_tracked_compiled_graphs.values()):
         if _disarm_static_kernel_graph(graph):
             disarmed += 1
+    _tracked_compiled_graphs.clear()
     logger.info("Frozen npugraph_ex static kernel compilation after graph capture (%d graph(s) disarmed).", disarmed)
     return disarmed
 
