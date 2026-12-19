@@ -17,6 +17,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.models.step5.model as step5_model
+import vllm_ascend.models.step5.sparse_attention as sparse
 from vllm_ascend.models.step5.model import (
     AscendStep5Attention,
     AscendStep5DSAAttention,
@@ -516,3 +517,65 @@ def test_update_physical_experts_metadata_updates_moe_layers():
         assert moe.n_local_physical_experts == 16
         assert moe.n_redundant_experts == 4
         moe.experts.update_expert_map.assert_called_once_with()
+
+
+def _gbsa_builder(monkeypatch):
+    builder = object.__new__(sparse.AscendStep5DSAMetadataBuilder)
+    builder.reorder_batch_threshold = 3
+    builder.query_start_loc_int64_buffer = torch.empty(8, dtype=torch.int64)
+    builder.context_len_buffer = torch.empty(8, dtype=torch.int32)
+    builder.gbsa_meta_buffers = {}
+    builder.gbsa_num_heads = 8
+    builder.gbsa_num_kv_groups = 1
+    builder.gbsa_head_size = 128
+    builder.gbsa_region_size = 16
+    builder.gbsa_topk = 4
+    builder.gbsa_block_size = 128
+
+    def schedule(counts, **kwargs):
+        lengths = kwargs["seqused_kv"]
+        assert counts.shape[1] == len(lengths) * kwargs["max_query_len"]
+        assert len(kwargs["cu_seqlens_q"]) == len(lengths) + 1
+        return lengths.clone()
+
+    monkeypatch.setattr(sparse, "gbsa_sparse_attention_metadata", schedule)
+    return builder
+
+
+def _gbsa_batch(widths, lengths, live_tokens):
+    starts = torch.tensor([0, *widths], dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    return SimpleNamespace(
+        num_reqs=len(widths),
+        num_actual_tokens=live_tokens,
+        num_input_tokens=sum(widths),
+        max_query_len=max(widths),
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        seq_lens=torch.tensor(lengths, dtype=torch.int32),
+        block_table_tensor=torch.zeros((len(widths), 2), dtype=torch.int32),
+        slot_mapping=torch.arange(sum(widths)),
+    )
+
+
+@pytest.mark.parametrize("width", [1, 3])
+def test_step5_gbsa_refreshes_captured_rows_with_padding(monkeypatch, width):
+    builder = _gbsa_builder(monkeypatch)
+    batch = _gbsa_batch([width] * 4, [8, 9, 10, 11], 4 * width)
+    builder.build(0, batch)
+    assert not builder.gbsa_meta_buffers
+    captured = builder.build_for_cudagraph_capture(batch).decode.gbsa_metadata
+
+    replay = builder.build(0, _gbsa_batch([width] * 4, [17, 18, 19, 0], 3 * width))
+    assert replay.num_decodes == 3
+    assert replay.decode.gbsa_metadata.data_ptr() == captured.data_ptr()
+    assert captured.tolist() == [17, 18, 19, 0]
+
+
+def test_step5_gbsa_mixed_batch_excludes_prefill_rows(monkeypatch):
+    builder = _gbsa_builder(monkeypatch)
+    monkeypatch.setattr(sparse, "gbsa_prefill_metadata", MagicMock())
+    captured = builder.build_for_cudagraph_capture(_gbsa_batch([3] * 4, [8] * 4, 12))
+    mixed = builder.build(0, _gbsa_batch([3, 3, 6], [12, 13, 15], 12))
+    assert mixed.decode.gbsa_metadata.tolist() == [12, 13]
+    assert mixed.num_prefills == 1
+    assert captured.decode.gbsa_metadata.tolist() == [8] * 4
