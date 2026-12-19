@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16, INT8 and MXFP8 PLE tables in CANN-registered host memory."""
 
+from __future__ import annotations
+
 import ctypes
 import hashlib
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 
@@ -17,6 +21,7 @@ from vllm.distributed import get_engram_dp_group, get_etp_group, get_tp_group
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import logger
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLEPinnedHostEmbedding
+from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
 
 from vllm_ascend.models.deepseek_v41.engram.npu import (
     CHUNK_ROWS,
@@ -214,9 +219,41 @@ def _fetch_ple_rows(reader, ids, output, vocab_start, vocab_end):
     reader._last_use.record(torch.npu.current_stream())
 
 
+@contextmanager
+def prefetch_ple(
+    owner,
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+) -> Iterator[None]:
+    """Scope a local UVA read to one backbone call, including failed forwards."""
+    table = owner.ngram_embedding
+    ids = ple_ngram_ids(
+        input_ids=input_ids.reshape(-1),
+        query_start_loc=query_start_loc,
+        ngram_context=ngram_context,
+        layer_multipliers=owner.layer_multipliers,
+        ngram_heads_vocab_sizes=owner.ngram_heads_vocab_sizes,
+        ngram_heads_offsets=owner.ngram_heads_offsets,
+        eos_token_id=owner.eos_token_id,
+        heads_per_ngram=owner.heads_per_ngram,
+    )
+    try:
+        table.start_prefetch(ids)
+        yield
+    finally:
+        # A skipped layer or an exception must not leak rows into the next step.
+        table.discard_prefetch()
+
+
 @Qwen4ExpPLEPinnedHostEmbedding.register_oot
 class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
+    # The AMD backbone uses the synchronous embedding entry point. Only the
+    # Ascend backbone schedules the side stream for eligible host tables.
     supports_prefetch = False
+    _lookup_stream: torch.npu.Stream | None = None
+    _pending: torch.Tensor | None = None
+    _pending_ids: torch.Tensor | None = None
 
     def __init__(self, *args, **kwargs):
         self._host_table: HostUvaBuffer | SharedUvaBuffer | None = None
@@ -437,12 +474,39 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             raise RuntimeError(f"PLE shared weight loading failed: {errors}")
 
     def start_prefetch(self, ngram_ids: torch.Tensor) -> None:
-        raise NotImplementedError("PLE asynchronous prefetch is not enabled")
+        if self._lookup_stream is None:
+            if torch.npu.is_current_stream_capturing():
+                return
+            self._lookup_stream = torch.npu.Stream(device=ngram_ids.device)
+        # Allocate on the consumer stream. The producer reads the IDs only
+        # until the join, so retain them across the intervening decoder layers.
+        self._pending = torch.empty(
+            (*ngram_ids.shape, self.embedding_dim), dtype=torch.bfloat16, device=ngram_ids.device
+        )
+        self._pending_ids = ngram_ids
+        self._lookup_stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(self._lookup_stream):
+            self._lookup(ngram_ids, output=self._pending)
+
+    def discard_prefetch(self) -> None:
+        if self._pending is not None:
+            torch.npu.current_stream().wait_stream(self._lookup_stream)
+            self._pending = None
+            self._pending_ids = None
 
     def finalize_prefetch(self, total_tokens: int) -> torch.Tensor:
-        raise NotImplementedError("PLE asynchronous prefetch is not enabled")
+        embeddings = self._pending
+        self.discard_prefetch()
+        if embeddings is None or embeddings.shape[0] != total_tokens:
+            raise RuntimeError("No matching PLE prefetch for this step")
+        # Keep all collectives in the original order on the consumer stream.
+        return self._reduce_etp_embeddings(embeddings) if self.reduce_results else embeddings
 
     def forward(self, ngram_ids: torch.Tensor) -> torch.Tensor:
+        if self._pending is not None:
+            if self._pending.shape[:-1] == ngram_ids.shape:
+                return self.finalize_prefetch(ngram_ids.shape[0])
+            self.discard_prefetch()
         return self.sync_lookup(ngram_ids)
 
     def _lookup(self, input_ids: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:

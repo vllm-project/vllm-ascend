@@ -15,6 +15,7 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -52,7 +53,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
-from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
+from .ple_embedding import AscendPLEHostEmbedding, ExternalPLEWeightsMixin, prefetch_ple, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
 
 if TYPE_CHECKING:
@@ -173,6 +174,21 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
+        # Bound the extra live storage to one downstream PLE per PP stage.
+        # Cross-DP ETP needs a collective before lookup. Keep its ordering,
+        # as well as PCP, remote preparation and concurrent microbatch paths.
+        self._ple_prefetch_index: int | None = None
+        if not use_pcp and not parallel.use_ubatching:
+            for index in range(self.start_layer + 1, self.end_layer):
+                owner = getattr(getattr(self.layers[index], "ple", None), "ple_embedding", None)
+                table = getattr(owner, "ngram_embedding", None)
+                if (
+                    isinstance(table, AscendPLEHostEmbedding)
+                    and table._shared is None
+                    and table.etp_data_parallel_size == 1
+                ):
+                    self._ple_prefetch_index = index
+                    break
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
         # instead of slicing/copying it again in every CausalConv1d call.
@@ -248,24 +264,39 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers:
-            # Upstream does not expose completed decoder-layer HC states. Only
-            # DFlash2 uses the local loop that captures and returns them.
-            output = self._forward_with_dflash2_aux(
-                input_ids,
-                positions,
-                intermediate_tensors=intermediate_tensors,
-                inputs_embeds=inputs_embeds,
-                **kwargs,
-            )
-        else:
-            output = super().forward(
-                input_ids,
-                positions,
-                intermediate_tensors=intermediate_tensors,
-                inputs_embeds=inputs_embeds,
-                **kwargs,
-            )
+        query_start_loc = kwargs.get("query_start_loc")
+        ngram_context = kwargs.get("ngram_context")
+        # A compiled graph must not depend on a Python pending-buffer flag.
+        index = self._ple_prefetch_index
+        prefetch = (
+            prefetch_ple(self.layers[index].ple.ple_embedding, input_ids, query_start_loc, ngram_context)
+            if index is not None
+            and not torch.compiler.is_compiling()
+            and input_ids is not None
+            and input_ids.numel() > 0
+            and isinstance(query_start_loc, torch.Tensor)
+            and isinstance(ngram_context, torch.Tensor)
+            else nullcontext()
+        )
+        with prefetch:
+            if self.aux_hidden_state_layers:
+                # Upstream does not expose completed decoder-layer HC states. Only
+                # DFlash2 uses the local loop that captures and returns them.
+                output = self._forward_with_dflash2_aux(
+                    input_ids,
+                    positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **kwargs,
+                )
+            else:
+                output = super().forward(
+                    input_ids,
+                    positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **kwargs,
+                )
 
         if not pp_group.is_last_rank and self.use_hc_sequence_parallel:
             assert isinstance(output, IntermediateTensors)
