@@ -15,7 +15,11 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from __future__ import annotations
+
 import importlib.util
+import logging
+import os
 import sys
 from types import ModuleType
 
@@ -69,9 +73,36 @@ def _ensure_global_patch():
     _GLOBAL_PATCH_APPLIED = True
 
 
+_REQUIRED_GENERAL_PLUGINS = ("ascend_model",)
+
+
+def _warn_incomplete_vllm_plugins(env_value: str | None = None) -> list[str]:
+    """Warn when VLLM_PLUGINS enables 'ascend' while omitting Ascend general plugins."""
+    raw = os.environ.get("VLLM_PLUGINS") if env_value is None else env_value
+    if raw is None:
+        return []
+    # Match vLLM's exact plugin-name parsing (envs.VLLM_PLUGINS splits on ","
+    # without stripping whitespace, so "ascend, ascend_model" skips ascend_model).
+    allowed = set(raw.split(","))
+    if "ascend" not in allowed:
+        return []
+    missing = [name for name in _REQUIRED_GENERAL_PLUGINS if name not in allowed]
+    if missing:
+        logging.getLogger("vllm_ascend").warning(
+            "VLLM_PLUGINS=%r selects the 'ascend' platform plugin but omits required "
+            "vllm.general_plugins %s. Ascend-registered model architectures and global "
+            "patches will not be loaded, which can cause unsupported-architecture errors "
+            "or fallback to unpatched CUDA model classes. Unset VLLM_PLUGINS or include "
+            "'ascend_model,ascend_kv_connector,ascend_model_loader,ascend_service_profiling'.",
+            raw,
+            missing,
+        )
+    return missing
+
+
 def register():
     """Register the NPU platform."""
-
+    _warn_incomplete_vllm_plugins()
     return "vllm_ascend.platform.NPUPlatform"
 
 
