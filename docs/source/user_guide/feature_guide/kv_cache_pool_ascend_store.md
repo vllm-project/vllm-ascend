@@ -839,6 +839,12 @@ Use `mmc-local-standalone.conf` for the provider in Step 6. Restart the affected
 
 ##### mmc-meta.conf
 
+For multi-node deployments, we recommend a low-latency host network with a link speed **greater than 50 Gbit/s** on each node. This is a performance recommendation. Slower links can still work, but delays in frequent metadata lookups can reduce inference throughput.
+
+Run `ip -br addr` in the MetaService container to identify the IP address of the high-speed interface. Set `ock.mmc.meta_service_url` in `mmc-meta.conf` and every node's `mmc-local.conf` to the same TCP endpoint. Verify that all nodes can reach it over the intended network. The `ock.mmc.local_service.protocol` setting controls KV data transfers separately.
+
+On each host, run `ethtool <physical-interface>` (replace `<physical-interface>` with the interface name). For a VLAN, check the parent interface. For example, `Speed: 100000Mb/s` indicates a 100 Gbit/s link. Compare lookup latency and inference throughput under the same workload when changing interfaces.
+
 ```ini
 ock.mmc.meta_service_url = tcp://<meta_service_ip>:5000
 ock.mmc.meta_service.config_store_url = tcp://<meta_service_ip>:6000
