@@ -7,7 +7,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.request import RequestStatus
+from vllm.sampling_params import SamplingParams
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
@@ -622,43 +623,31 @@ def test_long_prompt_digest_matches_canonical_cbor(length, edge):
 
 @pytest.mark.parametrize("length", [1, 4, 5, 8, 9])
 def test_stateful_prefill_reuses_complete_chain_hashes(length, monkeypatch):
-    from hashlib import sha256
-
+    from vllm.utils.hashing import sha256
     from vllm.v1.core import kv_cache_utils
 
     monkeypatch.setattr(kv_cache_utils, "NONE_HASH", b"test-empty-prefix", raising=False)
 
-    def hash_items(items):
-        return sha256(repr(items).encode()).digest()
-
     size = 4
-    hasher = kv_cache_utils.get_request_block_hasher(size, hash_items)
+    hasher = kv_cache_utils.get_request_block_hasher(size, sha256)
     tokens = list(range(length))
-    all_tokens = tokens.copy()
-    req = request(
-        tokens.copy(),
-        num_prompt_tokens=length,
-        _all_token_ids=all_tokens,
-        all_token_ids=all_tokens,
-        num_tokens=length,
-        block_hashes=[],
-        update_block_hashes=MagicMock(),
-        _prompt_embeds_per_block_hashes={},
-        max_tokens=32,
+    counted_hasher = MagicMock(wraps=hasher)
+    req = Request(
+        request_id="r",
+        prompt_token_ids=tokens.copy(),
+        sampling_params=SamplingParams(max_tokens=32),
+        pooling_params=None,
+        block_hasher=counted_hasher,
     )
-    req.block_hashes.extend(hasher(req))
+    req.kv_transfer_params = {"do_remote_decode": True}
+    counted_hasher.reset_mock()
     scheduler = PoolPDScheduler(MagicMock(), need_truncate=True, request_hash_block_size=size)
-    # The real Request derives num_tokens from the mutable token list.
-    req.num_tokens = max(1, length - 1)
     scheduler.on_new_request(req)
     scheduler.on_new_request(req)
-    req.update_block_hashes.assert_not_called()
-    full_recompute = request(
-        req.prompt_token_ids,
-        _all_token_ids=req.prompt_token_ids,
-        num_tokens=req.num_tokens,
-        block_hashes=[],
-    )
+    counted_hasher.assert_not_called()
+    expected = tokens[: max(1, length - 1)]
+    assert req.prompt_token_ids == expected
+    full_recompute = request(expected, _all_token_ids=expected, num_tokens=len(expected), block_hashes=[])
     assert req.block_hashes == hasher(full_recompute)
 
 
