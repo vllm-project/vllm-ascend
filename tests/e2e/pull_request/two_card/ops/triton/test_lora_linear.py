@@ -216,3 +216,49 @@ def test_lora_linear_triton_accuracy(
     del x, packed_a, packed_b, b_slices, y_initial, y
     gc.collect()
     torch.npu.empty_cache()
+
+
+# Small-token cases where the Triton kernels and the BF16 fallback agree bit for
+# bit. Larger token counts can still differ by a single ULP because torch.matmul
+# and tl.dot accumulate in a different order.
+EXACT_TOKEN_CASES = [
+    pytest.param(1, "o_proj", id="decode-1"),
+    pytest.param(8, "qkv_proj", id="decode-8"),
+    pytest.param(8, "qkvz_proj", id="decode-8-qkvz"),
+]
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("slice_rank", [8, 16, 32, 64])
+@pytest.mark.parametrize("scale", [1.0, 1.5])
+@pytest.mark.parametrize("token_count,projection_name", EXACT_TOKEN_CASES)
+@torch.inference_mode()
+def test_lora_linear_triton_matches_bf16_fallback(
+    slice_rank: int,
+    scale: float,
+    token_count: int,
+    projection_name: str,
+) -> None:
+    torch.manual_seed(123)
+    hidden_size, output_slices = PROJECTION_SHAPES[projection_name]
+    x = torch.randn(token_count, hidden_size, dtype=torch.bfloat16, device="npu")
+    packed_a, b_slices, packed_b, b_transposed = _make_packed_weights(slice_rank, hidden_size, output_slices)
+    y_initial = torch.randn(token_count, sum(output_slices), dtype=torch.bfloat16, device="npu")
+    adapter_mask = (torch.arange(_LORA_TRITON_MAX_TOKENS, device="npu") % 3 != 1).to(torch.bfloat16)
+    y = y_initial.clone()
+    _launch_lora_kernels(x, packed_a, packed_b, y, adapter_mask, output_slices, slice_rank, scale, b_transposed)
+    torch.npu.synchronize()
+
+    # Reference: the BF16 arithmetic of the eager fallback (_lora_linear_matmul).
+    shrink = torch.matmul(x, packed_a.transpose(0, 1)).mul_(adapter_mask[:token_count].unsqueeze(1))
+    if scale != 1.0:
+        shrink.mul_(scale)
+    b = packed_b.transpose(0, 1) if b_transposed else packed_b
+    expected = y_initial + torch.matmul(shrink, b)
+    torch.testing.assert_close(y, expected, rtol=0, atol=0)
+
+    del x, packed_a, packed_b, b_slices, y_initial, y, expected
+    gc.collect()
+    torch.npu.empty_cache()
