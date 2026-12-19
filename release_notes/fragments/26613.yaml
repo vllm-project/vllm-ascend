@@ -1,0 +1,19 @@
+pr: 26613
+entries:
+  - category: bugfix
+    text: >-
+      With `--pipeline-parallel-size` greater than 1, Ascend now reports
+      missing or unexpected intermediate tensors, mismatched dtypes or shapes,
+      and incorrect token counts before copying. This prevents silent casts,
+      broadcasting and reuse of stale tokens. Tensor-parallel ranks also
+      exchange tensors in a consistent order so that different key insertion
+      orders cannot mix activations.
+  - category: bugfix
+    text: >-
+      Fixed silent FP32-to-BF16 residual precision truncation across
+      pipeline-parallel stage boundaries for Step 5 models when
+      `fp32_residual_connection` is enabled. Compared with a BF16 receive
+      buffer, each worker after the first pipeline stage uses two additional
+      bytes per hidden element (128 MiB for 16,384 tokens and a hidden size
+      of 4,096).
+    model: Step-5-Preview
