@@ -213,6 +213,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --max-num-batched-tokens 4096 \
         --enable-expert-parallel \
         --trust-remote-code \
+        --dtype bfloat16 \
         --kv-cache-dtype fp8 \
         --attention_config.indexer_kv_dtype fp8 \
         --gpu-memory-utilization 0.85 \
@@ -303,6 +304,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --max-num-batched-tokens 4096 \
         --enable-expert-parallel \
         --trust-remote-code \
+        --dtype bfloat16 \
         --kv-cache-dtype fp8 \
         --attention_config.indexer_kv_dtype fp8 \
         --gpu-memory-utilization 0.85 \
@@ -374,7 +376,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 
     **Coordinator**
 
-    PD disaggregation uses the MindIE Motor coordinator to route requests across the Prefill and Decode DP groups. Install the coordinator as described in [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md). Save the following as `run_coordinator.sh`:
+    PD disaggregation uses the MindIE Motor coordinator to route requests across the Prefill and Decode DP groups. The `mindie-motor-coord` package, which provides `python3 -m coord`, is installed as a vllm-ascend dependency; verify it with `python3 -m coord --help`. See [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md) for the deployment overview. Save the following as `run_coordinator.sh`:
 
     ```bash
     #!/usr/bin/env bash
