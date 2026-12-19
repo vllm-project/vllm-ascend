@@ -3,9 +3,7 @@
 
 """Test packaged operator dispatcher contracts without the DSL compiler."""
 
-import sys
-from types import ModuleType
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -114,37 +112,64 @@ def test_attention_meta_outputs(return_lse):
     assert output.device.type == lse.device.type == "meta"
 
 
-@pytest.mark.parametrize("capturing", [False, True])
 @pytest.mark.parametrize("return_lse", [False, True])
-def test_attention_retires_eager_dsl_stream_uses(monkeypatch, capturing, return_lse):
+def test_attention_dispatches_to_cann_quant_mode4(monkeypatch, return_lse):
     calls = Mock()
-    calls.is_capturing.return_value = capturing
-    stream = calls.current_stream.return_value
-    npu_utils = ModuleType("torch_npu.npu.utils")
-    monkeypatch.setattr(npu_utils, "_erase_stream", calls.erase_stream, raising=False)
-    monkeypatch.setitem(sys.modules, npu_utils.__name__, npu_utils)
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", calls.is_capturing)
-    monkeypatch.setattr(torch.npu, "current_stream", calls.current_stream)
-    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (calls.attention, None))
-    q = torch.empty((7, 64, 512), dtype=torch.bfloat16)
-    kv = torch.empty((3, 128, 1, 584), dtype=torch.uint8)
+    output = torch.empty((7, 64, 512), dtype=torch.bfloat16, device="meta")
+    lse = torch.empty(
+        (1, 7, 64) if return_lse else (0,), dtype=torch.float32, device="meta"
+    )
+    calls.return_value = (output, lse)
+    monkeypatch.setattr(ops, "_get_cann_mqsmla_op", lambda: calls)
 
-    out, lse = ops._mixed_quant_sparse_flash_mla_impl(q, ori_kv=kv, quant_mode=0, return_softmax_lse=return_lse)
+    q = torch.empty((7, 64, 512), dtype=torch.bfloat16, device="meta")
+    kv = torch.empty((3, 128, 1, 544), dtype=torch.uint8, device="meta")
 
-    assert calls.attention.call_args.args[0] is q
-    assert calls.attention.call_args.kwargs["out"] is out
-    assert calls.attention.call_args.kwargs["lse"] is lse
-    assert lse.shape == ((1, 7, 64) if return_lse else (0,))
-    submitted = calls.attention.call_args
-    expected = [call.attention(*submitted.args, **submitted.kwargs), call.is_capturing()]
-    if not capturing:
-        expected.extend(
-            [
-                call.current_stream(q.device),
-                call.current_stream().record_event(),
-                call.current_stream().wait_event(stream.record_event.return_value),
-                call.erase_stream(q, stream),
-                call.erase_stream(out, stream),
-            ]
-        )
-    assert calls.mock_calls == expected
+    out, out_lse = ops._mixed_quant_sparse_flash_mla_impl(
+        q,
+        ori_kv=kv,
+        quant_mode=1,
+        return_softmax_lse=return_lse,
+    )
+
+    args, kwargs = calls.call_args
+    assert args[0] is q
+    assert args[1] == 4
+    assert kwargs["ori_kv"] is kv
+    assert kwargs["rope_head_dim"] == 64
+    assert kwargs["layout_q"] == "TND"
+    assert kwargs["layout_kv"] == "PA_BBND"
+    assert kwargs["return_softmax_lse"] is return_lse
+    assert out is output
+    assert out_lse is lse
+
+
+def test_metadata_dispatches_to_cann(monkeypatch):
+    calls = Mock()
+    calls.return_value = torch.empty((1024,), dtype=torch.int32, device="meta")
+    monkeypatch.setattr(ops, "_get_cann_mqsmla_metadata_op", lambda: calls)
+
+    ori = torch.empty((7, 1), dtype=torch.int32, device="meta")
+    cmp = torch.empty((7, 1), dtype=torch.int32, device="meta")
+    out = ops._mixed_quant_sparse_flash_mla_metadata_impl(
+        ori,
+        cmp,
+        num_heads_q=64,
+        num_heads_kv=1,
+        head_dim=512,
+        quant_mode=1,
+        batch_size=4,
+        ori_topk=512,
+        cmp_topk=2048,
+    )
+
+    args, kwargs = calls.call_args
+    assert args == (64, 1, 512, 1)
+    assert kwargs["ori_topk_length"] is ori
+    assert kwargs["cmp_topk_length"] is cmp
+    assert kwargs["batch_size"] == 4
+    assert kwargs["ori_topk"] == 512
+    assert kwargs["cmp_topk"] == 2048
+    assert kwargs["layout_q"] == "TND"
+    assert kwargs["layout_kv"] == "PA_BBND"
+    assert out.shape == (1024,)
