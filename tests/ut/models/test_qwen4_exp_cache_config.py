@@ -9,6 +9,7 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.kv_offload.base import CanonicalKVCaches
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
@@ -16,6 +17,7 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMambaSpec,
     UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
@@ -25,6 +27,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
     _prepare_qsa_composite_groups,
+    _qwen4_offload_bytes_per_block,
     build_qwen4_kv_cache_layout,
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
@@ -445,6 +448,121 @@ def test_runner_materializes_three_recover_views_without_aliasing(monkeypatch, u
         assert torch.count_nonzero(view[0]) == torch.count_nonzero(view[2]) == 0
 
 
+def _register_offload_views(monkeypatch, config, caches):
+    import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
+    from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
+        AscendOffloadingConnectorWorker,
+    )
+
+    worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
+    worker.kv_cache_config = config
+    worker.vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        model_config=SimpleNamespace(use_mla=False),
+    )
+    captured: list[CanonicalKVCaches] = []
+    worker._init_worker = captured.append
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", lambda *args: {})
+    worker.register_kv_caches(caches)
+    assert len(captured) == 1
+    return captured[0]
+
+
+def test_planned_offload_geometry_matches_registered_canonical_views(monkeypatch) -> None:
+    """The planned CPU tier geometry equals the connector's deduplicated views."""
+    groups = _groups()
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(
+                num_gpu_blocks_override=3,
+                prefix_cache_retention_interval=None,
+            )
+        ),
+        groups,
+        10**9,
+    )
+    assert config is not None
+    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    canonical = _register_offload_views(monkeypatch, config, caches)
+    assert config.offload_bytes_per_block == sum(tensor.page_size_bytes for tensor in canonical.tensors)
+    assert config.offload_bytes_per_block == _qwen4_offload_bytes_per_block(layout, groups)
+
+
+def test_padded_qwen4_offload_geometry_matches_registered_canonical_views(monkeypatch) -> None:
+    """Padded production specs must plan the connector's unpadded canonical views.
+
+    ``get_qwen4_exp_kv_cache_groups`` pads the single-tensor QSA compressed cache
+    to the shared hybrid page size. With #24611 applied, the connector registers
+    that cache at ``unpadded_page_size_bytes`` and the planned CPU tier geometry
+    must match it instead of charging the padded page width.
+    """
+    specs = _ungrouped_qwen_specs()
+    original_groups = [KVCacheGroupSpec([name], spec) for name, spec in specs.items()]
+
+    def upstream(config, input_specs):
+        return original_groups
+
+    groups = get_qwen4_exp_kv_cache_groups(object(), specs, upstream)
+    assert groups is not None
+    layer_specs = {}
+    for group in groups:
+        layer_specs.update(get_group_layer_layouts(group))
+    compressed_name = "model.layers.3.self_attn.indexer.compressed_key_cache"
+    compressed_spec = layer_specs[compressed_name]
+    assert isinstance(compressed_spec, MLAAttentionSpec)
+    assert compressed_spec.page_size_padded is not None
+    assert compressed_spec.unpadded_page_size_bytes < compressed_spec.page_size_bytes
+
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(
+                num_gpu_blocks_override=7,
+                prefix_cache_retention_interval=None,
+            ),
+            attention_config=SimpleNamespace(hisparse_config=None),
+        ),
+        groups,
+        10**9,
+    )
+    assert config is not None
+    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    canonical = _register_offload_views(monkeypatch, config, caches)
+    assert config.offload_bytes_per_block == sum(tensor.page_size_bytes for tensor in canonical.tensors)
+    assert config.offload_bytes_per_block == _qwen4_offload_bytes_per_block(layout, groups)
+    assert compressed_spec.unpadded_page_size_bytes in {tensor.page_size_bytes for tensor in canonical.tensors}
+    assert compressed_spec.page_size_bytes not in {tensor.page_size_bytes for tensor in canonical.tensors}
+
+
+def test_reused_gdn_slots_are_charged_once_in_offload_geometry(monkeypatch) -> None:
+    """GDN state groups reuse the same 12 slots; each slot is charged once."""
+    specs = _ungrouped_qwen_specs()
+
+    def upstream(config, input_specs):
+        return [KVCacheGroupSpec([name], spec) for name, spec in input_specs.items()]
+
+    groups = get_qwen4_exp_kv_cache_groups(object(), specs, upstream)
+    assert groups is not None
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(
+                num_gpu_blocks_override=3,
+                prefix_cache_retention_interval=None,
+            ),
+            attention_config=SimpleNamespace(hisparse_config=None),
+        ),
+        groups,
+        10**9,
+    )
+    assert config is not None
+    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    canonical = _register_offload_views(monkeypatch, config, caches)
+    assert config.offload_bytes_per_block == sum(tensor.page_size_bytes for tensor in canonical.tensors)
+    gdn_owners = [owner for owner in layout.owners if owner.role == GDN]
+    assert len(gdn_owners) == 36
+    assert len({owner.slot for owner in gdn_owners}) == 12
+    assert len({owner.group_id for owner in gdn_owners}) == 3
+
+
 @pytest.mark.parametrize("runner_kind", ["v2", "v2_main"])
 @pytest.mark.parametrize("with_kv_transfer", [False, True])
 def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, runner_kind, with_kv_transfer) -> None:
@@ -488,7 +606,7 @@ def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, run
     for layer_name, region_names in expected_regions.items():
         owner = layout.owner(layer_name)
         states = caches[layer_name]
-        assert isinstance(states, list)
+        assert isinstance(states, tuple)
         assert len(states) == len(region_names)
         for state, region_name in zip(
             states,
@@ -889,6 +1007,18 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
         layout.slot_count * layout.slot_backing_size
         + 7 * next(owner.spec.real_page_size_bytes for owner in layout.owners if owner.role == PLE)
     )
+
+    planned = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(
+                num_gpu_blocks_override=7,
+                prefix_cache_retention_interval=None,
+            )
+        ),
+        groups,
+        10**9,
+    )
+    assert planned.offload_bytes_per_block == _qwen4_offload_bytes_per_block(layout, groups)
 
 
 @pytest.mark.parametrize("override", [None, 7])

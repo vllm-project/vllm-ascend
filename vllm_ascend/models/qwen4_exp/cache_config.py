@@ -127,7 +127,7 @@ class Qwen4KVCacheLayout:
         *,
         layerwise_reuse: bool,
         kv_cache_layout: Any = None,
-    ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor | None:
+    ) -> tuple[torch.Tensor, ...] | torch.Tensor | None:
         """Bind model-owned views. Hidden states use the standard worker layout."""
         owner = self.owner(layer_name)
         kv_cache_spec = owner.spec
@@ -192,15 +192,15 @@ class Qwen4KVCacheLayout:
             ).transpose(1, 2)
         if owner.role == PLE:
             assert isinstance(kv_cache_spec, MambaSpec)
-            return [
+            return (
                 make_slab_view(
                     raw_slab,
                     dtype=kv_cache_spec.dtypes[0],
                     num_blocks=self.num_blocks,
                     item_shape=tuple(kv_cache_spec.shapes[0]),
                     storage_offset=0,
-                )
-            ]
+                ),
+            )
         if owner.role == GDN:
             assert isinstance(kv_cache_spec, MambaSpec)
             region_names = ("r1", "r2", "r3")[: len(kv_cache_spec.shapes)]
@@ -209,7 +209,7 @@ class Qwen4KVCacheLayout:
                     f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
                     f"role={owner.role}, shapes={kv_cache_spec.shapes}."
                 )
-            return [
+            return tuple(
                 make_slab_view(
                     raw_slab,
                     dtype=dtype,
@@ -224,7 +224,7 @@ class Qwen4KVCacheLayout:
                     region_names,
                     strict=True,
                 )
-            ]
+            )
         if owner.role == HIDDEN:
             return None
         raise RuntimeError(f"Unsupported Qwen4 hybrid owner {owner}.")
@@ -1061,6 +1061,70 @@ def _private_page_bytes(owner: CacheOwner) -> int:
     return owner.spec.real_page_size_bytes if owner.role == PLE else owner.spec.page_size_bytes
 
 
+def _group_prefix_cacheable(group: KVCacheGroupSpec) -> bool:
+    """Whether a group's layers participate in hash-addressed offloading."""
+    if hasattr(group, "prefix_cacheable"):
+        return bool(group.prefix_cacheable)
+    return all(spec.prefix_cacheable for spec in get_group_layer_layouts(group).values())
+
+
+def _qwen4_offload_bytes_per_block(
+    layout: Qwen4KVCacheLayout,
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> int:
+    """Bytes per block the Ascend offloading connector registers in the CPU tier.
+
+    Mirrors ``AscendOffloadingConnectorWorker.add_view``: only transferable
+    prefix-cacheable groups are registered, and canonical tensors are keyed by
+    their storage offset, block stride and page width so shared QSA/GDN slots
+    and reused state slots are charged once.
+    """
+    widths: dict[tuple[object, ...], int] = {}
+    seen_layers: set[str] = set()
+    for group in kv_cache_groups:
+        if not (group.enable_kv_transfer and _group_prefix_cacheable(group)):
+            continue
+        for layer_name, spec in get_group_layer_layouts(group).items():
+            if layer_name in seen_layers:
+                continue
+            seen_layers.add(layer_name)
+            owner = layout.owner(layer_name)
+            if owner.role in (PLE, HIDDEN):
+                widths.setdefault(("private", layer_name, 0), _private_page_bytes(owner))
+            elif isinstance(spec, AttentionSpec):
+                slot_base, region = layout.owner_region(owner)
+                width = spec.unpadded_page_size_bytes
+                widths.setdefault(
+                    ("slab", slot_base + region.offset, region.block_stride, width),
+                    width,
+                )
+            elif isinstance(spec, MambaSpec):
+                slot_base = owner.slot * layout.slot_backing_size
+                r1 = layout.region("r1")
+                if (
+                    spec.page_size_padded is not None
+                    and len(spec.shapes) == 2
+                    and r1.block_stride == spec.page_size_bytes
+                ):
+                    # Both states share one padded physical page; the connector
+                    # registers the whole padded page as a single byte view.
+                    widths.setdefault(
+                        ("slab", slot_base + r1.offset, r1.block_stride, spec.page_size_bytes),
+                        spec.page_size_bytes,
+                    )
+                    continue
+                for index, region_name in enumerate(("r1", "r2")[: len(spec.shapes)]):
+                    region = layout.region(region_name)
+                    state_bytes = _state_bytes(spec, index)
+                    widths.setdefault(
+                        ("slab", slot_base + region.offset, region.block_stride, state_bytes),
+                        state_bytes,
+                    )
+            else:
+                raise NotImplementedError(f"Unsupported KV cache spec: {type(spec).__name__}")
+    return sum(widths.values())
+
+
 def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     """Return whether HiSparse is enabled for Qwen4Exp (Qwen3.8-Flash-Next)."""
     if vllm_config.attention_config.hisparse_config is None:
@@ -1208,12 +1272,20 @@ def get_qwen4_exp_kv_cache_config(
         for owner in private_owners
     )
 
-    return KVCacheConfig(
+    offload_bytes_per_block: int | None = _qwen4_offload_bytes_per_block(layout, kv_cache_groups)
+    if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
+        # HiSparse offloads a dedicated host-block pool with its own geometry.
+        offload_bytes_per_block = None
+    config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(vllm_config.cache_config.prefix_cache_retention_interval),
     )
+    # Declared by vllm#71334; older vLLM pins predate the field, where the
+    # value stays informational and does not alter runtime sizing.
+    config.offload_bytes_per_block = offload_bytes_per_block
+    return config
 
 
 __all__ = [
