@@ -48,6 +48,12 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.ops.fused_moe.routed_experts_capture import (
+    DeferredRoutingGather,
+    deferred_routing_capture,
+    finalize_deferred_routing_gather,
+    get_routed_experts_capturer,
+)
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -92,6 +98,8 @@ class AscendGraphManagerMixin:
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
+    graphs: dict[BatchExecutionDescriptor, Any]
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -119,6 +127,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
+        self._fullgraph_routing_gathers: dict[BatchExecutionDescriptor, DeferredRoutingGather] = {}
+
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        self._fullgraph_routing_gathers.clear()
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
@@ -157,6 +170,12 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:
                 result = super().run_fullgraph(desc)
+            routing_gathers = getattr(self, "_fullgraph_routing_gathers", None)
+            gather = routing_gathers.get(desc) if routing_gathers is not None else None
+            if gather is not None:
+                capturer = get_routed_experts_capturer(self.model_runner)
+                if capturer is not None:
+                    finalize_deferred_routing_gather(capturer, gather)
             if self.recovery_replayed_graphs is not None:
                 self.recovery_replayed_graphs.add(desc)
             logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
@@ -200,7 +219,28 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
-        model = ModelWithContext(model, device_metadata=metadata)
+        capturer = get_routed_experts_capturer(getattr(self, "model_runner", None))
+        if not hasattr(self, "_fullgraph_routing_gathers"):
+            self._fullgraph_routing_gathers = {}
+        pending_gather: list[DeferredRoutingGather | None] = [None]
+
+        def record_fullgraph_gather(gather: DeferredRoutingGather | None) -> None:
+            pending_gather[0] = gather
+
+        def pop_fullgraph_gather() -> DeferredRoutingGather | None:
+            gather = pending_gather[0]
+            pending_gather[0] = None
+            return gather
+
+        model = ModelWithContext(
+            model,
+            device_metadata=metadata,
+            routing_capture_max_rows=capturer.device_buffer.shape[0] if capturer is not None else None,
+            on_fullgraph_routing_gather=record_fullgraph_gather if capturer is not None else None,
+        )
+        base_graphs = self.graphs
+        if capturer is not None:
+            self.graphs = _RoutingGatherGraphDict(base_graphs, pop_fullgraph_gather, self._fullgraph_routing_gathers)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
@@ -225,9 +265,35 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     assert self.capture_stream is not None
                     torch.npu.current_stream().wait_stream(self.capture_stream)
         finally:
+            if capturer is not None:
+                self.graphs = base_graphs
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
+
+
+class _RoutingGatherGraphDict(dict[BatchExecutionDescriptor, Any]):
+    """Bind each captured FULL descriptor to the routing gather recorded during capture."""
+
+    def __init__(
+        self,
+        base: dict[BatchExecutionDescriptor, Any],
+        pop_gather: Callable[[], DeferredRoutingGather | None],
+        gathers: dict[BatchExecutionDescriptor, DeferredRoutingGather],
+    ) -> None:
+        super().__init__(base)
+        self._base = base
+        self._pop_gather = pop_gather
+        self._gathers = gathers
+
+    def __setitem__(self, key: BatchExecutionDescriptor, value: Any) -> None:
+        self._base[key] = value
+        super().__setitem__(key, value)
+        gather = self._pop_gather()
+        if gather is not None:
+            self._gathers[key] = gather
+        else:
+            self._gathers.pop(key, None)
 
 
 class ModelWithContext(nn.Module):
@@ -235,12 +301,22 @@ class ModelWithContext(nn.Module):
     so we can inherit vllm's CudaGraphManager._capture_full_graph.
     """
 
-    def __init__(self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None):
+    def __init__(
+        self,
+        original_model,
+        is_draft_model=False,
+        is_draft_model_prefill=False,
+        device_metadata=None,
+        routing_capture_max_rows: int | None = None,
+        on_fullgraph_routing_gather: Callable[[DeferredRoutingGather | None], None] | None = None,
+    ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.routing_capture_max_rows = routing_capture_max_rows
+        self.on_fullgraph_routing_gather = on_fullgraph_routing_gather
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -255,9 +331,22 @@ class ModelWithContext(nn.Module):
         if self.is_draft_model_prefill:
             _EXTRA_CTX.is_draft_model_prefill = True
 
+        is_full_capture = (
+            self.routing_capture_max_rows is not None and forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+        )
+        if is_full_capture and self.on_fullgraph_routing_gather is not None:
+            self.on_fullgraph_routing_gather(None)
+
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
+            if is_full_capture:
+                assert self.routing_capture_max_rows is not None
+                with deferred_routing_capture(max_buffer_rows=self.routing_capture_max_rows) as routing_state:
+                    result = self.original_model(*args, **kwargs)
+                if self.on_fullgraph_routing_gather is not None:
+                    self.on_fullgraph_routing_gather(routing_state.gather)
+                return result
             return self.original_model(*args, **kwargs)
         finally:
             # Breakable PIECEWISE records metadata events before capture.

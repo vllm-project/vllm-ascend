@@ -571,3 +571,108 @@ def test_multi_module_param_source_keeps_fia_parameters():
     assert isinstance(source, SharedSource)
     assert source.params is params
     speculator.build_fia_params.assert_called_once_with(2, metadata, False, num_tokens=4)
+
+
+def test_full_capture_defers_and_replay_finalizes_routed_experts_gather():
+    """FULL capture records zero in-graph routing all_gathers and finalizes once on replay."""
+    from vllm.forward_context import BatchDescriptor, ForwardContext, override_forward_context
+
+    from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+    from vllm_ascend.ops.fused_moe import routed_experts_capture
+
+    desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4)
+    capturer = SimpleNamespace(device_buffer=torch.zeros((16, 2, 2), dtype=torch.int32))
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.graphs = {}
+    manager._fullgraph_routing_gathers = {}
+    manager.breakable_cg_runner = None
+    manager.recovery_replayed_graphs = None
+    manager.update_stream = MagicMock()
+    manager.model_runner = SimpleNamespace(
+        aux_output_connector=SimpleNamespace(_capturer=capturer),
+        model_state=SimpleNamespace(attn_metadata={}),
+    )
+
+    tp_group = SimpleNamespace(device_group=object())
+    shard = torch.ones((2, 2), dtype=torch.int32)
+    capture_gather_calls: list[int] = []
+
+    class _DummyMoEModel(torch.nn.Module):
+        def forward(self):
+            ctx = aclgraph_utils.get_forward_context()
+            _EXTRA_CTX.num_tokens = 4
+            _EXTRA_CTX.padded_num_tokens = 4
+            _EXTRA_CTX.moe_comm_type = MoECommType.MC2
+            _EXTRA_CTX.moe_comm_method = SimpleNamespace(
+                prepare_finalize=SimpleNamespace(replace_allreduce=False, num_tokens=4)
+            )
+            for _ in range(2):
+                routed_experts_capture.collect_local_routing_rows(shard, ctx, dp_rank=0, tp_size=2)
+            return torch.zeros((4, 2))
+
+    def fake_parent_capture(self, wrapped_model, *_args, **_kwargs):
+        warmup_ctx = ForwardContext(
+            no_compile_layers={},
+            attn_metadata={},
+            slot_mapping={},
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            batch_descriptor=BatchDescriptor(num_tokens=4),
+        )
+        full_ctx = ForwardContext(
+            no_compile_layers={},
+            attn_metadata={},
+            slot_mapping={},
+            cudagraph_runtime_mode=CUDAGraphMode.FULL,
+            batch_descriptor=BatchDescriptor(num_tokens=4),
+        )
+        with override_forward_context(warmup_ctx):
+            wrapped_model()
+        before_full = collective.call_count
+        with override_forward_context(full_ctx):
+            wrapped_model()
+        capture_gather_calls.append(collective.call_count - before_full)
+        self.graphs[desc] = SimpleNamespace(tasks=[])
+
+    with (
+        patch.object(aclgraph_utils, "communicator_switch", nullcontext),
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "capture", fake_parent_capture),
+        patch.object(aclgraph_utils.torch.npu, "is_current_stream_capturing", return_value=False),
+        patch.object(routed_experts_capture, "get_tp_group", return_value=tp_group),
+        patch.object(routed_experts_capture.dist, "all_gather") as collective,
+    ):
+        manager.capture(
+            _DummyMoEModel(),
+            SimpleNamespace(),
+            MagicMock(),
+            None,
+            MagicMock(),
+            [],
+            MagicMock(),
+        )
+
+    # Warmup ran 2 immediate gathers; FULL capture ran 0 gathers inside the graph.
+    assert collective.call_count == 2
+    assert capture_gather_calls == [0]
+    assert type(manager.graphs) is dict
+    expected_gather = routed_experts_capture.DeferredRoutingGather(
+        comm_type=MoECommType.MC2,
+        tp_size=2,
+        total_rows=4,
+        shard_rows=2,
+        local_rows=4,
+        replace_allreduce=False,
+        prepare_num_tokens=None,
+    )
+    assert manager._fullgraph_routing_gathers == {desc: expected_gather}
+
+    # Replay invokes finalize_deferred_routing_gather once with the recorded descriptor layout.
+    with (
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "run_fullgraph", return_value="hidden"),
+        patch.object(aclgraph_utils, "finalize_deferred_routing_gather") as finalize,
+    ):
+        assert manager.run_fullgraph(desc) == "hidden"
+    finalize.assert_called_once_with(capturer, expected_gather)
+
+    # Releasing graphs drops recorded routing gathers.
+    manager.release_graphs()
+    assert manager._fullgraph_routing_gathers == {}
