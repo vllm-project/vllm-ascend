@@ -402,9 +402,10 @@ class Ascend310PSampler:
     def _build_row_generators(
         self,
         expanded_idx_mapping_np: np.ndarray,
-    ) -> dict[int, torch.Generator]:
-        """Map logit-row index → device generator for seeded random requests."""
-        sources: dict[int, torch.Generator] = {}
+        skip_rows: np.ndarray | None = None,
+    ) -> dict[int, torch.Generator | None]:
+        """Map seeded rows to generators, reserving None for discarded rows."""
+        sources: dict[int, torch.Generator | None] = {}
         for row_idx, req_idx in enumerate(expanded_idx_mapping_np.tolist()):
             if req_idx < 0:
                 continue
@@ -412,7 +413,7 @@ class Ascend310PSampler:
                 continue
             source = self._source_generators.get(int(req_idx))
             if source is not None:
-                sources[row_idx] = source
+                sources[row_idx] = None if skip_rows is not None and skip_rows[row_idx] else source
         return sources
 
     def __call__(self, logits: torch.Tensor, input_batch) -> SamplerOutput:
@@ -462,8 +463,17 @@ class Ascend310PSampler:
             # Greedy rows keep argmax; random rows use device sampling.
             greedy = processed.argmax(dim=-1)
             probs = processed.softmax(dim=-1, dtype=torch.float32)
-            expanded_np = np.repeat(idx_mapping_np, np.diff(input_batch.cu_num_logits_np[: num_reqs + 1]))
-            generators = self._build_row_generators(expanded_np)
+            generators = {}
+            if self._source_generators:
+                # The runner discards intermediate prefill samples. Preserve the
+                # request generator until a token can actually be emitted.
+                slots = idx_mapping_np[:num_reqs]
+                skip_rows = input_batch.seq_lens_np[:num_reqs] < input_batch.prefill_len_np[:num_reqs]
+                if logits.shape[0] != num_reqs:
+                    counts = np.diff(input_batch.cu_num_logits_np[: num_reqs + 1])
+                    slots = np.repeat(slots, counts)
+                    skip_rows = np.repeat(skip_rows, counts)
+                generators = self._build_row_generators(slots, skip_rows)
             random_sampled = random_sample(probs, generators)
             is_random = self.sampling_states.temperature.gpu[expanded_idx_mapping] >= _SAMPLING_EPS
             sampled = torch.where(is_random, random_sampled, greedy).to(torch.int32)
