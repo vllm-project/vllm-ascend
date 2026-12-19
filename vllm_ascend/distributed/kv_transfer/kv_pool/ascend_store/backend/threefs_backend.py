@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Experimental whole-block 3FS vnext backend using the optional csrc/threefs bridge."""
+"""Experimental 3FS vnext backend using the optional csrc/threefs bridge."""
 
 import ctypes as c
 import hashlib
@@ -11,6 +11,8 @@ from vllm.logger import init_logger
 
 from ..buffer import MemoryLocation
 from .base import Backend
+from .layerwise_keys import LayerwiseKeyBuilder
+from .threefs_layerwise import LayerwiseState, ThreeFSSchedulerClient
 
 logger = init_logger(__name__)
 
@@ -30,14 +32,30 @@ def _load(path):
 class ThreeFSBackend(Backend):
     strict_get_results = True
 
+    layerwise_data_plane = "block_key"
+
     @classmethod
     def create_scheduler_client(cls, parallel_config):
-        # Whole-block lookups run on the worker. Only close() is called here.
-        return _SchedulerHandle()
+        # Whole-block lookup runs on the worker. This handle never opens the SDK.
+        return ThreeFSSchedulerClient()
+
+    @classmethod
+    def bind_layerwise_keys(cls, *, vllm_config, **kwargs):
+        config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        namespace = config["threefs_namespace"]
+        return LayerwiseKeyBuilder(lambda g, h, r, s: f"{namespace}/{g}/{h}/{r}/{s}", pp_size=1)
 
     def __init__(self, parallel_config, lazy_init=False, *, extra_config):
-        if extra_config.get("use_layerwise") or "store_tp_size" in extra_config:
-            raise ValueError("ThreeFS supports whole-block KV with matching layouts only")
+        if "store_tp_size" in extra_config:
+            raise ValueError("ThreeFS requires matching KV layouts")
+        use_layerwise = extra_config.get("use_layerwise", False)
+        if not isinstance(use_layerwise, bool):
+            raise ValueError("use_layerwise must be a boolean")
+        if use_layerwise and extra_config.get("use_scheduler_lookup"):
+            raise ValueError("ThreeFS layerwise mode does not support scheduler address lookup")
+        depth = extra_config.get("threefs_read_concurrency", 1)
+        if use_layerwise and (type(depth) is not int or not 1 <= depth <= 16):
+            raise ValueError("threefs_read_concurrency must be an integer from 1 to 16")
         if parallel_config.tensor_parallel_size != 1 or parallel_config.pipeline_parallel_size != 1:
             raise ValueError("The experimental 3FS backend requires TP1 and PP1")
         self.device_id = torch.npu.current_device()
@@ -52,6 +70,7 @@ class ThreeFSBackend(Backend):
         self._session = c.c_void_p()
         self._ranges = []
         self._closed = False
+        self._layerwise = LayerwiseState(depth, self._lock, self._lib) if use_layerwise else None
         if not lazy_init:
             self.ensure_initialized()
 
@@ -82,6 +101,8 @@ class ThreeFSBackend(Backend):
         return hashlib.sha256(self._namespace + b"\0" + key.encode()).hexdigest().encode()
 
     def exists(self, keys):
+        if self._layerwise is not None:
+            return list(map(int, self.batch_is_readable(keys)))
         n = len(keys)
         if not n:
             return []
@@ -149,14 +170,49 @@ class ThreeFSBackend(Backend):
     def get(self, keys, addrs, sizes, *, memory_location=None):
         return self._transfer(keys, addrs, sizes, memory_location, False)
 
+    @property
+    def _layers(self) -> LayerwiseState:
+        if self._layerwise is None:
+            raise RuntimeError("3FS layerwise operations require use_layerwise=True")
+        return self._layerwise
+
+    def validate_layerwise_support(self):
+        if self._layerwise is None:
+            raise RuntimeError("3FS layerwise operations require use_layerwise=True")
+        self.ensure_initialized()
+
+    def batch_is_readable(self, keys):
+        return self._layers.batch_is_readable(keys)
+
+    def batch_put_start(self, keys, sizes):
+        return self._layers.batch_put_start(keys, sizes)
+
+    def batch_copy_put(self, keys, all_buffers, all_sizes, all_dst_offsets):
+        return self._layers.batch_copy_put(self, keys, all_buffers, all_sizes, all_dst_offsets)
+
+    def batch_commit(self, keys):
+        return self._layers.batch_commit(keys)
+
+    def batch_revoke(self, keys):
+        return self._layers.batch_revoke(keys)
+
+    def batch_get_start(self, keys):
+        return [0 if ok else -1 for ok in self.batch_is_readable(keys)]
+
+    def batch_copy_get(self, keys, all_buffers, all_sizes, all_src_offsets):
+        return self._layers.batch_copy_get(self, keys, all_buffers, all_sizes, all_src_offsets)
+
+    def batch_get_end(self, keys):
+        return 0
+
     def close(self):
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
+            if self._layerwise is not None:
+                self._layerwise.close()
+                self._layerwise = None
             if self._session.value:
                 self._lib.three_close(self._session)
                 self._session = c.c_void_p()
-
-
-class _SchedulerHandle:
-    def close(self):
-        pass

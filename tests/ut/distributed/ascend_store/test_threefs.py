@@ -8,6 +8,7 @@ import pytest
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
+    resolve_backend,
     threefs_backend,
     threefs_layerwise,
 )
@@ -34,7 +35,7 @@ def sdk(monkeypatch):
 
 @pytest.fixture
 def reader(sdk):
-    backend = get_backend_class("threefs_lw")(
+    backend = get_backend_class("threefs")(
         PARALLEL, extra_config=dict(CONFIG, use_layerwise=True, threefs_read_concurrency=2)
     )
     backend.register_buffer([BufferDescriptor(address=128, size_bytes=32)])
@@ -42,9 +43,20 @@ def reader(sdk):
     backend.close()
 
 
-def test_whole_block(sdk):
+def test_single_registration():
+    assert resolve_backend({"backend": "threefs"}) == ("threefs", threefs_backend.ThreeFSBackend)
+    assert get_backend_class("threefs_lw") is None
+    assert get_backend_class("threefs").layerwise_data_plane == "block_key"
+
+
+@pytest.mark.parametrize("options", [{}, {"use_layerwise": False}])
+def test_whole_block(sdk, options):
     lib, copy = sdk
-    store = get_backend_class("threefs")(PARALLEL, extra_config=CONFIG)
+    with patch.object(threefs_layerwise, "ThreadPoolExecutor") as executor:
+        store = get_backend_class("threefs")(PARALLEL, extra_config={**CONFIG, **options})
+        executor.assert_not_called()
+    with pytest.raises(RuntimeError, match="use_layerwise"):
+        store.validate_layerwise_support()
     store.register_buffer([BufferDescriptor(address=128, size_bytes=8)])
     assert store.exists([]) == []
     lib.three_check.return_value = -1
@@ -64,7 +76,7 @@ def test_whole_block(sdk):
 @pytest.mark.parametrize("depth", [0, 17, True, "2"])
 def test_depth(depth):
     with pytest.raises(ValueError, match="threefs_read_concurrency"):
-        get_backend_class("threefs_lw")(
+        get_backend_class("threefs")(
             PARALLEL, extra_config=dict(CONFIG, use_layerwise=True, threefs_read_concurrency=depth)
         )
 
@@ -87,6 +99,8 @@ def test_disjoint_parallel_reads(reader, sdk):
     assert scheduler.batch_is_readable(keys) == [False, False]
     assert reader.batch_commit(keys) == [0, 0]
     assert scheduler.batch_is_readable(keys) == [True, True]
+    assert reader.exists(keys + ["missing"]) == [1, 1, 0]
+    lib.three_check.assert_not_called()
     barrier = Barrier(2, timeout=5)
 
     def read(session, key, offset, size, put):
@@ -114,3 +128,28 @@ def test_shared_object_and_failure(reader, sdk):
         reader.batch_copy_get(*args)
     lib.three_transfer.assert_called_once()
     copy.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        ({"use_layerwise": "false"}, "use_layerwise"),
+        ({"use_layerwise": True, "use_scheduler_lookup": True}, "scheduler address"),
+        ({"use_layerwise": True, "store_tp_size": 1}, "matching KV layouts"),
+    ],
+)
+def test_invalid_mode(options, reason):
+    with pytest.raises(ValueError, match=reason):
+        get_backend_class("threefs")(PARALLEL, extra_config={**CONFIG, **options})
+
+
+def test_layerwise_lazy_init(sdk):
+    lib, _ = sdk
+    store = get_backend_class("threefs")(PARALLEL, lazy_init=True, extra_config=dict(CONFIG, use_layerwise=True))
+    lib.three_open.assert_not_called()
+    store.validate_layerwise_support()
+    store.ensure_initialized()
+    lib.three_open.assert_called_once()
+    store.close()
+    store.close()
+    lib.three_close.assert_called_once()
