@@ -55,8 +55,8 @@ def _accumulate_gdn_commit_step(
     mask_v,
     stride_replay_pos,
     stride_replay_dim,
-    boundary_recovery_len,
     need_boundary,
+    boundary_recovery_len,
     final_decay,
     final_correction,
     boundary_decay,
@@ -87,6 +87,91 @@ def _accumulate_gdn_commit_step(
     return final_decay, final_correction, boundary_decay, boundary_correction
 
 
+@triton.jit
+def _accumulate_gdn_commit(
+    record,
+    need_boundary,
+    boundary_recovery_len,
+    BV: tl.constexpr,
+    BK: tl.constexpr,
+    UNROLL_COMMIT: tl.constexpr,
+    SPEC_QUERY_LEN: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    ALIGN_MODE: tl.constexpr,
+):
+    replay_ptr, commit_len, offs_k, offs_v, stride_replay_pos, stride_replay_dim = record
+    mask_k = None if K == BK else offs_k < K
+    mask_v = None if V % BV == 0 else offs_v < V
+    final_decay = tl.full((), 1.0, tl.float32)
+    final_correction = tl.zeros([BV, BK], tl.float32)
+    boundary_decay = tl.full((), 1.0, tl.float32)
+    boundary_correction = tl.zeros([BV, BK], tl.float32)
+
+    # Keep larger windows dynamic on A3 to limit UB usage.
+    if UNROLL_COMMIT:
+        # The last accepted record always contributes to the final state.
+        # Reuse its outer product when the boundary covers the same prefix.
+        correction, normalized_k, final_decay = _load_gdn_commit_record(
+            replay_ptr + (commit_len - 1) * stride_replay_pos,
+            offs_k,
+            offs_v,
+            mask_k,
+            mask_v,
+            stride_replay_dim,
+            K,
+            V,
+        )
+        final_correction = correction[:, None] * normalized_k[None, :]
+        if ALIGN_MODE:
+            if need_boundary & (commit_len <= boundary_recovery_len):
+                boundary_decay = final_decay
+                boundary_correction = final_correction
+        for token_offset in tl.static_range(1, SPEC_QUERY_LEN):
+            if token_offset < commit_len:
+                final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_gdn_commit_step(
+                    replay_ptr,
+                    commit_len - token_offset - 1,
+                    offs_k,
+                    offs_v,
+                    mask_k,
+                    mask_v,
+                    stride_replay_pos,
+                    stride_replay_dim,
+                    need_boundary,
+                    boundary_recovery_len,
+                    final_decay,
+                    final_correction,
+                    boundary_decay,
+                    boundary_correction,
+                    ALIGN_MODE,
+                    K,
+                    V,
+                )
+    else:
+        for token_offset in range(tl.minimum(commit_len, SPEC_QUERY_LEN)):
+            final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_gdn_commit_step(
+                replay_ptr,
+                commit_len - token_offset - 1,
+                offs_k,
+                offs_v,
+                mask_k,
+                mask_v,
+                stride_replay_pos,
+                stride_replay_dim,
+                need_boundary,
+                boundary_recovery_len,
+                final_decay,
+                final_correction,
+                boundary_decay,
+                boundary_correction,
+                ALIGN_MODE,
+                K,
+                V,
+            )
+    return final_decay, final_correction, boundary_decay, boundary_correction
+
+
 @triton.jit(do_not_specialize=["num_layers"])
 def _commit_gdn_state_kernel(
     state_ref_ptr,
@@ -102,7 +187,7 @@ def _commit_gdn_state_kernel(
     boundary_recovery_lens_ptr,
     null_block_id,
     stride_state_head,
-    stride_state_v,
+    stride_state_v: tl.constexpr,
     stride_state_k,
     stride_replay_head,
     stride_replay_pos,
@@ -122,15 +207,13 @@ def _commit_gdn_state_kernel(
     # across Ascend Triton backends with different 3-D grid flattening orders.
     pid = tl.program_id(0)
     value_tiles = tl.cdiv(V, BV)
-    pid_v = pid % value_tiles
-    pid_lh = pid // value_tiles
-    layer_head_tiles = num_layers * NUM_HEADS
-    pid_b = pid_lh // layer_head_tiles
-    pid_lh %= layer_head_tiles
-    # Walk accepted records backwards, composing decay-weighted rank-one
-    # updates before combining them with the unchanged initial checkpoint.
-    pid_l = pid_lh // NUM_HEADS
-    pid_h = pid_lh % NUM_HEADS
+    # Traverse all layers and heads of a request before advancing to the next value tile.
+    pid_h = pid % NUM_HEADS
+    layer = pid // NUM_HEADS
+    pid_l = layer % num_layers
+    request_tile = layer // num_layers
+    pid_v = request_tile % value_tiles
+    pid_b = request_tile // value_tiles
 
     commit_len = tl.load(commit_lens_ptr + pid_b)
     if commit_len == 0:
@@ -139,11 +222,16 @@ def _commit_gdn_state_kernel(
     if source_state_idx <= null_block_id:
         return
     final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
-    boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
-    boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
-    # The final write already covers an identical prefix at the same page.
-    boundary_and_final_are_same = (boundary_state_idx == final_state_idx) & (boundary_recovery_len == commit_len)
-    need_boundary = (boundary_state_idx > null_block_id) & ~boundary_and_final_are_same
+    if ALIGN_MODE:
+        boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
+        boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
+        # The final write already covers an identical prefix at the same page.
+        boundary_and_final_are_same = (boundary_state_idx == final_state_idx) & (boundary_recovery_len == commit_len)
+        need_boundary = (boundary_state_idx > null_block_id) & ~boundary_and_final_are_same
+
+    else:
+        need_boundary = False
+        boundary_recovery_len = 0
 
     if final_state_idx <= null_block_id:
         return
@@ -160,8 +248,6 @@ def _commit_gdn_state_kernel(
 
     offs_k = tl.arange(0, BK)
     offs_v = pid_v * BV + tl.arange(0, BV)
-    mask_k = None if K == BK else offs_k < K
-    mask_v = None if V % BV == 0 else offs_v < V
     if K == BK and V % BV == 0:
         mask_state = None
     elif K == BK:
@@ -171,58 +257,23 @@ def _commit_gdn_state_kernel(
     else:
         mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
     state_ptrs = source_state_ptr + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
-    final_decay = tl.full([BK], 1.0, tl.float32)
-    final_correction = tl.zeros([BV, BK], tl.float32)
-    boundary_decay = tl.full([BK], 1.0, tl.float32)
-    boundary_correction = tl.zeros([BV, BK], tl.float32)
-
-    # A3 runtime iteration bounds UB use; A5 retains its faster static expansion.
-    if UNROLL_COMMIT:
-        for token_offset in tl.static_range(SPEC_QUERY_LEN):
-            if token_offset < commit_len:
-                final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_gdn_commit_step(
-                    replay_ptr,
-                    commit_len - token_offset - 1,
-                    offs_k,
-                    offs_v,
-                    mask_k,
-                    mask_v,
-                    stride_replay_pos,
-                    stride_replay_dim,
-                    boundary_recovery_len,
-                    need_boundary,
-                    final_decay,
-                    final_correction,
-                    boundary_decay,
-                    boundary_correction,
-                    ALIGN_MODE,
-                    K,
-                    V,
-                )
+    # Specialize the accumulator once per tile. Most aligned requests only write the final page.
+    record = (replay_ptr, commit_len, offs_k, offs_v, stride_replay_pos, stride_replay_dim)
+    if ALIGN_MODE and UNROLL_COMMIT and SPEC_QUERY_LEN == 4:
+        if need_boundary:
+            final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_gdn_commit(
+                record, True, boundary_recovery_len, BV, BK, True, SPEC_QUERY_LEN, K, V, True
+            )
+        else:
+            final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_gdn_commit(
+                record, False, 0, BV, BK, True, SPEC_QUERY_LEN, K, V, False
+            )
     else:
-        for token_offset in range(tl.minimum(commit_len, SPEC_QUERY_LEN)):
-            if token_offset < commit_len:
-                final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_gdn_commit_step(
-                    replay_ptr,
-                    commit_len - token_offset - 1,
-                    offs_k,
-                    offs_v,
-                    mask_k,
-                    mask_v,
-                    stride_replay_pos,
-                    stride_replay_dim,
-                    boundary_recovery_len,
-                    need_boundary,
-                    final_decay,
-                    final_correction,
-                    boundary_decay,
-                    boundary_correction,
-                    ALIGN_MODE,
-                    K,
-                    V,
-                )
+        final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_gdn_commit(
+            record, need_boundary, boundary_recovery_len, BV, BK, UNROLL_COMMIT, SPEC_QUERY_LEN, K, V, ALIGN_MODE
+        )
     initial_state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
-    state = initial_state * final_decay[None, :] + final_correction
+    state = initial_state * final_decay + final_correction
     if ALIGN_MODE:
         if need_boundary:
             boundary_ptrs = (
@@ -232,7 +283,7 @@ def _commit_gdn_state_kernel(
                 + offs_v[:, None] * stride_state_v
                 + offs_k[None, :] * stride_state_k
             )
-            boundary_state = initial_state * boundary_decay[None, :] + boundary_correction
+            boundary_state = initial_state * boundary_decay + boundary_correction
             tl.store(boundary_ptrs, boundary_state, mask=mask_state)
 
     final_ptrs = (
@@ -423,7 +474,8 @@ def gdn_recoverssm_commit(
             value_tile *= 2
         head_groups = hv
         commit_kernel = _commit_gdn_state_kernel
-        options = {"UNROLL_COMMIT": is_a5}
+        # Bound A3 unrolling to the tested 128-wide MTP1-3 windows.
+        options = {"UNROLL_COMMIT": is_a5 or (dk == dv == 128 and spec_query_len <= 4)}
 
     # KDA launches ordinary and boundary commits separately. GDN keeps one
     # launch, so every aligned program is compiled with the final/boundary

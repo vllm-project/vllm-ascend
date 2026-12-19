@@ -218,6 +218,6 @@ def test_commit_configured_window_dispatch(
         assert grid == (tiles * (hv // heads_per_program) * batch,)
         assert args["BV"] * args["BK"] * heads_per_program * 2 * 4 <= gdn.get_ub_size_bytes()
         if name == ordinary:
-            assert args["UNROLL_COMMIT"] == a5
+            assert args["UNROLL_COMMIT"] == (a5 or (key == value == 128 and spec_query_len <= 4))
     check_accuracy(state, expected_state, record_property, "dispatch_commit")
     record_property("commit_kernel", selected)

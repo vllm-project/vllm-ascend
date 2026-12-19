@@ -1,7 +1,7 @@
 pr: 25282
 entries:
-  - category: feature
+  - category: performance
     text: >-
-      Added Atlas A3 operators for verifying speculative tokens and updating accepted GDN states with
-      BF16 checkpoints. Model integration requires a compatible RecoverSSM backend.
+      Optimized Triton verification, checkpoint updates and convolution state compaction
+      for GDN RecoverSSM speculative decoding on Atlas A3.
     hardware: [A3]

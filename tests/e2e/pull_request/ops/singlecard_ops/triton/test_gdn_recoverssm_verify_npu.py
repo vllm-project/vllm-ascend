@@ -154,3 +154,24 @@ def test_verify_configured_window_dispatch(
     value_tile = 128 if gdn.is_950() and batch * hv >= 96 else 64
     assert args["BV"] == min(1 << (value - 1).bit_length(), value_tile)
     assert grid == (math.ceil(value / args["BV"]), hv, batch)
+
+
+@pytest.mark.parametrize("hk,hv,window", [(8, 16, 2), (16, 32, 3), (16, 48, 4)])
+def test_verify_strided_gqa(npu, monkeypatch, record_property, hk, hv, window):
+    layer, _ = packed_layer(npu, 3, hk, hv, 128, 128, window, torch.bfloat16, False)
+    _, state, replay = layer.kv_cache
+    before = state.clone()
+    # Full window, empty row, null page with a token, and a partial window.
+    offsets = [0, window, window, window + 1, window + 2]
+    pages = [1, 0, 0, 2]
+    a_log, a, b, bias, q, k, v = model_inputs(npu, offsets[-1], hk, hv, 128, 128)
+    a_log, bias = torch.stack((a_log, bias), dim=1).unbind(1)
+    inputs = (a_log, a, b, bias, q, k, v)
+    expected, _, records = cpu_reference(inputs, state, offsets, pages)
+    kernel = "_gdn_recoverssm_verify_kernel" if gdn.is_950() else "_verify_value_group"
+    launches = trace_launches(monkeypatch, gdn, kernel)
+    actual = verify(inputs, layer, torch.tensor(offsets, device=npu), torch.tensor(pages, device=npu), window)
+    assert len(launches) == 1
+    check_accuracy(actual, expected, record_property, "strided_verify")
+    check_records(replay, records, 128, record_property, "strided_replay")
+    torch.testing.assert_close(state, before, atol=0, rtol=0)
