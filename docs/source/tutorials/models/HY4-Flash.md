@@ -32,7 +32,9 @@ Prepare the Hy4-Flash FP8 checkpoint, including its tokenizer, model configurati
 
 Download the complete checkpoint to a local directory on each deployment host. In Section 4.1, replace `<HY4_FLASH_FP8_PATH>` with that host directory. The container mounts it at `/models/Hy4-Flash-FP8`, which is the model path used by the serving and benchmark commands below.
 
-The examples in this tutorial use the FP8 checkpoint with the dedicated `hy4-flash-a5` images. The W4A4 Prefill and W4A8 Decode checkpoints are exercised by the Hy4 Flash recipe on `nightly-main-a5`; to use them here, point `MODEL_PATH` at the local checkpoint and add `--quantization ascend`. The serving examples in this tutorial were validated with the FP8 checkpoint; validate the W4A4/W4A8 substitution on the target deployment.
+The validation reported here covers the FP8 checkpoint on the dedicated `hy4-flash-a5-openeuler` image. Use the images in [Section 4.1](#41-docker-image-installation) for the FP8 examples.
+
+The [quantized Hy4 Flash recipe](https://github.com/vllm-project/vllm-ascend/blob/f5fed6b293ca7dc8a61757d1165f67f4152228fa/recipes/overlays/tencent/Hy4-flash.yaml) uses `nightly-main-a5` for single-host W4A8 (DP8) or two-host W4A4 Prefill and W4A8 Decode (P4D8). This tutorial does not validate that image or those checkpoints on TP8 or single-host P4D4.
 
 ### 3.2 Verify Multi-node Communication
 
@@ -99,6 +101,8 @@ Run the serving commands in Section 5 inside the container. For the remaining en
 
 For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.vllm.ai/en/latest/cli/serve/#arguments). For Ascend-specific options, refer to [Additional Configuration](../../user_guide/configuration/additional_config.md) and [Environment Variables](../../user_guide/configuration/env_vars.md).
 
+All three commands explicitly enable hybrid KV cache management with `--no-disable-hybrid-kv-cache-manager` and prefix reuse with `--enable-prefix-caching`. The indexer cache dtype defaults to `auto` independently of `--kv-cache-dtype`. To request FP8 on builds with a configurable indexer cache, each command sets `--attention_config.indexer_kv_dtype fp8`.
+
 ### 5.1 Single-Node Deployment (PD Aggregation)
 
 === "950DT products"
@@ -125,6 +129,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.85 \
         --kv-cache-dtype fp8 \
+        --attention_config.indexer_kv_dtype fp8 \
         --engram-config '{
             "cpu_offload": true,
             "dp_shared_memory": false
@@ -136,7 +141,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --compilation-config '{
             "mode": 0,
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "decode_cudagraph_capture_request_sizes": [1, 2, 3, 4, 5, 6, 7, 8, 16, 32],
             "max_decode_cudagraph_capture_tokens": 512
         }' \
         --additional-config '{
@@ -146,11 +150,12 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             }
         }' \
         --enable-prefix-caching \
+        --no-disable-hybrid-kv-cache-manager \
         --async-scheduling \
         --seed 1024
     ```
 
-    `decode_cudagraph_capture_request_sizes` is an example list sized for the 32-request service, not a default; adjust it to the concurrency you plan to serve. On 950DT the indexer KV dtype resolves to `fp8` when `--attention_config.indexer_kv_dtype` is unset; Section 5.2 sets it explicitly so the P/D KV contract is visible.
+    Both TP8 and the Decode service in Section 5.2 let vLLM choose graph capture sizes within the 512-token cap. The optional `enable_npugraph_ex` optimization is enabled here for TP8 and disabled for TP1 Decode.
 
 ### 5.2 PD Disaggregation (1P1D)
 
@@ -160,7 +165,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 
     The following configuration uses eight NPUs on one host. Prefill and Decode each run four DP ranks with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2`, and the MindIE Motor coordinator serves the OpenAI-compatible endpoint on port `8000`. HIXL 9.1.0 or later discovers the UB endpoints automatically; `ASCEND_LOCAL_COMM_RES` in both scripts selects this mode.
 
-    The example uses the FP8 checkpoint for both roles; vLLM detects the FP8 quantization from `config.json`. If you use the separate W4A4 Prefill or W4A8 Decode Ascend-quantized checkpoints, set `MODEL_PATH` to the corresponding directory and add `--quantization ascend` to that role's command.
+    Both roles use the same FP8 checkpoint, which vLLM detects from `config.json`. To try Ascend-quantized weights, mount the W4A4 Prefill and W4A8 Decode checkpoints at separate paths, set each script's `MODEL_PATH` to its own checkpoint and add `--quantization ascend` to both commands. Verify image compatibility, memory capacity and KV transfer on the target host before serving traffic.
 
     | Role | NPUs | TP | DP | API Ports | DP RPC Port | KV Port |
     | --- | --- | ---: | ---: | --- | ---: | ---: |
@@ -222,6 +227,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --attention_config.indexer_kv_dtype fp8 \
         --gpu-memory-utilization 0.85 \
         --enable-prefix-caching \
+        --no-disable-hybrid-kv-cache-manager \
         --enforce-eager \
         --seed 1024 \
         --kv-transfer-config '{
@@ -250,7 +256,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             "enable_mlapo": false,
             "enable_fused_mc2": 0,
             "multistream_overlap_shared_expert": true,
-            "enable_shared_expert_dp": true,
             "enable_flashcomm1": false
         }'
     ```
@@ -309,6 +314,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --attention_config.indexer_kv_dtype fp8 \
         --gpu-memory-utilization 0.85 \
         --enable-prefix-caching \
+        --no-disable-hybrid-kv-cache-manager \
         --seed 1024 \
         --compilation-config '{
             "mode": 0,
@@ -344,6 +350,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --additional-config '{
             "enable_mlapo": false,
             "enable_fused_mc2": 0,
+            "enable_flashcomm1": false,
             "multistream_overlap_shared_expert": true,
             "ascend_compilation_config": {
                 "enable_npugraph_ex": false
@@ -356,7 +363,11 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 
     vLLM selects the Decode graph sizes within the 512-token limit set by `max_decode_cudagraph_capture_tokens`. With five DFly draft tokens, each request uses six tokens in a decode graph. Capturing 128 requests in one graph would require a limit of at least 768 tokens (128 × 6).
 
-    The Decode script sets `HCCL_OP_EXPANSION_MODE=AIV` and `PYTHONHASHSEED=0` and enables recompute scheduling; Prefill enables shared expert DP. These follow the corresponding settings in the Hy4 Flash recipe.
+    **KV transfer and tuning**
+
+    - `MooncakeConnectorV2` supports hybrid KV cache management. Keep the cache dtypes, hybrid cache settings and topology declarations consistent across Prefill and Decode.
+    - Both roles disable fused MC2 and FlashComm1. Shared expert DP requires expert parallelism and TP greater than one, so `enable_shared_expert_dp` has no effect on these TP1 ranks.
+    - Decode uses `HCCL_OP_EXPANSION_MODE=AIV`, `PYTHONHASHSEED=0` and recompute scheduling as optional tuning settings. The image defaults have not been validated for W4A8 Decode on P4D4.
 
     **Start the services**
 
@@ -590,6 +601,7 @@ vllm bench serve \
 | gpu-memory-utilization | 0.85 | 0.85 | 0.85 |
 | KV cache | FP8 | FP8 | FP8 |
 | Prefix caching | Enabled | Enabled | Enabled |
+| Hybrid KV cache manager | Enabled | Enabled | Enabled |
 | Graph mode | FULL_DECODE_ONLY | NONE | FULL_DECODE_ONLY |
 | DFly speculative tokens | 5 | Disabled | 5 |
 | Engram CPU offload | Enabled | Enabled | Enabled |
