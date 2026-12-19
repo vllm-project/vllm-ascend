@@ -121,7 +121,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
         positions = model_inputs.get("positions")
         if positions is not None:
-            self.qsa_prepared_input_adapter.prepare_positions(positions, num_tokens)
+            self.qsa_prepared_input_adapter.prepare_positions(positions, num_tokens, for_capture=True)
         for layer in self._remote_ple_layers:
             layer.ngram_embedding.clear_prepared_rows()
         return model_inputs

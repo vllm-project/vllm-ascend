@@ -1,0 +1,11 @@
+pr: 26924
+entries:
+  - category: performance
+    model: Qwen4Exp
+    text: >-
+      Reduced Qwen4Exp QSA rotary position preparation overhead on Ascend NPUs
+      for decode, prefill, and MTP target steps: packed rotary rows and their
+      cos/sin halves are gathered in one device launch instead of separate eager
+      clamp, index, and copy operations, and the halves are consumed directly by
+      RoPE. Eager prefill shapes share a growable per-cache workspace while
+      graph-captured shapes keep fixed-address buffers.

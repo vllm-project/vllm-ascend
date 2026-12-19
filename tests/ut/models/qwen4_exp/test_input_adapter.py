@@ -135,6 +135,102 @@ def test_rotary_wrapper_preserves_delegate_fallback(monkeypatch):
     assert delegate.calls == 1
 
 
+def test_rotary_wrapper_uses_prepared_cos_sin_pair_without_contiguous_copy(monkeypatch):
+    import vllm.model_executor.layers.rotary_embedding.mrope as mrope_module
+
+    delegate = _RotaryDelegate()
+    wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
+    cos = torch.zeros((3, 5, 4))[..., ::2]
+    sin = torch.ones((3, 5, 4))[..., ::2]
+    assert not cos.is_contiguous()
+    wrapper.set_prepared_cos_sin(torch.zeros((3, 5, 4)))
+    wrapper.set_prepared_cos_sin_pair(cos, sin)
+    captured = {}
+
+    def fake_mrope(query, key, cos_arg, sin_arg, *args):
+        captured["cos"] = cos_arg
+        captured["sin"] = sin_arg
+        captured["args"] = args
+        return query + 1, key + 2
+
+    monkeypatch.setattr(mrope_module, "triton_mrope", fake_mrope)
+    positions = torch.zeros((3, 5), dtype=torch.int64)
+    query = torch.zeros((5, 4))
+    key = torch.zeros((5, 4))
+
+    query_out, key_out = wrapper._forward_prepared(positions, query, key)
+
+    assert captured["cos"] is cos
+    assert captured["sin"] is sin
+    assert captured["args"] == (
+        delegate.mrope_section,
+        delegate.head_size,
+        delegate.rotary_dim,
+        delegate.mrope_interleaved,
+        delegate.is_neox_style,
+    )
+    torch.testing.assert_close(query_out, query + 1)
+    torch.testing.assert_close(key_out, key + 2)
+
+
+def test_rotary_wrapper_falls_back_to_contiguous_chunk_without_pair(monkeypatch):
+    import vllm.model_executor.layers.rotary_embedding.mrope as mrope_module
+
+    delegate = _RotaryDelegate()
+    wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
+    packed = torch.arange(3 * 5 * 4, dtype=torch.float32).reshape(3, 5, 4)
+    wrapper.set_prepared_cos_sin_pair(torch.zeros((3, 5, 2)), torch.zeros((3, 5, 2)))
+    wrapper.set_prepared_cos_sin(packed)
+    assert wrapper._prepared_cos is None and wrapper._prepared_sin is None
+    captured = {}
+
+    def fake_mrope(query, key, cos_arg, sin_arg, *args):
+        captured["cos"] = cos_arg
+        captured["sin"] = sin_arg
+        return query, key
+
+    monkeypatch.setattr(mrope_module, "triton_mrope", fake_mrope)
+    positions = torch.zeros((3, 5), dtype=torch.int64)
+    query = torch.zeros((5, 4))
+    key = torch.zeros((5, 4))
+
+    wrapper._forward_prepared(positions, query, key)
+
+    assert captured["cos"].is_contiguous() and captured["sin"].is_contiguous()
+    torch.testing.assert_close(captured["cos"], packed[..., :2])
+    torch.testing.assert_close(captured["sin"], packed[..., 2:])
+
+
+def test_rotary_wrapper_1d_prepared_pair_reaches_rope_triton(monkeypatch):
+    import vllm_ascend.ops.triton.rope as rope_module
+
+    delegate = _RotaryDelegate()
+    wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
+    cos = torch.zeros((5, 2))
+    sin = torch.ones((5, 2))
+    wrapper.set_prepared_cos_sin(torch.zeros((5, 4)))
+    wrapper.set_prepared_cos_sin_pair(cos, sin)
+    captured: dict[str, Any] = {}
+
+    def fake_rope(query, key, *, cos, sin, rope_dim, is_neox_style):
+        captured.update(cos=cos, sin=sin, rope_dim=rope_dim, is_neox_style=is_neox_style)
+        return query, key
+
+    monkeypatch.setattr(rope_module, "rope_forward_triton", fake_rope)
+    positions = torch.arange(5)
+    query = torch.zeros((5, 4))
+    key = torch.zeros((5, 4))
+
+    query_out, key_out = wrapper._forward_prepared(positions, query, key)
+
+    assert captured["cos"] is cos
+    assert captured["sin"] is sin
+    assert captured["rope_dim"] == delegate.rotary_dim
+    assert captured["is_neox_style"] == delegate.is_neox_style
+    assert query_out.shape == query.shape
+    assert key_out.shape == key.shape
+
+
 @pytest.mark.parametrize("tokens", [1, 2, 7])
 def test_mrope_slices_token_axis_and_keeps_fixed_address(tokens: int, monkeypatch):
     adapter_cls, _ = _load_adapter(monkeypatch)
@@ -361,13 +457,13 @@ def test_persistent_metadata_shape_error_names_operator_kind(monkeypatch):
         adapter._persistent_metadata(("gbsa", "signature"), torch.zeros(3, dtype=torch.int32))
 
 
-def _load_model_state_prepare_inputs(base_cls):
+def _load_model_state_method(base_cls, method_name: str):
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/model_state.py"
     module = ast.parse(source.read_text())
     state = next(
         node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "AscendQwen4ExpModelState"
     )
-    method = next(node for node in state.body if isinstance(node, ast.FunctionDef) and node.name == "prepare_inputs")
+    method = next(node for node in state.body if isinstance(node, ast.FunctionDef) and node.name == method_name)
     wrapper = ast.parse("class _TestState(_Base):\n    pass\n").body[0]
     assert isinstance(wrapper, ast.ClassDef)
     wrapper.body = [method]
@@ -377,12 +473,18 @@ def _load_model_state_prepare_inputs(base_cls):
     return namespace["_TestState"]
 
 
+def _load_model_state_prepare_inputs(base_cls):
+    return _load_model_state_method(base_cls, "prepare_inputs")
+
+
 class _PreparedPositionRecorder:
     def __init__(self):
         self.call = None
+        self.kwargs = None
 
-    def prepare_positions(self, positions, num_tokens):
+    def prepare_positions(self, positions, num_tokens, **kwargs):
         self.call = (positions, num_tokens)
+        self.kwargs = kwargs
 
 
 def test_model_state_prepares_forward_mrope_positions():
@@ -405,6 +507,7 @@ def test_model_state_prepares_forward_mrope_positions():
         model_positions,
         2,
     )
+    assert state.qsa_prepared_input_adapter.kwargs == {}
 
 
 def test_model_state_falls_back_to_scheduler_positions():
@@ -424,6 +527,26 @@ def test_model_state_falls_back_to_scheduler_positions():
         raw_positions,
         2,
     )
+    assert state.qsa_prepared_input_adapter.kwargs == {}
+
+
+def test_model_state_prepares_dummy_positions_as_capture_shapes():
+    model_positions = torch.arange(12).reshape(3, 4)
+
+    class _Base:
+        def prepare_dummy_inputs(self, num_reqs, num_tokens):
+            del num_reqs, num_tokens
+            return {"positions": model_positions}
+
+    state = _load_model_state_method(_Base, "prepare_dummy_inputs")()
+    state._remote_ple_layers = []
+    state.qsa_prepared_input_adapter = _PreparedPositionRecorder()
+
+    result = state.prepare_dummy_inputs(2, 4)
+
+    assert result["positions"] is model_positions
+    assert state.qsa_prepared_input_adapter.call == (model_positions, 4)
+    assert state.qsa_prepared_input_adapter.kwargs == {"for_capture": True}
 
 
 @pytest.mark.parametrize("full_graph", [False, True])
@@ -635,3 +758,333 @@ def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatc
     with NoDerivedLengths():
         adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
     assert calls["li"] == 1
+
+
+class _NpuDevice:
+    type = "npu"
+
+    def __eq__(self, other: object) -> bool:
+        return getattr(other, "type", None) == "npu"
+
+    def __hash__(self) -> int:
+        return hash("npu")
+
+
+_NPU_DEVICE = _NpuDevice()
+
+
+class _NpuTensor(torch.Tensor):
+    @property
+    def device(self) -> Any:
+        return _NPU_DEVICE
+
+
+def _as_npu(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.as_subclass(_NpuTensor)
+
+
+def _npu_qsa_layer(cache: torch.Tensor, *, use_wrapper: bool = False) -> AscendQwen4ExpQSAAttention:
+    layer = AscendQwen4ExpQSAAttention()
+    if use_wrapper:
+        rotary = _RotaryDelegate()
+        rotary.cos_sin_cache = cache
+        layer.rotary_emb = rotary
+    else:
+        layer.rotary_emb = SimpleNamespace(cos_sin_cache=cache)
+    layer.q_norm = SimpleNamespace(weight=_as_npu(torch.empty(1, dtype=torch.float32)))
+    return layer
+
+
+def test_prepare_positions_uses_fused_rope_cache_gather():
+    cache = _as_npu(torch.arange(64 * 8, dtype=torch.float32).reshape(64, 8))
+    layer = _npu_qsa_layer(cache, use_wrapper=True)
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer])
+    assert isinstance(layer.rotary_emb, input_adapter._Qwen4ExpPreparedRotaryEmbedding)
+    positions = _as_npu(torch.tensor([3, -1, 100], dtype=torch.int64))
+    buffer = _as_npu(torch.zeros((3, 8), dtype=torch.float32))
+    cos_buffer = _as_npu(torch.zeros((3, 4), dtype=torch.float32))
+    sin_buffer = _as_npu(torch.zeros((3, 4), dtype=torch.float32))
+    key = (cache.data_ptr(), (3, 8), torch.float32, layer.q_norm.weight.device)
+    adapter._rope_buffers[key] = buffer
+    adapter._rope_pair_buffers[key] = (cos_buffer, sin_buffer)
+    calls = []
+
+    def fused(pos, cos_sin, out, cos_out, sin_out):
+        calls.append((pos, cos_sin, out, cos_out, sin_out))
+        out.copy_(_as_npu(torch.full((3, 8), 7.0)))
+        cos_out.copy_(_as_npu(torch.full((3, 4), 1.0)))
+        sin_out.copy_(_as_npu(torch.full((3, 4), 2.0)))
+        return True
+
+    adapter._prepare_rope_cache_npu = fused
+
+    adapter.prepare_positions(positions, 3)
+
+    assert len(calls) == 1
+    pos, cache_arg, out, cos_out, sin_out = calls[0]
+    assert pos.data_ptr() == positions.data_ptr()
+    assert cache_arg is cache
+    assert out is buffer
+    assert cos_out is cos_buffer and sin_out is sin_buffer
+    assert adapter._rope_pair_buffers[key] == (cos_out, sin_out)
+    assert layer.rotary_emb._prepared_cos_sin is buffer
+    assert layer.rotary_emb._prepared_cos is cos_out
+    assert layer.rotary_emb._prepared_sin is sin_out
+    torch.testing.assert_close(buffer.as_subclass(torch.Tensor), torch.full((3, 8), 7.0))
+    torch.testing.assert_close(cos_out.as_subclass(torch.Tensor), torch.full((3, 4), 1.0))
+    torch.testing.assert_close(sin_out.as_subclass(torch.Tensor), torch.full((3, 4), 2.0))
+
+
+def test_prepare_positions_fused_cache_and_split_buffers_are_persistent_and_shared():
+    cache = _as_npu(torch.arange(64 * 8, dtype=torch.float32).reshape(64, 8))
+    first = _npu_qsa_layer(cache, use_wrapper=True)
+    second = _npu_qsa_layer(cache, use_wrapper=True)
+    second.layer_name = "model.layers.1.self_attn"
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([first, second])
+    assert first.rotary_emb is not second.rotary_emb
+    key = (cache.data_ptr(), (2, 8), torch.float32, first.q_norm.weight.device)
+    buffer = _as_npu(torch.zeros((2, 8), dtype=torch.float32))
+    cos_buffer = _as_npu(torch.zeros((2, 4), dtype=torch.float32))
+    sin_buffer = _as_npu(torch.zeros((2, 4), dtype=torch.float32))
+    adapter._rope_buffers[key] = buffer
+    adapter._rope_pair_buffers[key] = (cos_buffer, sin_buffer)
+    calls = []
+
+    def fused(pos, cos_sin, out, cos_out, sin_out):
+        calls.append((out, cos_out, sin_out))
+        value = float(int(pos[0]))
+        out.fill_(value)
+        cos_out.fill_(value + 1)
+        sin_out.fill_(value + 2)
+        return True
+
+    adapter._prepare_rope_cache_npu = fused
+
+    adapter.prepare_positions(_as_npu(torch.tensor([1, 2], dtype=torch.int64)), 2)
+    assert len(calls) == 1
+    assert calls[0] == (buffer, cos_buffer, sin_buffer)
+    assert first.rotary_emb._prepared_cos_sin is buffer
+    assert first.rotary_emb._prepared_cos is cos_buffer
+    assert first.rotary_emb._prepared_sin is sin_buffer
+    assert second.rotary_emb._prepared_cos_sin is buffer
+    assert second.rotary_emb._prepared_cos is cos_buffer
+    assert second.rotary_emb._prepared_sin is sin_buffer
+    torch.testing.assert_close(buffer.as_subclass(torch.Tensor), torch.ones((2, 8)))
+
+    adapter.prepare_positions(_as_npu(torch.tensor([4, 5], dtype=torch.int64)), 2)
+    assert len(calls) == 2
+    assert calls[1] == (buffer, cos_buffer, sin_buffer)
+    assert first.rotary_emb._prepared_cos_sin is buffer
+    assert second.rotary_emb._prepared_cos_sin is buffer
+    torch.testing.assert_close(buffer.as_subclass(torch.Tensor), torch.full((2, 8), 4.0))
+    torch.testing.assert_close(cos_buffer.as_subclass(torch.Tensor), torch.full((2, 4), 5.0))
+    torch.testing.assert_close(sin_buffer.as_subclass(torch.Tensor), torch.full((2, 4), 6.0))
+
+
+def test_prepare_positions_falls_back_when_fused_gather_rejects():
+    cache_values = torch.arange(64 * 8, dtype=torch.float32).reshape(64, 8)
+    cache = _as_npu(cache_values)
+    layer = _npu_qsa_layer(cache, use_wrapper=True)
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer])
+    positions_values = torch.tensor([3, -2, 100], dtype=torch.int64)
+    positions = _as_npu(positions_values)
+    buffer = _as_npu(torch.zeros((3, 8), dtype=torch.float32))
+    cos_buffer = _as_npu(torch.zeros((3, 4), dtype=torch.float32))
+    sin_buffer = _as_npu(torch.zeros((3, 4), dtype=torch.float32))
+    key = (cache.data_ptr(), (3, 8), torch.float32, layer.q_norm.weight.device)
+    adapter._rope_buffers[key] = buffer
+    adapter._rope_pair_buffers[key] = (cos_buffer, sin_buffer)
+    calls = []
+
+    def reject(pos, cos_sin, out, cos_out, sin_out):
+        calls.append((out, cos_out, sin_out))
+        return False
+
+    adapter._prepare_rope_cache_npu = reject
+
+    adapter.prepare_positions(positions, 3)
+
+    assert len(calls) == 1
+    assert calls[0] == (buffer, cos_buffer, sin_buffer)
+    expected = cache_values[positions_values.clamp(0, 63)]
+    torch.testing.assert_close(buffer.as_subclass(torch.Tensor), expected)
+    torch.testing.assert_close(cos_buffer.as_subclass(torch.Tensor), expected[:, :4])
+    torch.testing.assert_close(sin_buffer.as_subclass(torch.Tensor), expected[:, 4:])
+    assert layer.rotary_emb._prepared_cos_sin is buffer
+    assert layer.rotary_emb._prepared_cos is cos_buffer
+    assert layer.rotary_emb._prepared_sin is sin_buffer
+
+
+def test_prepare_positions_skips_fused_gather_on_cpu():
+    delegate = _RotaryDelegate()
+    delegate.cos_sin_cache = torch.arange(64 * 8, dtype=torch.float32).reshape(64, 8)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.rotary_emb = delegate
+    layer.q_norm = SimpleNamespace(weight=torch.empty(1))
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer])
+    calls = []
+
+    def fused(*args):
+        calls.append(args)
+        return True
+
+    adapter._prepare_rope_cache_npu = fused
+    positions = torch.tensor([1, 2], dtype=torch.int64)
+
+    adapter.prepare_positions(positions, 2)
+
+    assert calls == []
+    expected = delegate.cos_sin_cache[[1, 2]]
+    wrapper = layer.rotary_emb
+    assert isinstance(wrapper, input_adapter._Qwen4ExpPreparedRotaryEmbedding)
+    torch.testing.assert_close(wrapper._prepared_cos_sin, expected)
+    torch.testing.assert_close(wrapper._prepared_cos, expected[:, :4])
+    torch.testing.assert_close(wrapper._prepared_sin, expected[:, 4:])
+    assert adapter._rope_buffers == {}
+    assert adapter._rope_pair_buffers == {}
+    assert len(adapter._rope_workspaces) == 1
+
+
+def test_prepare_positions_mrope_split_buffers_reach_wrapper_without_copy(monkeypatch):
+    import vllm.model_executor.layers.rotary_embedding.mrope as mrope_module
+
+    delegate = _RotaryDelegate()
+    cache = torch.arange(16 * 4, dtype=torch.float32).reshape(16, 4)
+    delegate.cos_sin_cache = cache
+    layer = AscendQwen4ExpQSAAttention()
+    layer.rotary_emb = delegate
+    layer.q_norm = SimpleNamespace(weight=torch.empty(1))
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer])
+    positions = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int64)
+
+    adapter.prepare_positions(positions, 2)
+
+    wrapper = layer.rotary_emb
+    assert isinstance(wrapper, input_adapter._Qwen4ExpPreparedRotaryEmbedding)
+    cos = wrapper._prepared_cos
+    sin = wrapper._prepared_sin
+    assert cos is not None and sin is not None
+    assert cos.shape == sin.shape == (3, 2, 2)
+    assert cos.is_contiguous() and sin.is_contiguous()
+    expected = cache[positions]
+    torch.testing.assert_close(cos, expected[..., :2])
+    torch.testing.assert_close(sin, expected[..., 2:])
+    captured = {}
+
+    def fake_mrope(query, key, cos_arg, sin_arg, *args):
+        captured["cos"] = cos_arg
+        captured["sin"] = sin_arg
+        return query, key
+
+    monkeypatch.setattr(mrope_module, "triton_mrope", fake_mrope)
+    query = torch.zeros((2, 4))
+    key = torch.zeros((2, 4))
+
+    wrapper._forward_prepared(positions, query, key)
+
+    assert captured["cos"] is cos
+    assert captured["sin"] is sin
+
+
+def test_eager_positions_share_one_growable_workspace_without_per_shape_retention():
+    delegate = _RotaryDelegate()
+    cache = torch.arange(64 * 8, dtype=torch.float32).reshape(64, 8)
+    delegate.cos_sin_cache = cache
+    layer = AscendQwen4ExpQSAAttention()
+    layer.rotary_emb = delegate
+    layer.q_norm = SimpleNamespace(weight=torch.empty(1))
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer])
+    workspace_key = (cache.data_ptr(), 8, torch.float32, layer.q_norm.weight.device)
+
+    first_positions = torch.tensor([1, 2], dtype=torch.int64)
+    adapter.prepare_positions(first_positions, 2)
+    first_buffer = layer.rotary_emb._prepared_cos_sin
+    assert first_buffer.shape == (2, 8)
+    assert adapter._rope_buffers == {}
+    assert adapter._rope_pair_buffers == {}
+    workspace = adapter._rope_workspaces[workspace_key]
+    first_capacity = workspace._capacity_rows
+
+    # A smaller eager shape reuses the same workspace allocation.
+    second_positions = torch.tensor([3], dtype=torch.int64)
+    adapter.prepare_positions(second_positions, 1)
+    second_buffer = layer.rotary_emb._prepared_cos_sin
+    assert second_buffer.shape == (1, 8)
+    assert second_buffer.data_ptr() == first_buffer.data_ptr()
+    assert workspace._capacity_rows == first_capacity
+    torch.testing.assert_close(second_buffer, cache[second_positions])
+    torch.testing.assert_close(layer.rotary_emb._prepared_cos, cache[second_positions][:, :4])
+    torch.testing.assert_close(layer.rotary_emb._prepared_sin, cache[second_positions][:, 4:])
+    assert adapter._rope_buffers == {}
+
+    # A larger eager shape grows the workspace in place.
+    third_positions = torch.arange(3, 9, dtype=torch.int64).reshape(3, 2)
+    adapter.prepare_positions(third_positions, 2)
+    third_buffer = layer.rotary_emb._prepared_cos_sin
+    assert third_buffer.shape == (3, 2, 8)
+    assert workspace._capacity_rows >= 6
+    torch.testing.assert_close(third_buffer, cache[third_positions])
+    torch.testing.assert_close(layer.rotary_emb._prepared_cos, cache[third_positions][..., :4])
+    torch.testing.assert_close(layer.rotary_emb._prepared_sin, cache[third_positions][..., 4:])
+
+    # Many distinct prefill lengths keep one bounded workspace per cache.
+    for length in range(1, 33):
+        positions = (torch.arange(length) % 64).to(torch.int64)
+        adapter.prepare_positions(positions, length)
+        assert layer.rotary_emb._prepared_cos_sin.shape == (length, 8)
+        torch.testing.assert_close(layer.rotary_emb._prepared_cos_sin, cache[positions])
+    assert list(adapter._rope_workspaces) == [workspace_key]
+    assert workspace._capacity_rows <= 2 * 32
+    assert adapter._rope_buffers == {}
+    assert adapter._rope_pair_buffers == {}
+
+
+def test_captured_positions_keep_stable_buffers_while_eager_shapes_use_workspace():
+    delegate = _RotaryDelegate()
+    cache = torch.arange(64 * 8, dtype=torch.float32).reshape(64, 8)
+    delegate.cos_sin_cache = cache
+    layer = AscendQwen4ExpQSAAttention()
+    layer.rotary_emb = delegate
+    layer.q_norm = SimpleNamespace(weight=torch.empty(1))
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer])
+    dtype = layer.q_norm.weight.dtype
+    device = layer.q_norm.weight.device
+
+    capture_positions = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+    adapter.prepare_positions(capture_positions, 4, for_capture=True)
+    key = (cache.data_ptr(), (4, 8), dtype, device)
+    stable_buffer = adapter._rope_buffers[key]
+    stable_cos, stable_sin = adapter._rope_pair_buffers[key]
+    assert layer.rotary_emb._prepared_cos_sin is stable_buffer
+    assert layer.rotary_emb._prepared_cos is stable_cos
+    assert layer.rotary_emb._prepared_sin is stable_sin
+    assert adapter._rope_workspaces == {}
+
+    # A second captured geometry keeps its own fixed-address buffers.
+    other_positions = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int64)
+    adapter.prepare_positions(other_positions, 2, for_capture=True)
+    other_key = (cache.data_ptr(), (3, 2, 8), dtype, device)
+    other_buffer = adapter._rope_buffers[other_key]
+    assert other_buffer.data_ptr() != stable_buffer.data_ptr()
+    assert adapter._rope_buffers[key] is stable_buffer
+    assert adapter._rope_pair_buffers[key] == (stable_cos, stable_sin)
+
+    # Eager prefill shapes use the growable workspace and do not touch capture buffers.
+    eager_positions = torch.arange(5, dtype=torch.int64)
+    adapter.prepare_positions(eager_positions, 5)
+    assert layer.rotary_emb._prepared_cos_sin.shape == (5, 8)
+    assert layer.rotary_emb._prepared_cos_sin is not stable_buffer
+    assert set(adapter._rope_buffers) == {key, other_key}
+    assert len(adapter._rope_workspaces) == 1
+    torch.testing.assert_close(stable_buffer, cache[capture_positions])
+
+    # Replaying a captured shape refreshes the captured buffers in place.
+    replay_positions = torch.tensor([9, 10, 11, 12], dtype=torch.int64)
+    adapter.prepare_positions(replay_positions, 4)
+    assert layer.rotary_emb._prepared_cos_sin is stable_buffer
+    assert layer.rotary_emb._prepared_cos is stable_cos
+    assert layer.rotary_emb._prepared_sin is stable_sin
+    assert adapter._rope_buffers[key] is stable_buffer
+    torch.testing.assert_close(stable_buffer, cache[replay_positions])
+    torch.testing.assert_close(stable_cos, cache[replay_positions][:, :4])
+    torch.testing.assert_close(stable_sin, cache[replay_positions][:, 4:])
