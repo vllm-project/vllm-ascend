@@ -95,6 +95,8 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.invalid_block_ids_lock = threading.Lock()
     thread.finished_requests = queue.SimpleQueue()
     thread.request_queue = queue.Queue()
+    thread._dp_index = 0
+    thread._replica_selection_counters = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     for name, value in overrides.items():
         setattr(thread, name, value)
     thread._process_next = (
@@ -1758,6 +1760,26 @@ def test_validate_remote_metadata_rejects_invalid_topology(
 ) -> None:
     with pytest.raises(ValueError, match=expected_error):
         MooncakePullRecvingThread._validate_remote_metadata(metadata, "engine-p")
+
+
+@pytest.mark.parametrize("mode", ["request", "batch"])
+def test_replica_round_robin_continues_per_engine_across_queue_items(mode: str) -> None:
+    thread = make_thread(pull_transfer_mode=mode, _dp_index=1)
+    thread._get_remote_metadata = MagicMock(side_effect=[None, RuntimeError("unavailable"), None, None, None])
+    indices = {}
+
+    def record_indices(_engine, _metadata, requests, selection_index_offset=0):
+        indices.update({rid: i for i, rid in enumerate(requests, start=selection_index_offset)})
+        return {}, None
+
+    thread._submit_transfer_group = MagicMock(side_effect=record_indices)
+    for engine, ids in [("p0", "a"), ("p0", "b"), ("p1", "c"), ("p0", "de"), ("p0", "f")]:
+        thread.add_requests(engine, {rid: make_req_meta(engine_id=engine) for rid in ids})
+        thread._process_next()
+
+    # A failed metadata lookup consumes no index. Each producer starts at the DP index.
+    assert indices == {"a": 1, "c": 1, "d": 2, "e": 3, "f": 4}
+    assert thread.get_and_clear_finished_requests().failed_recving == {"b"}
 
 
 @pytest.mark.parametrize("can_report", [True, False])
