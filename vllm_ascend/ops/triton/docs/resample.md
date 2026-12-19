@@ -1,106 +1,36 @@
-# Resample (`resample` / `_resample_kernel` / `_categorical_finalize_kernel`)
+# resample
 
 ## Description
 
-- **Function**: resamples the first rejected token, or the bonus token when all draft tokens are accepted, during Model Runner V2 speculative decoding on Ascend NPU.
-- **Python entry point**: `resample` in `vllm_ascend/ops/triton/spec_decode/resample.py`.
-- **Implementation**: two Triton kernels. `_resample_kernel` scans the vocabulary and produces one block statistic per request/vocabulary block. `_categorical_finalize_kernel` uses one request-level random threshold to select the final categorical token.
-- **Integration**: the surrounding rejection kernel still owns draft-token verification and the greedy rejected-token argmax. `resample` updates `sampled` and `num_sampled` in place.
-
-The previous NPU implementation converted the rejected distribution to residual logits, generated one Gumbel value for every vocabulary token, reduced block-local maxima, and then used `_insert_resampled_kernel` to select the final token. This implementation samples the same categorical distributions directly from probability mass and does not materialize full-vocabulary Gumbel noise.
-
-### Supported resample branches
-
-For request `r`, let
-
-```text
-start = cu_num_logits[r]
-step  = num_sampled[r]              # rejected step on entry
-row   = start + step
-end   = cu_num_logits[r + 1]
-```
-
-`row == end - 1` is the bonus row.
-
-The operator supports:
-
-1. **Random full-draft residual**
-   \[
-   m_i = \max(p_i-q_i, 0),
-   \quad
-   p_i = \exp(\ell^t_i-\operatorname{LSE}_t),
-   \quad
-   q_i = \exp(\ell^d_i-\operatorname{LSE}_d).
-   \]
-
-2. **Random one-hot residual**
-   \[
-   m_i =
-   \begin{cases}
-   p_i, & i \ne i_\text{draft},\\
-   0, & i = i_\text{draft}.
-   \end{cases}
-   \]
-
-3. **Random bonus**
-   \[
-   P(i) = \operatorname{softmax}(\ell^t)_i.
-   \]
-
-4. **Greedy bonus**: selects the global target argmax.
-
-5. **Greedy non-bonus rejection**: does not overwrite the target argmax already written by the verification kernel; it only advances `num_sampled`.
-
-Individual `-inf` vocabulary entries are valid and contribute zero probability mass.
-
-### Two-stage categorical flow
-
-With `_RESAMPLE_BLOCK_SIZE = 1024`:
-
-```text
-num_blocks = ceil(vocab_size / 1024)
-total_tasks = num_reqs * num_blocks
-num_workers = min(vector_core_num, total_tasks)
-```
-
-`_resample_kernel` flattens `(req_idx, block_idx)` into one task space. Tasks are split into contiguous ranges so workers differ by at most one task:
-
-```text
-base  = total_tasks // num_workers
-extra = total_tasks % num_workers
-```
-
-The first `extra` workers execute `base + 1` tasks and the rest execute `base` tasks. Every workspace cell has one writer, so atomics are unnecessary.
-
-For residual rows the first stage stores the sum of token masses in each block. For bonus rows it stores:
-
-```text
-block_max
-block_argmax
-block_sumexp = sum(exp(logit - block_max))
-```
-
-The finalize kernel converts bonus block sums to a common global-max scale.
-
-For random requests it draws one value
-
-```text
-u ~ Uniform[0, 1)
-threshold = u * total_mass
-```
-
-and uses the same global threshold for both hierarchy levels:
-
-1. select the first block whose cumulative mass crosses `threshold`;
-2. subtract the mass before that block;
-3. rebuild only the selected 1024-token block;
-4. select the first token whose cumulative mass crosses the remaining threshold.
-
-No second random draw is needed.
+- **Function**: Resamples the first rejected token, or the bonus token when all draft tokens are accepted, during Model Runner V2 speculative decoding on Ascend NPU. The surrounding verification kernel in `vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py` still owns draft-token verification and greedy rejected-token argmax; `resample` updates `sampled` and `num_sampled` in place.
+- **Formula**: For request `r`, let `start = cu_num_logits[r]`, `step = num_sampled[r]` (rejected/bonus step on entry), `row = start + step`, `end = cu_num_logits[r + 1]`, `T = temperature[expanded_idx_mapping[row]]`, and `T_d = draft_temperature[expanded_idx_mapping[row]]` (defaults to `T` when `draft_temperature is None`). `row == end - 1` is the bonus row.
+  1. **Random full-draft residual** (`T != 0`, non-bonus, valid `draft_sampled[row + 1] >= 0`, `has_draft_logits=True`):
+     $$
+     m_i = \max(p_i - q_i, 0), \quad
+     p_i = \exp(\ell^t_i - \operatorname{LSE}_t + \log p_\tau), \quad
+     q_i = \begin{cases} \exp(\ell^d_i / T_d - \operatorname{LSE}_d), & i < V_{\text{draft}}, \\ 0, & i \ge V_{\text{draft}}, \end{cases}
+     $$
+     where $\log p_\tau = \text{cumulative\_log\_p}[\text{row} - 1]$ when `use_block_verification=True`, `has_draft_logits=True`, and `step > 0` (otherwise `0`).
+  2. **Random one-hot residual** (`T != 0`, non-bonus, valid `draft_sampled[row + 1] >= 0`, `has_draft_logits=False`):
+     $$
+     m_i = \begin{cases} p_i, & i \ne i_{\text{draft}}, \\ 0, & i = i_{\text{draft}}. \end{cases}
+     $$
+  3. **Random bonus** (`T != 0`, `row == end - 1` or invalid `draft_sampled[row + 1] < 0`): $P(i) = \operatorname{softmax}(\ell^t)_i$.
+  4. **Greedy bonus** (`T == 0`, `row == end - 1`): selects the global target argmax (lowest index on ties).
+  5. **Greedy non-bonus rejection** (`T == 0`, `row < end - 1`): preserves the target argmax already written by the verification kernel and advances `num_sampled[r] = step + 1`.
+- **Algorithm flow** (two-stage categorical resampling with `_RESAMPLE_BLOCK_SIZE = 1024`):
+  1. `_resample_kernel` flattens `(req_idx, block_idx)` into `num_reqs * ceil(vocab_size / 1024)` work items across `min(vector_core_num, total_tasks)` persistent vector-core workers:
+     - Greedy non-bonus rows skip all vocabulary reads/writes immediately.
+     - Greedy bonus rows compute and store only per-block `(block_max, block_argmax)` and skip `tl.exp`, `tl.sum`, and `local_mass` writes.
+     - Random residual rows accumulate per-block probability mass into `local_mass`; random bonus rows store `local_max`, `local_argmax`, and local `sum(exp(logit - block_max))`.
+  2. `_categorical_finalize_kernel` launches one program per request:
+     - Greedy rows early-return without reading `local_mass`, `draft_sampled`, or invoking RNG: greedy bonus reduces `local_max` (sanitizing `NaN` to `-inf` and clamping `greedy_selected_block` via `tl.minimum(greedy_selected_block, num_blocks - 1)` to keep `local_argmax` loads in bounds), loads `local_argmax`, writes `sampled[r, step]`, and advances `num_sampled[r]`.
+     - Random rows draw one uniform scalar `u ~ Uniform[0, 1)`, select the first block crossing `u * total_mass` (falling back to the last positive-mass block under FP32 rounding), rebuild token masses for only that 1024-token block, fall back to a cold global target-`argmax` scan over `target_logits` if total or selected-block mass underflows to zero, write the selected token into `sampled[r, step]`, and advance `num_sampled[r]`.
+- **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT (A5) Products in eager execution and ACLGraph/NPUGraph capture and replay (zero host-device synchronizations). Ascend 310P uses its separate non-Triton rejection sampler path (`vllm_ascend/_310p/worker/v2/rejection_sampler.py`). **Hardware validation status**: validated locally on Ascend 910B4-1 (Atlas A2); Atlas A3 validation runs in PR and nightly CI, and Atlas A5 validation runs in nightly CI (`singlecard-ops-a5`).
 
 ## Parameters
 
-### Python entry point: `resample`
+The Python entry point is `resample(...)` in `vllm_ascend/ops/triton/spec_decode/resample.py`.
 
 ```python
 def resample(
@@ -117,150 +47,91 @@ def resample(
     seed: torch.Tensor,
     pos: torch.Tensor,
     has_draft_logits: bool | None = None,
+    cumulative_log_p: torch.Tensor | None = None,
+    use_block_verification: bool = False,
+    draft_temperature: torch.Tensor | None = None,
 ) -> None:
 ```
 
-| Parameter | Input/Output/Attribute | Shape | Contract |
-| --- | --- | --- | --- |
-| `sampled` | Input/Output | `[num_reqs, num_speculative_steps + 1]` | int64 output buffer. Random rejected/bonus tokens and greedy bonus tokens are written in place. |
-| `num_sampled` | Input/Output | `[num_reqs]` | int32. On entry it is the rejected/bonus step. On return it is `step + 1`. |
-| `target_logits` | Input | `[num_logits, vocab_size]` | fp16, bf16, or fp32. Vocabulary dimension must be contiguous. |
-| `target_rejected_logsumexp` | Input | `[num_reqs]` | fp32 LSE for each rejected row. |
-| `draft_logits` | Input | `[max_num_reqs, num_speculative_steps, vocab_size]` or `None` | fp16, bf16, or fp32. `None` selects one-hot draft semantics. Vocabulary dimension must be contiguous when present. |
-| `draft_rejected_logsumexp` | Input | `[num_reqs]` | fp32 LSE for each rejected draft row. |
-| `cu_num_logits` | Input | `[num_reqs + 1]` | int32 prefix sum of logit rows. Request lengths may be ragged. |
-| `expanded_idx_mapping` | Input | `[num_logits]` | int32 mapping from global logit row to request-state row. |
-| `draft_sampled` | Input | `[num_logits]` | int32 shifted draft-token stream. One-hot rejection reads `draft_sampled[row + 1]`. |
-| `temperature` | Input | `[max_num_reqs]` | fp32. Zero is the greedy sentinel; non-zero selects random sampling. |
-| `seed` | Input | `[max_num_reqs]` | int64 request-state seed. |
-| `pos` | Input | `[num_logits]` | int64 logical position; currently cast to int32 by the NPU random path. |
-| `has_draft_logits` | Attribute | scalar | If `None`, inferred from `draft_logits is not None`. Pass `False` when an upper layer replaced `None` with a dummy tensor. |
-
-`temperature` is used here to distinguish greedy and random rows. The surrounding rejection path owns the logits/LSE preprocessing contract.
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `sampled` | Input/Output | Output token buffer `[num_reqs, num_speculative_steps + 1]`; updated in place for random rows and greedy bonus rows | int64 | ND |
+| `num_sampled` | Input/Output | Rejected/bonus step on entry `[num_reqs]`; incremented in place by `1` on exit | int32 | 1D ND |
+| `target_logits` | Input | Target model logits `[num_logits, vocab_size]` | fp16 / bf16 / fp32 | 2D ND (`stride(-1) == 1`) |
+| `target_rejected_logsumexp` | Input | Per-request target log-sum-exp `[num_reqs]` for rejected rows | fp32 | 1D ND |
+| `draft_logits` | Input | Raw unscaled draft logits `[max_num_reqs, num_speculative_steps, draft_vocab_size]` or `None` (scaled by `1 / draft_temperature` on random full-draft residual) | fp16 / bf16 / fp32 or `None` | 3D ND (`stride(-1) == 1` when used) |
+| `draft_rejected_logsumexp` | Input | Per-request temperature-scaled draft log-sum-exp `[num_reqs]` | fp32 | 1D ND |
+| `cu_num_logits` | Input | Cumulative logit row offsets `[num_reqs + 1]` supporting ragged request lengths | int32 | 1D ND |
+| `expanded_idx_mapping` | Input | Mapping `[num_logits]` from flattened logit row to request-state slot | int32 | 1D ND |
+| `draft_sampled` | Input | Shifted draft-token stream `[num_logits]`; non-bonus reads `draft_sampled[row + 1]` (negative sentinel `-1` falls back to target softmax on random rows) | int32 / int64 | 1D ND |
+| `temperature` | Input | Per-request target temperature `[max_num_reqs]`; `0.0` selects the greedy fast-path and also serves as the default when `draft_temperature is None` | fp32 | 1D ND |
+| `seed` | Input | Per-request Philox RNG seed `[max_num_reqs]` | int64 | 1D ND |
+| `pos` | Input | Logical token position `[num_logits]` (cast to int32 for Ascend Philox) | int32 / int64 | 1D ND |
+| `has_draft_logits` | Attribute | Whether `draft_logits` holds real draft logits (`None` infers `draft_logits is not None`; pass `False` if a dummy tensor replaced `None`) | Python bool or `None` | scalar |
+| `cumulative_log_p` | Input | Optional cumulative accepted log-probability ratio `[num_logits]` required when `use_block_verification=True` | fp32 or `None` | 1D ND |
+| `use_block_verification` | Attribute | Enables block-verification prefix scaling (`cumulative_log_p`) for full-draft residuals | Python bool | scalar |
+| `draft_temperature` | Input | Optional per-request draft sampling temperatures `[max_num_reqs]` for full-draft residuals (defaults to `temperature` when `None`) | fp32 or `None` | 1D ND |
 
 ### Internal workspace
 
-| Workspace | Shape | dtype | Meaning |
-| --- | --- | --- | --- |
-| `local_argmax` | `[num_reqs, num_blocks]` | int64 | Global token ID of each bonus block argmax; consumed by greedy bonus finalize. |
-| `local_max` | `[num_reqs, num_blocks]` | fp32 | Bonus block maximum. |
-| `local_mass` | `[num_reqs, num_blocks]` | fp32 | Residual block mass, or bonus block local sum-exp. |
-
-Workspace dtype is independent of the input logits dtype. Target/draft logits are converted to fp32 before exponential, subtraction, and reduction operations.
+`resample` allocates temporary per-call workspaces (`local_argmax` `[num_reqs, num_blocks]` int64, `local_max` `[num_reqs, num_blocks]` fp32, `local_mass` `[num_reqs, num_blocks]` fp32). Inactive branches may leave unused workspace cells unwritten (for example, `local_mass` is unwritten for greedy rows and greedy non-bonus rows do not consume any workspace cells).
 
 ## Constraints
 
-- The operator is inference-only and has no backward path.
-- `target_logits` and full `draft_logits` support fp16, bf16, and fp32.
-- Probability-mass arithmetic and block statistics use fp32.
-- The vocabulary dimension must be contiguous:
-  ```text
-  target_logits.stride(-1) == 1
-  draft_logits.stride(-1) == 1  # when full draft logits are used
-  ```
-  Earlier dimensions may use non-default strides because their strides are passed explicitly.
-- `draft_logits=None` selects one-hot draft semantics. If an upper layer already replaced `None` with a dummy tensor, it must pass the original semantic flag through `has_draft_logits=False`.
-- `has_draft_logits=True` with `draft_logits=None` is invalid.
-- `num_reqs == 0` is supported as a no-op.
-- `vocab_size == 0` is rejected.
-- Individual `-inf` logits are supported and represent zero-mass tokens. Padded vocabulary lanes are masked to zero mass and cannot be sampled.
-- NaN, `+inf`, and rows containing only `-inf` do not receive a stronger exceptional-value contract than the previous Triton Gumbel resample path. Normal masked `-inf` entries are part of the supported path.
-- Full-draft residual mass is fp32 `max(p - q, 0)`. Extremely small positive residuals can be lost when `p` and `q` are nearly equal; there is no fp64 residual mode in this Triton operator.
-- `pos` is cast to int32 for the current Ascend Philox path, so valid logical positions must fit in int32.
-- Callers own index validity. In particular:
-  ```text
-  0 <= num_sampled[r] < cu_num_logits[r + 1] - cu_num_logits[r]
-  0 <= expanded_idx_mapping[row] < max_num_reqs
-  ```
-- For one-hot non-bonus rejection, `draft_sampled[row + 1]` must be valid.
-- Inactive branches may leave some workspace cells unwritten. `_categorical_finalize_kernel` masks those loads. Greedy non-bonus rows must never consume those workspace cells.
+- Inference-only operator with no backward path; modifies only `sampled` and `num_sampled` in place.
+- `target_logits` and `draft_logits` must be contiguous along the vocabulary dimension (`stride(-1) == 1`); earlier dimensions may use arbitrary strides.
+- When `has_draft_logits=True`, `draft_logits` cannot be `None`: on `vllm 0.34.0`, the effective vocabulary width is clamped to `min(target_logits.shape[1], draft_logits.size(-1))`; on vLLM main, `draft_logits.size(-1) <= target_logits.shape[1]` is asserted and target-only vocabulary columns beyond `draft_logits.size(-1)` are treated as having zero draft probability mass.
+- When `use_block_verification=True`, `cumulative_log_p` must not be `None`.
+- `num_reqs == 0` returns immediately as a no-op; `vocab_size == 0` raises `ValueError`.
+- Callers guarantee `0 <= num_sampled[r] < cu_num_logits[r + 1] - cu_num_logits[r]` and `0 <= expanded_idx_mapping[row] < max_num_reqs`. For non-bonus rows, `draft_sampled[row + 1]` is either a valid token ID in `[0, vocab_size)` or a negative placeholder (`-1`, which falls back to target softmax on random rows and is ignored on greedy rows).
+- Individual `-inf` logits are supported as zero-mass tokens and padded tail lanes are masked out. On greedy bonus rows, `NaN` block maxima are defensively replaced with `-inf` and out-of-range block selection is clamped via `tl.minimum(greedy_selected_block, num_blocks - 1)` to prevent OOB `local_argmax` reads; stochastic exceptional (`NaN`/`+inf`/all-`-inf`) inputs retain the same undefined contract as the legacy Gumbel path.
+- Probability-mass arithmetic is performed in fp32 (no fp64 residual mode), and `pos` must fit in int32 for Ascend Philox.
+- **Graph-mode & specialization**: Contains zero host-device synchronizations and supports ACLGraph/NPUGraph capture and replay across dynamic `temperature` (greedy/random/mixed) changes. `temperature`, `is_greedy`, and `is_bonus` are runtime device values; changing greedy vs random requests does not trigger JIT recompilation. Compile-time specialization depends only on tensor dtypes, `BLOCK_SIZE` (fixed `1024`), `PADDED_NUM_BLOCKS` (fixed per model `vocab_size`), `HAS_DRAFT_LOGITS`, `USE_BLOCK_VERIFICATION`, and non-suppressed strides/pointers.
 
 ## Origin and Differences
 
-- **Origin**: replaces the previous NPU MRV2 `_resample_kernel` / `_npu_gumbel_block_argmax` / upstream `_insert_resampled_kernel` path in `vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py`.
-- **Previous random algorithm**:
-  ```text
-  residual logits
-      -> one random Gumbel value per vocabulary token
-      -> block-local argmax
-      -> global max over block winners
-  ```
-- **Current random algorithm**:
-  ```text
-  probability mass
-      -> block mass
-      -> one uniform value per request
-      -> block threshold selection
-      -> selected-block token threshold selection
-  ```
-- Both algorithms target the same categorical distribution for valid finite inputs, but they do not preserve an identical token stream for the same `seed` and `pos`.
-- The categorical implementation avoids the full-vocabulary `-log(-log(u))` chain.
-- `_resample_kernel` uses a one-dimensional Vector-Core-aligned grid instead of one program per `(request, vocab block)`.
-- The upper layer no longer allocates `resampled_local_argmax` / `resampled_local_max` or invokes `_insert_resampled_kernel`; the standalone `resample` API owns all temporary workspace.
-- Greedy rejected-token ownership remains in the verification kernel.
-
-### Integration
-
-The upper layer must preserve whether real draft logits existed before creating a dummy pointer:
-
-```python
-has_draft_logits = draft_logits is not None
-if draft_logits is None:
-    draft_logits = target_logits.new_empty(1, 1, 1)
-```
-
-After rejection verification produces `sampled`, `num_sampled`, `target_rejected_logsumexp`, and `draft_rejected_logsumexp`, integration is:
-
-```python
-resample(
-    sampled,
-    num_sampled,
-    target_logits,
-    target_rejected_logsumexp,
-    draft_logits,
-    draft_rejected_logsumexp,
-    cu_num_logits,
-    expanded_idx_mapping,
-    draft_sampled,
-    temperature,
-    seed,
-    pos,
-    has_draft_logits=has_draft_logits,
-)
-```
+- **Origin**: Replaces the previous NPU MRV2 `_resample_kernel` / `_npu_gumbel_block_argmax` / upstream `_insert_resampled_kernel` path called from `vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py::rejection_sample`.
+- **Differences**:
+    - **NPU adaptation for performance**: Uses two-stage hierarchical categorical sampling over a Vector-Core-aligned 1D persistent worker grid instead of materializing full-vocabulary `-log(-log(u))` Gumbel noise, and adds a greedy fast-path (`temperature == 0.0`) that skips probability-mass exponentiation, `local_mass` stores, RNG, and categorical reduction in both kernels.
+    - **vLLM-Ascend contract**: Encapsulates all temporary workspace allocations inside `resample()`, supports block verification (`cumulative_log_p`) and target/draft vocab clamping, and leaves greedy non-bonus verification token ownership in `_probabilistic_rejection_kernel`.
 
 ## Test Cases
 
-The focused test replaces the previous Gumbel-specific `test_resample.py` and tests the public categorical `resample()` API rather than launching a private Triton stage directly.
+- **Reference implementations**:
+    - Deterministic and greedy paths: exact PyTorch `argmax` / constructed deterministic support (`rtol=0, atol=0`, exact integer token equality).
+    - Stochastic paths: independent analytic residual/softmax probability distributions verified via `STAT_TRIALS = 4096` empirical frequencies (`rtol=0.0, atol=0.03`).
+- **Covered scenarios**: Finite logits, partial `-inf`, vocabulary tail (`1023/1024/1025`), full-draft and one-hot residuals, random and greedy bonus (including dense business shape `vocab_size=151936` in `fp16`/`bf16`/`fp32`), greedy non-bonus preservation, ragged requests, shuffled `expanded_idx_mapping`, multi-block persistent-worker mixed greedy+random batches (with non-unit temperatures and untouched-slot checks), mixed greedy+stochastic batches with distinct `draft_temperature != temperature` and near-`1.0` Philox `u` finalization, negative `-1` `draft_sampled` placeholders (`has_draft_logits={False, True}`), multi-block greedy all-`-inf`/all-`NaN`/`NaN`/cross-block-tie safety (`fp16`/`bf16`/`fp32`), block verification, entropy-verify recovery, layout/wrapper error guards, and end-to-end `rejection_sample`.
+- **Test commands**:
+  ```bash
+  pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_resample.py
+  pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_resample.py
+  ```
 
-It defines no Triton kernel and does not reproduce the operator. Deterministic cases construct exact support; random cases compare empirical frequencies against independent analytic probability vectors.
+## Example
 
-Covered behavior:
+```python
+from vllm_ascend.ops.triton.spec_decode.resample import resample
 
-| Area | Coverage |
-| --- | --- |
-| Finite logits | deterministic and statistical random cases |
-| Partial `-inf` | zero-mass entries are never sampled; finite support keeps the expected distribution |
-| Vocabulary tail | `vocab_size = 1023, 1024, 1025` |
-| Full-draft residual | exact positive residual and normalized `(p-q)+` statistical distribution |
-| Bonus | random softmax distribution and greedy global argmax |
-| One-hot draft | rejected token exclusion, renormalized distribution, and `None`/dummy compatibility |
-| Greedy rejection | verification result is preserved and `num_sampled` advances |
-| Logits dtype | fp16, bf16, fp32 for bonus and full-draft residual |
-| Ragged requests | different request lengths and rejected steps |
-| Request-state mapping | shuffled/non-contiguous `expanded_idx_mapping` |
-| Business shape | `num_reqs=8`, `vocab_size=151936` |
-| Mixed branches | greedy rejection, greedy bonus, random bonus, and random residual in one launch |
-| Numerical residual | moderate fp32-resolvable `p≈q` case |
-| RNG | identical seed/position inputs are deterministic within the categorical implementation |
-| Layout | non-contiguous target/draft vocabulary dimensions are rejected |
-| Wrapper contract | empty batch, zero vocabulary, and contradictory `has_draft_logits=True` + `draft_logits=None` |
-| End-to-end | greedy `rejection_sample` covers immediate rejection, later rejection, and fully accepted bonus requests |
+has_draft_logits = draft_logits is not None
+if draft_logits is None:
+    draft_logits = target_logits.new_empty(1, 1, 1)
 
-Run on an Ascend environment with Triton enabled:
-
-```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_resample.py
+resample(
+    sampled=sampled,
+    num_sampled=num_sampled,
+    target_logits=target_logits,
+    target_rejected_logsumexp=target_rejected_logsumexp,
+    draft_logits=draft_logits,
+    draft_rejected_logsumexp=draft_rejected_logsumexp,
+    cu_num_logits=cu_num_logits,
+    expanded_idx_mapping=expanded_idx_mapping,
+    draft_sampled=draft_sampled,
+    temperature=temperature,
+    seed=seed,
+    pos=pos,
+    has_draft_logits=has_draft_logits,
+    cumulative_log_p=cumulative_log_p,
+    use_block_verification=use_block_verification,
+    draft_temperature=draft_temperature,
+)
 ```
-
-Performance is validated separately with `msprof op`; the numerical UT does not use Python wall time as an operator-performance metric.

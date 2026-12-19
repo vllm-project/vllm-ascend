@@ -11,6 +11,13 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.e2e.pull_request.two_card.ops.triton.resample_persistent_cases import (
+    run_greedy_bonus_business_vocab_matches_pytorch_argmax,
+    run_greedy_bonus_multiblock_all_neginf_nan_and_ties,
+    run_invalid_draft_token_greedy_and_random_non_bonus,
+    run_mixed_greedy_and_stochastic_high_u_and_draft_temp,
+    run_mixed_multiblock_persistent_workers,
+)
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.spec_decode.resample import resample
@@ -1056,3 +1063,57 @@ def test_entropy_verify_uses_unscaled_recovery():
     assert selected.sum() > num_reqs // 4
     assert (sampled[selected, 0] == 1).all()
     _assert_distribution(sampled[selected, 1], torch.tensor([0.0, 0.4, 0.6, 0.0]))
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@torch.inference_mode()
+def test_mixed_multiblock_persistent_workers(has_draft_logits):
+    """Multi-block mixed batch forces persistent workers across greedy and random tasks."""
+    run_mixed_multiblock_persistent_workers(has_draft_logits, device=DEVICE)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@torch.inference_mode()
+def test_invalid_draft_token_greedy_and_random_non_bonus(has_draft_logits):
+    """Negative draft_sampled placeholder preserves greedy result and uses target softmax for random."""
+    run_invalid_draft_token_greedy_and_random_non_bonus(has_draft_logits, device=DEVICE)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_greedy_bonus_multiblock_all_neginf_nan_and_ties(dtype):
+    """Multi-block greedy bonus handles all--inf, all-NaN, partial-NaN, and cross-block max ties safely."""
+    run_greedy_bonus_multiblock_all_neginf_nan_and_ties(dtype, device=DEVICE)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_greedy_bonus_business_vocab_matches_pytorch_argmax(dtype):
+    """Dense business-shape greedy bonus matches PyTorch argmax bit-exactly."""
+    run_greedy_bonus_business_vocab_matches_pytorch_argmax(dtype, device=DEVICE)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
+def test_mixed_greedy_and_stochastic_high_u_and_draft_temp():
+    """Mixed greedy/stochastic batch preserves draft_temperature scaling and high-u finalization."""
+    run_mixed_greedy_and_stochastic_high_u_and_draft_temp(device=DEVICE)
