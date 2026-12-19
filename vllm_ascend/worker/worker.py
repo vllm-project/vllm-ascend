@@ -826,6 +826,10 @@ class NPUWorker(GPUWorker):
         num_blocks = plan.get_num_blocks(available_bytes)
         return num_blocks * sum(spec.page_size_bytes for spec in plan.logical_cache_spec.values())
 
+    def _deferred_non_torch_memory_bytes(self) -> int:
+        """Persistent allocations that are still pending after profile_run."""
+        return 0
+
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
@@ -895,14 +899,16 @@ class NPUWorker(GPUWorker):
             profile_result.non_kv_cache_memory = (
                 profile_result.non_torch_increase + profile_result.torch_peak_increase + profile_result.weights_memory
             )
-        else:
+        deferred_bytes = self._deferred_non_torch_memory_bytes()
+        profile_result.non_kv_cache_memory += deferred_bytes
+        if self.vllm_config.attention_config.hisparse_config is not None:
             # Reuse Core's measured total, including owners retained from an
             # earlier profile. Preserve this authority for startup suggestions.
             self._hisparse_profiled_non_kv_memory = profile_result.non_kv_cache_memory
 
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
         self.peak_activation_memory = profile_result.torch_peak_increase
-        self.non_torch_memory = profile_result.non_torch_increase
+        self.non_torch_memory = profile_result.non_torch_increase + deferred_bytes
 
         free_gpu_memory = profile_result.after_profile.free_memory
         assert self.init_snapshot.free_memory > free_gpu_memory, (
