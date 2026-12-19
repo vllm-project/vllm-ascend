@@ -3,5 +3,5 @@ entries:
   - category: performance
     text: >-
       HY4 Flash on Ascend A5 now uses expanded-window FlashAttention for eligible
-      eager prefill batches with `--block-size 128`. This improves prefill throughput
-      for long prompts with a high prefix cache hit rate.
+      eager prefill batches across supported KV page sizes. With `--block-size 128`,
+      this improves prefill throughput for long prompts with a high prefix cache hit rate.

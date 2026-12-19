@@ -815,7 +815,9 @@ def build_mla_logits(scores, candidates, sink, scale):
 def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, block_size, projection_weights=None):
     """Prefill-only MLA using the checkpoint's 256-wide per-head projections."""
     if (
-        not meta.prefill_reqs
+        block_size <= 0
+        or cache.shape[0] % block_size != 0
+        or not meta.prefill_reqs
         or not all(meta.prefill_reqs)
         or meta.query_start_loc[0] != 0
         or not 512 <= q_nope.shape[0] <= 12288
