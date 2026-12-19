@@ -21,6 +21,7 @@ from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     FIXED_WEIGHT_SEED,
     FixedRandomWeightSource,
+    dummy_startup_config,
     fixed_startup_checkpoint,
 )
 
@@ -287,23 +288,32 @@ def weight_transfer_servers(
     for rank in range(tensor_parallel_size):
         wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
     port = get_open_port()
-    with rlhf_server(
-        case.model,
-        vllm_serve_args=live_update_serve_args(
-            case,
-            backend=backend,
-            port=port,
-            gpu_memory_utilization=gpu_memory_utilization,
-            tensor_parallel_size=tensor_parallel_size,
-        ),
-        server_host="127.0.0.1",
-        server_port=port,
-        env_dict=env_dict,
-    ) as server:
-        dummy_signature = generation_signature(
-            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
-        )
-        yield server, reference, dummy_signature
+    serve_args = live_update_serve_args(
+        case,
+        backend=backend,
+        port=port,
+        gpu_memory_utilization=gpu_memory_utilization,
+        tensor_parallel_size=tensor_parallel_size,
+    )
+    with dummy_startup_config(source) as config_dir:
+        if config_dir is not None:
+            # The temporary ModelSlim directory only contains configuration files.
+            serve_args.extend(["--tokenizer", case.model, "--served-model-name", case.model])
+
+        with rlhf_server(
+            config_dir or case.model,
+            vllm_serve_args=serve_args,
+            server_host="127.0.0.1",
+            server_port=port,
+            env_dict=env_dict,
+        ) as server:
+            # Quantized scales are only valid after the first transfer.
+            dummy_signature = None
+            if config_dir is None:
+                dummy_signature = generation_signature(
+                    server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
+                )
+            yield server, reference, dummy_signature
 
 
 def assert_weight_update_matches_reference(
