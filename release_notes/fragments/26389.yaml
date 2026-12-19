@@ -1,0 +1,7 @@
+pr: 26389
+entries:
+  - category: bugfix
+    text: >-
+      Graceful worker and engine shutdown no longer leaves host pinned memory
+      allocated for Qwen4 PLE and DeepSeek/HY4 Engram host offload when the
+      device context is reset.

@@ -96,6 +96,85 @@ def test_triton_warmup_failure_prevents_capture():
     freeze_gc_heap.assert_not_called()
 
 
+@patch("vllm_ascend.worker.worker.ensure_ec_transfer_shutdown")
+@patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
+def test_shutdown_releases_host_offload_before_kv_transfer_teardown(mock_kv_shutdown, mock_ec_shutdown):
+    from vllm_ascend.worker.worker import NPUWorker
+
+    events = []
+    worker = NPUWorker.__new__(NPUWorker)
+    worker._static_kernel_runtime_initialized = False
+    worker.profiler = None
+    worker.weight_transfer_engine = None
+    worker.model_runner = SimpleNamespace(
+        model=SimpleNamespace(close_shared_engram=lambda: events.append("engram")),
+        release_host_offload=lambda: events.append("host_offload"),
+        shutdown=lambda: events.append("runner_shutdown"),
+    )
+    mock_kv_shutdown.side_effect = lambda: events.append("kv")
+    mock_ec_shutdown.side_effect = lambda: events.append("ec")
+
+    worker.shutdown()
+
+    assert events == ["engram", "host_offload", "kv", "ec", "runner_shutdown"]
+
+
+def test_shutdown_continues_cleanup_after_host_offload_failure(monkeypatch):
+    from vllm_ascend.worker import worker as worker_module
+    from vllm_ascend.worker.worker import NPUWorker
+
+    events = []
+    worker = NPUWorker.__new__(NPUWorker)
+    worker._static_kernel_runtime_initialized = False
+    worker.profiler = None
+    worker.weight_transfer_engine = None
+
+    def fail_release():
+        events.append("host_offload")
+        raise RuntimeError("unregister failed")
+
+    worker.model_runner = SimpleNamespace(
+        model=SimpleNamespace(),
+        release_host_offload=fail_release,
+        shutdown=lambda: events.append("runner_shutdown"),
+    )
+    monkeypatch.setattr(worker_module, "ensure_kv_transfer_shutdown", lambda: events.append("kv"))
+    monkeypatch.setattr(worker_module, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
+
+    with pytest.raises(RuntimeError, match="unregister failed"):
+        worker.shutdown()
+
+    assert events == ["host_offload", "kv", "ec", "runner_shutdown"]
+
+
+def test_worker_early_release_and_runner_fallback_are_idempotent(monkeypatch):
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_ascend.worker import worker as worker_module
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+    from vllm_ascend.worker.worker import NPUWorker
+
+    events = []
+    owner = SimpleNamespace(close_host_offload=lambda: events.append("release"))
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.ascend_config = SimpleNamespace(
+        ascend_compilation_config=SimpleNamespace(enable_static_kernel=False, enable_npugraph_ex=False)
+    )
+    runner.model = SimpleNamespace(modules=lambda: [owner])
+    worker = NPUWorker.__new__(NPUWorker)
+    worker._static_kernel_runtime_initialized = False
+    worker.profiler = None
+    worker.weight_transfer_engine = None
+    worker.model_runner = runner
+    monkeypatch.setattr(worker_module, "ensure_kv_transfer_shutdown", lambda: events.append("kv"))
+    monkeypatch.setattr(worker_module, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
+    monkeypatch.setattr(GPUModelRunner, "shutdown", lambda self: events.append("parent"))
+
+    worker.shutdown()
+
+    assert events == ["release", "kv", "ec", "parent"]
+
+
 class TestNPUWorkerV2(TestBase):
     def test_worker_imports_planning_helpers_from_supported_lane(self):
         from vllm.v1.core import kv_cache_planning as planning

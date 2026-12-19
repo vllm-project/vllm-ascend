@@ -9,9 +9,11 @@ address the NPU gather kernel reads, so an offloaded table needs neither an H2D
 copy nor a host-side gather.
 """
 
+import contextlib
 import ctypes
 import logging
 import mmap
+import weakref
 from functools import cache
 from multiprocessing import shared_memory
 from time import monotonic
@@ -180,7 +182,7 @@ def _host_library() -> ctypes.CDLL:
     """The CANN runtime entry points that publish host memory to the device."""
 
     lib = ctypes.CDLL("libascendcl.so")
-    lib.aclrtMallocHost.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint32]
+    lib.aclrtMallocHost.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
     lib.aclrtMallocHost.restype = ctypes.c_int
     lib.aclrtFreeHost.argtypes = [ctypes.c_void_p]
     lib.aclrtFreeHost.restype = ctypes.c_int
@@ -191,6 +193,28 @@ def _host_library() -> ctypes.CDLL:
     lib.aclrtHostUnregister.argtypes = [ctypes.c_void_p]
     lib.aclrtHostUnregister.restype = ctypes.c_int
     return lib
+
+
+def _owner_ref(module):
+    try:
+        return weakref.ref(module)
+    except TypeError:
+        return lambda: module
+
+
+def _clear_owner_ptrs(buffer) -> None:
+    """Drop the owner module's registered device-address table after release."""
+    owner_ref = getattr(buffer, "_owner_ref", None)
+    ptrs_name = getattr(buffer, "_ptrs_name", None)
+    if owner_ref is None or ptrs_name is None:
+        return
+    owner = owner_ref()
+    if owner is None:
+        return
+    buffers = getattr(owner, "_buffers", None)
+    if isinstance(buffers, dict) and ptrs_name in buffers and buffers[ptrs_name] is getattr(buffer, "ptrs", None):
+        with contextlib.suppress(AttributeError):
+            delattr(owner, ptrs_name)
 
 
 class HostUvaBufferCleanupError(RuntimeError):
@@ -210,6 +234,8 @@ class HostUvaBuffer:
     def __init__(self, shape, dtype, device, buffer_name, module):
         self.lib = _host_library()
         self._registered = False
+        self._owner_ref = _owner_ref(module)
+        self._ptrs_name = f"{buffer_name}_ptrs"
         self.ptrs = None
         self.tensor = None
         self.buffer = None
@@ -221,7 +247,7 @@ class HostUvaBuffer:
         # retain the original allocation for free.
         alignment = 64 * 1024
         self._allocation_pointer = ctypes.c_void_p()
-        rc = self.lib.aclrtMallocHost(ctypes.byref(self._allocation_pointer), size + alignment - 1, 0)
+        rc = self.lib.aclrtMallocHost(ctypes.byref(self._allocation_pointer), size + alignment - 1)
         if rc:
             raise RuntimeError(f"aclrtMallocHost failed: rc={rc} size={size}")
         allocation_address = self._allocation_pointer.value
@@ -250,7 +276,7 @@ class HostUvaBuffer:
             # ``named_buffers()``, so an unregistered table comes back empty and
             # the gather kernel then dereferences garbage.  Registering here
             # rather than at the call site keeps every construction covered.
-            module.register_buffer(f"{buffer_name}_ptrs", self.ptrs, persistent=False)
+            module.register_buffer(self._ptrs_name, self.ptrs, persistent=False)
         except Exception as initialization_error:
             try:
                 self.close()
@@ -270,6 +296,7 @@ class HostUvaBuffer:
         reads it is still in flight.
         """
         if self.pointer is None or not self.pointer.value:
+            _clear_owner_ptrs(self)
             return
         if self.ptrs is not None and self.ptrs.device.type == "npu":
             torch.npu.synchronize()
@@ -282,6 +309,7 @@ class HostUvaBuffer:
         rc = self.lib.aclrtFreeHost(self._allocation_pointer)
         if rc:
             raise RuntimeError(f"aclrtFreeHost failed: rc={rc}")
+        _clear_owner_ptrs(self)
         self.tensor = None
         self.buffer = None
         self.ptrs = None
@@ -354,6 +382,8 @@ class SharedUvaBuffer:
 
     def __init__(self, shape, dtype, device, group, buffer_name, module, *, checkpoint_layer_id: int | None = None):
         self.lib = _host_library()
+        self._owner_ref = _owner_ref(module)
+        self._ptrs_name = f"{buffer_name}_ptrs"
         self.group = group
         rows = int(shape[0])
         row_elements = int(torch.Size(shape[1:]).numel())
@@ -431,7 +461,7 @@ class SharedUvaBuffer:
             )
             # Registered here for the same reason as in HostUvaBuffer.__init__:
             # a level-2 wake restores ``named_buffers()`` only.
-            module.register_buffer(f"{buffer_name}_ptrs", self.ptrs, persistent=False)
+            module.register_buffer(self._ptrs_name, self.ptrs, persistent=False)
         except Exception as exc:  # noqa: BLE001 - aggregated below
             error = f"{type(exc).__name__}: {exc}"
 
@@ -494,6 +524,7 @@ class SharedUvaBuffer:
                 raise RuntimeError(f"aclrtHostUnregister failed for shared Engram: rc={rc}")
         self.pointer = ctypes.c_void_p()
         self.tensor = None
+        _clear_owner_ptrs(self)
         self.ptrs = None
         if self.shm is not None:
             self.shm.close()

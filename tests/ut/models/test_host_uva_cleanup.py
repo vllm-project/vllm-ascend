@@ -199,6 +199,21 @@ def test_failed_initialization_unlinks_shared_name(shared_buffer_factory, monkey
     assert lib.aclrtHostUnregister.call_count == int(failure != "register")
 
 
+def test_shared_buffer_close_drops_owner_ptrs_after_success(shared_buffer_factory):
+    construct, lib, _, _ = shared_buffer_factory
+    owner = torch.nn.Module()
+    buffer = construct("_codes_uva", module=owner)
+    assert owner._buffers["_codes_uva_ptrs"] is buffer.ptrs
+    lib.aclrtHostUnregister.return_value = 1
+    with pytest.raises(RuntimeError, match="aclrtHostUnregister failed"):
+        buffer.close()
+    assert owner._buffers["_codes_uva_ptrs"] is buffer.ptrs
+    lib.aclrtHostUnregister.return_value = 0
+    buffer.close()
+    buffer.close()
+    assert "_codes_uva_ptrs" not in owner._buffers
+
+
 def test_failed_unregister_retains_mapping_for_retry(shared_buffer_factory):
     construct, lib, names, real_shm = shared_buffer_factory
     lib.aclrtHostGetDevicePointer.side_effect = lambda *args: 1
