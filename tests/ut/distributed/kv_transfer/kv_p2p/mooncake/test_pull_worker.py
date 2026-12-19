@@ -20,6 +20,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -28,7 +29,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullConnectorWorker,
+    MooncakePullMetadata,
     MooncakePullRecvingThread,
+    PullLayerGroup,
+    RemoteRankGroup,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
@@ -97,6 +101,10 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.request_queue = queue.Queue()
     for name, value in overrides.items():
         setattr(thread, name, value)
+    n = len(thread.layer_names)
+    for attr in ("group_indices", "block_shapes", "layer_block_sizes", "block_size_scales"):
+        if attr not in overrides:
+            setattr(thread, attr, getattr(thread, attr) * n)
     thread._process_next = (
         thread._process_next_request if thread.pull_transfer_mode == "request" else thread._process_next_batch
     )
@@ -123,6 +131,12 @@ def make_req_meta(
         remote_num_prompt_tokens=32,
         local_full_block_ids=local,
     )
+
+
+def route_blocks(candidates, dcp_size, selection, blocks):
+    """Resolve logical shards for the physical rank/byte mapping assertions."""
+    replicas = [RemoteRankGroup.from_workers(ranks, dcp_size).select(selection) for ranks in candidates]
+    return [(replica[shard], local, remote) for replica in replicas for shard, local, remote in blocks]
 
 
 def test_remote_endpoint_requires_one_endpoint() -> None:
@@ -209,24 +223,26 @@ def test_pcp2_tp8_remote_groups_cover_mla_and_gqa(
 def test_pcp_dcp_selects_one_complete_replica_group() -> None:
     thread = make_thread()
 
-    result = thread._compute_group_block_ids(
-        request_id="request",
-        remote_tp_rank_groups=[[0, 1, 2, 3]],
-        remote_dcp_size=2,
-        spec_index=0,
-        local_block_size=16,
-        remote_block_size=16,
-        local_group_block_ids=[10, 11],
-        local_full_group_block_ids=[10, 11],
-        remote_group_block_ids=[20],
-        local_num_prompt_tokens=32,
-        remote_num_prompt_tokens=32,
-        num_computed_tokens=0,
-        local_block_size_scale=1,
-        remote_block_size_scale=1,
-        spec=make_full_spec(),
-        selection_index=1,
-        remote_interleave_size=16,
+    result = route_blocks(
+        [[0, 1, 2, 3]],
+        2,
+        1,
+        thread._compute_group_block_ids(
+            request_id="request",
+            remote_dcp_size=2,
+            local_block_size=16,
+            remote_block_size=16,
+            local_group_block_ids=[10, 11],
+            local_full_group_block_ids=[10, 11],
+            remote_group_block_ids=[20],
+            local_num_prompt_tokens=32,
+            remote_num_prompt_tokens=32,
+            num_computed_tokens=0,
+            local_block_size_scale=1,
+            remote_block_size_scale=1,
+            spec=make_full_spec(),
+            remote_interleave_size=16,
+        ),
     )
 
     assert result == [(2, [10], [20]), (3, [11], [20])]
@@ -243,24 +259,26 @@ def test_pcp2_tp4_full_dcp_block_order_matches_vllm_rank_order() -> None:
             dcp_size=8,
             dcp_rank=dcp_rank,
         )
-        result = thread._compute_group_block_ids(
-            request_id="request",
-            remote_tp_rank_groups=thread._get_attention_remote_tp_rank_groups(4, 2, 8, 8, 1),
-            remote_dcp_size=8,
-            spec_index=0,
-            local_block_size=16,
-            remote_block_size=16,
-            local_group_block_ids=[10],
-            local_full_group_block_ids=[10],
-            remote_group_block_ids=[20],
-            local_num_prompt_tokens=128,
-            remote_num_prompt_tokens=128,
-            num_computed_tokens=0,
-            local_block_size_scale=1,
-            remote_block_size_scale=1,
-            spec=make_full_spec(),
-            selection_index=0,
-            remote_interleave_size=16,
+        result = route_blocks(
+            thread._get_attention_remote_tp_rank_groups(4, 2, 8, 8, 1),
+            8,
+            0,
+            thread._compute_group_block_ids(
+                request_id="request",
+                remote_dcp_size=8,
+                local_block_size=16,
+                remote_block_size=16,
+                local_group_block_ids=[10],
+                local_full_group_block_ids=[10],
+                remote_group_block_ids=[20],
+                local_num_prompt_tokens=128,
+                remote_num_prompt_tokens=128,
+                num_computed_tokens=0,
+                local_block_size_scale=1,
+                remote_block_size_scale=1,
+                spec=make_full_spec(),
+                remote_interleave_size=16,
+            ),
         )
 
         assert result == [(worker_rank, [10], [20])]
@@ -311,7 +329,7 @@ def test_build_remote_layout_matches_layers_across_pp_ranks() -> None:
         spec_indices=[0, 0],
         kv_cache_specs=[make_full_spec()],
     )
-    thread._get_layer_remote_tp_rank_groups = MagicMock(return_value=[[0]])  # type: ignore[method-assign]
+    thread._get_remote_tp_rank_groups = MagicMock(return_value=[[0]])  # type: ignore[method-assign]
     pp0 = make_pp_metadata(layer_names=["layer.0"])
     pp1 = make_pp_metadata(layer_names=["layer.1"], tp_base_addrs={0: [[6000]]})
     groups = make_metadata_groups()
@@ -323,11 +341,17 @@ def test_build_remote_layout_matches_layers_across_pp_ranks() -> None:
         metadata_by_pp_rank={0: pp0, 1: pp1},
     )
 
-    rank_groups, pairs = thread._build_remote_transfer_layout(groups)  # type: ignore[arg-type]
+    layout = thread._build_remote_transfer_layout(groups)  # type: ignore[arg-type]
 
-    assert pairs == {0: [(0, 0)], 1: [(1, 0)]}
-    assert rank_groups == {0: {(0, 0): [[0]]}, 1: {(1, 0): [[0]]}}
-    assert thread._get_layer_remote_tp_rank_groups.call_count == 1
+    (layers,) = layout.transfer_groups.values()
+    assert [(g.remote_pp_rank, g.layer_pairs) for g in layers] == [(0, [(0, 0)]), (1, [(1, 0)])]
+    assert layers[0].rank_groups is layers[1].rank_groups
+    assert layers[0].rank_groups[0].replicas == ((0,),)
+    with patch.object(thread, "_compute_group_block_ids", wraps=thread._compute_group_block_ids) as compute:
+        buckets, _ = thread._build_transfer_block_buckets(layout, {"request": make_req_meta()})
+        compute.assert_called_once()
+    assert set(buckets) == {(0, 0, 0), (1, 0, 0)}
+    assert thread._get_remote_tp_rank_groups.call_count == 1
 
 
 def test_build_remote_layout_filters_kv_parallel_owners_and_keeps_mtp_replicas() -> None:
@@ -336,7 +360,7 @@ def test_build_remote_layout_filters_kv_parallel_owners_and_keeps_mtp_replicas()
         spec_indices=[0, 0, 0, 0, 0],
         kv_cache_specs=[make_full_spec()],
     )
-    thread._get_layer_remote_tp_rank_groups = MagicMock(return_value=[[0, 1, 2, 3]])  # type: ignore[method-assign]
+    thread._get_remote_tp_rank_groups = MagicMock(return_value=[[0, 1, 2, 3]])  # type: ignore[method-assign]
     pp_metadata = make_pp_metadata(
         layer_names=["layer.0", "layer.1", "layer.2", "layer.3", "mtp.layer"],
         pcp_tp_base_addrs={
@@ -361,34 +385,28 @@ def test_build_remote_layout_filters_kv_parallel_owners_and_keeps_mtp_replicas()
         pp_metadata=pp_metadata,
     )
 
-    rank_groups, pairs = thread._build_remote_transfer_layout(groups)
+    layout = thread._build_remote_transfer_layout(groups)
 
-    assert pairs == {0: [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]}
-    assert rank_groups == {
-        0: {
-            (0, 0): [[0]],
-            (1, 1): [[2]],
-            (2, 2): [[1]],
-            (3, 3): [[3]],
-            (4, 4): [[0, 1, 2, 3]],
-        }
-    }
-    assert thread._get_layer_remote_tp_rank_groups.call_count == 1
+    (layers,) = layout.transfer_groups.values()
+    assert [group.layer_pairs for group in layers] == [[(i, i)] for i in range(5)]
+    assert [g.rank_groups[0].replicas for g in layers] == [((0,),), ((2,),), ((1,),), ((3,),), ((0,), (1,), (2,), (3,))]
+    assert thread._get_remote_tp_rank_groups.call_count == 1
 
 
 def test_build_remote_layout_allows_local_dcp_with_remote_kv_parallel() -> None:
     thread = make_thread(tp_size=2, dcp_size=2)
-    thread._get_layer_remote_tp_rank_groups = MagicMock(return_value=[[0, 1]])  # type: ignore[method-assign]
+    thread._get_remote_tp_rank_groups = MagicMock(return_value=[[0, 1]])  # type: ignore[method-assign]
     pp_metadata = make_pp_metadata(
         tp_base_addrs={0: [[5000]], 1: [[]]},
         tp_layer_indices={0: [0], 1: []},
     )
     groups = make_metadata_groups(tp_size=2, use_kv_pp=True, pp_metadata=pp_metadata)
 
-    rank_groups, pairs = thread._build_remote_transfer_layout(groups)
+    layout = thread._build_remote_transfer_layout(groups)
 
-    assert pairs == {0: [(0, 0)]}
-    assert rank_groups == {0: {(0, 0): [[0]]}}
+    ((layer,),) = layout.transfer_groups.values()
+    assert layer.layer_pairs == [(0, 0)]
+    assert layer.rank_groups[0].replicas == ((0,),)
 
 
 @pytest.mark.parametrize("ordinary_dcp,layer_dcp", [(2, 1), (1, 2), (1, 4)])
@@ -405,7 +423,7 @@ def test_build_remote_layout_rejects_remote_kv_parallel_with_remote_dcp(ordinary
 
 def test_build_remote_layout_rejects_missing_local_layer() -> None:
     thread = make_thread(layer_names=["layer.0", "missing"], spec_indices=[0, 0])
-    thread._get_layer_remote_tp_rank_groups = MagicMock(return_value=[[0]])  # type: ignore[method-assign]
+    thread._get_remote_tp_rank_groups = MagicMock(return_value=[[0]])  # type: ignore[method-assign]
     groups = make_metadata_groups(pp_metadata=make_pp_metadata(layer_names=["layer.0"]))
 
     with pytest.raises(ValueError, match="missing layers.*missing"):
@@ -414,30 +432,32 @@ def test_build_remote_layout_rejects_missing_local_layer() -> None:
 
 def test_expand_block_ids_and_round_robin_candidate_selection() -> None:
     assert MooncakePullRecvingThread._expand_block_ids([3, 5], 2) == [6, 7, 10, 11]
-    assert make_thread()._select_remote_tp_rank([2, 3, 4], 4) == 3
+    assert RemoteRankGroup.from_workers([2, 3, 4], 1).select(4) == (3,)
 
 
 def test_compute_full_attention_blocks_skips_remote_prefix_and_balances_replica() -> None:
     thread = make_thread()
 
-    result = thread._compute_group_block_ids(
-        request_id="request",
-        remote_tp_rank_groups=[[2, 3]],
-        remote_dcp_size=1,
-        spec_index=0,
-        local_block_size=16,
-        remote_block_size=16,
-        local_group_block_ids=[10, 11],
-        local_full_group_block_ids=[10, 11],
-        remote_group_block_ids=[20, 21, 22],
-        local_num_prompt_tokens=32,
-        remote_num_prompt_tokens=32,
-        num_computed_tokens=16,
-        local_block_size_scale=1,
-        remote_block_size_scale=1,
-        spec=make_full_spec(),
-        selection_index=1,
-        remote_interleave_size=16,
+    result = route_blocks(
+        [[2, 3]],
+        1,
+        1,
+        thread._compute_group_block_ids(
+            request_id="request",
+            remote_dcp_size=1,
+            local_block_size=16,
+            remote_block_size=16,
+            local_group_block_ids=[10, 11],
+            local_full_group_block_ids=[10, 11],
+            remote_group_block_ids=[20, 21, 22],
+            local_num_prompt_tokens=32,
+            remote_num_prompt_tokens=32,
+            num_computed_tokens=16,
+            local_block_size_scale=1,
+            remote_block_size_scale=1,
+            spec=make_full_spec(),
+            remote_interleave_size=16,
+        ),
     )
 
     assert result == [(3, [10, 11], [21, 22])]
@@ -459,9 +479,7 @@ def test_compute_sfa_indexer_blocks_uses_virtual_block_size_for_prefix(
 
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[[0]],
         remote_dcp_size=remote_scale,
-        spec_index=0,
         local_block_size=32,
         remote_block_size=remote_block_size,
         local_group_block_ids=[10, 11],
@@ -473,7 +491,6 @@ def test_compute_sfa_indexer_blocks_uses_virtual_block_size_for_prefix(
         local_block_size_scale=2,
         remote_block_size_scale=remote_scale,
         spec=make_sfa_indexer_spec(replication_size=2),
-        selection_index=0,
         remote_interleave_size=remote_block_size,
     )
 
@@ -490,9 +507,7 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
 
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[list(range(8))],
         remote_dcp_size=8,
-        spec_index=0,
         local_block_size=16,
         remote_block_size=16,
         local_group_block_ids=[10],
@@ -504,7 +519,6 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
         local_block_size_scale=1,
         remote_block_size_scale=1,
         spec=make_sfa_indexer_spec(replication_size=1),
-        selection_index=0,
         remote_interleave_size=16,
     )
 
@@ -564,24 +578,26 @@ def test_indexer_cp_original_specs_copy_main_kv_and_owned_index_tokens(
             expected[pages, offsets] = torch.where(local_positions < history, values[owned], -17)
             cached = local_positions < prefix
             target[pages[cached], offsets[cached]] = values[owned][cached]
-            transfers = thread._compute_group_block_ids(
-                request_id="indexer-cp",
-                remote_tp_rank_groups=[list(range(tp))] if is_index else [[rank]],
-                remote_dcp_size=remote_shards,
-                spec_index=0,
-                local_block_size=span // shards,
-                remote_block_size=128,
-                local_group_block_ids=block_ids[prefix // span :],
-                local_full_group_block_ids=block_ids,
-                remote_group_block_ids=producer_ids.tolist(),
-                local_num_prompt_tokens=history + 1,
-                remote_num_prompt_tokens=history,
-                num_computed_tokens=prefix,
-                local_block_size_scale=scale,
-                remote_block_size_scale=1,
-                spec=spec,
-                selection_index=rank,
-                remote_interleave_size=128,
+            transfers = route_blocks(
+                [list(range(tp))] if is_index else [[rank]],
+                remote_shards,
+                rank,
+                thread._compute_group_block_ids(
+                    request_id="indexer-cp",
+                    remote_dcp_size=remote_shards,
+                    local_block_size=span // shards,
+                    remote_block_size=128,
+                    local_group_block_ids=block_ids[prefix // span :],
+                    local_full_group_block_ids=block_ids,
+                    remote_group_block_ids=producer_ids.tolist(),
+                    local_num_prompt_tokens=history + 1,
+                    remote_num_prompt_tokens=history,
+                    num_computed_tokens=prefix,
+                    local_block_size_scale=scale,
+                    remote_block_size_scale=1,
+                    spec=spec,
+                    remote_interleave_size=128,
+                ),
             )
             for remote_rank, local_pages, remote_pages in transfers:
                 assert remote_rank in range(tp)
@@ -598,9 +614,7 @@ def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, com
     thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=768))
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[[0]],
         remote_dcp_size=1,
-        spec_index=0,
         local_block_size=1536,
         remote_block_size=1536,
         local_group_block_ids=[10, 11],
@@ -612,7 +626,6 @@ def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, com
         local_block_size_scale=12,
         remote_block_size_scale=12,
         spec=make_sfa_indexer_spec(block_size=1536, replication_size=1),
-        selection_index=0,
         remote_indexer_replication_size=1,
         remote_interleave_size=1536,
     )
@@ -630,8 +643,8 @@ def test_explicit_sharded_handshake_does_not_confuse_12_kernel_blocks_with_repli
     remote = replace(make_pp_metadata(block_size_scales=[[12]]), indexer_replication_sizes=[1])
     get_groups = MagicMock(return_value=[[0]])
     thread._get_attention_remote_tp_rank_groups = get_groups
-    thread._get_layer_remote_tp_rank_groups(
-        0, 0, make_sfa_indexer_spec(replication_size=1), remote, remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=1
+    thread._get_remote_tp_rank_groups(
+        thread._get_rank_layout(0, 0, make_sfa_indexer_spec(replication_size=1), remote, 1, 8), 1, 8
     )
     assert get_groups.call_args.kwargs["local_dcp_size"] == 8
     assert get_groups.call_args.kwargs["remote_dcp_size"] == 1
@@ -674,14 +687,10 @@ def test_sfa_indexer_topology_uses_dcp_only_when_neither_side_replicates(
     get_remote_groups = MagicMock(return_value=[list(range(8))])
     thread._get_attention_remote_tp_rank_groups = get_remote_groups  # type: ignore[method-assign]
 
-    assert thread._get_layer_remote_tp_rank_groups(
-        0,
-        0,
-        make_sfa_indexer_spec(replication_size=local_replication_size),
-        remote,
-        remote_pcp_size=2,
-        remote_tp_size=4,
-        remote_dcp_size=remote_dcp_size,
+    assert thread._get_remote_tp_rank_groups(
+        thread._get_rank_layout(0, 0, make_sfa_indexer_spec(replication_size=local_replication_size), remote, 2, 4),
+        2,
+        4,
     ) == [list(range(8))]
     get_remote_groups.assert_called_once_with(
         remote_tp_size=4,
@@ -706,17 +715,12 @@ def test_transfer_bucket_accepts_sfa_indexer_virtual_block_sizes() -> None:
     )
 
     buckets, request_ids = thread._build_transfer_block_buckets(
-        remote_metadata=remote,
-        layer_pairs=[(0, 0)],
-        tp_rank_groups_by_layer={(0, 0): [[0]]},
-        remote_pcp_size=1,
-        remote_dcp_size=4,
-        requests={"request": make_req_meta()},
-        transfer_block_ids_by_spec={},
+        thread._build_remote_transfer_layout(make_metadata_groups(pp_metadata=remote)),
+        {"request": make_req_meta()},
     )
 
-    assert buckets[(0, 0)][0][(0, 0)] == [("request", [20, 21, 22, 23], [80, 81, 82, 83])]
-    assert request_ids == {(0, 0): {"request"}}
+    assert next(iter(buckets[(0, 0, 0)].values())) == [("request", [20, 21, 22, 23], [80, 81, 82, 83])]
+    assert request_ids == {(0, 0, 0): {"request"}}
 
 
 def test_qsa_compressed_pull_mapping_accepts_prefill_only_pcp(
@@ -742,17 +746,14 @@ def test_qsa_compressed_pull_mapping_accepts_prefill_only_pcp(
     )
 
     buckets, request_ids = thread._build_transfer_block_buckets(
-        remote_metadata=remote,
-        layer_pairs=[(0, 0)],
-        tp_rank_groups_by_layer={(0, 0): [[0, 1]]},
-        remote_pcp_size=2,
-        remote_dcp_size=1,
-        requests={"request": req},
-        transfer_block_ids_by_spec={},
+        thread._build_remote_transfer_layout(make_metadata_groups(pp_metadata=remote, pcp_size=2)),
+        {"request": req},
     )
 
-    assert buckets[(0, 0)][0][(0, 0)] == [("request", [2, 3, 4, 5], [10, 11, 12, 13])]
-    assert request_ids == {(0, 0): {"request"}}
+    (rank,) = buckets
+    assert rank in {(0, 0, 0), (0, 1, 0)}
+    assert next(iter(buckets[rank].values())) == [("request", [2, 3, 4, 5], [10, 11, 12, 13])]
+    assert request_ids == {rank: {"request"}}
 
 
 def test_unsharded_fa_uses_tp_transfer_with_global_dcp() -> None:
@@ -770,34 +771,26 @@ def test_unsharded_fa_uses_tp_transfer_with_global_dcp() -> None:
         block_shapes=[[(2, 16, 4)]],
         tp_base_addrs={0: [[5000]], 1: [[6000]]},
     )
-    groups = thread._get_layer_remote_tp_rank_groups(
-        0, 0, spec, remote, remote_pcp_size=1, remote_tp_size=2, remote_dcp_size=2
-    )
+    groups = thread._get_remote_tp_rank_groups(thread._get_rank_layout(0, 0, spec, remote, 1, 2), 1, 2)
     assert groups == [[1]]
 
     buckets, _ = thread._build_transfer_block_buckets(
-        remote_metadata=remote,
-        layer_pairs=[(0, 0)],
-        tp_rank_groups_by_layer={(0, 0): groups},
-        remote_pcp_size=1,
-        remote_dcp_size=2,
-        requests={"request": make_req_meta()},
-        transfer_block_ids_by_spec={},
+        thread._build_remote_transfer_layout(make_metadata_groups(pp_metadata=remote, tp_size=2)),
+        {"request": make_req_meta()},
     )
-    entries = buckets[(0, 1)][0]
-    assert entries[(0, 0)] == [("request", [10, 11], [20, 21])]
+    ((group, entries),) = buckets[(0, 0, 1)].items()
+    assert entries == [("request", [10, 11], [20, 21])]
 
     src: list[npt.NDArray[np.uint64]] = []
     dst: list[npt.NDArray[np.uint64]] = []
     lengths: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(
-        0,
+        group,
         remote_pcp_rank=0,
         remote_tp_rank=1,
         remote_pcp_size=1,
         remote_tp_size=2,
-        remote_dcp_size=2,
-        transfer_entries_by_layer=entries,
+        entries=entries,
         remote_metadata=remote,
         src_list=src,
         dst_list=dst,
@@ -811,9 +804,7 @@ def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0]],
         1,
-        0,
         16,
         16,
         [10, 11],
@@ -825,7 +816,6 @@ def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
         1,
         1,
         make_sliding_spec(),
-        0,
         remote_interleave_size=16,
     )
 
@@ -835,9 +825,7 @@ def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
 def test_swa_pull_with_unequal_logical_pages() -> None:
     result = make_thread()._compute_group_block_ids(
         "request",
-        [[0]],
         1,
-        0,
         local_block_size=16,
         remote_block_size=8,
         local_group_block_ids=[7, 13],
@@ -849,7 +837,6 @@ def test_swa_pull_with_unequal_logical_pages() -> None:
         local_block_size_scale=4,
         remote_block_size_scale=2,
         spec=make_sliding_spec(16),
-        selection_index=0,
         remote_interleave_size=4,
     )
 
@@ -879,9 +866,7 @@ def test_compute_sliding_window_tail_preserves_logical_positions(
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0]],
         1,
-        0,
         16,
         16,
         local_full[unhashed_start:],
@@ -893,7 +878,6 @@ def test_compute_sliding_window_tail_preserves_logical_positions(
         scale,
         scale,
         make_sliding_spec(),
-        0,
         remote_interleave_size=16,
     )
 
@@ -909,9 +893,7 @@ def test_compute_circular_blocks_transfers_the_single_complete_page(spec: KVCach
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0, 1, 2, 3]],
         4,
-        0,
         16,
         16,
         [10],
@@ -923,11 +905,10 @@ def test_compute_circular_blocks_transfers_the_single_complete_page(spec: KVCach
         1,
         1,
         spec,
-        2,
         remote_interleave_size=16,
     )
 
-    assert result == [(2, [10], [20])]
+    assert result == [(0, [10], [20])]
 
 
 def test_compute_circular_blocks_rejects_partial_or_mismatched_pages() -> None:
@@ -937,9 +918,7 @@ def test_compute_circular_blocks_rejects_partial_or_mismatched_pages() -> None:
     with pytest.raises(ValueError, match="exactly one block"):
         thread._compute_group_block_ids(
             "request",
-            [[0]],
             1,
-            0,
             16,
             16,
             [10, 11],
@@ -951,16 +930,13 @@ def test_compute_circular_blocks_rejects_partial_or_mismatched_pages() -> None:
             1,
             1,
             spec,
-            0,
             remote_interleave_size=16,
         )
 
     with pytest.raises(ValueError, match="equal P/D physical block counts"):
         thread._compute_group_block_ids(
             "request",
-            [[0]],
             1,
-            0,
             16,
             16,
             [10],
@@ -972,7 +948,6 @@ def test_compute_circular_blocks_rejects_partial_or_mismatched_pages() -> None:
             2,
             1,
             spec,
-            0,
             remote_interleave_size=16,
         )
 
@@ -988,9 +963,7 @@ def test_compute_mamba_state_selects_pre_speculative_local_block(
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0]],
         1,
-        0,
         16,
         16,
         local_blocks,
@@ -1002,7 +975,6 @@ def test_compute_mamba_state_selects_pre_speculative_local_block(
         1,
         1,
         replace(make_mamba_spec(), num_speculative_blocks=num_speculative_blocks),
-        0,
         remote_interleave_size=16,
     )
 
@@ -1014,9 +986,7 @@ def test_compute_dcp_blocks_maps_local_shards_to_remote_dcp_ranks() -> None:
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0, 1, 2, 3]],
         4,
-        0,
         16,
         16,
         [10, 11],
@@ -1028,7 +998,6 @@ def test_compute_dcp_blocks_maps_local_shards_to_remote_dcp_ranks() -> None:
         1,
         1,
         make_full_spec(),
-        0,
         remote_interleave_size=16,
     )
 
@@ -1040,9 +1009,7 @@ def test_compute_dcp_blocks_supports_different_logical_block_sizes() -> None:
 
     result = thread._compute_group_block_ids(
         "request",
-        [[5]],
         1,
-        0,
         16,
         32,
         [10, 11],
@@ -1054,11 +1021,10 @@ def test_compute_dcp_blocks_supports_different_logical_block_sizes() -> None:
         1,
         2,
         make_full_spec(),
-        0,
         remote_interleave_size=32,
     )
 
-    assert result == [(5, [10, 11], [40, 42])]
+    assert result == [(0, [10, 11], [40, 42])]
 
 
 @pytest.mark.parametrize("rank", range(8))
@@ -1068,9 +1034,7 @@ def test_hybrid_dcp_mapping_uses_token_interleave_before_scheduler_pages(rank, c
     thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=768))
     result = thread._compute_group_block_ids(
         "request",
-        [[3]],
         1,
-        0,
         101376,
         50688,
         [10],
@@ -1082,7 +1046,6 @@ def test_hybrid_dcp_mapping_uses_token_interleave_before_scheduler_pages(rank, c
         792,
         396,
         make_full_spec(),
-        0,
         remote_interleave_size=50688,
     )
     pairs = dict(zip(result[0][1], result[0][2])) if result else {}
@@ -1113,18 +1076,13 @@ def test_pp_transfer_uses_producer_layer_group_and_separates_mapping_cache():
     )
     request = make_req_meta(remote=([99], [20], [30]))
     thread._build_transfer_block_buckets(
-        remote,
-        [(0, 0), (1, 1)],
-        {(0, 0): [[0]], (1, 1): [[0]]},
-        1,
-        1,
+        thread._build_remote_transfer_layout(make_metadata_groups(pp_metadata=remote)),
         {"request": request},
-        {},
     )
     calls = thread._compute_group_block_ids.call_args_list
     assert len(calls) == 2
-    assert calls[0].args[8] == [20]
-    assert calls[1].args[8] == [30]
+    assert calls[0].args[6] == [20]
+    assert calls[1].args[6] == [30]
 
 
 def test_transfer_bucket_reuses_block_mapping_for_layers_of_same_spec() -> None:
@@ -1151,18 +1109,14 @@ def test_transfer_bucket_reuses_block_mapping_for_layers_of_same_spec() -> None:
     )
 
     buckets, request_ids = thread._build_transfer_block_buckets(
-        remote,
-        [(0, 0), (1, 1)],
-        {(0, 0): [[0]], (1, 1): [[0]]},
-        1,
-        1,
+        thread._build_remote_transfer_layout(make_metadata_groups(pp_metadata=remote)),
         {"request": make_req_meta()},
-        {},
     )
 
     thread._compute_group_block_ids.assert_called_once()
-    assert set(buckets[(0, 0)][0]) == {(0, 0), (1, 1)}
-    assert request_ids == {(0, 0): {"request"}}
+    (group,) = buckets[(0, 0, 0)]
+    assert group.layer_pairs == [(0, 0), (1, 1)]
+    assert request_ids == {(0, 0, 0): {"request"}}
 
 
 def test_transfer_bucket_separates_same_spec_layers_with_different_tp_owners() -> None:
@@ -1182,16 +1136,7 @@ def test_transfer_bucket_separates_same_spec_layers_with_different_tp_owners() -
         layer_block_sizes=[16, 16],
     )
 
-    def compute_block_ids(
-        request_id: str,
-        remote_tp_rank_groups: list[list[int]],
-        *args: object,
-        **kwargs: object,
-    ) -> list[tuple[int, list[int], list[int]]]:
-        del request_id, args, kwargs
-        return [(remote_tp_rank_groups[0][0], [10], [20])]
-
-    thread._compute_group_block_ids = MagicMock(side_effect=compute_block_ids)  # type: ignore[method-assign]
+    thread._compute_group_block_ids = MagicMock(return_value=[(0, [10], [20])])
     remote = make_pp_metadata(
         layer_names=["layer.0", "layer.1"],
         layer_block_sizes=[16, 16],
@@ -1200,43 +1145,150 @@ def test_transfer_bucket_separates_same_spec_layers_with_different_tp_owners() -
     )
 
     buckets, request_ids = thread._build_transfer_block_buckets(
-        remote,
-        [(0, 0), (1, 1)],
-        {(0, 0): [[0]], (1, 1): [[1]]},
-        1,
-        1,
+        thread._build_remote_transfer_layout(make_metadata_groups(pp_metadata=remote, tp_size=2, use_kv_pp=True)),
         {"request": make_req_meta()},
-        {},
     )
 
-    assert set(buckets) == {(0, 0), (0, 1)}
-    assert request_ids == {(0, 0): {"request"}, (0, 1): {"request"}}
-    assert thread._compute_group_block_ids.call_count == 2
+    assert set(buckets) == {(0, 0, 0), (0, 0, 1)}
+    assert request_ids == {(0, 0, 0): {"request"}, (0, 0, 1): {"request"}}
+    thread._compute_group_block_ids.assert_called_once()
+
+
+def test_replicated_pull_is_stable_across_batches_and_distributes_single_requests():
+    thread = make_thread()
+    remote = make_pp_metadata()
+    layout = thread._build_remote_transfer_layout(make_metadata_groups(tp_size=4, pp_metadata=remote))
+    requests = {f"req-{i}": make_req_meta() for i in range(32)}
+
+    def select(batch):
+        _, by_rank = thread._build_transfer_block_buckets(layout, batch)
+        return {name: rank for rank, names in by_rank.items() for name in names}
+
+    selected = select(dict(reversed(requests.items())))
+    assert set(selected.values()) == {(0, 0, i) for i in range(4)}
+    for name, req in requests.items():
+        assert select({name: req}) == {name: selected[name]}
+
+
+@pytest.mark.parametrize("spec", [make_full_spec(), make_sliding_spec()])
+def test_single_head_gqa_replicas_follow_layer_head_count_and_stagger_decode_ranks(spec):
+    remote = make_metadata_groups(
+        tp_size=8, pp_metadata=make_pp_metadata(tp_base_addrs={i: [[5000 + 128 * i]] for i in range(8)})
+    )
+    selected = []
+    for rank in range(8):
+        thread = make_thread(tp_size=8, tp_rank=rank, num_key_value_heads=4, kv_cache_specs=[spec])
+        layout = thread._build_remote_transfer_layout(remote)
+        ((group,),) = layout.transfer_groups.values()
+        assert set(group.rank_groups[0].replicas) == {(rank,), (rank ^ 1,)}
+        buckets, _ = thread._build_transfer_block_buckets(layout, {"same": make_req_meta()})
+        ((_, _, peer),) = buckets
+        selected.append(peer)
+        assert thread._get_transfer_head_slice(0, (0, 0), remote.metadata_by_pp_rank[0], 1, 8, peer) == (1, 1, 0, 0, 1)
+    assert sorted(selected) == list(range(8))
+
+
+def test_mixed_layers_use_independent_head_counts_even_with_identical_local_shapes():
+    names = ["full", "window", "draft"]
+    thread = make_thread(
+        tp_size=8,
+        tp_rank=3,
+        num_key_value_heads=1,
+        layer_names=names,
+        spec_indices=[0, 1, 2],
+        kv_cache_specs=[make_full_spec(), make_sliding_spec(), make_full_spec()],
+    )
+    thread.vllm_config.compilation_config = SimpleNamespace(
+        static_forward_context={
+            "full": SimpleNamespace(total_num_kv_heads=4),
+            "window": SimpleNamespace(total_num_kv_heads=2),
+        }
+    )
+    remote = make_metadata_groups(tp_size=8, pp_metadata=make_pp_metadata(layer_names=names))
+    layout = thread._build_remote_transfer_layout(remote)
+    groups = [g.rank_groups[0] for layers in layout.transfer_groups.values() for g in layers]
+    assert [set(group.replicas) for group in groups] == [{(2,), (3,)}, {(0,), (1,), (2,), (3,)}, {(3,)}]
+
+
+def test_mla_and_swa_share_routing_across_independent_block_tables():
+    names = ["main", "swa"]
+    spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    thread = make_thread(
+        tp_size=4,
+        tp_rank=2,
+        layer_names=names,
+        spec_indices=[0, 1],
+        group_indices=[0, 1],
+        kv_cache_specs=[spec, make_sliding_spec()],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=False)] * 2),
+    )
+    thread.vllm_config.compilation_config = SimpleNamespace(
+        static_forward_context={"swa": SimpleNamespace(total_num_kv_heads=1)}
+    )
+    pp = replace(make_pp_metadata(layer_names=names), group_indices=[1, 0])
+    layout = thread._build_remote_transfer_layout(make_metadata_groups(tp_size=8, pp_metadata=pp))
+    (main,), (swa,) = layout.transfer_groups.values()
+    assert main.rank_groups is swa.rank_groups
+    request = make_req_meta(local=([10, 11], [12, 13]), remote=([22, 23], [20, 21]))
+    with patch.object(pull_worker, "string_to_int64_hash", return_value=3) as select:
+        buckets, _ = thread._build_transfer_block_buckets(layout, {"r": request})
+        select.assert_called_once_with("r")
+    assert set(buckets) == {(0, 0, 5)}
+    assert buckets[0, 0, 5][main] == [("r", [10, 11], [20, 21])]
+    assert buckets[0, 0, 5][swa] == [("r", [12, 13], [22, 23])]
+
+
+def test_kvpp_selects_only_actual_owners_and_rejects_a_missing_head():
+    pp = make_pp_metadata(
+        tp_base_addrs={rank: [[5000]] for rank in range(4)}, tp_layer_indices={0: [], 1: [0], 2: [], 3: [0]}
+    )
+    remote = make_metadata_groups(tp_size=4, use_kv_pp=True, pp_metadata=pp)
+    for rank in range(2):
+        thread = make_thread(tp_size=2, tp_rank=rank, num_key_value_heads=1)
+        layout = thread._build_remote_transfer_layout(remote)
+        ((group,),) = layout.transfer_groups.values()
+        assert group.rank_groups[0].select(0) == (2 * rank + 1,)
+    thread = make_thread(block_shapes=[[(4, 16, 4)]])
+    with pytest.raises(ValueError, match="every required TP group"):
+        thread._build_remote_transfer_layout(remote)
+
+
+def test_dcp_replica_shards_stay_together_across_decode_workers():
+    spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    pp = make_pp_metadata(layer_dcp_sizes=[2], tp_base_addrs={rank: [[5000]] for rank in range(4)})
+    remote = replace(make_metadata_groups(tp_size=4, pp_metadata=pp), dcp_size=2)
+    selected = []
+    for rank in range(4):
+        thread = make_thread(tp_size=4, tp_rank=rank, dcp_size=2, dcp_rank=rank % 2, kv_cache_specs=[spec])
+        layout = thread._build_remote_transfer_layout(remote)
+        buckets, _ = thread._build_transfer_block_buckets(layout, {"r": make_req_meta()})
+        ((_, _, peer),) = buckets
+        selected.append(peer)
+    assert selected in ([0, 1, 2, 3], [2, 3, 0, 1])
 
 
 def test_transfer_bucket_routes_each_request_to_one_complete_pcp_replica() -> None:
     thread = make_thread()
-    thread._compute_group_block_ids = MagicMock(  # type: ignore[method-assign]
-        side_effect=[[(0, [10], [20])], [(1, [10], [20])]]
-    )
+    with patch.object(pull_worker, "string_to_int64_hash", side_effect=[0, 1]):
+        buckets, request_ids = thread._build_transfer_block_buckets(
+            thread._build_remote_transfer_layout(
+                make_metadata_groups(
+                    pp_metadata=make_pp_metadata(
+                        pcp_tp_base_addrs={0: {0: [[5000]]}, 1: {0: [[7000]]}},
+                    ),
+                    pcp_size=2,
+                    tp_size=1,
+                    use_kv_pp=False,
+                )
+            ),
+            {
+                "decode-a": make_req_meta(remote_request_id="prefill-a"),
+                "decode-b": make_req_meta(remote_request_id="prefill-b"),
+            },
+        )
 
-    buckets, request_ids = thread._build_transfer_block_buckets(
-        make_pp_metadata(
-            pcp_tp_base_addrs={0: {0: [[5000]]}, 1: {0: [[7000]]}},
-        ),
-        [(0, 0)],
-        {(0, 0): [[0]]},
-        2,
-        1,
-        {
-            "decode-a": make_req_meta(remote_request_id="prefill-a"),
-            "decode-b": make_req_meta(remote_request_id="prefill-b"),
-        },
-        {},
-    )
-
-    assert set(buckets) == {(0, 0), (1, 0)}
-    assert request_ids == {(0, 0): {"decode-a"}, (1, 0): {"decode-b"}}
+    assert set(buckets) == {(0, 0, 0), (0, 1, 0)}
+    assert request_ids == {(0, 0, 0): {"decode-a"}, (0, 1, 0): {"decode-b"}}
 
 
 def test_attention_address_generation_handles_partial_head_overlap() -> None:
@@ -1264,13 +1316,12 @@ def test_attention_address_generation_handles_partial_head_overlap() -> None:
     lengths: list[npt.NDArray[np.uint64]] = []
 
     thread._append_spec_transfer_addresses(
-        0,
+        PullLayerGroup(0, [(0, 0)]),
         remote_pcp_rank=0,
         remote_tp_rank=1,
         remote_pcp_size=1,
         remote_tp_size=2,
-        remote_dcp_size=1,
-        transfer_entries_by_layer={(0, 0): [("request", [1], [2])]},
+        entries=[("request", [1], [2])],
         remote_metadata=remote,
         src_list=src,
         dst_list=dst,
@@ -1458,13 +1509,13 @@ def test_per_layer_width_separates_topology_and_block_mapping_caches():
         tp_base_addrs={rank: [[5000], [6000], [7000]] for rank in range(4)},
     )
     groups = make_metadata_groups(tp_size=4, pp_metadata=remote)
-    with patch.object(thread, "_get_layer_remote_tp_rank_groups", wraps=thread._get_layer_remote_tp_rank_groups) as get:
-        ranks, pairs = thread._build_remote_transfer_layout(groups)
+    with patch.object(thread, "_get_remote_tp_rank_groups", wraps=thread._get_remote_tp_rank_groups) as get:
+        layout = thread._build_remote_transfer_layout(groups)
     assert get.call_count == 2
     thread._compute_group_block_ids = MagicMock(return_value=[(0, [10], [20])])
-    thread._build_transfer_block_buckets(remote, pairs[0], ranks[0], 1, 1, {"request": make_req_meta()}, {})
+    thread._build_transfer_block_buckets(layout, {"request": make_req_meta()})
     assert thread._compute_group_block_ids.call_count == 2
-    assert [call.args[2] for call in thread._compute_group_block_ids.call_args_list] == [1, 4]
+    assert [call.args[1] for call in thread._compute_group_block_ids.call_args_list] == [1, 4]
 
 
 def test_execute_bucket_calls_mooncake_and_raises_on_negative_return() -> None:
@@ -1479,16 +1530,16 @@ def test_execute_bucket_calls_mooncake_and_raises_on_negative_return() -> None:
 
     thread._append_spec_transfer_addresses = MagicMock(side_effect=append_addresses)  # type: ignore[method-assign]
     remote = make_pp_metadata()
-    entries = {0: {(0, 0): [("request", [1], [2])]}}
+    entries = {PullLayerGroup(0, [(0, 0)]): [("request", [1], [2])]}
 
     thread.engine.batch_transfer_sync_read.return_value = 0
-    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+    thread._execute_pull_bucket(0, 0, 0, 1, 1, {"request"}, remote, entries)
     thread.engine.batch_transfer_sync_read.assert_called_once_with("10.0.0.1:9000", [1000], [2000], [128])
     post_read.assert_called_once_with()
 
     thread.engine.batch_transfer_sync_read.return_value = -1
     with pytest.raises(RuntimeError, match="transfer failed"):
-        thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+        thread._execute_pull_bucket(0, 0, 0, 1, 1, {"request"}, remote, entries)
     post_read.assert_called_once_with()
 
 
@@ -1497,10 +1548,10 @@ def test_execute_bucket_uses_selected_pcp_endpoint_and_addresses() -> None:
     remote = make_pp_metadata(
         pcp_tp_base_addrs={0: {0: [[5000]]}, 1: {0: [[7000]]}},
     )
-    entries = {0: {(0, 0): [("request", [1], [2])]}}
+    entries = {PullLayerGroup(0, [(0, 0)]): [("request", [1], [2])]}
     thread.engine.batch_transfer_sync_read.return_value = 0
 
-    thread._execute_tp_transfer_bucket(0, 1, 0, 2, 1, 1, remote, entries)
+    thread._execute_pull_bucket(0, 1, 0, 2, 1, {"request"}, remote, entries)
 
     thread.engine.batch_transfer_sync_read.assert_called_once_with(
         "10.1.0.1:9100",
@@ -1519,16 +1570,15 @@ def test_handle_requests_attributes_failed_tp_to_affected_requests(
     thread = make_thread(can_report_invalid_block_ids=can_report)
     remote_pp = make_pp_metadata(tp_base_addrs={0: [[5000]], 1: [[6000]]})
     remote_groups = make_metadata_groups(tp_size=2, pp_metadata=remote_pp)
+    remote_groups = thread._build_remote_transfer_layout(remote_groups)
     thread._get_remote_metadata = MagicMock(return_value=remote_groups)  # type: ignore[method-assign]
-    thread.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0], [1]]}}}
-    thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
     thread._build_transfer_block_buckets = MagicMock(  # type: ignore[method-assign]
         return_value=(
             {
-                (0, 0): {0: {(0, 0): [("request-a", [1], [2])]}},
-                (0, 1): {0: {(0, 0): [("request-b", [3], [4])]}},
+                (0, 0, 0): {PullLayerGroup(0, [(0, 0)]): [("request-a", [1], [2])]},
+                (0, 0, 1): {PullLayerGroup(0, [(0, 0)]): [("request-b", [3], [4])]},
             },
-            {(0, 0): {"request-a"}, (0, 1): {"request-b"}},
+            {(0, 0, 0): {"request-a"}, (0, 0, 1): {"request-b"}},
         )
     )
 
@@ -1610,17 +1660,13 @@ def test_get_remote_metadata_fetches_once_and_populates_layout_cache(
     thread.encoder = msgspec.msgpack.Encoder()
     thread.decoder = msgspec.msgpack.Decoder(MooncakeTransferMetadataGroups)
     thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
-    thread.remote_tp_rank_groups = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
-    thread.remote_layer_index_pairs = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     expected = make_metadata_groups()
     socket = MagicMock()
     context = MagicMock()
     context.__enter__.return_value = socket
     send = MagicMock()
     recv = MagicMock(return_value=msgspec.msgpack.encode(expected))
-    thread._build_remote_transfer_layout = MagicMock(  # type: ignore[method-assign]
-        return_value=({0: {(0, 0): [[0]]}}, {0: [(0, 0)]})
-    )
+    thread._build_remote_transfer_layout = MagicMock(return_value=MooncakePullMetadata(expected, {}, False))
     monkeypatch.setattr(
         pull_worker,
         "zmq_ctx",
@@ -1644,21 +1690,16 @@ def test_get_remote_metadata_fetches_once_and_populates_layout_cache(
     send.assert_called_once()
     recv.assert_called_once()
     thread._build_remote_transfer_layout.assert_called_once_with(expected)
-    assert thread.remote_tp_rank_groups["engine-p"] == {0: {(0, 0): [[0]]}}
-    assert thread.remote_layer_index_pairs["engine-p"] == {0: [(0, 0)]}
+    assert thread.remote_metadata["engine-p"] is first
 
 
-@pytest.mark.parametrize("missing", [None, "remote_tp_rank_groups", "remote_layer_index_pairs"])
-def test_remote_metadata_lrus_refresh_and_recover_together(monkeypatch, missing):
-    thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
-    thread.remote_metadata_lock = threading.Lock()
-    names = ("remote_metadata", "remote_tp_rank_groups", "remote_layer_index_pairs")
-    for name in names:
-        setattr(thread, name, LRUCache(maxsize=2))
+def test_remote_metadata_eviction_rebuilds_layout(monkeypatch):
+    thread = make_thread()
+    thread.remote_metadata = LRUCache(maxsize=2)
     thread.encoder = Mock()
     thread.decoder = Mock()
     thread._validate_remote_metadata = Mock()
-    thread._build_remote_transfer_layout = Mock(return_value=({0: {(0, 0): [[0]]}}, {0: [(0, 0)]}))
+    thread._build_remote_transfer_layout = Mock(side_effect=lambda remote: MooncakePullMetadata(remote, {}, False))
     context = MagicMock()
     monkeypatch.setattr(pull_worker, "zmq_ctx", Mock(return_value=context))
     monkeypatch.setattr(pull_worker, "ensure_zmq_send", Mock())
@@ -1673,24 +1714,13 @@ def test_remote_metadata_lrus_refresh_and_recover_together(monkeypatch, missing)
     get("b")
     assert get("a") is first
     get("c")
-    for name in names:
-        assert set(getattr(thread, name)) == {"a", "c"}
+    assert set(thread.remote_metadata) == {"a", "c"}
     assert recv.call_count == 3
-    if missing is not None:
-        del getattr(thread, missing)["a"]
-        refreshed = get("a")
-        assert refreshed is not first
-        assert recv.call_count == 4
-        for name in names:
-            assert "a" in getattr(thread, name)
-    else:
-        assert get("a") is first
-    # Revisit an evicted engine: rebuild all of its metadata and layout.
-    before = recv.call_count
+    assert get("a") is first
     get("b")
-    assert recv.call_count == before + 1
-    for name in names:
-        assert set(getattr(thread, name)) == {"a", "b"}
+    assert recv.call_count == 4
+    assert thread._build_remote_transfer_layout.call_count == 4
+    assert set(thread.remote_metadata) == {"a", "b"}
 
 
 def test_get_remote_metadata_rejects_empty_response(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1783,7 +1813,7 @@ def test_worker_run_marks_only_failed_requests_and_finishes_the_batch(
         side_effect=RuntimeError("metadata unavailable") if batch_error else None,
     )
 
-    def submit_group(_engine, _metadata, group, *_args):
+    def submit_group(_metadata, group, *_args):
         futures = {}
         for request_id in group:
             future: Future[None] = Future()
@@ -1861,7 +1891,16 @@ def test_merged_mla_spans_copy_internal_padding_and_coalesce_only_full_pages(
     dst_chunks: list[npt.NDArray[np.uint64]] = []
     length_chunks: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(
-        0, 0, 0, 1, 1, 1, {(0, 0): [("request", [2, 3], [0, 1])]}, remote, src_chunks, dst_chunks, length_chunks
+        PullLayerGroup(0, [(0, 0)]),
+        0,
+        0,
+        1,
+        1,
+        [("request", [2, 3], [0, 1])],
+        remote,
+        src_chunks,
+        dst_chunks,
+        length_chunks,
     )
     src, dst, lengths = _flatten_chunks(src_chunks, dst_chunks, length_chunks)
     if local_stride == remote_stride == block_len:
@@ -1910,13 +1949,12 @@ def test_whole_block_mla_address_generation_uses_independent_stride() -> None:
     lengths: list[npt.NDArray[np.uint64]] = []
 
     thread._append_spec_transfer_addresses(
-        0,
+        PullLayerGroup(0, [(0, 0)]),
         0,
         0,
         1,
         1,
-        1,
-        {(0, 0): [("request", [1, 2], [3, 4])]},
+        [("request", [1, 2], [3, 4])],
         remote,
         src,
         dst,
@@ -1944,13 +1982,12 @@ def test_circular_address_generation_transfers_whole_page_with_independent_strid
     lengths: list[npt.NDArray[np.uint64]] = []
 
     thread._append_spec_transfer_addresses(
-        0,
+        PullLayerGroup(0, [(0, 0)]),
         0,
         0,
         1,
         1,
-        4,
-        {(0, 0): [("request", [1], [3])]},
+        [("request", [1], [3])],
         remote,
         src,
         dst,
@@ -1980,7 +2017,7 @@ def test_circular_transfer_rejects_equal_size_different_layout(local_shape, remo
     lengths: list[npt.NDArray[np.uint64]] = []
     with pytest.raises(ValueError, match="circular cache layout mismatch"):
         thread._append_spec_transfer_addresses(
-            0, 0, 0, 1, 1, 4, {(0, 0): [("request", [1], [3])]}, remote, src, dst, lengths
+            PullLayerGroup(0, [(0, 0)]), 0, 0, 1, 1, [("request", [1], [3])], remote, src, dst, lengths
         )
     assert not src and not dst and not lengths
 
@@ -2011,7 +2048,8 @@ def test_whole_block_coalescing_is_prepared_per_request_and_reused_across_layers
         tp_base_addrs={0: [[5000 + 1000 * i] for i in range(len(layer_names))]},
     )
     modes = {local == remote == length for local, remote, length in zip(local_strides, remote_strides, block_lengths)}
-    # Same request IDs, different blocks: caches must not survive the call.
+    layer_group = PullLayerGroup(0, [(i, i) for i in range(len(layer_names))])
+    # Reuse the plan with new block IDs under the same request IDs.
     for shift in (0, 100):
         requests = [
             ("request-a", [1 + shift, 2 + shift], [3 + 2 * shift, 4 + 2 * shift]),
@@ -2024,7 +2062,16 @@ def test_whole_block_coalescing_is_prepared_per_request_and_reused_across_layers
             thread, "_prepare_block_transfer_ranges", wraps=thread._prepare_block_transfer_ranges
         ) as group:
             thread._append_spec_transfer_addresses(
-                0, 0, 0, 1, 1, 1, {(i, i): requests for i in range(len(layer_names))}, remote, src, dst, lengths
+                layer_group,
+                0,
+                0,
+                1,
+                1,
+                requests,
+                remote,
+                src,
+                dst,
+                lengths,
             )
         assert group.call_count == len(requests) * len(modes)
         for _, local_ids, remote_ids in requests:
@@ -2045,6 +2092,64 @@ def test_whole_block_coalescing_is_prepared_per_request_and_reused_across_layers
             expected_dst.extend(5000 + 1000 * layer + (block + 2 * shift) * remote_stride for block in remote_ids)
             expected_lengths.extend(count * length for count in counts)
         assert _flatten_chunks(src, dst, lengths) == (expected_src, expected_dst, expected_lengths)
+
+
+@pytest.mark.parametrize(
+    "layout,remote_gap,expected_lengths",
+    [
+        ("BLHNC", 0, [512, 256]),
+        ("BLNHC", 0, [512, 256]),
+        ("BLNHC", 16, [64] * 3 + [192] * 3),
+        ("LBHNC", 0, [192] * 3 + [64] * 3),
+    ],
+)
+def test_pull_merges_only_matching_block_major_spans(layout, remote_gap, expected_lengths):
+    names = ["layer.0", "layer.1"]
+    thread = make_thread(
+        kv_cache_config=SimpleNamespace(kv_cache_layout=layout, kv_cache_groups=[SimpleNamespace(host_resident=False)]),
+        layer_names=names,
+        group_indices=[0, 0],
+        spec_indices=[0, 1],
+        layer_block_sizes=[16, 16],
+        block_size_scales=[[1], [1]],
+        kv_cache_specs=[
+            AscendMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=width, dtype=torch.uint8)
+            for width in (4, 12)
+        ],
+        kv_caches_base_addr=[[1000], [1064]],
+        block_strides=[[256], [256]],
+        block_lens=[[64], [192]],
+    )
+    requests = {"a": make_req_meta(local=([1, 2],), remote=([4, 5],)), "b": make_req_meta(local=([3],), remote=([6],))}
+    # A new handshake may reuse the same ranks with different base addresses.
+    for base in (5000, 9000):
+        stride = 256 + remote_gap
+        remote = make_pp_metadata(
+            layer_names=names[::-1],
+            block_strides=[[stride], [stride]],
+            block_lens=[[192], [64]],
+            tp_base_addrs={0: [[base + 64 + remote_gap], [base]]},
+        )
+        src, dst, lengths = [], [], []
+        buckets, _ = thread._build_transfer_block_buckets(
+            thread._build_remote_transfer_layout(make_metadata_groups(pp_metadata=remote)),
+            requests,
+        )
+        ((group, entries),) = buckets[(0, 0, 0)].items()
+        thread._append_spec_transfer_addresses(group, 0, 0, 1, 1, entries, remote, src, dst, lengths)
+        local, peer, sizes = _flatten_chunks(src, dst, lengths)
+        assert sizes == expected_lengths
+        # Compare the exact bytes covered, independent of descriptor grouping.
+        actual = sorted(
+            (dst_addr + i, src_addr + i) for dst_addr, src_addr, size in zip(local, peer, sizes) for i in range(size)
+        )
+        expected = sorted(
+            (1000 + dst_id * 256 + layer * 64 + i, base + src_id * stride + layer * (64 + remote_gap) + i)
+            for layer, size in enumerate((64, 192))
+            for dst_id, src_id in zip((1, 2, 3), (4, 5, 6))
+            for i in range(size)
+        )
+        assert actual == expected
 
 
 @pytest.mark.parametrize("remote_pcp", [False, True])
@@ -2123,24 +2228,26 @@ def test_compute_same_block_size_dcp_matrix(
     )
 
     prompt_tokens = min(32 * local_dcp_size, len(remote_blocks) * 16 * remote_dcp_size)
-    result = thread._compute_group_block_ids(
-        "request",
+    result = route_blocks(
         [candidate_ranks],
         remote_dcp_size,
         0,
-        16,
-        16,
-        [10, 11],
-        [10, 11],
-        remote_blocks,
-        prompt_tokens + 1,
-        prompt_tokens,
-        0,
-        1,
-        1,
-        make_full_spec(),
-        0,
-        remote_interleave_size=16,
+        thread._compute_group_block_ids(
+            "request",
+            remote_dcp_size,
+            16,
+            16,
+            [10, 11],
+            [10, 11],
+            remote_blocks,
+            prompt_tokens + 1,
+            prompt_tokens,
+            0,
+            1,
+            1,
+            make_full_spec(),
+            remote_interleave_size=16,
+        ),
     )
 
     assert result == expected
@@ -2151,9 +2258,7 @@ def test_compute_dcp_stops_when_remote_prompt_has_fewer_blocks() -> None:
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0]],
         1,
-        0,
         16,
         16,
         [10, 11],
@@ -2165,7 +2270,6 @@ def test_compute_dcp_stops_when_remote_prompt_has_fewer_blocks() -> None:
         1,
         1,
         make_full_spec(),
-        0,
         remote_interleave_size=16,
     )
 
@@ -2432,14 +2536,14 @@ def test_layer_remote_tp_rank_groups_apply_spec_specific_dcp_rules() -> None:
         block_shapes=[[(1, 16, 4)]],
     )
     full_remote = make_pp_metadata(block_shapes=[[(1, 16, 4)]], layer_dcp_sizes=[2])
-    assert full_thread._get_layer_remote_tp_rank_groups(
-        0, 0, make_full_spec(), full_remote, remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=2
+    assert full_thread._get_remote_tp_rank_groups(
+        full_thread._get_rank_layout(0, 0, make_full_spec(), full_remote, 1, 8), 1, 8
     ) == [[4, 5]]
 
     mla_thread = make_thread(tp_size=4, tp_rank=2, dcp_size=4)
     mla_spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
-    assert mla_thread._get_layer_remote_tp_rank_groups(
-        0, 0, mla_spec, make_pp_metadata(layer_dcp_sizes=[8]), remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=8
+    assert mla_thread._get_remote_tp_rank_groups(
+        mla_thread._get_rank_layout(0, 0, mla_spec, make_pp_metadata(layer_dcp_sizes=[8]), 1, 8), 1, 8
     ) == [list(range(8))]
 
     swa_thread = make_thread(
@@ -2449,20 +2553,14 @@ def test_layer_remote_tp_rank_groups_apply_spec_specific_dcp_rules() -> None:
         block_shapes=[[(1, 16, 4)]],
     )
     swa_remote = make_pp_metadata(dcp_sharded=[False], block_shapes=[[(1, 16, 4)]])
-    assert swa_thread._get_layer_remote_tp_rank_groups(
-        0, 0, make_sliding_spec(), swa_remote, remote_pcp_size=1, remote_tp_size=4, remote_dcp_size=4
+    assert swa_thread._get_remote_tp_rank_groups(
+        swa_thread._get_rank_layout(0, 0, make_sliding_spec(), swa_remote, 1, 4), 1, 4
     ) == [[2]]
 
     circular_thread = make_thread(tp_size=4, tp_rank=2, pcp_size=2, dcp_size=4)
     for circular_spec in (make_circular_spec(), make_kpool_tail_spec()):
-        assert circular_thread._get_layer_remote_tp_rank_groups(
-            0,
-            0,
-            circular_spec,
-            make_pp_metadata(),
-            remote_pcp_size=2,
-            remote_tp_size=4,
-            remote_dcp_size=4,
+        assert circular_thread._get_remote_tp_rank_groups(
+            circular_thread._get_rank_layout(0, 0, circular_spec, make_pp_metadata(), 2, 4), 2, 4
         ) == [list(range(8))]
 
 
@@ -2517,24 +2615,26 @@ def test_compute_block_ids_across_equal_block_size_dcp_matrix(
 
     # Supply a complete prompt range covered by both block tables.
     prompt_tokens = min(len(local_blocks) * 16 * local_dcp_size, len(remote_blocks) * 16 * remote_dcp_size)
-    result = thread._compute_group_block_ids(
-        request_id="request",
-        remote_tp_rank_groups=[candidate_ranks],
-        remote_dcp_size=remote_dcp_size,
-        spec_index=0,
-        local_block_size=16,
-        remote_block_size=16,
-        local_group_block_ids=local_blocks,
-        local_full_group_block_ids=local_blocks,
-        remote_group_block_ids=remote_blocks,
-        local_num_prompt_tokens=prompt_tokens + 1,
-        remote_num_prompt_tokens=prompt_tokens,
-        num_computed_tokens=0,
-        local_block_size_scale=1,
-        remote_block_size_scale=1,
-        spec=make_full_spec(),
-        selection_index=0,
-        remote_interleave_size=16,
+    result = route_blocks(
+        [candidate_ranks],
+        remote_dcp_size,
+        0,
+        thread._compute_group_block_ids(
+            request_id="request",
+            remote_dcp_size=remote_dcp_size,
+            local_block_size=16,
+            remote_block_size=16,
+            local_group_block_ids=local_blocks,
+            local_full_group_block_ids=local_blocks,
+            remote_group_block_ids=remote_blocks,
+            local_num_prompt_tokens=prompt_tokens + 1,
+            remote_num_prompt_tokens=prompt_tokens,
+            num_computed_tokens=0,
+            local_block_size_scale=1,
+            remote_block_size_scale=1,
+            spec=make_full_spec(),
+            remote_interleave_size=16,
+        ),
     )
 
     assert result == expected
@@ -2608,24 +2708,26 @@ def test_compute_block_ids_across_unequal_block_size_dcp_matrix(
     )
 
     thread.vllm_config.parallel_config.cp_kv_cache_interleave_size = local_block_size
-    result = thread._compute_group_block_ids(
-        request_id="request",
-        remote_tp_rank_groups=[candidate_ranks],
-        remote_dcp_size=remote_dcp_size,
-        spec_index=0,
-        local_block_size=local_block_size,
-        remote_block_size=remote_block_size,
-        local_group_block_ids=local_blocks,
-        local_full_group_block_ids=local_blocks,
-        remote_group_block_ids=remote_blocks,
-        local_num_prompt_tokens=prompt_tokens,
-        remote_num_prompt_tokens=prompt_tokens,
-        num_computed_tokens=0,
-        local_block_size_scale=local_scale,
-        remote_block_size_scale=remote_scale,
-        spec=make_full_spec(local_block_size),
-        selection_index=0,
-        remote_interleave_size=remote_block_size,
+    result = route_blocks(
+        [candidate_ranks],
+        remote_dcp_size,
+        0,
+        thread._compute_group_block_ids(
+            request_id="request",
+            remote_dcp_size=remote_dcp_size,
+            local_block_size=local_block_size,
+            remote_block_size=remote_block_size,
+            local_group_block_ids=local_blocks,
+            local_full_group_block_ids=local_blocks,
+            remote_group_block_ids=remote_blocks,
+            local_num_prompt_tokens=prompt_tokens,
+            remote_num_prompt_tokens=prompt_tokens,
+            num_computed_tokens=0,
+            local_block_size_scale=local_scale,
+            remote_block_size_scale=remote_scale,
+            spec=make_full_spec(local_block_size),
+            remote_interleave_size=remote_block_size,
+        ),
     )
 
     assert result == expected
@@ -2636,10 +2738,30 @@ def test_compute_block_ids_across_unequal_block_size_dcp_matrix(
 def test_replicated_mamba_selects_one_complete_producer_replica(local_tp: int, remote_tp: int, remote_pcp: int) -> None:
     spec = replace(make_mamba_spec(), tp_replicated=True)
     thread = make_thread(tp_size=local_tp, tp_rank=local_tp - 1)
-    groups = thread._get_layer_remote_tp_rank_groups(0, 0, spec, make_pp_metadata(), remote_pcp, remote_tp, 1)
+    groups = thread._get_remote_tp_rank_groups(
+        thread._get_rank_layout(0, 0, spec, make_pp_metadata(), remote_pcp, remote_tp), remote_pcp, remote_tp
+    )
     assert groups == [list(range(remote_pcp * remote_tp))]
-    transfers = thread._compute_group_block_ids(
-        "request", groups, 1, 0, 16, 16, [2], [2], [3], 15, 15, 0, 1, 1, spec, 1, remote_interleave_size=1
+    transfers = route_blocks(
+        groups,
+        1,
+        1,
+        thread._compute_group_block_ids(
+            "request",
+            1,
+            16,
+            16,
+            [2],
+            [2],
+            [3],
+            15,
+            15,
+            0,
+            1,
+            1,
+            spec,
+            remote_interleave_size=1,
+        ),
     )
     assert transfers == [(1, [2], [3])]
 
@@ -2706,11 +2828,9 @@ def test_interleaved_dcp_rejects_invalid_alignment(interleave, message) -> None:
     with pytest.raises(ValueError, match=message):
         thread._compute_group_block_ids(
             request_id="request",
-            spec_index=0,
             spec=make_full_spec(block_size=512),
             local_group_block_ids=[],
             remote_dcp_size=1,
-            remote_tp_rank_groups=[[0]],
             local_block_size=512,
             remote_block_size=512,
             local_full_group_block_ids=[10],
@@ -2720,7 +2840,6 @@ def test_interleaved_dcp_rejects_invalid_alignment(interleave, message) -> None:
             num_computed_tokens=0,
             local_block_size_scale=4,
             remote_block_size_scale=4,
-            selection_index=0,
             remote_interleave_size=512,
         )
 
@@ -2733,11 +2852,9 @@ def test_interleaved_dcp_does_not_copy_a_fully_cached_partial_block() -> None:
     assert (
         thread._compute_group_block_ids(
             request_id="request",
-            spec_index=0,
             spec=make_full_spec(block_size=512),
             local_group_block_ids=[],
             remote_dcp_size=1,
-            remote_tp_rank_groups=[[0]],
             local_block_size=512,
             remote_block_size=512,
             local_full_group_block_ids=[],
@@ -2747,7 +2864,6 @@ def test_interleaved_dcp_does_not_copy_a_fully_cached_partial_block() -> None:
             num_computed_tokens=123,
             local_block_size_scale=4,
             remote_block_size_scale=4,
-            selection_index=0,
             remote_interleave_size=512,
         )
         == []
@@ -2766,9 +2882,7 @@ def test_interleaved_dcp_crosses_local_pages_using_full_block_table(computed, lo
     )
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[[0]],
         remote_dcp_size=1,
-        spec_index=0,
         local_block_size=512,
         remote_block_size=256,
         local_group_block_ids=[17] if computed else [10, 17],
@@ -2780,7 +2894,6 @@ def test_interleaved_dcp_crosses_local_pages_using_full_block_table(computed, lo
         local_block_size_scale=4,
         remote_block_size_scale=2,
         spec=make_full_spec(block_size=512),
-        selection_index=0,
         remote_interleave_size=256,
     )
     assert result == [(0, local_ids, remote_ids)]
@@ -2815,24 +2928,26 @@ def _run_dcp_mapping_uses_each_peers_interleave(
             dcp_rank=local_rank,
             vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=local_interleave)),
         )
-        result = thread._compute_group_block_ids(
-            request_id="request",
-            remote_tp_rank_groups=rank_groups,
-            remote_dcp_size=remote_dcp,
-            spec_index=0,
-            local_block_size=local_page,
-            remote_block_size=remote_page,
-            local_group_block_ids=[],
-            local_full_group_block_ids=local_blocks,
-            remote_group_block_ids=remote_blocks,
-            local_num_prompt_tokens=end_token + 1,
-            remote_num_prompt_tokens=end_token,
-            num_computed_tokens=computed,
-            local_block_size_scale=local_page // kernel_size,
-            remote_block_size_scale=remote_page // kernel_size,
-            spec=make_full_spec(block_size=local_page),
-            selection_index=selection,
-            remote_interleave_size=remote_interleave,
+        result = route_blocks(
+            rank_groups,
+            remote_dcp,
+            selection,
+            thread._compute_group_block_ids(
+                request_id="request",
+                remote_dcp_size=remote_dcp,
+                local_block_size=local_page,
+                remote_block_size=remote_page,
+                local_group_block_ids=[],
+                local_full_group_block_ids=local_blocks,
+                remote_group_block_ids=remote_blocks,
+                local_num_prompt_tokens=end_token + 1,
+                remote_num_prompt_tokens=end_token,
+                num_computed_tokens=computed,
+                local_block_size_scale=local_page // kernel_size,
+                remote_block_size_scale=remote_page // kernel_size,
+                spec=make_full_spec(block_size=local_page),
+                remote_interleave_size=remote_interleave,
+            ),
         )
         # Independent slot-writer oracle: restart ownership at virtual pages,
         # then index each peer's kernel block table using the local offset.
@@ -2893,9 +3008,7 @@ def test_dcp_mapping_rejects_invalid_remote_interleave(interleave, message) -> N
     with pytest.raises(ValueError, match=message):
         thread._compute_group_block_ids(
             "request",
-            [[0, 1]],
             2,
-            0,
             512,
             512,
             [10],
@@ -2907,7 +3020,6 @@ def test_dcp_mapping_rejects_invalid_remote_interleave(interleave, message) -> N
             4,
             4,
             make_full_spec(block_size=512),
-            0,
             remote_interleave_size=interleave,
         )
 
@@ -2920,9 +3032,7 @@ def test_dcp_mapping_rejects_incomplete_block_tables(missing_side) -> None:
     with pytest.raises(ValueError, match="do not cover"):
         thread._compute_group_block_ids(
             "request",
-            [[0, 1]],
             2,
-            0,
             512,
             512,
             [10],
@@ -2934,7 +3044,6 @@ def test_dcp_mapping_rejects_incomplete_block_tables(missing_side) -> None:
             4,
             4,
             make_full_spec(block_size=512),
-            0,
             remote_interleave_size=256,
         )
 
@@ -3048,33 +3157,28 @@ class TestDCPLastPromptToken:
             num_external_tokens=max(remote_num_prompt_tokens - num_computed_tokens, 0),
         )
         buckets, _ = thread._build_transfer_block_buckets(
-            pp_metadata, [(0, 0)], {(0, 0): [[0, 1]]}, 1, cls.REMOTE_DCP_SIZE, {"req": req}, {}
+            thread._build_remote_transfer_layout(make_metadata_groups(pp_metadata=pp_metadata, tp_size=2)),
+            {"req": req},
         )
         return {
             tp_rank: (entries[0][1], entries[0][2])
-            for (_, tp_rank), by_spec in buckets.items()
-            for entries in by_spec[0].values()
+            for (_, _, tp_rank), by_spec in buckets.items()
+            for entries in by_spec.values()
         }
 
 
 def test_transfer_bucket_caches_remote_interleave_separately() -> None:
     thread = make_thread()
     thread._compute_group_block_ids = MagicMock(return_value=[(0, [10], [20])])
-    cache: dict[str, Any] = {}
     for interleave in [8, 16]:
         remote = replace(make_pp_metadata(), cp_kv_cache_interleave_size=interleave)
         thread._build_transfer_block_buckets(
-            remote,
-            [(0, 0)],
-            {(0, 0): [[0]]},
-            1,
-            1,
+            thread._build_remote_transfer_layout(make_metadata_groups(pp_metadata=remote)),
             {"request": make_req_meta()},
-            cache,
         )
     calls = thread._compute_group_block_ids.call_args_list
     assert len(calls) == 2
-    assert [call.args[16] for call in calls] == [8, 16]
+    assert [call.args[13] for call in calls] == [8, 16]
 
 
 @pytest.mark.parametrize("mode,read_count", [("batch", 1), ("request", 2)])
@@ -3082,9 +3186,7 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     options = {} if mode == "request" else {"pull_transfer_mode": mode}
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(get_from_extra_config=options.get))
     thread = make_thread(pull_transfer_mode=MooncakePullRecvingThread._get_pull_transfer_mode(config))
-    thread._get_remote_metadata = MagicMock(return_value=make_metadata_groups(pp_metadata=make_pp_metadata()))
-    thread.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0]]}}}
-    thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
+    thread._get_remote_metadata = MagicMock(return_value=thread._build_remote_transfer_layout(make_metadata_groups()))
     thread.engine = MagicMock()
     thread.engine.batch_transfer_sync_read.return_value = 0
     thread.executor = MagicMock()
@@ -3113,7 +3215,7 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     assert [address for call in calls for address in call.args[2]] == [5384, 5896]
     assert [length for call in calls for length in call.args[3]] == [256, 256]
     assert thread.get_and_clear_finished_requests() == KVConnectorTransferResults(finished_recving={"a", "b"})
-    assert all(call.args[0] == thread._execute_tp_transfer_bucket for call in thread.executor.submit.call_args_list)
+    assert all(call.args[0] == thread._execute_pull_bucket for call in thread.executor.submit.call_args_list)
 
 
 @pytest.mark.parametrize("failure", ["submit", "read"])
@@ -3121,14 +3223,13 @@ def test_request_completion_drains_reads(failure, monkeypatch):
     thread = make_thread(pull_transfer_mode="request", device=0, ready_event=threading.Event())
     remote = make_metadata_groups(pp_metadata=make_pp_metadata())
     remote.metadata_by_pp_rank[1] = remote.metadata_by_pp_rank[0]
+    remote = thread._build_remote_transfer_layout(remote)
     thread._get_remote_metadata = MagicMock(return_value=remote)
-    thread.remote_tp_rank_groups = {"engine-p": {pp: {(0, 0): [[0]]} for pp in range(2)}}
-    thread.remote_layer_index_pairs = {"engine-p": {pp: [(0, 0)] for pp in range(2)}}
     futures: dict[tuple[str, int], Future[None]] = {}
 
     def submit(fn, pp, pcp, tp, *args, metadata_snapshot=None):
         assert metadata_snapshot is remote
-        name = args[-1][0][(0, 0)][0][0]
+        (name,) = args[2]
         if failure == "submit" and (name, pp) == ("a", 1):
             raise RuntimeError("submit failed")
         future = futures[name, pp] = Future()
@@ -3209,7 +3310,7 @@ def test_pull_fallback_drains_before_finish_and_keeps_other_engines(mode, monkey
     healthy.set_result(None)
     thread._get_remote_metadata = MagicMock()
     thread._submit_transfer_group = MagicMock(
-        side_effect=lambda _engine, _metadata, requests, *_args: (
+        side_effect=lambda _metadata, requests, *_args: (
             {pending if request_id == "bad" else healthy: (0, 0, 0, {request_id}) for request_id in requests},
             None,
         )
@@ -3374,10 +3475,11 @@ def test_pull_read_arrays_api_and_legacy_fallback(api_mode: str) -> None:
 
     # Mixed bucket: multi-block coalesced attn.0 (2 ranges), single-block attn.1 (size == 1), and Mamba (1 range).
     entries = {
-        0: {(0, 0): [("req", [1, 2, 4], [0, 1, 5])], (1, 1): [("req-single", [3], [2])]},
-        1: {(2, 2): [("req", [2], [3])]},
+        PullLayerGroup(0, [(0, 0)]): [("req", [1, 2, 4], [0, 1, 5])],
+        PullLayerGroup(0, [(1, 1)]): [("req-single", [3], [2])],
+        PullLayerGroup(1, [(2, 2)]): [("req", [2], [3])],
     }
-    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+    thread._execute_pull_bucket(0, 0, 0, 1, 1, {"req", "req-single"}, remote, entries)
 
     peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
     expected_kind = "arrays" if api_mode == "available" else "list"
@@ -3390,7 +3492,7 @@ def test_pull_read_arrays_api_and_legacy_fallback(api_mode: str) -> None:
     assert torch.all(local_attn_l0[[0, 3, 5]] == 0)
 
     # Empty bucket returns early without calling the engine.
-    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, {0: {(0, 0): [("empty", [], [])]}})
+    thread._execute_pull_bucket(0, 0, 0, 1, 1, {"empty"}, remote, {PullLayerGroup(0, [(0, 0)]): [("empty", [], [])]})
     assert len(calls) == 1
 
     # High-bit uint64 addresses (>= 2**63) across single-block and multi-block chunks preserve exact values.
@@ -3406,8 +3508,15 @@ def test_pull_read_arrays_api_and_legacy_fallback(api_mode: str) -> None:
         block_lens=[[128]],
         tp_base_addrs={0: [[high_remote]]},
     )
-    high_thread._execute_tp_transfer_bucket(
-        0, 0, 0, 1, 1, 1, high_remote_meta, {0: {(0, 0): [("s", [1], [2]), ("m", [3, 5], [4, 7])]}}
+    high_thread._execute_pull_bucket(
+        0,
+        0,
+        0,
+        1,
+        1,
+        {"s", "m"},
+        high_remote_meta,
+        {PullLayerGroup(0, [(0, 0)]): [("s", [1], [2]), ("m", [3, 5], [4, 7])]},
     )
     assert len(calls) == 2
     assert calls[1][0] == expected_kind
@@ -3418,4 +3527,4 @@ def test_pull_read_arrays_api_and_legacy_fallback(api_mode: str) -> None:
     if api_mode == "available":
         thread.engine.batch_transfer_sync_read_arrays = MagicMock(return_value=-5)
         with pytest.raises(RuntimeError, match="ret=-5"):
-            thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+            thread._execute_pull_bucket(0, 0, 0, 1, 1, {"req", "req-single"}, remote, entries)

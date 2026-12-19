@@ -1251,9 +1251,7 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
     for start in starts:
         result = consumer._compute_group_block_ids(
             "request",
-            [[0]],
             1,
-            0,
             64,
             64,
             local_full[start:],
@@ -1265,7 +1263,6 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
             1,
             1,
             spec,
-            0,
             remote_interleave_size=64,
         )
         assert result == [(0, list(range(100 + start, 100 + pages)), list(range(200 + start, 200 + pages)))]

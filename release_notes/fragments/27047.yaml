@@ -1,0 +1,8 @@
+pr: 27047
+entries:
+  - category: performance
+    text: >-
+      MooncakeConnector V2 Pull reduces CPU work when preparing repeated KV reads for
+      disaggregated prefill and decode, including DeepSeek V4.1 sliding-window and MLA caches.
+      When prefill workers hold equivalent KV replicas, requests can spread reads across
+      those workers without a configuration change.

@@ -174,8 +174,6 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
             failed_recv_requests={"old"},
             invalid_block_ids={7},
             remote_metadata={"old": 1},
-            remote_tp_rank_groups={},
-            remote_layer_index_pairs={},
             get_and_clear_finished_requests=Mock(),
             get_and_clear_invalid_block_ids=Mock(),
         )
@@ -245,13 +243,11 @@ def test_pull_uses_cached_peer_endpoint_with_or_without_ft(ft):
     recv = NS(
         remote_metadata={"peer": old},
         remote_metadata_lock=threading.Lock(),
-        remote_tp_rank_groups={"peer": {}},
-        remote_layer_index_pairs={"peer": {}},
         vllm_config=NS(parallel_config=NS(enable_fault_tolerance=ft)),
         encoder=Mock(),
         decoder=NS(decode=lambda _: new),
         _validate_remote_metadata=Mock(),
-        _build_remote_transfer_layout=lambda _: ({}, {}),
+        _build_remote_transfer_layout=lambda metadata: metadata,
     )
     assert fetch(recv, "peer", "host", 1234) is old
     receive.assert_not_called()
@@ -265,7 +261,7 @@ def test_pull_uses_cached_peer_endpoint_with_or_without_ft(ft):
 def test_failed_pull_invalidates_only_its_snapshot_without_retry(ft, refreshed):
     import numpy as np
 
-    execute = load_method(V2, "MooncakePullRecvingThread", "_execute_tp_transfer_bucket")
+    execute = load_method(V2, "MooncakePullRecvingThread", "_execute_pull_bucket")
     invalidate = load_method(
         "vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py",
         None,
@@ -292,7 +288,7 @@ def test_failed_pull_invalidates_only_its_snapshot_without_retry(ft, refreshed):
         layer_dcp_sizes=[1], metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: NS(local_ip="host", te_rpc_port=123)})}
     )
     with pytest.raises(RuntimeError, match="KV transfer failed"):
-        execute(recv, 0, 0, 0, 1, 1, 1, metadata, {0: {(0, 0): [("R", [1], [2])]}}, snapshot)
+        execute(recv, 0, 0, 0, 1, 1, {"R"}, metadata, {object(): [("R", [1], [2])]}, snapshot)
     transfer.assert_called_once()
     post_read.assert_not_called()
     if ft and not refreshed:

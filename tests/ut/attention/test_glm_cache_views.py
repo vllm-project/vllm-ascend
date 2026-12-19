@@ -728,7 +728,10 @@ def test_mooncake_exports_per_component_addresses_for_glm(connector, monkeypatch
 def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, decode_blocks):
     from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_pp_metadata
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
+        MooncakePullRecvingThread,
+        PullLayerGroup,
+    )
 
     runtime = _make_glm_runtime(connector="MooncakePullConnector")
     spec = AscendSFAIndexerCacheSpec(
@@ -760,6 +763,9 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
 
     dst_block = decode_blocks - 1
     thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    thread.local_metadata = decode
+    thread.kv_cache_config = decode_config
+    thread.vllm_config = runtime
     thread.kv_cache_specs = [spec]
     thread.layer_names = decode.layer_names
     thread.kv_caches_base_addr = decode.kv_caches_base_addr
@@ -777,7 +783,16 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
     remote_chunks: list[npt.NDArray[np.uint64]] = []
     length_chunks: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(
-        0, 0, 0, 1, 1, 1, {(0, 0): [("request", [dst_block], [1])]}, remote, local_chunks, remote_chunks, length_chunks
+        PullLayerGroup(0, [(0, 0)]),
+        0,
+        0,
+        1,
+        1,
+        [("request", [dst_block], [1])],
+        remote,
+        local_chunks,
+        remote_chunks,
+        length_chunks,
     )
     local_addrs = [int(v) for chunk in local_chunks for v in chunk]
     remote_addrs = [int(v) for chunk in remote_chunks for v in chunk]
