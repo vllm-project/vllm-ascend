@@ -188,6 +188,29 @@ def test_empty_query_preserves_output_without_launch(selector):
     module.prepare_qsa_lightning_v2_inputs.assert_not_called()
 
 
+def test_bi_prefill_rebuilds_one_schedule_per_live_request(selector):
+    module, bindings, packing, _ = selector
+    inputs = _inputs()
+    metadata = inputs["attn_metadata"]
+    metadata.qsa_bi_prefill_offsets = [0, 2, 4, 6]
+    metadata.qsa_lightning_v2_metadata = torch.empty(1024, dtype=torch.int32)
+    inputs["query"] = inputs["query"][:3]
+    output = module.qsa_select_paged_tokens_lightning_v2(**inputs)
+    assert output is inputs["out"]
+    assert (output[:3] == 7).all() and (output[3:] == 99).all()
+    calls = bindings.lightning_indexer_v2.call_args_list
+    assert len(calls) == bindings.lightning_indexer_v2_metadata.call_count == 2
+    for i, (call, size) in enumerate(zip(calls, [2, 1], strict=True)):
+        assert call.args[1] is inputs["compressed_key_cache"]
+        assert call.kwargs["cu_seqlens_q"].tolist() == [0, size]
+        assert call.kwargs["block_table"].tolist() == metadata.block_table[i : i + 1].tolist()
+        assert call.kwargs["metadata"] is not metadata.qsa_lightning_v2_metadata
+        assert call.kwargs["seqused_k"].tolist() == [int(metadata.seq_lens[i]) // 4]
+        assert call.kwargs["cmp_residual_k"].tolist() == [int(metadata.seq_lens[i]) % 4]
+    packing.pack_qsa_group_indices_npu.assert_called_once()
+    assert packing.pack_qsa_group_indices_npu.call_args.args[3].tolist() == [0, 0, 1]
+
+
 def test_further_trimmed_query_regenerates_prepared_schedule(selector):
     module, bindings, _, _ = selector
     inputs = _inputs()

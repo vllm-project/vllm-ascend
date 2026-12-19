@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
 from torch import nn
+from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import (
@@ -1841,8 +1842,26 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
 
 
+class AscendQSACompressedKeyMetadataBuilder(QSAIndexerMetadataBuilder):
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and common_attn_metadata.max_query_len > 1
+            and common_attn_metadata.num_reqs > 1
+            and not _qsa_full_graph_replay.get()
+        ):
+            offsets = common_attn_metadata.query_start_loc_cpu[: common_attn_metadata.num_reqs + 1]
+            metadata.qsa_bi_prefill_offsets = offsets.tolist()
+        return metadata
+
+
 class AscendQSACompressedKeyBackend(QSAIndexerBackend):
     selects_kernel_blocks_per_attention_group = True
+
+    @staticmethod
+    def get_builder_cls() -> type[AscendQSACompressedKeyMetadataBuilder]:
+        return AscendQSACompressedKeyMetadataBuilder
 
     @staticmethod
     def get_name() -> str:
