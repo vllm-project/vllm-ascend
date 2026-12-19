@@ -350,7 +350,7 @@ guide_sections:
     Set `LOCAL_SERVICE_IP` to the address shared by both services.
 
     ```bash
-    unset ftp_proxy https_proxy http_proxy
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host "${LOCAL_SERVICE_IP}" --port 8000 \
         --prefill "${LOCAL_SERVICE_IP}:30060" \
         --decode "${LOCAL_SERVICE_IP}:30050"
@@ -361,7 +361,7 @@ guide_sections:
     Set `PREFILL_HOST` and `DECODE_HOST` to the respective worker addresses.
 
     ```bash
-    unset ftp_proxy https_proxy http_proxy
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host "${PREFILL_HOST}" --port 8000 \
         --prefill "${PREFILL_HOST}:30060" \
         --decode "${DECODE_HOST}:30050"
