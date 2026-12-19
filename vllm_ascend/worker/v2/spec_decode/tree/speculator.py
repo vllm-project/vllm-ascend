@@ -442,23 +442,3 @@ class AscendGdnSsmTreeSpeculator(AscendDFlash2TreeSpeculator):
 
     _speculator_name = "DFlashGdnSsmTree"
     gdn_ssm_tree_enabled = True
-
-    def __init__(self, vllm_config: VllmConfig, device):
-        super().__init__(vllm_config, device)
-        self.gdn_ssm_tree_interface = "gdn_ssm_tree_v1"
-
-    def get_gdn_ssm_tree_interface(self) -> str:
-        """Return the stable interface name for diagnostics and profiling."""
-        return self.gdn_ssm_tree_interface
-
-    def get_gdn_ssm_tree_capabilities(self) -> dict[str, Any]:
-        """Describe the target-side path without changing the base tree API."""
-        return {
-            "interface": self.gdn_ssm_tree_interface,
-            "tree_host": type(self).__mro__[1].__name__,
-            "gdn_metadata": "SharedGDNTreeMetadata",
-            "state_rollback": "tree_verify_plan",
-            "recurrent_kernel": "gdn_tree_op_or_triton_fallback",
-            "budget": int(getattr(self, "budget", 0)),
-            "topk": int(getattr(self, "topk", 0)),
-        }
