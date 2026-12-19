@@ -18,7 +18,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
-from vllm_ascend.ascend_config import draft_config_context
+from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -249,7 +249,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             # FULL replay uses the captured padded Q, so FIA needs cumulative
             # query lengths through every padded request slot. This covers
             # FIA-backed GQA and MLA drafts alike, as in DSpark.
-            self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
+            if not getattr(self, "_a3_dflash_fa3", False):
+                self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
         if use_fia and attn_metadata and valid_queries is not None and any(count < step for count in valid_queries):
             self._split_window_query_padding(attn_metadata, valid_queries)
         return attn_metadata
@@ -355,6 +356,23 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                     windowed_fia_layers.append(layer_name)
 
         self.attn_backends = attn_backends
+        self._a3_dflash_fa3 = (
+            bool(attn_backends)
+            and all(
+                b.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+                for b in attn_backends.values()
+            )
+            and self.vllm_config.speculative_config.method == "dflash"
+            and self.num_query_per_req == 8
+            and self.vllm_config.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
+            and get_ascend_config().enable_a3_dflash_fa3
+        )
+        if self._a3_dflash_fa3:
+            # A3 scheduler runs asynchronously before graph replay, unlike A6.
+            self.supports_decode_metadata_update = False
+            for groups in self.attn_groups:
+                for group in groups:
+                    group.get_metadata_builder(0)._a3_qwen_dflash = True
         self._windowed_fia_layers = tuple(windowed_fia_layers)
         self._windowed_flashmla_builders = tuple(
             group.get_metadata_builder(0).flashmla_state

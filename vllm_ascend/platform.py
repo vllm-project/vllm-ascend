@@ -2280,6 +2280,29 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
             # Validate the draft layer independently of the target's C8 cache.
             return _validate_fa3_common_constraints(config, selector)
 
+    # Qwen DFlash uses a private BF16 KV group even when its verifier is C8.
+    # Do not enable this for the verifier, MLA, or any other draft family.
+    if (
+        model_tag == "dflash_head"
+        and (config.additional_config or {}).get("enable_a3_dflash_fa3") is True
+        and spec.method == "dflash"
+        and spec.num_speculative_tokens == 7
+        and getattr(getattr(spec.target_model_config, "hf_text_config", None), "model_type", None) == "qwen3_5_moe_text"
+        and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
+    ):
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
+
+        parallel = config.parallel_config
+        return (
+            get_ascend_device_type() == AscendDeviceType.A3
+            and not getattr(selector, "use_pcp", False)
+            and parallel.pipeline_parallel_size == parallel.decode_context_parallel_size == 1
+            and parallel.prefill_context_parallel_size == parallel.data_parallel_size == 1
+            and config.cache_config.block_size == 128
+            and _validate_fa3_common_constraints(config, selector)
+        )
+
     local_glm_dflash = (
         spec.method == "dflash"
         and _is_supported_flash_attn_draft(spec, model_tag)

@@ -147,6 +147,24 @@ def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple],
     logger.info("FA3 scheduler initialization completed before model profiling.")
 
 
+def _mask_retired_dflash_pages(
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    pages: torch.Tensor,
+    dst: torch.Tensor,
+    page_size: int,
+    window: int,
+) -> torch.Tensor:
+    """Redirect pages entirely before the earliest live query's causal window."""
+    first_q = (seq_lens - (query_start_loc[1:] - query_start_loc[:-1])).view(-1, 1)
+    # Use the last fully populated page before Q. Short contexts need no remap.
+    valid = ((first_q // page_size) - 1).clamp(0, block_tables.shape[1] - 1)
+    replacement = block_tables.gather(1, valid.long())
+    retired = pages < ((first_q - (window - 1)).clamp_min(0) // page_size)
+    return torch.where(retired, replacement, block_tables, out=dst)
+
+
 class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAttentionMetadata]):
     # Per-request query offsets let one paged call handle mixed prefill/decode
     # and multi-token verification in the existing request order.
@@ -169,6 +187,8 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             self.capture_query_len = 1 + (speculative.num_speculative_tokens if speculative else 0)
         self.block_size = kv_cache_spec.block_size
         # Deduplicate layer parameters so identical layers share one tiling call.
+        self._a3_qwen_dflash = False
+        self._swa_tables: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
         self.scheduler_specs = set()
         for name in layer_names:
             impl = vllm_config.compilation_config.static_forward_context[name].impl
@@ -231,6 +251,10 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         is_graph_capture_size = num_input_tokens in self.capture_sizes and (
             self.capture_query_len is None or common.max_query_len <= self.capture_query_len
         )
+        if getattr(self, "_a3_qwen_dflash", False):
+            # DFlash token buckets differ from target capture sizes. Keep each
+            # source-address/shape pair stable even for padded replay batches.
+            is_graph_capture_size = True
         # FA3 sizes split workspace from the per-request query bound. Using the
         # entire batch token count for decode overallocates by the batch size.
         # Prefill can share a token bucket but must retain its own query length.
@@ -288,6 +312,28 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
             else:
                 scheduler_metadata[spec] = tiling
+        if (
+            getattr(self, "_a3_qwen_dflash", False)
+            and self.block_size == 128
+            and common.causal
+            and self.scheduler_specs
+            and all(s[-1] == 2048 for s in self.scheduler_specs)
+        ):
+            # Keep graph addresses stable. A3 FA3 may fetch an entire 512-token
+            # tile on the left, including retired SWA pages. A zero score does
+            # not suppress NaNs in V. Alias only pages wholly outside the union
+            # of the query windows to an already filled page within that union.
+            if graph_key not in self._swa_tables:
+                self._swa_tables[graph_key] = (
+                    block_tables.new_empty((self.max_num_reqs, block_tables.size(1))),
+                    torch.arange(block_tables.size(1), device=block_tables.device, dtype=block_tables.dtype).view(
+                        1, -1
+                    ),
+                )
+            storage, pages = self._swa_tables[graph_key]
+            block_tables = _mask_retired_dflash_pages(
+                block_tables, seq_lens, query_start_loc, pages, storage[:active_reqs], self.block_size, 2048
+            )
         return AscendFlashAttentionMetadata(
             num_actual_tokens=common.num_actual_tokens,
             query_start_loc=query_start_loc,

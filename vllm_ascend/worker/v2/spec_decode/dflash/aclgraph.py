@@ -105,6 +105,11 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
             # Length preparation and FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
             return super().run_fullgraph(desc)
+        if getattr(self.speculator, "_a3_dflash_fa3", False):
+            # Core propose() already built FA3 tiling using current NPU lengths.
+            # The builder refreshes the captured scheduler buffer in place.
+            # No FIA update stream or second metadata build is needed.
+            return super().run_fullgraph(desc)
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
             self.speculator.input_batch.seq_lens_cpu_upper_bound,
