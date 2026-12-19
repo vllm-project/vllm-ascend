@@ -16,7 +16,7 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm_ascend.ops.linear_op import CustomRowParallelOp
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
@@ -47,7 +47,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MIN_K = 256
     MAX_K = 65535
 
-    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int):
+    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int = 1, max_tokens: int | None = None):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
@@ -72,19 +72,14 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if layer.bias is not None:
             return "only bias-free projections are supported"
         if self.tp_size not in self.SUPPORTED_TP_SIZES:
-            return "requires TP size 2, 4 or 8"
-        if not callable(getattr(torch_npu, "npu_mm_reduce_scatter_base", None)):
-            return "requires the torch_npu fused MM+ReduceScatter interface"
-        if not isinstance(layer.quant_method, UnquantizedLinearMethod):
-            return "requires an unquantized linear method"
-        weight = getattr(layer, "weight", None)
-        if weight is None or weight.ndim != 2 or weight.dtype != torch.bfloat16:
-            return "requires unquantized BF16 projection weights"
+            return f"requires TP size in {self.SUPPORTED_TP_SIZES}"
+        if reason := self._find_backend_reason():
+            return reason
         config = get_current_vllm_config()
-        # MegaMoe holds the device AI CPU (KFC) comm resources; a second MC2
-        # operator in this process fails HcclAllocComResourceByTiling (507018).
+        # Keep the MC2 exclusion (#25581) until concurrent use with
+        # MegaMoe has been validated for the selected backend.
         if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
-            return "the fused MC2 MoE operator owns the AI CPU communication resources"
+            return "concurrent MMRS and MegaMoe communication is disabled"
         # Pure decode nodes (PD-disaggregated kv_consumer) never see a
         # prefill batch, so the fused path could never fire.
         transfer = config.kv_transfer_config
@@ -99,6 +94,17 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             or config.parallel_config.decode_context_parallel_size != 1
         ):
             return "context parallelism owns the TP group"
+        return None
+
+    def _find_backend_reason(self) -> str | None:
+        layer = self.layer
+        if not callable(getattr(torch_npu, "npu_mm_reduce_scatter_base", None)):
+            return "requires the torch_npu fused MM+ReduceScatter interface"
+        if not isinstance(layer.quant_method, UnquantizedLinearMethod):
+            return "requires an unquantized linear method"
+        weight = getattr(layer, "weight", None)
+        if weight is None or weight.ndim != 2 or weight.dtype != torch.bfloat16:
+            return "requires unquantized BF16 projection weights"
         if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_BF16):
             return "hardware does not support the BF16 MM ReduceScatter kernel"
         return None
@@ -176,15 +182,14 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # batches stay on the existing path, including FULL_DECODE_ONLY capture.
         if metadata is None or getattr(metadata, "num_prefills", 0) <= 0 or getattr(metadata, "num_decodes", None) != 0:
             return False
-        if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[0] == 0:
+        if x.ndim != 2 or x.shape[0] < max(1, self.min_tokens):
             return False
-        if not self.MIN_K <= x.shape[1] < self.MAX_K:
+        if self.max_tokens is not None and x.shape[0] >= self.max_tokens:
             return False
-        # The model gates the token count to the range where fusion pays
-        # off; TP ranks see the same count after the SP all-gather.
-        if not self.min_tokens <= x.shape[0] < self.max_tokens:
-            return False
-        return self._weight_supported(x)
+        return self._supports_input(x)
+
+    def _supports_input(self, x: torch.Tensor) -> bool:
+        return x.dtype == torch.bfloat16 and self.MIN_K <= x.shape[1] < self.MAX_K and self._weight_supported(x)
 
     def _weight_supported(self, x: torch.Tensor) -> bool:
         """Check the weight layout for the fused kernel, per forward.
@@ -236,3 +241,90 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             self.tp_size,
             reduce_op="sum",
         )
+
+
+class SequenceParallelMXFP8MMReduceScatterOp(SequenceParallelMMReduceScatterOp):
+    """A5 W8A8 MXFP8 projection using MatmulReduceScatterV2 for pure prefill."""
+
+    SUPPORTED_TP_SIZES = (2, 4, 8, 16, 32, 64)
+    GROUP_SIZE = 32
+    MAX_COMM_STEPS = 63
+    COMM_BUFFER_BYTES = 256 * 1024 * 1024
+
+    def __init__(self, layer, attention_layer_name: str):
+        self.scheme = getattr(layer.quant_method, "quant_method", layer.quant_method)
+        super().__init__(layer, attention_layer_name)
+        if self.enabled:
+            # The MXFP8 loader already produces [K, N]. Retain this layer's
+            # ND buffer for both QMM and MMRS, without a second weight copy.
+            layer.skip_weight_nz_conversion = True
+
+    def _find_backend_reason(self) -> str | None:
+        profile = get_current_hardware_profile()
+        if not profile.supports_weight_format(WeightFormat.MXFP8) or not profile.supports(
+            HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE
+        ):
+            return "hardware does not support MXFP8 MM ReduceScatter"
+        if not callable(getattr(torch_npu, "npu_quant_mm_reduce_scatter", None)):
+            return "requires the torch_npu quantized MM+ReduceScatter interface"
+        if self.tp_size != self.layer.tp_size:
+            return "requires the original TP group"
+        if getattr(self.scheme, "group_size", None) != self.GROUP_SIZE:
+            return "requires MXFP8 groups of 32"
+        # The MX loader pads each local K partition to global group boundaries.
+        # Check every partition here so all ranks agree even near a K limit.
+        width = self.input_size_per_partition
+        for rank in range(self.tp_size):
+            left = rank * width % self.GROUP_SIZE
+            k = left + width + (-(left + width) % self.GROUP_SIZE)
+            if not self.MIN_K <= k < self.MAX_K:
+                return "requires padded local K in [256, 65535) on all ranks"
+        return None
+
+    def _supports_input(self, x: torch.Tensor) -> bool:
+        m, width = x.shape
+        n = self.layer.output_size
+        if m % self.tp_size or width != self.input_size_per_partition or n <= 0:
+            return False
+        if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            return False
+        # Ascend 950 quantized tiler's CheckHCCLSize uses the unsharded M
+        # and a maximum of 63 communication steps with a 256 MiB buffer.
+        rows_per_step = (m + self.MAX_COMM_STEPS - 1) // self.MAX_COMM_STEPS
+        if rows_per_step * n * x.element_size() > self.COMM_BUFFER_BYTES:
+            return False
+        left, right = getattr(self.layer, "mxfp8_tp_padding", (0, 0))
+        k = width + left + right
+        weight = self.layer.weight
+        scale = self.layer.weight_scale
+        # The loader packs two E8M0 groups per pair of uint8 scale bytes.
+        return (
+            self.MIN_K <= k < self.MAX_K
+            and weight.shape == (k, n)
+            and weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+            and weight.is_contiguous()
+            and scale.shape == ((k + 63) // 64, n, 2)
+            and scale.dtype == torch.uint8
+            and scale.is_contiguous()
+            and torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_ND
+            and torch_npu.get_npu_format(scale) == ACL_FORMAT_FRACTAL_ND
+        )
+
+    def _run_fused(self, input_: torch.Tensor) -> torch.Tensor:
+        # Reuse the QMM scheme's TP padding and DynamicMxQuant scale algorithm.
+        prepared = self.scheme.prepare_input_for_overlap(self.layer, input_)
+        assert prepared is not None and prepared.scale is not None
+        output, _ = torch_npu.npu_quant_mm_reduce_scatter(
+            prepared.quantized,
+            self.layer.weight,
+            self.hcom,
+            self.tp_size,
+            x1_scale=prepared.scale,
+            x2_scale=self.layer.weight_scale,
+            x1_scale_dtype=torch_npu.float8_e8m0fnu,
+            x2_scale_dtype=torch_npu.float8_e8m0fnu,
+            group_sizes=[1, 1, self.GROUP_SIZE],
+            reduce_op="sum",
+            y_dtype=prepared.output_dtype,
+        )
+        return output
