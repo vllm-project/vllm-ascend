@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash
+# DeepSeek-V4.1-Flash-1017
 
 ## 1 Introduction
 
@@ -10,7 +10,7 @@
 
         **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
-[DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
+[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
 is a native multimodal Mixture-of-Experts (MoE) model with 552B backbone
 parameters and a context length of up to 1M tokens. It uses a
 40-layer Causal Encoder-Decoder (CED) architecture with 20 causal-encoder
@@ -32,6 +32,9 @@ performance and used in the examples below. The 950DT examples use the
 official MXFP checkpoint.
 
 DeepSeek-V4.1-Flash is supported in **vLLM Ascend v0.30.0rc1 and later**.
+
+The vLLM Ascend v0.34.0 commercial release supports **DeepSeek-V4.1-Flash-1017** on A2, A3, and 950DT products.
+
 Starting with **v0.34.0**, this guide includes configurations for
 Prefill EPLB, MegaMoE with shared-expert fusion, and layer-wise KV cache
 storage with Memcache on Prefill.
