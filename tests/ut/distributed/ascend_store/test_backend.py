@@ -912,8 +912,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         probe.assert_not_called()
         backend.store.batch_is_exist.assert_called_with(keys, backend._prefetch_conf.options)
         backend._prefetch_conf = SsdPrefetchConf.disabled()
-        del backend.store.batch_probe_key
-        self.assertEqual(backend.probe_readable_keys(keys), [False, True])
+        backend.store = None
+        self.assertEqual(backend.probe_readable_keys(keys), [False, False])
 
     def test_exists(self):
         b = self._make_backend()

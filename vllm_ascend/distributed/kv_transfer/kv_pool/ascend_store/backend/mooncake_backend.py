@@ -690,14 +690,16 @@ class MooncakeBackend(Backend):
         """Probe once at scheduling time without acquiring a process-local read session."""
         if self._store_initialized and not self._prefetch_conf.enabled:
             with self._store_init_lock:
-                probe = getattr(self.store, "batch_probe_key", None)
-                if callable(probe):
-                    try:
-                        states = require_aligned_batch_results("batch_probe_key", keys, probe(keys, "none"))
-                        if all(state in (0, 1) for state in states):
-                            return [state == 1 for state in states]
-                    except (RuntimeError, TypeError, ValueError):
-                        logger.debug("Mooncake probe unavailable, using the standard readability check", exc_info=True)
+                if self.store is None:
+                    return [False] * len(keys)
+                try:
+                    # In Mooncake 0.3.14.post1, "none" leaves read lease acquisition to the workers.
+                    results = self.store.batch_probe_key(keys, "none")
+                    states = require_aligned_batch_results("batch_probe_key", keys, results)
+                    if all(state in (0, 1) for state in states):
+                        return [state == 1 for state in states]
+                except (RuntimeError, TypeError, ValueError):
+                    logger.debug("Mooncake probe failed, using the standard readability check", exc_info=True)
         return self.batch_is_readable(keys)
 
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
