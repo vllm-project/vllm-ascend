@@ -147,6 +147,51 @@ def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weigh
     assert decoder._can_emit_packed_attention_input(x) is eligible
 
 
+@pytest.mark.parametrize("on_main", [False, True])
+def test_flashmla_multistream_fallback_writes_swa_once(monkeypatch, on_main):
+    from vllm_ascend.models.deepseek_v41.flashmla_kv import cache
+
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl.multistream_dsv4_dsa_overlap = True
+    impl.role = SimpleNamespace(is_index_source=False, has_long_context=False, is_kv_source=False)
+    monkeypatch.setattr(impl, "_fused_qkv", lambda *_: None)
+    monkeypatch.setattr(impl, "_project_prefill_qkv", lambda *_: None)
+    monkeypatch.setattr(impl, "_write_swa_cache_on_main_stream", lambda *_: on_main)
+    monkeypatch.setattr(impl, "_apply_rotary", lambda *_: None)
+    monkeypatch.setattr(impl, "_prepare_compressed_cache", Mock())
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=Mock()), raising=False)
+    monkeypatch.setattr(dsa_v41, "dsv4_dsa_overlap_stream", Mock())
+    monkeypatch.setattr(dsa_v41, "npu_stream_switch", lambda _: nullcontext())
+    write = Mock()
+    monkeypatch.setattr(cache, "write", write)
+
+    proj = SimpleNamespace(
+        _quant_method=None, _has_communication=False, quantize=lambda x: (x, None), matmul=lambda x, scale, bias: x
+    )
+    projector = SimpleNamespace(cv_wq_a=proj, cv_wkv=proj, cv_wq_b=proj)
+    attn = SimpleNamespace(
+        rotary_emb=SimpleNamespace(layername="test"),
+        dsa_attn=SimpleNamespace(
+            dsa_attn=SimpleNamespace(impl=projector), swa_cache_layer=SimpleNamespace(kv_cache=[])
+        ),
+        head_dim=4,
+        q_norm=torch.nn.Identity(),
+        kv_norm=torch.nn.Identity(),
+        wq_a=SimpleNamespace(bias=None),
+        wq_b=SimpleNamespace(bias=None),
+        wkv=SimpleNamespace(bias=None),
+    )
+    swa = SimpleNamespace(num_actual_tokens=1, flat_slot_mapping=torch.tensor([7]))
+    metadata = SimpleNamespace(swa=swa, rope=lambda *_: (None, None))
+    hidden = torch.ones(1, 4)
+    impl._preprocess(attn, hidden, metadata, metadata)
+
+    write.assert_called_once()
+    assert write.call_args.args[0] is attn.dsa_attn.swa_cache_layer.kv_cache
+    torch.testing.assert_close(write.call_args.args[1], swa.flat_slot_mapping)
+    torch.testing.assert_close(write.call_args.args[2], hidden)
+
+
 @pytest.mark.parametrize("path", ["parent", "parent_callback", "projected"])
 def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, path):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
