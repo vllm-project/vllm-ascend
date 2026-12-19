@@ -412,6 +412,7 @@ jobs:
           category: "/language:${{ matrix.language }}"
           output: sarif-results
           upload: never
+          upload-database: false
 
       - name: Checkout gate script from the base commit
         uses: actions/checkout@v7

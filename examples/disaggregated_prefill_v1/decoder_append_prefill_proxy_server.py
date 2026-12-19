@@ -48,6 +48,7 @@ import ipaddress
 import json
 import logging
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -529,30 +530,68 @@ class WorkerRuntime:
             self._clients[role].clear()
 
 
+def _manager_config_dir() -> Path:
+    getuid = getattr(os, "getuid", None)
+    owner = str(getuid()) if getuid is not None else "user"
+    return Path(tempfile.gettempdir()) / f"vllm_lb_proxy_manager_{owner}"
+
+
+def _ensure_private_manager_config_dir() -> Path:
+    directory = _manager_config_dir()
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if os.name != "nt" and hasattr(os, "geteuid"):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise RuntimeError(f"Refusing unsafe manager config directory: {directory}")
+        os.chmod(directory, 0o700)
+    return directory
+
+
 def manager_config_path(proxy_port: int) -> Path:
-    return Path(tempfile.gettempdir()) / f"vllm_lb_proxy_manager_{proxy_port}.json"
+    return _manager_config_dir() / f"vllm_lb_proxy_manager_{proxy_port}.json"
 
 
 def write_manager_config(proxy_port: int, host: str, manager_port: int, authkey: bytes) -> None:
-    manager_config_path(proxy_port).write_text(
-        json.dumps(
-            {
-                "host": host,
-                "port": manager_port,
-                "authkey": base64.b64encode(authkey).decode("ascii"),
-            }
-        ),
-        encoding="utf-8",
-    )
+    _ensure_private_manager_config_dir()
+    path = manager_config_path(proxy_port)
+    # The config carries the multiprocessing manager authkey. Keep it in an
+    # owner-only directory and create a fresh 0o600 file without following
+    # symlinks or reusing a pre-existing path.
+    path.unlink(missing_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            json.dump(
+                {
+                    "host": host,
+                    "port": manager_port,
+                    "authkey": base64.b64encode(authkey).decode("ascii"),
+                },
+                f,
+            )
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def read_manager_config(proxy_port: int) -> dict[str, Any]:
+    _ensure_private_manager_config_dir()
     path = manager_config_path(proxy_port)
-    if not path.is_file():
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is None or not stat.S_ISREG(info.st_mode):
         raise RuntimeError(
             f"Manager config not found at {path}. "
             "Start the proxy from __main__ with --workers > 1 before worker processes connect."
         )
+    if os.name != "nt" and hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+        raise RuntimeError(f"Refusing manager config not owned by the current user: {path}")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -1624,11 +1663,14 @@ async def handle_completions_impl(api: str, request: Request):
         try:
             route = await plan_request_route(request, req_data)
         except SessionBusyError as exc:
+            # Keep the exception text out of the client response; it may carry
+            # internal routing detail that external users must not see.
+            logger.info("Session conflict on %s: %s", api, exc)
             return JSONResponse(
                 status_code=409,
                 content={
                     "error": {
-                        "message": str(exc),
+                        "message": "Session is busy with an in-flight request",
                         "type": "session_conflict",
                         "code": "session_busy",
                     }
@@ -1697,11 +1739,14 @@ async def handle_completions_impl(api: str, request: Request):
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
             await finish_session_once(False)
+            # Log the upstream error server-side; the client gets a static
+            # message so no internal exception detail leaks out.
+            logger.warning("Decode backend request to %s failed: %s", api, exc)
             return JSONResponse(
                 status_code=502,
                 content={
                     "error": {
-                        "message": f"Decode backend request to {api} failed: {exc}",
+                        "message": f"Decode backend request to {api} failed",
                         "type": "upstream_error",
                         "code": "decode_backend_unavailable",
                     }
@@ -1717,11 +1762,14 @@ async def handle_completions_impl(api: str, request: Request):
                 await _finish_instance(runtime, instance_info, release_prefill_kv=True)
                 request_released = True
                 await finish_session_once(False)
+                # Log the affinity failure server-side; the client gets a
+                # static message so no internal exception detail leaks out.
+                logger.warning("Failed to bind session decoder on %s: %s", api, exc)
                 return JSONResponse(
                     status_code=503,
                     content={
                         "error": {
-                            "message": str(exc),
+                            "message": "Decoder affinity is unavailable",
                             "type": "session_affinity_error",
                             "code": "decoder_affinity_unavailable",
                         }
@@ -2002,7 +2050,13 @@ async def handle_completions_impl(api: str, request: Request):
                 logger.error("Request %s failed routing gate: %s", instance_info.request_id, exc)
                 yield encode_response_chunk(
                     {
-                        "error": {"message": str(exc), "type": "proxy_routing_gate", "code": exc.code},
+                        # The exception text stays server-side (logged above);
+                        # the client gets a static message.
+                        "error": {
+                            "message": "Backend routing contract violation",
+                            "type": "proxy_routing_gate",
+                            "code": exc.code,
+                        },
                         "proxy_metrics": {
                             "initial_route": initial_route,
                             "final_route": instance_info.route_mode.value,
@@ -2113,10 +2167,17 @@ async def handle_completions_impl(api: str, request: Request):
         if "finish_session_once" in locals():
             await finish_session_once(False)
         if isinstance(e, BackendContractError):
+            # e.code is a proxy-defined constant string; the exception message
+            # itself stays server-side so no internal detail leaks out.
+            logger.warning("Backend contract violation on %s (code=%s): %s", api, e.code, e)
             return JSONResponse(
                 status_code=502,
                 content={
-                    "error": {"message": str(e), "type": "proxy_routing_gate", "code": e.code},
+                    "error": {
+                        "message": "Backend routing contract violation",
+                        "type": "proxy_routing_gate",
+                        "code": e.code,
+                    },
                     "proxy_metrics": {"gate_failed": True},
                 },
             )

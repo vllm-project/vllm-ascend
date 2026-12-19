@@ -4,6 +4,7 @@
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import copy
 import json
@@ -1075,6 +1076,38 @@ def running_proxy(tmp_path, launch_mode: str, workers: int):
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=5)
+
+
+@pytest.mark.parametrize("module", [proxy, base_proxy])
+def test_manager_config_uses_private_directory_and_owner_only_file(monkeypatch, tmp_path, module):
+    monkeypatch.setattr(module.tempfile, "gettempdir", lambda: str(tmp_path))
+    authkey = b"test-manager-authkey"
+    port = 18765
+    try:
+        module.write_manager_config(port, "127.0.0.1", 19765, authkey)
+        path = module.manager_config_path(port)
+        if os.name != "nt":
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+            assert path.stat().st_mode & 0o777 == 0o600
+        assert module.read_manager_config(port) == {
+            "host": "127.0.0.1",
+            "port": 19765,
+            "authkey": base64.b64encode(authkey).decode("ascii"),
+        }
+    finally:
+        module.cleanup_manager_config(port)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink directory permissions are POSIX-specific")
+@pytest.mark.parametrize("module", [proxy, base_proxy])
+def test_manager_config_rejects_symlinked_runtime_directory(monkeypatch, tmp_path, module):
+    monkeypatch.setattr(module.tempfile, "gettempdir", lambda: str(tmp_path))
+    target = tmp_path / "attacker-dir"
+    target.mkdir()
+    (tmp_path / f"vllm_lb_proxy_manager_{os.getuid()}").symlink_to(target, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="unsafe manager config directory"):
+        module.write_manager_config(18766, "127.0.0.1", 19766, b"secret")
+    assert list(target.iterdir()) == []
 
 
 @pytest.mark.parametrize("launch_mode", ["script", "isolated-module"])

@@ -846,8 +846,10 @@ def _assert_semantic_answer(runner: VllmRunner, token_ids: list[int], tag: str) 
         f"planted in the prefix ({POOL_SECRET}) but the model answered {answer!r} "
         f"(tokens={token_ids[:8]})"
     )
+    # The expected value is asserted above; keep it out of the log so the
+    # printed line carries no secret-looking data (CodeQL CWE-532).
     print(
-        f"[kv_pool_a2] {tag} semantic: answer={answer!r} expected={POOL_SECRET} ok=yes",
+        f"[kv_pool_a2] {tag} semantic: answer_len={len(answer)} ok=yes",
         flush=True,
     )
     return answer
