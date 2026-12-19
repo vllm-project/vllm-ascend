@@ -11,9 +11,10 @@ classes: main MLA/KDA pages and compressed-indexer/tail pages.
 from dataclasses import dataclass, replace
 from math import lcm
 
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
@@ -36,6 +37,23 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+
+def validate_topology(parallel: ParallelConfig) -> None:
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError("GLM-5.3-Flash producer DCP requires PP=1.")
+
+
+def validate_kv_interleave(model_config: ModelConfig, interleave: int) -> None:
+    """The platform checks whole-block interleave after resolving the hybrid page size."""
+
+
+def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
+    if not get_current_hardware_profile().supports(HardwareCapability.GLM_KPOOL_PRODUCER_DCP):
+        raise ValueError("GLM-5.3-Flash producer DCP requires Ascend 950.")
+    if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
+        raise ValueError("GLM-5.3-Flash producer DCP is incompatible with the V4.1 FlashMLA backend.")
 
 
 @dataclass(frozen=True)

@@ -506,6 +506,14 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
 
 
 @pytest.mark.parametrize(
+    "architecture,model_module",
+    [
+        ("DeepseekV41ForCausalLM", "deepseek_v41"),
+        ("Glm5NextForConditionalGeneration", "glm5next"),
+        ("Glm5NextForCausalLM", "glm5next"),
+    ],
+)
+@pytest.mark.parametrize(
     "pcp,dcp,transfer,dispatch",
     [
         (2, 2, _layerwise_pd_transfer_config(), True),
@@ -524,14 +532,16 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
         (2, 2, _layerwise_pd_transfer_config(connector="MooncakeConnectorV1"), False),
     ],
 )
-def test_v41_producer_dcp_requires_pooled_pcp_producer(monkeypatch, pcp, dcp, transfer, dispatch):
-    from vllm_ascend.models.deepseek_v41 import cache_config
-
+def test_producer_dcp_requires_pooled_pcp_producer(
+    monkeypatch, architecture, model_module, pcp, dcp, transfer, dispatch
+):
     validate_model = Mock()
-    monkeypatch.setattr(cache_config, "validate_producer_dcp_cache_layout", validate_model)
+    monkeypatch.setattr(
+        f"vllm_ascend.models.{model_module}.cache_config.validate_producer_dcp_cache_layout", validate_model
+    )
     config = SimpleNamespace(
         # A registered model must pass producer validation even if legacy MLA validation would accept it.
-        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", use_mla=True),
+        model_config=SimpleNamespace(architecture=architecture, use_mla=True),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp, pipeline_parallel_size=1
         ),
@@ -546,6 +556,44 @@ def test_v41_producer_dcp_requires_pooled_pcp_producer(monkeypatch, pcp, dcp, tr
         validate_model.assert_called_once_with(config)
     else:
         validate_model.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "pp,device,backend,error",
+    [
+        (1, AscendDeviceType.A5, None, None),
+        (2, AscendDeviceType.A5, None, "PP=1"),
+        (1, AscendDeviceType.A3, None, "Ascend 950"),
+        (1, AscendDeviceType.A5, AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41, "FlashMLA"),
+    ],
+)
+def test_glm_kpool_producer_dcp_layout(monkeypatch, pp, device, backend, error):
+    from vllm_ascend.models.glm5next import cache_config
+
+    monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    transfer = _layerwise_pd_transfer_config()
+    # Layerwise pooling is required even when P/D uses Mooncake Pull.
+    transfer.kv_connector_extra_config["connectors"][0]["kv_connector_extra_config"]["use_layerwise"] = False
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="Glm5NextForCausalLM",
+            use_mla=True,
+            hf_text_config=SimpleNamespace(index_kpool=4, index_topk=2048),
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=pp,
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=4,
+        ),
+        kv_transfer_config=transfer,
+        attention_config=SimpleNamespace(backend=backend),
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            _validate_target_dcp_config(config)
+    else:
+        _validate_target_dcp_config(config)
 
 
 def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
