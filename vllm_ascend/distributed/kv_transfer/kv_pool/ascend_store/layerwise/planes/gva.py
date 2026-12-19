@@ -119,6 +119,8 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         return super()._get_scheduler_key_info(keys)
 
     def _release_probe_keys(self, keys: list[str]) -> None:
+        if self._ssd_probe_client is None:
+            return
         try:
             if self._ssd_probe_client.batch_remove_lease(keys) != 0:
                 logger.warning("MemCache probe release failed for %d keys", len(keys))
