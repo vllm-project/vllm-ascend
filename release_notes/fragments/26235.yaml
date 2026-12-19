@@ -1,0 +1,8 @@
+pr: PR_NUMBER
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 users can set `enable_pcp_image_parallel` to `true` in
+      `--additional-config` to distribute multi-image eager encoding across PCP
+      ranks when PCP size exceeds 1, TP size is 1 and `--ec-transfer-config`
+      is not specified.
