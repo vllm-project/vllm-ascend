@@ -856,28 +856,42 @@ def test_graph_uses_replay_batch_starts_at_the_threshold():
     assert replay.graph_uses_replay_batch(8)
 
 
-def test_capture_inner_cudagraphs_uses_the_prefill_capture_range(monkeypatch):
+@pytest.mark.parametrize(
+    ("max_prefill", "prefill_sizes", "max_batch", "threshold", "expected"),
+    [
+        (256, [128, 256], 512, 768, True),
+        (512, [128, 256, 512], 512, 768, False),
+        (1024, [128, 256, 512, 1024], 1024, 768, True),
+        (768, [128, 256, 512, 768], 768, 768, True),
+        (0, [], 512, 768, True),
+        (None, [], 512, 768, True),
+    ],
+)
+def test_capture_inner_cudagraphs_uses_the_prefill_capture_range(
+    monkeypatch, max_prefill, prefill_sizes, max_batch, threshold, expected
+):
     from unittest.mock import Mock
 
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
-    # Prefill graphs stop at 256 while FULL decode graphs reach 512. A 400-token
-    # prefill is beyond the prefill capture range and runs eagerly, so it can
-    # still use the replay graphs even with the trim threshold above 512.
+    # Decode uses FULL graphs (up to 512) while prefill uses PIECEWISE graphs
+    # (up to max_prefill). A prefill beyond the prefill range runs eagerly and
+    # can still use the replay graphs.
+    compilation = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        use_breakable_cudagraph=True,
+        max_cudagraph_capture_size=max(512, max_prefill or 0),
+        max_prefill_cudagraph_capture_tokens=max_prefill,
+        prefill_cudagraph_capture_token_sizes=prefill_sizes,
+        decoder_replay_cudagraph_capture_sizes=None,
+    )
     state = SimpleNamespace(
-        decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=768, window=128)),
+        decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=threshold, window=128)),
         max_num_reqs=16,
         device=torch.device("cpu"),
         vllm_config=SimpleNamespace(
-            compilation_config=SimpleNamespace(
-                cudagraph_mode=CUDAGraphMode.PIECEWISE,
-                use_breakable_cudagraph=True,
-                max_cudagraph_capture_size=512,
-                max_prefill_cudagraph_capture_tokens=256,
-                prefill_cudagraph_capture_token_sizes=[128, 256],
-                decoder_replay_cudagraph_capture_sizes=None,
-            ),
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
+            compilation_config=compilation,
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=max_batch),
             parallel_config=SimpleNamespace(tensor_parallel_size=8, use_sequence_parallel_moe=False),
         ),
     )
@@ -896,5 +910,9 @@ def test_capture_inner_cudagraphs_uses_the_prefill_capture_range(monkeypatch):
         None,
     )
 
-    manager_class.assert_called_once()
-    assert state.decoder_replay_state.graphs is manager_class.return_value
+    if expected:
+        manager_class.assert_called_once()
+        assert state.decoder_replay_state.graphs is manager_class.return_value
+    else:
+        manager_class.assert_not_called()
+        assert not hasattr(state.decoder_replay_state, "graphs")

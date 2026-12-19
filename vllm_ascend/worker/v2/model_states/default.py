@@ -380,7 +380,10 @@ class AscendModelState(DefaultModelState):
         max_prefill_capture = getattr(compilation, "max_prefill_cudagraph_capture_tokens", None)
         if max_prefill_capture is None:
             prefill_sizes = getattr(compilation, "prefill_cudagraph_capture_token_sizes", None)
-            max_prefill_capture = max(prefill_sizes) if prefill_sizes else compilation.max_cudagraph_capture_size
+            if prefill_sizes is not None:
+                max_prefill_capture = max(prefill_sizes) if prefill_sizes else 0
+            else:
+                max_prefill_capture = compilation.max_cudagraph_capture_size
         if (
             max_prefill_capture < layers.trim_threshold
             and self.vllm_config.scheduler_config.max_num_batched_tokens <= max_prefill_capture
