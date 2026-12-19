@@ -1225,3 +1225,27 @@ def test_indexer_preprojected_rows_match_live_selection_capacity(live, padded, p
     torch.testing.assert_close(stored_positions, positions if pcp_active else positions[:, :live])
     assert selected_query.data_ptr() == query.data_ptr()
     assert stored_key.data_ptr() == key.data_ptr()
+
+
+def test_ascend_build_qsa_metadata_dispatches_by_device_and_triton(monkeypatch) -> None:
+    """Use Triton only for NPU metadata when HAS_TRITON is enabled; keep Torch for CPU."""
+    triton_mock = Mock(return_value="triton")
+    torch_mock = Mock(return_value="torch")
+    monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata_triton", triton_mock, raising=False)
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", torch_mock)
+
+    npu_meta = SimpleNamespace(query_start_loc=SimpleNamespace(device=SimpleNamespace(type="npu")))
+    cpu_meta = SimpleNamespace(query_start_loc=SimpleNamespace(device=SimpleNamespace(type="cpu")))
+
+    monkeypatch.setattr(qsa, "HAS_TRITON", True)
+    assert qsa.qsa_indexer.build_qsa_metadata(npu_meta, 1, x=2) == "triton"
+    triton_mock.assert_called_once_with(npu_meta, 1, x=2)
+    assert qsa.qsa_indexer.build_qsa_metadata(cpu_meta, 1, x=2) == "torch"
+    torch_mock.assert_called_once_with(cpu_meta, 1, x=2)
+
+    triton_mock.reset_mock()
+    torch_mock.reset_mock()
+    monkeypatch.setattr(qsa, "HAS_TRITON", False)
+    assert qsa.qsa_indexer.build_qsa_metadata(npu_meta, 1, x=2) == "torch"
+    triton_mock.assert_not_called()
+    torch_mock.assert_called_once_with(npu_meta, 1, x=2)
