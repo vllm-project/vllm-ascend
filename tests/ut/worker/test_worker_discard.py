@@ -53,6 +53,7 @@ def worker(monkeypatch, calls):
     worker._sleep_mode_backend = calls.backend
     worker._extra_cleanup_pending = False
     worker.sleep_wakeup_manager = calls.sleep_wakeup_manager
+    worker.vllm_config = SimpleNamespace(load_config=None)
     model_runner = MagicMock(spec=NPUModelRunner)
     model_runner.kv_block_zeroer = None
     model_runner.model = Mock(named_buffers=Mock(return_value=[]))
