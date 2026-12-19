@@ -52,6 +52,15 @@ include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
 file(GLOB KERNEL_FILES
 ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
 
+# The LPLB routing kernels are instantiated for the 910B vector core
+# (dav_c220) only.  On other SoCs drop them from the device library and leave
+# the matching host bindings (csrc/lplb_plugin.cpp, compiled into
+# vllm_ascend_C below) inert; the Python planner then falls back to static
+# replica binding.
+if(NOT SOC_VERSION MATCHES "ascend910b.*")
+    list(FILTER KERNEL_FILES EXCLUDE REGEX "csrc/kernels/lplb_[a-z0-9_]+\\.cpp$")
+endif()
+
 set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
@@ -116,6 +125,9 @@ pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
+endif()
+if(SOC_VERSION MATCHES "ascend910b.*")
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_LPLB)
 endif()
 
 # Detect aclrtMemcpyBatchAsync availability (CANN 8.5+)

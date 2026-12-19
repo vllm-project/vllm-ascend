@@ -30,15 +30,18 @@ import sys
 from collections.abc import Callable
 from functools import cache
 from inspect import signature
-from types import MethodType
+from types import MethodType, SimpleNamespace
 from typing import Any
 
 import torch
 import vllm.model_executor.layers.fused_moe as _fused_moe_pkg
 import vllm.model_executor.layers.fused_moe.layer as _fused_moe_layer
+from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
+from vllm_ascend.distributed.eplb.lplb import lplb_redirect
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.router_factory import create_ascend_fused_moe_router
 
@@ -78,6 +81,16 @@ def _ascend_apply_eplb_mapping(self, topk_ids: torch.Tensor) -> torch.Tensor:
     if eplb_state is None:
         return topk_ids
     self._validate_eplb_state()
+    if getattr(self, "_lplb_enabled", False):
+        # LPLB: dynamically split the logical ids across the replicas of
+        # duplicated experts (count -> solve -> map).  A None return (no
+        # table / empty batch / gate rejection / kernel fallback) falls
+        # back to the upstream replica routing table below.
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+
+        redirected = lplb_redirect(_LplbRouterLayerView(self), topk_ids, _EXTRA_CTX.in_profile_run)
+        if redirected is not None:
+            return redirected
     expert_replica_routing_table = eplb_state.expert_replica_routing_table
     if use_allgather_eplb():
         expert_replica_routing_table = eplb_state.allgather_expert_replica_routing_table
@@ -89,8 +102,26 @@ def _ascend_apply_eplb_mapping(self, topk_ids: torch.Tensor) -> torch.Tensor:
     )
 
 
+class _LplbRouterLayerView:
+    """Adapter feeding ``lplb_redirect`` from a router.
+
+    ``lplb_redirect`` reads ``eplb_layer_index`` and ``moe_config.ep_group``
+    off its layer argument; the router carries neither natively.
+    """
+
+    __slots__ = ("eplb_layer_index", "moe_config")
+
+    def __init__(self, router) -> None:
+        self.eplb_layer_index = getattr(router, "lplb_layer_index", -1)
+        self.moe_config = SimpleNamespace(ep_group=get_ep_group())
+
+
+_LPLB_LAYER_SEQ = 0
+
+
 def _adapt_eplb_router(router, enable_eplb: bool) -> None:
     """Attach only the Ascend EPLB state and mapping operation."""
+    global _LPLB_LAYER_SEQ
     if not enable_eplb or getattr(router, _EPLB_ROUTER_ADAPTED, False):
         return
 
@@ -105,6 +136,22 @@ def _adapt_eplb_router(router, enable_eplb: bool) -> None:
             f"Unsupported vLLM MoE router contract: {type(router).__name__}._apply_eplb_mapping signature changed."
         )
     router._apply_eplb_mapping = MethodType(_ascend_apply_eplb_mapping, router)
+    # Assign this MoE layer a deterministic sequence number; the planner
+    # stores its per-layer tables under this index.
+    router.lplb_layer_index = _LPLB_LAYER_SEQ
+    _LPLB_LAYER_SEQ += 1
+    try:
+        lplb_on = bool(get_ascend_config().eplb_config.enable_lplb)
+    except RuntimeError:
+        # Ascend config not initialized (e.g. unit tests constructing FusedMoE
+        # directly): LPLB stays off, matching the pre-LPLB behaviour.
+        lplb_on = False
+    if lplb_on and get_ascend_config().enable_force_eplb:
+        from vllm.logger import logger
+
+        logger.warning_once("enable_lplb conflicts with enable_force_eplb; LPLB disabled")
+        lplb_on = False
+    router._lplb_enabled = lplb_on
     setattr(router, _EPLB_ROUTER_ADAPTED, True)
 
 

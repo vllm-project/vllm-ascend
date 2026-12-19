@@ -338,7 +338,24 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 # Keys of additional_config.eplb_config (and of its stair_config) that the
 # Model Runner V2 EPLB supports. Any other key is warned about and left out of
 # the typed config.
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {
+        "load_collection_phase",
+        "mode",
+        "expert_placement_path",
+        "stair_config",
+        # LPLB extension (distributed/eplb/lplb): same dict, must be
+        # whitelisted or from_additional_config strips them silently.
+        "enable_lplb",
+        "lplb_min_tokens",
+        "lplb_debug",
+        "lplb_fail_fast",
+        "lplb_route_solver",
+        "lplb_max_dup",
+        "lplb_relief_passes",
+        "lplb_refine_from",
+    }
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
@@ -389,12 +406,64 @@ class EplbConfig:
             eplb_config = fields
         return cls(**eplb_config)  # type: ignore[call-arg]
 
+    # LPLB: routing-time load balancing for duplicated experts (orthogonal to
+    # placement-level EPLB, which rebalances at minute scale). Requires a
+    # redundant placement (mode="dynamic" or expert_placement_path).
+    enable_lplb: bool = False
+    # Batches below this many tokens keep the static binding (solve cost does
+    # not pay off on small batches).
+    lplb_min_tokens: int = 2048
+    # Per-call logging with per-stage timings and a map self-check; adds NPU
+    # sync points, verification only.
+    lplb_debug: bool = False
+    # Raise on runtime kernel errors and refuse startup when the lplb_*
+    # operators are missing, instead of degrading to static binding.
+    # Verification windows only; production keeps the fallback resilience.
+    lplb_fail_fast: bool = False
+    # Solver arm: "lp" = LP interior-point route kernel over the dup=2 edge
+    # view; "relief" = multi-replica integer move-half kernel for arbitrary
+    # K placements (arXiv 2611.11402).
+    lplb_route_solver: str = "lp"
+    # Instance cap of the relief arm (kernel hard cap 4); groups with more
+    # replicas are subset-selected at plan time.
+    lplb_max_dup: int = 4
+    # Relief full-move-list sweep passes (3 saturates attainment >=99.7% on
+    # replayed placements).
+    lplb_relief_passes: int = 3
+    # First solve-kernel refinement step (1 = refine every step, 5 = only the
+    # last step, ~40% cheaper solve).
+    lplb_refine_from: int = 1
+
     @model_validator(mode="after")
     def _validate_config(self):
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
         if self.expert_placement_path is not None:
             self.expert_placement_path = validate_expert_placement_path(self.expert_placement_path)
+        elif self.mode == "static":
+            raise ValueError("Static EPLB requires eplb_config.expert_placement_path")
+        if self.enable_lplb:
+            if not (self.mode == "dynamic" or self.expert_placement_path is not None):
+                raise ValueError(
+                    'enable_lplb requires redundant placement: set eplb_config.mode="dynamic" '
+                    "or expert_placement_path"
+                )
+            if self.lplb_route_solver not in ("lp", "relief"):
+                raise ValueError(
+                    f'lplb_route_solver must be "lp" or "relief"; got "{self.lplb_route_solver}"'
+                )
+            if not isinstance(self.lplb_min_tokens, int) or self.lplb_min_tokens < 0:
+                raise ValueError(
+                    f"lplb_min_tokens must be a non-negative integer; got {self.lplb_min_tokens}"
+                )
+            if not isinstance(self.lplb_max_dup, int) or not 2 <= self.lplb_max_dup <= 4:
+                raise ValueError(f"lplb_max_dup must be an integer in [2, 4]; got {self.lplb_max_dup}")
+            if not isinstance(self.lplb_relief_passes, int) or self.lplb_relief_passes < 1:
+                raise ValueError(
+                    f"lplb_relief_passes must be a positive integer; got {self.lplb_relief_passes}"
+                )
+            if not isinstance(self.lplb_refine_from, int) or not 1 <= self.lplb_refine_from <= 5:
+                raise ValueError(f"lplb_refine_from must be in [1, 5]; got {self.lplb_refine_from}")
         return self
 
 
@@ -1033,6 +1102,22 @@ class AscendConfig:
                 "at target rank peak-to-mean ratio %g. Model outputs are invalid for accuracy evaluation. "
                 "This profiling mode must not be used in production.",
                 self.force_eplb_peak_to_mean,
+            )
+        if (
+            self.enable_force_eplb
+            and self.eplb_config.mode == "dynamic"
+            and vc.model_config is not None
+            and vc.model_config.is_moe
+        ):
+            raise ValueError("enable_force_eplb cannot be mixed with dynamic EPLB mode.")
+        if self.eplb_config.enable_lplb and vc.parallel_config.data_parallel_size > 1:
+            raise ValueError(
+                "enable_lplb cannot be combined with data_parallel_size > 1 (DP attention). "
+                "The LPLB count all-reduce is a per-MoE-layer collective every rank must enter "
+                "in the same step, but under DP attention per-rank gate decisions (min_tokens "
+                "on the local batch) and empty-batch early-exits in model forwards diverge "
+                "across ranks, hanging the whole group inside the collective with no "
+                "traceback. Run LPLB with pure TP/EP (data_parallel_size=1)."
             )
         self._derive_eplb_config(vc)
         self._check_mooncake_c8_kv_cache_quant(vc)
