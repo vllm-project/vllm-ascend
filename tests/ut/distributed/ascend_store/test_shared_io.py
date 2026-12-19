@@ -441,3 +441,20 @@ def test_send_layer_batches_sessions_before_publication(fail_second_copy):
             io.finish(session)
             assert backend.objects[f"key-{i}"].raw == sources[i].raw
     assert batches == [[4, 4], [4, 4]]
+
+
+@pytest.mark.parametrize("first_gva", [0, (1 << 64) - 1])
+def test_read_uses_memory_replica_after_ssd_entry(first_gva, monkeypatch):
+    backend = MemoryBackend()
+    source = ctypes.create_string_buffer(b"abcdefgh", 8)
+    target = ctypes.create_string_buffer(8)
+    backend.readable.add("shared-key")
+    info = SimpleNamespace(size=lambda: 8, gva_list=lambda: [first_gva, ctypes.addressof(source)])
+    monkeypatch.setattr(backend, "batch_get_key_info", lambda keys: [info])
+
+    io = MemcacheStoreLayoutIO(backend)
+    session = io.begin([plan(target)], writing=False)
+    io.copy(session, None)
+    io.finish(session)
+    assert target.raw == source.raw
+    assert not backend.leases
