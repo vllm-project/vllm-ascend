@@ -421,6 +421,16 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
     def _multistream_projected_qkv(self, attn, cos, sin, swa_metadata, projected):
         wq_b = attn.dsa_attn.dsa_attn.impl.cv_wq_b
         q_a, kv = projected
+        main_stream = torch.npu.current_stream()
+        aux_stream = dsv4_dsa_overlap_stream()
+        slots = self._prefill_swa_slots(attn, swa_metadata, kv)
+        if slots is not None:
+            # Local fused writes need only the packed projection, so start before Q normalization.
+            projected_ready = main_stream.record_event()
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(projected_ready)
+                self._write_prefill_swa(attn, swa_metadata, kv, slots)
+
         fused_indexer = self.role.is_index_source and attn.indexer.fused_prologue_qw is not None
         q_b_input = None
         if swa_metadata.num_decodes == 0:
@@ -431,33 +441,20 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         else:
             qr = None
 
-        write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
-        slots = self._prefill_swa_slots(attn, swa_metadata, kv)
-        indexer_input = q_b_input if fused_indexer else qr
-
-        # A fused main-stream write needs no auxiliary work or stream join.
-        if write_cache_on_main and slots is not None:
-            q = wq_b.matmul(*q_b_input, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
-            self._write_prefill_swa(attn, swa_metadata, kv, slots)
-            return q, indexer_input
-
-        main_stream = torch.npu.current_stream()
-        aux_stream = dsv4_dsa_overlap_stream()
-        projected_ready = main_stream.record_event()
-        with npu_stream_switch(aux_stream):
-            aux_stream.wait_event(projected_ready)
-            if slots is None:
+        write_cache_on_main = slots is None and self._write_swa_cache_on_main_stream(attn, swa_metadata)
+        if slots is None:
+            q_ready = main_stream.record_event()
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(q_ready)
                 kv = self._normalize_kv(attn, kv, cos, sin)
                 if not write_cache_on_main:
                     self._write_swa_cache(attn, swa_metadata, kv)
-            else:
-                self._write_prefill_swa(attn, swa_metadata, kv, slots)
 
         q = wq_b.matmul(*q_b_input, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
         main_stream.wait_stream(aux_stream)
         if write_cache_on_main:
             self._write_swa_cache(attn, swa_metadata, kv)
-        return q, indexer_input
+        return q, q_b_input if fused_indexer else qr
 
     def _fuse_prefill_q_norm(self, attn, wq_b, q_a, fused_indexer):
         if not self.supports_fused_q_norm or (self.role.is_index_source and not fused_indexer):
