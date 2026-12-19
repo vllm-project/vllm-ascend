@@ -161,7 +161,8 @@ def test_compressed_indexer_fp8_packet(chunk, with_positions):
     from vllm_ascend.models.qwen4_exp.lightning_indexer import indexer_cache_views, quantize_indexer_rows
 
     args, weight, rotary, cache = _inputs(with_positions, chunk)
-    pages = (cache.shape[0] + 127) // 128
+    # The short replay writes both sides of the page boundary (slots 127 and 128).
+    pages = max(2, (cache.shape[0] + 127) // 128)
     raw = torch.full((pages, 128, 1, 132), 17, dtype=torch.uint8, device="npu")
     expected = raw.clone()
     keys, scales = indexer_cache_views(raw)
