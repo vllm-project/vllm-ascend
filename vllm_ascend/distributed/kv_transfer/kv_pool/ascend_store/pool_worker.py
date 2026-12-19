@@ -102,6 +102,16 @@ SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
 DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
 
+# Read lease for the synchronous bulk load path. The pool is a shared LRU
+# store: without a read lease an evicted blob can be reallocated to another
+# writer while the G2L DMA is still in flight, and the DMA then copies the
+# reallocated (foreign) content while every per-key status still reports 0.
+# The TTL only bounds a crashed process; the normal path releases the lease
+# explicitly after the get.
+SYNC_LOAD_LEASE_TTL_MS = 5 * 60 * 1000
+SYNC_LOAD_LEASE_RETRY_COUNT = 10
+SYNC_LOAD_LEASE_RETRY_INTERVAL_S = 0.001
+
 
 def _get_hdk_version() -> Version | None:
     # The torch_npu DRIVER query can return an empty string on older drivers.
@@ -239,6 +249,10 @@ class BaseKVPoolWorker(ABC):
         self.use_layerwise = use_layerwise
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         self.load_async = extra_config.get("load_async", False)
+        # Read-lease protection for the synchronous bulk load path, carried by
+        # the same kv_connector_extra_config channel as load_async /
+        # save_decode_cache. Default on; false restores the unprotected behavior.
+        self.sync_load_lease = extra_config.get("sync_load_lease", True)
         self._save_disabled = threading.Event()
         self._closed = False
         self._invalid_block_ids: set[int] = set()
@@ -970,6 +984,76 @@ class BaseKVPoolWorker(ABC):
     def _record_kv_connector_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:
         with self._kv_stats_lock:
             self._kv_stats.record_operation(operation, duration_seconds, num_keys)
+
+    def _acquire_sync_read_lease(self, req_id: str, keys: list[str]) -> list[str] | None:
+        """Pin pool DRAM blobs for the duration of a synchronous bulk load.
+
+        Returns all keys once every one is leased, or None if any key cannot
+        be leased (it no longer exists in the pool) or the lease query fails;
+        the caller must then fail the request (fail-closed) instead of
+        reading unprotected. Keys already leased when a failure is detected
+        are released before returning, so a failed load cannot pin pool
+        blobs until the TTL expires.
+        """
+        pending = list(keys)
+        leased: list[str] = []
+        try:
+            for attempt in range(SYNC_LOAD_LEASE_RETRY_COUNT + 1):
+                if attempt:
+                    time.sleep(SYNC_LOAD_LEASE_RETRY_INTERVAL_S)
+                results = self.m_store.batch_add_lease(pending, SYNC_LOAD_LEASE_TTL_MS)
+                if results is None or len(results) != len(pending):
+                    logger.error(
+                        "Sync load lease query failed request=%s pending_keys=%d",
+                        req_id,
+                        len(pending),
+                    )
+                    self._release_sync_read_lease(req_id, leased)
+                    return None
+                for key, status in zip(pending, results):
+                    if status == 0:
+                        leased.append(key)
+                pending = [key for key, status in zip(pending, results) if status != 0]
+                if not pending:
+                    return list(keys)
+        except Exception as e:
+            logger.error(
+                "Sync load lease error request=%s type=%s error=%s",
+                req_id,
+                type(e).__name__,
+                e,
+            )
+            self._release_sync_read_lease(req_id, leased)
+            return None
+        logger.error(
+            "Sync load lease failed for %d/%d keys request=%s sample=%s; failing request (fail-closed)",
+            len(pending),
+            len(keys),
+            req_id,
+            pending[:3],
+        )
+        self._release_sync_read_lease(req_id, leased)
+        return None
+
+    def _release_sync_read_lease(self, req_id: str, keys: list[str]) -> None:
+        if not keys:
+            return
+        try:
+            res = self.m_store.batch_remove_lease(keys)
+            if res not in (0, None):
+                logger.warning(
+                    "Sync load lease release returned %s request=%s keys=%d; backend TTL will reclaim them",
+                    res,
+                    req_id,
+                    len(keys),
+                )
+        except Exception as e:
+            logger.warning(
+                "Sync load lease release error request=%s type=%s error=%s; backend TTL will reclaim them",
+                req_id,
+                type(e).__name__,
+                e,
+            )
 
     def get_stats(self) -> AscendStoreKVConnectorStats | None:
         with self._kv_stats_lock:
@@ -1742,6 +1826,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                     request.block_ids_by_group[0],
                     token_len,
                     mask_num,
+                    request.req_id,
                 )
                 if loaded is False:
                     self._record_failed_request(request)
@@ -1806,9 +1891,25 @@ class KVPoolWorker(BaseKVPoolWorker):
                 len(key_list_c),
                 key_list_c[:3],
             )
+            leased_keys: list[str] | None = None
+            # Gate on backend_name, not hasattr: base Backend defines
+            # batch_add_lease (NotImplementedError by default) so hasattr is
+            # true for every backend and would fail-closed every
+            # mooncake/yuanrong synchronous load.
+            if self.sync_load_lease and self.backend_name == "memcache":
+                leased_keys = self._acquire_sync_read_lease(request.req_id, key_list_c)
+                if leased_keys is None:
+                    # Fail closed like an existing get failure: the pool blobs
+                    # cannot be pinned against eviction for the in-flight DMA.
+                    self._record_failed_request(request)
+                    continue
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            try:
+                ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            finally:
+                if leased_keys is not None:
+                    self._release_sync_read_lease(request.req_id, leased_keys)
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
@@ -2001,6 +2102,7 @@ class KVPoolWorker(BaseKVPoolWorker):
         block_ids: list[int],
         token_len: int,
         mask_num: int,
+        req_id: str,
     ) -> bool | None:
         keys, addrs, sizes, key_block_ids = self._build_tp_mismatch_keys_and_addrs(
             block_hashes, block_ids, token_len, mask_num
@@ -2017,9 +2119,21 @@ class KVPoolWorker(BaseKVPoolWorker):
             len(keys_c),
             keys_c[:3],
         )
+        leased_keys: list[str] | None = None
+        # Gate on backend_name, not hasattr (see start_load_kv for why).
+        if self.sync_load_lease and self.backend_name == "memcache":
+            leased_keys = self._acquire_sync_read_lease(req_id, keys_c)
+            if leased_keys is None:
+                # Fail closed like an existing get failure: the pool blobs
+                # cannot be pinned against eviction for the in-flight DMA.
+                return False
         load_get_start = time.perf_counter()
         self._wait_for_block_zeroing_before_get()
-        ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        try:
+            ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        finally:
+            if leased_keys is not None:
+                self._release_sync_read_lease(req_id, leased_keys)
         self._record_kv_connector_operation(
             "load_get",
             time.perf_counter() - load_get_start,

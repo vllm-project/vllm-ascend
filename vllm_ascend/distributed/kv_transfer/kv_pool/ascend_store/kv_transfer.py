@@ -1393,6 +1393,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     req_meta.block_ids_by_group[0],
                     token_len,
                     mask_num,
+                    req_meta.req_id,
                 )
                 if loaded is False:
                     self._finish_failed_receives([req_meta])
