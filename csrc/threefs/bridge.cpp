@@ -2,13 +2,17 @@
 // The Python owner serializes session changes and allows only disjoint reads in parallel.
 #include <KvCacheLib.h>
 #include <cstdio>
-
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
 
+// Optional ELF symbol from deepseek-ai/3FS#498. Stock SDKs leave it unresolved.
+namespace hf3fs::kvcache::lib {
+std::shared_ptr<IoBufHandle> allocateLocal(KvCacheLibClient&, size_t, uint8_t**) __attribute__((weak));
+}
 
 namespace {
 using namespace hf3fs::kvcache::lib;
@@ -18,6 +22,7 @@ struct Session {
     std::shared_ptr<KvCacheLibTable> table;
     std::unique_ptr<uint8_t[]> data;
     std::shared_ptr<IoBufHandle> registration;
+    uint8_t* shared = nullptr;
     size_t capacity = 0;
 
     ~Session() {
@@ -27,6 +32,23 @@ struct Session {
     }
     void reserve(size_t bytes) {
         if (capacity >= bytes) return;
+        const char* path = std::getenv("HF3FS_LOCAL_SHM_FILE");
+        if (shared) throw std::runtime_error("cannot resize a published 3FS mapping");
+        if (!capacity && path && *path) {
+            if (allocateLocal) {
+                // A small first PUT can precede a full wave of 16 x 16 MiB reads.
+                constexpr size_t wave = 16UL * (16UL << 20);
+                const size_t size = bytes < wave ? wave : bytes;
+                uint8_t* ptr = nullptr;
+                auto mr = allocateLocal(*client, size, &ptr);
+                if (!mr || !ptr) throw std::runtime_error("3FS local SHM allocation failed");
+                registration = std::move(mr);
+                shared = ptr;
+                capacity = size;
+                return;
+            }
+            std::fprintf(stderr, "ThreeFS: SDK lacks allocateLocal, using registered RDMA buffers\n");
+        }
         auto next = std::make_unique<uint8_t[]>(bytes);
         auto mr = client->register_io_buf(next.get(), bytes, 0);
         if (!mr) throw std::runtime_error("3FS host registration failed");
@@ -85,7 +107,7 @@ int three_check(Session* s, const char** names, size_t n, int* hits) {
 int three_buffer(Session* s, size_t bytes, void** ptr) {
     return checked([&] {
         s->reserve(bytes);
-        *ptr = s->data.get();
+        *ptr = s->shared ? s->shared : s->data.get();
     });
 }
 int three_transfer(Session* s, const char* name, size_t offset, size_t bytes, int put) {
