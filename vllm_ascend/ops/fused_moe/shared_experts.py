@@ -200,6 +200,9 @@ class AscendSharedExperts:
         ascend_config = get_ascend_config()
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
         self.weights_replicated = ascend_config.enable_shared_expert_dp
+        self.tiled_prefill_gate = getattr(
+            getattr(ascend_config, "ascend_fusion_config", None), "tiled_prefill_gate", False
+        )
         self.finegrained_tp_group = None
         if shared_expert_tp_enable():
             if not isinstance(
@@ -868,6 +871,15 @@ class AscendSharedExperts:
                     row_offset = self.moe_config.tp_group.rank_in_group * shared_out.shape[0]
                     return shared_expert_gate_add(shared_out, gate_out, routed_tensor, row_offset)
                 return shared_expert_gate_add(shared_out, gate_out, routed_tensor)
+            if getattr(self, "tiled_prefill_gate", False):
+                from vllm_ascend.device.device_config import is_950
+
+                if is_950():
+                    from vllm_ascend.ops.triton.prefill_gate import try_gate
+
+                    gated = try_gate(shared_out, gate_out)
+                    if gated is not None:
+                        return gated
             shared_out = F.sigmoid(gate_out) * shared_out
         return shared_out
 

@@ -125,6 +125,37 @@ def _run_layer_init(layer, vllm_config, layer_type, dense_sp: bool):
         patch_qwen3_5._qwen3_5_decoder_layer_init_with_dense_sp(layer, vllm_config, layer_type)
 
 
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({}, True),
+        ({"gqa_interleaved_layout": True}, False),
+        ({"in_proj_qkv": object()}, False),
+        ({"in_proj_qkvz": None}, False),
+        ({"in_proj_ba": None}, False),
+        ({"disable_tp_for_ba_proj": True}, False),
+        ({"out_proj": SimpleNamespace(pcp_group=object())}, False),
+    ],
+)
+def test_moe_packed_gdn_layout(overrides, expected, monkeypatch):
+    monkeypatch.setattr(patch_qwen3_5, "is_950", lambda: True)
+    monkeypatch.setattr(
+        patch_qwen3_5,
+        "get_ascend_config",
+        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(qwen_gdn_norm_offset=True)),
+    )
+    layer = _make_layer("linear_attention", upstream_sp=True)
+    attn = layer.linear_attn
+    attn.gqa_interleaved_layout = False
+    attn.in_proj_qkvz = object()
+    attn.in_proj_ba = object()
+    attn.tp_size = 2
+    vars(attn).update(overrides)
+    config = _make_vllm_config(model_type="qwen3_5_moe_text")
+    _run_layer_init(layer, config, "linear_attention", dense_sp=False)
+    assert getattr(attn, "use_packed_gdn", False) is expected
+
+
 class TestDenseSpLayerInit:
     def test_full_attention_layer_flips_to_sequence_parallel(self):
         layer = _make_layer("full_attention")
@@ -380,3 +411,18 @@ class TestPatchInstallation:
             patch_qwen3_5.Qwen3_5DecoderLayer.__init__(layer, config, "full_attention", prefix="model.layers.0")
 
         assert calls == [(config, "full_attention", "model.layers.0")]
+
+
+def test_qwen_c8_norm_reload_preserves_buffer_and_raw_weight():
+    norm = torch.nn.LayerNorm(8, dtype=torch.bfloat16)
+    patch_qwen3_5._cache_norm_offset(norm)
+    assert norm.qwen_offset_weight is None
+    load = norm.weight.weight_loader
+    load(norm.weight, torch.zeros_like(norm.weight))
+    first = norm.qwen_offset_weight
+    replacement = torch.arange(8, dtype=torch.bfloat16)
+    load(norm.weight, replacement)
+    assert first is norm.qwen_offset_weight
+    assert "qwen_offset_weight" not in norm.state_dict()
+    torch.testing.assert_close(norm.weight, replacement)
+    torch.testing.assert_close(first, replacement + 1)

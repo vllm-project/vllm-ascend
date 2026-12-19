@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-import torch_npu  # noqa: F401
+import torch_npu
 
 from vllm_ascend.attention.attention_c8_mxfp import (
     MXFP_K_SCALE_NZ_TOKEN_FRAG,
@@ -17,6 +17,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_packet_size_bytes,
     mxfp_paged_cache_views,
     scatter_mxfp_k_scale_cache,
+    scatter_mxfp_pa_nz_kv_cache,
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -376,3 +377,71 @@ class TestKScaleScatterPadding(TestCase):
         old = self._read_modify_write_reference(key_scale, slots, torch.zeros_like(self.key_scale_cache))
         self.assertFalse(torch.equal(new, old))
         self.assertTrue(torch.equal(self._without_null_slot(new), self._without_null_slot(old)))
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950")
+@pytest.mark.parametrize("heads", [1, 2])
+@pytest.mark.parametrize("q_per_kv", [4, 8])
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("tokens", [1, 7, 17, 128, 257, 1024])
+def test_qwen_c8_preparation_and_gate(heads, q_per_kv, decode, tokens):
+    from vllm_ascend.ops.triton.qwen_c8 import gate_qfa_output, prepare_qfa, sanitize_qfa_lengths
+
+    blocks = 4
+    pitch = mxfp_packet_size_bytes(heads, 512, 256, 256) + 256
+    raw = torch.full((blocks * pitch,), 13, device="npu", dtype=torch.int8)
+    reference = raw.clone()
+    cache, expected = [
+        mxfp_paged_cache_views(buf, blocks, heads, 256, 256, 512, page_stride_bytes=pitch) for buf in (raw, reference)
+    ]
+    q, k, v = [
+        torch.randn(tokens, n, 256, dtype=torch.bfloat16, device="npu") for n in (heads * q_per_kv, heads, heads)
+    ]
+    q[0, 0, :32].zero_()
+    k[0, 0, :32].zero_()
+    reciprocal = torch.linspace(0.5, 2.0, heads * 256, dtype=torch.bfloat16, device="npu")
+    slots = torch.arange(tokens, dtype=torch.int32, device="npu") + 1023
+    if tokens > 1:
+        slots[-1] = -1
+    gate = torch.randn_like(q)
+    output = torch.empty_like(q)
+    starts = torch.tensor([0, tokens, -1, 0], dtype=torch.int32, device="npu")
+    lengths = torch.tensor([20, 0, -1], dtype=torch.int32, device="npu")
+
+    def run():
+        result = prepare_qfa(q, k, v, reciprocal, slots, cache, decode)
+        gate_qfa_output(q, gate, output)
+        return result, sanitize_qfa_lengths(starts, lengths, tokens)
+
+    run()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        (quant_q, scales), (cu, kv) = run()
+    for iteration in range(2):
+        if iteration:
+            slots[0] = 7
+            q.neg_()
+            k.neg_()
+            v.neg_()
+            starts[1] = 0
+            starts[2] = tokens
+            lengths.add_(4)
+        raw.fill_(13)
+        reference.fill_(13)
+        graph.replay()
+        q_ref, qs = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch.float8_e4m3fn)
+        k_ref, ks = torch_npu.npu_dynamic_mx_quant(k, dst_type=torch.float8_e4m3fn)
+        v_ref = torch_npu.npu_quantize(v.flatten(1), reciprocal, None, torch.float8_e4m3fn, -1, False)
+        scatter_mxfp_pa_nz_kv_cache(k_ref, v_ref.view_as(v), expected[0], expected[2], slots)
+        live = tokens - int(tokens > 1)
+        scatter_mxfp_k_scale_cache(ks[:live].view(torch.uint8), expected[1], mxfp_k_scale_slot_index(slots[:live], 512))
+        qs = qs.view(torch.uint8)
+        if decode:
+            qs = qs.view(tokens, heads, q_per_kv, 4, 2).transpose(0, 1).contiguous()
+        assert torch.equal(quant_q.view(torch.uint8), q_ref.view(torch.uint8))
+        assert torch.equal(scales, qs)
+        assert torch.equal(raw, reference)
+        torch.testing.assert_close(output, q * gate.sigmoid(), atol=0.015625, rtol=0.01)
+        assert torch.equal(cu.cpu(), starts.cpu().clamp(0, tokens).cummax(0).values)
+        assert torch.equal(kv.cpu(), lengths.cpu().clamp(min=1))
