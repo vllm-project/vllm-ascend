@@ -1293,6 +1293,41 @@ std::tuple<at::Tensor, at::Tensor> construct_quant_lightning_indexer_v2_output_t
     return std::tuple<at::Tensor, at::Tensor>(sparse_indices_out, sparse_values_out);
 }
 
+std::tuple<at::Tensor, at::Tensor> npu_lightning_indexer_v2_npu(
+    const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
+    const at::Tensor &cu_seqlens_q, const at::Tensor &seqused_k, const at::Tensor &block_table,
+    const at::Tensor &visible_lengths, int64_t topk)
+{
+    TORCH_CHECK(query.dim() == 3 && query.size(2) == 128 && query.size(1) > 0 && query.size(1) <= 64,
+                "DCP LightningIndexer expects TND queries with 1-64 heads of size 128");
+    TORCH_CHECK((query.scalar_type() == at::kBFloat16 || query.scalar_type() == at::kHalf) &&
+                key.scalar_type() == query.scalar_type(), "DCP LightningIndexer requires matching BF16 or FP16 Q/K");
+    TORCH_CHECK(key.dim() == 4 && key.size(2) == 1 && key.size(3) == 128 && key.size(1) > 0 &&
+                key.size(1) <= 1024 && key.size(1) % 16 == 0 && key.stride(3) == 1 && key.stride(1) == 128 &&
+                key.stride(0) >= key.size(1) * 128, "Expected PA_BBND keys with contiguous page contents");
+    TORCH_CHECK(weights.scalar_type() == at::kFloat && weights.dim() == 2 &&
+                weights.size(0) == query.size(0) && weights.size(1) == query.size(1), "Expected FP32 weights [T, N]");
+    TORCH_CHECK(topk > 0 && topk <= 2048, "DCP LightningIndexer requires 1 <= topk <= 2048");
+    TORCH_CHECK(query.device() == key.device() && query.device() == weights.device(), "Q/K/weights device mismatch");
+    for (const auto *tensor : {&cu_seqlens_q, &seqused_k, &block_table, &visible_lengths}) {
+        TORCH_CHECK(tensor->scalar_type() == at::kInt && tensor->device() == query.device(),
+                    "Expected int32 DCP metadata on the query device");
+    }
+    TORCH_CHECK(seqused_k.dim() == 1 && cu_seqlens_q.dim() == 1 && cu_seqlens_q.numel() == seqused_k.numel() + 1 &&
+                block_table.dim() == 2 && block_table.size(0) >= seqused_k.numel() && block_table.size(1) > 0 &&
+                visible_lengths.dim() == 1 && visible_lengths.numel() == query.size(0), "Invalid DCP metadata shapes");
+    // TND graph padding and ranks with no local keys must never contribute candidates.
+    const std::array<int64_t, 3> shape = {query.size(0), 1, topk};
+    auto indices = at::full(shape, -1, query.options().dtype(at::kInt));
+    auto scores = at::full(shape, -std::numeric_limits<float>::infinity(), query.options().dtype(at::kFloat));
+    if (query.size(0) && seqused_k.numel()) {
+        int64_t key_stride_0 = key.stride(0);
+        EXEC_NPU_CMD(aclnnVllmAscendLightningIndexerV2, query, key, weights, cu_seqlens_q, seqused_k,
+                     block_table, visible_lengths, topk, key_stride_0, indices, scores);
+    }
+    return {indices, scores};
+}
+
 std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_npu(
     const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
     const at::Tensor &query_dequant_scale, const at::Tensor &key_dequant_scale,
@@ -3423,6 +3458,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         ") -> (Tensor(a!), Tensor(b!), Tensor(c!))"
         );
     ops.impl("compressor_metadata_out", torch::kPrivateUse1, &vllm_ascend::compressor_metadata_out);
+
+    ops.def("npu_lightning_indexer_v2(Tensor query, Tensor key, Tensor weights, Tensor cu_seqlens_q, "
+            "Tensor seqused_k, Tensor block_table, Tensor visible_lengths, int topk) -> "
+            "(Tensor sparse_indices, Tensor sparse_values)");
+    ops.impl("npu_lightning_indexer_v2", torch::kPrivateUse1, &vllm_ascend::npu_lightning_indexer_v2_npu);
 
     ops.def(
         "npu_quant_lightning_indexer_v2("

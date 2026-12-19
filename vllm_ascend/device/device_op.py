@@ -39,7 +39,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import QUANT_DTYPES, get_dynamic_mx_quant_scale_alg
 
 if TYPE_CHECKING:
-    from vllm_ascend.attention.indexer import QLIMetadataConfig
+    from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata, QLIMetadataConfig
     from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
 
 ACL_HOST_REG_MAPPED = 0x2
@@ -47,12 +47,59 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+_QLI_QUANT_MODE_FP8 = 1
+_QLI_QUANT_MODE_INT8 = 2
+_QLI_QUANT_MODE_MXFP4 = 5
 
 
 if HAS_TRITON:
     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
 else:
     triton_q_rms = None  # type: ignore
+
+
+def _run_dcp_qli(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    weights: torch.Tensor,
+    query_scale: torch.Tensor,
+    key_scale: torch.Tensor,
+    attn_metadata: "AscendSFAIndexerMetadata",
+    qli_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    *,
+    quant_mode: int,
+    topk: int,
+    initialize_outputs: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Launch QLI with tensors already formatted by the device adaptor."""
+    dcp_args = attn_metadata.qli_dcp_args
+    assert dcp_args is not None and qli_inputs is not None
+    cu_seqlens_q, seqused_k, qli_metadata = qli_inputs
+    return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+        query.contiguous(),
+        key,
+        weights.contiguous(),
+        query_scale.contiguous(),
+        key_scale,
+        topk,
+        quant_mode,
+        cu_seqlens_q=cu_seqlens_q,
+        seqused_k=seqused_k,
+        block_table=attn_metadata.block_table,
+        metadata=qli_metadata,
+        layout_q="TND",
+        layout_k="PA_BBND",
+        mask_mode=3,
+        cmp_ratio=1,
+        output_idx_offset=None,
+        enable_dcp=True,
+        cp_world=dcp_args["cp_world"],
+        cp_rank=dcp_args["cp_rank"],
+        cp_kv_cache_interleave_size=dcp_args["cp_interleave"],
+        causal_seqlens_kv_global=dcp_args["global_seq_lens"],
+        return_value=1,
+        initialize_outputs=initialize_outputs,
+    )
 
 
 class BaseDeviceAdaptor:
@@ -76,14 +123,17 @@ class BaseDeviceAdaptor:
         cp_world: int = 1,
         cp_rank: int = 0,
         cp_interleave: int = 1,
+        enable_sparse_li_c4: bool = False,
     ) -> torch.Tensor:
+        if enable_sparse_li_c4:
+            raise RuntimeError("C4 lightning indexer is only supported on A5 devices.")
         assert global_seq_lens is not None
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
             num_heads_q,
             1,
             head_dim,
             topk,
-            2,
+            _QLI_QUANT_MODE_INT8,
             cu_seqlens_q=query_start_loc,
             seqused_k=seq_lens,
             batch_size=seq_lens.shape[0],
@@ -103,49 +153,53 @@ class BaseDeviceAdaptor:
     @staticmethod
     def indexer_select_dcp_candidates(
         q_li: torch.Tensor,
+        q_li_scale: torch.Tensor | None,
+        q_li_shape_ori: tuple[int, ...] | None,
         weights: torch.Tensor,
-        kv_cache: torch.Tensor,
-        kv_scale_cache: torch.Tensor,
-        block_table: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        seq_lens: torch.Tensor,
-        quant_scale_query: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        indexer_k_cache_idx: int,
+        indexer_scale_cache_idx: int,
+        attn_metadata: "AscendSFAIndexerMetadata",
+        enable_sparse_li_c8: bool,
+        enable_sparse_li_c4: bool,
         *,
-        global_seq_lens: torch.Tensor,
-        cp_world: int,
-        cp_rank: int,
-        cp_interleave: int,
-        qli_metadata: torch.Tensor,
+        visible_lengths: torch.Tensor | None,
+        qli_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
         topk: int = 2048,
-        initialize_outputs: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select owner-local causal candidates with the native INT8 DCP indexer."""
-        if q_li.dtype != torch.int8 or kv_cache.dtype != torch.int8:
-            raise NotImplementedError("DCP QLI requires INT8 query and key tensors on this device")
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+        """Select DCP candidates on A2/A3 with INT8 or unquantized indexer keys."""
+        if enable_sparse_li_c4:
+            raise RuntimeError("C4 lightning indexer is only supported on A5 devices.")
+
+        key = kv_cache[indexer_k_cache_idx]
+        if enable_sparse_li_c8:
+            assert q_li_shape_ori is not None and q_li_scale is not None
+            if q_li.dtype != torch.int8 or key.dtype != torch.int8:
+                raise NotImplementedError("DCP QLI requires INT8 query and key tensors on this device")
+            return _run_dcp_qli(
+                q_li.view(q_li_shape_ori),
+                key,
+                weights.to(torch.float16),
+                q_li_scale.reshape(q_li_shape_ori[:-1]).to(torch.float16),
+                kv_cache[indexer_scale_cache_idx].squeeze(2),
+                attn_metadata,
+                qli_inputs,
+                quant_mode=_QLI_QUANT_MODE_INT8,
+                topk=topk,
+                initialize_outputs=visible_lengths is None,
+            )
+
+        assert visible_lengths is not None
+        assert attn_metadata.query_start_loc is not None and attn_metadata.actual_seq_lengths_key is not None
+        return torch.ops._C_ascend.npu_lightning_indexer_v2(
             q_li.contiguous(),
-            kv_cache,
-            weights.to(torch.float16).contiguous(),
-            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float16).contiguous(),
-            kv_scale_cache.squeeze(2),
+            key,
+            weights.float().contiguous(),
+            attn_metadata.query_start_loc,
+            attn_metadata.actual_seq_lengths_key,
+            attn_metadata.block_table,
+            visible_lengths.view(-1),
             topk,
-            2,
-            cu_seqlens_q=query_start_loc,
-            seqused_k=seq_lens,
-            block_table=block_table,
-            metadata=qli_metadata,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3,
-            cmp_ratio=1,
-            output_idx_offset=None,
-            enable_dcp=True,
-            cp_world=cp_world,
-            cp_rank=cp_rank,
-            cp_kv_cache_interleave_size=cp_interleave,
-            causal_seqlens_kv_global=global_seq_lens,
-            return_value=1,
-            initialize_outputs=initialize_outputs,
         )
 
     @staticmethod
@@ -1778,7 +1832,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         cp_world: int = 1,
         cp_rank: int = 0,
         cp_interleave: int = 1,
+        enable_sparse_li_c4: bool = False,
     ) -> torch.Tensor:
+        quant_mode = _QLI_QUANT_MODE_MXFP4 if enable_sparse_li_c4 else _QLI_QUANT_MODE_FP8
         dcp_args = {}
         if global_seq_lens is not None:
             dcp_args = dict(
@@ -1793,7 +1849,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             1,
             head_dim,
             topk,
-            1,
+            quant_mode,
             cu_seqlens_q=query_start_loc,
             seqused_k=seq_lens,
             batch_size=seq_lens.shape[0],
@@ -1809,50 +1865,106 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @staticmethod
     def indexer_select_dcp_candidates(
         q_li: torch.Tensor,
+        q_li_scale: torch.Tensor | None,
+        q_li_shape_ori: tuple[int, ...] | None,
         weights: torch.Tensor,
-        kv_cache: torch.Tensor,
-        kv_scale_cache: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        indexer_k_cache_idx: int,
+        indexer_scale_cache_idx: int,
+        attn_metadata: "AscendSFAIndexerMetadata",
+        enable_sparse_li_c8: bool,
+        enable_sparse_li_c4: bool,
+        *,
+        visible_lengths: torch.Tensor | None,
+        qli_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        topk: int = 2048,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select DCP candidates on A5 with MXFP4, FP8 or unquantized indexer keys."""
+        key = kv_cache[indexer_k_cache_idx]
+        if enable_sparse_li_c4:
+            assert q_li_shape_ori is not None and q_li_scale is not None
+            # MXFP4 packs two elements per byte. Preserve paired E8M0 scales and the key page stride.
+            query = q_li.view(*q_li_shape_ori[:-1], q_li_shape_ori[-1] // 2).view(torch.float4_e2m1fn_x2)
+            key = key.view(torch.float4_e2m1fn_x2)
+            key_scale = kv_cache[indexer_scale_cache_idx]
+            quant_mode = _QLI_QUANT_MODE_MXFP4
+        elif enable_sparse_li_c8:
+            assert q_li_shape_ori is not None and q_li_scale is not None
+            query = q_li.view(q_li_shape_ori)
+            q_li_scale = q_li_scale.reshape(q_li_shape_ori[:-1]).float()
+            key_scale = kv_cache[indexer_scale_cache_idx].squeeze(2)
+            quant_mode = _QLI_QUANT_MODE_FP8
+        else:
+            assert visible_lengths is not None
+            assert attn_metadata.query_start_loc is not None and attn_metadata.actual_seq_lengths_key is not None
+            return A5DeviceAdaptor._indexer_select_unquantized_dcp_candidates(
+                q_li,
+                weights,
+                key,
+                attn_metadata.block_table,
+                attn_metadata.query_start_loc,
+                attn_metadata.actual_seq_lengths_key,
+                visible_lengths,
+                topk=topk,
+            )
+
+        return _run_dcp_qli(
+            query,
+            key,
+            weights.float(),
+            q_li_scale,
+            key_scale,
+            attn_metadata,
+            qli_inputs,
+            quant_mode=quant_mode,
+            topk=topk,
+            initialize_outputs=True,
+        )
+
+    @staticmethod
+    def _indexer_select_unquantized_dcp_candidates(
+        query: torch.Tensor,
+        weights: torch.Tensor,
+        key_cache: torch.Tensor,
         block_table: torch.Tensor,
         query_start_loc: torch.Tensor,
-        seq_lens: torch.Tensor,
-        quant_scale_query: torch.Tensor,
+        local_key_lengths: torch.Tensor,
+        visible_lengths: torch.Tensor,
         *,
-        global_seq_lens: torch.Tensor,
-        cp_world: int,
-        cp_rank: int,
-        cp_interleave: int,
-        qli_metadata: torch.Tensor,
-        topk: int = 2048,
-        initialize_outputs: bool = True,
+        topk: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """A5 computes causal prefixes internally and returns local IDs/BF16 scores."""
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
-            q_li.contiguous(),
-            kv_cache,
-            weights.to(torch.float32).contiguous(),
-            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
-            kv_scale_cache.squeeze(2),
-            topk,
-            1,
-            cu_seqlens_q=query_start_loc,
-            seqused_k=seq_lens,
-            block_table=block_table,
-            metadata=qli_metadata,
-            layout_q="TND",
+        """Use the Ascend 950 paged LightningIndexer V2 with per-row causal bounds."""
+        ops = import_module("cann_ops_transformer.ops")
+        rows, heads, dim = query.shape
+        # A DCP rank can see the same prefix for consecutive queries. Present
+        # one query per sequence so LI never subtracts a global causal offset.
+        # Only the page table is indexed. Keys stay in the original local cache.
+        positions = torch.arange(rows, dtype=torch.int32, device=query.device)
+        owners = torch.searchsorted(query_start_loc[1:].contiguous(), positions, right=True)
+        # Captured padding has zero visibility and still needs an in-range table row.
+        owners.clamp_max_(local_key_lengths.numel() - 1)
+        args = dict(
+            seqused_k=visible_lengths.reshape(-1),
+            max_seqlen_q=1,
+            layout_q="BSND",
             layout_k="PA_BBND",
             mask_mode=3,
             cmp_ratio=1,
-            return_value=1,
-            output_idx_offset=None,
-            enable_dcp=True,
-            cp_world=cp_world,
-            cp_rank=cp_rank,
-            cp_kv_cache_interleave_size=cp_interleave,
-            causal_seqlens_kv_global=global_seq_lens,
-            # Keep A5's existing output initialization until its write coverage
-            # is independently established.
-            initialize_outputs=True,
         )
+        metadata = ops.lightning_indexer_metadata(
+            heads, 1, dim, topk, batch_size=rows, max_seqlen_k=block_table.size(1) * key_cache.size(1), **args
+        )
+        indices, scores = ops.lightning_indexer(
+            query.contiguous().unsqueeze(1),
+            key_cache,
+            weights.float().contiguous().unsqueeze(1),
+            topk,
+            block_table=block_table.index_select(0, owners),
+            metadata=metadata,
+            return_value=1,
+            **args,
+        )
+        return indices.view(rows, 1, topk), scores.view(rows, 1, topk)
 
     @staticmethod
     def indexer_select_local_candidates(

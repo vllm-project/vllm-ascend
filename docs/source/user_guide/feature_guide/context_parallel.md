@@ -61,6 +61,8 @@ DCP supports eager and graph execution, prefix caching, chunked prefill, specula
 - 🟠 **Partial compatibility**: Combining the feature with DCP is supported with the stated limitations.
 - ❌ **Not supported**: Combining the feature with DCP is not supported on the listed device and attention backend.
 
+Sharded DCP indexing exchanges Top-K candidates. On Atlas A2 and A3, INT8 uses QuantLightningIndexerV2 and BF16/FP16 use the bundled VllmAscendLightningIndexerV2 operator. Ascend 950 uses paged LightningIndexer V2 for unquantized inputs and native QLI for FP8 and MXFP4. MXFP4 indexing requires Ascend 950. PCP prefill retains its existing history gather.
+
 On Ascend 950, GLM-5.3-Flash DCP with an FP8 KPool indexer requires the [CANN PoolKeyIndexer score fix](https://github.com/hicann/ops-transformer/commit/b3cf9aabb02021287ce9e2cb7e4b5aeb0e82082d). Use the CANN 9.3.0.P253 operator package or another build that includes this fix. The earlier 9.3.0 build `V100R001C13B060` can pair candidate IDs with incorrect scores during the cross-rank Top-K merge.
 
 ## Usage { #usage }

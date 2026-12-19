@@ -43,7 +43,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_dcp_local_block_table,
     get_sfa_dcp_max_local_block_table_cols,
 )
-from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.context_parallel.sharded_indexer import MAX_EXACT_FLOAT32_INTEGER, use_local_topk_output
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     RuntimeComponentShape,
@@ -85,7 +85,7 @@ def _indexer_qk_stream() -> torch.npu.Stream:
 
 
 # Slots of the k / scale caches inside an indexer's own ``k_cache.kv_cache``
-# tuple (the scale slot exists only when LI C8 is enabled).
+# tuple (the scale slot exists for C8 and C4).
 INDEXER_K_CACHE_SLOT = 0
 INDEXER_SCALE_CACHE_SLOT = 1
 
@@ -226,9 +226,10 @@ class AscendSFAIndexerMetadata:
     # Optional selection supplied by the owning attention implementation.
     # Projection, rope and cache writes continue to use this backend.
     # The selector receives ``(q_li, weights, indexer, metadata, q_li_scale)``;
-    # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
+    # ``q_li_scale`` is set when LI C8 or C4 has quantized ``q_li``.
     topk_selector: Any | None = None
-    # A3 can skip initializing candidate rows when packing masks them by causal length.
+    # Floating-point LI consumes these per-row causal prefixes directly. INT8 QLI
+    # can also use them to avoid initializing masked candidate rows on A3.
     local_visible_lengths: torch.Tensor | None = None
     # DCP geometry shared by the native metadata and candidate operators.
     qli_dcp_args: dict[str, Any] | None = None
@@ -457,11 +458,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # Keep the config reference so the indexer sees the interleave resolved by EngineCore.
         self._parallel_config = parallel_config
         if self._sharded_dcp:
-            from vllm_ascend.attention.context_parallel.sharded_indexer import MAX_EXACT_FLOAT32_INTEGER
-
-            if not self.enable_sparse_li_c8 or self.enable_sparse_li_c4:
-                raise NotImplementedError("Sharded SFA indexer requires the native C8 QLI path.")
-
             self._local_topk = use_local_topk_output(
                 self._sharded_dcp,
                 get_pcp_group().world_size,
@@ -553,7 +549,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             type(self) is AscendSFAIndexerBackend
             and self._is_kimi_k31
             and self.enable_sparse_li_c8
-            and not self.enable_sparse_li_c4
             and self.head_dim == 128
             and self.qk_rope_head_dim == 0
             and get_current_vllm_config().lora_config is None
@@ -904,8 +899,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         return k_li, k_li_scale, slot_mapping
 
     def _get_local_qli_inputs(
-        self, indexer_metadata: AscendSFAIndexerMetadata, dcp_args: dict[str, Any]
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self, indexer_metadata: AscendSFAIndexerMetadata
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """Consume V2's deferred result, or share one inline result per forward.
 
         V2 joins its producer only at the first QLI consumer in each group.
@@ -913,6 +908,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         every visit, including warmup and capture using the same context, so
         generation stays in the graph and refreshes from lengths on replay.
         """
+        dcp_args = indexer_metadata.qli_dcp_args
+        if dcp_args is None:
+            return None
         query_start_loc = indexer_metadata.query_start_loc
         seq_lens = indexer_metadata.actual_seq_lengths_key
         assert query_start_loc is not None and seq_lens is not None
@@ -925,8 +923,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if cache is None:
             cache = {}
             forward_context.sfa_qli_metadata_cache = cache
-        # Quant/mask modes and TND/PA_BBND layouts are fixed by the device
-        # adapter. Native DCP metadata also consumes global bounds and rank geometry. The
+        # Native DCP metadata consumes the quantization mode, global bounds and rank geometry. The
         # metadata identity and input identities keep cache groups/draft steps
         # separate, even when their sizes or physical buffers happen to match.
         key = (
@@ -1218,34 +1215,33 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self._sharded_dcp and indexer_metadata.kv_gather_block_ids is None:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 
-            dcp_args = indexer_metadata.qli_dcp_args
-            assert dcp_args is not None
+            rows = q_li_shape_ori[0] if q_li_shape_ori is not None else q_li.shape[0]
             pack_visible_lengths = indexer_metadata.local_visible_lengths
             if pack_visible_lengths is not None and (
                 pack_visible_lengths.ndim not in (1, 2)
                 or (pack_visible_lengths.ndim == 2 and pack_visible_lengths.size(1) != 1)
-                or pack_visible_lengths.size(0) < q_li_shape_ori[0]
+                or pack_visible_lengths.size(0) < rows
                 or pack_visible_lengths.dtype != torch.int32
                 or pack_visible_lengths.device != q_li.device
                 or not pack_visible_lengths.is_contiguous()
             ):
                 pack_visible_lengths = None
             elif pack_visible_lengths is not None:
-                pack_visible_lengths = pack_visible_lengths[: q_li_shape_ori[0]]
-            cu_seqlens_q, seqused_k, qli_metadata = self._get_local_qli_inputs(indexer_metadata, dcp_args)
+                pack_visible_lengths = pack_visible_lengths[:rows]
             indices, scores = DeviceOperator.indexer_select_dcp_candidates(
-                q_li.view(*q_li_shape_ori),
-                weights,
-                self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
-                self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
-                indexer_metadata.block_table,
-                cu_seqlens_q,
-                seqused_k,
+                q_li,
                 q_li_scale,
-                qli_metadata=qli_metadata,
+                q_li_shape_ori,
+                weights,
+                kv_cache,
+                INDEXER_K_CACHE_SLOT,
+                INDEXER_SCALE_CACHE_SLOT,
+                indexer_metadata,
+                self.enable_sparse_li_c8,
+                self.enable_sparse_li_c4,
+                visible_lengths=pack_visible_lengths,
+                qli_inputs=self._get_local_qli_inputs(indexer_metadata),
                 topk=self.topk_tokens,
-                initialize_outputs=pack_visible_lengths is None,
-                **dcp_args,
             )
             return distributed_topk(
                 indices,
@@ -1355,6 +1351,11 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         )
 
         self.use_sharded_dcp = enable_sfa_dcp_sharded_indexer(vllm_config)
+        self._unquantized_dcp = False
+        self._c4_dcp = False
+        if self.use_sharded_dcp and isinstance(kv_cache_spec, AscendSFAIndexerCacheSpec):
+            self._c4_dcp = kv_cache_spec.cache_sparse_li_c4
+            self._unquantized_dcp = not (kv_cache_spec.cache_sparse_li_c8 or self._c4_dcp)
         qli_config = (
             None
             if self.use_sharded_dcp
@@ -1430,7 +1431,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
     def defer_device_metadata(self, *, in_graph: bool = False):
         """Opt in only inside V2's target build scope, never its draft builders."""
         was_enabled = self._device_metadata_enabled
-        self._device_metadata_enabled = self.use_sharded_dcp
+        self._device_metadata_enabled = self.use_sharded_dcp and not self._unquantized_dcp
         try:
             yield
         finally:
@@ -1665,7 +1666,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             if buffers is None:
                 key_buffer = torch.empty(self._max_num_reqs, dtype=torch.int32, device=self.device)
                 visible_buffer = None
-                if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
+                if self._unquantized_dcp or get_current_hardware_profile().supports(
+                    HardwareCapability.NATIVE_INT8_SPARSE
+                ):
                     visible_buffer = torch.empty(self._slot_capacity, dtype=torch.int32, device=self.device)
                 buffers = (key_buffer, visible_buffer)
                 self._sharded_seq_buffers[buffer_key] = buffers
@@ -1690,12 +1693,17 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     group.rank_in_group,
                     interleave,
                 )
-            qli_dcp_args = dict(
-                global_seq_lens=seq_lens.to(torch.int32),
-                cp_world=group.world_size,
-                cp_rank=group.rank_in_group,
-                cp_interleave=interleave,
-            )
+            if self._unquantized_dcp:
+                # Non-quantized LI uses per-query local lengths instead of QLI metadata.
+                query_start_loc = query_start_loc.to(torch.int32)
+            else:
+                qli_dcp_args = dict(
+                    global_seq_lens=seq_lens.to(torch.int32),
+                    cp_world=group.world_size,
+                    cp_rank=group.rank_in_group,
+                    cp_interleave=interleave,
+                    enable_sparse_li_c4=self._c4_dcp,
+                )
         if copy_rope:
             cos, sin = self._copy_rope_to_metadata_buffers(
                 cos,
