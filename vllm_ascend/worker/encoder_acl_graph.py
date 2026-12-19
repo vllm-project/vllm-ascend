@@ -53,6 +53,9 @@ class EncoderGraphParams:
     handles: dict[EncoderGraphKey, list[Any]] = field(default_factory=dict)
     # Flattened per-forward insertion order (one entry per ViT block invocation).
     attn_params: dict[EncoderGraphKey, list[tuple]] = field(default_factory=dict)
+    # Cached (workspace_key, per-block actual_seq_lengths) signature from the last
+    # FIA graph-task update so repeated identical grids skip redundant host updates.
+    last_fia_signatures: dict[EncoderGraphKey, tuple[Any, ...]] = field(default_factory=dict)
 
 
 _encoder_graph_params: EncoderGraphParams | None = None
@@ -110,7 +113,9 @@ def update_encoder_graph_workspace(
 ) -> None:
     if _encoder_graph_params is None:
         return
-    _encoder_graph_params.workspaces[_graph_key(token_budget, path, axis_keys)] = workspace
+    key = _graph_key(token_budget, path, axis_keys)
+    _encoder_graph_params.workspaces[key] = workspace
+    _encoder_graph_params.last_fia_signatures.pop(key, None)
 
 
 # ---------------------------------------------------------------------------
@@ -260,8 +265,35 @@ def update_encoder_graph_params(
         return
 
     actual_seq_lengths_cache: dict[tuple[int, int], tuple[list[int], list[int]]] = {}
+    resolved_seq_lengths: list[tuple[list[int], list[int]]] = []
+    block_signatures: list[tuple[tuple[int, int], tuple[int, ...], tuple[int, ...]]] = []
+    for packed in attn_blocks:
+        query, key = packed[0], packed[1]
+        shape_key = (query.shape[0], key.shape[0])
+        actual_seq_lengths = actual_seq_lengths_cache.get(shape_key)
+        if actual_seq_lengths is None:
+            actual_seq_lengths = maybe_compute_actual_seq_lengths(
+                cu_seqlens_cpu,
+                shape_key[0],
+                shape_key[1],
+                cudagraph_mm_encoder=True,
+            )
+            actual_seq_lengths_cache[shape_key] = actual_seq_lengths
+        resolved_seq_lengths.append(actual_seq_lengths)
+        block_signatures.append((shape_key, tuple(actual_seq_lengths[0]), tuple(actual_seq_lengths[1])))
+
+    ws_key = workspace.data_ptr() if isinstance(workspace, torch.Tensor) else id(workspace)
+    signature = (ws_key, tuple(block_signatures))
+    if handles and params.last_fia_signatures.get(graph_key) == signature:
+        with torch.npu.stream(update_stream):
+            for event in events:
+                event.record(update_stream)
+        return
+
     with torch.npu.stream(update_stream):
-        for handle, event, packed in zip(handles, events, attn_blocks):
+        for handle, event, packed, (actual_seq_lengths_q, actual_seq_lengths_kv) in zip(
+            handles, events, attn_blocks, resolved_seq_lengths
+        ):
             (
                 query,
                 key,
@@ -275,20 +307,6 @@ def update_encoder_graph_params(
                 output,
                 softmax_lse,
             ) = packed
-
-            num_query_tokens = query.shape[0]
-            num_kv_tokens = key.shape[0]
-            shape_key = (num_query_tokens, num_kv_tokens)
-            actual_seq_lengths = actual_seq_lengths_cache.get(shape_key)
-            if actual_seq_lengths is None:
-                actual_seq_lengths = maybe_compute_actual_seq_lengths(
-                    cu_seqlens_cpu,
-                    num_query_tokens,
-                    num_kv_tokens,
-                    cudagraph_mm_encoder=True,
-                )
-                actual_seq_lengths_cache[shape_key] = actual_seq_lengths
-            actual_seq_lengths_q, actual_seq_lengths_kv = actual_seq_lengths
 
             torch.npu.graph_task_update_begin(update_stream, handle)
             torch_npu.npu_fused_infer_attention_score.out(
@@ -310,6 +328,8 @@ def update_encoder_graph_params(
             )
             torch.npu.graph_task_update_end(update_stream)
             event.record(update_stream)
+
+    params.last_fia_signatures[graph_key] = signature
 
 
 # ---------------------------------------------------------------------------
