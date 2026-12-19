@@ -17,6 +17,7 @@ from vllm_ascend.worker.device_metadata import DeviceMetadataStage
 def make_builder(cls, ratio=0):
     """Use real builder methods with CPU buffers and mocked device operators."""
     builder = cls.__new__(cls)
+    builder.supports_draft_decode_metadata_update = True
     builder.compressor_ratio = ratio
     builder.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=2)
     builder._dspark_num_query_per_req = 2
@@ -245,6 +246,18 @@ class TestDSAMetadataBuilders(TestCase):
         self.sas_op.assert_called_once()
         self.assertEqual(self.indices_op.call_count, 2)
         torch.testing.assert_close(self.indices_op.call_args.args[0], other.block_table)
+
+        # Draft refresh must write the shared output, not the second builder's private buffer.
+        other.model_config.max_model_len = 128
+        metadata = SimpleNamespace(num_prefills=0, num_decode_tokens=2, req_metadata=second)
+        self.sas_op.side_effect = None
+        self.sas_op.return_value = torch.full_like(first.sas_metadata, 7)
+        self.common.slot_mapping.add_(1)
+        with patch.object(other, "_refresh_draft_rope"):
+            other.update_draft_decode_metadata(metadata)
+        torch.testing.assert_close(first.sas_metadata, self.sas_op.return_value)
+        torch.testing.assert_close(second.slot_mapping, self.common.slot_mapping)
+        torch.testing.assert_close(first.slot_mapping, self.common.slot_mapping - 1)
 
     def test_sas_recomputed_next_step_at_stable_address(self):
         first = self.build_req()
