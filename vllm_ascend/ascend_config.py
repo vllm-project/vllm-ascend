@@ -67,13 +67,29 @@ class EngramOffloadConfig:
         return self
 
 
-def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
 
         vllm_config = get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
     kernel_config = getattr(vllm_config, "kernel_config", None)
-    return getattr(kernel_config, "moe_backend", None) == "deep_gemm_mega_moe"
+    return getattr(kernel_config, "moe_backend", None)
+
+
+def is_optimized_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    if moe_backend != "deep_gemm_mega_moe_opt":
+        return False
+    from vllm.platforms import current_platform
+
+    get_moe_backends = getattr(current_platform, "get_moe_backends", None)
+    return callable(get_moe_backends) and moe_backend in get_moe_backends()
+
+
+def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    return _get_requested_moe_backend(vllm_config) == "deep_gemm_mega_moe" or is_optimized_deepgemm_mega_moe_requested(
+        vllm_config
+    )
 
 
 def is_mega_moe_supported() -> bool:
@@ -788,7 +804,8 @@ class AscendConfig:
                     "bubble_threshold": 5.0,
                     "long_req_block_threshold": 700,
                     "dynamic_max_step": 256
-                }
+                },
+                "decoder_append_prefill_enable": false
             },
             "aclnn_cache_config": {
                 "conservative_limit": 2048,
@@ -894,10 +911,8 @@ class AscendConfig:
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
-    # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
-    operator_timeout_ms: int = 0
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
-    npu_op_timeout_seconds: int = 60
+    npu_op_timeout_seconds: int = Field(default=60, ge=1)
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -1290,11 +1305,6 @@ class AscendConfig:
             # during graph warmup when enable_npugraph_ex is False.
             self.ascend_compilation_config.enable_npugraph_ex = False
 
-        # Reject 0 because HCCL treats it as no timeout.
-        if vc.parallel_config.enable_fault_tolerance and self.npu_op_timeout_seconds < 1:
-            raise ValueError(
-                f"npu_op_timeout_seconds must be an integer of at least 1 second, got {self.npu_op_timeout_seconds}"
-            )
         if vc.parallel_config.enable_fault_tolerance and is_950():
             logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
         return self
@@ -2063,6 +2073,7 @@ class SchedulerConfig:
 
     enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
+    decoder_append_prefill_enable: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)
@@ -2255,6 +2266,10 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
 
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
+    from vllm_ascend.platform import apply_ascend_breakable_cudagraph_allowlist
+
+    apply_ascend_breakable_cudagraph_allowlist()
+
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
     offload_options = additional_config.get("expert_offload_config")
     if "dspark_expert_pool" in additional_config or (

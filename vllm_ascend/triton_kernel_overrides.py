@@ -79,6 +79,7 @@ from typing import Any
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.apply_grammar_bitmask import apply_grammar_bitmask_npu
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
+from vllm_ascend.ops.triton.hy_v4_flash.build_dfly_reuse_indices import build_dfly_reuse_indices_kernel
 from vllm_ascend.ops.triton.kda.kda import (
     chunk_kda,
     chunk_kda_with_fused_gate,
@@ -119,6 +120,14 @@ from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import (
 # of vllm.logger.init_logger; configure_ascend_logging() (NPUPlatform
 # startup) attaches the console handler that makes these logs visible.
 logger = init_logger_ascend(__name__)
+
+# vLLM #66792 bypasses the inner Triton kernel on Ascend in verified main.
+# Keep the selected definition in the table inspected by E2E and the dispatcher.
+_TOP_K_TOP_P_TARGET = (
+    "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
+    if vllm_version_is("0.35.0")
+    else "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
+)
 
 TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     # ---- vllm.v1.worker.gpu.sample.* host wrappers ------------------------
@@ -197,12 +206,10 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     # covers both retired assignments.
     "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample": npu_rejection_sample,
     # ---- other upstream modules --------------------------------------------
-    # Defined in topk_topp_triton.py; topk_topp_sampler only from-imports
-    # it. The identity sweep covers every copy site. The impl mirrors
-    # upstream's signature: a non-default ``mask_value`` bypasses the
-    # fused NPU operator (its ABI has no fill value) and runs upstream's
-    # reference implementation with the ``-inf`` sentinel rewritten.
-    "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton": apply_top_k_top_p,
+    # The impl accepts the RC kernel's optional fill value. A non-default
+    # fill value uses the reference filter because the fused NPU ABI has no
+    # fill-value argument.
+    _TOP_K_TOP_P_TARGET: apply_top_k_top_p,
     "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": apply_grammar_bitmask_npu,
     "vllm.v1.worker.mamba_utils.precopy_mamba_align_fused_kernel": precopy_mamba_align_fused_kernel,
     # ---- vllm.third_party.flash_linear_attention.* ------------------------
@@ -284,16 +291,15 @@ def register_triton_kernels() -> None:
 
     overrides = TRITON_KERNEL_OVERRIDES
     if not vllm_version_is("0.34.0"):
-        # The main sampler's public wrapper otherwise selects a GPU-only
-        # Triton path or a generic fallback before it reaches the NPU override.
         overrides = {
             **overrides,
-            "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p": apply_top_k_top_p,
+            # Triton-Ascend loads bool as i8; the upstream mask requires i1.
+            "vllm.models.hy_v4.common.dfly_inputs._build_dfly_reuse_indices_kernel": build_dfly_reuse_indices_kernel,
         }
     register_kernels(overrides)
     logger.info(
         "Registered %d NPU Triton kernel overrides",
-        len(TRITON_KERNEL_OVERRIDES),
+        len(overrides),
     )
 
 

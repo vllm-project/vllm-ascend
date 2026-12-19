@@ -318,6 +318,26 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         #!/usr/bin/env bash
         set -euo pipefail
 
+        # Start one Decode DP rank. The script requires $1-$7 and provides no defaults.
+        # $1  Comma-separated local NPU IDs (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 here).
+        # $2  API port for this rank (1-65535, launcher default 9000).
+        # $3  Global Decode DP size (positive integer, 4 here).
+        # $4  Global DP rank (0 to DP size minus 1, launcher starts at 0 by default).
+        # $5  Decode master IP (use D0's IP on every rank).
+        # $6  DP RPC port on D0 (1-65535, same on all ranks, launcher default 12345).
+        # $7  TP size (number of visible NPUs, 16 here, launcher default 1).
+        # Use distinct, free ports for the API, DP RPC and KV transfer on the same host.
+
+        # launch_online_dp.py also passes $8 (PCP) and $9 (PP), both fixed at 1 here.
+        if (( $# != 7 && $# != 9 )); then
+            echo "Usage: bash $0 <npu_ids> <api_port> <dp_size> <dp_rank> <master_ip> <dp_rpc_port> <tp_size> [1 1]" >&2
+            exit 2
+        fi
+        if (( $# == 9 )) && [[ $8 != 1 || $9 != 1 ]]; then
+            echo "This Decode template requires --pcp-size 1 and --pp-size 1." >&2
+            exit 2
+        fi
+
         KV_PORT='<DECODE_KV_PORT>'
         nic_name='<DECODE_NIC_NAME>'
         local_ip='<DECODE_LOCAL_IP>'
@@ -567,6 +587,26 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         ```bash
         #!/usr/bin/env bash
         set -e
+
+        # Start one Decode DP rank. The script requires $1-$7 and provides no defaults.
+        # $1  Comma-separated local NPU IDs (0,1,2,3,4,5,6,7 here).
+        # $2  API port for this rank (1-65535, launcher default 9000).
+        # $3  Global Decode DP size (positive integer, 4 here).
+        # $4  Global DP rank (0 to DP size minus 1, launcher starts at 0 by default).
+        # $5  Decode master IP (use D0's IP on every rank).
+        # $6  DP RPC port on D0 (1-65535, same on all ranks, launcher default 12345).
+        # $7  TP size (number of visible NPUs, 8 here, launcher default 1).
+        # Use distinct, free ports for the API, DP RPC and KV transfer on the same host.
+
+        # launch_online_dp.py also passes $8 (PCP) and $9 (PP), both fixed at 1 here.
+        if (( $# != 7 && $# != 9 )); then
+            echo "Usage: bash $0 <npu_ids> <api_port> <dp_size> <dp_rank> <master_ip> <dp_rpc_port> <tp_size> [1 1]" >&2
+            exit 2
+        fi
+        if (( $# == 9 )) && [[ $8 != 1 || $9 != 1 ]]; then
+            echo "This Decode template requires --pcp-size 1 and --pp-size 1." >&2
+            exit 2
+        fi
 
         unset ftp_proxy FTP_PROXY
         unset https_proxy HTTPS_PROXY
@@ -840,13 +880,13 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         --decoder-ports '<D0_API_PORT>' '<D1_API_PORT>' '<D2_API_PORT>' '<D3_API_PORT>'
     ```
 
-    **Key PD Settings**
+    **Key PD Settings:**
 
     | Setting | 950DT Products Prefill | 950DT Products Decode |
     |---|---|---|
     | DP / TP / PP | `1 / 1 / 4` | `4 / 8 / 1` |
     | PCP / DCP | `8 / 8` | `1 / 8` |
-    | `VLLM_PP_LAYER_PARTITION` | `24,24,24,21` | — |
+    | `VLLM_PP_LAYER_PARTITION` | `24,24,24,21` | Not explicitly set |
     | `--block-size` / `--cp-kv-cache-interleave-size` | `1536 / 1536` | `1536 / 1536` |
     | `--max-model-len` | `140000` | `140000` |
     | `--max-num-batched-tokens` | `24576` | `768` |
@@ -1006,6 +1046,26 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
         ```bash
         #!/usr/bin/env bash
         set -euo pipefail
+
+        # Start one Decode DP rank. The script requires $1-$7 and provides no defaults.
+        # $1  Comma-separated local NPU IDs (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 here).
+        # $2  API port for this rank (1-65535, launcher default 9000).
+        # $3  Global Decode DP size (positive integer, 4 here).
+        # $4  Global DP rank (0 to DP size minus 1, launcher starts at 0 by default).
+        # $5  Decode master IP (use D0's IP on every rank).
+        # $6  DP RPC port on D0 (1-65535, same on all ranks, launcher default 12345).
+        # $7  TP size (number of visible NPUs, 16 here, launcher default 1).
+        # Use distinct, free ports for the API, DP RPC and KV transfer on the same host.
+
+        # launch_online_dp.py also passes $8 (PCP) and $9 (PP), both fixed at 1 here.
+        if (( $# != 7 && $# != 9 )); then
+            echo "Usage: bash $0 <npu_ids> <api_port> <dp_size> <dp_rank> <master_ip> <dp_rpc_port> <tp_size> [1 1]" >&2
+            exit 2
+        fi
+        if (( $# == 9 )) && [[ $8 != 1 || $9 != 1 ]]; then
+            echo "This Decode template requires --pcp-size 1 and --pp-size 1." >&2
+            exit 2
+        fi
 
         KV_PORT='<DECODE_KV_PORT>'
         nic_name='<DECODE_NIC_NAME>'
@@ -1244,6 +1304,26 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
         ```bash
         #!/usr/bin/env bash
         set -e
+
+        # Start one Decode DP rank. The script requires $1-$7 and provides no defaults.
+        # $1  Comma-separated local NPU IDs (0,1,2,3,4,5,6,7 here).
+        # $2  API port for this rank (1-65535, launcher default 9000).
+        # $3  Global Decode DP size (positive integer, 4 here).
+        # $4  Global DP rank (0 to DP size minus 1, launcher starts at 0 by default).
+        # $5  Decode master IP (use D0's IP on every rank).
+        # $6  DP RPC port on D0 (1-65535, same on all ranks, launcher default 12345).
+        # $7  TP size (number of visible NPUs, 8 here, launcher default 1).
+        # Use distinct, free ports for the API, DP RPC and KV transfer on the same host.
+
+        # launch_online_dp.py also passes $8 (PCP) and $9 (PP), both fixed at 1 here.
+        if (( $# != 7 && $# != 9 )); then
+            echo "Usage: bash $0 <npu_ids> <api_port> <dp_size> <dp_rank> <master_ip> <dp_rpc_port> <tp_size> [1 1]" >&2
+            exit 2
+        fi
+        if (( $# == 9 )) && [[ $8 != 1 || $9 != 1 ]]; then
+            echo "This Decode template requires --pcp-size 1 and --pp-size 1." >&2
+            exit 2
+        fi
 
         unset ftp_proxy FTP_PROXY
         unset https_proxy HTTPS_PROXY
@@ -1679,6 +1759,26 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         #!/usr/bin/env bash
         set -euo pipefail
 
+        # Start one Decode DP rank. The script requires $1-$7 and provides no defaults.
+        # $1  Comma-separated local NPU IDs (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 here).
+        # $2  API port for this rank (1-65535, launcher default 9000).
+        # $3  Global Decode DP size (positive integer, 4 here).
+        # $4  Global DP rank (0 to DP size minus 1, launcher starts at 0 by default).
+        # $5  Decode master IP (use D0's IP on every rank).
+        # $6  DP RPC port on D0 (1-65535, same on all ranks, launcher default 12345).
+        # $7  TP size (number of visible NPUs, 16 here, launcher default 1).
+        # Use distinct, free ports for the API, DP RPC and KV transfer on the same host.
+
+        # launch_online_dp.py also passes $8 (PCP) and $9 (PP), both fixed at 1 here.
+        if (( $# != 7 && $# != 9 )); then
+            echo "Usage: bash $0 <npu_ids> <api_port> <dp_size> <dp_rank> <master_ip> <dp_rpc_port> <tp_size> [1 1]" >&2
+            exit 2
+        fi
+        if (( $# == 9 )) && [[ $8 != 1 || $9 != 1 ]]; then
+            echo "This Decode template requires --pcp-size 1 and --pp-size 1." >&2
+            exit 2
+        fi
+
         local_ip='<DECODE_LOCAL_IP>'
         nic_name='<DECODE_NIC_NAME>'
 
@@ -1953,6 +2053,26 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         ```bash
         #!/usr/bin/env bash
         set -e
+
+        # Start one Decode DP rank. The script requires $1-$7 and provides no defaults.
+        # $1  Comma-separated local NPU IDs (0,1,2,3,4,5,6,7 here).
+        # $2  API port for this rank (1-65535, launcher default 9000).
+        # $3  Global Decode DP size (positive integer, 4 here).
+        # $4  Global DP rank (0 to DP size minus 1, launcher starts at 0 by default).
+        # $5  Decode master IP (use D0's IP on every rank).
+        # $6  DP RPC port on D0 (1-65535, same on all ranks, launcher default 12345).
+        # $7  TP size (number of visible NPUs, 8 here, launcher default 1).
+        # Use distinct, free ports for the API, DP RPC and KV transfer on the same host.
+
+        # launch_online_dp.py also passes $8 (PCP) and $9 (PP), both fixed at 1 here.
+        if (( $# != 7 && $# != 9 )); then
+            echo "Usage: bash $0 <npu_ids> <api_port> <dp_size> <dp_rank> <master_ip> <dp_rpc_port> <tp_size> [1 1]" >&2
+            exit 2
+        fi
+        if (( $# == 9 )) && [[ $8 != 1 || $9 != 1 ]]; then
+            echo "This Decode template requires --pcp-size 1 and --pp-size 1." >&2
+            exit 2
+        fi
 
         unset ftp_proxy FTP_PROXY
         unset https_proxy HTTPS_PROXY
@@ -2308,7 +2428,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
 === "Decode"
 
-    Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode coordinator IP, and model-path placeholders. Use the same coordinator address and RPC port on all eight hosts.
+    Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode master IP, and model-path placeholders. Use the same coordinator address and RPC port on all eight hosts.
 
     ```bash
     #!/usr/bin/env bash
@@ -2570,10 +2690,10 @@ The following accuracy results were reported for Kimi K3.1 Pro with PD separatio
 | Dataset | Version | Metric | Mode | Score (%) | Deployment |
 |---|---|---|---|---|---|
 | GPQA | - | accuracy | gen | 92.93 | 950DT Products, PD separation |
-| MMMU-PRO | - | accuracy | gen | 83.75 | 950DT Products, PD separation |
+| MMMU-Pro | - | accuracy | gen | 83.75 | 950DT Products, PD separation |
 | DeepSWE | - | accuracy | gen | 78.76 | 950DT Products, PD separation |
 | GPQA | - | accuracy | gen | 93.94 | Atlas 800I A3, PD separation |
-| MMMU-PRO | - | accuracy | gen | 83.06 | Atlas 800I A3, PD separation |
+| MMMU-Pro | - | accuracy | gen | 83.06 | Atlas 800I A3, PD separation |
 | DeepSWE | - | accuracy | gen | 75.22 | Atlas 800I A3, PD separation |
 
 ### 7.1 Using AISBench {: #71-using-aisbench}
@@ -2640,6 +2760,6 @@ For common environment, installation, and parameter questions, refer to the [pub
 
 - **Q: How is DSpark enabled in PD separation?** A: Prepare a DSpark draft checkpoint compatible with the target model on this platform and replace `<YOUR_DRAFT_MODEL_PATH>` in both templates with its local directory. Apply the role-specific `--speculative-config` from [Section 5.1](#51-pd-deployment), [Section 5.2](#52-long-context), or [Section 5.3](#53-pooled-pd). Keep the draft checkpoint and `num_speculative_tokens` identical on both sides, and retain `--enforce-eager` for the Prefill target model.
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
