@@ -240,6 +240,30 @@ def _is_w8a8_dynamic(linear) -> bool:
     return isinstance(inner_method, AscendW8A8DynamicLinearMethod)
 
 
+def _is_lora_wrapped(linear) -> bool:
+    """Return whether ``linear`` is wrapped by LoRA and must not bypass ``forward``."""
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+
+    return isinstance(linear, BaseLayerWithLoRA)
+
+
+def _wo_a_needs_lora_delta(wo_a) -> bool:
+    """Return whether ``wo_a`` owes a LoRA delta for the current batch."""
+    if not _is_lora_wrapped(wo_a):
+        return False
+    punica_wrapper = getattr(wo_a, "punica_wrapper", None)
+    if punica_wrapper is None or getattr(punica_wrapper, "no_lora", False):
+        return False
+    layer_slots = getattr(wo_a, "_lora_slots", None)
+    if layer_slots is not None:
+        if not layer_slots:
+            return False
+        active_slots = getattr(punica_wrapper, "active_lora_slots", None)
+        if active_slots is not None and not layer_slots.intersection(active_slots):
+            return False
+    return True
+
+
 def _dsa_layout_kv(vllm_config: VllmConfig) -> str:
     return get_dsa_attn_kv_plan(vllm_config).layout_kv
 
@@ -2264,13 +2288,71 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
         if isinstance(self.wo_a, AscendDeepseekV4GroupedWoAWithLoRA):
             return self.wo_a(o_proj_input)
-        return grouped_wo_a_projection(
+        output = grouped_wo_a_projection(
             o_proj_input,
             self.wo_a.weight,
             getattr(self.wo_a, "weight_scale", None),
             self.n_local_groups,
             self.support_fp8_attention,
         )
+        return self._add_wo_a_lora_delta(o_proj_input, output)
+
+    def _add_wo_a_lora_delta(self, o_proj_input: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        """Apply the LoRA delta bypassed by the grouped ``wo_a`` matmul."""
+        if not _wo_a_needs_lora_delta(self.wo_a):
+            return output
+        from vllm.lora.layers import ColumnParallelLinearWithShardedLoRA
+
+        if isinstance(self.wo_a, ColumnParallelLinearWithShardedLoRA):
+            raise NotImplementedError(
+                "LoRA on wo_a does not support --fully-sharded-loras. "
+                "Disable --fully-sharded-loras or drop wo_a from the adapter."
+            )
+        if oproj_tp_enable() or self.n_local_groups != 1:
+            raise NotImplementedError(
+                "LoRA on wo_a requires a single local o_proj group per rank "
+                f"(got n_local_groups={self.n_local_groups}, "
+                f"fine-grained o_proj TP={oproj_tp_enable()}). Use TP equal to "
+                "o_groups, or drop wo_a from the adapter."
+            )
+
+        num_tokens = output.shape[0]
+        flat_output = self.wo_a._apply_lora_to_output(
+            o_proj_input.reshape(num_tokens, -1),
+            output.reshape(num_tokens, -1),
+        )
+        return flat_output.view_as(output)
+
+    def sync_projection_layers(self, attn_module) -> None:
+        """Re-bind cached projection references after LoRA wraps the attention module."""
+        rebound_qkv = False
+        for name in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b"):
+            live = getattr(attn_module, name, None)
+            if live is not None and live is not getattr(self, name, None):
+                setattr(self, name, live)
+                if name in ("wq_a", "wq_b", "wkv"):
+                    rebound_qkv = True
+        if getattr(self, "pcp_q_projection_overlap", False) and self._prolog_uses_lora():
+            self.pcp_q_projection_overlap = False
+        if not rebound_qkv:
+            return
+        for name, cv_attr in (("wq_a", "cv_wq_a"), ("wkv", "cv_wkv"), ("wq_b", "cv_wq_b")):
+            layer = getattr(self, name, None)
+            if hasattr(layer, "quant_method"):
+                setattr(self, cv_attr, CVLinearWrapper(layer))
+
+    def _prolog_uses_lora(self) -> bool:
+        indexer_wq_b = getattr(getattr(self, "indexer", None), "wq_b", None)
+        return (
+            _is_lora_wrapped(getattr(self, "wq_a", None))
+            or _is_lora_wrapped(getattr(self, "wkv", None))
+            or _is_lora_wrapped(getattr(self, "wq_b", None))
+            or _is_lora_wrapped(indexer_wq_b)
+        )
+
+    def _dsv4_overlap_enabled(self) -> bool:
+        """Multi-stream overlap reads ``weight`` directly, so adapters disable it."""
+        return self.multistream_dsv4_dsa_overlap and not self._prolog_uses_lora()
 
     def reserve_oproj_buffers(self, device: torch.device, dtype: torch.dtype) -> None:
         """Reserve graph-stable OTP storage before KV cache capacity is measured."""
@@ -2301,6 +2383,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     @staticmethod
     def _can_bypass_module_call(layer: Any) -> bool:
         """Return whether calling ``layer.custom_op.apply_into`` directly preserves module semantics."""
+        if _is_lora_wrapped(layer):
+            return False
         if not isinstance(layer, nn.Module):
             return True
         module = nn.modules.module
@@ -2510,7 +2594,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         write_swa_cache=True,
     ):
         """Run the MLA prolog on the current stream."""
-        share_hs_quant = _is_w8a8_dynamic(self.wq_a) and _is_w8a8_dynamic(self.wkv)
+        share_hs_quant = (
+            _is_w8a8_dynamic(self.wq_a)
+            and _is_w8a8_dynamic(self.wkv)
+            and not _is_lora_wrapped(self.wq_a)
+            and not _is_lora_wrapped(self.wkv)
+        )
         if share_hs_quant:
             hs_int8, hs_pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
             q_a = torch_npu.npu_quant_matmul(
@@ -2525,7 +2614,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             q_a = self.wq_a(hidden_states)
 
         # q
-        if _is_w8a8_dynamic(self.wq_b):
+        indexer_wq_b = getattr(getattr(self, "indexer", None), "wq_b", None)
+        if _is_w8a8_dynamic(self.wq_b) and not _is_lora_wrapped(self.wq_b) and not _is_lora_wrapped(indexer_wq_b):
             qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
                 q_a, self.q_norm.weight, epsilon=self.eps
             )
@@ -2777,7 +2867,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             overlap_plan = IndexerOverlapPlan(
                 compute_attention_compressed_kv=compute_attention_compressed_kv,
                 scatter_attention_compressed_kv=scatter_attention_compressed_kv,
-                aux_stream=dsv4_dsa_overlap_stream() if self.multistream_dsv4_dsa_overlap else None,
+                aux_stream=dsv4_dsa_overlap_stream() if self._dsv4_overlap_enabled() else None,
             )
             return self.indexer(
                 hidden_states=hidden_states,
@@ -2821,7 +2911,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     ) -> torch.Tensor:
         # DSA PCP sets cache_is_prepared after global cache updates and forces
         # single-stream attention because there is no local KV update to overlap.
-        if cache_is_prepared and self.multistream_dsv4_dsa_overlap:
+        if cache_is_prepared and self._dsv4_overlap_enabled():
             raise RuntimeError("Prepared DSA caches require single-stream attention.")
 
         (
@@ -2850,7 +2940,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         ori_win_right = 0 if swa_req_metadata.ori_win_right is None else swa_req_metadata.ori_win_right
 
         compressor_tail_fn = None
-        if self.multistream_dsv4_dsa_overlap and self.compress_ratio > 1:
+        if self._dsv4_overlap_enabled() and self.compress_ratio > 1:
             compressor = self.compressor
             tail_compressor_metadata = layer_metadata.compressor
             assert compressor is not None
@@ -2867,7 +2957,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             assert cache_is_prepared
             q, qr, qr_pertoken_scale = prepared_query
             compressor_overlap_output = None
-        elif self.multistream_dsv4_dsa_overlap:
+        elif self._dsv4_overlap_enabled():
             q, qr, qr_pertoken_scale, compressor_overlap_output = self._mla_prolog_multistream(
                 hidden_states,
                 cos,

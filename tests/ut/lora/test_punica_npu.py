@@ -34,11 +34,13 @@ def _make_wrapper(
     no_lora=False,
     use_torch_ops=False,
     capturing=False,
+    device_type: AscendDeviceType | None = None,
 ) -> PunicaWrapperNPU:
     wrapper = object.__new__(PunicaWrapperNPU)
     wrapper.is_prefill = is_prefill
     wrapper.no_lora = no_lora
     wrapper._use_torch_ops = use_torch_ops
+    wrapper.ascend_device_type = AscendDeviceType.A3 if device_type is None else device_type
     wrapper._in_graph_mode = Mock(return_value=capturing)
     wrapper.bgmv_shrink = Mock()
     wrapper.bgmv_expand = Mock()
@@ -239,8 +241,10 @@ def test_prefill_shrink_and_expand_skip_when_no_lora() -> None:
     weights = torch.ones(2, 8, 4)
     wrapper._apply_shrink(y, x, weights, 1.0)
     wrapper._apply_expand(y, x, weights, 0, 8, True)
+    wrapper.add_lora_embedding(y, x, weights)
     wrapper.sgmv_shrink.assert_not_called()
     wrapper.sgmv_expand_slice.assert_not_called()
+    wrapper.sgmv_expand.assert_not_called()
 
 
 def test_decode_always_invokes_bgmv() -> None:
@@ -533,3 +537,240 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
     b = [torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16)]
     with pytest.raises(RuntimeError, match=rf"wrapper id {wrapper_id} is no longer registered"):
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+@pytest.mark.parametrize(
+    ("act_dtype", "weight_dtype"),
+    [(torch.float32, torch.bfloat16), (torch.float16, torch.bfloat16), (torch.bfloat16, torch.float16)],
+)
+def test_dtype_guard_aligns_shrink_expand_embedding_and_logits(
+    is_prefill: bool, act_dtype: torch.dtype, weight_dtype: torch.dtype
+) -> None:
+    wrapper = _make_wrapper(is_prefill=is_prefill)
+    seen: list[tuple[torch.dtype, torch.dtype]] = []
+
+    def _shrink(inp, w, out, *a, **k) -> None:
+        assert inp.dtype == w.dtype and out.dtype == torch.float32
+        seen.append((inp.dtype, w.dtype))
+        out.fill_(2.0)
+
+    def _expand(inp, w, out, *a, **k) -> None:
+        assert inp.dtype == torch.float32 and out.dtype == w.dtype
+        seen.append((out.dtype, w.dtype))
+        out += 1.5
+
+    def _expand_s(inp, w, out, *a, **k) -> None:
+        _expand(inp, w, out[:, a[-3] : a[-3] + a[-2]])
+
+    for p in ("sgmv", "bgmv"):
+        setattr(wrapper, f"{p}_shrink", Mock(side_effect=_shrink))
+        setattr(wrapper, f"{p}_expand", Mock(side_effect=_expand))
+        setattr(wrapper, f"{p}_expand_slice", Mock(side_effect=_expand_s))
+
+    buf, x, w_a = (
+        torch.zeros(2, 4, dtype=torch.float32),
+        torch.ones(2, 8, dtype=act_dtype),
+        torch.ones(2, 4, 8, dtype=weight_dtype),
+    )
+    wrapper._apply_shrink(buf, x, w_a, 0.5)
+    for add_in in (True, False):
+        y, exp = torch.full((2, 6), 2.0, dtype=act_dtype), torch.full((2, 6), 2.0, dtype=act_dtype)
+        wrapper._apply_expand(y, buf, torch.ones(2, 4, 4, dtype=weight_dtype), 1, 4, add_inputs=add_in)
+        exp[:, 1:5] = 3.5 if add_in else 1.5
+        assert y.dtype == act_dtype and torch.allclose(y, exp)
+
+    for fn, args in (
+        (wrapper.add_lora_embedding, (torch.ones(2, 4, dtype=act_dtype), torch.ones(2, 8, 4, dtype=weight_dtype))),
+        (wrapper.add_lora_logits, (x, w_a, torch.ones(2, 8, 4, dtype=weight_dtype), 0.5)),
+    ):
+        out_y = torch.ones(2, 8, dtype=act_dtype)
+        fn(out_y, *args)
+        torch.testing.assert_close(out_y, torch.full((2, 8), 2.5, dtype=act_dtype))
+    assert seen == [(weight_dtype, weight_dtype)] * 6
+
+
+def _mixed_batch_wrapper(is_prefill: bool) -> PunicaWrapperNPU:
+    wrapper = _make_wrapper(is_prefill=is_prefill)
+    wrapper.__dict__.update(
+        batch_size=3,
+        max_length=2,
+        token_nums=4,
+        indices_len=[4, 4, 3, 3],
+        _seq_start_locs=torch.tensor([0, 2, 3, 4], dtype=torch.int32),
+        _seq_lengths=torch.tensor([2, 1, 1], dtype=torch.int32),
+        _lora_indices_per_batch=torch.tensor([0, -1, 1], dtype=torch.int32),
+        _token_lora_indices=torch.tensor([0, 0, -1, 1], dtype=torch.int64),
+    )
+    return wrapper
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_lora_linear_and_fused_moe_cross_dtype_math(is_prefill: bool) -> None:
+    wrapper = _mixed_batch_wrapper(is_prefill)
+    wrapper.__dict__.update(
+        _single_lora_slot=False,
+        _single_lora_mask=None,
+        _lora_shrink_buffers={},
+        _lora_triton_workspaces={},
+        _max_num_batched_tokens=8,
+    )
+
+    def _checked(fn, idx: int):
+        def _call(*args, **kwargs):
+            assert args[idx].dtype in (torch.half, torch.bfloat16)
+            return fn(*args, **kwargs)
+
+        return _call
+
+    for p in ("bgmv", "sgmv"):
+        setattr(wrapper, f"{p}_shrink", _checked(getattr(torch_ops, f"{p}_shrink"), 0))
+        setattr(wrapper, f"{p}_expand_slice", _checked(getattr(torch_ops, f"{p}_expand_slice"), 2))
+
+    torch.manual_seed(42)
+    x = torch.randn(4, 8, dtype=torch.bfloat16)
+    a, b = torch.randn(2, 1, 4, 8, dtype=torch.bfloat16), torch.randn(2, 1, 6, 4, dtype=torch.bfloat16)
+    y_base = torch.randn(4, 6, dtype=torch.float32)
+    y, y_ref = y_base.clone(), y_base.clone()
+    wrapper._lora_linear_kernel(y, x, (a,), (b,), 0.5, (6,))
+    for row, slot in enumerate(wrapper._token_lora_indices.tolist()):
+        if slot >= 0:
+            y_ref[row] += (((x[row].float() @ a[slot, 0].float().T) * 0.5) @ b[slot, 0].float().T).bfloat16().float()
+    assert y.dtype == torch.float32
+    torch.testing.assert_close(y, y_ref, atol=2e-2, rtol=2e-2)
+
+    if not is_prefill:
+        am, bm = torch.randn(2, 2, 4, 4, dtype=torch.bfloat16), torch.randn(2, 2, 6, 4, dtype=torch.bfloat16)
+        xm, ym_base = torch.randn(4, 4, dtype=torch.float16), torch.randn(4, 6, dtype=torch.float16)
+        ym, eids, mp = ym_base.clone(), torch.tensor([0, 1, 0, 1]), torch.tensor([0, 1, -1, 0])
+        wrapper.add_lora_fused_moe(
+            ym, xm, (am,), (bm,), expert_ids=eids, adapter_enabled=torch.tensor([1, 1]), token_lora_mapping=mp
+        )
+        ym_ref = ym_base.float()
+        for r in range(4):
+            if mp[r] >= 0:
+                ym_ref[r] += (xm[r].bfloat16().float() @ am[mp[r], eids[r]].float().T) @ bm[mp[r], eids[r]].float().T
+        assert ym.dtype == torch.float16
+        torch.testing.assert_close(ym.float(), ym_ref, atol=2e-2, rtol=2e-2)
+
+
+def test_add_lora_fused_moe_shared_loras_matches_dense_reference() -> None:
+    wrapper = _make_wrapper()
+    wrapper.bgmv_shrink = torch_ops.bgmv_shrink
+    wrapper.bgmv_expand_slice = torch_ops.bgmv_expand_slice
+
+    torch.manual_seed(7)
+    max_loras, num_experts, rank, hidden, inter = 2, 4, 3, 6, 5
+    x = torch.randn(4, hidden, dtype=torch.bfloat16)
+    eids = torch.tensor([0, 2, 3, 1], dtype=torch.long)
+    mapping = torch.tensor([0, 1, -1, 0], dtype=torch.long)
+    enabled = torch.tensor([1, 1], dtype=torch.bool)
+
+    def _check_projection(inputs, a, b, output, *, shared_a):
+        reference = output.float().clone()
+        wrapper.add_lora_fused_moe(
+            output, inputs, a, b, expert_ids=eids, adapter_enabled=enabled, token_lora_mapping=mapping
+        )
+        for row, slot in enumerate(mapping.tolist()):
+            if slot < 0:
+                continue
+            expert = eids[row].item()
+            a_index, b_index = (0, expert) if shared_a else (expert, 0)
+            for column, left, right in zip(reference[row].chunk(len(a)), a, b, strict=True):
+                column += (inputs[row].float() @ left[slot, a_index].float().T) @ right[slot, b_index].float().T
+        torch.testing.assert_close(output.float(), reference, atol=5e-2, rtol=5e-2)
+
+    # w13 shares A, with two independent output slices. w2 shares B.
+    w13_a = tuple(torch.randn(max_loras, 1, rank, hidden, dtype=torch.bfloat16) for _ in range(2))
+    w13_b = tuple(torch.randn(max_loras, num_experts, inter, rank, dtype=torch.bfloat16) for _ in range(2))
+    _check_projection(x, w13_a, w13_b, torch.randn(4, 2 * inter, dtype=torch.bfloat16), shared_a=True)
+
+    x_w2 = torch.randn(4, inter, dtype=torch.bfloat16)
+    w2_a = (torch.randn(max_loras, num_experts, rank, inter, dtype=torch.bfloat16),)
+    w2_b = (torch.randn(max_loras, 1, hidden, rank, dtype=torch.bfloat16),)
+    y_w2 = torch.randn(4, hidden, dtype=torch.bfloat16)
+    _check_projection(x_w2, w2_a, w2_b, y_w2, shared_a=False)
+
+    # Mismatched expert counts across slices fail fast instead of reading out of bounds.
+    with pytest.raises(AssertionError, match="Unexpected MoE LoRA expert dimension"):
+        wrapper.add_lora_fused_moe(
+            y_w2,
+            x_w2,
+            (torch.ones(max_loras, 2, rank, inter, dtype=torch.bfloat16),),
+            (torch.ones(max_loras, 4, hidden, rank, dtype=torch.bfloat16),),
+            expert_ids=eids,
+            adapter_enabled=enabled,
+            token_lora_mapping=mapping,
+        )
+
+
+@pytest.mark.parametrize("layout", ["single", "packed", "sliced"])
+@pytest.mark.parametrize(
+    ("x_dtype", "inactive_val"),
+    [(torch.bfloat16, 131072.0), (torch.float16, 40000.0)],
+)
+def test_lora_linear_matmul_suppresses_overflowing_inactive_rows(
+    layout: str, x_dtype: torch.dtype, inactive_val: float
+) -> None:
+    wrapper = _make_wrapper()
+    wrapper._single_lora_mask = torch.tensor([[1.0], [0.0], [1.0]], dtype=torch.float16)
+    x = torch.tensor(
+        [[1.0, -0.5, 0.25, 0.5], [inactive_val] * 4, [-0.5, 1.0, 0.5, -0.25]],
+        dtype=x_dtype,
+    )
+    a0 = torch.full((1, 1, 2, 4), 2.0, dtype=torch.float16)
+    a1 = torch.full((1, 1, 2, 4), -1.5, dtype=torch.float16)
+    b0 = torch.full((1, 1, 3, 2), 0.5, dtype=torch.float16)
+    b1 = torch.full((1, 1, 2, 2), 0.25, dtype=torch.float16)
+
+    if layout == "single":
+        y_base = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=x_dtype)
+        y = y_base.clone()
+        wrapper._lora_linear_matmul(y, x, (a0,), (b0,), 0.5, (3,), None, None, True)
+        expected_delta = ((x.to(torch.float16) @ a0[0, 0].T) * 0.5) @ b0[0, 0].T
+    else:
+        y_base = torch.arange(15, dtype=x_dtype).reshape(3, 5) + 1.0
+        y = y_base.clone()
+        packed_a = torch.cat((a0, a1), dim=2) if layout == "packed" else None
+        packed_b = None
+        if layout == "packed":
+            packed_b = torch.zeros(1, 1, 4, 5, dtype=torch.float16)
+            packed_b[0, 0, :2, :3] = b0[0, 0].T
+            packed_b[0, 0, 2:, 3:] = b1[0, 0].T
+        wrapper._lora_linear_matmul(y, x, (a0, a1), (b0, b1), 0.5, (3, 2), packed_a, packed_b, True)
+        d0 = ((x.to(torch.float16) @ a0[0, 0].T) * 0.5) @ b0[0, 0].T
+        d1 = ((x.to(torch.float16) @ a1[0, 0].T) * 0.5) @ b1[0, 0].T
+        expected_delta = torch.cat((d0, d1), dim=1)
+
+    assert not torch.isnan(y).any() and not torch.isinf(y).any()
+    torch.testing.assert_close(y[1], y_base[1], atol=0.0, rtol=0.0)
+    for active_row in (0, 2):
+        torch.testing.assert_close(y[active_row], y_base[active_row] + expected_delta[active_row].to(x_dtype))
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_expand_dtype_guard_overwrite_preserves_inactive_rows_and_neighbors(is_prefill: bool) -> None:
+    wrapper = _mixed_batch_wrapper(is_prefill)
+    wrapper.bgmv_expand = torch_ops.bgmv_expand
+    wrapper.sgmv_expand = torch_ops.sgmv_expand
+    wrapper.bgmv_expand_slice = torch_ops.bgmv_expand_slice
+    wrapper.sgmv_expand_slice = torch_ops.sgmv_expand_slice
+
+    torch.manual_seed(11)
+    x = torch.randn(4, 3, dtype=torch.float32)
+    w_b = torch.randn(2, 1, 4, 3, dtype=torch.bfloat16)
+    y_sentinel = torch.full((4, 8), 3.5, dtype=torch.float32)
+    y = y_sentinel.clone()
+    wrapper._apply_expand(y, x, w_b, y_offset=2, y_slice_size=4, add_inputs=False)
+
+    # Inactive row 2 and neighboring columns [0:2], [6:8] must keep exact sentinels.
+    torch.testing.assert_close(y[:, :2], y_sentinel[:, :2], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(y[:, 6:], y_sentinel[:, 6:], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(y[2], y_sentinel[2], atol=0.0, rtol=0.0)
+    for row, slot in ((0, 0), (1, 0), (3, 1)):
+        ref = (x[row].bfloat16().float() @ w_b[slot, 0].float().T).bfloat16().float()
+        torch.testing.assert_close(y[row, 2:6], ref, atol=2e-2, rtol=2e-2)
+
+    y_emb = torch.full((4, 4), 2.25, dtype=torch.float32)
+    wrapper.add_lora_embedding(y_emb, x, w_b, add_inputs=False)
+    torch.testing.assert_close(y_emb[2], torch.full((4,), 2.25, dtype=torch.float32), atol=0.0, rtol=0.0)
