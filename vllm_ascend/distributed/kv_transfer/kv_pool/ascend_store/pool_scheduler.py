@@ -357,7 +357,6 @@ class BaseKVPoolScheduler(ABC):
             can_load=process_hit_without_alloc,
             kvpool_store_skip_tokens=store_skip_tokens,
             tail_key_boundaries=lookup_result.tail_key_boundaries,
-            scheduler_block_keys=getattr(lookup_result, "scheduler_block_keys", ()),
         )
         logger.debug(
             "KV pool load spec created req=%s vllm_cached=%d kvpool_cached=%d "

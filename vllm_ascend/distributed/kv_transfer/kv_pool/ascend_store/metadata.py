@@ -92,8 +92,6 @@ class TailKeyBoundary(NamedTuple):
 class StoreLookupResult:
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
-    # Each row is a shard's contiguous hit prefix. Never forward native client sessions.
-    scheduler_block_keys: tuple[tuple[str, ...], ...] = ()
 
 
 class BoundaryPut(NamedTuple):
@@ -133,8 +131,6 @@ class LoadSpec:
     layerwise_previous_step: bool = False
     # Append protocol extensions to preserve legacy positional construction.
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
-    # Each row is a shard's contiguous hit prefix. Never forward native client sessions.
-    scheduler_block_keys: tuple[tuple[str, ...], ...] = ()
 
     @property
     def pool_hit_tokens(self) -> int:

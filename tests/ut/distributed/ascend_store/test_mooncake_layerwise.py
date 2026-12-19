@@ -495,26 +495,6 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         self.assertIsNone(request.transfer.load_last_block_key)
         self.assertEqual(slots[-1], ("model@r1_lastblock@0", 11, 1))
 
-    def test_local_prefix_and_mismatching_shard_preserve_worker_sessions(self):
-        for mismatch in (True, False):
-            worker = self._make_worker()
-            keys = tuple(worker._make_layerwise_full_key(0, h) for h in ("a", "b", "c"))
-            other = ("other0", "other1", "other2")
-            columns = (other, keys[:1]) if mismatch else (other, keys)
-            req = ReqMeta(
-                "r",
-                block_ids=[11, 12, 13],
-                block_hashes=["a", "b", "c"],
-                load_spec=LoadSpec(16, 48, True, scheduler_block_keys=columns),
-            )
-            worker.m_store.batch_get_start.return_value = [0, 0]
-            with patch.object(worker, "_make_layerwise_full_key", wraps=worker._make_layerwise_full_key) as make_key:
-                slots = worker._data_plane._prepare_single_get_session(req)
-            self.assertEqual(make_key.call_count, 3 if mismatch else 1)
-            worker._open_layerwise_get_sessions([(req, key, page, slot) for key, page, slot in slots])
-            worker.m_store.batch_get_start.assert_called_once_with(list(keys[1:]))
-            self.assertEqual(req.transfer.load_block_keys, [None, *keys[1:]])
-
 
 class TestLayerwiseSessionTracker(unittest.TestCase):
     def test_commit_promotes_shared_put_key_to_every_request_owner(self):
