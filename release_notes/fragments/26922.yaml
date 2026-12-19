@@ -2,8 +2,8 @@ pr: 26922
 entries:
   - category: performance
     text: >-
-      For long prompts on A3, single-group attention models using AscendStore with
-      Mooncake can reuse full prefix blocks across chunked prefill steps, avoiding
-      repeated reads into unchanged pages. On load-only steps, the next chunk also skips
+      For long prompts on A3, AscendStore with Mooncake avoids reading the same KV
+      prefix again on consecutive prefill chunks when the producer uses one
+      full-attention group. On load-only steps, the next chunk also skips
       PUT requests for complete prefix hits. Set `use_scheduler_lookup=true` on
       the prefill producer to reuse the scheduler's block keys on workers.
