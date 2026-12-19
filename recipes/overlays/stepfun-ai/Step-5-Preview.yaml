@@ -564,6 +564,7 @@ guide_sections:
     For the [multi-node PD deployment](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Step-5-Preview.html), run this command in place of the Ascend Router. Set `P_IP` and `D_IP` to the P0 and D0 addresses and `PROXY_PORT` to the client-facing port. The other nodes are headless.
 
     ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host 0.0.0.0 --port "${PROXY_PORT}" \
         --prefill "${P_IP}:7778" --decode "${D_IP}:7778"
     ```

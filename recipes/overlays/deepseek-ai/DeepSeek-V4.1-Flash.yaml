@@ -2228,6 +2228,7 @@ guide_sections:
     ### 950DT with or without a KV cache pool
 
     ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host 0.0.0.0 --port 1999 \
         --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
         --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
@@ -2238,6 +2239,7 @@ guide_sections:
     Run on the Prefill host so the Coordinator can bind to `P_IP`.
 
     ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host "$P_IP" --port 1999 \
         --prefill "${P_IP}:7100,7101,7102,7103" \
         --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107,7108,7109,7110,7111,7112,7113,7114,7115"
@@ -2246,6 +2248,7 @@ guide_sections:
     ### A2 without a KV cache pool
 
     ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host 0.0.0.0 --port 2999 \
         --prefill "${P_IP}:7100,7101" \
         --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
