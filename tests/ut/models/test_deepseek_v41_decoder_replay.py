@@ -820,3 +820,14 @@ def test_capture_inner_cudagraphs_skips_when_the_tail_takes_an_image_token_mask(
 
     manager.assert_not_called()
     assert not hasattr(state.decoder_replay_state, "graphs")
+
+
+def test_trim_threshold_gate_excludes_the_image_token_mask_replay():
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = _gate_state()
+    layers = SimpleNamespace(window=128, trim_threshold=None, image_token_mask_replay=True)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold is None
