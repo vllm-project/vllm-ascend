@@ -674,7 +674,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         if packed_qkvz is not None:
             assert packed_ba is not None
-            # Packed preparation or the fused verify epilogue initializes
+            # Packed preparation or the strided norm kernel initializes
             # graph padding without a standalone zero-fill launch.
             core_attn_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
@@ -766,6 +766,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         norm_scatter_idx: torch.Tensor | None = None,
         norm_scatter_mask: torch.Tensor | None = None,
         packed_verify: bool = False,
+        dense_indices: torch.Tensor | None = None,
     ):
         """
         Core attention computation (called by custom op).
@@ -859,7 +860,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             output_spec = torch.empty_like(mixed_qkv_spec)
             conv_update = (
                 causal_conv1d_update_varlen
-                if packed_verify or attn_metadata.spec_decode_metadata.use_upstream_conv
+                if attn_metadata.spec_decode_metadata.use_upstream_conv
                 else causal_conv1d_update
             )
             output_spec = conv_update(
@@ -868,7 +869,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 conv_weights_T,
                 bias=self.conv1d.bias,
                 activation="silu" if self.activation else None,
-                conv_state_indices=_normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices),
+                conv_state_indices=(
+                    dense_indices
+                    if packed_verify
+                    else _normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices)
+                ),
                 num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
                 query_start_loc=spec_query_start_loc_device,
                 max_query_len=self.num_spec + 1,
@@ -1103,13 +1108,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 verify_kwargs = {"use_tilelang": use_tilelang}
                 if packed_verify:
                     verify = triton_gdn_verify
-                    verify_out = core_attn_out.unsqueeze(0)
-                    verify_kwargs = {
-                        "z": z[:num_actual_tokens],
-                        "norm_weight": self.norm.weight,
-                        "norm_eps": self.norm.eps,
-                        "activation": self.norm.activation,
-                    }
+                    verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
+                    verify_kwargs = {}
                 core_attn_out_spec = verify(
                     self.A_log,
                     a_spec,
@@ -1522,6 +1522,9 @@ def _can_use_packed_verify(layer, metadata, qkvz, ba, out):
     width = (2 * layer.key_dim + layer.value_dim) // layer.tp_size
     return (
         0 < metadata.num_actual_tokens <= tokens
+        and width in (4096, 8192)
+        and heads in (16, 32)
+        and layer.head_v_dim == 128
         and qkvz.dtype == out.dtype == torch.bfloat16
         and supports_gdn_prepare(qkvz, ba, width, heads, layer.head_v_dim)
         and out.shape == (tokens, heads, layer.head_v_dim)
@@ -1547,11 +1550,14 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     if getattr(layer, "use_packed_verify", False):
         metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
         if _can_use_packed_verify(layer, metadata, mixed_qkvz, mixed_ba, core_attn_out):
-            # Keep the original token strides for all three consumers.
-            qkv = mixed_qkvz[:, :qkv_width]
-            z = mixed_qkvz[:, qkv_width:].view_as(core_attn_out)
+            from vllm_ascend.ops.triton.gdn.packed_conv import norm_out, prepare_conv
+
+            conv = metadata.spec_decode_metadata.spec_causal_conv1d
+            qkv, indices = prepare_conv(mixed_qkvz, qkv_width, conv.cache_indices)
             b, a = mixed_ba.chunk(2, dim=-1)
-            layer._forward_core(qkv, b, a, core_attn_out, z=z, packed_verify=True)
+            value = torch.empty_like(core_attn_out)
+            layer._forward_core(qkv, b, a, value, dense_indices=indices, packed_verify=True)
+            norm_out(value, mixed_qkvz[:, qkv_width:], layer.norm, core_attn_out, conv.query_start_loc[-1:])
             return
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
         mixed_qkvz,

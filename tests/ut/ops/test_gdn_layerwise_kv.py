@@ -458,7 +458,7 @@ def test_packed_custom_op_keeps_prepare_outputs_inside_boundary():
 
 
 @pytest.mark.parametrize("tp", [1, 2])
-def test_packed_verify_keeps_qkvz_and_ba_views(tp):
+def test_packed_verify_prepares_native_conv_and_keeps_ba_views(tp):
     heads = 32 // tp
     tokens = 8
     qkvz = torch.randn(tokens, 12288 // tp, dtype=torch.bfloat16)
@@ -477,21 +477,27 @@ def test_packed_verify_keeps_qkvz_and_ba_views(tp):
         _forward_core=Mock(),
     )
     meta = SimpleNamespace(num_spec_decodes=2, num_prefills=0, num_decodes=0, num_actual_tokens=6)
+    conv = SimpleNamespace(cache_indices=torch.arange(8).view(2, 4), query_start_loc=torch.tensor([0, 4, 6]))
+    meta.spec_decode_metadata = SimpleNamespace(spec_causal_conv1d=conv)
+    dense = conv.cache_indices[:, 0].contiguous()
+    packed = qkvz[:, : 8192 // tp].contiguous()
     context = SimpleNamespace(no_compile_layers={"gdn": layer}, attn_metadata={"gdn": meta})
     with (
         patch("vllm_ascend.attention.gdn.get_forward_context", return_value=context),
-        patch("vllm_ascend.attention.gdn.fused_gdn_prepare", side_effect=AssertionError("unexpected copy")),
+        patch("vllm_ascend.ops.triton.gdn.packed_conv.prepare_conv", return_value=(packed, dense)) as prep,
+        patch("vllm_ascend.ops.triton.gdn.packed_conv.norm_out") as norm,
     ):
         qwen_gdn_packed_attention_core_norm_with_output(qkvz, ba, out, "gdn", False)
     call = layer._forward_core.call_args
     qkv, b, a, destination = call.args
-    assert destination is out and call.kwargs["packed_verify"]
-    for view, expected in (
-        (qkv, qkvz[:, : 8192 // tp]),
-        (call.kwargs["z"], qkvz[:, 8192 // tp :].view_as(out)),
-        (b, ba[:, :heads]),
-        (a, ba[:, heads:]),
-    ):
+    prep.assert_called_once_with(qkvz, 8192 // tp, conv.cache_indices)
+    assert destination is not out and call.kwargs["packed_verify"]
+    assert qkv is packed and call.kwargs["dense_indices"] is dense
+    norm.assert_called_once()
+    x, z, module, result, end = norm.call_args.args
+    assert x is destination and result is out and module is layer.norm
+    assert end.item() == 6
+    for view, expected in ((z, qkvz[:, 8192 // tp :]), (b, ba[:, :heads]), (a, ba[:, heads:])):
         assert view.data_ptr() == expected.data_ptr()
         assert view.stride() == expected.stride()
         assert view.shape == expected.shape
