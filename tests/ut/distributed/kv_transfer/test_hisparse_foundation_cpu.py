@@ -567,7 +567,7 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
         owner.leader = leader
         if overlap:
             leader.is_group_leader = True
-            sfa_hisparse.AscendHiSparseCacheHandle(NS(runtime=leader))
+            sfa_hisparse.AscendHiSparseCacheHandle(hisparse_runtime.HiSparseCacheHandle(leader))
         if prepare_workspaces is not None:
             prepare_workspaces([leader, leader])
             pending = leader._ascend_profiled_cache_ops
@@ -1187,36 +1187,69 @@ def test_c8_overlap_checks_native_support_before_resolving(monkeypatch):
     assert not available()
 
 
-def test_c8_overlap_prepares_whole_group_before_resolving(monkeypatch):
-    def layer(address):
-        ops = NS(
-            overlap_host_cache=None,
-            host_mapping=NS(address_of=lambda host: address),
-            attention_capacity=128,
-            workspace=NS(max_topk=128),
+@pytest.mark.parametrize("failure", ["mapping", "draft", "capacity", "unexpected"])
+def test_c8_overlap_binds_host_views_with_cache_ops(monkeypatch, c8_workspace, failure):
+    from vllm_ascend.hisparse import backend as backend_module
+
+    backend = AscendHiSparseBackend()
+    workspace = NS(max_topk=128)
+    monkeypatch.setattr(backend_module, "_allocate_resolver_workspace", lambda runtime: workspace)
+    group = NS(shared_topk=NS(physical_topk_indices=torch.empty((4, 128), dtype=torch.int32)))
+    calls = []
+
+    def layer(leader):
+        hot = torch.empty((1, 128, C8_ROW_BYTES), dtype=torch.int8)
+        runtime = NS(
+            index_group=group,
+            is_group_leader=leader,
+            max_swap_rows=4,
+            device=hot.device,
+            kv_dtype=hot.dtype,
+            hot=NS(cache=hot, attention_cache=hot, block_size=128),
         )
-        return NS(
-            draft_layer=False,
-            runtime=NS(cache_ops=ops, is_group_leader=address == 1, host_cache=torch.ones(1, 2), index_group=NS()),
-        )
+        cache = hisparse_runtime.HiSparseCacheHandle(runtime)
+        sfa_hisparse.AscendHiSparseCacheHandle(cache)
+        return cache
 
     def alias(host, address):
-        if address == 2:
+        calls.append(address)
+        if address == 2 and failure == "mapping":
             raise RuntimeError("HiSparse requires a registered contiguous host cache and its mapped device address")
+        if address == 2 and failure == "unexpected":
+            raise RuntimeError("device error")
         return host
 
+    def bind(cache, address):
+        runtime = cache.runtime
+        runtime.host_cache = torch.empty((128, C8_ROW_BYTES), dtype=torch.int8)
+        runtime.registered_host_pool = NS(_hisparse_registration=NS(address_of=lambda host: address))
+        runtime.cache_ops = backend.create_cache_ops(runtime)
+        return runtime.cache_ops
+
     monkeypatch.setattr(torch.ops, "_C_ascend", NS(hisparse_mapped_host_view=alias))
-    leader = layer(1)
-    leader.index_group_caches = [leader, layer(2)]
-    handle = sfa_hisparse.AscendHiSparseCacheHandle(leader)
-    assert not handle.prepare_group()
-    assert leader.runtime.cache_ops.overlap_host_cache is None
-    follower = leader.index_group_caches[1] = layer(3)
-    follower.draft_layer = True
-    assert not handle.prepare_group()
+    leader, follower = layer(True), layer(False)
+    group.leader, group.followers = leader.runtime, [follower.runtime]
+    follower.draft_layer = failure == "draft"
+    workspace.max_topk = 256 if failure == "capacity" else 128
+    first = bind(leader, 1)
+    if failure == "unexpected":
+        with pytest.raises(RuntimeError, match="device error"):
+            bind(follower, 2)
+        return
+    bind(follower, 2)
+    assert first.overlap_host_cache is None
+    assert calls == {"capacity": [], "draft": [1], "mapping": [1, 2]}[failure]
+
+    # Rebinding creates fresh aliases and restores eligibility for the whole group.
+    calls.clear()
     follower.draft_layer = False
-    assert handle.prepare_group()
-    assert all(member.runtime.cache_ops.overlap_host_cache is not None for member in leader.index_group_caches)
+    workspace.max_topk = 128
+    rebound = [bind(leader, 3), bind(follower, 4)]
+    assert calls == [3, 4]
+    assert first.overlap_host_cache is None
+    for cache, ops in zip((leader, follower), rebound):
+        assert ops.overlap_host_cache.shape == (128, 1, C8_ROW_BYTES)
+        assert ops.overlap_host_cache.data_ptr() == cache.runtime.host_cache.data_ptr()
 
 
 def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
@@ -1267,7 +1300,7 @@ def test_c8_overlap_shares_only_immutable_follower_plan(c8_workspace):
             device=torch.device("cpu"),
             cache_ops=NS(overlap_host_cache=object()),
         )
-        return sfa_hisparse.AscendHiSparseCacheHandle(NS(runtime=runtime))
+        return sfa_hisparse.AscendHiSparseCacheHandle(hisparse_runtime.HiSparseCacheHandle(runtime))
 
     first, other_rows, other_topk = follower(), follower(5), follower(topk=256)
     lock_workspace()
@@ -1286,43 +1319,20 @@ def test_c8_overlap_shares_only_immutable_follower_plan(c8_workspace):
         first.all_hit_inputs(5)
 
 
-def test_c8_overlap_prefetch_stream(monkeypatch):
-    warmup = capture = 7
-    waits = []
+def test_c8_overlap_prefetch_stream(monkeypatch, c8_workspace):
+    from vllm.v1.worker.workspace import lock_workspace
 
-    def stream(index, device=0):
-        return NS(device_index=device, stream_id=index, wait_stream=lambda other: waits.append(other.stream_id))
-
-    # Different Python wrappers may represent the same accelerator stream.
-    original = stream(7)
-    group = NS(copy_stream=original)
-    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
-    impl.index_group = NS(side_stream=original, prefill_stream=stream(9))
-    impl.hisparse_cache = NS(runtime=NS(index_group=group))
-    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream(warmup))
-    monkeypatch.setattr(sfa_hisparse, "current_stream", lambda: stream(capture))
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
-    impl._prepare_prefetch_stream()
-    assert group.copy_stream is original
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
-    impl._prepare_prefetch_stream()
-    impl._prepare_prefetch_stream()
-    assert group.copy_stream.stream_id == 9
-    assert waits == [7]
-
-    warmup = capture = 9
-    impl._prepare_prefetch_stream()
-    assert group.copy_stream is original
-    assert waits == [7, 9]
-    warmup, capture = 7, 9
-    impl._prepare_prefetch_stream()
-    assert group.copy_stream is original
-    capture = 7
-    for spare in (stream(9, 1), None):
-        impl.index_group.prefill_stream = spare
-        impl._prepare_prefetch_stream()
-        assert group.copy_stream is original
-        assert waits == [7, 9]
+    device = torch.device("cpu")
+    # Different wrappers can refer to the same underlying stream.
+    monkeypatch.setattr(torch.npu, "default_stream", lambda device: NS(stream_id=0), raising=False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: NS(stream_id=7))
+    monkeypatch.setattr(sfa_hisparse, "current_stream", lambda: NS(stream_id=8))
+    streams = iter(NS(stream_id=i) for i in (0, 7, 8, 9))
+    monkeypatch.setattr(torch, "Stream", lambda device: next(streams))
+    stream = sfa_hisparse._get_prefetch_stream(device)
+    assert stream.stream_id == 9
+    lock_workspace()
+    assert sfa_hisparse._get_prefetch_stream(device) is stream
 
 
 @pytest.mark.parametrize("short_cache", [False, True], ids=["fused", "insufficient-cache"])
@@ -1399,8 +1409,7 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(
         runtime.max_union_rows = k
         runtime.cache_ops = NS(
             workspace=NS(first_refs=torch.empty(rows * (k + 8), dtype=torch.int32), max_topk=k),
-            overlap_host_cache=None,
-            host_mapping=NS(address_of=lambda host: 1),
+            overlap_host_cache=None if short_cache else runtime.host_cache.unsqueeze(1),
             hisparse_resolve_residency=resolve,
             hisparse_gather_compact=gather,
             attention_capacity=k - 1 if short_cache else k,
@@ -1413,10 +1422,10 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(
         cache = hisparse_runtime.HiSparseCacheHandle(runtime)
         cache.view, cache.block_table = runtime.hot, block_table
         cache.prefetch_decode_group = True
-        if hasattr(cache, "resolve_residency"):
-            runtime.hot_buffer_stride = k
-        else:
+        if vllm_version_is("0.35.0"):
             runtime.region_stride = k
+        else:
+            runtime.hot_buffer_stride = k
         return sfa_hisparse.AscendHiSparseCacheHandle(cache)
 
     handles = [layer(i) for i in range(4)]
@@ -1459,7 +1468,7 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(
 
     monkeypatch.setattr(sfa_hisparse, "prepare_pcp_query_states", lambda *args: None)
     monkeypatch.setattr(sfa_hisparse.AscendSFAImpl, "forward", forward)
-    monkeypatch.setattr(torch.ops, "_C_ascend", NS(hisparse_mapped_host_view=lambda host, address: host))
+    monkeypatch.setattr(torch.ops, "_C_ascend", NS())
     impl._c8_physical_attention = attention
     for step in range(2):
         waits.clear()
@@ -1472,10 +1481,10 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(
         block_table = torch.tensor([[step]], dtype=torch.int32)
         for handle in handles:
             cache = handle.cache
-            if hasattr(cache, "resolve_residency"):
-                cache.host_block_table = block_table
-            else:
+            if vllm_version_is("0.35.0"):
                 cache.source_block_table = block_table
+            else:
+                cache.host_block_table = block_table
             cache.runtime.begin_forward()
         logical = torch.full((rows, k), step, dtype=torch.int32)
         impl.index_group.logical_topk_indices = logical
@@ -1489,6 +1498,7 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(
                 assert waits and waits[-1] is runtime._layer_ready_event
                 assert runtime.hot.cache[0] == 10 * index + step + 1
             assert not runtime._swap_staged
+        assert group.copy_stream is stream
         assert resolutions == [not short_cache] * (step + 1)
         assert launches == ([] if short_cache else [0, 1, 2, 3])
         assert ready == ([0, 1, 2, 3] if short_cache else [])
@@ -1519,14 +1529,14 @@ def test_c8_overlap_routes_mixed_decode_prefix_then_pure_decode(prefill_mask_bui
         runtime=NS(
             is_group_leader=True,
             index_group=NS(followers=[]),
-            cache_ops=NS(attention_lengths=(torch.arange(9, dtype=torch.int32), key_length)),
+            cache_ops=NS(overlap_host_cache=host, attention_lengths=(torch.arange(9, dtype=torch.int32), key_length)),
         ),
         prefetch_decode_group=False,
         dummy_batch=False,
         draft_layer=False,
     )
 
-    def swap_in(request_ids, selected_topk, block_size, valid_rows, *, prefetch_followers):
+    def resolve_residency(request_ids, selected_topk, block_size, valid_rows, *, prefetch_followers):
         assert not prefetch_followers
         assert request_ids.tolist() == [0]
         assert selected_topk.tolist() == [[0]]
@@ -1547,7 +1557,7 @@ def test_c8_overlap_routes_mixed_decode_prefix_then_pure_decode(prefill_mask_bui
         return query + 200
 
     impl.index_group._ascend_c8_enabled = True
-    impl.ascend_hisparse_cache_handle = NS(swap_in=swap_in, prepare_group=lambda: True)
+    impl.ascend_hisparse_cache_handle = NS(resolve_residency=resolve_residency)
     impl._c8_length_workspace = lambda: None
     impl.use_pcp = False
     impl.qk_rope_head_dim = 64
@@ -1582,8 +1592,8 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     impl.use_pcp = False
     impl._c8_length_workspace = lambda: None
     impl.qk_rope_head_dim = impl.index_group_index = 0
-    impl.ascend_hisparse_cache_handle = NS(prepare_group=lambda: True)
-    cache = NS(draft_layer=False)
+    impl.ascend_hisparse_cache_handle = object()
+    cache = NS(draft_layer=False, runtime=NS(cache_ops=NS(overlap_host_cache=object())))
     impl.hisparse_cache = cache
 
     def prepare(index, meta):
@@ -1596,6 +1606,9 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     mixed = prefill_mask_builder([0, 1, 5], 8, num_decodes=1)
     verify_prefix = prefill_mask_builder([0, 4, 9], 9, num_decodes=1)
     pure.prefetch = mixed.prefetch = verify_prefix.prefetch = True
+    cache.runtime.cache_ops.overlap_host_cache = None
+    assert not impl.forward("leader", None, None, pure)
+    cache.runtime.cache_ops.overlap_host_cache = object()
     assert impl.forward("leader", None, None, pure)
     assert not impl.forward("leader", None, None, mixed)
     pure.prefetch = False

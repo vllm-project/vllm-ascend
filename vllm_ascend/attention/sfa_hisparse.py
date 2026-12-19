@@ -227,6 +227,23 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
         return metadata
 
 
+def _get_prefetch_stream(device: torch.device) -> torch.Stream:
+    def allocate():
+        # The NPU stream pool can return a new wrapper for a busy stream.
+        busy = {
+            torch.npu.default_stream(device).stream_id,
+            torch.accelerator.current_stream().stream_id,
+            current_stream().stream_id,
+        }
+        for _ in range(len(busy) + 1):
+            stream = torch.Stream(device=device)
+            if stream.stream_id not in busy:
+                return stream
+        raise RuntimeError("HiSparse could not allocate a separate prefetch stream")
+
+    return current_workspace_manager().get_persistent_resource(("ascend_hisparse_prefetch", device), allocate)
+
+
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
@@ -283,6 +300,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self.index_group._ascend_c8_enabled = False
         if self.index_group._ascend_c8_enabled:
             self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
+            if self.index_group_index == 1:
+                # A group needs a prefetch stream only once it has a follower.
+                runtime = self.hisparse_cache.runtime
+                runtime.index_group.copy_stream = _get_prefetch_stream(runtime.device)
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
@@ -471,7 +492,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 # Core refreshes prefetch_decode_group above. Only the forward
                 # context knows whether a mixed batch is running eagerly.
                 cache = self.hisparse_cache
-                if attn_metadata is None or not self.index_group._ascend_c8_enabled:
+                if (
+                    attn_metadata is None
+                    or not self.index_group._ascend_c8_enabled
+                    or cache.runtime.cache_ops.overlap_host_cache is None
+                ):
                     use_overlap = False
                 elif attn_metadata.c8_overlap_decode:
                     use_overlap = cache.prefetch_decode_group or self.index_group.num_layers == 1
@@ -482,8 +507,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
                         and not cache.draft_layer
                         and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
                     )
-                if use_overlap and not overlap.prepare_group():
-                    self.index_group._ascend_c8_enabled = use_overlap = False
                 self.index_group._ascend_c8_decode = use_overlap
         elif self.index_group_index == 1 and attn_metadata is not None:
             overlap = self.ascend_hisparse_cache_handle
@@ -796,28 +819,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
             query, query_rope, logical_topk, metadata, query_ends, key_lengths, (storage,), table
         )
 
-    def _prepare_prefetch_stream(self) -> None:
-        # A pooled copy stream can alias the stream selected for FULL capture.
-        # Rebind only in warmup, before the group has staged any copies.
-        if torch.npu.is_current_stream_capturing():
-            return
-        group = self.hisparse_cache.runtime.index_group
-        old = group.copy_stream
-        warmup = torch.accelerator.current_stream()
-        capture = current_stream()
-        if old.device_index != warmup.device_index or old.device_index != capture.device_index:
-            return
-        busy = (warmup.stream_id, capture.stream_id)
-        if old.stream_id not in busy:
-            return
-        # Ascend SFA uses staged or resident prefill, leaving Core's prefill
-        # stream available. Keep the original side stream for recapture.
-        for stream in (self.index_group.side_stream, self.index_group.prefill_stream):
-            if stream is not None and stream.device_index == old.device_index and stream.stream_id not in busy:
-                stream.wait_stream(old)
-                group.copy_stream = stream
-                break
-
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -863,11 +864,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 if metadata.num_prefills:
                     valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
                 if prefetch:
-                    if metadata.hisparse_for_capture:
-                        self._prepare_prefetch_stream()
                     # The side stream's resolver wait keeps Gather behind this pack.
                     packed_query = torch.cat((decode_query, decode_rope), dim=-1)
-                physical, plan, host = overlap.swap_in(
+                physical, plan, host = overlap.resolve_residency(
                     request_ids, logical[:num_decode], metadata.block_size, valid_rows, prefetch_followers=prefetch
                 )
                 overlap_inputs = plan, host

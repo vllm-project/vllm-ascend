@@ -3,33 +3,34 @@
 """Publish an Ascend C8 refill plan over a Core-owned HiSparse cache."""
 
 from operator import attrgetter
+from weakref import proxy
 
 import torch
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.hisparse.cache_ops import HOST_PLAN_BITMAP_WORDS
+from vllm_ascend.utils import vllm_version_is
 
 # Select the Core API once, but always read the current cache binding.
-if hasattr(HiSparseCacheHandle, "resolve_residency"):
-    get_residency_resolver = attrgetter("resolve_residency")
-    get_host_block_table = attrgetter("host_block_table")
-    get_hot_stride = attrgetter("hot_buffer_stride")
-else:
+if vllm_version_is("0.35.0"):
     get_residency_resolver = attrgetter("swap_in")
     get_host_block_table = attrgetter("source_block_table")
     get_hot_stride = attrgetter("region_stride")
+else:
+    get_residency_resolver = attrgetter("resolve_residency")
+    get_host_block_table = attrgetter("host_block_table")
+    get_hot_stride = attrgetter("hot_buffer_stride")
 
 
 class AscendHiSparseCacheHandle:
     def __init__(self, cache: HiSparseCacheHandle) -> None:
         self.cache = cache
-        if cache.runtime.is_group_leader:
-            # The runtime group owns scratch and has no reference back to the
-            # MLA routing group. This marker only reserves the bitmap suffix.
-            cache.runtime.index_group._ascend_c8_plan = True
-        else:
-            runtime = cache.runtime
+        runtime = cache.runtime
+        # Core sets draft_layer on the handle immediately before binding the
+        # runtime. Expose it to the backend without owning the handle.
+        runtime._ascend_c8_cache = proxy(cache)
+        if not runtime.is_group_leader:
             rows, topk = runtime.index_group.shared_topk.physical_topk_indices.shape
             device = runtime.device
 
@@ -57,40 +58,13 @@ class AscendHiSparseCacheHandle:
         except AttributeError:
             return False
 
-    def prepare_group(self) -> bool:
-        """Bind all Host aliases before the leader changes residency or queues a follower."""
-        ops = self.cache.runtime.cache_ops
-        if ops.overlap_host_cache is None:
-            # create_cache_ops enforces the same capacity and workspace across the group.
-            if ops.attention_capacity < ops.workspace.max_topk:
-                return False
-            shared = len(self.cache.index_group_caches) > 1
-            try:
-                # Bind the leader last so its alias indicates a complete group binding.
-                for member in reversed(self.cache.index_group_caches):
-                    if shared and member.draft_layer:
-                        return False
-                    runtime = member.runtime
-                    ops = runtime.cache_ops
-                    host = runtime.host_cache.unsqueeze(1)
-                    ops.overlap_host_cache = torch.ops._C_ascend.hisparse_mapped_host_view(
-                        host, ops.host_mapping.address_of(host)
-                    )
-            except (AttributeError, NotImplementedError, ValueError):
-                return False
-            except RuntimeError as exc:
-                if not str(exc).startswith("HiSparse requires a registered contiguous host cache"):
-                    raise
-                return False
-        return True
-
     def all_hit_inputs(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         plan = self._all_hit_plan
         if not 0 < rows <= plan.shape[0]:
             raise ValueError("HiSparse follower rows exceed the all-hit plan capacity")
         return plan[:rows], self.cache.runtime.cache_ops.overlap_host_cache
 
-    def swap_in(
+    def resolve_residency(
         self,
         request_ids: torch.Tensor,
         logical_topk: torch.Tensor,
