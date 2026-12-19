@@ -270,6 +270,13 @@ def make_worker(
     importlib = start_patch(test, f"{module}.importlib")
     importlib.import_module.return_value = MagicMock()
 
+    if use_layerwise:
+        start_patch(
+            test,
+            f"{LayerwiseKVPoolWorker.__module__}.get_ascend_config",
+            return_value=SimpleNamespace(kv_pool_get_merge_layers=1, kv_pool_range_debug=False),
+        )
+
     config = MagicMock()
     config.num_hash_lookahead_tokens = 0
     config.model_config.model = "org/llama-7b"
