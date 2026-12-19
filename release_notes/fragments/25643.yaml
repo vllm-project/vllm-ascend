@@ -1,0 +1,4 @@
+pr: 25643
+entries:
+  - category: bugfix
+    text: Users no longer hit `NameError: name 'PythonMod' is not defined` during graph-capture engine startup on sequence-parallel paths such as A5 GLM-5.3 deployments.
