@@ -8,7 +8,9 @@ reshape (attn_utils._reshape_kv_cache_v2) -> bind (patch_bind_kv_cache).
 
 from types import SimpleNamespace
 
+import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 import vllm_ascend.worker.v2.attn_utils as attn_utils_v2
 from vllm_ascend.core.kv_cache_compat import (
@@ -18,11 +20,15 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.step5 import cache_config, sparse_attention
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
     get_step5_kv_cache_groups,
     get_step5_pool_bytes_per_block,
 )
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
 BLOCK = 128
 MAIN_PAGE = 98304
@@ -75,7 +81,7 @@ def _orig_groups(vllm_config, kv_cache_spec):
     return groups
 
 
-def _plan(num_blocks: int = 3):
+def _plan(num_blocks: int = 3, *, summary_spec=None):
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
             max_model_len=8192,
@@ -92,7 +98,10 @@ def _plan(num_blocks: int = 3):
         additional_config={},
         kv_transfer_config=None,
     )
-    groups = get_step5_kv_cache_groups(vllm_config, _specs(), _orig_groups)
+    specs = _specs()
+    if summary_spec is not None:
+        specs[SUMMARY0] = specs[SUMMARY2] = summary_spec
+    groups = get_step5_kv_cache_groups(vllm_config, specs, _orig_groups)
     config = get_step5_kv_cache_config_from_groups(
         SimpleNamespace(
             cache_config=SimpleNamespace(
@@ -148,6 +157,42 @@ def _reshape(config, raw, monkeypatch):
         {},
         config,
     )
+
+
+@pytest.mark.parametrize("device_type, row_bytes", [(AscendDeviceType.A3, 288), (AscendDeviceType.A5, 256)])
+def test_step5_summary_worker_config_to_binding(monkeypatch, device_type, row_bytes) -> None:
+    profile = get_hardware_profile(device_type)
+    monkeypatch.setattr(sparse_attention, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: profile)
+    target = SimpleNamespace()
+    context: dict[str, sparse_attention.AscendStep5SparseSummaryCacheLayer] = {}
+    layer = sparse_attention.AscendStep5SparseSummaryCacheLayer(
+        prefix=SUMMARY0, target_impl=target, static_forward_context=context
+    )
+    # Collect the real layer config through the worker. A legacy spec-only
+    # override would leave the inherited 256-byte FP8 row on A3.
+    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: context)
+    config = SimpleNamespace(cache_config=SimpleNamespace(block_size=BLOCK, cache_dtype="auto"))
+    collected = attn_utils_v2.get_kv_cache_layer_configs(config)[SUMMARY0]
+    assert collected.manager_cls is FullAttentionManager
+    assert collected.spec.page_size_bytes == (BLOCK // 8) * row_bytes
+    vllm_config, _, plan = _plan(summary_spec=collected.spec)
+    raw = _allocate(plan, vllm_config, monkeypatch)
+    pages = _reshape(plan, raw, monkeypatch)[SUMMARY0]
+    assert pages.shape == (plan.num_blocks, 1, BLOCK // 8, row_bytes)
+    assert pages.stride(0) == collected.spec.page_size_bytes
+    bind_kv_cache_to_layers({SUMMARY0: pages}, context)
+    assert layer.kv_cache is pages
+    assert target.summary_layer_name == SUMMARY0
+    summary = target.summary_cache
+    assert summary.mean.data_ptr() == pages.data_ptr()
+    if device_type == AscendDeviceType.A3:
+        assert summary.mean.dtype == torch.int8
+        assert summary.scale.dtype == torch.float16
+        assert summary.scale.data_ptr() == pages.data_ptr() + 256
+    else:
+        assert summary.mean.dtype == torch.uint8
+        assert not hasattr(summary, "scale")
 
 
 def test_step5_allocation_uses_one_envelope_sized_backing(monkeypatch) -> None:

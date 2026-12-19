@@ -15,11 +15,12 @@ layer.
 
 This module mirrors the upstream layout on Ascend instead:
 
-* one envelope-sized backing: every group's layers start at byte 0, and
-  since all groups draw block ids from one exclusive pool the aliased
-  per-id spans never collide -- the pool cost per block id is the widest
-  group (the envelope), not the sum of per-page-size backings;
-* the sparse summary keeps its real 4 KiB page but shares the DSA
+* FP8 uses one backing sized to the widest group. Each group's layers
+  start at byte zero and follow the group's layer order. For A3 INT8,
+  each page-size class has a separate plane sized for the maximum layer
+  count across groups, including uneven pipeline-parallel splits;
+* the sparse summary keeps its real page (4 KiB FP8 or 4.5 KiB INT8 with
+  scales) but shares the DSA
   layer's group and block ids, like upstream ``Step5SparseSummaryCache``
   ("shares the DSA layer's KV cache group and block IDs, and is prefix
   cached and transferred like any other page"): one id per 128 tokens
@@ -51,6 +52,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 _STEP5_RING_SUFFIX = ".csa_tail_ring"
 _STEP5_SUMMARY_SUFFIX = ".sparse_summary_cache"
@@ -104,14 +106,13 @@ def get_step5_kv_cache_groups(
     Each summary layer then rejoins the group holding its DSA parent layer
     (``<parent>.sparse_summary_cache`` -> ``<parent>``): the merged group
     keeps one spec per layer -- the DSA layers keep their 96 KiB page and
-    the summary layers keep their 4 KiB page -- while sharing one group id
+    the summary layers keep their compact page -- while sharing one group id
     and therefore one block-id chain, which is the upstream
     ``Step5SparseSummaryCache`` contract. The tail ring stays a separate
     ``CircularBufferSpec`` group: its one scratch bucket per request must
-    not share ids with the full-sequence caches. Finally the sliding-window
-    groups are re-balanced toward the widest other group (upstream's
-    block-outermost packer lands on 3 x 24 layers via ``_approximate_gcd``;
-    the layer-outer fallback splits 4 x 18, one window admission too many).
+    not share ids with the full-sequence caches. Sliding-window grouping
+    remains upstream's choice; A3 INT8 page-class planes accommodate different
+    local group widths after pipeline-parallel projection.
     """
     if not is_step5_kv_cache_spec(kv_cache_spec):
         return None
@@ -169,22 +170,48 @@ def _step5_group_width(group: KVCacheGroupSpec) -> int:
     return sum(_padded_page(spec) for _, spec in _layer_specs(group))
 
 
-def _step5_envelope(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
-    """Per-id width of the single aliased backing: the widest group.
+def _step5_backing_layout(
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> tuple[int, dict[int, tuple[int, int]] | None]:
+    """Return bytes per block and the optional A3 INT8 page-class layout.
 
-    Every group draws ids from the one exclusive pool, so each group's
-    per-id span may start at byte 0 of the same backing; an id is owned by
-    at most one group at a time, so the aliased spans never collide. The
-    backing therefore only has to be as wide as the widest group.
+    FP8 uses the widest group and stacks each group's layers in order.
+    For INT8, each page class has a (base, layer pitch) pair.
+    Bases and pitches are per pool block; multiply them by ``num_blocks``
+    for the layer-outer allocation. One group's main layer count can exceed
+    another's after PP projection (e.g. 12 SWA vs 11 DSA layers). Starting
+    summaries immediately after only those 11 DSA layers aliases the 12th
+    SWA layer at a different block stride, so distinct live block IDs may
+    overlap. A shared class boundary prevents this, not just duplicate
+    start addresses. Descending page sizes preserve the original layout
+    when all main groups have the same layer count.
     """
-    return max(_step5_group_width(group) for group in kv_cache_groups)
+    if get_current_hardware_profile().step5_indexer_dtype != "int8":
+        return max(_step5_group_width(group) for group in kv_cache_groups), None
+
+    max_counts: dict[int, int] = {}
+    pitches: dict[int, int] = {}
+    for group in kv_cache_groups:
+        counts: dict[int, int] = {}
+        for _, spec in _layer_specs(group):
+            page = spec.page_size_bytes
+            counts[page] = counts.get(page, 0) + 1
+            pitches[page] = max(pitches.get(page, 0), _padded_page(spec))
+        for page, count in counts.items():
+            max_counts[page] = max(max_counts.get(page, 0), count)
+    layout: dict[int, tuple[int, int]] = {}
+    envelope = 0
+    for page in sorted(max_counts, reverse=True):
+        layout[page] = (envelope, pitches[page])
+        envelope += max_counts[page] * pitches[page]
+    return envelope, layout
 
 
 def get_step5_pool_bytes_per_block(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int:
     """Physical bytes one scheduler block occupies in the aliased backing."""
-    envelope = _step5_envelope(kv_cache_groups)
+    envelope, _ = _step5_backing_layout(kv_cache_groups)
     widths = {_step5_group_width(group) for group in kv_cache_groups}
     logger.debug(
         "Step5 KV pool bytes/block (envelope): %d (group widths %s)",
@@ -198,7 +225,7 @@ def get_step5_max_memory_usage(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int:
-    """Per-request worst-case KV memory under the single aliased backing.
+    """Per-request worst-case KV memory under the shared backing.
 
     Every id a request holds -- in any group -- pins one envelope slot in
     the backing, so the worst case is the sum of the per-group id claims
@@ -208,7 +235,7 @@ def get_step5_max_memory_usage(
     """
     from vllm.utils.math_utils import cdiv
 
-    envelope = _step5_envelope(kv_cache_groups)
+    envelope, _ = _step5_backing_layout(kv_cache_groups)
     total_pages = 0
     for group in kv_cache_groups:
         if getattr(group, "host_resident", False):
@@ -234,10 +261,10 @@ def get_step5_kv_cache_config_from_groups(
 ) -> KVCacheConfig:
     """Describe Core's block count in one envelope-sized aliased backing.
 
-    The envelope is the widest group; Core already used its cost to select
-    ``num_blocks`` and apply any configured override.
+    Core uses the same hardware-specific layout to select ``num_blocks``
+    and apply any configured override.
     """
-    envelope = _step5_envelope(kv_cache_groups)
+    envelope, page_layout = _step5_backing_layout(kv_cache_groups)
 
     page_sizes = {spec.page_size_bytes for group in kv_cache_groups for _, spec in _layer_specs(group)}
     group_widths = [_step5_group_width(group) for group in kv_cache_groups]
@@ -253,9 +280,19 @@ def get_step5_kv_cache_config_from_groups(
     kv_cache_tensors: list[KVCacheTensor] = []
     backing_size = envelope * num_blocks
     for group in kv_cache_groups:
-        byte_offset = 0
+        group_offset = 0
+        class_counts: dict[int, int] = {}
         for layer_name, spec in _layer_specs(group):
-            layer_stride = spec.page_size_bytes * num_blocks
+            page = spec.page_size_bytes
+            layer_stride = page * num_blocks
+            if page_layout is None:
+                byte_offset = group_offset
+                group_offset += layer_stride
+            else:
+                plane_base, layer_pitch = page_layout[page]
+                layer_index = class_counts.get(page, 0)
+                class_counts[page] = layer_index + 1
+                byte_offset = (plane_base + layer_index * layer_pitch) * num_blocks
             if byte_offset + layer_stride > backing_size:
                 raise ValueError(
                     f"Step5 group ({group.layer_names[0]} ..) does not fit the {envelope}-byte envelope backing."
@@ -269,7 +306,6 @@ def get_step5_kv_cache_config_from_groups(
                     offset=byte_offset,
                 )
             )
-            byte_offset += layer_stride
 
     # Upstream's recycled-block zeroer maps one stride per start address;
     # same-page views may share a start (equal strides dedup), but two page
