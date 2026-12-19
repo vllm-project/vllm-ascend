@@ -173,40 +173,55 @@ def test_prepare_layer_for_parallel_weight_load_delegates_to_copy_weight() -> No
     assert torch.equal(layer.weight_scale, full_scales[:, 2:4])
 
 
-@pytest.mark.parametrize("src_dtype", [torch.float8_e8m0fnu, torch.float4_e2m1fn_x2])
-def test_prepare_layer_for_parallel_weight_load_preserves_byte_container_bytes(src_dtype: torch.dtype) -> None:
-    class _LoadLayer(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.input_size = 512
-            self.input_size_per_partition = 256
-            self.output_size = 4
-            self.output_size_per_partition = 4
-            self.weight_scale = torch.nn.Parameter(torch.empty(4, 128, dtype=torch.uint8), requires_grad=False)
-            self.weight_scale.input_dim = 1
-            self.weight_scale.weight_loader = MagicMock(
-                side_effect=AssertionError("direct loading must not call the original TP loader")
-            )
+@pytest.mark.parametrize("shard_dim", [1, 0], ids=["input", "output"])
+@pytest.mark.parametrize("checkpoint", ["full", "outer", "local"])
+@pytest.mark.parametrize("rank", range(4))
+def test_prepare_layer_for_parallel_weight_load_preserves_mxfp4_bytes(
+    shard_dim: int, checkpoint: str, rank: int
+) -> None:
+    # Two outer TP ranks, each split across two weight-switch ranks.
+    config = WeightSwitchConfig(group=object(), world_size=2, rank=rank % 2)
+    partition = WeightLoadPartition(world_size=4, rank=rank)
+    layer = torch.nn.Module()
+    layer.input_size = 512
+    layer.output_size = 64
+    layer.input_size_per_partition = layer.input_size // 2 if shard_dim == 1 else layer.input_size
+    layer.output_size_per_partition = layer.output_size // 2 if shard_dim == 0 else layer.output_size
+    layer.output_partition_sizes = [layer.output_size_per_partition]
 
-    class _LoadMethod(WeightSwitchMixin):
-        supports_weight_switch = True
-        weight_switch_gather_specs = (WeightSwitchGatherSpec("weight_scale", gather_dim=1),)
+    # Each byte holds two FP4 weights or the E8M0 scale for 32 weights.
+    formats = (("weight", torch.float4_e2m1fn_x2, 2), ("weight_scale", torch.float8_e8m0fnu, 32))
+    for name, _, group_size in formats:
+        shape = (layer.output_size_per_partition, layer.input_size_per_partition // group_size)
+        param = torch.nn.Parameter(torch.empty(shape, dtype=torch.uint8), requires_grad=False)
+        param.input_dim = 1
+        param.output_dim = 0
+        param.is_sharded_weight = checkpoint != "full"
+        param.weight_loader = MagicMock(side_effect=AssertionError("unexpected fallback to the TP loader"))
+        layer.register_parameter(name, param)
 
-    layer = _LoadLayer()
-    method = _LoadMethod()
-    config = WeightSwitchConfig(group=object(), world_size=2, rank=1)
-    method.prepare_layer_for_parallel_weight_load(layer, config, WeightLoadPartition(world_size=4, rank=1))
+    method = _TestLinearMethod()
+    if shard_dim == 1:
+        method.prepare_layer_for_parallel_weight_load(layer, config, partition)
+    else:
+        method.prepare_layer_for_parallel_output_weight_load(layer, config, partition)
 
-    # Fill shard rank 1 (columns 64..128 across 4 rows = 256 elements) with all 256
-    # distinct encodings and leave distinct sentinels outside it to check row stride.
-    raw_full = torch.empty(4, 256, dtype=torch.uint8)
-    raw_full[:, :64] = 0x55
-    expected = torch.arange(256, dtype=torch.uint8).reshape(4, 64)
-    raw_full[:, 64:128] = expected
-    raw_full[:, 128:192] = 0xAA
-    raw_full[:, 192:] = 0x33
-    layer.weight_scale.weight_loader(layer.weight_scale, raw_full.view(src_dtype))
-    assert torch.equal(layer.weight_scale, expected)
+    for name, dtype, group_size in formats:
+        shard_shape = [layer.output_size, layer.input_size // group_size]
+        shard_shape[shard_dim] //= partition.world_size
+        # All 256 encodings per shard, with distinct offsets even when a row is exactly 256 bytes.
+        pattern = torch.arange(shard_shape[0] * shard_shape[1]).reshape(shard_shape).to(torch.uint8)
+        shards = [pattern + i for i in range(partition.world_size)]
+        full = torch.cat(shards, dim=shard_dim)
+        if checkpoint == "outer":
+            source = full.chunk(2, dim=shard_dim)[rank // 2]
+        elif checkpoint == "local":
+            source = shards[rank].clone()
+        else:
+            source = full
+        param = getattr(layer, name)
+        param.weight_loader(param, source.view(dtype))
+        assert torch.equal(param, shards[rank])
 
 
 def test_parallel_projection_prepares_pcp_load_shard_before_runtime_switching() -> None:
