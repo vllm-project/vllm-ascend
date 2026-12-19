@@ -284,6 +284,7 @@ presets:
     variants: [ascend_w4a8, ascend_w4a8_1214]
     default: true
     data_parallel_lb: internal
+    remove_env: [PYTHONUNBUFFERED, NCCL_SOCKET_IFNAME]
     select:
       frontend: python
       nodes: 2
