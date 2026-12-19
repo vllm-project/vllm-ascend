@@ -5,7 +5,7 @@ from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
 from math import prod
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 import numpy as np
 import torch
@@ -397,6 +397,34 @@ def is_pcp_enabled(vllm_config: VllmConfig | None = None) -> bool:
     return vllm_config.parallel_config.prefill_context_parallel_size > 1 and not is_replicated_draft_model_tag()
 
 
+class MetadataFinalizer(Protocol):
+    def finalize(self) -> None: ...
+
+
+_FinalizerT = TypeVar("_FinalizerT", bound=MetadataFinalizer)
+
+
+class StepMetadataFinalizers:
+    """Share deferred work across groups for one build_attn_metadata call."""
+
+    def __init__(self) -> None:
+        self._pending: dict[type[MetadataFinalizer], MetadataFinalizer] | None = {}
+
+    def get_or_create(self, cls: type[_FinalizerT]) -> _FinalizerT | None:
+        # A caller may reuse common metadata after its runner step has ended.
+        if self._pending is None:
+            return None
+        if cls not in self._pending:
+            self._pending[cls] = cls()
+        return cast(_FinalizerT, self._pending[cls])
+
+    def finalize(self) -> None:
+        pending, self._pending = self._pending, None
+        if pending:
+            for task in pending.values():
+                task.finalize()
+
+
 @dataclass
 class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     """
@@ -471,6 +499,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
+    step_finalizers: StepMetadataFinalizers | None = None
+    # Live token count for this query layout when the caller provides it.
+    num_mapped_tokens: int | None = None
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
