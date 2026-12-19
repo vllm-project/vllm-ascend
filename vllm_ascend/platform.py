@@ -900,6 +900,7 @@ class NPUPlatform(Platform):
         cls._validate_indexer_pp_config(vllm_config)
 
         _validate_target_dcp_config(vllm_config)
+        _validate_draft_early_exit_config(vllm_config)
         _validate_adaptive_verification_config(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
@@ -2762,6 +2763,15 @@ def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
             "Watermarking with probabilistic speculative decoding is not supported on NPU. "
             "Remove --watermark-config or disable speculative decoding."
         )
+
+
+def _validate_draft_early_exit_config(vllm_config: VllmConfig) -> None:
+    spec = vllm_config.speculative_config
+    if spec is None or vllm_version_is("0.35.0"):
+        return
+
+    if spec.draft_early_exit:
+        raise ValueError("draft_early_exit requires CUDA graph WHILE nodes and is not supported on Ascend.")
 
 
 def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:

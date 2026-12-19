@@ -1183,6 +1183,17 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
     )
 
     assert allocations == [backing_size]
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.kv_cache_interface import KVCacheViews
+
+        assert isinstance(caches, KVCacheViews)
+        assert caches.kernel_block_sizes[:2] == (8, 8)
+        (base,) = caches.memory.base_tensors
+        assert caches.memory.registration_tensors[0][0] is base
+        assert base.nbytes == backing_size
+        for name, (view,) in caches.items():
+            (span,) = caches.memory.layer_spans[name]
+            assert caches.memory.address(span) == view.data_ptr()
     cache_views: dict[str, torch.Tensor] = {}
     for layer_name, views in caches.items():
         assert isinstance(views, tuple) and len(views) == 1
