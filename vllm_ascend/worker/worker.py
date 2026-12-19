@@ -264,10 +264,6 @@ class NPUWorker(GPUWorker):
 
         adapt_patch()
 
-        from vllm_ascend.patch.worker.patch_kda_recoverssm import patch_kda_recoverssm
-
-        patch_kda_recoverssm(vllm_config)
-
         # Register ops when worker init.
         from vllm_ascend import ops
 
@@ -548,6 +544,18 @@ class NPUWorker(GPUWorker):
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
+        # TODO: remove this local preflight when the pinned vLLM includes
+        # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
+        # lifecycle). This vLLM does not call validate_weight_reload() from
+        # start_reload()/_start_weight_update(), so the worker runs it here before
+        # the engine starts the update.
+        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+
+        model = self.get_draft_model() if is_draft else self.get_model()
+        if model is not None:
+            for module in model.modules():
+                if isinstance(module, WeightReloadValidator):
+                    module.validate_weight_reload()
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:

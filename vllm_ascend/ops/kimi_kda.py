@@ -10,7 +10,7 @@ from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.distributed import divide, get_pcp_group
+from vllm.distributed import divide
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -299,8 +299,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             and self.head_dim == 128
             and self.local_num_heads == 12
         )
-        self.pcp_group = get_pcp_group() if self.pcp_size > 1 else None
-        self.pcp_rank = self.pcp_group.rank_in_group if self.pcp_group is not None else 0
         if self.pcp_size > 1:
             self._init_pcp_projections(vllm_config, prefix)
         if self.recoverssm_records is not None:
@@ -312,6 +310,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.conv1d.weight.device,
+                # BF16 can round near-unit decay to one before replaying accepted tokens.
+                verify_dtype=torch.float32,
             )
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None

@@ -1782,6 +1782,28 @@ class TestNPUWorkerWeightUpdate(TestBase):
         self.assertTrue(worker._weight_update_active)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_start_weight_update_validates_nested_model_before_dispatch(self, mock_get_ascend_config):
+        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+
+        class UnsupportedReload(torch.nn.Module, WeightReloadValidator):
+            def validate_weight_reload(self) -> None:
+                raise NotImplementedError("unsupported weight reload")
+
+        mock_get_ascend_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        model = torch.nn.Sequential(UnsupportedReload())
+        worker.model_runner.model = model
+        worker.model_runner.get_model.return_value = model
+
+        with self.assertRaisesRegex(NotImplementedError, "unsupported weight reload"):
+            worker.start_weight_update()
+
+        engine.start_weight_update.assert_not_called()
+        self.assertFalse(worker._weight_update_active)
+        self.assertFalse(worker._incomplete_weight_updates)
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_rejects_reentry(self, mock_get_ascend_config):
         mock_get_ascend_config.return_value.weight_nz_mode = 0
         engine = MagicMock()

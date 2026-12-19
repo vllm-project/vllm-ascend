@@ -14,10 +14,9 @@ from vllm.distributed import get_tp_group
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import mxfp4_index_score
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
-from vllm_ascend.ops.triton.msa.msa_m3_index_topk import _decode_index_postprocess_sorted
+from vllm_ascend.ops.triton.msa.msa_m3_index_topk import merge_index_pages
 from vllm_ascend.ops.triton.sharded_indexer import (
     build_local_key_lengths,
-    merge_packed_candidates,
     pack_local_candidates,
 )
 
@@ -746,30 +745,26 @@ def minimax_m3_index_decode_sharded(
     )
 
     heads, tokens, _ = columns.shape
-    local_ids = torch.where(columns < local_page_limits[None, :, None], columns, -1)
-    if init_blocks:
-        local_ids.masked_fill_(local_ids * group.world_size + group.rank_in_group < init_blocks, -1)
     packed = pack_local_candidates(
-        local_ids.reshape(heads * tokens, 1, topk),
+        columns.reshape(heads * tokens, 1, topk),
         cast(torch.Tensor, values).reshape(heads * tokens, 1, topk),
         group.world_size,
         group.rank_in_group,
         1,
+        page_limits=local_page_limits,
+        init_blocks=init_blocks,
     )
     gathered = group.all_gather(packed, dim=0)
-    first_head = group.rank_in_group * heads // group.world_size
-    end_head = (group.rank_in_group + 1) * heads // group.world_size
-    local_heads = end_head - first_head
-    owned = gathered.view(group.world_size, heads, tokens, topk, 2)[:, first_head:end_head].contiguous()
-    winners = merge_packed_candidates(
-        owned.view(group.world_size * local_heads * tokens, topk, 2), local_heads * tokens, group.world_size, topk
-    ).view(local_heads, tokens, topk)
-    indices = torch.empty_like(winners, dtype=torch.int32)
-    counts = torch.empty(winners.shape[:-1], dtype=torch.int32, device=winners.device)
-    _decode_index_postprocess_sorted(
-        winners, seq_lens, indices, counts, decode_query_len, init_blocks=init_blocks, local_blocks=local_blocks
+    return merge_index_pages(
+        gathered,
+        seq_lens,
+        tokens,
+        decode_query_len,
+        group.rank_in_group,
+        group.world_size,
+        init_blocks,
+        local_blocks,
     )
-    return indices, counts
 
 
 @torch.no_grad()

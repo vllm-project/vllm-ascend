@@ -795,11 +795,19 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
 
 
 def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
+    import sys
+
     import vllm.envs as vllm_envs
     import vllm.v1.attention.backends.utils as attn_backend_utils
     from vllm.v1.attention.backends.utils import (
         get_supported_kv_cache_layouts,
         resolve_kv_cache_layout,
+    )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_attn_npu_3",
+        SimpleNamespace(flash_attn_with_kvcache=None, get_scheduler_metadata=None),
     )
 
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
@@ -1113,12 +1121,13 @@ def test_glm5_next_strided_c8_main_cache_scatters_without_clobbering_mamba_paddi
 
     writer = MagicMock()
     monkeypatch.setattr(dsa_attn_kv_plan, "write_dsa_cache", writer)
-    impl = SimpleNamespace(pcp_enabled=False, sfa_qsfa_packed_kv_head_dim=528)
+    impl = SimpleNamespace(is_pcp_decode_sharded=False, sfa_qsfa_packed_kv_head_dim=528)
+    metadata = SimpleNamespace(pcp_partitioned=False)
     slots = torch.tensor([0, 127, -1, 2 * 128 + 3, 999], dtype=torch.int32)
     k_nope = torch.arange(4 * 512, dtype=torch.int8).remainder(100).view(4, 512)
     k_pe = torch.empty((4, 0), dtype=torch.int8)
     scales = torch.linspace(0.5, 4.25, 16, dtype=torch.float32).view(4, 4).view(torch.int8)
-    AscendSFAImpl._store_packed_kv_cache(impl, k_pe, k_nope, scales, (c8_cache,), slots, SimpleNamespace())
+    AscendSFAImpl._store_packed_kv_cache(impl, k_pe, k_nope, scales, (c8_cache,), slots, metadata)
 
     writer.assert_called_once()
     written_cache, written_updates, written_slots = writer.call_args.args
