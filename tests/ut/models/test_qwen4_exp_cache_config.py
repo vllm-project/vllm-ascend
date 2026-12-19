@@ -1578,3 +1578,23 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
     raw_plan = builder.get_kv_cache_config_from_groups(vllm_config, raw_groups, num_blocks=5)
     aligned_plan = builder.get_kv_cache_config_from_groups(vllm_config, aligned_groups, num_blocks=5)
     assert raw_plan.kv_cache_tensors == aligned_plan.kv_cache_tensors
+
+
+@pytest.mark.parametrize("input_order", ["original", "raw_first", "reversed"])
+def test_qsa_pool_group_ids_do_not_depend_on_upstream_group_order(input_order):
+    specs = _ungrouped_qwen_specs()
+    owners = _prepare_qsa_composite_groups(specs)
+    assert owners is not None
+    groups = [KVCacheGroupSpec([name], spec) for name, spec in specs.items()]
+    if input_order == "raw_first":
+        groups.sort(key=lambda group: not group.layer_names[0].endswith(".indexer.raw_key_cache"))
+    elif input_order == "reversed":
+        groups.reverse()
+    other_groups = [group for group in groups if not set(group.layer_names) & (owners[0] | owners[1] | owners[2])]
+    merged = _merge_qsa_composite_groups(groups, specs, *owners)
+    assert set(merged[0].layer_names) == owners[0] | owners[1]
+    assert set(merged[1].layer_names) == owners[2]
+    assert merged[2:] == other_groups
+    assert set(name for group in merged for name in group.layer_names) == set(specs)
+    assert merged[0].kv_cache_spec.block_size == 256
+    assert merged[1].kv_cache_spec.block_size == 8

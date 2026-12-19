@@ -7,13 +7,12 @@ import ctypes
 from types import SimpleNamespace
 
 import pytest
-
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 
 # isort: split
 import torch
-
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ChunkedTokenDatabase
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
 NUM_BLOCKS = 3
@@ -33,6 +32,7 @@ def make_worker(caches, *, layerwise=False):
         "group_block_len",
         "group_block_stride",
         "group_layer_cache_entry_offsets",
+        "group_physical_layer_indices",
         "group_cache_entry_segments",
         "group_num_layers",
     ):

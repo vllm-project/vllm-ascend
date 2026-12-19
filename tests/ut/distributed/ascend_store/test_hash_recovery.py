@@ -498,7 +498,9 @@ def test_aligned_boundary_put_uses_exact_state_without_positional_mamba_save(par
 )
 def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exists, exists, expected_keys):
     send = object.__new__(KVCacheStoreSendingThread)
-    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
+    send.token_database = SimpleNamespace(
+        hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-", project_group_ids=list
+    )
     send.m_store = SimpleNamespace(
         requires_exists_before_put=requires_exists,
         exists=Mock(return_value=exists),
@@ -527,7 +529,9 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
 
 def test_boundary_put_keeps_session_affinity():
     send = object.__new__(KVCacheStoreSendingThread)
-    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
+    send.token_database = SimpleNamespace(
+        hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-", project_group_ids=list
+    )
     send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
     send._get_block_size = Mock(return_value=16)
     send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
@@ -540,3 +544,8 @@ def test_boundary_put_keeps_session_affinity():
     assert send._store_boundary_puts(req) is True
     _, _, _, session_ids = send.m_store.put.call_args.args
     assert session_ids == ["conversation-A", "conversation-A"]
+
+
+def test_empty_pp_group_keeps_global_layout():
+    layout = coordinator.UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={})
+    assert coordinator._unwrap_spec(layout) is layout

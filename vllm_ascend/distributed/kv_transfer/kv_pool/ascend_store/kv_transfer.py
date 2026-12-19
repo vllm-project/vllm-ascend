@@ -13,13 +13,17 @@ from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
+    AttentionLoadGate,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
     BatchResultShapeError,
     require_aligned_batch_results,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
+    MemoryLocation,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
@@ -920,7 +924,14 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # its logical hash boundary. Never slice a head-major page by bytes.
         boundary_values = {}
         assert req_meta.boundary_puts is not None
+        # Core reports global boundary groups, including groups with no buffers
+        # on this PP stage. Match the normal whole-block PUT projection.
+        local_groups = set(
+            self.token_database.project_group_ids(list(dict.fromkeys(group for group, _, _ in req_meta.boundary_puts)))
+        )
         for group, block, boundary in req_meta.boundary_puts:
+            if group not in local_groups:
+                continue
             if block <= 0 or boundary <= 0 or boundary % self.token_database.hash_block_size:
                 raise ValueError("Invalid Core boundary-state handoff")
             index = boundary // self.token_database.hash_block_size - 1
@@ -932,6 +943,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if not addrs or len(addrs) != len(sizes):
                 raise ValueError("Boundary state has no transferable buffers")
             boundary_values[key] = (addrs, sizes)
+        if not boundary_values:
+            return True
         keys = list(boundary_values)
         missing_indices = self._get_missing_indices(keys, req_id=req_meta.req_id)
         if missing_indices is None:
@@ -1317,6 +1330,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         worker: Any = None,
         record_operation: Callable[[str, float, int], None] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
+        kv_role: str = "kv_consumer",
     ):
         super().__init__(
             m_store,
@@ -1331,6 +1345,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
+        self.kv_role = kv_role
         self._record_operation_cb = record_operation
 
     def _handle_request_exception(self, request_data: ReqMeta) -> None:
@@ -1434,14 +1449,22 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                         kv_cache_group_id=group_id,
                         block_id=block_id,
                     )
-                    key_list.append(key)
-                    addr_list.append(addr)
-                    size_list.append(size)
-                    block_id_list.append(block_id)
+                    partitions = getattr(self.token_database, "partitions", None)
+                    if self.kv_role == "kv_consumer" and partitions is not None and len(partitions) > 1:
+                        chunk_keys, chunk_addrs, chunk_sizes = self._decode_adaptor_prefill_pp(
+                            [key], [addr], [size], kv_cache_group_id=group_id
+                        )
+                    else:
+                        chunk_keys, chunk_addrs, chunk_sizes = [key], [addr], [size]
+                    key_list.extend(chunk_keys)
+                    addr_list.extend(chunk_addrs)
+                    size_list.extend(chunk_sizes)
+                    block_id_list.extend([block_id] * len(chunk_keys))
                     if memory_locations is not None:
-                        memory_locations.append(
+                        location = (
                             MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
                         )
+                        memory_locations.extend([location] * len(chunk_keys))
             if not key_list:
                 self.set_finished_request(req_id)
                 return
