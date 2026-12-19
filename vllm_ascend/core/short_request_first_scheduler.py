@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Iterable, Iterator
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 from vllm.logger import logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -28,10 +28,11 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import Request, RequestStatus
 
-if TYPE_CHECKING:
-    from vllm.v1.core.sched.scheduler import Scheduler
+from vllm_ascend.ascend_config import init_ascend_config
 
 
 class ShortRequestFirstRequestQueue(RequestQueue):
@@ -52,14 +53,15 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         threshold: int,
         long_max_wait_ms: float,
         immediate_predicate: Callable[[Request], bool] | None = None,
+        tally: QueuedWorkloadTally | None = None,
     ) -> None:
         self.policy = policy
         self.threshold = threshold
         self.long_max_wait_ms = long_max_wait_ms
         self.immediate_predicate = immediate_predicate
-        self._immediate_queue = create_request_queue(policy)
-        self._short_queue = create_request_queue(policy)
-        self._long_queue = create_request_queue(policy)
+        self._immediate_queue = create_request_queue(policy, tally)
+        self._short_queue = create_request_queue(policy, tally)
+        self._long_queue = create_request_queue(policy, tally)
         self._long_enqueue_at: dict[str, float] = {}
         self._prepend_counters = {"immediate": 0, "short": 0, "long": 0}
         self._dispatch_counters = {"immediate": 0, "short": 0, "long": 0}
@@ -357,6 +359,7 @@ def install_short_request_first_waiting_queue(
         threshold=threshold,
         long_max_wait_ms=long_max_wait_ms,
         immediate_predicate=is_recovery_request,
+        tally=scheduler.queued_workload_tally,
     )
     scheduler.waiting = queue
     logger.info(
@@ -367,13 +370,26 @@ def install_short_request_first_waiting_queue(
     return queue
 
 
+class ShortRequestFirstScheduler(Scheduler):
+    """Sync scheduler that installs the ShortRequestFirst waiting queue."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+
+        short_request_first_config = init_ascend_config(self.vllm_config).scheduler_config.short_request_first_config
+        if short_request_first_config.enabled:
+            install_short_request_first_waiting_queue(
+                self,
+                threshold=short_request_first_config.threshold,
+                long_max_wait_ms=short_request_first_config.long_max_wait_ms,
+            )
+
+
 class ShortRequestFirstAsyncScheduler(AsyncScheduler):
     """Async scheduler that installs the ShortRequestFirst waiting queue."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-
-        from vllm_ascend.ascend_config import init_ascend_config
 
         short_request_first_config = init_ascend_config(self.vllm_config).scheduler_config.short_request_first_config
         if short_request_first_config.enabled:
