@@ -51,7 +51,7 @@ It does not forward requests between the proxy and PD.
   memory-utilization fractions for your model and hardware.
 - Ensure HTTP services, EC control addresses, and Mooncake transport endpoints
   are reachable from their peers. For cross-node and container setup, follow
-  [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment)
+  [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#22-communication-verification-on-a2a3)
   and the container instructions in that guide.
 
 For cross-Encoder caching:
@@ -93,7 +93,7 @@ Before serving:
    `ASCEND_RT_VISIBLE_DEVICES` must use the device identifiers accepted by that
    installation; do not assume host physical IDs equal process-local IDs.
 2. For RoCE, check each selected device's IP, link, and peer reachability with
-   `hccn_tool` and the [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment).
+   `hccn_tool` and the [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#22-communication-verification-on-a2a3).
 3. For HCCS/FabricMem, verify the fabric domain, device visibility, permissions,
    and the A3 communication checks. A missing RoCE IP does not by itself rule
    out HCCS/FabricMem. Conversely, topology output showing HCCS does not verify
