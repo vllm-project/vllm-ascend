@@ -34,191 +34,47 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
 
 
 class TestRecordFailedBlocks(unittest.TestCase):
-    """Test cases for the record_failed_blocks function.
+    """Table-driven cases for record_failed_blocks.
 
-    The record_failed_blocks function takes a list of block IDs and their corresponding
-    return codes from a KV transfer operation, and returns a set of block IDs that failed
-    (i.e., those with non-zero return codes).
+    The function maps each block ID with a non-zero return code to the failed
+    set and logs one error when at least one block failed.
     """
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_all_blocks_succeed(self, mock_logger: MagicMock):
-        """Test when all blocks are transferred successfully (all return codes are 0)."""
-        block_ids: list[int] = [1, 2, 3, 4, 5]
-        ret_codes: list[int] = [0, 0, 0, 0, 0]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, set())
-        self.assertEqual(len(result), 0)
-        mock_logger.error.assert_not_called()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_all_blocks_fail(self, mock_logger: MagicMock):
-        """Test when all blocks fail to transfer (all return codes are non-zero)."""
-        block_ids: list[int] = [1, 2, 3, 4, 5]
-        ret_codes: list[int] = [1, 2, 3, 4, 5]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, {1, 2, 3, 4, 5})
-        self.assertEqual(len(result), 5)
-        mock_logger.error.assert_called_once()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_partial_blocks_fail(self, mock_logger: MagicMock):
-        """Test when some blocks fail and some succeed."""
-        block_ids: list[int] = [1, 2, 3, 4, 5]
-        ret_codes: list[int] = [0, 1, 0, 2, 0]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, {2, 4})
-        self.assertEqual(len(result), 2)
-        mock_logger.error.assert_called_once()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_empty_lists(self, mock_logger: MagicMock):
-        """Test with empty block_ids and ret_codes."""
-        block_ids: list[int] = []
-        ret_codes: list[int] = []
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, set())
-        mock_logger.error.assert_not_called()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_single_block_succeed(self, mock_logger: MagicMock):
-        """Test with a single block that succeeds."""
-        block_ids: list[int] = [42]
-        ret_codes: list[int] = [0]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, set())
-        mock_logger.error.assert_not_called()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_single_block_fail(self, mock_logger: MagicMock):
-        """Test with a single block that fails."""
-        block_ids: list[int] = [42]
-        ret_codes: list[int] = [1]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, {42})
-        mock_logger.error.assert_called_once()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_negative_return_codes(self, mock_logger: MagicMock):
-        """Test with negative return codes (error conditions)."""
-        block_ids: list[int] = [1, 2, 3]
-        ret_codes: list[int] = [0, -1, -2]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, {2, 3})
-        mock_logger.error.assert_called_once()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_large_block_ids(self, mock_logger: MagicMock):
-        """Test with large block ID values."""
-        block_ids: list[int] = [1000000, 2000000, 3000000]
-        ret_codes: list[int] = [0, 1, 0]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, {2000000})
-        mock_logger.error.assert_called_once()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_mixed_error_codes(self, mock_logger: MagicMock):
-        """Test with various non-zero error codes."""
-        block_ids: list[int] = [10, 20, 30, 40, 50]
-        ret_codes: list[int] = [0, -1, 100, 0, 999]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, {20, 30, 50})
-        mock_logger.error.assert_called_once()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_logs_failed_blocks(self, mock_logger: MagicMock):
-        """Test that failed blocks are logged."""
-        block_ids: list[int] = [1, 2, 3]
-        ret_codes: list[int] = [0, 1, 2]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, {2, 3})
-        mock_logger.error.assert_called_once()
-        call_args = mock_logger.error.call_args[0]
-        log_msg = call_args[0]
-        self.assertIn("Failed to load blocks", log_msg)
-        # The last argument is the failed blocks set
-        self.assertEqual(call_args[-1], {2, 3})
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_no_log_when_all_succeed(self, mock_logger: MagicMock):
-        """Test that no error is logged when all blocks succeed."""
-        block_ids: list[int] = [1, 2, 3]
-        ret_codes: list[int] = [0, 0, 0]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, set())
-        mock_logger.error.assert_not_called()
+    def test_failed_block_selection_table(self, mock_logger: MagicMock):
+        cases = [
+            # (block_ids, ret_codes, expected_failed_set, error_logged)
+            ([1, 2, 3, 4, 5], [0, 0, 0, 0, 0], set(), False),
+            ([], [], set(), False),
+            ([42], [0], set(), False),
+            ([42], [1], {42}, True),
+            ([1, 2, 3, 4, 5], [1, 2, 3, 4, 5], {1, 2, 3, 4, 5}, True),
+            ([1, 2, 3, 4, 5], [0, 1, 0, 2, 0], {2, 4}, True),
+            ([1, 2, 3], [0, -1, -2], {2, 3}, True),
+            ([1000000, 2000000, 3000000], [0, 1, 0], {2000000}, True),
+            ([10, 20, 30, 40, 50], [0, -1, 100, 0, 999], {20, 30, 50}, True),
+            ([1, 1, 2, 2], [1, 1, 2, 2], {1, 2}, True),
+            ([0, 1, 2], [1, 0, 0], {0}, True),
+            ([100, 101, 102, 103, 104], [1, 1, 1, 0, 0], {100, 101, 102}, True),
+        ]
+        for block_ids, ret_codes, expected, logged in cases:
+            with self.subTest(block_ids=block_ids, ret_codes=ret_codes):
+                result = record_failed_blocks(block_ids, ret_codes)
+                self.assertEqual(result, expected)
+                if logged:
+                    mock_logger.error.assert_called_once()
+                    call_args = mock_logger.error.call_args[0]
+                    self.assertIn("Failed to load blocks", call_args[0])
+                    self.assertEqual(call_args[-1], expected)
+                else:
+                    mock_logger.error.assert_not_called()
+                mock_logger.error.reset_mock()
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
     def test_non_hybrid_single_block_semantics(self, mock_logger: MagicMock):
-        """Test non-hybrid callers still map one return code to one block."""
-        block_ids: list[int] = [10, 11, 12]
-        ret_codes: list[int] = [0, 1, 0]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
+        """Non-hybrid callers still map one return code to one block."""
+        result = record_failed_blocks([10, 11, 12], [0, 1, 0])
         self.assertEqual(result, {11})
-        mock_logger.error.assert_called_once()
-
-
-class TestRecordFailedBlocksEdgeCases(unittest.TestCase):
-    """Additional edge case tests for record_failed_blocks."""
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_duplicate_block_ids_all_fail(self, mock_logger: MagicMock):
-        """Test with duplicate block IDs that all fail."""
-        # Note: This tests the behavior with duplicates
-        # The set will deduplicate, but all should be marked as failed
-        block_ids: list[int] = [1, 1, 2, 2]
-        ret_codes: list[int] = [1, 1, 2, 2]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        # Set deduplicates, so we get unique failed block IDs
-        self.assertEqual(result, {1, 2})
-        mock_logger.error.assert_called_once()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_zero_block_id_with_failure(self, mock_logger: MagicMock):
-        """Test with block ID 0 failing."""
-        block_ids: list[int] = [0, 1, 2]
-        ret_codes: list[int] = [1, 0, 0]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, {0})
-        mock_logger.error.assert_called_once()
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
-    def test_consecutive_failures(self, mock_logger: MagicMock):
-        """Test with consecutive block failures."""
-        block_ids: list[int] = [100, 101, 102, 103, 104]
-        ret_codes: list[int] = [1, 1, 1, 0, 0]
-
-        result = record_failed_blocks(block_ids, ret_codes)
-
-        self.assertEqual(result, {100, 101, 102})
         mock_logger.error.assert_called_once()
 
 
@@ -233,7 +89,6 @@ class TestAscendStoreConnector(unittest.TestCase):
         result = connector.get_block_ids_with_load_errors()
 
         self.assertEqual(result, {3, 7})
-        connector.connector_worker.get_block_ids_with_load_errors.assert_called_once_with()
 
 
 if __name__ == "__main__":

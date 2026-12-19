@@ -7,42 +7,67 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import ParallelConfig, replace
+from vllm.compilation import backends
+from vllm.compilation.backends import set_model_tag
+from vllm.config import ParallelConfig, set_current_vllm_config
+from vllm.v1.attention import selector as selector_module
+from vllm.v1.attention.selector import AttentionSelectorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
+from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
-from vllm_ascend.patch.worker import patch_dspark
-from vllm_ascend.patch.worker.patch_dspark import dspark_context_parallel_config, replace_dspark_config
+from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPMetadataBuilder
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DeepseekV41CacheBackend
+from vllm_ascend.patch.worker import patch_dflash_speculator
 from vllm_ascend.worker.v2 import model_runner
+from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
 
-def _config(*, pp=1, pcp=8, dcp=8, use_mla=True, model_type="k3_dspark"):
+def _config(*, pp=1, pcp=8, dcp=8, dp=1, use_mla=True, method="dspark", model_type="k3_dspark"):
     parallel = ParallelConfig(
         tensor_parallel_size=1,
         pipeline_parallel_size=pp,
+        data_parallel_size=dp,
         prefill_context_parallel_size=pcp,
         decode_context_parallel_size=dcp,
         distributed_executor_backend="mp",
         cp_kv_cache_interleave_size=128,
     )
-    draft = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type), use_mla=use_mla)
+    draft = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type), use_mla=use_mla, is_moe=False)
     speculative = SimpleNamespace(
-        method="dspark",
+        method=method,
         draft_model_config=draft,
         target_parallel_config=parallel,
         draft_decode_context_parallel_size=dcp if use_mla else 1,
+        draft_enable_eplb=True,
+        enable_adaptive_verification=False,
+        apply_draft_eplb_overrides=lambda cfg: cfg,
     )
-    speculative.speculator_config = DSparkSpeculatorConfig(speculative)
-    return SimpleNamespace(parallel_config=parallel, engram_config=None, speculative_config=speculative)
+    speculator_config_cls = DSparkSpeculatorConfig if method == "dspark" else DFlashSpeculatorConfig
+    speculative.speculator_config = speculator_config_cls(speculative)
+    return SimpleNamespace(parallel_config=parallel, speculative_config=speculative)
 
 
-@pytest.mark.parametrize("pcp,dcp", [(2, 2), (8, 8)])
-def test_real_dflash_constructor_reaches_parent_with_physical_dcp(monkeypatch, pcp, dcp):
-    assert patch_dspark.dflash_speculator_module.replace is replace_dspark_config
-    config = _config(pcp=pcp, dcp=dcp)
+@pytest.mark.parametrize(
+    ("speculator_cls", "method", "pcp", "dcp", "use_mla"),
+    [
+        (AscendDSparkSpeculator, "dspark", 2, 2, True),
+        (AscendDSparkSpeculator, "dspark", 8, 8, True),
+        (AscendDSparkSpeculator, "dspark", 4, 1, False),
+        (AscendDFlashSpeculator, "dflash", 4, 1, False),
+        (AscendDFlashSpeculator, "dflash", 4, 4, True),
+    ],
+)
+def test_replicated_draft_constructor_keeps_physical_pcp_topology(
+    monkeypatch, speculator_cls, method, pcp, dcp, use_mla
+):
+    # TODO(vllm-project/vllm#65643): Remove this assertion and the direct
+    # replace() validation below with the patch. Keep the topology checks.
+    assert dflash_speculator.replace is patch_dflash_speculator._preserve_pcp_replace
+    config = _config(pcp=pcp, dcp=dcp, use_mla=use_mla, method=method)
     observed = []
 
     class Constructed(Exception):
@@ -53,21 +78,44 @@ def test_real_dflash_constructor_reaches_parent_with_physical_dcp(monkeypatch, p
         raise Constructed
 
     monkeypatch.setattr(DraftModelSpeculator, "__init__", parent_init)
-    # Exercise the actual upstream PCP=1 replacement through the Ascend entry.
     with pytest.raises(Constructed):
-        AscendDSparkSpeculator(config, torch.device("cpu"))
-    parallel = observed[0]
-    assert parallel.prefill_context_parallel_size == 1
-    assert parallel.decode_context_parallel_size == dcp
+        speculator_cls(config, torch.device("cpu"))
+    (parallel,) = observed
+    assert parallel.prefill_context_parallel_size == pcp
+    assert parallel.decode_context_parallel_size == (dcp if use_mla else 1)
     assert parallel.cp_kv_cache_interleave_size == 128
     assert config.parallel_config.prefill_context_parallel_size == pcp
-    # The construction exception must not weaken general topology validation.
-    with pytest.raises(ValueError, match="must be divisible"):
-        dflash_speculator.replace(config.parallel_config, prefill_context_parallel_size=1)
+    # Outside DFlashSpeculator.__init__, ParallelConfig validation remains strict.
+    if dcp > 1:
+        with pytest.raises(ValueError, match="must be divisible"):
+            dflash_speculator.replace(config.parallel_config, prefill_context_parallel_size=1)
 
 
-def test_runner_parent_can_construct_upstream_dspark_with_physical_dcp(monkeypatch):
-    config = _config(pp=2)
+@pytest.mark.parametrize(
+    ("speculator_cls", "tag"), [(AscendDSparkSpeculator, "dspark_head"), (AscendDFlashSpeculator, "dflash_head")]
+)
+def test_set_attn_selects_local_draft_builder_and_restores_target(monkeypatch, speculator_cls, tag):
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=4))
+    speculator = speculator_cls.__new__(speculator_cls)
+    monkeypatch.setattr(speculator_cls, "attn_vllm_config", property(lambda self: config))
+
+    class BuilderSelected(Exception):
+        pass
+
+    def select_builder(self, *args, **kwargs):
+        assert backends.model_tag == tag
+        assert DeepseekV41CacheBackend.get_builder_cls() is AscendDSAV41MetadataBuilder
+        raise BuilderSelected
+
+    monkeypatch.setattr(DraftModelSpeculator, "set_attn", select_builder)
+    with set_current_vllm_config(config):
+        with pytest.raises(BuilderSelected):
+            speculator.set_attn(None, None, None, None, None, kernel_block_sizes=[128])
+        assert DeepseekV41CacheBackend.get_builder_cls() is AscendDSAV41PCPMetadataBuilder
+
+
+def test_runner_parent_constructs_upstream_dspark_with_preserved_pcp_and_dcp(monkeypatch):
+    config = _config(pp=2, pcp=8, dcp=8)
     observed = []
 
     class DraftBaseReached(Exception):
@@ -83,7 +131,6 @@ def test_runner_parent_can_construct_upstream_dspark_with_physical_dcp(monkeypat
         raise DraftBaseReached
 
     monkeypatch.setattr(model_runner, "get_ascend_config", lambda: SimpleNamespace())
-    monkeypatch.setattr(model_runner, "set_potential_max_tokens", lambda config: None)
     monkeypatch.setattr(model_runner, "resolve_spec_pp_support", lambda config: None)
     monkeypatch.setattr(model_runner, "torch_cuda_wrapper", nullcontext)
     monkeypatch.setattr(model_runner.GPUModelRunner, "__init__", construct_upstream_draft)
@@ -92,59 +139,55 @@ def test_runner_parent_can_construct_upstream_dspark_with_physical_dcp(monkeypat
     with pytest.raises(DraftBaseReached):
         model_runner.NPUModelRunner(config, torch.device("cpu"))
 
-    (query_parallel,) = observed
-    assert query_parallel.pipeline_parallel_size == 2
-    assert query_parallel.prefill_context_parallel_size == 1
-    assert query_parallel.decode_context_parallel_size == 8
+    (draft_parallel,) = observed
+    assert draft_parallel.pipeline_parallel_size == 2
+    assert draft_parallel.prefill_context_parallel_size == 8
+    assert draft_parallel.decode_context_parallel_size == 8
     assert config.parallel_config.prefill_context_parallel_size == 8
-    with pytest.raises(ValueError, match="must be divisible"):
-        dflash_speculator.replace(config.parallel_config, prefill_context_parallel_size=1)
 
 
-def test_query_adapter_keeps_other_parallel_validation():
-    config = _config()
-    with dspark_context_parallel_config(config):
-        with pytest.raises(ValueError):
-            replace_dspark_config(config.parallel_config, prefill_context_parallel_size=1, tensor_parallel_size=0)
-        with pytest.raises(ValueError):
-            replace_dspark_config(
-                config.parallel_config, prefill_context_parallel_size=1, decode_context_parallel_size=3
-            )
-
-
-@pytest.mark.parametrize("use_mla,model_type", [(False, "k3_dspark"), (True, "deepseek_v4")])
-def test_other_drafts_retain_upstream_validation(use_mla, model_type):
-    config = _config(use_mla=use_mla, model_type=model_type)
-    with dspark_context_parallel_config(config):
-        with pytest.raises(ValueError, match="must be divisible"):
-            replace_dspark_config(config.parallel_config, prefill_context_parallel_size=1)
-        if not use_mla:
-            query = replace_dspark_config(
-                config.parallel_config, prefill_context_parallel_size=1, decode_context_parallel_size=1
-            )
-            assert query.decode_context_parallel_size == 1
-
-
-def test_query_scope_isolated_between_threads_and_nested_drafts():
-    config = _config()
+# TODO(vllm-project/vllm#65643): Remove once patch_dflash_speculator._preserve_pcp_replace is deleted.
+def test_preserve_pcp_replace_keeps_other_validation_and_thread_isolation():
+    config = _config(pcp=8, dcp=8)
 
     def unrelated_thread():
         with pytest.raises(ValueError, match="must be divisible"):
-            replace_dspark_config(config.parallel_config, prefill_context_parallel_size=1)
+            dflash_speculator.replace(config.parallel_config, prefill_context_parallel_size=1)
 
-    with dspark_context_parallel_config(config):
+    token = patch_dflash_speculator._IN_DFLASH_INIT.set(True)
+    try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             executor.submit(unrelated_thread).result()
-        with dspark_context_parallel_config(_config(use_mla=False)):
-            unrelated_thread()
-        query = replace_dspark_config(config.parallel_config, prefill_context_parallel_size=1)
-        assert query.decode_context_parallel_size == 8
+        with pytest.raises(ValueError):
+            dflash_speculator.replace(config.parallel_config, prefill_context_parallel_size=1, tensor_parallel_size=0)
+        with pytest.raises(ValueError):
+            dflash_speculator.replace(
+                config.parallel_config, prefill_context_parallel_size=1, decode_context_parallel_size=3
+            )
+    finally:
+        patch_dflash_speculator._IN_DFLASH_INIT.reset(token)
     unrelated_thread()
 
 
-def test_dcp1_uses_unmodified_upstream_replacement():
-    config = _config(dcp=1)
-    with dspark_context_parallel_config(config):
-        actual = replace_dspark_config(config.parallel_config, prefill_context_parallel_size=1)
-    expected = replace(config.parallel_config, prefill_context_parallel_size=1)
-    assert actual == expected
+# TODO(vllm-project/vllm#65643): Exercise this via get_attn_backend() once
+# upstream selects use_pcp before the cache lookup.
+def test_selector_cache_isolates_backbone_and_replicated_draft(monkeypatch):
+    def get_attn_backend_cls(backend, *, attn_selector_config, num_heads):
+        return "pcp" if attn_selector_config.use_pcp else "local"
+
+    monkeypatch.setattr("vllm.platforms.current_platform", SimpleNamespace(get_attn_backend_cls=get_attn_backend_cls))
+    monkeypatch.setattr(selector_module, "resolve_obj_by_qualname", lambda path: path)
+    selector_cfg = AttentionSelectorConfig(
+        head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128, use_pcp=True
+    )
+    select = selector_module._cached_get_attn_backend
+    select.cache_clear()
+    try:
+        assert select(None, selector_cfg, num_heads=8) == "pcp"
+        for tag in ("dspark_head", "dflash_head"):
+            with set_model_tag(tag):
+                assert select(None, selector_cfg, num_heads=8) == "local"
+        assert select.cache_info().currsize == 2
+        assert select.cache_info().hits == 1
+    finally:
+        select.cache_clear()

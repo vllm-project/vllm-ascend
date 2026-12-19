@@ -12,6 +12,8 @@ import torch
 
 import vllm_ascend._310p.worker.v2.model_runner as model_runner_module
 from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
+from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
+from vllm_ascend._310p.worker.v2.spec_utils import set_async_mtp_commit
 from vllm_ascend._310p.worker.v2.states import Ascend310PStagedWriteTensor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -79,10 +81,17 @@ def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
     monkeypatch.setattr(model_runner_module, "ModelAclGraphManager310", Mock())
     monkeypatch.setattr(model_runner_module, "check_attention_cp_compatibility", Mock())
     monkeypatch.setattr(model_runner_module, "get_shared_kv_cache_layers", Mock(return_value={}))
-    monkeypatch.setattr(model_runner_module, "get_kv_connector", Mock())
+    connector_factory = Mock()
+    monkeypatch.setattr(model_runner_module, "get_kv_connector", connector_factory)
 
     NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
 
+    if model_runner_module.vllm_version_is("0.35.0"):
+        connector_factory.assert_called_once_with(runner.vllm_config, caches)
+    else:
+        connector_factory.assert_called_once_with(
+            runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
+        )
     assert runner.kv_caches == [attn_cache, mamba_cache]
     assert runner.kv_caches[0] is attn_cache
     assert runner.kv_caches[1] is mamba_cache
@@ -98,6 +107,39 @@ def test_config_accepts_prefix_caching() -> None:
 
 def test_config_accepts_tensor_parallelism() -> None:
     NPUModelRunner310V2._validate_config(_make_vllm_config())
+
+
+def test_sample_tokens_clears_mirror_published_by_deferred_commit(monkeypatch):
+    runner = object.__new__(NPUModelRunner310V2)
+    speculator = object.__new__(AscendMTPSpeculator310)
+    speculator.use_dcp = False
+    speculator._last_num_rejected_cpu = torch.tensor([3])
+    runner.speculator = speculator
+    runner.num_speculative_steps = 1
+    runner.pp_handler = runner.pcp_manager = None
+    runner.model_state = SimpleNamespace(recoverssm=None)
+    runner.execute_model_state = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=1, num_tokens=2, idx_mapping_np=np.array([0])),
+        num_spec_tokens_to_schedule=1,
+    )
+    output = object()
+
+    def publish_rejections():
+        speculator._last_num_rejected_cpu = torch.tensor([1])
+
+    commit = Mock(side_effect=publish_rejections)
+
+    def sample_tokens(self, grammar_output):
+        assert self._async_mtp_eligible
+        assert self.speculator._last_num_rejected_cpu is None
+        # K=1 returns from propose without consuming the deferred callback.
+        set_async_mtp_commit(commit)
+        return output
+
+    monkeypatch.setattr(NPUModelRunner, "sample_tokens", sample_tokens)
+    assert runner.sample_tokens(None) is output
+    commit.assert_called_once_with()
+    assert speculator._last_num_rejected_cpu is None
 
 
 @pytest.mark.parametrize(
@@ -567,18 +609,17 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
         runner.rejection_sampler.synchronize_cpu.assert_called_once()
 
 
-@pytest.mark.parametrize("is_release", [False, True], ids=["main", "v0.34.0"])
+@pytest.mark.parametrize("mask_token_ids", [True, False], ids=["masked", "unmasked"])
 @pytest.mark.parametrize("num_draft_tokens", [0, 1], ids=["normal", "mtp"])
-def test_sample_masks_token_ids_before_grammar_and_sampling(is_release: bool, num_draft_tokens: int) -> None:
+def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool, num_draft_tokens: int) -> None:
     runner = object.__new__(NPUModelRunner310V2)
     runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
-    if not is_release:
-        runner.masked_token_ids = torch.tensor([1])
+    runner.masked_token_ids = torch.tensor([1]) if mask_token_ids else None
 
     num_rows = 1 + num_draft_tokens
     scores = torch.tensor([[0.0, 10.0, 1.0]]).repeat(num_rows, 1)
     expected = scores.clone()
-    if not is_release:
+    if mask_token_ids:
         expected[:, 1] = -torch.inf
     num_sampled = torch.tensor([num_rows], dtype=torch.int32)
     num_rejected = torch.zeros(1, dtype=torch.int32)
@@ -610,16 +651,13 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(is_release: bool, nu
         seq_lens_np=np.array([2]),
         prefill_len_np=np.array([2]),
     )
-    with (
-        patch.object(model_runner_module, "vllm_version_is", return_value=is_release),
-        patch.object(model_runner_module, "apply_grammar_bitmask", side_effect=check_logits) as grammar_mask,
-    ):
+    with patch.object(model_runner_module, "apply_grammar_bitmask", side_effect=check_logits) as grammar_mask:
         output, _, _ = runner.sample(scores, batch, grammar_output=object())
 
     grammar_mask.assert_called_once()
     assert runner.sampler.call_count == 1 - num_draft_tokens
     assert runner.rejection_sampler.call_count == num_draft_tokens
-    assert output.sampled_token_ids.tolist() == [1 if is_release else 2] * num_rows
+    assert output.sampled_token_ids.tolist() == [2 if mask_token_ids else 1] * num_rows
 
 
 @pytest.mark.parametrize(("finished_req_ids", "sync_count"), [({"finished"}, 1), (set(), 0)])
@@ -656,12 +694,12 @@ def test_config_rejects_non_tp_parallelism(setting: str) -> None:
 @pytest.mark.parametrize("scale", [None, 0.0])
 def test_config_accepts_greedy_mtp(scale):
     spec = SimpleNamespace(method="mtp")
-    if not model_runner_module.vllm_version_is("0.34.0"):
+    if not model_runner_module.vllm_version_is("0.35.0"):
         spec.draft_temperature_scale = scale
     NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
 
 
-@pytest.mark.skipif(model_runner_module.vllm_version_is("0.34.0"), reason="release has no draft_temperature_scale")
+@pytest.mark.skipif(model_runner_module.vllm_version_is("0.35.0"), reason="release has no draft_temperature_scale")
 @pytest.mark.parametrize("scale", [0.5, 1.0])
 def test_runner_rejects_positive_mtp_draft_temperature_scale(scale):
     spec = SimpleNamespace(method="mtp", draft_temperature_scale=scale, draft_sample_method="probabilistic")

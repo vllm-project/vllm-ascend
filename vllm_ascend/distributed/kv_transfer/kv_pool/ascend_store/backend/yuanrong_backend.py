@@ -146,6 +146,10 @@ class YuanrongBackend(Backend):
             )
             return [0] * len(keys)
 
+    def exists_for_save(self, keys: list[str]) -> list[int]:
+        assert self.store is not None
+        return self.store.batch_is_exist(keys)
+
     def get(
         self,
         keys: list[str],
@@ -185,9 +189,12 @@ class YuanrongBackend(Backend):
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
+        session_ids: list[str] | None = None,
         *,
         memory_location: MemoryLocation | None = None,
     ) -> bool:
+        # session_ids (per-key session affinity) is a MemCache-only placement
+        # hint; yuanrong placement is not request-affine.
         if memory_location is MemoryLocation.HOST:
             raise ValueError("Yuanrong does not support Host pool transfers")
         assert self.store is not None
