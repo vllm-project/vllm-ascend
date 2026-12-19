@@ -579,9 +579,11 @@ def test_capture_uses_camem_only_for_graph_offload(monkeypatch, mode, offload, p
     monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
     monkeypatch.setattr(aclgraph_utils.CaMemAllocator, "get_instance", get_allocator)
 
+    # The CPU suite can replace torch.npu after UpdatableGraph binds its base class.
+    graph_base = UpdatableGraph.__base__
     begin = Mock()
-    monkeypatch.setattr(torch.npu.NPUGraph, "capture_begin", begin, raising=False)
-    monkeypatch.setattr(torch.npu.NPUGraph, "capture_end", Mock(), raising=False)
+    monkeypatch.setattr(graph_base, "capture_begin", begin, raising=False)
+    monkeypatch.setattr(graph_base, "capture_end", Mock(), raising=False)
 
     def captured_pool(pool):
         graph = UpdatableGraph()
