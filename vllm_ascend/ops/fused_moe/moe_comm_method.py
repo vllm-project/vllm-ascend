@@ -82,7 +82,11 @@ def setup_moe_comm_method(
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
         and deepgemm_device_supported(moe_config.ep_group)
     )
-    if moe_config.ep_size > 1:
+    if moe_config.ep_size > 1 and get_ascend_config().enable_moonep:
+        from vllm_ascend.ops.fused_moe.moonep_comm import MoonEPCommImpl
+
+        _MoECommMethods[_moe_config_key(MoECommType.MOONEP_SHMEM, moe_config)] = MoonEPCommImpl(moe_config)
+    elif moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)

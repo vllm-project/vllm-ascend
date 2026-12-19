@@ -16,6 +16,7 @@ from vllm_ascend.ops import linear, linear_op
 from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 from vllm_ascend.ops.head_parallel import HeadParallelMergedColumnLinear
 from vllm_ascend.ops.linear import (
+    AscendColumnParallelLinear,
     AscendDCPGroupColumnParallelLinear,
     AscendMergedColumnParallelLinear,
     AscendQKVParallelLinear,
@@ -26,6 +27,96 @@ from vllm_ascend.ops.linear import (
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
+
+
+class TestPrequantizedLinearInput(unittest.TestCase):
+    def setUp(self):
+        self.quantized = torch.zeros(2, 4, dtype=torch.int8)
+        self.scale = torch.ones(2)
+        self.output = torch.zeros(2, 3)
+        self.collective_output = torch.ones_like(self.output)
+
+    def make_layer(self, cls, **attrs):
+        layer = cls.__new__(cls)
+        torch.nn.Module.__init__(layer)
+        layer.custom_op = None
+        layer.quant_method = MagicMock()
+        layer.quant_method.apply.return_value = self.output
+        layer.bias = torch.nn.Parameter(torch.zeros(3))
+        layer.skip_bias_add = False
+        layer.return_bias = True
+        layer.tp_size = 2
+        layer.tp_rank = 0
+        for name, value in attrs.items():
+            setattr(layer, name, value)
+        return layer
+
+    @patch("vllm_ascend.ops.linear_op.tensor_model_parallel_all_gather")
+    def test_column_parallel_preserves_prequantized_inputs(self, all_gather):
+        all_gather.return_value = self.collective_output
+        for cls in (AscendColumnParallelLinear, AscendMergedColumnParallelLinear, AscendQKVParallelLinear):
+            for input_ in (
+                (self.quantized, self.scale),
+                PreparedLinearInput(self.quantized, self.scale, torch.bfloat16),
+            ):
+                with self.subTest(layer=cls.__name__, input_type=type(input_).__name__):
+                    all_gather.reset_mock()
+                    layer = self.make_layer(cls, gather_output=True, skip_bias_add=True)
+                    output, bias = layer(input_)
+                    self.assertIs(layer.quant_method.apply.call_args.args[1], input_)
+                    self.assertIsNone(layer.quant_method.apply.call_args.kwargs["bias"])
+                    all_gather.assert_called_once_with(self.output)
+                    self.assertIs(output, self.collective_output)
+                    self.assertIs(bias, layer.bias)
+
+    @patch("vllm_ascend.ops.linear_op.tensor_model_parallel_all_reduce")
+    def test_row_parallel_reduces_and_adds_bias_on_rank_zero_only(self, all_reduce):
+        all_reduce.return_value = self.collective_output
+        input_ = (self.quantized, self.scale)
+        for rank in range(2):
+            with self.subTest(rank=rank):
+                all_reduce.reset_mock()
+                layer = self.make_layer(
+                    AscendRowParallelLinear, tp_rank=rank, input_is_parallel=True, reduce_results=True
+                )
+                output, bias = layer(input_)
+                self.assertIs(layer.quant_method.apply.call_args.args[1], input_)
+                self.assertIs(layer.quant_method.apply.call_args.kwargs["bias"], layer.bias if rank == 0 else None)
+                all_reduce.assert_called_once_with(self.output)
+                self.assertIs(output, self.collective_output)
+                self.assertIsNone(bias)
+
+    def test_unsharded_row_input_at_tp_one(self):
+        layer = self.make_layer(
+            AscendRowParallelLinear, tp_size=1, input_is_parallel=False, reduce_results=True, return_bias=False
+        )
+        input_ = (self.quantized, self.scale)
+        self.assertIs(layer(input_), self.output)
+        self.assertIs(layer.quant_method.apply.call_args.args[1], input_)
+
+    def test_unsharded_row_input_at_tp_two_requires_caller_to_shard(self):
+        layer = self.make_layer(AscendRowParallelLinear, input_is_parallel=False, reduce_results=True)
+        with self.assertRaisesRegex(ValueError, "must be sharded"):
+            layer((self.quantized, self.scale))
+        layer.quant_method.apply.assert_not_called()
+
+    def test_replicated_layer_preserves_prepared_input(self):
+        layer = self.make_layer(AscendReplicatedLinear)
+        input_ = PreparedLinearInput(self.quantized, self.scale, torch.bfloat16)
+        output, bias = layer(input_)
+        self.assertIs(layer.quant_method.apply.call_args.args[1], input_)
+        self.assertIs(layer.quant_method.apply.call_args.kwargs["bias"], layer.bias)
+        self.assertIs(output, self.output)
+        self.assertIsNone(bias)
+
+    def test_plain_tensor_still_uses_vllm_flattening(self):
+        layer = self.make_layer(AscendMergedColumnParallelLinear, gather_output=False)
+        input_ = torch.ones(1, 2, 4)
+        layer.quant_method.apply.side_effect = lambda layer_, x, bias: x[:, :3].contiguous()
+        output, _ = layer(input_)
+        self.assertEqual(layer.quant_method.apply.call_args.args[1].shape, (2, 4))
+        self.assertEqual(output.shape, (1, 2, 3))
 
 
 class BaseLinearTest(unittest.TestCase):

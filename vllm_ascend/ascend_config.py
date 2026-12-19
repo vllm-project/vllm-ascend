@@ -834,6 +834,7 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    enable_moonep: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
@@ -965,6 +966,8 @@ class AscendConfig:
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
+        if self.enable_moonep and not is_950():
+            raise ValueError("enable_moonep requires Ascend950 (A5).")
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
