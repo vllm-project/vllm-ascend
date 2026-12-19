@@ -149,7 +149,12 @@ def reset_static_kernel_compilation_state() -> None:
 
 
 def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool = False) -> None:
-    reset_static_kernel_compilation_state()
+    # Unfreeze without clearing `_tracked_compiled_graphs`: speculative decoding
+    # and multimodal models invoke `AscendCompiler.initialize_cache()` once per
+    # compiled model (e.g. target backbone + draft/MTP head), so clearing here
+    # would drop earlier graphs before `freeze_static_kernel_compilation()` runs.
+    global _static_kernel_compilation_frozen
+    _static_kernel_compilation_frozen = False
     if capture:
         parallel = vllm_config.parallel_config
         if parallel.pipeline_parallel_size > 1:
