@@ -16,15 +16,18 @@ from vllm_ascend.attention.gdn_attn_builder import (
 from .test_gdn_mixed_batch import _make_layer, _make_mixed_metadata
 
 
-@pytest.mark.parametrize(("window", "expect_upstream"), [(8, False), (9, False), (16, False)])
-def test_spec_recurrent_dispatches_by_window_width(window: int, expect_upstream: bool) -> None:
-    layer = _make_layer()
+@pytest.mark.parametrize("window", [4, 8, 9, 16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_spec_recurrent_dispatches_by_dtype_and_window(window: int, dtype: torch.dtype) -> None:
+    expect_upstream = dtype == torch.float16
     metadata = _make_mixed_metadata()
     num_seqs = 2
     num_tokens = num_seqs * window
-    state_indices = torch.arange(num_tokens, dtype=torch.int64).view(num_seqs, window)
+    layer = _make_layer(num_blocks=num_tokens + 1)
+    layer.num_spec = window - 1
+    state_indices = torch.arange(1, num_tokens + 1, dtype=torch.int32).view(num_seqs, window)
     query_start_loc = torch.arange(0, num_tokens + 1, window, dtype=torch.int32)
-    num_accepted_tokens = torch.ones(num_seqs, dtype=torch.int32)
+    num_accepted_tokens = torch.tensor([1, window], dtype=torch.int32)
     metadata.num_prefills = 0
     metadata.num_prefill_tokens = 0
     metadata.num_decodes = 0
@@ -40,11 +43,13 @@ def test_spec_recurrent_dispatches_by_window_width(window: int, expect_upstream:
             cache_indices=state_indices[:, 0],
             num_accepted_tokens=num_accepted_tokens,
         ),
-        actual_seq_lengths=torch.tensor([0] * (num_seqs + 1), dtype=torch.int32),
+        actual_seq_lengths=torch.tensor([0, window, window], dtype=torch.int32),
+        use_native_2d_state_indices=True,
     )
 
     def ascendc(q, k, v, state, **kwargs):
         assert not expect_upstream
+        assert kwargs["ssm_state_indices"] is state_indices
         return v.clone()
 
     def triton(q, k, v, g, beta, **kwargs):
@@ -54,8 +59,8 @@ def test_spec_recurrent_dispatches_by_window_width(window: int, expect_upstream:
         assert kwargs["num_accepted_tokens"] is num_accepted_tokens
         return v.clone(), kwargs["initial_state"]
 
-    packed = torch.zeros(num_tokens, 6)
-    output = torch.empty(num_tokens, 1, 2)
+    packed = torch.zeros(num_tokens, 6, dtype=dtype)
+    output = torch.empty(num_tokens, 1, 2, dtype=dtype)
     context = ForwardContext(
         no_compile_layers={layer.prefix: layer},
         attn_metadata={layer.prefix: metadata},
@@ -69,7 +74,7 @@ def test_spec_recurrent_dispatches_by_window_width(window: int, expect_upstream:
             return_value=(torch.zeros(1, num_tokens, 1), torch.ones(1, num_tokens, 1)),
         ),
         patch("vllm_ascend.attention.gdn.l2norm_fwd", side_effect=lambda x: x),
-        patch("vllm_ascend.attention.gdn.causal_conv1d_update", side_effect=lambda x, *a, **k: x.clone()),
+        patch("vllm_ascend.attention.gdn.causal_conv1d_update", side_effect=lambda x, *a, **k: x.clone()) as conv,
         patch("vllm_ascend.attention.gdn.recurrent_gated_delta_rule", side_effect=ascendc) as ascendc_mock,
         patch("vllm_ascend.attention.gdn.fused_recurrent_gated_delta_rule", side_effect=triton) as triton_mock,
         patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
@@ -78,5 +83,6 @@ def test_spec_recurrent_dispatches_by_window_width(window: int, expect_upstream:
             layer, packed, torch.zeros(num_tokens, 1), torch.zeros(num_tokens, 1), output
         )
 
+    assert conv.call_args.kwargs["max_query_len"] == window
     assert ascendc_mock.called is not expect_upstream
     assert triton_mock.called is expect_upstream

@@ -190,6 +190,11 @@ class GDNSpecDecodeMetadata:
     use_native_2d_state_indices: bool = False
 
 
+def use_upstream_gdn_recurrent(dtype: torch.dtype, fallback: bool) -> bool:
+    """The native recurrent operator only accepts BF16 Q/K/V."""
+    return dtype == torch.float16 or fallback
+
+
 def _build_actual_seq_lengths(
     query_start_loc: torch.Tensor,
     num_sequences: int,
@@ -675,6 +680,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 fallback_min_query_len = get_current_hardware_profile().gdn_fixed_spec_recurrent_fallback_min_query_len
                 use_upstream_recurrent = (
                     fallback_min_query_len is not None and self.num_spec + 1 >= fallback_min_query_len
+                )
+            # KDA, RecoverSSM and 310P have their own consumers of the shared metadata.
+            if type(self) in (
+                AscendGDNAttentionMetadataBuilder,
+                AscendGDNHostMetadataBuilder,
+                AscendGDNPCPMetadataBuilder,
+            ):
+                use_upstream_recurrent = use_upstream_gdn_recurrent(
+                    self.vllm_config.model_config.dtype, use_upstream_recurrent
                 )
         # Select the index layout only after the existing recurrent route is
         # decided. Current FLA supports full 2-D checkpoint rows; use the same

@@ -3026,3 +3026,40 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_fixed_window_recurrent_lengths_by_dtype(builder_cls, dtype):
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        builder_cls=builder_cls,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    builder.vllm_config.model_config.dtype = dtype
+    common = create_common_attn_metadata(BatchSpec([64, 64], [4, 4]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(1, 13, dtype=torch.int32).view(2, 6)
+    profile = replace(get_hardware_profile(AscendDeviceType.A3), gdn_fixed_spec_recurrent_fallback_min_query_len=None)
+    with (
+        patch.object(ascend_gdn_attn_builder, "get_current_hardware_profile", return_value=profile),
+        patch.object(
+            ascend_gdn_attn_builder,
+            "_build_actual_seq_lengths",
+            wraps=ascend_gdn_attn_builder._build_actual_seq_lengths,
+        ) as build_lengths,
+    ):
+        meta = builder.build_for_cudagraph_capture(common)
+    spec = meta.spec_decode_metadata
+    assert spec.spec_causal_conv1d.query_start_loc.tolist() == [0, 4, 8]
+    assert not spec.use_upstream_conv
+    torch.testing.assert_close(meta.spec_state_indices_tensor, common.block_table_tensor[:, :4])
+    if dtype == torch.float16:
+        build_lengths.assert_not_called()
+        assert spec.use_upstream_recurrent and not spec.use_native_2d_state_indices
+        assert spec.actual_seq_lengths is None
+    else:
+        build_lengths.assert_called_once()
+        assert not spec.use_upstream_recurrent and spec.use_native_2d_state_indices
+        assert spec.actual_seq_lengths.tolist() == [0, 4, 4]
