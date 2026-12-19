@@ -10,7 +10,10 @@ import torch
 from torch import nn
 from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
 
-from vllm_ascend.patch.platform.patch_speculative_config import _install_qwen4_exp_speculative_patch
+from vllm_ascend.patch.platform.patch_speculative_config import (
+    _install_qwen4_exp_speculative_patch,
+    _normalize_qwen4_dflash2_aux_source,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -54,7 +57,7 @@ def _upstream_qwen4_model_base(qwen4_model):
     return next(cls for cls in qwen4_model.AscendQwen4ExpModel.__mro__[1:] if cls.__name__ == "Qwen4ExpModel")
 
 
-def _make_backbone(qwen4_model, *, spec_cfg: object = ..., native_aux_source: str | None = None):
+def _make_backbone(qwen4_model, *, spec_cfg: object = ..., pp_size: int = 1, native_aux_source=None):
     if spec_cfg is ...:
         spec_cfg = SimpleNamespace(
             method="dspark",
@@ -70,8 +73,7 @@ def _make_backbone(qwen4_model, *, spec_cfg: object = ..., native_aux_source: st
         self.use_hc_sequence_parallel = False
         self._mtp_hidden_buffer = None
         self.aux_hidden_state_layers = ()
-        if native_aux_source is not None:
-            self._aux_hidden_state_source = native_aux_source
+        self._aux_hidden_state_source = native_aux_source
         self.layers = nn.ModuleList(
             [
                 _MiniLayer("linear_attention", 1.0),
@@ -81,14 +83,47 @@ def _make_backbone(qwen4_model, *, spec_cfg: object = ..., native_aux_source: st
             ]
         )
 
+    if (
+        pp_size == 1
+        and getattr(spec_cfg, "method", None) == "dflash"
+        and "DFlash2DraftModel" in getattr(spec_cfg.draft_model_config, "architectures", ())
+    ):
+        _normalize_qwen4_dflash2_aux_source(spec_cfg.draft_model_config.hf_config)
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            use_ubatching=False,
+            pipeline_parallel_size=pp_size,
+        ),
         speculative_config=spec_cfg,
     )
     # Replace only upstream layer construction so Ascend __init__ and activation predicate run live.
     base_cls = _upstream_qwen4_model_base(qwen4_model)
     with patch.object(base_cls, "__init__", init_layers):
         return qwen4_model.AscendQwen4ExpModel(vllm_config=config)
+
+
+def _dflash2_spec_cfg(
+    *,
+    aux_hidden_state: str | None = None,
+    architectures: tuple[str, ...] = ("DFlash2DraftModel",),
+    artifact_format: str | None = "sglang",
+):
+    hf_config = {
+        "architectures": list(architectures),
+        "dflash_config": {"target_layer_ids": [19, 23, 27, 31, 35]},
+    }
+    if artifact_format is not None:
+        hf_config["specforge_artifact"] = {"format": artifact_format, "version": 1, "converter_version": 1}
+    if aux_hidden_state is not None:
+        hf_config["aux_hidden_state"] = aux_hidden_state
+    return SimpleNamespace(
+        method="dflash",
+        draft_model_config=SimpleNamespace(
+            architectures=list(architectures),
+            hf_config=SimpleNamespace(**hf_config),
+        ),
+    )
 
 
 @pytest.mark.parametrize(
@@ -122,7 +157,17 @@ def _make_backbone(qwen4_model, *, spec_cfg: object = ..., native_aux_source: st
             ),
             False,
         ),
+        (_dflash2_spec_cfg(), True),
+        (_dflash2_spec_cfg(aux_hidden_state=""), True),
+        (_dflash2_spec_cfg(artifact_format=None), False),
+        (_dflash2_spec_cfg(artifact_format="other"), False),
+        (_dflash2_spec_cfg(aux_hidden_state="block_input", artifact_format=None), True),
+        (_dflash2_spec_cfg(aux_hidden_state="block_input"), True),
+        (_dflash2_spec_cfg(aux_hidden_state="hc_mix"), True),
+        (_dflash2_spec_cfg(aux_hidden_state="hc_mean"), False),
+        (_dflash2_spec_cfg(architectures=("DFlashDraftModel",)), False),
         (SimpleNamespace(method="dspark", draft_model_config=None), False),
+        (SimpleNamespace(method="dspark", draft_model_config=SimpleNamespace(hf_config=None)), False),
         (None, False),
     ],
     ids=[
@@ -130,20 +175,29 @@ def _make_backbone(qwen4_model, *, spec_cfg: object = ..., native_aux_source: st
         "dspark_hc_mix",
         "dspark_hc_mean",
         "dflash_block_input",
+        "dflash2_default_block_input",
+        "dflash2_empty_sglang",
+        "dflash2_missing_artifact",
+        "dflash2_other_artifact",
+        "dflash2_explicit_without_artifact",
+        "dflash2_explicit_block_input",
+        "dflash2_hc_mix",
+        "dflash2_hc_mean",
+        "dflash2_other_architecture",
         "missing_draft_cfg",
+        "missing_draft_hf_cfg",
         "no_spec_cfg",
     ],
 )
-def test_dspark_block_input_init_derivation(spec_cfg, expected: bool) -> None:
+def test_qwen4_block_input_init_derivation(spec_cfg, expected: bool) -> None:
     backbone = _make_backbone(_import_qwen4_model(), spec_cfg=spec_cfg)
-    assert backbone._dspark_block_input is expected
-    assert backbone._use_native_dspark_aux is False
+    assert backbone._block_input_enabled is expected
     backbone._set_aux_hidden_state_layers((1,))
     assert backbone.aux_hidden_state_layers == (1,)
-    assert len(backbone._dspark_handles) == (1 if expected else 0)
+    assert len(backbone._block_input_handles) == (1 if expected else 0)
 
 
-def test_dspark_block_input_hooks_capture_exact_inputs_and_cleanup(monkeypatch) -> None:
+def test_qwen4_block_input_hooks_capture_exact_inputs_and_cleanup(monkeypatch) -> None:
     qwen4_model = _import_qwen4_model()
     backbone = _make_backbone(qwen4_model)
     monkeypatch.setattr(qwen4_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
@@ -161,19 +215,19 @@ def test_dspark_block_input_hooks_capture_exact_inputs_and_cleanup(monkeypatch) 
     # Repeated calls must replace old hooks cleanly without duplicate captures,
     # and invalid layer indices must not mutate existing aux layers or hooks.
     backbone._set_aux_hidden_state_layers((1, 2))
-    with pytest.raises(ValueError, match="Invalid Qwen4 DSpark block input index"):
+    with pytest.raises(ValueError, match="Invalid Qwen4 block input index"):
         backbone._set_aux_hidden_state_layers((1, 0))
     assert backbone.aux_hidden_state_layers == (1, 2)
-    assert len(backbone._dspark_handles) == 2
+    assert len(backbone._block_input_handles) == 2
 
     backbone._set_aux_hidden_state_layers((1, 2, 4))
-    assert len(backbone._dspark_handles) == 2
+    assert len(backbone._block_input_handles) == 2
 
     x = torch.tensor([[1.0, 2.0]], dtype=torch.float32)
     positions = torch.tensor([0])
     sample, captured = backbone.forward(x, positions)
 
-    assert backbone._dspark_inputs is None
+    assert backbone._block_input_tensors is None
     assert len(captured) == 3
     torch.testing.assert_close(captured[0], x + 1.0)
     torch.testing.assert_close(captured[1], x + 3.0)
@@ -182,11 +236,11 @@ def test_dspark_block_input_hooks_capture_exact_inputs_and_cleanup(monkeypatch) 
 
     # Calling an attention submodule outside forward() must not crash or leak state.
     backbone.layers[1].linear_attn(hidden_states=x)
-    assert backbone._dspark_inputs is None
+    assert backbone._block_input_tensors is None
 
     # Clearing aux layers removes all forward pre-hooks.
     backbone._set_aux_hidden_state_layers(())
-    assert backbone._dspark_handles == []
+    assert backbone._block_input_handles == []
 
 
 def test_dspark_native_hc_mix_delegates_without_local_hooks_and_checks_source(monkeypatch) -> None:
@@ -200,11 +254,11 @@ def test_dspark_native_hc_mix_delegates_without_local_hooks_and_checks_source(mo
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(aux_hidden_state="hc_mix")),
     )
     backbone = _make_backbone(qwen4_model, spec_cfg=hc_mix_spec, native_aux_source="hc_mix")
-    assert backbone._dspark_block_input is True
-    assert backbone._use_native_dspark_aux is True
+    assert backbone._block_input_enabled is True
+    assert backbone._native_aux_enabled is True
 
     backbone._set_aux_hidden_state_layers((0, 1, 4))
-    assert backbone._dspark_handles == []
+    assert backbone._block_input_handles == []
 
     x = torch.tensor([[1.0, 2.0]], dtype=torch.float32)
     positions = torch.tensor([0])
@@ -213,19 +267,142 @@ def test_dspark_native_hc_mix_delegates_without_local_hooks_and_checks_source(mo
     monkeypatch.setattr(base_cls, "forward", lambda self, *a, **kw: (native_sample, native_aux))
 
     sample, aux = backbone.forward(x, positions)
-    assert backbone._dspark_inputs is None
+    assert backbone._block_input_tensors is None
     assert sample is native_sample
     assert aux is native_aux
 
     # An upstream baseline exposing only 'hc_mean' must not enable native DSpark delegation
     # and must reject mismatched tuple returns rather than silently feeding hc_mean to DSpark.
     mismatched = _make_backbone(qwen4_model, spec_cfg=hc_mix_spec, native_aux_source="hc_mean")
-    assert mismatched._use_native_dspark_aux is False
+    assert mismatched._native_aux_enabled is False
     mismatched._set_aux_hidden_state_layers((1, 2))
-    assert len(mismatched._dspark_handles) == 2
+    assert len(mismatched._block_input_handles) == 2
     monkeypatch.setattr(base_cls, "forward", lambda self, *a, **kw: (native_sample, [x + 1.0, x + 2.0]))
     with pytest.raises(RuntimeError, match="expected 'hc_mix'"):
         mismatched.forward(x, positions)
+
+
+def test_dflash2_block_input_uses_attention_input_hooks(monkeypatch) -> None:
+    qwen4_model = _import_qwen4_model()
+    backbone = _make_backbone(qwen4_model, spec_cfg=_dflash2_spec_cfg())
+    monkeypatch.setattr(qwen4_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+
+    def fake_super_forward(self, input_ids, positions, **_kwargs):
+        hidden = input_ids.to(torch.float32)
+        for layer in self.layers:
+            hidden = layer(hidden, positions)
+        return hidden * 10.0
+
+    base_cls = _upstream_qwen4_model_base(qwen4_model)
+    monkeypatch.setattr(base_cls, "forward", fake_super_forward)
+    backbone._set_aux_hidden_state_layers((1, 2, 4))
+    assert backbone._block_input_enabled is True
+    assert len(backbone._block_input_handles) == 2
+
+    x = torch.tensor([[1.0, 2.0]], dtype=torch.float32)
+    positions = torch.tensor([0])
+    sample, captured = backbone.forward(x, positions)
+    assert backbone._block_input_tensors is None
+    torch.testing.assert_close(captured[0], x + 1.0)
+    torch.testing.assert_close(captured[1], x + 3.0)
+    torch.testing.assert_close(captured[2], sample)
+    torch.testing.assert_close(sample, (x + 10.0) * 10.0)
+
+
+def test_dflash2_block_input_falls_back_with_pipeline_parallelism() -> None:
+    backbone = _make_backbone(_import_qwen4_model(), spec_cfg=_dflash2_spec_cfg(), pp_size=2)
+    assert backbone._block_input_enabled is False
+    backbone._set_aux_hidden_state_layers((1, 2, 4))
+    assert backbone.aux_hidden_state_layers == (1, 2, 4)
+    assert backbone._block_input_handles == []
+
+
+def test_dflash2_hc_mean_keeps_existing_aux_path(monkeypatch) -> None:
+    qwen4_model = _import_qwen4_model()
+    backbone = _make_backbone(qwen4_model, spec_cfg=_dflash2_spec_cfg(aux_hidden_state="hc_mean"))
+    monkeypatch.setattr(qwen4_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    sentinel = (torch.ones(1, 2), [torch.zeros(1, 2)])
+    monkeypatch.setattr(backbone, "_forward_with_dflash2_aux", lambda *a, **kw: sentinel)
+    backbone._set_aux_hidden_state_layers((1,))
+    assert backbone._block_input_enabled is False
+    assert backbone._block_input_handles == []
+    assert backbone.forward(torch.zeros(1, 2), torch.zeros(1)) is sentinel
+
+
+@pytest.mark.parametrize(
+    ("aux_source", "artifact_format", "expected"),
+    [
+        (None, "sglang", "hc_mix"),
+        ("", "sglang", "hc_mix"),
+        ("block_input", None, "hc_mix"),
+        ("hc_mix", None, "hc_mix"),
+        ("hc_mean", "sglang", "hc_mean"),
+        (None, None, None),
+        (None, "other", None),
+        ("invalid", "sglang", "invalid"),
+    ],
+)
+def test_dflash2_normalizes_aux_source(aux_source, artifact_format, expected) -> None:
+    spec_cfg = _dflash2_spec_cfg(aux_hidden_state=aux_source, artifact_format=artifact_format)
+    hf_config = spec_cfg.draft_model_config.hf_config
+    _normalize_qwen4_dflash2_aux_source(hf_config)
+    assert getattr(hf_config, "aux_hidden_state", None) == expected
+
+
+@pytest.mark.parametrize(
+    ("pp_size", "architectures", "expected"),
+    [
+        (1, ("DFlash2DraftModel",), "hc_mix"),
+        (2, ("DFlash2DraftModel",), None),
+        (1, ("DFlashDraftModel",), None),
+    ],
+)
+def test_dflash2_normalizes_before_upstream_validation(monkeypatch, pp_size, architectures, expected) -> None:
+    spec_cfg = _dflash2_spec_cfg(architectures=architectures)
+    config = SimpleNamespace(
+        speculative_config=spec_cfg,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
+    )
+    seen = []
+
+    def verify(vllm_config):
+        hf_config = vllm_config.speculative_config.draft_model_config.hf_config
+        seen.append(getattr(hf_config, "aux_hidden_state", None))
+
+    monkeypatch.setattr(Qwen4ExpForConditionalGenerationConfig, "verify_and_update_config", staticmethod(verify))
+    _install_qwen4_exp_speculative_patch()
+    Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config)
+    assert seen == [expected]
+
+
+@pytest.mark.parametrize("aux_source", ["hc_mix", "hc_mean"])
+def test_native_aux_capture_delegates_without_hooks(monkeypatch, aux_source) -> None:
+    qwen4_model = _import_qwen4_model()
+    base_cls = _upstream_qwen4_model_base(qwen4_model)
+    monkeypatch.setattr(base_cls, "_aux_hidden_state_source", "hc_mean", raising=False)
+    backbone = _make_backbone(
+        qwen4_model,
+        spec_cfg=_dflash2_spec_cfg(aux_hidden_state=aux_source),
+        native_aux_source=aux_source,
+    )
+    monkeypatch.setattr(qwen4_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    sentinel = (torch.ones(1, 2), [torch.zeros(1, 2)])
+    monkeypatch.setattr(base_cls, "forward", lambda *a, **kw: sentinel)
+    backbone._set_aux_hidden_state_layers((1,))
+    assert backbone._block_input_handles == []
+    sample, aux = backbone.forward(torch.zeros(1, 2), torch.zeros(1))
+    assert sample is sentinel[0]
+    assert aux is sentinel[1]
+
+
+def test_block_input_hook_captures_positional_hidden_states() -> None:
+    qwen4_model = _import_qwen4_model()
+    backbone = _make_backbone(qwen4_model, spec_cfg=_dflash2_spec_cfg())
+    x = torch.ones(2, 3)
+    positions = torch.tensor([0, 1])
+    backbone._block_input_tensors = []
+    backbone._capture_block_input(None, (positions, x), {})
+    assert backbone._block_input_tensors == [x]
 
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="mono_forward exists only on vLLM main")

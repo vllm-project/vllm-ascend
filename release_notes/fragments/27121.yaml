@@ -1,0 +1,10 @@
+pr: 27121
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp DFlash2 speculative decoding now uses post-HC block-input
+      auxiliary hidden states by default for SGLang-format checkpoints that omit
+      `aux_hidden_state`, such as `Qwen4-35B-A3B-DFlash2`, improving draft
+      acceptance length. Set `aux_hidden_state` to `hc_mean` in the draft
+      config to keep the previous completed-layer hidden-state behavior.
+    model: Qwen4-35B-A3B

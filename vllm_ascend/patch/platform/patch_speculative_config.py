@@ -249,6 +249,14 @@ def _supports_native_qwen4_exp_hc_mix() -> bool:
     return callable(resolver) and (not sources or "hc_mix" in sources)
 
 
+def _normalize_qwen4_dflash2_aux_source(draft_hf_config) -> None:
+    aux_source = getattr(draft_hf_config, "aux_hidden_state", None)
+    artifact = getattr(draft_hf_config, "specforge_artifact", None)
+    is_sglang = isinstance(artifact, dict) and artifact.get("format") == "sglang"
+    if aux_source == "block_input" or (aux_source in (None, "") and is_sglang):
+        draft_hf_config.aux_hidden_state = "hc_mix"
+
+
 def _install_qwen4_exp_speculative_patch() -> None:
     """Relax the Qwen4Exp draft gate exactly once.
 
@@ -288,6 +296,12 @@ def _install_qwen4_exp_speculative_patch() -> None:
             # Normalize legacy DSpark 'block_input' alias to upstream's 'hc_mix'
             # before model construction invokes resolve_aux_hidden_state_source().
             draft_hf_config.aux_hidden_state = "hc_mix"
+        if (
+            is_dflash2
+            and draft_hf_config is not None
+            and getattr(parallel_config, "pipeline_parallel_size", 1) == 1
+        ):
+            _normalize_qwen4_dflash2_aux_source(draft_hf_config)
         if not (is_dflash2 or is_dspark):
             _upstream(vllm_config)
             if is_dspark_method:
