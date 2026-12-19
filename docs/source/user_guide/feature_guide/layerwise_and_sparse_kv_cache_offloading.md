@@ -200,8 +200,9 @@ Decode keeps its active KV cache in NPU memory.
 | Parameter | Description |
 | :--- | :--- |
 | `layerwise_num_shared_buffers` | Set an explicit count such as `4` to reuse buffers across eligible layers. The count must be small enough for eligible cache entries to share a slot. Omit the option for regular layerwise pooling. Independent layers keep dedicated buffers. |
-| `layerwise_prefetch_layers` | Positive integer that sets how many layers ahead AscendStore submits KV loads. For shared-buffer Prefill offload, the default is `min(layerwise_num_shared_buffers, 8)`. |
+| `layerwise_prefetch_layers` | How many layers ahead AscendStore submits KV loads. Accepts a positive integer or a decimal string that parses losslessly to one; `bool`, floats, `0` and negative values are rejected during initialization. With buffer reuse (`layerwise_num_shared_buffers` set) the default is `min(layerwise_num_shared_buffers, 8)` on either backend; without reuse it is `min(stage layer count, 8)` on Memcache/GVA and `1` on Mooncake block-key. See the [layerwise support matrix](kv_cache_pool_ascend_store.md#layerwise-support-matrix). |
 | `layerwise_independent_layers` | Model layer indices that keep dedicated buffers. Defaults to `[0]`. Set to `"all"` to give each layer a dedicated buffer. |
+| `discard_partial_chunks` | Defaults to `true` in both normal and layerwise modes: trailing tokens shorter than the cache granularity are dropped from pool writes. |
 
 For Qwen3.8-Flash-Next, eligible caches include QSA main K/V, GDN convolution
 and recurrent state, and compressed indexer K/V. The uncompressed indexer,

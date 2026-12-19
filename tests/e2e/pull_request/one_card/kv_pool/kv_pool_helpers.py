@@ -730,6 +730,11 @@ def _leg(
                 "use_layerwise": use_layerwise,
                 "lookup_rpc_port": "0",
             }
+            if use_layerwise:
+                # The A/B gates below were calibrated against the historical
+                # prefetch depth of 2; pin it so the measured ratios keep
+                # their meaning after the default moved to 1.
+                extra_config["layerwise_prefetch_layers"] = 2
             if not use_layerwise:
                 # Hybrid GDN needs the synchronous mamba state
                 # copy-after-load on the bulk path; async loads skip it and

@@ -1,0 +1,8 @@
+pr: 26704
+entries:
+  - category: breaking
+    text: Mooncake block-key layerwise KV pooling without buffer reuse now defaults `layerwise_prefetch_layers` to `1` (previously `2`). Explicitly configured values keep working unchanged; set `"layerwise_prefetch_layers": 2` to restore the previous prefetch depth.
+  - category: breaking
+    text: Invalid `layerwise_prefetch_layers` values that previously started (floats such as `1.5` were silently truncated; booleans and non-decimal strings surfaced late) are now rejected at startup. Shared-pool (`store_tp_size`) configs are now also rejected when `layerwise_num_shared_buffers` or `layerwise_prefetch_layers` is present with any value, including `0`. Remove or correct these keys to upgrade.
+  - category: bugfix
+    text: Users should be aware that `use_layerwise=true` with a backend that has no layerwise data plane (such as `yuanrong`) is now rejected on the worker side as well, with an error naming the backend instead of a late data-plane message.
