@@ -23,6 +23,7 @@ from vllm_ascend.core.recompute_scheduler import (
     RecomputeScheduler,
     RecomputeSchedulerConfig,
 )
+from vllm_ascend.core.scheduler_output import clamp_spec_tokens_to_schedule
 from vllm_ascend.ec_manager.score_ec_manager import ScoreEncoderCacheManager
 from vllm_ascend.utils import vllm_version_is
 
@@ -51,6 +52,21 @@ def _make_preempt_scheduler(*, connector=None):
 def test_recompute_scheduler_keeps_local_schedule_for_ascend_spec_padding():
     assert RecomputeScheduler.schedule is not Scheduler.schedule
     assert RecomputeScheduler.update_from_output is not Scheduler.update_from_output
+
+
+def test_clamp_spec_tokens_to_schedule_at_max_model_len():
+    # Issue #25958: num_computed=131070, 1 scheduled, max_model_len=131072
+    # leaves no room for drafted tokens after the sampled token.
+    req = SimpleNamespace(request_id="req-1", num_computed_tokens=131070)
+    assert clamp_spec_tokens_to_schedule(3, 131072, [req], {"req-1": 1}, 1) == 0
+    # Two tokens of headroom allow at most two drafted tokens.
+    req.num_computed_tokens = 131068
+    assert clamp_spec_tokens_to_schedule(3, 131072, [req], {"req-1": 1}, 1) == 2
+    # Far from the limit the requested K is unchanged, and the request
+    # closest to the limit wins when several are scheduled.
+    other = SimpleNamespace(request_id="req-2", num_computed_tokens=100)
+    assert clamp_spec_tokens_to_schedule(3, 131072, [other], {"req-2": 1}, 1) == 3
+    assert clamp_spec_tokens_to_schedule(3, 131072, [other, req], {"req-1": 1, "req-2": 1}, 1) == 2
 
 
 def test_recompute_scheduler_config_picks_sync_and_async_class():
