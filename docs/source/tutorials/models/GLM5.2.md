@@ -14,14 +14,7 @@
 
 This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
-GLM-5.3 is officially supported in vLLM Ascend v0.34.0.
-The [v0.30.0 release](../../user_guide/release_notes.md#v0300-20261029) also supports GLM-5.2 and GLM-5.3.
-
-The GLM-5.3 PD examples for 950DT and the A3 PD examples in Section 5.1
-target v0.34.0 and main. The A2 examples for ordinary PD, pooled PD and
-1M PD in Sections 5.1.3, 5.1.4 and 5.2 target v0.34.0. Other examples
-follow the `releases/v0.30.0` deployment configurations.
-Use a build containing the maintenance updates required by the selected scenario.
+`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for prefill-decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
 
 ## 2 Supported Features
 
@@ -5201,7 +5194,6 @@ Select the tab that matches your deployment hardware.
               --data-parallel-size 1 \
               --host 0.0.0.0 \
               --port 8000 \
-              --data-parallel-rank 0 \
               --data-parallel-address "$P0_IP" \
               --data-parallel-rpc-port 16600 \
               --tensor-parallel-size 1 \
@@ -5327,7 +5319,6 @@ Select the tab that matches your deployment hardware.
               --data-parallel-size 1 \
               --host 0.0.0.0 \
               --port 8000 \
-              --data-parallel-rank 0 \
               --data-parallel-address "$P0_IP" \
               --data-parallel-rpc-port 16600 \
               --tensor-parallel-size 1 \

@@ -14,7 +14,8 @@
 
 This document shows the main verification steps of the model, including supported features, feature configuration, environment preparation, single-node deployment, Prefill-Decode (PD) disaggregated deployment, multi-node deployment, and accuracy and performance evaluation.
 
-GLM-5.3-Flash is supported in **vLLM-Ascend v0.30.0 and later**.
+`GLM-5.3-Flash` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for prefill-decode (PD) disaggregation and KV cache pooling.
+
 Section 4 lists the vLLM-Ascend `{{ vllm_ascend_version }}` images for each platform.
 
 Use the matching upstream vLLM revision for the selected vLLM-Ascend version.
