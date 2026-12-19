@@ -19,10 +19,17 @@ from pathlib import Path
 
 import pytest
 from vllm import SamplingParams
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 
 MODELS = ["Qwen/Qwen3-0.6B"]
+
+
+def _captured_full_graph_sizes(worker) -> list[int]:
+    manager = worker.model_runner.cudagraph_manager
+    assert not manager.use_breakable_cg
+    return sorted({desc.num_tokens for desc in manager.graphs if desc.cg_mode == CUDAGraphMode.FULL})
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -73,6 +80,15 @@ def test_qwen3_dense_eager_mode(
             True,
             id="static_kernel_full_and_piecewise",
         ),
+        pytest.param(
+            {
+                "mode": CompilationMode.NONE,
+                "cudagraph_mode": CUDAGraphMode.FULL_DECODE_ONLY,
+                "cudagraph_capture_sizes": [1, 4, 32],
+            },
+            True,
+            id="static_kernel_full_decode_only_no_fx",
+        ),
     ],
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
@@ -89,7 +105,13 @@ def test_qwen3_dense_graph_mode(
     if enable_static_kernel:
         monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
         monkeypatch.chdir(tmp_path)
-        additional_config = {"ascend_compilation_config": {"enable_static_kernel": True, "enable_super_kernel": True}}
+        additional_config = {
+            "ascend_compilation_config": {
+                "enable_npugraph_ex": False,
+                "enable_static_kernel": True,
+                "enable_super_kernel": True,
+            }
+        }
 
     prompts = [
         "Hello, my name is",
@@ -106,6 +128,13 @@ def test_qwen3_dense_graph_mode(
         compilation_config=compilation_config,
         additional_config=additional_config,
     ) as runner:
+        if enable_static_kernel:
+            config = runner.model.llm_engine.vllm_config
+            assert config.compilation_config.mode == CompilationMode.NONE
+            assert config.additional_config["ascend_compilation_config"]["enable_npugraph_ex"] is False
+            if "cudagraph_mode" in compilation_config:
+                assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+                assert runner.model.collective_rpc(_captured_full_graph_sizes) == [[1, 4, 32]]
         outputs = runner.model.generate(prompts, sampling_params)
 
     assert len(outputs) == len(prompts)
