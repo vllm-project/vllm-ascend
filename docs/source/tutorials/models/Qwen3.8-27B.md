@@ -860,7 +860,6 @@ Send client requests to `http://<HOST_IP>:8199`.
 
 **Key differences from the A3 example in [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3):**
 
-- On A2, `HCCL_BUFFSIZE=1024` is used on both roles (the A3 example uses `512`), matching the validated A2 deployment.
 - `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` is exported on both roles to enable the FlashComm communication optimization for TP2 groups. It is equivalent to `--additional-config '{"enable_flashcomm1": true}'` and enables sequence parallelism for dense Qwen3-family checkpoints, which reduces tensor-parallel communication for this dense model.
 - `--async-scheduling` and `--distributed-executor-backend mp` are used on both roles (the A3 example does not set them).
 - Prefill uses `--max-num-batched-tokens 131072` with `--max-num-seqs 1`, so a 128K prompt is prefilled in a single chunk with the full HBM activation budget of the TP2 group; a longer prompt, up to the 262144-token context, is split into multiple rounds. Both roles use the same `--max-model-len 262144`.
