@@ -858,6 +858,38 @@ def test_visible_device_id_to_physical_device_id():
         load_extension.assert_called_once_with("vllm_ascend.vllm_ascend_C")
 
 
+def _compile_backend_config(**compilation_kwargs):
+    compilation_config = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE,
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+        splitting_ops=[],
+        cudagraph_capture_sizes=[8, 16],
+        **compilation_kwargs,
+    )
+    return SimpleNamespace(
+        compilation_config=compilation_config,
+        additional_config={"ascend_compilation_config": {}},
+        model_config=SimpleNamespace(enforce_eager=False),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            all2all_backend="allgather_reducescatter",
+            use_sequence_parallel_moe=False,
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+        _set_cudagraph_sizes=lambda: None,
+    )
+
+
+@pytest.mark.parametrize("threshold", [768, 512])
+def test_setup_compile_backend_keeps_decoder_replay_trim_threshold(threshold):
+    config = _compile_backend_config(decoder_replay_trim_threshold=threshold)
+
+    _setup_compile_backend(config, compile_backend="test_backend")
+
+    assert config.compilation_config.decoder_replay_trim_threshold == threshold
+
+
 @pytest.mark.parametrize(
     "mode",
     [

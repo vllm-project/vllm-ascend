@@ -478,6 +478,17 @@ def test_graph_step_clears_previous_replay(state, mode):
     state._gather.assert_not_called()
 
 
+@pytest.mark.parametrize(("mode", "prepares"), [(CUDAGraphMode.FULL, False), (CUDAGraphMode.PIECEWISE, True)])
+def test_only_piecewise_prepares_the_replay_batch_at_the_trim_threshold(state, mode, prepares):
+    state.layers.trim_threshold = 8
+
+    state.prepare(inputs(), mode)
+
+    # FULL graphs keep the whole batch; only a wide enough PIECEWISE graph
+    # breaks out to the replay batch.
+    assert state._gather.called is prepares
+
+
 @pytest.mark.parametrize("capture,profile", [(True, False), (False, True)])
 def test_capture_and_profile_do_not_prepare_replay(state, monkeypatch, capture, profile):
     monkeypatch.setattr(replay_mod, "get_mrv2_in_profile_run", lambda: profile)
@@ -631,6 +642,7 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
     inner = SimpleNamespace(additional_kwargs={"mc2_mask": mask}, moe_layer_index=0)
     current = [outer]
     monkeypatch.setattr(replay_mod, "get_forward_context", lambda: current[0])
+    monkeypatch.setattr(replay_mod, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(replay_mod, "get_mc2_mask", lambda: mask)
 
     @contextmanager
@@ -702,3 +714,117 @@ def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, re
     model_state.add_request(1, req_data)
     assert state.keeps_rows[1] == keeps_rows
     assert model_state._replay_start_np[1] == 7
+
+
+def test_prepare_capture_builds_the_bucket_context(state):
+    from functools import partial
+
+    from vllm.config import CUDAGraphMode
+
+    state.prepare_capture(inputs(), 8)
+
+    assert state.num_actual_tokens == 5
+    assert state.num_tokens == 8
+    assert state.layers.rows is not None and state.layers.rows.shape[0] == 5
+    assert state.layers.num_actual_rows == 5
+    assert state.layers.num_padded_rows == 8
+    assert isinstance(state.layers.context_factory, partial)
+    assert state.layers.context_factory.func == state.forward_context
+    assert state.layers.context_factory.keywords == {"cudagraph_runtime_mode": CUDAGraphMode.PIECEWISE}
+
+
+def test_graph_bucket_covers_the_tp_padded_width(state, monkeypatch):
+    monkeypatch.setattr(replay_mod, "shared_expert_dp_enabled", lambda: False)
+    state.config.parallel_config.tensor_parallel_size = 8
+    state.config.parallel_config.use_sequence_parallel_moe = True
+    state.layers.trim_threshold = 8
+    state.graphs = SimpleNamespace(sizes=[4, 8, 16, 32], run=Mock())
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=16,
+        query_start_loc_np=np.array([0, 6], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([6], dtype=np.int32),
+        is_dummy=False,
+    )
+    replay_inputs = replay_mod.DecoderReplayInputs(batch, (), torch.empty(1, 6), [], torch.zeros(1, dtype=torch.int32))
+
+    state.prepare(replay_inputs, CUDAGraphMode.PIECEWISE)
+
+    # Two kept rows are padded to 8 for the TP split, so the bucket must be 8
+    # rather than the smallest bucket that holds the raw rows (4).
+    assert state.num_actual_tokens == 2
+    assert state.num_tokens == 8
+    assert state.layers.num_padded_rows == 8
+    assert state.layers.run_graph is state.graphs.run
+
+
+def test_break_without_trim_runs_the_whole_batch_through_the_replay_graph(state):
+    state.layers.trim_threshold = 8
+    state.graphs = SimpleNamespace(sizes=[16, 32], run=Mock())
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=16,
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([2], dtype=np.int32),
+        is_dummy=False,
+    )
+    replay_inputs = replay_mod.DecoderReplayInputs(batch, (), torch.empty(1, 2), [], torch.zeros(1, dtype=torch.int32))
+
+    state.prepare(replay_inputs, CUDAGraphMode.PIECEWISE)
+
+    # Nothing is trimmed (a query no wider than the window), but the graph
+    # still breaks out at its captured width, so the whole batch goes through
+    # the replay graph instead of an eager tail.
+    assert state.layers.run_graph is state.graphs.run
+    assert state.layers.num_padded_rows == 16
+    assert state.layers.rows is not None
+    assert state.layers.rows.shape[0] == 2
+    state._gather.assert_called_once()
+
+
+def test_replay_graph_stats_count_break_hits_and_bucket_misses(state):
+    state.layers.trim_threshold = 8
+    state.graphs = SimpleNamespace(sizes=[16], run=Mock())
+
+    state.prepare(inputs(), CUDAGraphMode.PIECEWISE)
+
+    assert state.replay_stats["break_hit"] == 1
+
+    # A replay batch wider than the largest bucket falls back to eager layers.
+    state.graphs = SimpleNamespace(sizes=[4], run=Mock())
+
+    state.prepare(inputs(), CUDAGraphMode.PIECEWISE)
+
+    assert state.replay_stats["fallback"] == 1
+    assert state.layers.run_graph is None
+
+
+def test_untrimmed_break_wider_than_the_replay_bucket_falls_back_to_eager(state):
+    state.layers.trim_threshold = 8
+    state.graphs = SimpleNamespace(sizes=[16], run=Mock())
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=64,
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([2], dtype=np.int32),
+        is_dummy=False,
+    )
+    replay_inputs = replay_mod.DecoderReplayInputs(batch, (), torch.empty(1, 2), [], torch.zeros(1, dtype=torch.int32))
+
+    state.prepare(replay_inputs, CUDAGraphMode.PIECEWISE)
+
+    # Prompt logprobs / full auxiliary outputs keep every row, so the batch may
+    # be wider than the largest replay bucket; it falls back to the eager tail
+    # instead of widening the replay graph (a memory trade-off).
+    assert state.layers.rows is None
+    assert state.layers.run_graph is None
+    assert state.layers.num_padded_rows is None
+    assert state.replay_stats["fallback"] == 1
+    assert state.replay_stats["break_hit"] == 0
+    state._gather.assert_not_called()
