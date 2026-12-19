@@ -43,6 +43,8 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
+    _conv_output_buffer: torch.Tensor | None = None
+
     def build(
         self,
         common_prefix_len,
@@ -102,6 +104,15 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         metadata.spec_decode_metadata = None
         if metadata.num_spec_decodes:
             self._stage_spec(metadata, m.num_reqs)
+            conv_output_buffer = self._conv_output_buffer
+            if conv_output_buffer is not None:
+                # All layers share the same padding rows. Clear them once per
+                # step, preserving the buffer address across graph replays.
+                required = max(metadata.num_spec_decode_tokens, m.num_reqs * (self.num_spec + 1))
+                if required <= conv_output_buffer.shape[0]:
+                    conv_output_buffer.zero_()
+                else:
+                    conv_output_buffer = None
             state_indices = metadata.spec_state_indices_tensor[:, 0]
             starts = metadata.spec_query_start_loc
             metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
@@ -110,6 +121,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
                     query_start_loc=starts,
                     cache_indices=state_indices,
                     num_accepted_tokens=metadata.num_accepted_tokens,
+                    output_buffer=conv_output_buffer,
                 ),
                 actual_seq_lengths=None,
             )
@@ -202,6 +214,17 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+        layer = vllm_config.compilation_config.static_forward_context.get(layer_names[0]) if layer_names else None
+        if getattr(layer, "use_shared_conv_output", False):
+            capacity = max(
+                vllm_config.scheduler_config.max_num_seqs * (self.num_spec + 1),
+                self.decode_cudagraph_max_bs,
+            )
+            self._conv_output_buffer = torch.empty(
+                (capacity, 3 * layer.local_projection_size),
+                dtype=vllm_config.model_config.dtype,
+                device=device,
+            )
 
     def _get_recoverssm_context(self) -> KDARecoverSSMCommitContext:
         if self.recoverssm_context is not None:

@@ -885,15 +885,25 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Prefill copies its output and speculative dispatch scatters both token
         # groups. Recurrent writeback handles decode padding without a pre-clear.
         if use_spec:
+            direct_spec_out = None
             if self.use_recoverssm:
                 records = self.recoverssm_records
                 assert records is not None
+                v_spec_4d = rearrange(v_spec)
+                if (
+                    spec_token_indx is None
+                    and core_attn_out.dtype == v_spec_4d.dtype
+                    and core_attn_out.shape[1] >= v_spec_4d.shape[1]
+                    and core_attn_out.stride()[2:] == (self.head_dim, 1)
+                ):
+                    direct_spec_out = core_attn_out[:, : v_spec_4d.shape[1]]
                 # One paged checkpoint per request; verification only records
                 # compact updates. MRV2 commits after rejection sampling.
+                # Commit uses normalized keys and decay, so chunked Verify can omit key_gate.
                 spec_output = kda_recoverssm_verify(
                     rearrange(q_spec),
                     rearrange(k_spec),
-                    rearrange(v_spec),
+                    v_spec_4d,
                     g1_spec,
                     beta_spec,
                     self.A_log.reshape(-1),
@@ -905,9 +915,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     spec_query_start_loc,
                     spec_state_indices_tensor[:, 0],
                     self.num_spec + 1,
+                    out=direct_spec_out,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
                     chunked_workspace=records.chunked_workspace,
+                    write_key_gate=False,
                 )
             else:
                 spec_output = recurrent_kda(
@@ -926,7 +938,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     use_upstream_recurrent=spec_meta.use_upstream_recurrent,
                 )
             if spec_token_indx is None:
-                core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
+                if direct_spec_out is None:
+                    core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
             else:
                 core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
 
