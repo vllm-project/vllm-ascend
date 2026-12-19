@@ -283,6 +283,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
+            if self.speculative_config.method == "mtp" and not self.use_pp:
+                self.speculator.accepted_length_provider = self._mtp_accepted_lengths
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -824,6 +826,7 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
+        self.model_state._ascend_tail_checkpoints = getattr(scheduler_output, "_ascend_tail_checkpoints", None)
         # Reduced LMHead padding needs synchronized token buckets for V2,
         # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
         # DCP>1 retains full capacity and the original coordination policy.
@@ -1685,6 +1688,14 @@ class NPUModelRunner(GPUModelRunner):
         the v2 model runner pipeline is stable.
         """
         self.num_computed_tokens_event.synchronize()
+
+    def _mtp_accepted_lengths(self, input_batch):
+        # postprocess_sampled already staged the exact counts for the next
+        # target step. Reuse that transfer after the draft prefill launch.
+        if self._can_skip_spec_cpu_length_sync():
+            return None
+        self.num_computed_tokens_event.synchronize()
+        return self.num_computed_tokens_cpu.numpy()[input_batch.idx_mapping_np[: input_batch.num_reqs]]
 
     def _update_seq_lens_cpu(
         self,

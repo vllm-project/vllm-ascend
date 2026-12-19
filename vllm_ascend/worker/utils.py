@@ -1,7 +1,8 @@
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from itertools import chain
+from functools import lru_cache
+from itertools import chain, product
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
@@ -16,6 +17,9 @@ from vllm.v1.worker.utils import (
     prepare_kernel_block_sizes,
     select_common_block_size,
 )
+
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.batch_memcpy import batch_memcpy_kernel
 
 
 def copy_kv_cache_blocks_inplace(
@@ -53,7 +57,65 @@ def copy_kv_cache_blocks_inplace(
             blocks[copy.dst_block_id].copy_(source_blocks[index])
 
 
+@lru_cache(maxsize=32)
+def _kv_page_byte_segments(
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    page_stride: int,
+    element_size: int,
+) -> tuple[tuple[int, ...], int] | None:
+    # Source and destination have identical strides. A permutation of dense
+    # dimensions can be copied in physical order. For sparse layouts only
+    # copy the occupied contiguous spans, preserving padding and aliases.
+    if any(size == 0 for size in shape) or page_stride <= 0:
+        return None
+    axes = sorted((stride, size) for size, stride in zip(shape, strides, strict=True) if size > 1)
+    contiguous = span = segments = 1
+    sparse_axes = []
+    for stride, size in axes:
+        if stride < span:
+            return None
+        if stride == contiguous and segments == 1:
+            contiguous *= size
+        else:
+            segments *= size
+            if segments > 32:
+                return None
+            sparse_axes.append(range(0, size * stride, stride))
+        span += (size - 1) * stride
+    if span > page_stride:
+        return None
+    return tuple(sum(offsets) * element_size for offsets in product(*sparse_axes)), contiguous * element_size
+
+
 def _copy_disjoint_kv_pages(blocks: torch.Tensor, copies: Sequence[KVCacheBlockCopy]) -> None:
+    if (
+        len(copies) >= 2
+        and blocks.device.type == "npu"
+        and get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY)
+        and len({copy.dst_block_id for copy in copies}) == len(copies)
+    ):
+        element_size = blocks.element_size()
+        stride_bytes = blocks.stride(0) * element_size
+        layout = _kv_page_byte_segments(tuple(blocks.shape[1:]), blocks.stride()[1:], blocks.stride(0), element_size)
+        if layout is not None:
+            offsets, size = layout
+            count = len(copies) * len(offsets)
+            if count <= 65535:
+                base = blocks.data_ptr()
+                descriptors = torch.tensor(
+                    [
+                        [base + copy.src_block_id * stride_bytes + offset for copy in copies for offset in offsets],
+                        [base + copy.dst_block_id * stride_bytes + offset for copy in copies for offset in offsets],
+                        [size] * count,
+                    ],
+                    dtype=torch.int64,
+                    device="cpu",
+                    pin_memory=True,
+                ).to(device=blocks.device, non_blocking=True)
+                src, dst, sizes = descriptors.unbind(0)
+                batch_memcpy_kernel[(count,)](src, dst, sizes, BLOCK_SIZE=8192)
+                return
     for copy in copies:
         blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
 
@@ -152,6 +214,82 @@ def prepare_kv_cache_copy_pages(
     return views
 
 
+def _batch_page_views(views, copies):
+    """Submit one asynchronous descriptor buffer for independent view spans."""
+    if not views or not copies or views[0].device.type != "npu":
+        return False
+    if not get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY):
+        return False
+    return _submit_page_plan([(views, copies)], views[0].device)
+
+
+@lru_cache(maxsize=32)
+def _span_arrays(signature):
+    import numpy as np
+
+    entries = []
+    for ptr, shape, strides, width in signature:
+        layout = _kv_page_byte_segments(shape, strides[1:], strides[0], width)
+        if layout is None:
+            return None
+        offsets, size = layout
+        entries.extend((ptr + offset, strides[0] * width, size) for offset in offsets)
+    return np.array(entries, dtype=np.int64).T.copy()
+
+
+def _plan_arrays(plan, device):
+    import numpy as np
+
+    blocks = []
+    count = 0
+    for views, copies in plan:
+        if not views or not copies or any(v.device != device for v in views):
+            return None
+        spec = _span_arrays(
+            tuple((v.data_ptr(), tuple(v.shape[1:]), tuple(v.stride()), v.element_size()) for v in views)
+        )
+        if spec is None:
+            return None
+        count += spec.shape[1] * len(copies)
+        if count > 65535:
+            return None
+        blocks.append((spec, copies))
+    if not count:
+        return None
+    result = np.empty((3, count), dtype=np.int64)
+    start = 0
+    for (base, stride, size), copies in blocks:
+        end = start + len(copies) * len(base)
+        ids = np.array([(c.src_block_id, c.dst_block_id) for c in copies], dtype=np.int64)
+        addresses = result[:2, start:end].reshape(2, len(copies), len(base))
+        np.multiply(ids.T[:, :, None], stride, out=addresses)
+        addresses += base
+        result[2, start:end].reshape(-1, len(base))[:] = size
+        start = end
+    # Disjoint writes sorted by address have monotonic ends. Only the
+    # last write starting before each source end needs to be checked.
+    src, dst, size = result
+    idx = dst.argsort()
+    begin = dst[idx]
+    end = begin + size[idx]
+    if (begin[1:] < end[:-1]).any():
+        return None
+    k = begin.searchsorted(src + size, side="left")
+    if ((k > 0) & (end[k - 1] > src)).any():
+        return None
+    return result
+
+
+def _submit_page_plan(plan, device):
+    array = _plan_arrays(plan, device)
+    if array is None:
+        return False
+    desc = torch.from_numpy(array).pin_memory()
+    x, y, lengths = desc.to(device, non_blocking=True).unbind(0)
+    batch_memcpy_kernel[(array.shape[1],)](x, y, lengths, BLOCK_SIZE=8192)
+    return True
+
+
 @contextmanager
 def defer_grouped_kv_cache_copies(
     scheduler_output: SchedulerOutput,
@@ -180,7 +318,18 @@ def defer_grouped_kv_cache_copies(
         yield
     finally:
         scheduler_output.kv_cache_block_copies = copies
+    # Distinct group owners may still share physical storage. Check every
+    # destination byte span against all sources and writes before submission.
+    if (
+        len(plan) > 1
+        and plan[0][0][0].device.type == "npu"
+        and get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY)
+        and _submit_page_plan(plan, plan[0][0][0].device)
+    ):
+        return
     for pages, group_copies in plan:
+        if _batch_page_views(pages, group_copies):
+            continue
         for view in pages:
             _copy_disjoint_kv_pages(view, group_copies)
 
@@ -210,6 +359,16 @@ def _prepare_grouped_kv_cache_copies(
     # group-indexed block table. A reverse CoW may only preserve a cached
     # state, leaving no destination in the scheduled block tables.
     group_by_dst: dict[int, int] = {}
+    # Reverse copies preserve a block hash rather than installing the new
+    # block in the request table. Resolve those pages from the retained hash.
+    sources_by_dst = {c.dst_block_id: c.src_block_id for c in copies}
+    for src, dst, owner in getattr(scheduler_output, "_ascend_cow_owners", ()):
+        if dst not in destinations or not 0 <= owner < len(cache_groups):
+            return None
+        if sources_by_dst.get(dst) != src:
+            return None
+        if group_by_dst.setdefault(dst, owner) != owner:
+            return None
     for tables in chain(
         (request.block_ids for request in scheduler_output.scheduled_new_reqs),
         scheduler_output.scheduled_cached_reqs.new_block_ids,
