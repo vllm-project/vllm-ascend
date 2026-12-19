@@ -29,10 +29,19 @@ def softmax_batch_invariant(input_, dim, dtype=None):
     elif dtype is not None:
         input_ = input_.to(dtype=dtype)
 
+    out_dtype = input_.dtype
+    if input_.numel() == 0:
+        return input_.clone()
+
+    # Upcast fp16/bf16 to fp32 for exp/sum accumulation to match aten::softmax
+    # and prevent fp16 sum(exp(x)) from overflowing to +inf (> 65504, e.g., on
+    # LLM vocabularies) and zeroing out the entire output row.
+    compute_input = input_.float() if out_dtype in (torch.float16, torch.bfloat16) else input_
+
     # Compute softmax in a deterministic way
     # First subtract max for numerical stability (standard practice)
-    input_max = torch.amax(input_, dim=dim, keepdim=True)
-    input_ = input_ - input_max
-    exp_x = torch.exp(input_)
+    input_max = torch.amax(compute_input, dim=dim, keepdim=True)
+    exp_x = torch.exp(compute_input - input_max)
     sum_exp_x = torch.sum(exp_x, dim=dim, keepdim=True)
-    return exp_x / sum_exp_x
+    result = exp_x / sum_exp_x
+    return result.to(dtype=out_dtype) if result.dtype != out_dtype else result
