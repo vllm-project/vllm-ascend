@@ -142,6 +142,9 @@ class HardwareCapability(Enum):
     FUSED_CATEGORICAL_SAMPLING = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
+    # Enable the token-tiled Triton kernel for single-head SISO RoPE.
+    # Its interleaved tiles can exceed the unified buffer on earlier profiles.
+    SISO_ROPE_TOKEN_TILING = auto()
     # Pass ``glu_alpha`` and ``glu_bias`` to the fused dequant-SwiGLU-quant operator.
     FUSED_SWIGLU_TUNING_ARGS = auto()
     # Select the compatibility GatedDeltaNet core and state-dtype implementation.
@@ -588,6 +591,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+                    HardwareCapability.SISO_ROPE_TOKEN_TILING,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,
                     HardwareCapability.GRAPH_NORM_QUANT_FUSION,
