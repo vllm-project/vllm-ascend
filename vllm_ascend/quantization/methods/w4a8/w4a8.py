@@ -21,11 +21,12 @@ import numpy as np
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
+from vllm.forward_context import is_forward_context_available
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -50,6 +51,8 @@ _INT4_VALUES_PER_BYTE = 2
 _INT4_VALUES_PER_INT32 = 8
 _INT4_NZ_OUTPUT_ALIGNMENT = 64
 _INT4_NZ_INPUT_ALIGNMENT = 16
+_DYNAMIC_QUANT_PADDING_LANES = 32
+_MAX_SORTED_ROUTING_ROWS = 8192
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -140,12 +143,14 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         # Only per-channel W4A8 is supported, this parameter will be removed soon.
         self.is_per_channel_weight = True
         self.quant_method = vllm_config.quant_config.get_name()
-        self.tp_size = (
-            1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
-        )
-        self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        parallel_config = vllm_config.parallel_config
+        self.tp_size = 1 if parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
+        self.use_expert_weight_list = parallel_config.enable_eplb is True
         if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
             raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
+
+        # With EP off, the EP group spans the expert TP shards (TP x DP x PCP) within one pipeline stage.
+        self._has_sharded_experts = not parallel_config.enable_expert_parallel and get_ep_group().world_size > 1
 
         try:
             device_group = get_mc2_group().device_group
@@ -518,7 +523,15 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             return False
         if activation == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
-        return True
+        return not self._uses_shared_activation_scale(activation)
+
+    def _uses_shared_activation_scale(self, activation: MoEActivation) -> bool:
+        return (
+            self._has_sharded_experts
+            and activation == MoEActivation.SILU
+            and is_forward_context_available()
+            and _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER
+        )
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         hidden_states = mlp_compute_input.hidden_states
@@ -588,7 +601,38 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         return hidden_states
 
     def apply_act_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
-        return torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
+        if not self._uses_shared_activation_scale(mlp_compute_input.activation) or hidden_states.shape[0] == 0:
+            return torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
+
+        # The dispatcher maps each original token/expert assignment to its sorted row.
+        # Exchange maxima in original assignment order across all expert shards.
+        router_to_sorted = mlp_compute_input.expanded_row_idx
+        assert router_to_sorted is not None
+        router_to_sorted = router_to_sorted.reshape(-1).long()
+        local_max = hidden_states.abs().amax(dim=-1)
+        in_router_order = local_max.gather(0, router_to_sorted)
+
+        # vLLM's EP group spans TP x DP x PCP within this pipeline stage even with EP off.
+        group = get_ep_group()
+        shard_maxima = group.all_gather(in_router_order, dim=0).view(group.world_size, -1)
+        if group.world_size == 2:
+            full_max = torch.maximum(shard_maxima[0], shard_maxima[1])
+        else:
+            full_max = shard_maxima.amax(dim=0)
+        if full_max.numel() <= _MAX_SORTED_ROUTING_ROWS:
+            # Invert the dispatch permutation on AI Core. FP32 represents every
+            # index in this range exactly, while integer argsort can run on AI CPU.
+            sorted_to_router = torch.argsort(router_to_sorted.float())
+            in_sorted_order = full_max.gather(0, sorted_to_router)
+        else:
+            in_sorted_order = torch.zeros_like(full_max).scatter_(0, router_to_sorted, full_max)
+
+        # Aligned padding supplies the full-row maximum to the native INT8 quantizer.
+        quant_input = torch.cat(
+            (hidden_states, in_sorted_order.unsqueeze(-1).expand(-1, _DYNAMIC_QUANT_PADDING_LANES)), dim=-1
+        )
+        quantized, scale = torch_npu.npu_dynamic_quant(quant_input, dst_type=torch.int8)
+        return quantized[:, : hidden_states.shape[-1]].contiguous(), scale
 
     def apply_gmm2(self, mlp_compute_input: MoEMlpComputeInput, hidden_states, act_out_scale):
         _, _, w2, w2_scale = self._get_mlp_weights(mlp_compute_input.layer)
