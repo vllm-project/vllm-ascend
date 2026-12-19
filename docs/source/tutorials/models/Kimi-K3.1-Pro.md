@@ -16,7 +16,7 @@ Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonsh
 
 This guide provides basic and 1M configurations with one four-node Prefill (P) instance and one four-node Decode (D) instance (1P1D) for Atlas 800I A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the Atlas 800I A3 pooled reference and the 950DT Products pooled configuration.
 
-Kimi K3.1 Pro is supported in **vLLM-Ascend v0.30.0 and later**. This guide follows the deployment configurations on the vLLM-Ascend `releases/v0.34.0` branch for both Atlas 800I A3 and 950DT Products, using **vLLM v0.34.0** as a reference. See [Section 4.1](#41-docker-image-installation) for the platform-specific images. Supported scenarios, performance, and configuration interfaces may evolve in later releases.
+Kimi K3.1 Pro is supported in **vLLM-Ascend v0.30.0 and later**. In **vLLM-Ascend v0.34.0**, Kimi K3.1 Pro supports PD separation and W4A8C8 quantization on both Atlas 800I A3 and 950DT Products. This guide follows the deployment configurations on the vLLM-Ascend `releases/v0.34.0` branch for both Atlas 800I A3 and 950DT Products, using **vLLM v0.34.0** as a reference. See [Section 4.1](#41-docker-image-installation) for the platform-specific images. Supported scenarios, performance, and configuration interfaces may evolve in later releases.
 
 ## 2 Supported Features {: #2-supported-features}
 
