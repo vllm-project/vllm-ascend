@@ -1,0 +1,87 @@
+# A3-560T single-node (16 NPUs) performance validation for the top32 BF16
+# DeepSeek-V4.1-Flash checkpoint.
+test_cases:
+  - name: DeepSeek_V41_Flash_BF16_top32_A3
+    model: vllm-ascend/DeepSeek-V4.1-flash-bf16-top32
+    envs:
+      ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+      SERVER_PORT: DEFAULT_PORT
+      VLLM_USE_MODELSCOPE: "true"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "36000"
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      HCCL_BUFFSIZE: "1024"
+      HCCL_OP_EXPANSION_MODE: AIV
+      OMP_PROC_BIND: "false"
+      OMP_NUM_THREADS: "10"
+    server_cmd:
+      - --host
+      - 0.0.0.0
+      - --port
+      - $SERVER_PORT
+      - --max-model-len
+      - "150000"
+      - --max-num-batched-tokens
+      - "8192"
+      - --gpu-memory-utilization
+      - "0.90"
+      - --max-num-seqs
+      - "32"
+      - --data-parallel-size
+      - "4"
+      - --tensor-parallel-size
+      - "4"
+      - --enable-expert-parallel
+      - --tokenizer-mode
+      - deepseek_v41
+      - --reasoning-parser
+      - deepseek_v41
+      - --tool-call-parser
+      - deepseek_v41
+      - --enable-auto-tool-choice
+      - --safetensors-load-strategy
+      - lazy
+      - --block-size
+      - "128"
+      - --kv-cache-dtype
+      - bfloat16
+      - --swa-bounded-replay
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":5}'
+      - --async-scheduling
+      - --no-enable-prefix-caching
+      - --api-server-count
+      - "1"
+      - --engram-config
+      - '{"cpu_offload":true,"dp_shared_memory":true}'
+      - --additional-config
+      - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_fused_mc2":1,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
+      - --trust-remote-code
+    # Baseline/threshold will be added after the first A3 calibration run.
+    benchmarks:
+      perf_gsm8k_2k:
+        case_type: performance
+        dataset_path: vllm-ascend/gsm8k
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 32
+        max_out_len: 2048
+        batch_size: 12
+        request_rate: 10000
+        temperature: 0
+        seed: 42
+        ignore_eos: true
+      perf_16k_2k:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix0_in16384_bs1200_deepseek
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 32
+        max_out_len: 2048
+        batch_size: 12
+        request_rate: 10000
+        temperature: 0
+        seed: 42
+        ignore_eos: true
