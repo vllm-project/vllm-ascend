@@ -27,6 +27,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
     set_scheduler_device,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
@@ -306,6 +307,11 @@ class MooncakeBackend(Backend):
     LAYERWISE_SEND_FENCE_BACKLOG = 8
 
     @classmethod
+    def bind_key_codec(cls, vllm_config: Any) -> KVPoolKeyCodec | None:
+        """Build the optional codec before initializing the Mooncake store."""
+        return KVPoolKeyCodec.from_vllm_config(vllm_config)
+
+    @classmethod
     def bind_layerwise_keys(
         cls,
         *,
@@ -411,7 +417,9 @@ class MooncakeBackend(Backend):
         lazy_init: bool = False,
         contribute_memory: bool = True,
         extra_config: dict[str, Any] | None = None,
+        key_codec: KVPoolKeyCodec | None = None,
     ):
+        self._key_codec = key_codec
         self.parallel_config = parallel_config
         self.config = MooncakeStoreConfig.load_from_env()
         if self.config.protocol != "ascend":
@@ -622,9 +630,9 @@ class MooncakeBackend(Backend):
         )
 
     @classmethod
-    def create_scheduler_client(cls, parallel_config: ParallelConfig):
+    def create_scheduler_client(cls, parallel_config: ParallelConfig, key_codec: KVPoolKeyCodec | None = None):
         set_scheduler_device(parallel_config)
-        return cls(parallel_config, contribute_memory=False)
+        return cls(parallel_config, contribute_memory=False, key_codec=key_codec)
 
     def set_device(self):
         torch.npu.set_device(self.device_id)
@@ -690,9 +698,10 @@ class MooncakeBackend(Backend):
         with self._store_init_lock:
             if self.store is None:
                 return [0] * len(keys)
+            wire_keys = self._wire_keys(keys)
             if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
-                return self.store.batch_is_exist(keys, self._prefetch_conf.options)
-            return self.store.batch_is_exist(keys)
+                return self.store.batch_is_exist(wire_keys, self._prefetch_conf.options)
+            return self.store.batch_is_exist(wire_keys)
 
     def remove_all(self) -> None:
         """Delete every object on the Mooncake master. The client stays open."""
@@ -737,12 +746,12 @@ class MooncakeBackend(Backend):
         method = getattr(self.store, operation, None)
         if not callable(method):
             raise RuntimeError(f"Mooncake client does not support {operation}")
-        return require_aligned_batch_results(operation, keys, method(*args))
+        wire_keys = self._wire_keys(keys)
+        return require_aligned_batch_results(operation, keys, method(wire_keys, *args))
 
     def batch_put_start(self, keys: list[str], sizes: list[int]) -> list[int]:
         return self._call_layerwise_batch(
             "batch_put_session_start",
-            keys,
             keys,
             sizes,
             self._build_replicate_config(),
@@ -758,20 +767,19 @@ class MooncakeBackend(Backend):
         return self._call_layerwise_batch(
             "batch_put_from_multi_buffer_ranges",
             keys,
-            keys,
             all_buffers,
             all_sizes,
             all_dst_offsets,
         )
 
     def batch_commit(self, keys: list[str]) -> list[int]:
-        return self._call_layerwise_batch("batch_put_session_end", keys, keys)
+        return self._call_layerwise_batch("batch_put_session_end", keys)
 
     def batch_revoke(self, keys: list[str]) -> list[int]:
-        return self._call_layerwise_batch("batch_put_session_revoke", keys, keys)
+        return self._call_layerwise_batch("batch_put_session_revoke", keys)
 
     def batch_get_start(self, keys: list[str]) -> list[int]:
-        return self._call_layerwise_batch("batch_get_session_start", keys, keys)
+        return self._call_layerwise_batch("batch_get_session_start", keys)
 
     def batch_copy_get(
         self,
@@ -782,7 +790,6 @@ class MooncakeBackend(Backend):
     ) -> list[int]:
         return self._call_layerwise_batch(
             "batch_get_into_multi_buffer_ranges",
-            keys,
             keys,
             all_buffers,
             all_sizes,
@@ -796,7 +803,7 @@ class MooncakeBackend(Backend):
         method = getattr(self.store, "batch_get_session_end", None)
         if not callable(method):
             raise RuntimeError("Mooncake client does not support batch_get_session_end")
-        return int(method(keys))
+        return int(method(self._wire_keys(keys)))
 
     def put(
         self,
@@ -813,10 +820,11 @@ class MooncakeBackend(Backend):
             raise ValueError("Mooncake does not support Host pool transfers")
         self.ensure_initialized()
         assert self.store is not None
+        wire_keys = self._wire_keys(keys)
         try:
             config = self._build_replicate_config()
             _emit_whole_key_debug_event("put", len(keys))
-            res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
+            res = self.store.batch_put_from_multi_buffers(wire_keys, addrs, sizes, config)
             failed_codes = [int(value) for value in res if value < 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -864,6 +872,7 @@ class MooncakeBackend(Backend):
             logger.debug("Failed to get key details. keys=%s", keys)
             return
         assert self.store is not None
+        wire_keys = self._wire_keys(keys)
         logger.debug(
             "MooncakeBackend.get enter keys=%d sample_keys=%s",
             len(keys),
@@ -871,7 +880,7 @@ class MooncakeBackend(Backend):
         )
         try:
             _emit_whole_key_debug_event("get", len(keys))
-            res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
+            res = self.store.batch_get_into_multi_buffers(wire_keys, addrs, sizes)
             res_list = list(res)
             failed_codes = [int(value) for value in res_list if value < 0]
             failed_count = len(failed_codes)

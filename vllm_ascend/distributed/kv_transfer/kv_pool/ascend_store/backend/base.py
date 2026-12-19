@@ -10,6 +10,7 @@ from vllm.config import ParallelConfig
 from vllm.platforms import current_platform
 from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
 # QoS range supported by the pooled KV store backends. A larger value
@@ -100,9 +101,20 @@ def set_scheduler_device(parallel_config: ParallelConfig) -> None:
 class Backend(ABC):
     store: Any | None = None
     layerwise_data_plane: str | None = None
+    _key_codec: KVPoolKeyCodec | None = None
     # Whether the connector must filter existing keys before calling put().
     requires_exists_before_put: bool = True
     strict_get_results: bool = False
+
+    @classmethod
+    def bind_key_codec(cls, vllm_config: Any) -> KVPoolKeyCodec | None:
+        """Build an optional wire-key codec before initializing the store."""
+        return None
+
+    def _wire_keys(self, keys: list[str]) -> list[str]:
+        if self._key_codec is None:
+            return keys
+        return [self._key_codec.encode(key) for key in keys]
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:

@@ -3,6 +3,7 @@
 
 """Lock wire formats across the bound scheduler/worker key interface."""
 
+import base64
 import unittest
 from copy import deepcopy
 from itertools import product
@@ -18,6 +19,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 
@@ -410,6 +412,50 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                         self.assertEqual(kvpp_keys.make_hit_check_keys(group, "hash", 2), owners)
                         ordinary = replicated_keys.make_hit_check_keys(group, "hash", 1)
                         self.assertTrue(set(owners).isdisjoint(ordinary))
+
+    def test_mooncake_full_key_families_are_compactable(self):
+        digest = bytes(range(32))
+        digest_hex = digest.hex()
+        writer = KVPoolKeyCodec()
+        logical_keys = []
+        wire_keys = []
+        scenarios = [
+            ("plain", 1, False, False, False),
+            ("pp", 2, False, False, False),
+            ("kvpp", 1, False, True, False),
+            ("stacked-pcp-dcp", 1, False, False, True),
+            ("hybrid", 1, True, False, False),
+            ("hybrid-pp", 2, True, False, False),
+        ]
+        for name, pp_size, hybrid, kvpp, stacked in scenarios:
+            with self.subTest(family=name):
+                config = self.make_config(pp_size)
+                config.additional_config = {"enable_kvpp": kvpp}
+                config.model_config.use_mla = stacked
+                config.cache_config.prefix_match_unit = None
+                parallel = config.parallel_config
+                parallel.prefill_context_parallel_size = 2 if stacked else 4 if kvpp else 1
+                parallel.decode_context_parallel_size = 4 if stacked else 1
+                parallel.cp_kv_cache_interleave_size = 16
+                builder = MooncakeBackend.bind_layerwise_keys(
+                    vllm_config=config,
+                    kv_cache_config=self.make_cache_config(2 if hybrid else 1),
+                    model_name="model",
+                    use_hybrid=hybrid,
+                    grouped_block_size=[16, 32] if hybrid else [16],
+                )
+                keys = builder.make_hit_check_keys(0, digest_hex, num_ranks=1)
+                encoded = [writer.encode(key) for key in keys]
+                self.assertTrue(keys)
+                self.assertTrue(all(len(key.encode("ascii")) == 65 for key in encoded))
+                for wire_key in encoded:
+                    payload = base64.urlsafe_b64decode(wire_key[1:] + "==")
+                    self.assertEqual(payload[-32:], digest)
+                logical_keys.extend(keys)
+                wire_keys.extend(encoded)
+
+        reader = KVPoolKeyCodec()
+        self.assertEqual([reader.encode(key) for key in reversed(logical_keys)], list(reversed(wire_keys)))
 
     @staticmethod
     def make_config(pp_size=1):
