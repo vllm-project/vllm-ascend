@@ -1828,21 +1828,25 @@ class MooncakeConnectorScheduler:
         return isinstance(compress_ratios, (list, tuple, dict))
 
     def _get_group_transfer_info(self, group: Any) -> GroupTransferInfo:
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
         specs = self._get_group_unique_specs(group)
         first_spec = specs[0] if specs else get_group_layout(group)
         block_size = getattr(get_group_layout(group), "block_size", getattr(first_spec, "block_size", self.block_size))
         is_state_group = any(isinstance(spec, MambaSpec) for spec in specs)
-        sliding_window = 0
+
+        # The manager includes the extra history retained by multi-module MTP (vLLM #75094).
+        blocks_per_window = 0
+        if issubclass(group.manager_cls, SlidingWindowManager):
+            blocks_per_window = cdiv(group.sliding_window_reach, block_size) + 1
         compress_ratio = 1
         for spec in specs:
-            if isinstance(spec, SlidingWindowSpec):
-                sliding_window = spec.sliding_window
-            elif hasattr(spec, "compress_ratio"):
+            if not isinstance(spec, SlidingWindowSpec) and hasattr(spec, "compress_ratio"):
                 compress_ratio = spec.compress_ratio
 
         return GroupTransferInfo(
             tokens_per_block=block_size * max(1, int(compress_ratio)),
-            blocks_per_window=cdiv(sliding_window, block_size) + 1 if sliding_window else 0,
+            blocks_per_window=blocks_per_window,
             is_state_group=is_state_group,
             dcp_sharded=first_spec.dcp_sharded,
         )
