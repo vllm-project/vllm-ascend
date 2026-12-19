@@ -13,6 +13,205 @@ RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 
 
 @triton.jit
+def _softplus(x, beta, threshold):
+    scaled = beta * x
+    return tl.where(scaled <= threshold, tl.log(1.0 + tl.exp(scaled)) / beta, x)
+
+
+@triton.jit
+def _pack_qk_and_gates(
+    Q,
+    K,
+    PACKED,
+    REPLAY,
+    PAGES,
+    replay_strides: tl.constexpr,
+    SI: tl.constexpr,
+    WINDOW: tl.constexpr,
+    OFFSETS,
+    A,
+    B,
+    A_LOG,
+    DT_BIAS,
+    GATES,
+    HK: tl.constexpr,
+    HV: tl.constexpr,
+    BLOCK_HV: tl.constexpr,
+    softplus_beta: tl.constexpr,
+    softplus_threshold: tl.constexpr,
+    stride_a_log: tl.constexpr,
+    stride_dt_bias: tl.constexpr,
+    SA: tl.constexpr,
+    SB: tl.constexpr,
+    SQ: tl.constexpr,
+    SK: tl.constexpr,
+    SL: tl.constexpr,
+):
+    row = tl.program_id(0)
+    start = tl.load(OFFSETS + row * SL)
+    count = tl.load(OFFSETS + (row + 1) * SL) - start
+    if count <= 0:
+        return
+    # Each key head packs four K rows followed by four Q rows.
+    t = tl.arange(0, 4)
+    k = tl.arange(0, HK * 128)
+    tok = start + tl.minimum(t, count - 1)
+    keys = tl.load(K + tok[:, None] * SK + k[None, :])
+    queries = tl.load(Q + tok[:, None] * SQ + k[None, :])
+    dst = PACKED + (row * HK + k[None, :] // 128) * (8 * 128) + t[:, None] * 128 + k[None, :] % 128
+    tl.store(dst, keys)
+    tl.store(dst + 512, queries)
+    heads = tl.arange(0, BLOCK_HV)[None, :]
+    mask = heads < HV if HV != BLOCK_HV else None
+    other = 0.0 if mask is not None else None
+    xv = tl.load(A + tok[:, None] * SA + heads, mask, other).to(tl.float32) + tl.load(
+        DT_BIAS + heads * stride_dt_bias, mask, other
+    ).to(tl.float32)
+    bv = tl.sigmoid(tl.load(B + tok[:, None] * SB + heads, mask, other).to(tl.float32))
+    neg_a = -tl.exp(tl.load(A_LOG + heads * stride_a_log, mask, other).to(tl.float32))
+    decay = tl.exp(neg_a * _softplus(xv, softplus_beta, softplus_threshold))
+    at = GATES + row * (8 * BLOCK_HV) + t[:, None] * BLOCK_HV + heads
+    # Write all valid decay scalars together instead of one store per head and token.
+    page = tl.load(PAGES + row * SI).to(tl.int64)
+    if page > 0:
+        # Each record ends with decay after the 128-element correction and key.
+        record = page * replay_strides[0] + heads * replay_strides[1] + t[:, None] * replay_strides[2]
+        valid = (heads < HV) & (t[:, None] < tl.minimum(count, WINDOW))
+        tl.store(REPLAY + record + 256 * replay_strides[3], decay, valid)
+    tl.store(at, bv)
+    tl.store(at + 4 * BLOCK_HV, decay)
+
+
+@triton.jit
+def _project_and_gram(
+    PACKED,
+    S,
+    PROJECTION,
+    GRAM,
+    PAGES,
+    OFFSETS,
+    HK: tl.constexpr,
+    GQA: tl.constexpr,
+    state_strides: tl.constexpr,
+    SI: tl.constexpr,
+    SL: tl.constexpr,
+):
+    i = tl.program_id(0)
+    h = i % HK
+    row = i // HK
+    page = tl.load(PAGES + row * SI).to(tl.int64)
+    if page <= 0:
+        return
+    start = tl.load(OFFSETS + row * SL)
+    count = tl.load(OFFSETS + (row + 1) * SL) - start
+    if count <= 0:
+        return
+    m = tl.arange(0, 8)
+    # Read two value heads together only when their rows are adjacent.
+    dense_heads: tl.constexpr = state_strides[1] == 128 * state_strides[2]
+    width: tl.constexpr = 256 if GQA == 2 and dense_heads else 128
+    n = tl.arange(0, width)
+    k = tl.arange(0, 128)
+    x = tl.load(PACKED + i * (8 * 128) + m[:, None] * 128 + k[None, :])
+    for part in tl.static_range(GQA * 128 // width):
+        if dense_heads:
+            rows = (h * GQA * 128 + part * width + n[:, None]) * state_strides[2]
+        else:
+            rows = (h * GQA + part) * state_strides[1] + n[:, None] * state_strides[2]
+        state = tl.load(S + page * state_strides[0] + rows + k[None, :] * state_strides[3])
+        proj = tl.dot(x, tl.trans(state), out_dtype=tl.float32)
+        tl.store(
+            PROJECTION + (i * 8 + m[:, None]) * (GQA * 128) + part * width + n[None, :],
+            proj,
+        )
+    gram = tl.dot(x, tl.trans(x), out_dtype=tl.float32)
+    tl.store(GRAM + i * (8 * 8) + m[:, None] * 8 + m[None, :], gram)
+
+
+@triton.jit
+def _verify_value_group(
+    GATES,
+    K,
+    V,
+    PROJECTION,
+    GRAM,
+    OUT,
+    REPLAY,
+    PAGES,
+    OFFSETS,
+    HK: tl.constexpr,
+    GQA: tl.constexpr,
+    BLOCK_HV: tl.constexpr,
+    scale: tl.constexpr,
+    USE_QK_L2NORM: tl.constexpr,
+    WINDOW: tl.constexpr,
+    replay_strides: tl.constexpr,
+    SK: tl.constexpr,
+    SV: tl.constexpr,
+    SO: tl.constexpr,
+    SI: tl.constexpr,
+    SL: tl.constexpr,
+):
+    i = tl.program_id(0)
+    row = i // HK
+    lane = tl.arange(0, GQA)[:, None]
+    h = (i % HK) * GQA + lane
+    page = tl.load(PAGES + row * SI).to(tl.int64)
+    start = tl.load(OFFSETS + row * SL)
+    count = tl.load(OFFSETS + (row + 1) * SL) - start
+    if count <= 0:
+        return
+    n = tl.arange(0, 128)[None, :]
+    out = OUT + start * SO + h * 128 + n
+    if page <= 0:
+        for t in range(count):
+            tl.store(out + t * SO, 0.0)
+        return
+    pr = PROJECTION + i * (8 * GQA * 128) + lane * 128 + n
+    gr = GRAM + i * (8 * 8)
+    rp = REPLAY + page * replay_strides[0] + h * replay_strides[1]
+    prefix = 1.0
+    # Retain correction, inverse key norm and decay for each earlier token.
+    history = ()
+    for t in tl.static_range(WINDOW):
+        if count <= t:
+            return
+        tok = start + t
+        beta = tl.load(GATES + row * (8 * BLOCK_HV) + t * BLOCK_HV + h)
+        decay = tl.load(GATES + row * (8 * BLOCK_HV) + 4 * BLOCK_HV + t * BLOCK_HV + h)
+        if USE_QK_L2NORM:
+            kn = tl.rsqrt(tl.load(gr + t * (8 + 1)) + 1e-6)
+            qn = tl.rsqrt(tl.load(gr + (4 + t) * (8 + 1)) + 1e-6)
+        else:
+            kn = 1.0
+            qn = 1.0
+        val = tl.load(V + tok * SV + h * 128 + n).to(tl.float32)
+        prefix = prefix * decay
+        pred = tl.load(pr + t * (GQA * 128)) * (prefix * kn)
+        weights = ()
+        for u in tl.static_range(t):
+            weight = 1.0
+            for step in tl.static_range(u + 1, t):
+                weight *= history[step][2]
+            weight *= decay
+            weights += (weight,)
+            pred += history[u][0] * (weight * tl.load(gr + u * 8 + t) * history[u][1] * kn)
+        correction = (val - pred) * beta
+        result = tl.load(pr + (4 + t) * (GQA * 128)) * (prefix * qn)
+        for u in tl.static_range(t):
+            weight = weights[u]
+            result += history[u][0] * (weight * tl.load(gr + u * 8 + 4 + t) * history[u][1] * qn)
+        result += correction * (tl.load(gr + t * 8 + 4 + t) * kn * qn)
+        key = tl.load(K + tok * SK + (i % HK) * 128 + n).to(tl.float32)
+        tl.store(out + t * SO, result * scale)
+        record = rp + t * replay_strides[2] + n * replay_strides[3]
+        tl.store(record, correction)
+        tl.store(record + 128 * replay_strides[3], key * kn)
+
+        history = history + ((correction, kn, decay),)
+
+
+@triton.jit
 def _gdn_recoverssm_verify_kernel(
     A_log_ptr,
     a_ptr,
@@ -30,6 +229,8 @@ def _gdn_recoverssm_verify_kernel(
     scale,
     softplus_beta,
     softplus_threshold,
+    stride_a_log: tl.constexpr,
+    stride_dt_bias: tl.constexpr,
     stride_a_token: tl.constexpr,
     stride_a_head: tl.constexpr,
     stride_b_token: tl.constexpr,
@@ -113,36 +314,23 @@ def _gdn_recoverssm_verify_kernel(
     state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
 
     key_head = pid_h // (NUM_VALUE_HEADS // NUM_KEY_HEADS)
-    neg_A = -tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
-    dt_bias = tl.load(dt_bias_ptr + pid_h).to(tl.float32)
+    neg_A = -tl.exp(tl.load(A_log_ptr + pid_h * stride_a_log).to(tl.float32))
+    dt_bias = tl.load(dt_bias_ptr + pid_h * stride_dt_bias).to(tl.float32)
     q_start = q_ptr + bos * stride_q_token + key_head * stride_q_head + offs_k
     k_start = k_ptr + bos * stride_k_token + key_head * stride_k_head + offs_k
     qk_other = 0.0 if mask_k is not None else None
-    next_q = tl.load(q_start, mask_k, qk_other)
-    next_k = tl.load(k_start, mask_k, qk_other)
     for token_offset in range(query_len):
         token = bos + token_offset
-        q = next_q.to(tl.float32)
-        k = next_k.to(tl.float32)
-        # Load the next Q/K before the current state update so the backend
-        # can overlap them. Keep the prefetched values in the input dtype.
-        next_offset = token_offset + 1
-        if next_offset < query_len:
-            next_q = tl.load(q_start + next_offset * stride_q_token, mask_k, qk_other)
-            next_k = tl.load(k_start + next_offset * stride_k_token, mask_k, qk_other)
+        q = tl.load(q_start + token_offset * stride_q_token, mask_k, qk_other).to(tl.float32)
+        k = tl.load(k_start + token_offset * stride_k_token, mask_k, qk_other).to(tl.float32)
         v = tl.load(
             v_ptr + token * stride_v_token + pid_h * stride_v_head + offs_v,
             mask_v,
             0.0 if mask_v is not None else None,
         ).to(tl.float32)
-        x = tl.load(a_ptr + token * stride_a_token + pid_h * stride_a_head).to(tl.float32) + dt_bias
-        softplus_x = tl.where(
-            softplus_beta * x <= softplus_threshold,
-            tl.log(1.0 + tl.exp(softplus_beta * x)) / softplus_beta,
-            x,
-        )
-        gdn_gate = neg_A * softplus_x
         beta = tl.sigmoid(tl.load(b_ptr + token * stride_b_token + pid_h * stride_b_head).to(tl.float32))
+        x = tl.load(a_ptr + token * stride_a_token + pid_h * stride_a_head).to(tl.float32) + dt_bias
+        gdn_gate = neg_A * _softplus(x, softplus_beta, softplus_threshold)
         if USE_QK_L2NORM:
             q = q * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6)
             k = k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)
@@ -228,19 +416,7 @@ def gdn_recoverssm_verify(
     if softplus_beta <= 0:
         raise ValueError("GDN RecoverSSM softplus_beta must be positive")
     validate_gdn_state_replay(checkpoint_state, replay_cache, hv, dv, dk, spec_query_len)
-    tensors = (
-        A_log,
-        a,
-        b,
-        dt_bias,
-        q,
-        k,
-        v,
-        checkpoint_state,
-        replay_cache,
-        query_start_loc,
-        state_indices,
-    )
+    tensors = (A_log, a, b, dt_bias, k, v, checkpoint_state, query_start_loc, state_indices)
     if any(t.device != q.device for t in tensors):
         raise ValueError("GDN RecoverSSM inputs must share a device")
     if any(t.stride(-1) != 1 or t.stride(-2) != dk for t in (q, k)):
@@ -260,13 +436,94 @@ def gdn_recoverssm_verify(
         out = torch.empty_like(v, memory_format=torch.contiguous_format)
     elif out.device != q.device:
         raise ValueError("GDN RecoverSSM output must share the input device")
-    if out.shape != v.shape or out.stride()[2:] != (dv, 1):
+    elif out.shape != v.shape or out.stride()[2:] != (dv, 1):
         raise ValueError("GDN RecoverSSM output shape or layout is incompatible")
     if rows and tokens:
+        is_a5 = is_950()
+        gqa = hv // hk
+        if (
+            not is_a5
+            and 2 <= spec_query_len <= 4
+            and dk == dv == 128
+            and hk in (8, 16)
+            and 1 <= gqa <= 4
+            and q.dtype == k.dtype == checkpoint_state.dtype == torch.bfloat16
+        ):
+            block_hv = triton.next_power_of_2(hv)
+            groups = rows * hk
+            projection = q.new_empty((groups, 8, gqa * dv), dtype=torch.float32)
+            gram = q.new_empty((groups, 8, 8), dtype=torch.float32)
+            packed_qk = q.new_empty((groups, 8, dk))
+            gates = q.new_empty((rows, 8 * block_hv), dtype=torch.float32)
+            _pack_qk_and_gates[(rows,)](
+                q,
+                k,
+                packed_qk,
+                replay_cache,
+                state_indices,
+                replay_cache.stride(),
+                state_indices.stride(0),
+                spec_query_len,
+                query_start_loc,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                gates,
+                hk,
+                hv,
+                block_hv,
+                softplus_beta,
+                softplus_threshold,
+                A_log.stride(0),
+                dt_bias.stride(0),
+                a.stride(0),
+                b.stride(0),
+                q.stride(1),
+                k.stride(1),
+                query_start_loc.stride(0),
+            )
+            _project_and_gram[(groups,)](
+                packed_qk,
+                checkpoint_state,
+                projection,
+                gram,
+                state_indices,
+                query_start_loc,
+                hk,
+                gqa,
+                checkpoint_state.stride(),
+                state_indices.stride(0),
+                query_start_loc.stride(0),
+            )
+            _verify_value_group[(groups,)](
+                gates,
+                k,
+                v,
+                projection,
+                gram,
+                out,
+                replay_cache,
+                state_indices,
+                query_start_loc,
+                hk,
+                gqa,
+                block_hv,
+                scale,
+                use_qk_l2norm_in_kernel,
+                spec_query_len,
+                replay_cache.stride(),
+                k.stride(1),
+                v.stride(1),
+                out.stride(1),
+                state_indices.stride(0),
+                query_start_loc.stride(0),
+                enable_fp_fusion=False,
+            )
+            return out
         block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE)
         # Larger A5 tiles reduce repeated K-side loads when the remaining grid
         # still has enough programs to keep the device occupied.
-        is_a5 = is_950()
         if is_a5 and block_v < RECOVERSSM_VALUE_TILE_LARGE and rows * hv >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS:
             block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE_LARGE)
         grid = (triton.cdiv(dv, block_v), hv, rows)
@@ -289,6 +546,8 @@ def gdn_recoverssm_verify(
             softplus_beta=softplus_beta,
             softplus_threshold=softplus_threshold,
             # Activation and checkpoint layouts.
+            stride_a_log=A_log.stride(0),
+            stride_dt_bias=dt_bias.stride(0),
             stride_a_token=a.stride(0),
             stride_a_head=a.stride(1),
             stride_b_token=b.stride(0),
