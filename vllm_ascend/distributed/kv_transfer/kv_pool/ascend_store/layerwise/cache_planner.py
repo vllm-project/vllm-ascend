@@ -29,6 +29,7 @@ SPEC_REUSE_RULES = MappingProxyType(
     {
         "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM5_NEXT_SPEC_REUSE_RULES",
         "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_DSA_SPEC_REUSE_RULES",
+        "kimi_k31": "vllm_ascend.models.kimi_k3.cache_reuse.KIMI_K31_SPEC_REUSE_RULES",
         "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_SPEC_REUSE_RULES",
         "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_SPEC_REUSE_RULES",
         "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_SPEC_REUSE_RULES",
@@ -37,11 +38,14 @@ SPEC_REUSE_RULES = MappingProxyType(
 
 
 def get_spec_reuse_rules(vllm_config: VllmConfig) -> SpecReuseRules | None:
-    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+    model_config = vllm_config.model_config
+    text_config = getattr(model_config, "hf_text_config", None)
     model_type = getattr(text_config, "model_type", None)
-    if not isinstance(model_type, str):
-        return None
-    path = SPEC_REUSE_RULES.get(model_type)
+    path = SPEC_REUSE_RULES.get(model_type) if isinstance(model_type, str) else None
+    if path is None:
+        root_type = getattr(getattr(model_config, "hf_config", None), "model_type", None)
+        if isinstance(root_type, str):
+            path = SPEC_REUSE_RULES.get(root_type)
     return resolve_obj_by_qualname(path) if path is not None else None
 
 

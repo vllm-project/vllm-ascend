@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import (
@@ -21,6 +22,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+    plan_layerwise_cache_reuse,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    apply_layerwise_kv_cache_plan,
+)
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_config, paired_sfa_cache_groups
 from vllm_ascend.worker.v2 import attn_utils
 
@@ -51,10 +58,10 @@ def vllm_config(monkeypatch):
     return config
 
 
-def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, dcp_size=1):
+def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, dcp_size=1, attention_layers=(3, 7)):
     config.parallel_config.decode_context_parallel_size = dcp_size
     specs = {}
-    for layer in (3, 7):
+    for layer in attention_layers:
         specs[f"model.layers.{layer}.attn"] = AscendMLAAttentionSpec(
             block_size=BLOCK_SIZE, num_kv_heads=1, head_size=656, dtype=torch.int8, cache_sparse_sfa_c8=True
         )
@@ -95,6 +102,41 @@ def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, d
         ]
     local_specs = {name: specs[name] for group in groups for name in group.layer_names}
     return paired_sfa_cache_config(config, groups, num_blocks=NUM_BLOCKS), local_specs
+
+
+@pytest.mark.parametrize("dcp_size", [1, 16])
+def test_kimi_layerwise_reuses_sfa_pages_and_preserves_state(monkeypatch, vllm_config, dcp_size):
+    vllm_config.model_config.get_total_num_hidden_layers = lambda: 32
+    vllm_config.cache_config.num_gpu_blocks_override = None
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="AscendStoreConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "backend": "memcache",
+            "use_layerwise": True,
+            "layerwise_num_shared_buffers": 2,
+            "layerwise_independent_layers": [],
+        },
+    )
+    native, specs = make_paired_cache(vllm_config, torch.float16, dcp_size=dcp_size, attention_layers=range(3, 32, 4))
+    layout = plan_layerwise_cache_reuse(native, vllm_config)
+    assert layout is not None
+    expected = {name for name, spec in specs.items() if not isinstance(spec, MambaSpec) and not spec.is_draft}
+    assert layout.reused_cache_names == expected
+    assert layout.kv_cache_tensors[0].size < native.kv_cache_tensors[0].size
+    planned = apply_layerwise_kv_cache_plan(native, vllm_config.kv_transfer_config, layout)
+    monkeypatch.setattr(
+        attn_utils,
+        "_allocate_int8_cache_tensor",
+        lambda size, _, device: torch.zeros(size, dtype=torch.int8, device=device),
+    )
+    raw = attn_utils._allocate_kv_cache(planned, shared_layers={}, device=torch.device("cpu"))
+    assert all(raw[name].numel() == NUM_BLOCKS * spec.page_size_bytes for name, spec in specs.items())
+    for name in expected:
+        raw[name].fill_(5)
+    # These may alias other resident groups at disjoint scheduler block IDs,
+    # but no rotating SFA page may overwrite them.
+    assert all(not raw[name].any() for name in set(specs) - expected)
 
 
 @pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])
