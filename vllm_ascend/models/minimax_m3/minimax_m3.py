@@ -158,7 +158,7 @@ from vllm_ascend.ops.agmm import (
     is_agmm_v3_supported,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
-from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
+from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp, SequenceParallelMXFP8MMReduceScatterOp
 from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import (
     COMPACT_A8C4_PHYSICAL_HEAD_SIZE,
     cached_compact_a8c4_cache_views,
@@ -993,6 +993,19 @@ def _is_w8a8_mxfp8_linear(layer: nn.Module) -> bool:
     return quant_scheme is not None and quant_scheme.__class__.__name__ == "AscendW8A8MXFP8DynamicLinearMethod"
 
 
+def _make_o_proj_mmrs(o_proj: RowParallelLinear, attention_layer_name: str) -> SequenceParallelMMReduceScatterOp:
+    if _is_w8a8_mxfp8_linear(o_proj):
+        return SequenceParallelMXFP8MMReduceScatterOp(o_proj, attention_layer_name)
+
+    max_tokens = _MMRS_MAX_TOKENS
+    if o_proj.tp_size == 4 and get_ascend_device_type() == AscendDeviceType.A3:
+        # MMRS treats max_tokens as exclusive. Include the full 32K chunk.
+        max_tokens = _A3_PREFILL_MAX_TOKENS + 1
+    return SequenceParallelMMReduceScatterOp(
+        o_proj, attention_layer_name, min_tokens=_MMRS_MIN_TOKENS, max_tokens=max_tokens
+    )
+
+
 class MiniMaxM3SwiGLUOAI(nn.Module):
     """MiniMax-M3 SwiGLU-OAI activation for packed gate/up outputs."""
 
@@ -1405,16 +1418,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # no external ReduceScatter is needed here. Without SP the
         # O-projection keeps its plain GEMM forward.
         if self.use_sequence_parallel:
-            max_tokens = _MMRS_MAX_TOKENS
-            if self.self_attn.o_proj.tp_size == 4 and get_ascend_device_type() == AscendDeviceType.A3:
-                # MMRS treats max_tokens as exclusive. Include the full 32K chunk.
-                max_tokens = _A3_PREFILL_MAX_TOKENS + 1
-            self.self_attn.o_proj.custom_op = SequenceParallelMMReduceScatterOp(
-                self.self_attn.o_proj,
-                attention_layer_name=f"{prefix}.self_attn.attn",
-                min_tokens=_MMRS_MIN_TOKENS,
-                max_tokens=max_tokens,
-            )
+            self.self_attn.o_proj.custom_op = _make_o_proj_mmrs(self.self_attn.o_proj, f"{prefix}.self_attn.attn")
 
         if self.is_layer_sparse:
             self.block_sparse_moe = MiniMaxM3MoE(
