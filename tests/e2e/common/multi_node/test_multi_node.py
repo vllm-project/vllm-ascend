@@ -16,7 +16,7 @@ async def test_multi_node() -> None:
             test_external_dp,
         )
 
-        test_external_dp()
+        await test_external_dp()
         return
 
     from tests.e2e.common.multi_node.internal_dp.test_multi_node import (
