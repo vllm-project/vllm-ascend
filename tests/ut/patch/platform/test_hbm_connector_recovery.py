@@ -79,7 +79,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     manager.initialization_args = ("host", None)
     manager.release_engine_and_registrations.return_value = [(100, 20)]
 
-    def create_engine(*args):
+    def create_engine(*args, for_recovery):
         assert backend.store is None  # No store client may retain the old engine.
         manager.transfer_engine = object()
 
@@ -108,7 +108,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
         else:
             method(NS(), [pool, pd], regions)
     assert backend.store.engine is manager.transfer_engine
-    manager.get_transfer_engine.assert_called_once_with("host", None)
+    manager.get_transfer_engine.assert_called_once_with("host", None, for_recovery=True)
     manager.register_buffer.assert_called_once_with([100], [20])
     assert [call[0] for call in calls.mock_calls] == [
         "store.close",
@@ -311,9 +311,16 @@ def test_abort_clears_producer_tracker_and_ignores_late_done(path):
         finished_requests={"done"},
         delayed_free_requests={"old": 0},
     )
-    sender = NS(task_tracker=tracker, recovery_lock=threading.Lock(), port_send_num={"old": 1})
+    partial = (2, {(6000, 0, 0)}) if path == V1 else 1
+    sender = NS(task_tracker=tracker, recovery_lock=threading.Lock(), port_send_num={"old": partial})
     clear([NS(kv_send_thread=sender)])
     tracker.update_done_task_count = lambda req_id: complete(tracker, req_id)
+    done: tuple = (b"done_recving_msg", "old", {123: {"num": 2}})
+    if path == V1:
+        done = (*done, (6001, 0, 0))
+        sender._stop_requested = threading.Event()
+        confirm = load_method(path, "KVCacheSendingThread", "_confirm_pull")
+        sender._confirm_pull = lambda *args: confirm(sender, *args)
     serve = load_method(path, "KVCacheSendingThread", "run_busy_loop")
     serve.__globals__.update(
         msgspec=msgspec, logging=logging, zmq=Mock(), GET_META_MSG=b"get_meta_msg", DONE_RECVING_MSG=b"done_recving_msg"
@@ -326,7 +333,7 @@ def test_abort_clears_producer_tracker_and_ignores_late_done(path):
     query = [b"client", b"", msgspec.msgpack.encode((b"get_meta_msg",))]
     sock.recv_multipart.side_effect = [
         query,
-        [b"client", b"", msgspec.msgpack.encode((b"done_recving_msg", "old", {123: {"num": 2}}))],
+        [b"client", b"", msgspec.msgpack.encode(done)],
         query,
         SystemExit(),
     ]
@@ -340,7 +347,7 @@ def test_abort_clears_producer_tracker_and_ignores_late_done(path):
     with pytest.raises(SystemExit):
         serve(sender, sock)
     assert [msgspec.msgpack.decode(replies[i])["te_rpc_port"] for i in (0, 2)] == [123, 456]
-    assert replies[1] == b"ACK"
+    assert replies[1] == (b"EXPIRED" if path == V1 else b"ACK")
     assert not tracker.finished_requests and not tracker.reqs_to_process
     assert not tracker.delayed_free_requests and not sender.port_send_num
 

@@ -23,7 +23,7 @@ vLLM Ascend supports the following KV cache transfer modes:
 - **MooncakeD2RHConnectorV1**: D nodes pull KV cache into local host memory before loading it into device memory.
 
 For step-by-step deployment and configuration, refer to the following guide:  
-[PD disaggregation multi-node deployment guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/features/pd_disaggregation_mooncake_multi_node.html)
+[PD disaggregation multi-node deployment guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md)
 
 ---
 
@@ -46,6 +46,13 @@ Our design diagram is shown below, illustrating the pull and push schemes respec
 3. After the P node's scheduler finishes prefill, `update_from_output` invokes the schedule connector's `request_finished` to defer KV cache release, constructs `kv_transfer_params` with `do_remote_prefill=True`, and returns to the Proxy.
 4. The Proxy calls `select_decoder` to choose a D node and forwards the request.
 5. On the D node, the scheduler marks the request as `RequestStatus.WAITING_FOR_REMOTE_KVS`, pre-allocates KV cache, calls `kv_connector_no_forward` to pull the remote KV cache, then notifies the P node to release KV cache and proceeds with decoding to return the result.
+
+For `MooncakeConnectorV1`, leave request ID randomization enabled on P.
+Each D worker waits for P to confirm that the allocation is still valid
+before using the transferred blocks. When several reads share one source
+port, P counts each distinct worker, shard and port position once.
+A repeated or expired confirmation fails the affected receive. Upgrade
+P and D together so that both sides support these reader IDs.
 
 #### Mooncake Layerwise Connector
 
@@ -193,11 +200,49 @@ Valid host-cache hits avoid repeated P-to-D transfers. Valid D-local HBM prefix
 hits can also reduce H2D copies; a host-cache hit alone is not an HBM hit. Host
 blocks remain pinned until all H2D reads using them finish.
 
+Each decode rank confirms the same prefill allocation before D uses the
+staged KV cache. If a pull fails, the reservation expires, staging is full
+or the local prefix shrinks during the wait, D discards the staged result
+and prefills the original prompt locally. A missing worker notification
+also falls back after `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` seconds.
+Workers discard pulls that waited this long in the queue without reading P.
+If some ranks never confirm a pull, P retains their reservations until
+expiry so that concurrent reads can finish.
+Keep request ID randomization enabled on P. Upgrade P, all D workers and
+their scheduler together.
+
 To enable this mode, set `"kv_connector": "MooncakeD2RHConnectorV1"` in
 `--kv-transfer-config` on both nodes, with `"kv_role": "kv_producer"` on P and
 `"kv_role": "kv_consumer"` on D. Keep the `prefill` and `decode` parallelism
 settings consistent with the deployment and reserve enough host memory on D
 for staging.
+
+D2RH host cache reuse requires the full identity of the tokens written by
+P. A token-only tail cannot identify a new image or prompt embedding.
+D transfers these pages without reuse. The same rule applies when
+`d2rh_host_cache_hash_source=decode`. To check short-image requests,
+compare sequential and concurrent outputs against local decode using
+different images with the same prompt length below one block. Check
+the `D2RH_HOST_CACHE` log for zero hits on each distinct image.
+
+Run P and D in separate processes. On Atlas A2, the D2RH decode consumer
+defaults to `expandable_segments:False` to avoid an allocator unmap failure
+after an HCCS host-read timeout. Explicit `PYTORCH_NPU_ALLOC_CONF` settings
+for expandable segments take precedence. The prefill default is unchanged.
+
+On a single 910B3 host with CANN 9.2.1 and Mooncake 0.3.13, the default
+HCCS host read timed out. For the two-device A2 replay in `examples/disaggregated_encoder/replay_d2rh.md`,
+use the following settings in both service environments before startup.
+The buffer pool enables synchronous staging on this stack. Leave
+`ASCEND_USE_ASYNC_TRANSFER` unset, including when its value would be `0`.
+
+```bash
+export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}' ASCEND_BUFFER_POOL=4:8 ASCEND_AUTO_CONNECT=0
+unset ASCEND_USE_ASYNC_TRANSFER HCCL_INTRA_ROCE_ENABLE
+```
+
+These settings are specific to the same-host A2 test. See the separate
+guide below for Atlas 850E UBoE.
 
 For startup scripts and a proxy example, see
 [D2RH Deployment on Atlas 850E SuperPoD (Air-Cooled) (UBoE)](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#d2rh-deployment-on-atlas-850e-superpod-air-cooled-uboe).

@@ -15,7 +15,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector a
 @pytest.mark.parametrize("role", [v1.KVConnectorRole.SCHEDULER, v1.KVConnectorRole.WORKER])
 def test_facade_inherits_dispatch_and_selects_correct_implementation(module, role):
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(engine_id="engine"))
-    cache = object()
+    cache = SimpleNamespace(transfer_group_ids=(0, 2))
     with (
         patch.object(module, "MooncakeConnectorScheduler") as scheduler,
         patch.object(module, "MooncakeConnectorWorker") as worker,
@@ -26,14 +26,23 @@ def test_facade_inherits_dispatch_and_selects_correct_implementation(module, rol
             worker.assert_not_called()
             connector.get_num_new_matched_tokens("request", 128)
             scheduler.return_value.get_num_new_matched_tokens.assert_called_once_with("request", 128)
+            assert connector.get_loaded_kv_cache_group_ids("request") == (0, 2)
         else:
             worker.assert_called_once_with(config, "engine", cache)
             scheduler.assert_not_called()
             connector.register_kv_caches("caches")
             worker.return_value.register_kv_caches.assert_called_once_with("caches")
     assert issubclass(d2rh.MooncakeConnector, v1.MooncakeConnector)
-    assert d2rh.MooncakeConnector.__init__ is not v1.MooncakeConnector.__init__
     assert d2rh.MooncakeConnectorWorker.register_kv_caches is not v1.MooncakeConnectorWorker.register_kv_caches
+
+
+def test_d2rh_rejects_reusable_producer_request_ids():
+    config = SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_role="kv_producer"))
+    with (
+        patch.object(v1.envs, "VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", True),
+        pytest.raises(ValueError, match="request ID randomization"),
+    ):
+        d2rh.MooncakeConnector(config, v1.KVConnectorRole.SCHEDULER)
 
 
 def make_worker(worker_cls, role):
@@ -41,6 +50,7 @@ def make_worker(worker_cls, role):
     worker.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(is_deepseek_mla=True, hf_text_config=SimpleNamespace()),
         kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda name, default: default),
+        shutdown_timeout=30,
     )
     worker.kv_cache_config = SimpleNamespace(num_blocks=4)
     worker.block_size = 128
@@ -60,6 +70,7 @@ def make_worker(worker_cls, role):
     worker._prefill_pp_layer_partition = None
     worker.remote_local_block_map = {}
     worker.d2rh_thread = None
+    worker.kv_recv_thread = worker.kv_send_thread = None
     # Two groups own different cache components at physical layer 22;
     # retain sparse metadata indices and do not deduplicate storage aliases.
     worker._build_kv_group2layeridx = lambda: {
@@ -123,6 +134,7 @@ def test_registration_preserves_layout_and_d2rh_owns_host_regions(worker_cls, ro
             assert len(register.call_args.args[0]) == 2  # One HBM storage and one Host arena.
             assert receiver.call_args.kwargs["cpu_kvcache_manager"] is worker.cpu_kvcache_manager
             assert receiver.call_args.kwargs["remote_local_block_map"] is worker.remote_local_block_map
+            assert receiver.call_args.kwargs["use_request_level_recv_errors"]
             hop1.return_value.start.assert_called_once()
         else:
             allocate.assert_not_called()
@@ -130,6 +142,46 @@ def test_registration_preserves_layout_and_d2rh_owns_host_regions(worker_cls, ro
             assert len(register.call_args.args[0]) == 1  # HBM storage aliases merged by V1.
         assert sender.call_count == (role == "kv_producer")
         assert receiver.call_count == (role == "kv_consumer")
+        assert worker._main_buffers_registered
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_d2rh_release_waits_for_both_hops_and_retries_failed_unregister(role):
+    worker = make_worker(d2rh.MooncakeConnectorWorker, role)
+    worker._shutdown_complete = False
+    worker._main_buffers_registered = True
+    if role == "kv_consumer":
+        worker.cpu_caches_hold = [object()]
+        hop1 = worker.d2rh_thread = MagicMock(engine=worker.engine)
+        worker.kv_recv_thread = MagicMock(engine=worker.engine)
+        hop1.shutdown.side_effect = [RuntimeError("still reading"), None]
+        with pytest.raises(RuntimeError, match="still reading"):
+            worker.shutdown()
+        worker.kv_recv_thread.shutdown.assert_not_called()
+        with pytest.raises(RuntimeError, match="must stop"):
+            worker.release_registered_buffers()
+        assert worker.cpu_caches_hold and hop1.engine is worker.engine
+    else:
+        worker.kv_send_thread = MagicMock()
+
+    with (
+        patch.object(d2rh.global_te, "release_buffers", side_effect=[RuntimeError("unregister"), None]) as unregister,
+        patch.object(d2rh.global_te, "release_worker_engine") as release,
+    ):
+        worker.shutdown()
+        unregister.assert_not_called()
+        with pytest.raises(RuntimeError, match="unregister"):
+            worker.release_registered_buffers()
+        release.assert_not_called()
+        if role == "kv_consumer":
+            assert worker.cpu_caches_hold and hop1.engine is None
+            worker.kv_recv_thread.shutdown.assert_called_once()
+        else:
+            worker.kv_send_thread.shutdown.assert_called_once()
+        worker.release_registered_buffers()
+        worker.release_registered_buffers()
+        assert not worker.cpu_caches_hold and worker.engine is None
+        assert unregister.call_count == 2 and release.call_count == 1
 
 
 def test_shared_helpers_are_not_copied():

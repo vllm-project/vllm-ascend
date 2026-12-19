@@ -76,6 +76,8 @@ class RecomputeSchedulerConfig(SchedulerConfig):
 class RecomputeReqInfo:
     request_id: str
     client_index: int
+    finish_reason: FinishReason = FinishReason.STOP
+    kv_transfer_params: dict | None = None
 
 
 @dataclass
@@ -181,10 +183,37 @@ class RecomputeScheduler(Scheduler):
         self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
 
     def _finish_recomputed_request(self, request: Request) -> None:
+        # Preserve the legacy control signal unless it collides with a
+        # user stop string. A real string match always finishes with STOP.
+        sampling = getattr(request, "sampling_params", None)
+        stops = sampling.stop if sampling is not None and sampling.stop else ()
+        # EPD cannot replay a consumed encoder/KV allocation. A PD proxy
+        # opting in needs D's effective cap, including its generation config.
+        # Other proxies keep the existing control frame.
+        allow_recompute = (getattr(request, "kv_transfer_params", None) or {}).get("allow_recompute")
+        reason = FinishReason.ABORT if "recomputed" in stops else FinishReason.STOP
+        # Replaying generated tokens as prompt loses output penalties. Check
+        # the effective server settings and fail closed if they are missing.
+        if allow_recompute is False or (
+            allow_recompute is True
+            and request.num_output_tokens
+            and (sampling is None or sampling.frequency_penalty or sampling.presence_penalty)
+        ):
+            reason = FinishReason.ERROR
+        params = None
+        if allow_recompute is True and reason != FinishReason.ERROR:
+            # Only send the prefix on preemption. Visible text can omit the
+            # final bytes of a character even when the last delta is nonempty.
+            params = {
+                "recompute_max_tokens": request.max_tokens,
+                "recompute_prompt_token_ids": list(request.all_token_ids),
+            }
         self._recomputed_reqs.append(
             RecomputeReqInfo(
                 request_id=request.request_id,
                 client_index=request.client_index,
+                finish_reason=reason,
+                kv_transfer_params=params,
             )
         )
         finished_reqs = self.finish_requests(
@@ -1221,8 +1250,9 @@ class RecomputeScheduler(Scheduler):
                 EngineCoreOutput(
                     request_id=req_info.request_id,
                     new_token_ids=[],
-                    finish_reason=FinishReason.STOP,
-                    stop_reason="recomputed",
+                    finish_reason=req_info.finish_reason,
+                    stop_reason=None if req_info.finish_reason == FinishReason.ERROR else "recomputed",
+                    kv_transfer_params=req_info.kv_transfer_params,
                 )
             )
         for client_index, recomputed_outputs in recomputed_by_client.items():

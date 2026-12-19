@@ -1426,6 +1426,17 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             model_state.is_runtime_idle_dp_run = previous
 
+    @contextmanager
+    def _restore_kv_on_dummy_failure(self):
+        # Upstream hides the global KV group during dummy forwards. If a
+        # forward fails, shutdown still needs the group to stop its workers.
+        was_active = has_kv_transfer_group()
+        try:
+            yield
+        finally:
+            if was_active and not has_kv_transfer_group():
+                self.kv_connector.set_disabled(False)
+
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,
@@ -1458,6 +1469,7 @@ class NPUModelRunner(GPUModelRunner):
             )
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
         with (
+            self._restore_kv_on_dummy_failure(),
             self._runtime_idle_dp_context(is_idle_dp),
             load_balance_ctx,
             recording_ctx,

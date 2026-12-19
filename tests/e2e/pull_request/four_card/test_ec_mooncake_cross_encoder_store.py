@@ -32,7 +32,7 @@ import requests
 import torch
 from vllm.assets.image import ImageAsset
 from vllm.multimodal.utils import encode_image_url
-from vllm.utils.network_utils import get_open_port
+from vllm.utils.network_utils import get_open_port, get_open_ports_list
 
 from tests.e2e.conftest import (
     RemoteEPDServer,
@@ -71,37 +71,12 @@ class _CapturingEPDServer(RemoteEPDServer):
     """Keep child logs so the Store test can prove that a GET was used."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        """Clean up sibling services if startup fails before context entry."""
         self.output_lines: list[str] = []
-        self._starting = True
-        try:
-            super().__init__(*args, **kwargs)
-        except BaseException:
-            self._starting = False
-            # __exit__ is not called when the constructor fails. Preserve the
-            # startup exception even if terminating another service also fails.
-            with suppress(Exception):
-                self._terminate_server()
-            raise
-        finally:
-            self._starting = False
+        super().__init__(*args, **kwargs)
 
-    def _poll(self) -> int | None:
-        """Reject any service exit during startup, including exit status zero."""
-        if self._starting:
-            for index, proc in enumerate(self._proc_list):
-                status = proc.poll()
-                if status is not None:
-                    raise RuntimeError(f"[VLLM_{index}] pid={proc.pid} exited during startup with status {status}")
-        return None
-
-    def _read_output(self, pipe: Any, prefix: str) -> None:
-        with pipe:
-            for line in iter(pipe.readline, ""):
-                if line:
-                    rendered = f"{prefix}: {line}"
-                    self.output_lines.append(rendered)
-                    print(rendered, end="")
+    def _observe_output_line(self, line: str, prefix: str) -> None:
+        super()._observe_output_line(line, prefix)
+        self.output_lines.append(f"{prefix}: {line}")
 
     def wait_for_output(self, marker: str, process_prefix: str | None = None) -> bool:
         deadline = time.monotonic() + STORE_LOG_TIMEOUT_SECONDS
@@ -434,6 +409,8 @@ def baseline_outputs() -> dict[str, str]:
     baseline_args = [
         "--port",
         str(baseline_port),
+        "--shutdown-timeout",
+        "30",
         "--trust-remote-code",
         "--dtype",
         "bfloat16",
@@ -453,9 +430,7 @@ def baseline_outputs() -> dict[str, str]:
         baseline_args,
         server_port=baseline_port,
         auto_port=False,
-        env_dict={
-            "ASCEND_RT_VISIBLE_DEVICES": "0",
-        },
+        env_dict={"ASCEND_RT_VISIBLE_DEVICES": os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0").split(",")[0]},
     ) as baseline_server:
         return _run_requests(baseline_server)
 
@@ -531,12 +506,9 @@ def test_cross_encoder_store_put_then_remote_hit(
 ) -> None:
     """E0 publishes outputs that E1 reuses through the configured transport."""
     use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
-    encoder0_port = get_open_port()
-    encoder1_port = get_open_port()
-    pd0_port = get_open_port()
-    pd1_port = get_open_port()
-    pd0_reservation_port = get_open_port()
-    pd1_reservation_port = get_open_port()
+    encoder0_port, encoder1_port, pd0_port, pd1_port, pd0_reservation_port, pd1_reservation_port = get_open_ports_list(
+        6
+    )
     cache_prefix = f"cross-encoder-e2e-{uuid.uuid4().hex}"
 
     server_args = [

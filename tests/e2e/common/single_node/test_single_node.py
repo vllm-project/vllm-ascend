@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -62,6 +63,13 @@ logger = logging.getLogger(__name__)
 
 configs = SingleNodeConfigLoader.from_yaml_cases()
 TEST_ROUNDS = tuple(expand_test_rounds(configs))
+
+
+def _get_epd_server_port(server_cmd: list[str]) -> int:
+    """Return the HTTP port of one EPD server command for profiling endpoints."""
+    if "--port" not in server_cmd:
+        raise ValueError(f"EPD server command has no --port: {server_cmd}")
+    return int(server_cmd[server_cmd.index("--port") + 1])
 
 
 async def run_completion_test(config: SingleNodeConfig, server: "RemoteOpenAIServer | DisaggEpdProxy") -> None:
@@ -698,7 +706,11 @@ def _extract_features(server_cmd: list[str] | str, envs: dict[str, Any]) -> list
 
 
 def _build_serve_cmd(config: SingleNodeConfig) -> dict[str, str]:
-    """Build serve_cmd dict with mix key for single-node deployments."""
+    """Record one launch command per process in the benchmark report."""
+    if config.service_mode == "epd":
+        commands = {f"epd_{i}": shlex.join(["vllm", "serve", *cmd]) for i, cmd in enumerate(config.epd_server_cmds)}
+        commands["proxy"] = shlex.join([sys.executable, str(DisaggEpdProxy.script), *config.epd_proxy_args])
+        return commands
     if config.service_mode == "pd":
         return {f"pd_{i}": f"vllm serve {' '.join(cmd)}".strip() for i, cmd in enumerate(config.pd_server_cmds)}
     args = " ".join(config.server_cmd)
@@ -890,17 +902,35 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
             subprocess.call(command)
     kv_pool_manager = create_single_node_kv_pool_manager(config.kv_pool, config.name)
     if config.service_mode == "epd":
-        if ProfileSpec.from_env().enabled:
-            logger.warning("Profiling is not supported for the single-node EPD service mode")
-            (profile_root() / "serve_manifest.json").unlink(missing_ok=True)
+        # Keep the command template intact across profiling and repeat runs.
+        config = copy.copy(config)
+        spec = ProfileSpec.from_env()
+        if spec.enabled:
+            # The proxy has no model worker and no profiling endpoint.
+            root = profile_root()
+            instances = tuple(
+                ServeInstance.from_endpoint(
+                    f"serve-{index}",
+                    f"http://127.0.0.1:{_get_epd_server_port(server_cmd)}",
+                    root=root,
+                )
+                for index, server_cmd in enumerate(config.epd_server_cmds)
+            )
+            ServeManifest(instances).write(root / "serve_manifest.json")
+            config.epd_server_cmds = [
+                configure_profiler_command(server_cmd, instance, spec)
+                for server_cmd, instance in zip(config.epd_server_cmds, instances, strict=True)
+            ]
         with (
             kv_pool_manager,
+            config.epd_server_commands() as epd_server_cmds,
             RemoteEPDServer(
-                vllm_serve_args=config.epd_server_cmds,
+                vllm_serve_args=epd_server_cmds,
                 env_dict={**config.envs, **kv_pool_manager.server_envs},
-            ) as _,
+            ) as servers,
             DisaggEpdProxy(proxy_args=config.epd_proxy_args, env_dict=config.envs) as proxy,
         ):
+            config.epd_server_cmds = servers.vllm_serve_args_list
             await _dispatch_tests(config, proxy)
             await _run_benchmarks_and_spec_decode(config, proxy, proxy.port)
         return

@@ -837,6 +837,9 @@ class AscendConfig:
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
+    # Bound Mooncake layerwise handoff/receive waits. Expiry stops the decode
+    # engine because outstanding remote writes cannot safely be cancelled.
+    kv_transfer_timeout_seconds: float = Field(default=360.0, gt=0, allow_inf_nan=False, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)

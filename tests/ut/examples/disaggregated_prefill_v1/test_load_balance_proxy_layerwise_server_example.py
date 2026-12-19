@@ -64,7 +64,7 @@ def layerwise_proxy_server():
         for port in (MOCK_PREFILL_PORT, MOCK_DECODE_PORT):
             procs.append(
                 subprocess.Popen(
-                    [sys.executable, str(MOCK_BACKEND_SCRIPT), "--mock-backend", str(port)],
+                    [sys.executable, str(MOCK_BACKEND_SCRIPT), "--mock-backend", str(port), "--echo-request-id"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
@@ -207,15 +207,8 @@ def test_nonstream_unterminated_usage_frame_merges(layerwise_proxy_server: str) 
 
 
 def test_nonstream_unterminated_usage_after_metadata_frame(layerwise_proxy_server: str) -> None:
-    """A choices-less metadata frame followed by an unterminated usage frame.
-
-    The metadata frame populates ``final_document`` before EOF, so the flush
-    merge branch takes the "merge into existing document" path. Previously
-    ``trailing_usage`` was only assigned when the trailing frame carried
-    choices, and the merge branch read it unconditionally — the resulting
-    UnboundLocalError was swallowed and the client got an empty 200.
-    """
-    metadata = b"data: " + json.dumps({"id": "x", "model": MODEL, "created": 1}).encode("utf-8") + b"\n\n"
+    """Keep the document ID when metadata precedes it and unterminated usage follows it."""
+    metadata = b"data: " + json.dumps({"model": MODEL, "created": 1}).encode("utf-8") + b"\n\n"
     document = b"data: " + json.dumps(_completion_body("hi")).encode("utf-8") + b"\n\n"
     usage = b"data: " + json.dumps({"usage": {"prompt_tokens": 5, "completion_tokens": 9}}).encode("utf-8")
     _set_script(
@@ -230,18 +223,13 @@ def test_nonstream_unterminated_usage_after_metadata_frame(layerwise_proxy_serve
         )
     assert r.status_code == 200
     body = r.json()
+    assert body["id"].startswith("chatcmpl-") and body["model"] == MODEL
     assert body["choices"][0]["message"]["content"] == "hi"
     assert body["usage"]["completion_tokens"] == 9
 
 
 def test_nonstream_choices_less_body_returns_502(layerwise_proxy_server: str) -> None:
-    """A body of only choices-less frames is still an incomplete response.
-
-    Metadata and usage frames (both without ``choices``) populate
-    ``final_document`` but no completion frame ever arrives, so
-    ``received_document`` stays False. The non-streaming path must surface
-    the upstream failure (502) instead of a 200 with a choices-less body.
-    """
+    """Metadata and usage alone cannot complete a non-streaming response."""
     metadata = b"data: " + json.dumps({"id": "x", "model": MODEL, "created": 1}).encode("utf-8") + b"\n\n"
     usage = b"data: " + json.dumps({"usage": {"prompt_tokens": 5, "completion_tokens": 9}}).encode("utf-8") + b"\n\n"
     _set_script(
@@ -277,4 +265,4 @@ def test_nonstream_upstream_error_is_surfaced(layerwise_proxy_server: str) -> No
             json=_chat_req(stream=False),
             headers={"Content-Type": "application/json"},
         )
-    assert r.status_code == 500
+    assert r.status_code == 503
