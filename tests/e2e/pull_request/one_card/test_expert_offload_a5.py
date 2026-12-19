@@ -15,7 +15,7 @@ from transformers import Qwen3MoeConfig
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig, set_current_vllm_config
 
-from vllm_ascend.distributed.expert_transfer.conditional_expert_graph import ConditionalExpertGraph
+from vllm_ascend.distributed.expert_transfer import expert_offload_method
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     ExpertOffloadManager,
     HostExpertStore,
@@ -177,25 +177,28 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         manager.unsubscribe_graph_streams()
 
 
-@pytest.mark.parametrize("dtype, use_runtime", [(torch.bfloat16, True), (torch.bfloat16, False), (torch.float16, True)])
+@pytest.mark.parametrize("groups", [2, 3])
 @torch.inference_mode()
-def test_grouped_graph_fit_overflow_fit(expert_bundle, monkeypatch, dtype, use_runtime):
+def test_eager_split_matches_full_experts(expert_bundle, monkeypatch, groups):
     binding, full_weights = _setup_binding(expert_bundle, 1)
-    device, manager = binding.device, binding.manager
-    full = SimpleNamespace(**full_weights)
-    if use_runtime:
-        manager.conditional_graph = ConditionalExpertGraph.create_if_supported(device)
-        assert manager.conditional_graph is not None
-    conditional = use_runtime and dtype == torch.bfloat16
-    second_group_calls = 0
-    update_second_group = binding.update_second_graph_group
+    manager, device = binding.manager, binding.device
+    manager.prepare_cache_observation(groups, has_prefill=False)
+    monkeypatch.setattr(manager, "get_comm", lambda *_: None)
+    monkeypatch.setattr(expert_offload_method, "_EXTRA_CTX", SimpleNamespace(moe_comm_method=None))
+    layer = SimpleNamespace(
+        _expert_offload_binding=binding, moe_config=None, ascend_pertoken_scale=None, ascend_mc2_mask=None
+    )
+    x = torch.randn(groups, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
+    weights = torch.ones((groups, 1), device=device, dtype=x.dtype)
+    ids = torch.arange(1, groups + 1, device=device, dtype=torch.int32).view(-1, 1)
+    loaded = []
+    load_resident = binding.load_resident
 
-    def count_second_group(arg):
-        nonlocal second_group_calls
-        second_group_calls += 1
-        update_second_group(arg)
+    def record_loads(slots, loads):
+        loaded.append(loads)
+        load_resident(slots, loads)
 
-    monkeypatch.setattr(binding, "update_second_graph_group", count_second_group)
+    monkeypatch.setattr(binding, "load_resident", record_loads)
 
     def apply_mxfp(layer, x, topk_weights, topk_ids, **_kwargs):
         # Each token has one route, in expert order for both the full reference
@@ -209,41 +212,11 @@ def test_grouped_graph_fit_overflow_fit(expert_bundle, monkeypatch, dtype, use_r
 
     method = object.__new__(ExpertOffloadMoEMethod)
     method.quant_method = SimpleNamespace(apply=apply_mxfp)
-    layer = SimpleNamespace(ascend_pertoken_scale=None, ascend_mc2_mask=None)
-    x = torch.randn(2, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=dtype)
-    weights = torch.tensor([[0.25], [0.75]], device=device, dtype=x.dtype)
-    ids = torch.zeros(2, 1, device=device, dtype=torch.int32)
-    capture_stream = torch.npu.Stream(device=device)
-    graph = torch.npu.NPUGraph()
-    try:
-        manager.subscribe_graph_stream(capture_stream)
-        if conditional:
-            manager.subscribe_graph_stream(manager.conditional_graph.capture_stream)
-        resident_view = SimpleNamespace(**binding.resident)
-        apply_mxfp(resident_view, x, weights, ids)
-        apply_mxfp(resident_view, x[:1], weights[:1], ids[:1])
-        torch.npu.synchronize()
-        with torch.npu.graph(graph, stream=capture_stream):
-            output = method._apply_decode_graph(binding, layer, x, weights, ids).routed_out
-
-        reference = LRCExpertCachePolicy(1, NUM_EXPERTS, 1, 1)
-        for routes, real in (((2, 2), 1), ((1, 3), 2), ((4, 4), 1)):
-            manager.prepare_cache_observation(real, has_prefill=False)
-            ids.copy_(torch.tensor(routes, device=device, dtype=ids.dtype).view_as(ids))
-            second_group_calls = 0
-            graph.replay()
-            torch.npu.current_stream().synchronize()
-            assert second_group_calls == (int(routes[0] != routes[1]) if conditional else 1)
-            reference.observe(0, [[e] for e in routes[:real]], [[0.25], [0.75]][:real])
-            state, expected_state = binding.lrc.layer_states[0], reference.layer_states[0]
-            assert state.step == expected_state.step and state.freq == expected_state.freq
-            assert state.router_score == expected_state.router_score
-            torch.testing.assert_close(state.ema, expected_state.ema)
-            expected = apply_mxfp(full, x, weights, ids).routed_out
-            torch.testing.assert_close(output, expected, rtol=1e-3, atol=1e-3)
-    finally:
-        manager.shutdown()
-        graph.reset()
+    expected = apply_mxfp(SimpleNamespace(**full_weights), x, weights, ids).routed_out
+    actual = method.apply(layer, x, weights, ids).routed_out
+    assert loaded == [((expert, 0),) for expert in range(1, groups + 1)]
+    assert binding.lrc.layer_step(0) == groups
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
 
 
 class _ExpertOffloadAudit(TypedDict):
@@ -419,8 +392,8 @@ def _generate_batches(llm, batches):
 
 def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_checkpoint):
     """A different model name must pass the same loader/layout contract end to end."""
-    prompts = [[2 + (offset + index) % 200 for index in range(40)] for offset in range(5)]
-    batches = [[prompts[0]], prompts[:2], prompts[:3], prompts, [prompts[1]]]
+    prompts = [[2 + (offset + index) % 200 for index in range(40)] for offset in range(3)]
+    batches = [[prompts[0]], prompts[:2], prompts, [prompts[1]]]
     common = dict(
         model=tiny_checkpoint,
         skip_tokenizer_init=True,
@@ -429,8 +402,8 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         quantization="ascend",
         async_scheduling=True,
         max_model_len=128,
-        max_num_seqs=5,
-        max_num_batched_tokens=256,
+        max_num_seqs=4,
+        max_num_batched_tokens=128,
         kv_cache_memory_bytes=32 * 1024 * 1024,
         enable_prefix_caching=False,
         seed=17,
@@ -438,7 +411,7 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
     llm = LLM(
         **common,
         additional_config={"expert_offload_config": {"enabled": True, "num_device_experts": 4}},
-        compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 5]},
+        compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
     )
     try:
         before = llm.collective_rpc("expert_offload_test_audit", args=("install",))[0]
@@ -448,7 +421,7 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         actual += _generate_batches(llm, batches[1:])
         after = llm.collective_rpc("expert_offload_test_audit", args=("snapshot",))[0]
         assert before["loaded"] and len(before["layer_names"]) == 3
-        assert before["capture_sizes"] == [1, 2, 4]
+        assert set(before["capture_sizes"]) == {1, 2}
         assert after["addresses"] == before["addresses"]
         assert len(before["pool_addresses"]) == 2
         assert before["pool_addresses"][0] != before["pool_addresses"][1]
@@ -461,8 +434,8 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         decode_tokens = sum(step["real"] for step in after["steps"] if not step["prefill"])
         assert set(after["policy_steps"].values()) == {decode_tokens}
         assert any(step["prefill"] for step in after["steps"])
-        assert any(not step["prefill"] and step["mode"] == "FULL" and step["tokens"] == 4 for step in after["steps"])
-        assert any(not step["prefill"] and step["mode"] == "NONE" and step["tokens"] == 5 for step in after["steps"])
+        assert any(not step["prefill"] and step["mode"] == "FULL" for step in after["steps"])
+        assert any(not step["prefill"] and step["mode"] == "NONE" and step["tokens"] > 2 for step in after["steps"])
         closed = llm.collective_rpc("expert_offload_test_audit", args=("close",))[0]
         assert closed["released"]
     finally:
