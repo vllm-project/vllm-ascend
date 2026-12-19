@@ -1,0 +1,7 @@
+pr: 25455
+entries:
+  - category: bugfix
+    text: >-
+      Fixed startup and rebalancing failures with dynamic EPLB on DeepSeek
+      V4.1 Flash when the DSpark draft has fewer experts than the target.
+      DSpark now loads the configured redundant expert weights at startup.
