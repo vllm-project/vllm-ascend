@@ -1,0 +1,10 @@
+pr: 23991
+entries:
+  - category: documentation
+    text: >-
+      Corrected the EPLB guide: redundant experts are supported on all Ascend
+      generations, including A2, with the only hard requirement that
+      (num_experts + num_redundant_experts) is divisible by the expert-parallel
+      size. Removed the incorrect "A2 must set num_redundant_experts to 0" note
+      and documented that a per-rank expert count that is not a power of two can
+      reduce throughput, so redundancy should be benchmarked before production.
