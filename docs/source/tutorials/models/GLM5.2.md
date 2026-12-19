@@ -241,7 +241,7 @@ variable in the selected script. Use the same checkpoint path on all nodes.
       --reasoning-parser glm47 \
       --kv-cache-dtype fp8 \
       --attention_config.indexer_kv_dtype fp8 \
-      --additional-config '{"enable_flashcomm1": true, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true}'
+      --additional-config '{"enable_flashcomm1": true, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "ascend_compilation_config": {"enable_npugraph_ex": false}}'
     ```
 
     **Key Parameter Descriptions — 950DT products**
