@@ -204,6 +204,48 @@ def test_split_kv_cache_coalesces_kernel_blocks() -> None:
     assert [copy_size for _, copy_size in views] == [4, 4]
 
 
+def test_split_kv_cache_coalesces_interleaved_kernel_blocks() -> None:
+    num_blocks = 2
+    kernel_blocks_per_page = 3
+    kernel_block_size = 4
+    num_heads = 1
+    head_size = 2
+    dtype = torch.bfloat16
+    hidden_size = kernel_block_size * num_heads * head_size
+    slot_bytes = 2 * hidden_size * dtype.itemsize
+    page_bytes = kernel_blocks_per_page * slot_bytes
+    total_kernel_blocks = num_blocks * kernel_blocks_per_page
+
+    raw = torch.arange(num_blocks * page_bytes, dtype=torch.uint8)
+    typed = raw.view(dtype)
+    key = typed.as_strided(
+        (total_kernel_blocks, kernel_block_size, num_heads, head_size),
+        (slot_bytes // dtype.itemsize, head_size, head_size, 1),
+        0,
+    )
+    value = typed.as_strided(
+        (total_kernel_blocks, kernel_block_size, num_heads, head_size),
+        (slot_bytes // dtype.itemsize, head_size, head_size, 1),
+        hidden_size,
+    )
+
+    views = _canonicalize_split_cache(
+        (key, value),
+        num_blocks=num_blocks,
+        unpadded_page_size_bytes=page_bytes,
+    )
+
+    assert len(views) == 1
+    view, copy_size = views[0]
+    assert copy_size == page_bytes
+    assert tuple(view.shape) == (num_blocks, page_bytes)
+    assert tuple(view.stride()) == (page_bytes, 1)
+    assert view.data_ptr() == key.data_ptr()
+    assert view.is_contiguous()
+    assert view.dtype == torch.int8
+    assert torch.equal(view, raw.view(num_blocks, page_bytes).view(torch.int8))
+
+
 def test_extra_physical_blocks_do_not_hide_separate_value_cache() -> None:
     key = torch.empty((10, 2), dtype=torch.int8)
     value = torch.empty((10, 2), dtype=torch.int8)
