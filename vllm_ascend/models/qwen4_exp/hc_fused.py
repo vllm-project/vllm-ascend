@@ -31,6 +31,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_gate_mix,
     hc_silu,
+    try_hc_combine_mix,
 )
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
@@ -304,6 +305,24 @@ class AscendTextGatedResidual(GatedResidual):
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
+        if (
+            not torch.compiler.is_compiling()
+            and hidden_states.shape[0] == 4096
+            and self.use_combine
+            and self.hc_count == 4
+            and self.config.hc_lowrank == 256
+            and self.config.rms_norm_eps == 1e-6
+        ):
+            outputs = try_hc_combine_mix(
+                hidden_states,
+                prev_block_output,
+                prev_injection,
+                self._textgr_gamma,
+                self.input_mix_weight_down_block_inject.weight,
+                self.input_mix_weight_up.weight,
+            )
+            if outputs is not None:
+                return outputs
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -243,6 +244,82 @@ def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided,
     assert hc._hc_combine_final(residual, block, injection, 4).shape == residual.shape
     assert len(pair.launches) == int(expect_pair)
     assert len(masked.launches) == int(not expect_pair)
+
+
+@pytest.mark.parametrize(
+    "rows,variant,expected",
+    [
+        (2047, "dense", "pair"),
+        (2048, "dense", "tla"),
+        (2049, "dense", "tla"),
+        (4096, "dense", "tla"),
+        (4097, "dense", "pair"),
+        (4096, "partial", "masked"),
+        (4096, "offset", "pair"),
+        (4096, "strided", "pair"),
+        (4096, "no_weights", "pair"),
+        (4096, "fp16", "pair"),
+        (4096, "internal", "tla"),
+        (4096, "unsupported", "pair"),
+    ],
+)
+def test_final_combine_tla_dispatch(monkeypatch, rows, variant, expected):
+    # Only dispatch is under test. Meta tensors preserve the actual prefill sizes and strides.
+    kernels = {key: _KernelRecorder() for key in ("masked", "pair", "tla")}
+    monkeypatch.setattr(hc, "_textgr_decomposed_nz_supported", lambda: True)
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernels["masked"])
+    monkeypatch.setattr(hc, "_hc_combine_final_rowpair_kernel", kernels["pair"])
+    monkeypatch.setattr(hc, "_get_hc_combine_tla_kernel", lambda: None if variant == "unsupported" else kernels["tla"])
+    kw = dict(device="meta", dtype=torch.bfloat16)
+    residual = torch.empty((rows, 8192), **kw)
+    block = torch.empty((rows - int(variant == "partial"), 2048 + int(variant == "strided")), **kw)[:, :2048]
+    weights = torch.empty((rows + 1, 4), **kw)[1:] if variant == "offset" else torch.empty((rows, 4), **kw)
+    if variant == "fp16":
+        weights = weights.half()
+    if variant == "no_weights":
+        weights = None
+    dense = block.clone() if variant == "internal" else block
+    monkeypatch.setattr(hc, "_hc_dense_input", lambda t: dense if t is block else t)
+    out = hc._hc_combine_final(residual, block, weights, 4)
+    assert out.shape == residual.shape and out.dtype == residual.dtype
+    assert [k for k, recorder in kernels.items() if recorder.launches] == [expected]
+    if expected == "tla":
+        ((grid, args, _),) = kernels["tla"].launches
+        assert grid == (rows,) and args[1] is dense and args[-1] is out
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["dense", "partial", "short", "no_weight", "unpacked", "gamma", "offset", "strided", "internal", "device", "abi"],
+)
+def test_hc_mix_4096_dispatch(monkeypatch, case):
+    # Check the raw pointer contract without importing a device compiler on CPU.
+    device = SimpleNamespace(type="npu", index=0)
+
+    def tensor(*shape, dtype=torch.bfloat16):
+        return SimpleNamespace(
+            shape=shape, dtype=dtype, device=device, is_contiguous=lambda: True, storage_offset=lambda: 0
+        )
+
+    x = tensor(4095 if case == "short" else 4096, 8192)
+    block = tensor(4095 if case == "partial" else 4096, 2048)
+    weights = None if case == "no_weight" else tensor(4096, 4)
+    gamma = tensor(8192, dtype=torch.bfloat16 if case == "gamma" else torch.float32)
+    down = tensor(260 if case == "unpacked" else 272, 8192)
+    up = tensor(8192, 256)
+    if case == "offset":
+        down.storage_offset = lambda: 16
+    if case == "strided":
+        block.is_contiguous = lambda: False
+    if case == "device":
+        up.device = SimpleNamespace(type="npu", index=1)
+    monkeypatch.setattr(hc, "_hc_tla_supported", lambda: case != "abi")
+    monkeypatch.setattr(hc, "is_internal_npu_format", lambda t: case == "internal" and t is x)
+    name = "vllm_ascend.ops.triton.qwen4_exp.hc_mix_tla"
+    monkeypatch.setitem(sys.modules, name, SimpleNamespace(launch_hc_mix=lambda *args: args))
+    inputs = (x, block, weights, gamma, down, up)
+    out = hc.try_hc_combine_mix(*inputs)
+    assert out == (inputs if case == "dense" else None)
 
 
 def test_empty_final_combine_skips_launch(monkeypatch):

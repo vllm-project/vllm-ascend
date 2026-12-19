@@ -586,10 +586,11 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         skip_sample: bool,
         *,
         for_capture: bool = False,
+        allow_kv_only: bool = False,
     ):
         """Offer the selected rows to drafters that can return compact Step 0 outputs."""
         if (
-            skip_sample
+            (skip_sample and (for_capture or not allow_kv_only))
             or num_tokens <= num_reqs
             or num_reqs <= 0
             or getattr(self, "pcp_manager", None) is not None
@@ -610,8 +611,15 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             return None
         from vllm.distributed import get_pp_group, get_tp_group
 
+        if not get_pp_group().is_last_rank:
+            return None
+        if skip_sample:
+            # No MLP or TP dispatch follows the cache update, so no TP alignment is needed.
+            if getattr(raw_model, "supports_step0_kv_only", False) is not True:
+                return None
+            return early_slice(self.last_token_indices[:0])
         tp_size = get_tp_group().world_size
-        if num_reqs < tp_size or num_reqs % tp_size != 0 or not get_pp_group().is_last_rank:
+        if num_reqs < tp_size or num_reqs % tp_size != 0:
             return None
         return early_slice(self.last_token_indices[:num_reqs])
 
@@ -640,7 +648,13 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         pad_size = getattr(self, "_lmhead_pad_size", None)
         if pad_size is not None and self._eplb_dummy_run:
             num_reqs = min(num_reqs, pad_size)
-        slice_context = self._step0_early_slice_context(num_reqs, num_tokens, skip_sample, for_capture=for_capture)
+        slice_context = self._step0_early_slice_context(
+            num_reqs,
+            num_tokens,
+            skip_sample,
+            for_capture=for_capture,
+            allow_kv_only=cudagraph_runtime_mode == CUDAGraphMode.NONE and mm_inputs is None,
+        )
         with self._lmhead_pad_size_context(capture_num_reqs=num_reqs):
             if slice_context is not None:
                 last_token_indices = self.last_token_indices[:num_reqs]
@@ -656,6 +670,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                         cudagraph_runtime_mode=cudagraph_runtime_mode,
                         mm_inputs=mm_inputs,
                     )
+                if skip_sample:
+                    return
                 sample_hidden_states = (
                     last_hidden_states
                     if last_hidden_states.shape[0] == num_reqs

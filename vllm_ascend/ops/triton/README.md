@@ -180,6 +180,8 @@ calls shared normalization, activation and attention-gate operators directly.
 | [qwen4_exp/gate.py](qwen4_exp/gate.py) | Qwen4Exp QSA output gate; [operator contract](docs/qsa_sigmoid_mul.md) |
 | [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | [Step 0 row selection](docs/qwen4_exp_mtp.md) and HyperConnection glue operators. Row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
+| [qwen4_exp/hc_combine_tla.py](qwen4_exp/hc_combine_tla.py) | [A3 four-stream residual update](docs/qwen4_exp_hc_combine_final.md) |
+| [qwen4_exp/hc_mix_tla.py](qwen4_exp/hc_mix_tla.py) | [A3 mixed Cube and Vector HC prefill](docs/qwen4_exp_hc_mix.md) |
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |
 | [qwen4_exp/mtp_step0_tla.py](qwen4_exp/mtp_step0_tla.py) | [A3 Step 0 row selection with TLA](docs/qwen4_exp_mtp.md) |
 | [qwen4_exp/ple_lookup.py](qwen4_exp/ple_lookup.py) | BF16 PLE host lookup with shard-local and shared-table row addressing; see [operator documentation](docs/ple_lookup.md). |

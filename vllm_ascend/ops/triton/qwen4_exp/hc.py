@@ -656,6 +656,76 @@ _HC_ROWPAIR_MAX_CHANNELS = 8
 _HC_ROWPAIR_MAX_GROUP_DIM = 4096
 
 
+def _hc_dense_input(tensor: torch.Tensor) -> torch.Tensor:
+    # An NZ tensor can report contiguous logical strides. Triton reads physical rows.
+    if not is_internal_npu_format(tensor):
+        return tensor
+    import torch_npu
+
+    return torch_npu.npu_format_cast(tensor, ACL_FORMAT_FRACTAL_ND)
+
+
+@lru_cache(maxsize=1)
+def _hc_tla_supported() -> bool:
+    # This TLA specialization uses the A3 UB vector ABI of the pinned compiler.
+    if get_ascend_device_type() != AscendDeviceType.A3 or not hasattr(tl.extra, "tla"):
+        return False
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        if version("triton-ascend") != "3.6.0.post3":
+            return False
+    except PackageNotFoundError:
+        return False
+    return triton.runtime.driver.active.get_current_target().arch == "Ascend910_9382"
+
+
+@lru_cache(maxsize=1)
+def _get_hc_combine_tla_kernel():
+    if not _hc_tla_supported():
+        return None
+    from vllm_ascend.ops.triton.qwen4_exp.hc_combine_tla import _hc_combine_tla_kernel
+
+    return _hc_combine_tla_kernel
+
+
+def try_hc_combine_mix(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    gamma: torch.Tensor | None,
+    down: torch.Tensor,
+    up: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Dispatch the fixed A3 prefill shape. A miss leaves the normal model path in charge."""
+    if (
+        residual.device.type != "npu"
+        or residual.shape != (4096, 8192)
+        or block_output.shape != (4096, 2048)
+        or injection is None
+        or injection.shape != (4096, 4)
+        or gamma is None
+        or gamma.shape != (8192,)
+        or gamma.dtype != torch.float32
+        or down.shape != (272, 8192)
+        or up.shape != (8192, 256)
+        or not _hc_tla_supported()
+    ):
+        return None
+    for t in (residual, block_output, injection, down, up, gamma):
+        if (
+            (t is not gamma and t.dtype != torch.bfloat16)
+            or t.device != residual.device
+            or not t.is_contiguous()
+            or t.storage_offset() != 0
+            or is_internal_npu_format(t)
+        ):
+            return None
+    from vllm_ascend.ops.triton.qwen4_exp.hc_mix_tla import launch_hc_mix
+
+    return launch_hc_mix(residual, block_output, injection, gamma, down, up)
+
+
 def _hc_combine_final(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -666,6 +736,12 @@ def _hc_combine_final(
     if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    # All three kernels read logical rows through raw pointers. Even a contiguous NZ
+    # tensor needs an ND view of the data before dispatch, including on fallback.
+    residual = _hc_dense_input(residual)
+    block_output = _hc_dense_input(block_output)
+    if injection is not None:
+        injection = _hc_dense_input(injection)
     if (
         _textgr_decomposed_nz_supported()
         and rows >= _HC_ROWPAIR_MIN_ROWS
@@ -673,6 +749,19 @@ def _hc_combine_final(
         and hc_count <= _HC_ROWPAIR_MAX_CHANNELS
         and group_dim <= _HC_ROWPAIR_MAX_GROUP_DIM
     ):
+        if (
+            2048 <= rows <= 4096
+            and hc_count == 4
+            and group_dim == 2048
+            and injection is not None
+            and residual.dtype == block_output.dtype == injection.dtype == torch.bfloat16
+            and all(t.is_contiguous() and t.storage_offset() == 0 for t in (residual, block_output, injection))
+        ):
+            kernel = _get_hc_combine_tla_kernel()
+            if kernel is not None:
+                output = residual.new_empty(residual.shape)
+                kernel[(rows,)](residual, block_output, injection, output)
+                return output
         return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
     output = residual.new_empty(residual.shape)
     if rows:
@@ -1368,15 +1457,6 @@ def _gather_mtp_step0_rows_kernel(
         tl.store(out_inj_ptr + out_row * stride_oi_row + inj_offs, ival, mask=inj_mask)
 
 
-def _mtp_dense_input(tensor: torch.Tensor) -> torch.Tensor:
-    # An NZ tensor can report contiguous logical strides. Triton reads physical rows.
-    if not is_internal_npu_format(tensor):
-        return tensor
-    import torch_npu
-
-    return torch_npu.npu_format_cast(tensor, ACL_FORMAT_FRACTAL_ND)
-
-
 @lru_cache(maxsize=1)
 def _get_step0_tla_kernel():
     if get_ascend_device_type() != AscendDeviceType.A3 or not hasattr(tl.extra, "tla"):
@@ -1399,10 +1479,10 @@ def gather_mtp_step0_rows(
     if any(t.ndim != 2 or t.shape[0] != hidden_states.shape[0] or t.device != indices.device for t in tensors):
         raise ValueError("MTP row inputs must be matrices on the indices device with equal row counts")
     if hidden_states.device.type == "npu":
-        hidden_states = _mtp_dense_input(hidden_states)
-        attn_out = _mtp_dense_input(attn_out)
+        hidden_states = _hc_dense_input(hidden_states)
+        attn_out = _hc_dense_input(attn_out)
         if injection is not None:
-            injection = _mtp_dense_input(injection)
+            injection = _hc_dense_input(injection)
     if (
         hidden_states.device.type != "npu"
         or hidden_states.stride(-1) != 1
