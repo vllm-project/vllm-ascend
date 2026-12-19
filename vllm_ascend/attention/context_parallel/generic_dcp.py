@@ -18,10 +18,16 @@ class ProducerDCPValidator(Protocol):
 
 def get_producer_dcp_validator(model_config: Any) -> ProducerDCPValidator | None:
     """Return the validator for models that only support DCP on pooled PCP producers."""
-    if getattr(model_config, "architecture", None) == "DeepseekV41ForCausalLM":
+    architecture = getattr(model_config, "architecture", None)
+    if architecture == "DeepseekV41ForCausalLM":
         from vllm_ascend.models.deepseek_v41 import cache_config
 
         return cache_config
+
+    if architecture in ("Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"):
+        from vllm_ascend.models.glm5next import cache_config as glm5next_cache_config
+
+        return glm5next_cache_config
 
     from vllm_ascend.models.qwen4_exp import qsa_dcp
 
