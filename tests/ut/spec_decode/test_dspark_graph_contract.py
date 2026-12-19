@@ -343,6 +343,21 @@ def test_dflash_graph_params_use_actual_captured_token_sizes(monkeypatch, needs_
     else:
         set_params.assert_not_called()
 
+    configure = MagicMock()
+    groups = [[], [SimpleNamespace(metadata_builders=[object(), SimpleNamespace(configure_draft_graph=configure)])]]
+    manager.speculator = SimpleNamespace(num_query_per_req=7)
+    monkeypatch.setattr(aclgraph_module, "communicator_switch", nullcontext)
+    monkeypatch.setattr(aclgraph_module, "model_capture_wrapper", lambda *_: nullcontext())
+
+    def capture(*args, **kwargs):
+        if needs_capture:
+            configure.assert_called_once_with([14, 21], 7)
+        else:
+            configure.assert_not_called()
+
+    monkeypatch.setattr(DFlashCudaGraphManager, "capture", capture)
+    manager.capture(MagicMock(), MagicMock(), MagicMock(), groups, MagicMock(), 128)
+
 
 def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeypatch):
     events = []
