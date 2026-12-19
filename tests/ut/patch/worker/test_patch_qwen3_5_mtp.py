@@ -150,3 +150,65 @@ def test_qwen3_5_mtp_forward_returns_intermediate_tensors_on_non_last_pp_rank():
     assert torch.equal(output["hidden_states"], torch.full((1, 4), 3.0))
     assert torch.equal(output["residual"], torch.full((1, 4), 4.0))
     predictor.norm.assert_not_called()
+
+
+@pytest.mark.skipif(
+    patch_qwen3_5.Qwen3_5MTP is None
+    or not patch_qwen3_5.get_current_hardware_profile().supports(
+        patch_qwen3_5.HardwareCapability.STANDARD_WORKER_PATCHES
+    ),
+    reason="The standard Qwen3.5 MTP worker patch is unavailable.",
+)
+def test_qwen3_5_prepares_target_only_with_quarot_buffers():
+    draft = SimpleNamespace(model=SimpleNamespace())
+    prepare = patch_qwen3_5.Qwen3_5MTP.prepare_target_hidden_states
+    hidden = torch.arange(64, dtype=torch.float32).reshape(2, 32)
+    assert prepare(draft, hidden) is hidden
+
+    rotation = torch.eye(32).roll(3, 0)
+    gamma = torch.linspace(0.5, 1.5, 32)
+    draft.model.quarot_mtp_rotation = rotation
+    draft.model.quarot_mtp_main_gamma = gamma
+    torch.testing.assert_close(prepare(draft, hidden @ rotation), (hidden * gamma) @ rotation)
+
+
+@pytest.mark.skipif(
+    patch_qwen3_5.Qwen3_5MultiTokenPredictor is None,
+    reason="Qwen3.5 MTP model is not available in this vLLM version.",
+)
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_qwen3_5_quarot_keeps_head_and_feedback_aligned(sequence_parallel):
+    # Three tokens span two ranks with one padding row on the second rank.
+    hidden = torch.arange(1, 97, dtype=torch.float32).reshape(3, 32)
+    gamma = torch.linspace(0.5, 1.5, 32)
+    norm = SimpleNamespace(weight=torch.zeros(32), variance_epsilon=1e-6)
+    expected = torch.nn.functional.rms_norm(hidden, (32,), eps=norm.variance_epsilon)
+    layer = MagicMock(side_effect=lambda **kwargs: (kwargs["hidden_states"], None))
+    layer.use_attn_reduce_scatter_for_moe = sequence_parallel
+    predictor = SimpleNamespace(
+        num_mtp_layers=1,
+        layers=[layer],
+        pre_fc_norm_embedding=torch.nn.Identity(),
+        pre_fc_norm_hidden=torch.nn.Identity(),
+        fc=lambda x: x[:, 32:],
+        norm=norm,
+        quarot_mtp_rotation=torch.eye(32),
+        quarot_mtp_main_gamma=gamma,
+    )
+
+    def gather(local, dim):
+        peer = torch.cat((expected[2:] / gamma, expected[2:]), dim=-1)
+        return torch.cat((local, peer, torch.zeros_like(peer)), dim=dim)
+
+    with (
+        patch.object(patch_qwen3_5, "get_pp_group", return_value=SimpleNamespace(is_last_rank=True)),
+        patch("vllm.model_executor.models.utils.sequence_parallel_chunk", side_effect=lambda x: x[:2]),
+        patch.object(patch_qwen3_5, "tensor_model_parallel_all_gather", side_effect=gather) as all_gather,
+    ):
+        logits, feedback = patch_qwen3_5.qwen3_5_mtp_forward(
+            predictor, torch.arange(3), torch.arange(3), hidden, inputs_embeds=torch.zeros_like(hidden)
+        )
+
+    assert all_gather.call_count == int(sequence_parallel)
+    torch.testing.assert_close(logits, expected / gamma)
+    torch.testing.assert_close(feedback, expected)
