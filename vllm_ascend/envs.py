@@ -90,6 +90,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Opt out of fusing packed GDN qkvz/ba input projections into one GEMM.
+    "VLLM_ASCEND_DISABLE_GDN_FUSED_INPROJ": lambda: os.getenv("VLLM_ASCEND_DISABLE_GDN_FUSED_INPROJ", "")
+    .strip()
+    .lower()
+    in ("1", "true", "yes"),
 }
 
 # end-env-vars-definition
