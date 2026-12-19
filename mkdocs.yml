@@ -187,7 +187,7 @@ extra:
   release_adr_version: "26.3.0"
   release_cann_version: "9.3.0_20261203200000"
   release_pytorch_version: "2.13.0"
-  release_torch_npu_version: "2.13.0.post1"
+  release_torch_npu_version: "2.13.0.post1+dev20261216"
   release_nnal_version: "9.3.0"
   release_triton_ascend_version: "3.6.0.post2"
   release_fla_npu_version: "26.11.0.dev20261210"
