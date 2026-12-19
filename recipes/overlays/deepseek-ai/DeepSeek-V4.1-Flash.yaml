@@ -433,9 +433,10 @@ presets:
           kv_connector_extra_config:
             pull_transfer_mode: batch
     # The base recipe's pd_cluster env sets VLLM_DEEP_GEMM_WARMUP=skip for the
-    # NVIDIA lane; DeepGEMM is not built on Ascend, so restate vLLM's default.
+    # NVIDIA lane; DeepGEMM is not built on Ascend, so drop it. PYTHONUNBUFFERED
+    # is inert in the A2 launcher scripts and is dropped to match them.
+    remove_env: [PYTHONUNBUFFERED, VLLM_DEEP_GEMM_WARMUP]
     env:
-      VLLM_DEEP_GEMM_WARMUP: relax
       HCCL_OP_EXPANSION_MODE: AIV
     # The renderer omits PP1 by default. Mirror the A2 launcher templates in #26051.
     args: ['--gpu-memory-utilization', '0.97', '--pipeline-parallel-size', '1']
@@ -478,7 +479,6 @@ presets:
         env:
           HCCL_BUFFSIZE: '1024'
           HCCL_IF_IP: $PREFILL_NODE_1
-          VLLM_HOST_IP: $PREFILL_NODE_1
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
@@ -518,7 +518,6 @@ presets:
         env:
           HCCL_BUFFSIZE: '1800'
           HCCL_IF_IP: $DECODE_NODE_1
-          VLLM_HOST_IP: $DECODE_NODE_1
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
