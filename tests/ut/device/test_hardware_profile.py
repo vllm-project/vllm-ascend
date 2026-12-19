@@ -404,3 +404,22 @@ def test_flash_attn_npu_3_supported_models(device_type, models) -> None:
     profile = get_hardware_profile(device_type)
     assert profile.flash_attn_npu_3_models == models
     assert profile.supports(HardwareCapability.FLASH_ATTN_NPU_3) == bool(models)
+
+
+@pytest.mark.parametrize(
+    "family, name, supported",
+    [
+        (AscendDeviceType.A2, "Ascend910B3", True),
+        (AscendDeviceType.A2, "910B3", True),
+        (AscendDeviceType.A3, "Ascend910_9382", True),
+        (AscendDeviceType.A3, "910_9382", True),
+        (AscendDeviceType.A2, "Ascend910B1", False),
+        (AscendDeviceType.A2, "Ascend910B3vir05_1c_16g", False),
+        (AscendDeviceType.A2, "Ascend910_9382", False),
+        (AscendDeviceType.A3, "Ascend910B3", False),
+        (AscendDeviceType.A3, "Ascend910_9381", False),
+        (AscendDeviceType.A5, "Ascend950PR_9579", False),
+    ],
+)
+def test_moon_sampling_requires_validated_chip(family, name, supported):
+    assert get_hardware_profile(family).supports_moon_sampling(name) is supported

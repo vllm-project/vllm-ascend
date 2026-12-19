@@ -3,6 +3,7 @@ import torch_npu
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.worker.v2.sample.moon_dispatch import try_replay
 
 _USE_NPU_TOP_K_TOP_P = get_current_hardware_profile().supports(HardwareCapability.NPU_TOP_K_TOP_P)
 
@@ -20,6 +21,10 @@ def _apply_top_k_top_p_npu(  # type: ignore[misc]
     # When provided, ``p`` must have the same dtype as ``logits``.
     if k is None and p is None:
         return logits
+    if k is not None:
+        output = try_replay(logits, k, p)
+        if output is not None:
+            return output
     return torch_npu.npu_top_k_top_p(logits, k=k, p=p)
 
 
