@@ -299,3 +299,25 @@ def test_token_dispatcher_with_all_gather_quant(
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_swiglu_quant_all_zero_rows(dtype):
+    """Regression test ensuring all-zero SwiGLU rows produce zero scale and zero int8 output (no 0/0 NaN)."""
+    torch.manual_seed(0)
+    x = torch.randn((4, 4096), dtype=dtype, device=DEVICE)
+    x[0].zero_()
+    x[2].zero_()
+    group_list = torch.tensor([2, 2], dtype=torch.int64, device=DEVICE)
+
+    actual, actual_scale = swiglu_quant(x, group_list, group_list_type=1)
+
+    assert torch.isfinite(actual_scale).all()
+    assert (actual_scale[[0, 2]].cpu() == 0.0).all()
+    assert (actual[[0, 2]].cpu() == 0).all()
+    _assert_quantized_result(x[[1, 3]], actual[[1, 3]], actual_scale[[1, 3]])
