@@ -143,12 +143,40 @@ checkpoint weights and compatible W4A8 or W8A8 operator lists.
 --additional-config '{"eplb_config":{"mode":"cross_layer"}}'
 ```
 
-The model starts with equal primary partitions. A rank can hold one extra
-expert across all its layers, plus a staging buffer. An inactive suffix in a
-layer references an existing weight and cannot receive tokens. The two buffers
-are reserved before KV profiling. Do not specify a replica count or a placement
-file. This mode requires a single pipeline stage, fixed EP membership, and no
-speculative decoding or mixed placement.
+For full decode graph replay, replace `--enforce-eager` with
+`--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
+Before graph capture, each rank binds layer *i* to fixed shared slot
+*i* modulo the live slot count. Only one layer may activate each slot on that
+rank. The planner accounts for this restriction when choosing the budget and
+the donor. Weight transfers update the captured tensors in place. In addition
+to the receive buffer, graph mode reserves a rollback buffer per rank.
+Eager and graph deployments keep separate calibration results.
+
+Do not specify a replica count or a placement file. This mode requires a single
+pipeline stage, fixed EP membership, and no speculative decoding or mixed
+placement. It leaves the default dynamic and static modes unchanged.
+
+On a cold start, each rank reserves one live replica slot across all MoE layers
+plus a staging buffer before KV profiling. Graph mode also reserves the rollback buffer. Each layer can use at most one
+extra slot on a given rank. Unused suffixes reference existing weights and
+receive no tokens. Primary partitions stay equal.
+
+To calibrate, send representative requests after startup. The first two
+nonempty global load windows provide the samples. The planner scores placements
+from each window on the other, discards sizes that regress against one slot
+in either direction, and takes the smallest size within 1% of the best
+worst-case sum of layer peaks. This estimate assumes equal traffic across
+copies. It does not predict latency. The search considers one replica per
+distinct layer, bounded by the rounded-up layer count per EP rank.
+
+Rank zero writes a configuration fingerprint and slot count under
+`$VLLM_CACHE_ROOT/vllm_ascend/cross_layer/`. Keep the cache across restarts
+and separate cache roots for services with different traffic. The next
+matching startup broadcasts the count before KV profiling. Missing or invalid
+entries use one slot. If any rank runs out of memory allocating optional
+slots, all ranks revert to one. A running service keeps its pool size fixed
+and updates the assignment. Short runs with fewer than two nonempty windows
+do not update the cache.
 
 Each update uses STAIR's global load samples. The planner estimates the
 reduction in peak rank load assuming equal traffic across copies. It charges

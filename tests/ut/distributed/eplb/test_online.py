@@ -33,8 +33,8 @@ def test_use_free_slots_before_evicting():
         choose_move(table, data)
 
 
-def _pool(monkeypatch, rank=1, ep=2):
-    rows = online.initial_online_layout(2, 2 * ep, ep)
+def _pool(monkeypatch, rank=1, ep=2, budget=1, warmup=None, num_layers=2):
+    rows = online.initial_online_layout(num_layers, 2 * ep, ep)
     if ep == 2:
         rows[0] = [0, 1, 2, 2, 3, 0]
     layers = []
@@ -71,7 +71,7 @@ def _pool(monkeypatch, rank=1, ep=2):
 
     transport = SimpleNamespace(add_recv=recv, execute=lambda: None)
     monkeypatch.setattr(online, "AscendGlooEplbCommunicator", lambda g: transport)
-    return OnlineReplicas(ms, rows, group)
+    return OnlineReplicas(ms, rows, group, budget=budget, warmup=warmup)
 
 
 @pytest.mark.parametrize("accepted", [True, False])
@@ -301,3 +301,169 @@ def test_initial_batch_rejects_conflicts_and_rolls_back_both_layers(monkeypatch)
     assert torch.equal(pool.state.physical_to_logical_map, before)
     assert pool.generation == 1
     assert len(pool.spares) == 1
+
+
+def test_one_suffix_per_layer_with_multiple_live_copies(monkeypatch):
+    pool = _pool(monkeypatch, budget=2)
+    first = pool.views[0][0][-1]
+    assert len(pool.spares) == 2
+    assert pool._apply(ReplicaMove(1, -1, 1, 0))
+    assert len(pool.spares) == 1 and pool.views[0][0][-1] is first
+    assert pool.table[:, 1, -1].tolist() == [0, 0]
+    assert not pool._apply(ReplicaMove(1, -1, 0, 1))
+    assert not pool._apply(ReplicaMove(1, 1, 0, 1))
+    assert pool.generation == 1 and pool.spares[0][0] is not first
+
+
+def test_graph_pool_keeps_captured_addresses_across_commit_and_rollback(monkeypatch):
+    warmup = SimpleNamespace(graph=True, restore=lambda group, layers: 2)
+    pool = _pool(monkeypatch, ep=4, warmup=warmup, num_layers=4)
+    # Keep the exact references a graph captured before any replica was active.
+    suffixes = [layer.weights[-1] for layer in pool.layers]
+    addresses = [t.data_ptr() for t in suffixes]
+    assert addresses[:2] == addresses[2:] and addresses[0] != addresses[1]
+    primary = [w for layer in pool.layers for w in layer.weights[:-1]]
+    assert not set(addresses).intersection(w.data_ptr() for w in primary)
+    originals = torch.stack(primary)
+    values = iter([10, 20, 30, 40])
+
+    def receive(tensors, peer, expert):
+        tensors[0].fill_(next(values))
+
+    monkeypatch.setattr(
+        online, "AscendGlooEplbCommunicator", lambda group: SimpleNamespace(add_recv=receive, execute=lambda: None)
+    )
+    assert pool._apply(ReplicaMove(1, -1, 0, 0))
+    # Layer 2 aliases layer 0 even when the other bucket is still free.
+    assert not pool._apply(ReplicaMove(1, -1, 2, 0))
+    assert pool._apply(ReplicaMove(1, -1, 1, 0))
+    assert not pool._apply(ReplicaMove(1, 1, 2, 0))
+    assert [t.item() for t in suffixes] == [10, 20, 10, 20]
+    before = pool.state.physical_to_logical_map.clone()
+    votes = iter([True, False, True, True])
+    monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes))
+    move = ReplicaMove(1, 0, 2, 0)
+    assert not pool._apply(move)
+    assert torch.equal(pool.state.physical_to_logical_map, before)
+    assert [t.item() for t in suffixes] == [10, 20, 10, 20]
+    assert [layer.weights[-1].data_ptr() for layer in pool.layers] == addresses
+    assert pool._apply(move)
+    assert pool.table[:, 1, -1].tolist() == [-1, 0, 0, -1]
+    assert [t.item() for t in suffixes] == [40, 20, 40, 20]
+    assert [layer.weights[-1].data_ptr() for layer in pool.layers] == addresses
+    assert torch.equal(torch.stack(primary), originals)
+
+
+def test_cheapest_eviction_or_free_slot():
+    table = np.asarray(online.initial_online_layout(3, 4, 2)).reshape(3, 2, 3)
+    table[:2, 1, -1] = 0
+    counts = np.array([[150, 0, 0, 0], [2, 0, 0, 0], [100, 0, 0, 0]])
+    assert choose_move(table, counts, budget=2) == ReplicaMove(1, 1, 2, 0)
+    # Only layer 0 can release layer 2's captured slot. Its penalty exceeds the gain.
+    assert choose_move(table, counts, budget=2, graph=True) is None
+    counts[2, 0] = 200
+    assert choose_move(table, counts, budget=2, graph=True) == ReplicaMove(1, 0, 2, 0)
+    assert choose_move(table, counts, budget=3) == ReplicaMove(1, -1, 2, 0)
+    with pytest.raises(ValueError, match="layout"):
+        choose_move(table, counts, budget=1)
+
+
+def test_real_windows_calibrate_next_start_only(monkeypatch, tmp_path):
+    from vllm_ascend.distributed.eplb import replica_budget as rb
+
+    monkeypatch.setattr(rb.envs, "VLLM_CACHE_ROOT", str(tmp_path))
+    group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    monkeypatch.setattr(rb, "_bcast_rank0", lambda v, g: v)
+    data = np.array([[100, 0, 0, 0], [0, 0, 100, 0]] * 4)
+    rows = np.asarray(online.initial_online_layout(8, 4, 2)).reshape(8, 2, -1)
+    profile = rb.WarmupBudget("test")
+    assert profile.restore(group, 8) == 1
+    profile.observe(rows, np.zeros_like(data))
+    profile.observe(rows, data)
+    assert not profile.path.exists()
+    profile.observe(rows, data)
+    assert profile.finished and profile.first is None
+    assert rb.WarmupBudget("test").restore(group, 8) == 4
+    # Even and odd layers need opposite receivers. Four buckets cause collisions on each rank.
+    assert rb.select_budget(rows, data, data, graph=True) == 3
+    assert rb.select_budget(rows, data, np.ones_like(data)) == 1
+    assert rb.select_budget(rows, np.ones_like(data), np.ones_like(data)) == 1
+    profile.observe(rows, np.ones_like(data))
+    assert profile.restore(group, 8) == 4
+    for text in ("invalid", '{"key":"test","budget":true}', '{"key":"test","budget":5}', '{"key":"other","budget":2}'):
+        profile.path.write_text(text)
+        assert profile.restore(group, 8) == 1
+    assert len(list(profile.path.parent.iterdir())) == 1
+
+
+def test_cache_isolated_and_non_owner_never_reads(monkeypatch, tmp_path):
+    from vllm_ascend.distributed.eplb import replica_budget as rb
+
+    monkeypatch.setattr(rb.envs, "VLLM_CACHE_ROOT", str(tmp_path))
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(eplb_config=SimpleNamespace(window_size=8, step_interval=8))
+    )
+    model = SimpleNamespace(model="org/model", revision="v1")
+    prefill = rb.WarmupBudget.for_model(config, model, "prefill", "W4A8", 40, 384, 8)
+    for phase, scheme, ep in (("decode", "W4A8", 8), ("prefill", "W8A8", 8), ("prefill", "W4A8", 16)):
+        assert rb.WarmupBudget.for_model(config, model, phase, scheme, 40, 384, ep).key != prefill.key
+    assert rb.WarmupBudget.for_model(config, model, "prefill", "W4A8", 40, 384, 8, graph=True).key != prefill.key
+    model.revision = "v2"
+    assert rb.WarmupBudget.for_model(config, model, "prefill", "W4A8", 40, 384, 8).key != prefill.key
+    monkeypatch.setattr(rb, "_bcast_rank0", lambda v, g: 2)
+    monkeypatch.setattr(rb.Path, "open", lambda *args, **kwargs: pytest.fail("non-owner read the cache"))
+    assert prefill.restore(SimpleNamespace(size=lambda: 8, rank=lambda: 1), 40) == 2
+
+
+def test_unwritable_budget_does_not_fail_forward(monkeypatch, tmp_path):
+    from vllm_ascend.distributed.eplb import replica_budget as rb
+
+    file = tmp_path / "file"
+    file.write_text("preserve")
+    monkeypatch.setattr(rb.envs, "VLLM_CACHE_ROOT", str(file))
+    profile = rb.WarmupBudget("test")
+    table = np.asarray(online.initial_online_layout(4, 4, 2)).reshape(4, 2, -1)
+    for _ in range(2):
+        profile.observe(table, np.ones((4, 4)))
+    assert profile.finished and file.read_text() == "preserve"
+
+
+@pytest.mark.parametrize("failure", ["none", "local", "peer", "base", "format"])
+def test_optional_pool_growth_is_collective(monkeypatch, failure):
+    allocate = online._allocate_receive_buffer
+    calls = 0
+
+    def reserve(sample):
+        nonlocal calls
+        calls += 1
+        if (calls == 1 and failure == "base") or (calls == 4 and failure == "local"):
+            raise torch.OutOfMemoryError("insufficient memory")
+        if calls == 3 and failure == "format":
+            raise RuntimeError("wrong format")
+        return allocate(sample)
+
+    monkeypatch.setattr(online, "_allocate_receive_buffer", reserve)
+    monkeypatch.setattr(OnlineReplicas, "_agree", lambda self, ok: ok and failure != "peer")
+    warmup = SimpleNamespace(restore=lambda group, layers: 3)
+    if failure in ("base", "format"):
+        with pytest.raises(ValueError, match="setup failed"):
+            _pool(monkeypatch, ep=4, warmup=warmup)
+    else:
+        pool = _pool(monkeypatch, ep=4, warmup=warmup)
+        assert pool.budget == (3 if failure == "none" else 1)
+        assert len(pool.spares) == pool.budget + 1
+
+
+@pytest.mark.parametrize("fp32", [True, False])
+def test_unmarked_weights_stay_independent(fp32):
+    from vllm_ascend.quantization.methods.base import clone_expert_weights
+
+    layer = SimpleNamespace(_static_logical_to_local_slot={0: 0})
+    tensor = torch.arange(24, dtype=torch.bfloat16).reshape(4, 2, 3)
+    before = tensor.clone()
+    weights = clone_expert_weights(layer, tensor, fp32=fp32)
+    assert len({weight.data_ptr() for weight in weights}) == 4
+    assert torch.equal(torch.stack(weights), tensor)
+    assert weights[0].dtype == (torch.float32 if fp32 else torch.bfloat16)
+    weights[0].zero_()
+    assert torch.equal(tensor, before)

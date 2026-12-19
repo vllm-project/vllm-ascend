@@ -2,6 +2,6 @@ pr: 26667
 entries:
   - category: feature
     text: >-
-      Model Runner V2 supports an opt-in eager mode that shares one additional
-      expert per rank across MoE layers. Set `additional_config.eplb_config.mode`
+      Model Runner V2 supports opt-in cross-layer EPLB in eager and full decode graph modes. It shares a replica pool
+      across MoE layers and calibrates its size for the next startup. Set `additional_config.eplb_config.mode`
       to `cross_layer` with STAIR load collection and the Gloo communicator.

@@ -1316,7 +1316,10 @@ class AscendConfig:
             if not parallel_config.enable_eplb:
                 raise ValueError("Cross-layer EPLB requires --enable-eplb.")
             if not vllm_config.model_config.enforce_eager:
-                raise ValueError("Cross-layer EPLB swaps weight pointers and requires --enforce-eager.")
+                from vllm.config.compilation import CUDAGraphMode
+
+                if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+                    raise ValueError("Cross-layer EPLB requires --enforce-eager or FULL_DECODE_ONLY.")
             if self.eplb_config.expert_placement_path or upstream.num_redundant_experts:
                 raise ValueError("Cross-layer EPLB chooses its own placement and replica count.")
             if self.mix_placement or parallel_config.pipeline_parallel_size != 1 or vllm_config.speculative_config:

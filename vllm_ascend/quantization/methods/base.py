@@ -64,11 +64,11 @@ if TYPE_CHECKING:
 
 
 def clone_expert_weights(layer: torch.nn.Module, tensor: torch.Tensor, *, fp32: bool = False) -> list[torch.Tensor]:
-    """Keep a fixed kernel list width without allocating inactive static slots."""
+    """Keep a fixed kernel list width without allocating inactive cross-layer slots."""
     width = tensor.shape[0]
     # Never infer padding from a short slot dictionary. Other backends can
     # append shared experts, which must retain their own storage.
-    padding = getattr(layer, "_static_eplb_padding", 0)
+    padding = getattr(layer, "_cross_layer_padding", 0)
     active = width - padding
     if padding and (active <= 0 or len(layer._static_logical_to_local_slot) != active):
         raise ValueError("Cross-layer EPLB weight tensor does not match its active slots")
@@ -77,7 +77,7 @@ def clone_expert_weights(layer: torch.nn.Module, tensor: torch.Tensor, *, fp32: 
     if fp32:
         weights = [weight.to(torch.float32) for weight in weights]
     # Padding is never routed. Operators still expect valid read-only pointers.
-    return weights + [weights[0]] * (width - active)
+    return weights + [weights[0]] * padding if padding else weights
 
 
 def get_moe_num_logical_experts(

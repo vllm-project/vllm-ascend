@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-"""Share one extra expert per EP rank across all MoE layers."""
+"""Share a bounded pool of extra experts across MoE layers on each EP rank."""
 
 import time
-from typing import Any, NamedTuple
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -19,6 +20,9 @@ from vllm_ascend.distributed.eplb.eplb_communicator import (
 )
 from vllm_ascend.distributed.eplb.placement import _bcast_rank0
 
+if TYPE_CHECKING:
+    from vllm_ascend.distributed.eplb.replica_budget import WarmupBudget
+
 
 class ReplicaMove(NamedTuple):
     rank: int
@@ -27,7 +31,9 @@ class ReplicaMove(NamedTuple):
     expert: int
 
 
-def _score_moves(table: np.ndarray, counts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _score_moves(
+    table: np.ndarray, counts: np.ndarray, budget: int = 1, *, graph: bool = False
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Score each destination and identify donors and peak ranks."""
     layers, ranks, width = table.shape
     logical = ranks * (width - 1)
@@ -41,7 +47,7 @@ def _score_moves(table: np.ndarray, counts: np.ndarray) -> tuple[np.ndarray, np.
     owners[np.arange(layers)[:, None, None], table, np.arange(ranks)[None, :, None]] = True
     owners = owners[:, :-1]
     copies = owners.sum(axis=-1)
-    if not copies.all() or (occupied.sum(axis=0) > 1).any():
+    if not copies.all() or budget < 1 or (occupied.sum(axis=0) > budget).any():
         raise ValueError("Inconsistent online replica layout")
     share = counts / copies
     work = np.einsum("le,ler->lr", share, owners)
@@ -62,13 +68,27 @@ def _score_moves(table: np.ndarray, counts: np.ndarray) -> tuple[np.ndarray, np.
     gross = gain[rows[:, None], experts, np.arange(ranks)]
     choices = hot[rows[:, None], experts]
     benefit = gross.copy()
-    donors = np.full(ranks, -1)
+    # One suffix per layer and rank. Multiple slots on the same rank must
+    # belong to different layers. A same-layer replacement always retires
+    # that exact suffix, even if another layer is cheaper to evict.
+    # Capture fixes every layer's destination address. In graph mode a
+    # candidate can only retire the current owner of its own storage bucket.
+    buckets = rows % budget if graph else np.zeros_like(rows)
+    eviction = np.zeros((budget if graph else 1, ranks))
+    if not graph:
+        eviction[0, occupied.sum(axis=0) == budget] = np.inf
+    cheapest = np.full(eviction.shape, -1)
     for donor, rank in zip(*occupied.nonzero()):
-        donors[rank] = donor
         old = table[donor, rank, -1]
         after = work[donor] + owners[donor, old] * (share[donor, old] / (copies[donor, old] - 1))
         after[rank] = work[donor, rank] - share[donor, old]
-        benefit[:, rank] -= after.max() - peak[donor]
+        penalty = after.max() - peak[donor]
+        bucket = buckets[donor]
+        if graph and cheapest[bucket, rank] >= 0:
+            raise ValueError("Multiple active layers share a captured EPLB slot")
+        if graph or penalty < eviction[bucket, rank]:
+            eviction[bucket, rank] = penalty
+            cheapest[bucket, rank] = donor
 
         # Eviction can change the busiest rank. Consider all experts for
         # this same-layer replacement, including those outside the shortlist.
@@ -80,19 +100,21 @@ def _score_moves(table: np.ndarray, counts: np.ndarray) -> tuple[np.ndarray, np.
         choices[donor, rank] = expert
         gross[donor, rank] = benefit[donor, rank] = same[expert]
 
+    donors = np.where(occupied, rows[:, None], cheapest[buckets])
+    benefit -= np.where(occupied, 0, eviction[buckets])
     benefit[np.minimum(gross, benefit) <= 0.01 * peak[:, None]] = -np.inf
     return benefit, choices, donors, busiest
 
 
-def choose_move(table: np.ndarray, counts: np.ndarray) -> ReplicaMove | None:
+def choose_move(table: np.ndarray, counts: np.ndarray, budget: int = 1, *, graph: bool = False) -> ReplicaMove | None:
     """Spend at most one copy per interval, only when peak savings exceed eviction cost."""
-    benefit, choices, donors, _ = _score_moves(table, counts)
+    benefit, choices, donors, _ = _score_moves(table, counts, budget, graph=graph)
     layers = len(table)
     # Preserve the rank, layer and expert tie order of the exhaustive search.
     dest, layer = divmod(int(benefit.T.argmax()), layers)
     if benefit[layer, dest] <= 0:
         return None
-    return ReplicaMove(dest, int(donors[dest]), layer, int(choices[layer, dest]))
+    return ReplicaMove(dest, int(donors[layer, dest]), layer, int(choices[layer, dest]))
 
 
 def initial_moves(table: np.ndarray, counts: np.ndarray) -> list[ReplicaMove]:
@@ -139,9 +161,20 @@ def initial_online_layout(layers: int, logical: int, ranks: int) -> list[list[in
 class OnlineReplicas:
     """Publish replica transfers between forwards while keeping primaries readable."""
 
-    def __init__(self, model_state: Any, rows: list[list[int]], group: Any):
+    def __init__(
+        self,
+        model_state: Any,
+        rows: list[list[int]],
+        group: Any,
+        *,
+        budget: int = 1,
+        warmup: "WarmupBudget | None" = None,
+    ):
         self.state = model_state
         self.group = group
+        self.warmup = warmup
+        self.graph = getattr(warmup, "graph", False) is True
+        self.budget = warmup.restore(group, len(rows)) if warmup is not None else budget
         self.rank = group.rank()
         self.table = np.asarray(rows, dtype=np.int64).reshape(len(rows), group.size(), -1)
         self.base = model_state.model.num_logical_experts // group.size()
@@ -157,13 +190,26 @@ class OnlineReplicas:
                 raise ValueError(f"Cross-layer EPLB setup failed on rank {rank}: {other}")
         if any(other != schema for other in formats):
             raise ValueError("Online EPLB requires identical layouts across ranks")
+        staging = 2 if self.graph else 1
+        if self.warmup is not None and self.budget > 1 and not self._agree(len(self.spares) == self.budget + staging):
+            del self.spares[staging + 1 :]
+            self.budget = 1
+            logger.warning("Cross-layer warmup pool did not fit on every rank, using one live slot per rank")
+        if self.graph:
+            # Bind only after all ranks agree on the final size, before capture.
+            # Neither publication nor rollback may replace any captured address.
+            self.buckets = self.spares[2:]
+            del self.spares[2:]
+            for i, views in enumerate(self.views):
+                for view, weight in zip(views, self.buckets[i % self.budget]):
+                    view[-1] = weight
         self.generation = 0
         self._transport: AscendGlooEplbCommunicator | None = None
 
     def _init_views(self) -> tuple[Any, ...]:
         active = (self.table[:, self.rank, self.base :] >= 0).sum()
-        if active > 1:
-            raise ValueError("Only one shared replica per rank is supported")
+        if self.budget < 1 or active > self.budget or (self.warmup is not None and active):
+            raise ValueError("Invalid per-rank replica budget")
         self.layers = [getattr(layer, "routed_experts", layer) for layer in self.state.model.moe_layers]
         # These are the actual operator lists. get_expert_weights() wraps them
         # in new lists, so replacing one of those entries would go unnoticed.
@@ -190,10 +236,26 @@ class OnlineReplicas:
                 raise ValueError("Online EPLB requires matching weight layouts across MoE layers")
             schema = layout
         sample = [view[0] for view in self.views[0]]
-        # One staging slot plus an initially unused slot for a zero-copy plan.
-        # Allocate before KV profiling. No user-specified pool size is needed.
-        self.spares = [_allocate_receive_buffer(sample) for _ in range(1 + int(active == 0))]
-        return self.table.shape, schema
+        # Eager swaps pointers. Graph replay needs both a receive buffer and
+        # a backup for restoring the contents at a fixed address.
+        base_capacity = 1 if self.warmup is not None else self.budget
+        size = (2 if self.graph else 1) + base_capacity - int(active)
+        self.spares = [_allocate_receive_buffer(sample) for _ in range(size)]
+        if self.budget > base_capacity:
+            # Ranks vote on optional growth after exchanging setup errors.
+            # Never mask a base allocation failure or a layout error.
+            with suppress(torch.OutOfMemoryError):
+                self.spares.extend([_allocate_receive_buffer(sample) for _ in range(self.budget - base_capacity)])
+        if self.graph:
+            # Keep even inactive weights and their quantization metadata valid.
+            for slot in self.spares[2:]:
+                self._copy_slot(slot, sample)
+        return self.table.shape, self.budget, self.graph, schema
+
+    @staticmethod
+    def _copy_slot(dst: list[torch.Tensor], src: list[torch.Tensor]) -> None:
+        for target, weight in zip(dst, src):
+            target.copy_(weight)
 
     def _agree(self, ok: bool) -> bool:
         vote = torch.tensor([int(ok)], dtype=torch.int32, device="cpu")
@@ -207,8 +269,16 @@ class OnlineReplicas:
             raise ValueError("Invalid replica move")
         current = table[:, rank]
         active = np.flatnonzero(current[:, -1] >= 0)
-        if donor != (int(active[0]) if active.size else -1):
+        if (
+            (donor < 0 and active.size >= self.budget)
+            or (donor >= 0 and donor not in active)
+            or (current[layer, -1] >= 0 and donor != layer)
+        ):
             raise ValueError("Invalid donor for online EPLB")
+        if self.graph:
+            owners = active[active % self.budget == layer % self.budget]
+            if owners.tolist() != ([] if donor < 0 else [donor]):
+                raise ValueError("Invalid donor for a captured EPLB slot")
         if expert in current[layer]:
             raise ValueError("Expert is already present on the target rank")
         if donor >= 0:
@@ -226,7 +296,7 @@ class OnlineReplicas:
             row = table[i, self.rank].tolist()
             layer = self.layers[i]
             layer._static_logical_to_local_slot = {eid: pos for pos, eid in enumerate(row) if eid >= 0}
-            layer._static_eplb_padding = row.count(-1)
+            layer._cross_layer_padding = row.count(-1)
             maps = _prepare_commit_maps(self.state, torch.from_numpy(table[i].reshape(-1)))
             _commit_ascend_maps_for_layer(self.state, *maps, i)
             refresh_model_routing_tables(self.state, i)
@@ -262,9 +332,12 @@ class OnlineReplicas:
                 if self.rank == rank:
                     transport.add_recv(self.spares[-1], source, expert)
                     incoming = item
-                    for i in (donor, layer):
-                        if i >= 0:
-                            before[i] = [view[-1] for view in self.views[i]]
+                    if self.graph:
+                        self._copy_slot(self.spares[0], self.buckets[layer % self.budget])
+                    else:
+                        for i in (donor, layer):
+                            if i >= 0:
+                                before[i] = [view[-1] for view in self.views[i]]
             accepted = True
         except (ValueError, IndexError, RuntimeError) as exc:
             logger.warning("Cross-layer EPLB rejected transfer on rank %d: %s", self.rank, exc)
@@ -279,7 +352,9 @@ class OnlineReplicas:
         dist.barrier(group=self.group)
         applied = False
         try:
-            if incoming is not None:
+            if incoming is not None and self.graph:
+                self._copy_slot(self.buckets[incoming.layer % self.budget], self.spares[-1])
+            elif incoming is not None:
                 if incoming.donor >= 0:
                     for view in self.views[incoming.donor]:
                         view[-1] = view[0]
@@ -290,13 +365,15 @@ class OnlineReplicas:
         except (ValueError, RuntimeError) as exc:
             logger.warning("Cross-layer EPLB publication failed on rank %d: %s", self.rank, exc)
         if not self._agree(applied):
+            if incoming is not None and self.graph:
+                self._copy_slot(self.buckets[incoming.layer % self.budget], self.spares[0])
             for i, saved in before.items():
                 for view, prior in zip(self.views[i], saved):
                     view[-1] = prior
             self._publish(self.table, changed)
             dist.barrier(group=self.group)
             return False
-        if incoming is not None:
+        if incoming is not None and not self.graph:
             self.spares.pop()
             if incoming.donor >= 0:
                 self.spares.append(before[incoming.donor])
@@ -314,8 +391,10 @@ class OnlineReplicas:
                     if (self.table[:, :, -1] < 0).all():
                         proposal = initial_moves(self.table, counts)
                     else:
-                        move = choose_move(self.table, counts)
+                        move = choose_move(self.table, counts, self.budget, graph=self.graph)
                         proposal = [move] if move is not None else []
+                    if self.warmup is not None:
+                        self.warmup.observe(self.table, counts)
                 except (ValueError, IndexError, FloatingPointError, TypeError) as exc:
                     # Peers still need a decision for this interval.
                     logger.warning("Skipping cross-layer EPLB update: %s", exc)

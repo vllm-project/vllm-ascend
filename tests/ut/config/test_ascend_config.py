@@ -2934,8 +2934,16 @@ class TestEplbConfig(TestBase):
         upstream.policy, upstream.communicator = "stair", "torch_gloo"
         args = {"mode": "cross_layer"}
         config.model_config = SimpleNamespace(enforce_eager=False)
-        with self.assertRaisesRegex(ValueError, "enforce-eager"):
-            self._validate(args, config)
+        for mode in CUDAGraphMode:
+            with self.subTest(mode=mode):
+                config.compilation_config.cudagraph_mode = mode
+                if mode == CUDAGraphMode.FULL_DECODE_ONLY:
+                    self.assertEqual(self._validate(args, config).eplb_config.mode, "cross_layer")
+                    self.assertEqual(config.compilation_config.cudagraph_mode, mode)
+                else:
+                    with self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"):
+                        self._validate(args, config)
+        config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         config.model_config.enforce_eager = True
         self.assertEqual(self._validate(args, config).eplb_config.mode, "cross_layer")
         with self.assertRaisesRegex(ValueError, "own placement"):

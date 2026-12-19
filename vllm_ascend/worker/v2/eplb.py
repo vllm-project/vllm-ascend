@@ -25,7 +25,6 @@ from vllm.v1.worker.gpu.eplb_utils import (
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState, _get_pp_topology
-from vllm_ascend.distributed.eplb.online import initial_online_layout
 from vllm_ascend.distributed.eplb.placement import (
     ACTIVE_STATIC_CONTROLLER,
     apply_static_rows_to_model,
@@ -35,7 +34,6 @@ from vllm_ascend.distributed.eplb.placement import (
 )
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected, resolve_ascend_eplb_communicator
-from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -75,7 +73,6 @@ class AscendEPLBController(EPLBController):
         self.load_collection_phase = ascend_eplb_config.load_collection_phase
         self.expert_placement_path = ascend_eplb_config.expert_placement_path
         self.mode = ascend_eplb_config.mode
-        self._online_rows: list[list[int]] | None = None
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
         self.eplb_policy = None
@@ -99,7 +96,6 @@ class AscendEPLBController(EPLBController):
         self._spec_config = None
         self._draft_bound = False
         enabled = self.parallel_config.enable_eplb
-        self._online_rows = None
         ACTIVE_STATIC_CONTROLLER.set(self if enabled and self.mode in ("static", "cross_layer") else None)
         if enabled and self.mode == "cross_layer":
             # One addressable suffix per rank. Padding shares an existing weight until activated.
@@ -116,10 +112,11 @@ class AscendEPLBController(EPLBController):
     ) -> None:
         ACTIVE_STATIC_CONTROLLER.set(None)
         if self.mode == "cross_layer":
-            if self.state is None or self._online_rows is None:
+            from vllm_ascend.distributed.eplb.cross_layer import CrossLayerEplbState
+
+            if not isinstance(self.state, CrossLayerEplbState):
                 raise RuntimeError("Cross-layer EPLB requires a registered MoE model")
-            self.state.enable_online_replicas(self._online_rows)
-            self._online_rows = None
+            self.state.enable_online_replicas()
             return
         if self.mode == "static":
             if not load_dummy_weights and self._snapshot is not None:
@@ -180,14 +177,35 @@ class AscendEPLBController(EPLBController):
             spec_config is not None and model_config is getattr(spec_config, "draft_model_config", None)
         ) or getattr(model_config, "runner_type", None) == "draft"
         if self.mode == "cross_layer":
+            # No draft or second target may reuse this checkpoint binding.
+            ACTIVE_STATIC_CONTROLLER.set(None)
             if is_draft or not has_layers or moe_model.num_redundant_experts != ep_group.world_size:
                 raise ValueError("Cross-layer EPLB requires one suffix per EP rank on the target MoE model")
-            for layer in moe_model.moe_layers:
-                if getattr(layer, "routed_experts", layer).quant_type not in (QuantType.W4A8, QuantType.W8A8):
-                    raise ValueError("Cross-layer EPLB requires W4A8 or W8A8 expert weight lists")
+            from vllm.config.compilation import CUDAGraphMode
+
+            from vllm_ascend.distributed.eplb.cross_layer import CrossLayerEplbState
+            from vllm_ascend.distributed.eplb.online import initial_online_layout
+            from vllm_ascend.distributed.eplb.replica_budget import WarmupBudget
+            from vllm_ascend.quantization.quant_type import QuantType
+
+            schemes = {
+                getattr(getattr(layer, "routed_experts", layer), "quant_type", None) for layer in moe_model.moe_layers
+            }
+            if not schemes.issubset({QuantType.W4A8, QuantType.W8A8}):
+                raise ValueError("Cross-layer EPLB requires W4A8 or W8A8 expert weight lists")
             rows = initial_online_layout(len(moe_model.moe_layers), moe_model.num_logical_experts, ep_group.world_size)
-            self._online_rows = rows
-            self.state = AscendEplbState(self.parallel_config, self.device, self.eplb_policy)
+            compilation = getattr(vllm_config, "compilation_config", None)
+            warmup = WarmupBudget.for_model(
+                vllm_config,
+                model_config,
+                self.load_collection_phase,
+                ",".join(sorted(map(str, schemes))),
+                len(rows),
+                moe_model.num_logical_experts,
+                ep_group.world_size,
+                graph=getattr(compilation, "cudagraph_mode", None) == CUDAGraphMode.FULL_DECODE_ONLY,
+            )
+            self.state = CrossLayerEplbState(self.parallel_config, self.device, self.eplb_policy, rows, warmup)
             model_name: str | None = None
         elif is_draft:
             if not has_layers or (
@@ -230,6 +248,7 @@ class AscendEPLBController(EPLBController):
                 log_state=self.state,
                 model_config=model_config,
                 model_name=model_name,
+                cross_layer=self.mode == "cross_layer",
             )
             if self.state is not None:
                 self._has_registered_models = True

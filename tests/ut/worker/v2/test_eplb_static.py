@@ -126,6 +126,10 @@ def test_static_snapshot_and_routed_experts(tmp_path):
         assert not hasattr(model.moe_layers[0], "_static_logical_to_local_slot")
         assert len(model.moe_layers[0].eplb_state.num_unpadded_tokens_tensors) == 2
         routed = model.moe_layers[0].routed_experts
+        assert not hasattr(routed, "_cross_layer_padding")
+        routed._cross_layer_padding = 1
+        apply_static_rows_to_model(model, rows, 2, 1, torch.device("cpu"), num_ubatches=2)
+        assert not hasattr(routed, "_cross_layer_padding")
         assert [routed._map_global_expert_id_to_local_expert_id(i) for i in range(5)] == [0, 2, 1, -1, 99]
         for layer in model.moe_layers:
             layer.router._validate_eplb_state()
@@ -243,6 +247,8 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         t_log, d_log = _FakeMoEModel(2), _FakeMoEModel(1, num_logical=2, num_redundant=2)
         log_ctrl.bind_model_for_static_load(t_log, vllm_cfg, target_cfg)
         assert log_ctrl.state is not None and log_ctrl.state.static_mode is True
+        assert not hasattr(log_ctrl.state, "warmup_budget") and not hasattr(log_ctrl.state, "_online")
+        assert type(next(iter(log_ctrl.state.model_states.values()))) is upstream_eplb_state.EplbModelState
         log_ctrl.bind_model_for_static_load(d_log, vllm_cfg, draft_cfg)
         speculator = MagicMock()
         assert log_ctrl.maybe_register_speculator(speculator, spec_cfg, False) is True
@@ -309,7 +315,9 @@ def test_cross_layer_collects_on_primary_slots():
         patch("vllm_ascend.worker.v2.eplb.get_mixture_of_experts_model", side_effect=lambda m: m),
         patch("torch.distributed.get_global_rank", return_value=0),
         patch("torch.distributed.broadcast_object_list"),
-        patch("vllm_ascend.distributed.eplb.eplb_state.OnlineReplicas") as replicas,
+        patch("vllm_ascend.distributed.eplb.cross_layer.get_ep_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.cross_layer.get_eplb_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.cross_layer.OnlineReplicas") as replicas,
     ):
         ctrl = _make_controller(None, mode="cross_layer")
         ctrl.parallel_config.eplb_config.window_size = 4
@@ -330,6 +338,10 @@ def test_cross_layer_collects_on_primary_slots():
         primary = [0, 1, -1, 2, 3, -1]
         expected = [primary, primary]
         assert replicas.call_args.args[1] == expected
+        assert replicas.call_args.kwargs["warmup"] is ctrl.state.warmup_budget is not None
+        for layer in model.moe_layers:
+            assert layer.routed_experts._cross_layer_padding == 1
+            assert -1 not in layer.routed_experts._static_logical_to_local_slot
         ctrl.step(is_dummy=True, is_profile=True)
         assert ctrl.state.expert_rearrangement_step == 0
         for _ in range(4):
@@ -340,3 +352,25 @@ def test_cross_layer_collects_on_primary_slots():
         replicas.return_value.rebalance.assert_called_once()
         counts = replicas.return_value.rebalance.call_args.args[0].sum(dim=0)
         assert counts.tolist() == [[4, 8, 0, 0], [4, 8, 0, 0]]
+
+
+def test_unsupported_cross_layer_model_releases_binding():
+    group = SimpleNamespace(world_size=2, rank_in_group=0)
+    model = _FakeMoEModel(2)
+    for layer in model.moe_layers:
+        layer.routed_experts.quant_method = SimpleNamespace(quant_method=None)
+    with (
+        patch("vllm_ascend.worker.v2.eplb.get_ep_group", return_value=group),
+        patch("vllm_ascend.worker.v2.eplb.get_mixture_of_experts_model", return_value=model),
+        patch("vllm_ascend.distributed.eplb.replica_budget.WarmupBudget.for_model") as warmup,
+    ):
+        ctrl = _make_controller(None, mode="cross_layer")
+        cfg = SimpleNamespace(
+            parallel_config=ctrl.parallel_config, load_config=SimpleNamespace(load_format="safetensors")
+        )
+        ctrl.prepare_load()
+        with pytest.raises(ValueError, match="W4A8 or W8A8"):
+            ctrl.bind_model_for_static_load(model, cfg, SimpleNamespace(model="unquantized"))
+        assert ACTIVE_STATIC_CONTROLLER.get() is None and ctrl.state is None
+        assert not hasattr(model.moe_layers[0].routed_experts, "_cross_layer_padding")
+        warmup.assert_not_called()

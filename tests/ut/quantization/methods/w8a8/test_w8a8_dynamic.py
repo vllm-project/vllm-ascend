@@ -264,7 +264,7 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         compact = create_moe_layer(
             num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
         )
-        compact._static_eplb_padding = 2
+        compact._cross_layer_padding = 2
         compact._static_logical_to_local_slot = {i: i for i in range(self.num_experts - 2)}
         self.quant_method.process_weights_after_loading(compact)
         for view, original in zip(self.quant_method.get_eplb_weight_views(compact), weight_views):
