@@ -1,0 +1,8 @@
+pr: 25708
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1-Flash on Atlas A2 and A3 now uses an accelerated sparse-index
+      sort for large eager batches, including the first prefill chunk.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A2, A3]

@@ -603,3 +603,99 @@ def test_mqa_decode_batch_ignores_graph_padding(monkeypatch, full_graph, actual_
     monkeypatch.setattr(dsa_v41, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=mode))
     swa = SimpleNamespace(num_actual_reqs=actual_reqs, num_prefills=prefills, num_decodes=decodes, num_reqs=4)
     assert dsa_v41.AscendDSAV41Impl._mqa_decode_batch(swa) is expected
+
+
+def test_indexer_select_projected_fast_sort_equivalence(monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import indexer as idx_mod
+
+    sentinel = idx_mod._FAST_SORT_SENTINEL
+    monkeypatch.setattr(idx_mod, "_FAST_SORT_MIN_ELEMENTS", 1)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+    monkeypatch.setattr(idx_mod, "wait_for_device_metadata", lambda *a, **k: None)
+    meta = SimpleNamespace(
+        max_cache_seq_len=sentinel,
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+        cache_seq_lens=torch.tensor([sentinel], dtype=torch.int32),
+        cmp_residual=torch.zeros(1, dtype=torch.int32),
+        max_query_len=4,
+        qli_metadata=torch.zeros(1, dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    # Rows: full, partial (-1 & out-of-window), zero-visible, sentinel boundary.
+    sel = torch.tensor(
+        [
+            [[7, 2, 5, 0]],
+            [[4, 2, -1, 0]],
+            [[0, 1, -1, 2]],
+            [[sentinel, sentinel - 1, 0, -1]],
+        ],
+        dtype=torch.int32,
+    )
+    pos = torch.tensor([19, 5, 0, 2 * sentinel - 1], dtype=torch.int64)
+    monkeypatch.setattr(
+        torch.ops._C_ascend, "npu_quant_lightning_indexer_v3", lambda *a, **k: (sel, None, None, None), raising=False
+    )
+    monkeypatch.setattr(idx_mod, "prepare_indexer_indices", lambda *a, **k: pytest.fail("must use fast sort"))
+
+    idx = idx_mod.DeepseekV41Indexer.__new__(idx_mod.DeepseekV41Indexer)
+    idx.index_topk, idx.compress_ratio, idx.packed_cache_ops, idx.mqa_context = 4, 2, None, 2 * sentinel
+    out, lens = torch.full((4, 4), -9, dtype=torch.int32), torch.zeros((4, 1), dtype=torch.int32)
+    args = (
+        torch.zeros(4, 1, 64, dtype=torch.bfloat16),
+        torch.zeros(4, 1),
+        pos,
+        (torch.zeros(1, 16, 1, 64, dtype=torch.int8), torch.zeros(1, 16, 1, 1)),
+        meta,
+    )
+    kwargs = dict(
+        is_candidate_source=False,
+        uses_candidate_filter=False,
+        candidate_topk_blocks=0,
+        candidate_block_size=0,
+        candidates=None,
+        quantized_query=torch.zeros(4, 1, 64, dtype=torch.int8),
+        query_scale=torch.ones(4, 1),
+    )
+    expected = [[0, 2, 5, 7], [0, 2, -1, -1], [-1, -1, -1, -1], [0, sentinel - 1, -1, -1]]
+    res, _ = idx.select_projected(*args, topk_lengths=lens, indices_output=out, **kwargs)
+    assert res is out and out.tolist() == expected and lens.tolist() == [[4], [2], [0], [2]]
+
+    res_new, _ = idx.select_projected(*args, topk_lengths=None, indices_output=None, **kwargs)
+    assert res_new.dtype == torch.int32 and res_new.tolist() == expected
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("eligible", True),
+        ("below_min_elements", False),
+        ("capturing", False),
+        ("exceeds_sentinel", False),
+        ("bad_indices_output", False),
+        ("bad_lengths_output", False),
+    ],
+)
+def test_can_use_fast_indexer_sort_guards(monkeypatch, case, expected):
+    from vllm_ascend.models.deepseek_v41 import indexer as idx_mod
+
+    sentinel = idx_mod._FAST_SORT_SENTINEL
+    monkeypatch.setattr(idx_mod, "_FAST_SORT_MIN_ELEMENTS", 8)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: case == "capturing", raising=False)
+    rows = 1 if case == "below_min_elements" else 2
+    sel2d = torch.zeros((rows, 4), dtype=torch.int32)
+    pos = torch.arange(rows, dtype=torch.int64)
+    out = torch.empty((rows, 4), dtype=torch.float32 if case == "bad_indices_output" else torch.int32)
+    lens = torch.empty((rows,) if case == "bad_lengths_output" else (rows, 1), dtype=torch.int32)
+    max_model_len = 2 * (sentinel + 1) if case == "exceeds_sentinel" else 2 * sentinel
+    assert (
+        idx_mod._can_use_fast_indexer_sort(
+            sel2d,
+            pos,
+            topk=4,
+            compress_ratio=2,
+            max_model_len=max_model_len,
+            indices_output=out,
+            lengths_output=lens,
+        )
+        is expected
+    )
