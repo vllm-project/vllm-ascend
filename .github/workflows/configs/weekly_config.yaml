@@ -285,3 +285,7 @@ a3-560t:
           os: linux-aarch64-a5-8
           config_file_path: DeepSeek_V4_Flash_A5_weekly.yaml
           config_base_path: tests/SIT/cases/models/configs/DeepSeek
+        - name: Qwen4_35B_A3B_BF16_A5
+          os: linux-aarch64-a5-fed-2
+          config_file_path: Qwen4_35B_A3B_BF16_A5_weekly.yaml
+          config_base_path: tests/SIT/cases/models/configs/Qwen
