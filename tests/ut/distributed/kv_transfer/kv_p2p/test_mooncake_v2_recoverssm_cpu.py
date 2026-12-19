@@ -10,7 +10,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker as module
-from vllm_ascend.models.qwen4_exp.cache_config import make_slab_view
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 def _spec(recover=False):
@@ -27,19 +27,14 @@ def _worker(monkeypatch, recover):
     num_blocks = 3  # Null, source and destination.
     block_stride = 1 << 20  # Padded 1 MiB pitch shared by both layouts.
     backing = torch.empty(num_blocks * block_stride, dtype=torch.int8)
-    views, offset = [], 0
-    for shape, dtype in zip(descriptor.shapes, descriptor.dtypes):
-        views.append(
-            make_slab_view(
-                backing,
-                dtype=dtype,
-                num_blocks=num_blocks,
-                item_shape=shape,
-                storage_offset=offset,
-                block_stride=block_stride,
-            )
+    views = list(
+        create_cache_component_views(
+            backing,
+            tuple((num_blocks, *shape) for shape in descriptor.shapes),
+            descriptor.dtypes,
+            block_stride,
         )
-        offset += views[-1][0].nbytes
+    )
     w = module.MooncakeBaseConnectorWorker.__new__(module.MooncakeBaseConnectorWorker)
     w.__dict__.update(
         kv_cache_config=NS(
