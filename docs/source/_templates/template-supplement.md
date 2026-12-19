@@ -19,13 +19,13 @@
 
 | Feature | MkDocs + Material | Sphinx + MyST-Parser |
 |---------|-------------------|----------------------|
-| **Tabs** | `=== "Tab Label"` | `::::{tab-item} Tab Label` + `:::` closing |
+| **Tabs** | `=== "Tab Label"` | `::::{tab-item} Tab Label` + `::::` closing |
 | **Tab Group Synchronization** | `content.tabs.link` enabled; same-name tabs automatically synchronized | `:sync-group: group_name` + `:sync: key_name` |
 | **Version Placeholder** | `{{ vllm_ascend_version }}` | `\|vllm_ascend_version\|` |
 | **Note / Admonition** | `!!! note "Title"` | `:::{note}` ... `:::` |
 | **Warning Box** | `!!! warning "Title"` | `:::{warning}` ... `:::` / `{caution}` |
 | **Jinja Template Escaping** | `{% raw %}` ... `{% endraw %}` | No escaping required |
-| **Chinese Anchor Generation** | Filters Chinese characters<br>`## 5. 在线部署` → `#5` | Preserves Chinese characters<br>`## 5. 在线部署` → `#5.-在线部署` |
+| **Chinese Anchor Generation** | Filters Chinese characters<br>`## 5. 在线服务部署` → `#5` | Preserves Chinese characters<br>`## 5. 在线服务部署` → `#5-在线服务部署` |
 
 ## 3 Document Navigation Configuration
 
@@ -52,7 +52,7 @@ nav:
 
 ### 3.3 nav_titles.py: Navigation Title Mapping
 
-（`docs/hooks/nav_titles.py`）is a MkDocs Hook that dynamically maps bilingual titles based on the `DOCS_LANG` environment variable:
+`docs/hooks/nav_titles.py` is a MkDocs Hook that dynamically maps bilingual titles based on the `DOCS_LANG` environment variable:
 
 ```python
 TITLES = {
@@ -78,7 +78,7 @@ hooks:
 
 ### 4.1 MkDocs + Material
 
-Uses the `=== "Tab Label"` syntax. The vLLM-Ascend documentation currently has `content.tabs.link` enabled, allowing same-name tabs to automatically synchronize across different tab groups.
+Uses the `=== "Tab Label"` syntax. The vLLM Ascend documentation currently has `content.tabs.link` enabled, allowing same-name tabs to automatically synchronize across different tab groups.
 
 **Example:**
 
@@ -202,7 +202,7 @@ Uses the `!!! note "Title"` syntax, with content scope controlled by **indentati
 
 ### 6.2 Sphinx + MyST-Parser
 
-Uses the `::{note}` directive syntax, with content scope controlled by colon hierarchy + indentation, requiring explicit closing.
+Uses the `:::{note}` directive syntax, with content scope controlled by colon hierarchy + indentation, requiring explicit closing.
 
 **Basic Syntax:**
 
@@ -230,7 +230,7 @@ Atlas 300I DUO uses its platform-specific CANN 9.1.0 package; refer to the 310P 
 
 ### 7.1 Background
 
-In vLLM-Ascend documentation, it is sometimes necessary to display code examples containing Jinja template syntax (such as prompt templates, RAG evaluation scripts, etc.). The two frameworks handle this differently, as these examples inherently contain `{{ variable }}` syntax.
+In vLLM Ascend documentation, it is sometimes necessary to display code examples containing Jinja template syntax (such as prompt templates, RAG evaluation scripts, etc.). The two frameworks handle this differently, as these examples inherently contain `{{ variable }}` syntax.
 
 MkDocs uses Jinja2 as its template engine. The `{{ }}` in the document body will be interpreted as template variables and rendered, causing the intended Jinja example code to display incorrectly.
 
@@ -241,7 +241,7 @@ MkDocs uses Jinja2 as its template engine. The `{{ }}` in the document body will
 
 ### 7.2 Solution
 
-> **Applicable Branches**：`main` (latest version) and `v0.24.0` and later versions
+> **Applicable Branches**: `main` (latest version) and `v0.24.0` and later versions
 
 Wrap Jinja template code with `{% raw %} ... {% endraw %}` blocks to instruct the MkDocs template engine **not to parse any content within the block**, outputting it as-is.
 

@@ -1,0 +1,14 @@
+# Python owns extraction and exclusions; Lychee receives only generated HTML.
+max_concurrency = 10
+host_request_interval = "100ms"
+timeout = 20
+max_retries = 3
+max_redirects = 5
+method = "GET"
+accept = ["200..=299"]
+verbose = "info"
+no_progress = true
+no_ignore = true
+cache = false
+accept_timeouts = false
+user_agent = "Mozilla/5.0 (compatible; vllm-ascend-linkcheck; +https://github.com/vllm-project/vllm-ascend)"
