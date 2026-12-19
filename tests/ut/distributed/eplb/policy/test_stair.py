@@ -891,10 +891,10 @@ class TestStairLoadStatistics(unittest.TestCase):
                 [96.0, 94.0, 18.0, 8.0, 9.0, 7.0],
             ]
         )
-        counts = np.ones(3, dtype=np.int64)
+        counts: np.ndarray = np.ones(3, dtype=np.int64)
         means, variances, covariance = StairEplbPolicy.weighted_moments(samples, counts)
         current = np.array([[1, 3, 5], [0, 2, 4]])
-        node_ids = np.zeros(2, dtype=np.int64)
+        node_ids: np.ndarray = np.zeros(2, dtype=np.int64)
 
         matched = StairEplbPolicy.lpt_placement(
             means,
