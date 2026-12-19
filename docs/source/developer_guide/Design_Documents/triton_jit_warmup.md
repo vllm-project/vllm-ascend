@@ -118,6 +118,25 @@ with runner.jit_warmup_registry.activate():
     component = ExampleComponent(runner.vllm_config)
 ```
 
+## DSpark request kernels on A5
+
+For DeepSeek V4 Flash with BF16, a 129280-token vocabulary and DSpark K15,
+each worker registers KV block zeroing and local logits statistics after
+the KV layout is available. Adaptive verification also registers block-table
+gathering. This path requires Triton-Ascend block batching and follows
+`kernel_config.enable_jit_warmup`.
+
+The generic single-block warmup grid can bypass automatic block batching.
+These registrations use representative grids and tensor layouts with the
+same Triton JIT functions as serving. They compile serially before graph
+capture. The pointer tables contain only layout information and must never
+be used to launch a kernel. New layouts or specializations may still trigger
+selection at runtime.
+
+When comparing cold starts, measure startup and first-request latency
+separately. Check the per-worker `DSpark JIT warmup` debug logs and count
+selection calls during the first batch.
+
 ## Validation
 
 - Verify expected keys for supported configurations and specialization boundaries.

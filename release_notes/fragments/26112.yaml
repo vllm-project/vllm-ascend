@@ -1,0 +1,7 @@
+pr: 26112
+entries:
+  - category: performance
+    text: >-
+      On Ascend A5, DeepSeek V4 Flash with DSpark K15 now prepares common
+      Triton block batching decisions during JIT warmup when supported.
+      This moves selection work from the first batch to engine startup.
