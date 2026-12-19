@@ -27,6 +27,7 @@ def make_request(tokens, unit=2, salt=b""):
 
 def make_scheduler(sizes=(8,), windows=(0,), unit=2, cp=1, state=False):
     scheduler = object.__new__(d2rh.MooncakeConnectorScheduler)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
     scheduler._decode_hash_block_size = unit
     scheduler.pcp_size = cp
     scheduler.dcp_size = 1

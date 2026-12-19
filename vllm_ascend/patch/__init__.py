@@ -280,6 +280,9 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
+#   For single-group and hybrid caches, defer publishing imported draft
+#   pages until decode verifies the lookahead tokens. Remove this guard
+#   when Core accepts a connector-specific limit for cache registration.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -828,7 +828,7 @@ def test_raw_sequence_lifecycle(
     # The hit-boundary assertions below exercise dense prefix retention.
     config.cache_config.prefix_cache_retention_interval = None
     config.cache_config.num_gpu_blocks = plan.num_blocks
-    # Match the planner's role annotation so kv_both keeps the EAGLE safety drop.
+    # Match the planner's role annotation for local and external prefix reuse.
     plan.kv_transfer_config = config.kv_transfer_config
     block_size, hash_size = resolve_kv_cache_block_sizes(plan, config)
     plan = make_resolved_cache_config(config, plan)

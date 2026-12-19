@@ -7,10 +7,45 @@ from math import lcm
 
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
+from vllm.v1.request import Request
+
+
+def _verified_prefix(request: Request, scheduled: int, lookahead: int, page_size: int) -> int:
+    params = request.kv_transfer_params
+    if not lookahead or not params:
+        return scheduled
+    if params.get("_ascend_defer_mtp_tail_cache"):
+        # allocate_slots can cache a scheduled page before its proof has run.
+        processed = request.num_computed_tokens - request.num_in_flight_tokens
+        limit = max(0, processed - lookahead)
+    else:
+        limit = params.get("_ascend_mtp_cache_limit", scheduled)
+    if scheduled <= limit:
+        return scheduled
+    # A publication limit is not a computed Mamba checkpoint. Passing a
+    # synthetic partial boundary to cache_blocks would schedule a copy of
+    # a state that has already advanced, possibly even after its page retired.
+    return limit // page_size * page_size
+
+
+class _AscendUnitaryKVCacheCoordinator(upstream.UnitaryKVCacheCoordinator):
+    """Guard single-group draft pages that can cross a boundary on decode."""
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        verified = _verified_prefix(
+            request, num_computed_tokens, self.block_pool.num_hash_lookahead_tokens, self.block_size
+        )
+        super().cache_blocks(request, verified)
 
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
     """Use native cache managers with Ascend's prefix lookup policy."""
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        verified = _verified_prefix(
+            request, num_computed_tokens, self.block_pool.num_hash_lookahead_tokens, self.scheduler_block_size
+        )
+        super().cache_blocks(request, verified)
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:
@@ -60,4 +95,5 @@ upstream.get_kv_cache_coordinator = get_kv_cache_coordinator
 _kv_cache_manager = sys.modules.get("vllm.v1.core.kv_cache_manager")
 if _kv_cache_manager is not None:
     _kv_cache_manager.get_kv_cache_coordinator = get_kv_cache_coordinator  # type: ignore[attr-defined]
+upstream.UnitaryKVCacheCoordinator = _AscendUnitaryKVCacheCoordinator
 upstream.HybridKVCacheCoordinator = AscendHybridKVCacheCoordinator

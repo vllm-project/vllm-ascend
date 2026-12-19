@@ -686,6 +686,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             "remote_port": self.side_channel_port,
             "remote_kv_lease_duration": self._kv_lease_duration,
             "last_token_id": request.output_token_ids[-1],
+            "remote_hash_lookahead": self.vllm_config.num_hash_lookahead_tokens,
         }
 
     def update_connector_output(
