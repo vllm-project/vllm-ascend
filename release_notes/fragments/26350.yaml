@@ -1,0 +1,4 @@
+pr: 26350
+entries:
+  - category: bugfix
+    text: PreemptOffload no longer retains pinned host memory after the worker shuts down.

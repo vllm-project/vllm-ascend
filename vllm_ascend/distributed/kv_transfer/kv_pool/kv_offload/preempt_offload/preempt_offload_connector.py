@@ -41,6 +41,9 @@ if TYPE_CHECKING:
 class PreemptOffloadConnectorV1(KVConnectorBase_V1, SupportsHMA):
     """CPU KV cache preservation for recompute-preempted requests."""
 
+    # Release pinned host memory before device-resetting connectors shut down.
+    release_host_memory_before_device_reset = True
+
     @staticmethod
     def _resolve_offload_capacity(extra_config: dict[str, Any], world_size: int) -> tuple[int | None, float]:
         offload_host_memory_ratio = float(extra_config.get("offload_host_memory_ratio", 1))
@@ -115,6 +118,17 @@ class PreemptOffloadConnectorV1(KVConnectorBase_V1, SupportsHMA):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.worker_handler is not None:
             self.worker_handler.register_kv_caches(kv_caches)
+
+    def shutdown(self) -> None:
+        """Release worker-side pinned host memory; scheduler has no pinned state."""
+        worker_handler = getattr(self, "worker_handler", None)
+        try:
+            if worker_handler is not None:
+                worker_handler.shutdown()
+        finally:
+            self.worker_handler = None
+            self.scheduler_manager = None
+        super().shutdown()
 
     def bind_connector_metadata(
         self,
