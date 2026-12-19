@@ -4,6 +4,7 @@
 """Qwen4 native chat renderer backport from vLLM #71659."""
 
 import functools
+import os
 from typing import Any, cast
 
 from transformers import PreTrainedTokenizerBase
@@ -150,6 +151,164 @@ def _build_prompt(
     return prompt
 
 
+_QWEN4_PAT_STR = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+_QWEN4_PARALLEL_ENCODE_MIN_CHARS = 16384
+_QWEN4_PARALLEL_SPLIT_SCAN_WINDOW = 8192
+_QWEN4_PARALLEL_MAX_THREADS = 16
+_QWEN4_ALLOWED_FAST_ENCODE_KWARGS = frozenset(
+    {
+        "add_special_tokens",
+        "allow_special_tokens",
+        "truncation",
+        "padding",
+        "max_length",
+        "return_tensors",
+        "return_offsets_mapping",
+    }
+)
+
+
+def _find_qwen4_safe_split_offsets(text: str, target_chunks: int) -> list[int]:
+    """Find chunk boundaries that are exact pre-tokenizer split points for Qwen4's regex.
+
+    Under ``_QWEN4_PAT_STR``:
+    - Splitting immediately after ``\\n`` when the next character satisfies ``isalnum()``
+      is exact because neither ``\\s*[\\r\\n]+`` nor ``[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+``
+      can cross ``\\n -> alnum``.
+    - As a fallback for long single-line paragraphs, splitting immediately before ``' '``
+      between two ``isalpha()`` characters is exact because the left word terminates before
+      ``' '`` and the right match starts at ``' '`` + letter.
+    """
+    n = len(text)
+    step = max(_QWEN4_PARALLEL_SPLIT_SCAN_WINDOW, n // max(1, target_chunks))
+    cuts = [0]
+    pos = step
+    while pos < n - 4096:
+        limit = min(n - 2, pos + _QWEN4_PARALLEL_SPLIT_SCAN_WINDOW)
+        found = -1
+        idx = text.find("\n", pos, limit)
+        while idx != -1:
+            if text[idx + 1].isalnum():
+                found = idx + 1
+                break
+            idx = text.find("\n", idx + 1, limit)
+        if found == -1:
+            idx = text.find(" ", pos, limit)
+            while idx != -1:
+                if idx > 0 and text[idx - 1].isalpha() and text[idx + 1].isalpha():
+                    found = idx
+                    break
+                idx = text.find(" ", idx + 1, limit)
+        if found != -1 and found > cuts[-1]:
+            cuts.append(found)
+            pos = found + step
+        else:
+            pos += step
+    cuts.append(n)
+    return cuts
+
+
+def _try_fast_qwen4_tiktoken_encode(
+    tokenizer: Any,
+    text: str,
+    kwargs: dict[str, Any],
+) -> list[int] | None:
+    """Fast-path Qwen4 tiktoken encoding, bypassing PreTrainedTokenizerBase Python round-trips.
+
+    Qwen4Tokenizer wraps a Rust ``tiktoken.Encoding`` on ``tokenizer.model`` but falls back
+    to ``PreTrainedTokenizerBase`` (token-by-token ``decoder[id]`` -> trie -> ``encoder[tok]``)
+    whenever ``kwargs`` such as ``add_special_tokens=False`` or ``truncation=True`` are
+    passed. For plain text requests without offsets, padding, return_tensors, or BOS/EOS
+    injection, call ``tiktoken`` directly, parallelize long prompts across regex-safe chunk
+    boundaries, and apply exact ``max_length`` truncation when requested.
+    """
+    if not kwargs.keys() <= _QWEN4_ALLOWED_FAST_ENCODE_KWARGS:
+        return None
+    if kwargs.get("padding") or kwargs.get("return_tensors") is not None or kwargs.get("return_offsets_mapping"):
+        return None
+
+    truncation = kwargs.get("truncation", False)
+    max_length = kwargs.get("max_length")
+    truncation_side = getattr(tokenizer, "truncation_side", "right")
+    if truncation:
+        if truncation not in (True, "longest_first", "only_first"):
+            return None
+        if (
+            isinstance(max_length, bool)
+            or not isinstance(max_length, int)
+            or max_length < 0
+            or truncation_side not in ("right", "left")
+        ):
+            return None
+    elif max_length is not None:
+        return None
+
+    if getattr(tokenizer, "split_special_tokens", False):
+        return None
+
+    enc = getattr(tokenizer, "model", None)
+    if (
+        enc is None
+        or not callable(getattr(enc, "encode", None))
+        or not callable(getattr(enc, "encode_batch", None))
+        or not hasattr(enc, "special_tokens_set")
+    ):
+        return None
+
+    added_tokens = getattr(tokenizer, "added_tokens_encoder", None)
+    if isinstance(added_tokens, dict) and not added_tokens.keys() <= enc.special_tokens_set:
+        return None
+
+    if kwargs.get("add_special_tokens", True):
+        build_special = getattr(tokenizer, "build_inputs_with_special_tokens", None)
+        if not callable(build_special) or build_special([0]) != [0]:
+            return None
+
+    if not text:
+        return []
+
+    allow_special = bool(kwargs.get("allow_special_tokens", True))
+    allowed: Any = "all" if allow_special else set()
+
+    token_ids: list[int] | None = None
+    num_threads = min(_QWEN4_PARALLEL_MAX_THREADS, max(1, os.cpu_count() or 1))
+    if (
+        len(text) >= _QWEN4_PARALLEL_ENCODE_MIN_CHARS
+        and num_threads > 1
+        and getattr(tokenizer, "pat_str", None) == _QWEN4_PAT_STR
+        and all("\n" not in tok and " " not in tok for tok in enc.special_tokens_set)
+    ):
+        cuts = _find_qwen4_safe_split_offsets(text, num_threads)
+        if len(cuts) > 2:
+            chunks = [text[cuts[i] : cuts[i + 1]] for i in range(len(cuts) - 1)]
+            parts = enc.encode_batch(
+                chunks,
+                num_threads=min(num_threads, len(chunks)),
+                allowed_special=allowed,
+                disallowed_special=(),
+            )
+            token_ids = []
+            for part in parts:
+                token_ids.extend(part)
+
+    if token_ids is None:
+        token_ids = enc.encode(text, allowed_special=allowed, disallowed_special=())
+
+    if truncation and max_length is not None and len(token_ids) > max_length:
+        if truncation_side == "right":
+            return token_ids[:max_length]
+        return token_ids[-max_length:] if max_length else []
+    return token_ids
+
+
 class Qwen4Renderer(_BaseQwen4Renderer[HfTokenizer]):  # type: ignore[misc]
     """Render prompts with the checkpoint's native Qwen4 chat encoder."""
 
@@ -158,6 +317,17 @@ class Qwen4Renderer(_BaseQwen4Renderer[HfTokenizer]):  # type: ignore[misc]
     def __init__(self, config: VllmConfig, tokenizer: HfTokenizer | None) -> None:
         super().__init__(config, tokenizer)
         self._apply_chat_template_async = make_async(self._apply_chat_template, executor=self._executor)
+
+    def _tokenize_prompt(self, prompt: Any, params: Any) -> Any:
+        if not self._wants_offsets(prompt, params) and isinstance(prompt.get("prompt"), str):
+            token_ids = _try_fast_qwen4_tiktoken_encode(
+                self.get_tokenizer(),
+                prompt["prompt"],
+                params.get_encode_kwargs(),
+            )
+            if token_ids is not None:
+                return self._build_tokens_prompt(token_ids, prompt, offset_mapping=None)
+        return super()._tokenize_prompt(prompt, params)
 
     def _apply_chat_template(
         self,
