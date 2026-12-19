@@ -1083,6 +1083,12 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         stream = torch.npu.current_stream(query.device).npu_stream
         key: tuple[Any, ...] = (id(meta), num_tokens, query.device, stream)
         geometry = context.additional_kwargs.setdefault("hy4_decode_geometry", {}).setdefault(key, {})
+        # Cache groups may have separate metadata for the same ordered batch of model positions.
+        if layer.indexer is not None and "indexer_factors" not in geometry:
+            batch_key = (positions.data_ptr(), positions.shape, positions.stride(), num_tokens, query.device, stream)
+            geometry["indexer_factors"] = context.additional_kwargs.setdefault("hy4_indexer_factors", {}).setdefault(
+                batch_key, {}
+            )
     layout = geometry.get("logical")
     if layout is None:
         live = meta.slot_mapping[:num_tokens].view(-1, num_queries) >= 0
@@ -1207,6 +1213,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             q_c[:num_tokens],
             positions[..., :num_tokens],
             full_graph=True,
+            decode_factor_cache=(geometry, "query"),
         )
         use_paged_pool = (
             (use_c8_pages or (page_scales is None and layer.fuse_indexpool_select))
@@ -1255,8 +1262,10 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             layer.indexer.ratio,
         )
     batched_selected = None
-    # Keep paged selection within request counts with validated model accuracy.
-    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
+    # The 16-slot C8 graph reuses two independent eight-request tiles. Keep
+    # BF16 and non-paged selection within their existing accuracy boundary.
+    tiled_c8 = batch_size == 16 and use_c8_pages and layer.decode_index_pages is not None
+    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and (batch_size in (2, 4, 8) or tiled_c8):
         from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection, select_pages
 
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
@@ -1276,6 +1285,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                     seq_lens[requests],
                     num_queries,
                     positions.ndim,
+                    decode_factor_cache=(geometry, ("tail", requests.start, requests.stop)),
                 )
             logger.info_once("HYV4 Flash batches Decode IndexPool tail key encoding.")
             parts = []
@@ -1331,7 +1341,16 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 start = request * num_queries
                 stop = start + num_queries
                 table = meta.block_table[request]
-                _update_decode_pool(layer, cache, table, block_size, seq_lens[request], num_queries, positions.ndim)
+                _update_decode_pool(
+                    layer,
+                    cache,
+                    table,
+                    block_size,
+                    seq_lens[request],
+                    num_queries,
+                    positions.ndim,
+                    decode_factor_cache=(geometry, ("tail", request, request + 1)),
+                )
                 write_pool_scores(
                     index_query[start:stop],
                     index_weight[start:stop],
@@ -1362,7 +1381,15 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         pool = (
             layer.decode_index_pages
             if paged_bf16
-            else _read_decode_pool(layer, cache, table, block_size, seq_lens[request], positions.ndim)
+            else _read_decode_pool(
+                layer,
+                cache,
+                table,
+                block_size,
+                seq_lens[request],
+                positions.ndim,
+                decode_factor_cache=(geometry, ("history", request)),
+            )
         )
         page_options = {"block_table": table} if paged_bf16 else {}
         selected = _score_decode_pool(
@@ -1395,7 +1422,16 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             stop = start + num_queries
             table = meta.block_table[request]
             visible = logical[request]
-            _update_decode_pool(layer, cache, table, block_size, seq_lens[request], num_queries, positions.ndim)
+            _update_decode_pool(
+                layer,
+                cache,
+                table,
+                block_size,
+                seq_lens[request],
+                num_queries,
+                positions.ndim,
+                decode_factor_cache=(geometry, ("tail", request, request + 1)),
+            )
             per_request.append(select_request(request, start, stop, table, visible))
         batched_selected = torch.stack(per_request)
     if batch_sparse:
@@ -1432,6 +1468,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                     seq_lens[request],
                     num_queries,
                     positions.ndim,
+                    decode_factor_cache=(geometry, ("tail", request, request + 1)),
                 )
             if batched_selected is not None:
                 selected = batched_selected[request]
@@ -1525,7 +1562,9 @@ def _dense_decode_candidates(visible, width):
     return history.masked_fill(history > visible[:, None], -1)
 
 
-def _update_decode_pool(layer, cache, table, block_size, seq_len, num_queries, position_ndim):
+def _update_decode_pool(
+    layer, cache, table, block_size, seq_len, num_queries, position_ndim, *, decode_factor_cache=None
+):
     ratio = layer.indexer.ratio
     first = (seq_len - num_queries).clamp_min(0) // ratio
     end = seq_len // ratio
@@ -1534,11 +1573,13 @@ def _update_decode_pool(layer, cache, table, block_size, seq_len, num_queries, p
     history = first * ratio + torch.arange(width, device=seq_len.device)
     history = history.masked_fill(history >= end * ratio, 0)
     raw, key_pos = layer._read_index_rows(cache, table, block_size, history, position_ndim)
-    keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
+    keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True, decode_factor_cache=decode_factor_cache)
     _write_decode_pool(layer, cache, table, keys, first, end, block_size)
 
 
-def _update_decode_pool_batched(layer, cache, tables, block_size, seq_lens, num_queries, position_ndim):
+def _update_decode_pool_batched(
+    layer, cache, tables, block_size, seq_lens, num_queries, position_ndim, *, decode_factor_cache=None
+):
     ratio = layer.indexer.ratio
     first = (seq_lens - num_queries).clamp_min(0) // ratio
     end = seq_lens // ratio
@@ -1547,8 +1588,16 @@ def _update_decode_pool_batched(layer, cache, tables, block_size, seq_lens, num_
     history = first[:, None] * ratio + torch.arange(width, device=seq_lens.device)
     history = history.masked_fill(history >= end[:, None] * ratio, 0)
     raw, key_pos = layer._read_index_rows(cache, tables, block_size, history, position_ndim)
-    keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
+    keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True, decode_factor_cache=decode_factor_cache)
     keys = keys.reshape(tables.shape[0], groups_per_request, -1)
+    if getattr(layer, "decode_index_scales", None) is not None and layer.ops is triton_ops and keys.is_contiguous():
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import copy_pool_keys_batched
+
+        logger.info_once("HY4 batched pool writes active")
+        copy_pool_keys_batched(
+            cache, tables, keys, first, end, block_size, ratio, layer.decode_index_pages, layer.decode_index_scales
+        )
+        return
     # Requests can share physical pages. Keep the original order of page writes.
     for request in range(tables.shape[0]):
         _write_decode_pool(layer, cache, tables[request], keys[request], first[request], end[request], block_size)
@@ -1565,7 +1614,9 @@ def _write_decode_pool(layer, cache, table, keys, first, end, block_size):
         write_pages(keys, layer.decode_index_pages, table, first, end, block_size)
 
 
-def _read_decode_pool(layer, cache, table, block_size, seq_len, position_ndim, *, full_graph=True):
+def _read_decode_pool(
+    layer, cache, table, block_size, seq_len, position_ndim, *, full_graph=True, decode_factor_cache=None
+):
     ratio = layer.indexer.ratio
     end = seq_len // ratio
     groups = layer.max_model_len // ratio if full_graph else end
@@ -1583,7 +1634,7 @@ def _read_decode_pool(layer, cache, table, block_size, seq_len, position_ndim, *
     if full_graph:
         history = history.masked_fill(history >= end * ratio, 0)
     raw, key_pos = layer._read_index_rows(cache, table, block_size, history, position_ndim)
-    return layer.indexer.encode_keys(raw, key_pos, full_graph=full_graph)
+    return layer.indexer.encode_keys(raw, key_pos, full_graph=full_graph, decode_factor_cache=decode_factor_cache)
 
 
 def _score_decode_pool(layer, query, weights, pool, visible, *, geometry=None, request=None, block_table=None):

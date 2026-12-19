@@ -585,18 +585,19 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
         ops=attention_backend.triton_ops,
     )
 
-    def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim):
+    def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim, *, decode_factor_cache):
         assert (block_size, num_queries, position_ndim) == (64, queries, 2)
         assert torch.equal(seq_lens, meta.decode_seq_lens[page_table.flatten()])
         update_tiles.append(page_table.shape[0])
         updated_requests.extend(page_table.flatten().tolist())
 
-    def update_one(layer, cache, page_table, block_size, seq_len, num_queries, position_ndim):
+    def update_one(layer, cache, page_table, block_size, seq_len, num_queries, position_ndim, *, decode_factor_cache):
         assert (block_size, num_queries, position_ndim) == (64, queries, 2)
         request = page_table.item()
         assert seq_len == meta.decode_seq_lens[request]
         updated_requests.append(request)
 
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: SimpleNamespace(npu_stream=0))
     monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
     monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", update_pool)
     monkeypatch.setattr(attention_backend, "_update_decode_pool", update_one)
@@ -605,7 +606,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     monkeypatch.setattr(attention_backend, "sparse_candidates", select_generic)
     monkeypatch.setattr(select_indexpool_ops, "prepare_paged_indexpool_selection", lambda *a, **kw: paged_state)
 
-    def read_pool(layer, cache, table, *args):
+    def read_pool(layer, cache, table, *args, decode_factor_cache):
         assert not paged_bf16, "B1 paged scoring must not materialize the full history"
         return table
 
@@ -616,9 +617,10 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     out = torch.empty_like(rows)
     query = torch.zeros(batch * queries, 1, 576)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
-    if batch in (2, 4, 8):
-        assert request_tiles == [batch]
-        assert update_tiles == [batch]
+    if batch in (2, 4, 8) or (quantized and batch == 16):
+        expected_tiles = [8, 8] if batch == 16 else [batch]
+        assert request_tiles == expected_tiles
+        assert update_tiles == expected_tiles
         assert not single_requests
     else:
         assert not request_tiles
@@ -641,7 +643,7 @@ def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatc
         positions = rows if ndim == 1 else torch.stack((rows, rows + 1, rows + 2))
         return rows[:, None], positions
 
-    def encode(raw, positions, *, full_graph):
+    def encode(raw, positions, *, full_graph, decode_factor_cache=None):
         assert full_graph and positions.ndim == position_ndim
         encodes.append(raw.shape[0])
         axes = positions if position_ndim == 1 else positions[-1]
@@ -721,7 +723,7 @@ def test_eager_decode_fallback_uses_configured_candidate_geometry(monkeypatch, i
         torch.testing.assert_close(history, torch.arange(sequence_length // ratio * ratio))
         return pool, history
 
-    def encode_keys(raw, positions, *, full_graph):
+    def encode_keys(raw, positions, *, full_graph, decode_factor_cache=None):
         assert not full_graph
         assert positions.numel() == 24
         return raw
@@ -2109,3 +2111,35 @@ def test_nested_and_failed_scopes_reset():
             raise RuntimeError("metadata failure")
         assert attention_backend._metadata_batch_fields.get() is outer
     assert attention_backend._metadata_batch_fields.get() is None
+
+
+def test_indexpool_decode_factors_reuse_only_matching_selection(monkeypatch):
+    monkeypatch.setattr(attention, "get_flash_attention_metadata", lambda name: None)
+    monkeypatch.setattr(attention, "is_decode_batch", lambda meta: True)
+    layer = attention.FlashIndexPool.__new__(attention.FlashIndexPool)
+    torch.nn.Module.__init__(layer)
+    layer.metadata_layer_name = "test"
+    layer.theta, layer.rope_dim, layer.ratio = 10000.0, 64, 4
+    layer.interleaved, layer.sections = False, None
+    layer._decode_inverse_frequency = None
+    x = torch.randn(6, 128)
+    shared = {}
+    positions = torch.arange(6)
+    for label, offset in (("query", 0), ("query", 0), (("tail", 0, 1), 1)):
+        expected = layer.rotate(x, positions + offset)
+        actual = layer.rotate(x, positions + offset, decode_factor_cache=({"indexer_factors": shared}, label))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert len(shared) == 2
+
+
+def test_quant_swa_does_not_absorb_query_twice():
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer._hy4_quant_prolog = {}
+    layer.latent_dim = 512
+    layer._decode_key_projection = torch.empty(2, 192, 512)
+    layer._decode_value_projection = torch.empty(2, 512, 256)
+    latent, rotary = torch.randn(3, 2, 512), torch.randn(3, 2, 64)
+    query, value = layer._absorb_query(latent, rotary)
+    assert torch.equal(query, torch.cat((latent, rotary), dim=-1))
+    assert value is layer._decode_value_projection

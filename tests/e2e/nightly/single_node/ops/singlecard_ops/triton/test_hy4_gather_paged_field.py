@@ -19,12 +19,13 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
 
 @pytest.mark.parametrize(
     "kind,count",
-    [("field", 0), ("field", 17), ("raw", 65), ("range", 63), ("range", 64), ("range", 65)],
+    [("field", 0), ("field", 17), ("raw", 65), ("raw_padded", 64), ("range", 63), ("range", 64), ("range", 65)],
 )
 @torch.inference_mode()
 def test_paged_fields_preserve_bytes_strides_and_changed_graph_tables(kind, count):
     block_size, batch = 64, 2
-    stride = 2 if kind == "raw" else 1
+    raw = kind in ("raw", "raw_padded")
+    stride = 2 if raw else 1
     generator = torch.Generator().manual_seed(1024)
     source = torch.randint(256, (16 * block_size, 1000 * stride), dtype=torch.uint8, generator=generator)
     device_storage = source.to("npu")
@@ -33,18 +34,20 @@ def test_paged_fields_preserve_bytes_strides_and_changed_graph_tables(kind, coun
     device_tables = torch.empty(batch, 8, dtype=torch.int64, device="npu")[:, ::2]
     device_tables.copy_(tables)
     positions = torch.arange(batch * count).reshape(batch, count).remainder(256)
-    if kind == "raw":
-        positions[:, ::7] = -1
+    if raw:
+        positions[:, 1::7] = -1
+        if kind == "raw_padded":
+            positions[1].fill_(-1)
         device_positions = torch.empty(batch, count * 2, dtype=torch.int64, device="npu")[:, ::2]
         device_positions.copy_(positions)
     else:
         device_positions = positions.to("npu")
-    first, width = (0, 656) if kind == "raw" else (936, 64)
+    first, width = (0, 656) if raw else (936, 64)
 
     def gather():
         if kind == "range":
             return copy_paged_cache_lanes(cache, device_tables[0].contiguous(), count, first, width)
-        if kind == "raw":
+        if raw:
             return gather_packed_c8_rows(cache, device_tables, block_size, device_positions)
         return gather_paged_field(cache, device_tables, device_positions, block_size, first, first + width)
 
@@ -53,6 +56,8 @@ def test_paged_fields_preserve_bytes_strides_and_changed_graph_tables(kind, coun
         table = tables[:1] if kind == "range" else tables
         physical = table.gather(1, pos // block_size) * block_size + pos % block_size
         result = cache.cpu()[physical, first : first + width]
+        if kind == "raw_padded":
+            result[1].zero_()
         return result[0] if kind == "range" else result
 
     gather()
@@ -124,3 +129,26 @@ def test_prefill_pool_copy_preserves_overlaid_storage(block_size, dtype, strided
         # A 128-page write must not widen the fixed-64-page gather predicate.
         actual = read_prefill_pool(cache, device_table, groups, block_size, 4).cpu()
         assert torch.equal(actual.view(torch.uint8), reference.contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize("batch", [4, 8, 16])
+def test_batched_pool_last_live_writer(batch):
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
+    from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import copy_pool_keys, copy_pool_keys_batched
+
+    block, ratio = 128, 4
+    tables = torch.tensor([[1, 2]] * batch, dtype=torch.int32, device="npu")
+    first = torch.full((batch,), 31, dtype=torch.int64, device="npu")
+    end = first + torch.tensor([1, 2, 1, 0] * (batch // 4), device="npu")
+    keys = torch.randn(batch, 2, INDEX_DIM, device="npu", dtype=torch.bfloat16)
+    cache = torch.zeros(3 * block, 512 + INDEX_DIM // ratio, device="npu", dtype=torch.bfloat16)
+    pages = torch.zeros(3 * block // ratio, INDEX_DIM, device="npu", dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scales = torch.zeros(len(pages), device="npu")
+    actual = cache.clone(), pages.clone(), scales.clone()
+    for i in range(batch):
+        copy_pool_keys(
+            cache, tables[i], keys[i], first[i], block, ratio, write=True, end_group=end[i], c8_pages=(pages, scales)
+        )
+    copy_pool_keys_batched(actual[0], tables, keys, first, end, block, ratio, *actual[1:])
+    for result, expected in zip(actual, (cache, pages, scales), strict=True):
+        assert torch.equal(result.view(torch.uint8).cpu(), expected.view(torch.uint8).cpu())

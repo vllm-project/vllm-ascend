@@ -1,0 +1,8 @@
+pr: 27079
+entries:
+  - category: performance
+    text: >-
+      Improved HY4 Flash decode throughput on Ascend A5 with disaggregated prefill and decode,
+      FP8 KV and indexer caches, and DFly with five draft tokens. With four TP1 decode ranks,
+      133,141 input tokens, 1,024 output tokens and a warm prefix cache, steady output throughput
+      increased by 4.8% at concurrency 32 and 78.1% at concurrency 48 in a single run per configuration.
