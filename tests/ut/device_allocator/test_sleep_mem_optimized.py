@@ -19,6 +19,9 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+
 from vllm_ascend.device_allocator.sleep_mem_optimized import (
     AclGraphSleepWakeupManager,
     HcclSleepWakeupManager,
@@ -34,6 +37,7 @@ from vllm_ascend.utils import (
 def test_acl_graph_wakeup_waits_for_kv_cache_tag():
     model_runner = MagicMock()
     manager = AclGraphSleepWakeupManager(MagicMock(), lambda: model_runner)
+    manager._needs_recapture = True
 
     manager.wakeup(tags=["weights"])
     model_runner.capture_model.assert_not_called()
@@ -334,10 +338,13 @@ def test_sleep_wakeup_releases_anchor_after_aclgraph_recapture():
     manager.hccl.wakeup = MagicMock(side_effect=lambda: calls.append("hccl"))
     manager.acl_graph.wakeup = MagicMock(side_effect=lambda tags: calls.append("acl"))
     manager.hccl.release_lifecycle_anchor = MagicMock(side_effect=lambda: calls.append("release"))
+    manager._asleep = True
 
     manager.wakeup()
 
     assert calls == ["hccl", "acl", "release"]
+    assert manager._asleep is False
+    assert manager._hccl_restored is False
 
 
 def test_staged_wakeup_keeps_anchor_until_kv_cache_recapture():
@@ -346,9 +353,151 @@ def test_staged_wakeup_keeps_anchor_until_kv_cache_recapture():
     manager.hccl.wakeup = MagicMock()
     manager.acl_graph.wakeup = MagicMock()
     manager.hccl.release_lifecycle_anchor = MagicMock()
+    manager._asleep = True
 
     manager.wakeup(tags=["weights"])
     manager.hccl.release_lifecycle_anchor.assert_not_called()
+    manager.hccl.wakeup.assert_called_once_with()
+    assert manager._asleep is True
+    assert manager._hccl_restored is True
 
     manager.wakeup(tags=["kv_cache"])
+    manager.hccl.release_lifecycle_anchor.assert_called_once_with()
+    manager.hccl.wakeup.assert_called_once_with()
+    assert manager._asleep is False
+    assert manager._hccl_restored is False
+
+
+def test_reset_graph_manager_releases_target_spec_encoder_and_breakable():
+    class EncoderManager:
+        def __init__(self):
+            self.graphs = {"budget": object()}
+            self.cleared = False
+
+        def clear(self):
+            self.cleared = True
+            self.graphs.clear()
+
+    target = MagicMock()
+    spec_manager = MagicMock(spec=CudaGraphManager)
+    encoder = EncoderManager()
+    speculator = SimpleNamespace(cudagraph_manager=spec_manager, other=object())
+    model_runner = SimpleNamespace(
+        cudagraph_manager=target,
+        speculator=speculator,
+        model_state=SimpleNamespace(encoder_runner=SimpleNamespace(cudagraph_manager=encoder)),
+    )
+
+    with patch.object(AclGraphSleepWakeupManager, "_clear_breakable_graphs") as clear_breakable:
+        AclGraphSleepWakeupManager.reset_graph_manager(model_runner)
+
+    target.release_graphs.assert_called_once_with()
+    spec_manager.release_graphs.assert_called_once_with()
+    assert encoder.cleared is True
+    assert encoder.graphs == {}
+    clear_breakable.assert_called_once_with()
+
+
+def test_reset_graph_clears_wrapper_entries():
+    wrapper = MagicMock()
+    wrapper.concrete_aclgraph_entries = {"entry": object()}
+    wrapper.first_run_finished = True
+    with patch("vllm_ascend.compilation.acl_graph._acl_graph_wrappers", [wrapper]):
+        AclGraphSleepWakeupManager.reset_graph()
+
+    assert wrapper.concrete_aclgraph_entries == {}
+    assert wrapper.first_run_finished is False
+
+
+def test_sleep_is_idempotent():
+    model_runner = MagicMock()
+    manager = AclGraphSleepWakeupManager(MagicMock(), lambda: model_runner)
+    manager.reset_graph = MagicMock()
+    manager.reset_graph_manager = MagicMock()
+
+    manager.sleep()
+    manager.sleep()
+
+    manager.reset_graph.assert_called_once_with()
+    manager.reset_graph_manager.assert_called_once_with(model_runner)
+    assert manager._needs_recapture is True
+
+
+def test_wakeup_without_sleep_is_noop():
+    model_runner = MagicMock()
+    manager = AclGraphSleepWakeupManager(MagicMock(), lambda: model_runner)
+
+    manager.wakeup()
+
+    model_runner.capture_model.assert_not_called()
+    assert manager._needs_recapture is False
+
+
+def test_wakeup_retries_after_recapture_failure():
+    model_runner = MagicMock()
+    manager = AclGraphSleepWakeupManager(MagicMock(), lambda: model_runner)
+    manager._needs_recapture = True
+    model_runner.capture_model.side_effect = [RuntimeError("capture failed"), None]
+    manager.reset_graph = MagicMock()
+    manager.reset_graph_manager = MagicMock()
+
+    with patch(
+        "vllm_ascend.device_allocator.sleep_mem_optimized.set_current_vllm_config",
+        return_value=nullcontext(),
+    ):
+        with pytest.raises(RuntimeError, match="capture failed"):
+            manager.wakeup()
+        assert manager._needs_recapture is True
+        manager.reset_graph.assert_called_once_with()
+        manager.reset_graph_manager.assert_called_once_with(model_runner)
+
+        manager.wakeup()
+
+    assert manager._needs_recapture is False
+    assert model_runner.capture_model.call_count == 2
+
+
+def test_sleep_wakeup_manager_skips_duplicate_sleep():
+    model_runner = MagicMock(use_aclgraph=True)
+    manager = SleepWakeupManager(MagicMock(), MagicMock(), lambda: model_runner)
+    manager.acl_graph.sleep = MagicMock()
+    manager.hccl.sleep = MagicMock()
+
+    with patch(
+        "vllm_ascend.device_allocator.sleep_mem_optimized.torch.npu.mem_get_info",
+        side_effect=[(10, 20), (12, 20)],
+    ):
+        manager.sleep()
+        manager.sleep()
+
+    manager.acl_graph.sleep.assert_called_once_with()
+    manager.hccl.sleep.assert_called_once_with()
+    assert manager._asleep is True
+    assert manager._hccl_restored is False
+
+
+def test_sleep_wakeup_manager_wakeup_without_sleep_is_noop():
+    model_runner = MagicMock(use_aclgraph=True)
+    manager = SleepWakeupManager(MagicMock(), MagicMock(), lambda: model_runner)
+    manager.hccl.wakeup = MagicMock()
+    manager.acl_graph.wakeup = MagicMock()
+
+    manager.wakeup()
+
+    manager.hccl.wakeup.assert_not_called()
+    manager.acl_graph.wakeup.assert_not_called()
+
+
+def test_kv_only_wakeup_still_restores_hccl():
+    model_runner = MagicMock(use_aclgraph=True)
+    manager = SleepWakeupManager(MagicMock(), MagicMock(), lambda: model_runner)
+    manager.hccl.wakeup = MagicMock()
+    manager.acl_graph.wakeup = MagicMock()
+    manager.hccl.release_lifecycle_anchor = MagicMock()
+    manager._asleep = True
+
+    manager.wakeup(tags=["kv_cache"])
+
+    manager.hccl.wakeup.assert_called_once_with()
+    manager.acl_graph.wakeup.assert_called_once_with(["kv_cache"])
     manager.hccl.release_lifecycle_anchor.assert_called_once_with()
