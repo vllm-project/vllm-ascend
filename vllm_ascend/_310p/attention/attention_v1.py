@@ -265,9 +265,9 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
         # Host qLens filled in AscendAttentionMetadataBuilder310.build(); eager fallback only.
         qlens = get_query_lens_cpu(attn_metadata)
         if qlens is None:
-            from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+            from vllm_ascend.ascend_forward_context import is_full_graph_capturing
 
-            if _EXTRA_CTX.capturing:
+            if is_full_graph_capturing():
                 raise RuntimeError(
                     "310P splitfuse requires attn_metadata.query_lens_cpu during graph capture; "
                     "ensure AscendAttentionMetadataBuilder310.build() ran before forward."

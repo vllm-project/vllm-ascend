@@ -124,10 +124,11 @@ def _make_decode(monkeypatch, num_tokens, speculative, quantization, num_heads, 
 
     projection_op = MagicMock(side_effect=transpose_batchmatmul)
     monkeypatch.setattr(mla_v1.torch_npu, "npu_transpose_batchmatmul", projection_op)
+    monkeypatch.setattr(mla_v1, "is_full_graph_capturing", lambda: capturing)
     monkeypatch.setattr(
         mla_v1,
         "_EXTRA_CTX",
-        SimpleNamespace(capturing=capturing, is_draft_model=False, is_draft_model_prefill=False),
+        SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False),
     )
     register_task = MagicMock(side_effect=lambda operation, kwargs, _provider: operation(**kwargs))
     if capturing:
